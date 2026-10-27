@@ -1,0 +1,7 @@
+{
+  "database": "dolt",
+  "backend": "dolt",
+  "dolt_mode": "embedded",
+  "dolt_database": "YGOCardCompiler",
+  "project_id": "d6b73687-c8ac-41b8-8799-92f33d1618af"
+}

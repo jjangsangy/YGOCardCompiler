@@ -1,0 +1,18 @@
+{
+  "name": "ygo-card-compiler-web",
+  "private": true,
+  "version": "0.1.0",
+  "description": "YGOCardCompiler — Rust/WASM PSCT Syntax Highlighter, NER Disambiguator, Ruling Query Engine & 2D Duel Mechanic Visualizer",
+  "type": "module",
+  "scripts": {
+    "build:wasm": "cargo build --manifest-path ../Cargo.toml -p ygo-psct-wasm --target wasm32-unknown-unknown --release && wasm-bindgen --target web --out-dir src/pkg ../target/wasm32-unknown-unknown/release/ygo_psct_wasm.wasm",
+    "dev": "bunx vite --port 8080",
+    "build": "bunx tsc --noEmit && bunx vite build",
+    "preview": "bunx vite preview --port 8080"
+  },
+  "devDependencies": {
+    "@types/node": "^26.6.5",
+    "typescript": "^5.6.3",
+    "vite": "^5.4.10"
+  }
+}

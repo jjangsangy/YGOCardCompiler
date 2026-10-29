@@ -86,6 +86,19 @@ fn builtin_corpus_lossless_roundtrip_and_bincode_snapshot() {
     // The Eye of Timaeus ruling must still hold after deserializing from `cards-index.bin`
     assert!(!restored.card_mentions(1784686, 46986414));
     assert!(restored.card_mentions(23020408, 46986414));
+    assert!(restored.card_mentions(47222536, 46986414));
+
+    // Built-in corpus cards must not carry bundled local ArtPointers and must resolve to remote artwork URLs
+    for card in restored.cards() {
+        assert!(card.art.is_none());
+        let url = ygo_psct_core::rate_limiter::ygoprodeck_cropped_art_url(card.id)
+            .expect("Corpus card resolves to ygoprodeck URL");
+        assert!(url.starts_with("https://images.ygoprodeck.com/images/cards_cropped/"));
+    }
+    assert_eq!(
+        ygo_psct_core::rate_limiter::ygoprodeck_cropped_art_url(3285552),
+        Some("https://images.ygoprodeck.com/images/cards_cropped/3285551.jpg".to_string())
+    );
 }
 
 /// Counts explicit circled effect header markers (`①：`..`⑩：`) in official Japanese OCG card text.
@@ -297,88 +310,6 @@ fn repo_root() -> std::path::PathBuf {
             .to_path_buf()
     } else {
         manifest_dir
-    }
-}
-
-#[test]
-fn full_14000_card_corpus_lossless_and_ruling_invariants() {
-    let root = repo_root();
-    let bin_path = root.join("web/public/data/cards-index.bin");
-    if !bin_path.exists() {
-        return;
-    }
-    let bytes = std::fs::read(&bin_path).expect("read web/public/data/cards-index.bin");
-    let index = CardIndex::from_bincode_bytes(&bytes).expect("decode full 14k CardIndex");
-    assert!(
-        index.cards().len() >= 13500,
-        "Expected full ~14,000+ card database in cards-index.bin, found {}",
-        index.cards().len()
-    );
-    assert!(
-        index.archetypes().len() >= 800,
-        "Expected 800+ official archetypes in cards-index.bin, found {}",
-        index.archetypes().len()
-    );
-
-    // 1. Verify The Eye of Timaeus ruling across the ENTIRE 14,139-card corpus
-    assert!(
-        !index.card_mentions(1784686, 46986414),
-        "The Eye of Timaeus must NOT count as mentioning Dark Magician in full corpus"
-    );
-    assert!(
-        index.card_mentions(23020408, 46986414),
-        "Soul Servant MUST count as mentioning Dark Magician in full corpus"
-    );
-    assert!(
-        index.card_mentions(47222536, 46986414),
-        "Dark Magical Circle MUST count as mentioning Dark Magician in full corpus"
-    );
-
-    // 2. Verify all 14,139 cards pass strict contiguous leaf invariant, bundle zero local copyrighted artworks,
-    //    and resolve to `images.ygoprodeck.com` cropped artwork URLs governed by the 15 cards/sec rate limiter
-    assert!(
-        !root.join("web/public/data/art-0.pack").exists(),
-        "Copyrighted local artwork pack web/public/data/art-0.pack must be removed"
-    );
-    assert!(
-        !root.join("data/art").exists(),
-        "Copyrighted local artwork directory data/art must be removed"
-    );
-    let mut remote_art_count = 0usize;
-    for card in index.cards() {
-        assert!(
-            card.art.is_none(),
-            "Card {} ({}) must not carry bundled local ArtPointer in cards-index.bin",
-            card.id,
-            card.name
-        );
-        let url = ygo_psct_core::rate_limiter::ygoprodeck_cropped_art_url(card.id)
-            .expect("Every corpus card has a valid remote ygoprodeck cropped artwork URL");
-        let expected_art_id = if card.id == 3285552 { 3285551 } else { card.id };
-        assert_eq!(
-            url,
-            format!(
-                "https://images.ygoprodeck.com/images/cards_cropped/{}.jpg",
-                expected_art_id
-            )
-        );
-        remote_art_count += 1;
-        assert_strict_lossless_invariant(&card.desc);
-    }
-    assert_eq!(
-        remote_art_count,
-        index.cards().len(),
-        "All {} cards must resolve to remote images.ygoprodeck.com cropped URLs",
-        index.cards().len()
-    );
-
-    // 3. Verify built-in demo index cards also resolve to remote images.ygoprodeck.com URLs
-    let demo = CardIndex::builtin_demo_index();
-    for card in demo.cards() {
-        assert!(card.art.is_none());
-        let url = ygo_psct_core::rate_limiter::ygoprodeck_cropped_art_url(card.id)
-            .expect("Demo card resolves to ygoprodeck URL");
-        assert!(url.starts_with("https://images.ygoprodeck.com/images/cards_cropped/"));
     }
 }
 

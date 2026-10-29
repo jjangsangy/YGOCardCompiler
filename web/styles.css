@@ -135,6 +135,13 @@ body {
   flex-shrink: 0;
 }
 
+.brand-logo {
+  width: 32px;
+  height: 32px;
+  display: block;
+  flex-shrink: 0;
+}
+
 a.tab-btn,
 a.seg-tab-btn,
 a.filter-chip,

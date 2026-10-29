@@ -780,6 +780,13 @@ pub fn AppShell() -> Element {
             // Clean Header Bar with Master Duel Meta–Inspired Search Overlay Trigger
             header { class: "topbar",
                 div { class: "brand",
+                    img {
+                        class: "brand-logo",
+                        src: "/logo.svg",
+                        alt: "YGO Card Explorer logo",
+                        width: "32",
+                        height: "32",
+                    }
                     h1 { "YGO Card Explorer" }
                     span { class: "db-count-pill",
                         "{idx_rc.cards().len()} Cards"

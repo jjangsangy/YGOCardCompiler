@@ -1,0 +1,27 @@
+{
+  "name": "YGO Card Explorer — Yu-Gi-Oh! Effect & Ruling Guide",
+  "short_name": "YGO Card Explorer",
+  "description": "Yu-Gi-Oh! PSCT Syntax Highlighter, Ruling-Accurate Card Requirement Resolver, and 2D Mechanic Visualizer.",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#070a12",
+  "theme_color": "#070a12",
+  "icons": [
+    {
+      "src": "/favicon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any"
+    },
+    {
+      "src": "/icon-192.png",
+      "sizes": "192x192",
+      "type": "image/png"
+    },
+    {
+      "src": "/icon-512.png",
+      "sizes": "512x512",
+      "type": "image/png"
+    }
+  ]
+}

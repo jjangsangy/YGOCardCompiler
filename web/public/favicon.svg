@@ -1,0 +1,95 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512">
+  <title>YGO Card Explorer</title>
+  <defs>
+    <linearGradient id="bg" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#0b0f1d"/>
+      <stop offset="50%" stop-color="#060811"/>
+      <stop offset="100%" stop-color="#111629"/>
+    </linearGradient>
+
+    <radialGradient id="aura" cx="50%" cy="48%" r="50%">
+      <stop offset="0%" stop-color="#6366f1" stop-opacity="0.35"/>
+      <stop offset="55%" stop-color="#ec4899" stop-opacity="0.12"/>
+      <stop offset="100%" stop-color="#060811" stop-opacity="0"/>
+    </radialGradient>
+
+    <!-- Back Card Dark Glass -->
+    <linearGradient id="back-card" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#1e293b"/>
+      <stop offset="100%" stop-color="#0f172a"/>
+    </linearGradient>
+
+    <linearGradient id="back-rim" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#64748b"/>
+      <stop offset="100%" stop-color="#1e293b"/>
+    </linearGradient>
+
+    <!-- Front Holofoil Prismatic Card Facets -->
+    <linearGradient id="holo-top" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#38bdf8"/>
+      <stop offset="50%" stop-color="#6366f1"/>
+      <stop offset="100%" stop-color="#a855f7"/>
+    </linearGradient>
+
+    <linearGradient id="holo-mid" x1="0%" y1="100%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#ec4899"/>
+      <stop offset="50%" stop-color="#f59e0b"/>
+      <stop offset="100%" stop-color="#fef08a"/>
+    </linearGradient>
+
+    <linearGradient id="holo-bot" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#312e81"/>
+      <stop offset="50%" stop-color="#1e1b4b"/>
+      <stop offset="100%" stop-color="#0f172a"/>
+    </linearGradient>
+
+    <linearGradient id="gold-edge" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#ffffff"/>
+      <stop offset="40%" stop-color="#fde68a"/>
+      <stop offset="75%" stop-color="#f59e0b"/>
+      <stop offset="100%" stop-color="#6366f1"/>
+    </linearGradient>
+
+    <clipPath id="front-card-clip">
+      <rect x="-104" y="-154" width="208" height="308" rx="22"/>
+    </clipPath>
+
+    <filter id="shadow" filterUnits="userSpaceOnUse" x="-512" y="-512" width="1536" height="1536">
+      <feDropShadow dx="0" dy="18" stdDeviation="18" flood-color="#000000" flood-opacity="0.65"/>
+    </filter>
+  </defs>
+
+  <!-- App Icon Squircle -->
+  <rect x="16" y="16" width="480" height="480" rx="112" fill="url(#bg)" stroke="#1e293b" stroke-width="4"/>
+  <rect x="20" y="20" width="472" height="472" rx="108" fill="url(#aura)"/>
+
+  <!-- Secondary Offset Obsidian Card Plane -->
+  <g transform="translate(220, 264) rotate(-14)" filter="url(#shadow)">
+    <rect x="-100" y="-148" width="200" height="296" rx="22" fill="url(#back-card)" stroke="url(#back-rim)" stroke-width="4"/>
+    <rect x="-82" y="-130" width="164" height="260" rx="12" fill="none" stroke="#334155" stroke-width="2"/>
+  </g>
+
+  <!-- Primary Prismatic Monolith Card -->
+  <g transform="translate(278, 250) rotate(6)" filter="url(#shadow)">
+    <g clip-path="url(#front-card-clip)">
+      <!-- Base Dark Fill -->
+      <rect x="-104" y="-154" width="208" height="308" fill="url(#holo-bot)"/>
+      <!-- Upper Geometric Prism Facet -->
+      <polygon points="-110,-160 110,-160 110,-10 -110,95" fill="url(#holo-top)"/>
+      <!-- Diagonal Warm Gold/Magenta Refraction Band -->
+      <polygon points="-110,95 110,-10 110,68 -110,173" fill="url(#holo-mid)"/>
+      <!-- Specular Highlight Slash -->
+      <polygon points="-110,20 110,-85 110,-62 -110,43" fill="#ffffff" opacity="0.28"/>
+      <!-- Inner Framed Card Border Cutline -->
+      <rect x="-84" y="-134" width="168" height="268" rx="12" fill="none" stroke="#ffffff" stroke-width="2.5" opacity="0.45"/>
+    </g>
+    <!-- Outer Rim -->
+    <rect x="-104" y="-154" width="208" height="308" rx="22" fill="none" stroke="url(#gold-edge)" stroke-width="6"/>
+  </g>
+
+  <!-- Crisp 4-Point Specular Star Flare on Top-Right Corner -->
+  <g transform="translate(362, 114)">
+    <path d="M 0 -28 Q 0 0 28 0 Q 0 0 0 28 Q 0 0 -28 0 Q 0 0 0 -28 Z" fill="#ffffff"/>
+    <circle cx="0" cy="0" r="4" fill="#fef08a"/>
+  </g>
+</svg>

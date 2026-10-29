@@ -1,0 +1,516 @@
+use crate::components::psct_inspector::{index_blocks_with_offset, PsctBlocksView};
+use crate::components::{resolve_card_placeholder_url, ActiveRequirementQuery};
+use dioxus::prelude::*;
+use ygo_psct_core::svg_card::compute_card_svg_layout;
+use ygo_psct_core::types::{Block, CardData, CardDocument, ConjunctionKind, LinkMarkers};
+use ygo_psct_core::visualizer::VisualStep;
+
+/// Computes `(font_size_px, line_height)` so all rendered PSCT/flavor blocks fit inside
+/// `box_w × box_h` with `scrollHeight <= clientHeight` and zero vertical clipping.
+fn fit_lore_box_typography(
+    blocks: &[Block],
+    raw_text: &str,
+    box_w: f32,
+    box_h: f32,
+    initial_px: f32,
+    min_px: f32,
+) -> (f32, f32) {
+    let usable_w = (box_w - 12.0).max(120.0);
+    let usable_h = (box_h - 6.0).max(40.0);
+    let mut px = initial_px;
+
+    loop {
+        let lh = if px <= 11.5 {
+            1.05
+        } else if px <= 13.0 {
+            1.08
+        } else if px <= 15.0 {
+            1.12
+        } else if px <= 17.5 {
+            1.16
+        } else {
+            1.20
+        };
+        // Account for average glyph width + word-wrap slack at end of lines
+        let chars_per_line = (usable_w / (px * 0.56)).floor().max(18.0);
+        let mut total_lines = 0.0f32;
+        let mut total_margins = 0.0f32;
+
+        for block in blocks {
+            match block {
+                Block::HeaderMarker { .. } | Block::TriviaGap { .. } => continue,
+                Block::MaterialLine { span, .. } | Block::SummonCondition { span, .. } => {
+                    let text = span.slice(raw_text).trim();
+                    for line in text.lines() {
+                        let c = line.trim().chars().count().max(1) as f32;
+                        total_lines += (c / chars_per_line).ceil().max(1.0);
+                    }
+                    total_margins += 3.5;
+                }
+                _ => {
+                    let text = block.span().slice(raw_text).trim();
+                    for line in text.lines() {
+                        let c = line.trim().chars().count().max(1) as f32;
+                        total_lines += (c / chars_per_line).ceil().max(1.0);
+                    }
+                    total_margins += 2.0;
+                }
+            }
+        }
+
+        let est_h = total_lines * (px * lh) + total_margins;
+        if est_h <= usable_h || px <= min_px {
+            return (px, lh);
+        }
+        px = (px - 0.3).max(min_px);
+    }
+}
+
+#[component]
+pub fn CardSvgView(
+    card: CardData,
+    document: CardDocument,
+    visual_steps: Vec<VisualStep>,
+    art_url: Option<String>,
+    active_step_idx: Signal<Option<usize>>,
+    active_step_range: Signal<(usize, usize)>,
+    active_conjunction: Signal<Option<ConjunctionKind>>,
+    active_query: Signal<Option<ActiveRequirementQuery>>,
+    is_playing: Signal<bool>,
+    on_toggle_link_marker: EventHandler<LinkMarkers>,
+) -> Element {
+    let layout = compute_card_svg_layout(&card);
+    let style = layout.frame;
+    let art = layout.artwork;
+    let lb = layout.lore_box;
+
+    let clip_id = format!("art-clip-{}", card.id);
+    let clip_url = format!("url(#art-clip-{})", card.id);
+    let title_clip_id = format!("title-clip-{}", card.id);
+    let title_clip_url = format!("url(#title-clip-{})", card.id);
+
+    let mut step_cursor = 0usize;
+    let pend_indexed = index_blocks_with_offset(&document.pendulum_blocks, &mut step_cursor);
+    let monster_indexed = index_blocks_with_offset(&document.monster_blocks, &mut step_cursor);
+
+    let is_light_title = style.title_hex == "#FFFFFF";
+    let compress_title = layout.title_target_width >= 605.0 || card.name.chars().count() >= 19;
+
+    let resolved_art_url = art_url.filter(|_| card.id > 0 && card.id != 99999999);
+    let placeholder_url = resolve_card_placeholder_url(card.id, card.card_type.bits());
+    // In alixsep/yugilife Series-10 color-presets.json, only non-pendulum Xyz has a black bottom frame
+    // requiring white footer text; all other frames have light/medium bottom borders with dark ink.
+    let footer_text_hex = if style.is_xyz && !style.is_pendulum {
+        "#F1F5F9"
+    } else {
+        "#140E12"
+    };
+
+    // Lore box foreignObject coordinates (matching yugilife Series-10 template.json)
+    let lore_fo_y = if layout.monster_type_line.is_some() {
+        919
+    } else {
+        892
+    };
+    let lore_fo_h = if layout.footer_stat_line.is_some() {
+        153
+    } else if layout.monster_type_line.is_some() {
+        190
+    } else {
+        218
+    };
+    let lore_div_cls = if style.is_normal_monster {
+        "ygo-lore-box ygo-normal-flavor-lore"
+    } else {
+        "ygo-lore-box"
+    };
+    // Formatted multi-block legibility scaling inside the 689px lore box viewport,
+    // accounting for both character count (`lb.font_size_px`), word-wrap slack, and discrete block count.
+    let initial_lore_px = (lb.font_size_px * 0.84).clamp(10.0, 20.0);
+    let (formatted_px, formatted_lh) = fit_lore_box_typography(
+        &document.monster_blocks,
+        &document.raw_text,
+        689.0,
+        lore_fo_h as f32,
+        initial_lore_px,
+        9.5,
+    );
+    let lore_inline_style = format!(
+        "font-size: {:.1}px; line-height: {:.2};",
+        formatted_px, formatted_lh
+    );
+    let (pend_px, pend_lh) = fit_lore_box_typography(
+        &document.pendulum_blocks,
+        &document.raw_text,
+        561.0,
+        118.0,
+        15.2,
+        9.2,
+    );
+    let pend_inline_style = format!("font-size: {:.1}px; line-height: {:.2};", pend_px, pend_lh);
+    let art_preserve_aspect_ratio = if style.is_pendulum {
+        "xMidYMin slice"
+    } else {
+        "xMidYMid slice"
+    };
+
+    rsx! {
+        svg {
+            xmlns: "http://www.w3.org/2000/svg",
+            view_box: "0 0 813 1185",
+            width: "100%",
+            height: "100%",
+            class: "ygo-svg-card",
+            "data-card-id": "{card.id}",
+            "data-passcode": "{layout.passcode_str}",
+            "data-frame-generator": "yugilife-series-10",
+            "data-frame-variant": "{style.frame_variant}",
+            "data-yugilife-preset": "{style.yugilife_frame_preset}",
+
+            defs {
+                clipPath {
+                    id: "{clip_id}",
+                    if style.is_pendulum {
+                        rect {
+                            x: "{art.x}",
+                            y: "{art.y}",
+                            width: "{art.width}",
+                            height: "525",
+                        }
+                        rect {
+                            x: "121",
+                            y: "746",
+                            width: "571",
+                            height: "119",
+                        }
+                    } else {
+                        rect {
+                            x: "{art.x}",
+                            y: "{art.y}",
+                            width: "{art.width}",
+                            height: "{art.height}",
+                        }
+                    }
+                }
+                clipPath {
+                    id: "{title_clip_id}",
+                    rect {
+                        x: "54",
+                        y: "48",
+                        width: "618",
+                        height: "86",
+                    }
+                }
+            }
+
+            // 1. Authentic alixsep/yugilife Series-10 Card Frame Template (`813x1185`)
+            image {
+                class: "ygo-frame-template-image",
+                href: "{style.frame_asset_url}",
+                x: "0",
+                y: "0",
+                width: "813",
+                height: "1185",
+                "preserveAspectRatio": "none",
+            }
+
+            // 2. Authentic Series-10 Attribute / Spell / Trap Sphere Orb (`x=678, y=55, width=76, height=76`)
+            image {
+                class: "ygo-attribute-orb-image",
+                "data-attribute": "{layout.orb.label}",
+                href: "{layout.orb.orb_asset_url}",
+                x: "678",
+                y: "55",
+                width: "76",
+                height: "76",
+            }
+
+            // 3. Matrix Regular Small Caps Title Typography (`x=60..664, y=54..133`)
+            g {
+                "clip-path": "{title_clip_url}",
+                if compress_title {
+                    text {
+                        class: "ygo-card-title-text",
+                        x: "60",
+                        y: "115.5",
+                        "textLength": "604",
+                        "lengthAdjust": "spacingAndGlyphs",
+                        "font-family": "'MatrixRegularSmallCaps', 'Cinzel', 'Palatino', 'Palatino Linotype', Georgia, serif",
+                        "font-size": "86",
+                        "font-weight": "400",
+                        fill: "{style.title_hex}",
+                        stroke: if is_light_title { "rgba(18, 8, 16, 0.45)" } else { "none" },
+                        "stroke-width": if is_light_title { "0.8" } else { "0" },
+                        "paint-order": "stroke",
+                        "{card.name}"
+                    }
+                } else {
+                    text {
+                        class: "ygo-card-title-text",
+                        x: "60",
+                        y: "115.5",
+                        "font-family": "'MatrixRegularSmallCaps', 'Cinzel', 'Palatino', 'Palatino Linotype', Georgia, serif",
+                        "font-size": "86",
+                        "font-weight": "400",
+                        fill: "{style.title_hex}",
+                        stroke: if is_light_title { "rgba(18, 8, 16, 0.45)" } else { "none" },
+                        "stroke-width": if is_light_title { "0.8" } else { "0" },
+                        "paint-order": "stroke",
+                        "{card.name}"
+                    }
+                }
+            }
+
+            // 4. Sub-Header: Authentic `[Spell Card]` / `[Trap Card   ]` Outlined Bracket + Property Icon OR Level/Rank Stars
+            if let Some(bracket) = layout.spell_trap_bracket {
+                {
+                    let prop_name = bracket.property_name.unwrap_or("Normal");
+                    rsx! {
+                        g {
+                            class: "ygo-spell-trap-bracket",
+                            "data-property": "{layout.spell_trap_property.unwrap_or(\"\")}",
+                            "data-property-name": "{prop_name}",
+                            image {
+                                class: "ygo-bracket-strip-image",
+                                href: "{bracket.bracket_asset_url}",
+                                x: "400",
+                                y: "140",
+                                width: "348",
+                                height: "56",
+                            }
+                            if let Some(icon_url) = bracket.property_icon_asset_url {
+                                image {
+                                    class: "ygo-property-badge",
+                                    "data-property-name": "{prop_name}",
+                                    href: "{icon_url}",
+                                    x: "667",
+                                    y: "148",
+                                    width: "44",
+                                    height: "44",
+                                }
+                            }
+                        }
+                    }
+                }
+            } else {
+                for star in layout.stars {
+                    image {
+                        key: "star-{star.index}",
+                        class: "ygo-star-orb-image",
+                        "data-star-index": "{star.index}",
+                        href: "{star.star_asset_url}",
+                        x: "{star.cx - 22}",
+                        y: "{star.cy - 22}",
+                        width: "44",
+                        height: "44",
+                    }
+                }
+            }
+
+            // 5. Cropped Card Artwork from images.ygoprodeck.com inside 3D Metallic Bevel Frame
+            if let Some(url) = resolved_art_url {
+                image {
+                    class: "ygo-card-artwork-image",
+                    href: "{placeholder_url}",
+                    "data-artwork-url": "{url}",
+                    "data-fallback-src": "{placeholder_url}",
+                    "data-card-id": "{card.id}",
+                    "data-priority": "hero",
+                    x: "{art.x}",
+                    y: "{art.y}",
+                    width: "{art.width}",
+                    height: "{art.height}",
+                    opacity: "1.0",
+                    "preserveAspectRatio": "{art_preserve_aspect_ratio}",
+                    "clip-path": "{clip_url}",
+                }
+            } else {
+                image {
+                    class: "ygo-card-artwork-image",
+                    href: "{placeholder_url}",
+                    "data-card-id": "{card.id}",
+                    x: "{art.x}",
+                    y: "{art.y}",
+                    width: "{art.width}",
+                    height: "{art.height}",
+                    opacity: "1.0",
+                    "preserveAspectRatio": "{art_preserve_aspect_ratio}",
+                    "clip-path": "{clip_url}",
+                }
+            }
+            if style.is_pendulum {
+                rect {
+                    class: "ygo-pendulum-effect-frost",
+                    x: "121",
+                    y: "746",
+                    width: "571",
+                    height: "119",
+                    fill: "{style.lore_bg_hex}",
+                    "fill-opacity": "0.80",
+                    "pointer-events": "none",
+                }
+            }
+
+            // 6. 8 Directional Link Arrow Sprites (Active + Inactive) & Interactive Hit Polygons for Link Monsters
+            for arrow in layout.link_arrows {
+                {
+                    let marker = arrow.marker;
+                    let arrow_href = if arrow.active {
+                        arrow.sprite_url
+                    } else {
+                        arrow.inactive_sprite_url
+                    };
+                    rsx! {
+                        g {
+                            key: "link-arrow-{arrow.symbol}",
+                            class: "ygo-link-arrow",
+                            "data-active": "{arrow.active}",
+                            style: "cursor: pointer;",
+                            onclick: move |_| on_toggle_link_marker.call(marker),
+                            image {
+                                class: "ygo-link-arrow-sprite",
+                                href: "{arrow_href}",
+                                x: "{arrow.img_x}",
+                                y: "{arrow.img_y}",
+                                width: "{arrow.img_w}",
+                                height: "{arrow.img_h}",
+                            }
+                            polygon {
+                                points: "{arrow.points}",
+                                fill: "transparent",
+                                stroke: "none",
+                            }
+                        }
+                    }
+                }
+            }
+
+            // 7. Pendulum Dual-Box Scales & Pendulum Effect Box
+            if style.is_pendulum {
+                text {
+                    x: "85",
+                    y: "849",
+                    "text-anchor": "middle",
+                    "font-family": "'MatrixBoldSmallCaps', 'ITCStoneSerifStdBold', 'Palatino', Georgia, serif",
+                    "font-size": "46",
+                    "font-weight": "700",
+                    fill: "#0E0A08",
+                    "{layout.left_scale}"
+                }
+                text {
+                    x: "730",
+                    y: "849",
+                    "text-anchor": "middle",
+                    "font-family": "'MatrixBoldSmallCaps', 'ITCStoneSerifStdBold', 'Palatino', Georgia, serif",
+                    "font-size": "46",
+                    "font-weight": "700",
+                    fill: "#0E0A08",
+                    "{layout.right_scale}"
+                }
+                foreignObject {
+                    x: "126",
+                    y: "746",
+                    width: "561",
+                    height: "118",
+                    div {
+                        class: "ygo-lore-box ygo-pendulum-lore",
+                        style: "{pend_inline_style}",
+                        PsctBlocksView {
+                            raw_text: document.raw_text.clone(),
+                            blocks: pend_indexed,
+                            visual_steps: visual_steps.clone(),
+                            show_clause_badges: false,
+                            active_step_idx,
+                            active_step_range,
+                            active_conjunction,
+                            active_query,
+                            is_playing,
+                        }
+                    }
+                }
+            }
+
+            // 8. Monster Type Header `[Psychic/Effect]`, `[Warrior/Synchro/Effect]`, etc.
+            if let Some(type_line) = layout.monster_type_line {
+                text {
+                    x: "63",
+                    y: "913",
+                    "font-family": "'StoneSerifITCTTBold-ArtificialSC', 'ITCStoneSerifStdBold', 'Cinzel', 'Palatino', serif",
+                    "font-size": "23",
+                    "font-weight": "700",
+                    "letter-spacing": "0.2",
+                    fill: "#0E0A08",
+                    "{type_line}"
+                }
+            }
+
+            // 9. Formatted, High-Legibility PSCT Card Text inside Lore Box
+            foreignObject {
+                x: "62",
+                y: "{lore_fo_y}",
+                width: "689",
+                height: "{lore_fo_h}",
+                div {
+                    class: "{lore_div_cls}",
+                    style: "{lore_inline_style}",
+                    PsctBlocksView {
+                        raw_text: document.raw_text.clone(),
+                        blocks: monster_indexed,
+                        visual_steps: visual_steps.clone(),
+                        show_clause_badges: false,
+                        active_step_idx,
+                        active_step_range,
+                        active_conjunction,
+                        active_query,
+                        is_playing,
+                    }
+                }
+            }
+
+            // 10. Monster ATK / DEF or LINK-N Footer inside Lore Box
+            if let Some(footer_stat) = layout.footer_stat_line {
+                line {
+                    x1: "63",
+                    y1: "1078",
+                    x2: "750",
+                    y2: "1078",
+                    stroke: "#140E12",
+                    "stroke-width": "2.2",
+                }
+                text {
+                    x: "749",
+                    y: "1105",
+                    "text-anchor": "end",
+                    "font-family": "'MatrixBoldSmallCaps', 'ITCStoneSerifStdBold', 'Palatino', Georgia, serif",
+                    "font-size": "26.5",
+                    "font-weight": "700",
+                    "letter-spacing": "0.6",
+                    fill: "#0E0A08",
+                    "{footer_stat}"
+                }
+            }
+
+            // 11. Series 10 Footer Typography (`alixsep/yugilife` coordinates: serialCode x=36,y=1148; edition x=156,y=1148)
+            text {
+                class: "ygo-serial-code-text",
+                x: "36",
+                y: "1148",
+                "font-family": "'Stone Serif ITC Semi', 'ITCStoneSerifMedium', 'Palatino', Georgia, serif",
+                "font-size": "17",
+                "font-weight": "600",
+                fill: "{footer_text_hex}",
+                "{layout.passcode_str}"
+            }
+            text {
+                class: "ygo-edition-text",
+                x: "156",
+                y: "1148",
+                "font-family": "'Stone Serif ITC Semi', 'ITCStoneSerifStdBold', 'Palatino', Georgia, serif",
+                "font-size": "17",
+                "font-weight": "700",
+                fill: "{footer_text_hex}",
+                "1st Edition"
+            }
+        }
+    }
+}

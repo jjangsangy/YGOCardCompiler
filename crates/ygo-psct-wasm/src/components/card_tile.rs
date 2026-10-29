@@ -1,0 +1,124 @@
+use crate::components::{
+    describe_frame_tag, format_card_subtitle, resolve_card_art_url_from_ptr,
+    resolve_card_placeholder_url, resolve_ui_orb_asset_url, resolve_ui_property_badge,
+};
+use crate::CardSummary;
+use dioxus::prelude::*;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CardTileVariant {
+    CorpusList { is_selected: bool },
+    RequirementPill,
+}
+
+#[component]
+pub fn CardTileView(
+    card: CardSummary,
+    variant: CardTileVariant,
+    load_artwork: bool,
+    on_select: EventHandler<u32>,
+) -> Element {
+    let cid = card.id;
+    let frame_tag = describe_frame_tag(card.card_type_bits);
+    let frame_lower = frame_tag.to_ascii_lowercase();
+    let subtitle = format_card_subtitle(
+        card.card_type_bits,
+        card.attribute_bits,
+        card.race_bits,
+        card.level as u32,
+        card.atk,
+        card.def,
+    );
+    let thumb_url = if load_artwork {
+        resolve_card_art_url_from_ptr(cid, card.art)
+    } else {
+        None
+    };
+    let data_art_url = thumb_url.unwrap_or_default();
+    let placeholder_url = resolve_card_placeholder_url(cid, card.card_type_bits);
+
+    let (
+        btn_cls,
+        art_wrap_cls,
+        thumb_cls,
+        thumb_size,
+        tag_cls,
+        meta_cls,
+        name_cls,
+        sub_cls,
+        badge_size,
+    ) = match variant {
+        CardTileVariant::CorpusList { is_selected } => (
+            if is_selected {
+                format!("card-list-item mdm-card-tile frame-border-{frame_lower} selected")
+            } else {
+                format!("card-list-item mdm-card-tile frame-border-{frame_lower}")
+            },
+            "card-list-left mdm-tile-art-wrap",
+            "card-list-thumb",
+            "144",
+            format!("card-frame-tag frame-tag-{frame_lower}"),
+            "card-list-meta",
+            "card-list-name",
+            "card-list-sub",
+            "16",
+        ),
+        CardTileVariant::RequirementPill => (
+            format!("req-card-pill mdm-card-tile frame-border-{frame_lower}"),
+            "mdm-tile-art-wrap",
+            "req-pill-thumb",
+            "136",
+            format!("req-pill-tag frame-tag-{frame_lower}"),
+            "req-pill-meta",
+            "req-pill-name",
+            "req-pill-sub",
+            "15",
+        ),
+    };
+
+    rsx! {
+        button {
+            r#type: "button",
+            class: "{btn_cls}",
+            "data-card-id": "{cid}",
+            onclick: move |_| on_select.call(cid),
+            div { class: "{art_wrap_cls}",
+                img {
+                    class: "{thumb_cls}",
+                    src: "{placeholder_url}",
+                    "data-artwork-url": "{data_art_url}",
+                    "data-fallback-src": "{placeholder_url}",
+                    "data-card-id": "{cid}",
+                    alt: "{card.name}",
+                    decoding: "async",
+                    width: "{thumb_size}",
+                    height: "{thumb_size}",
+                }
+                span { class: "{tag_cls}", "{frame_tag}" }
+            }
+            div { class: "{meta_cls}",
+                span { class: "{name_cls}", "{card.name}" }
+                span { class: "{sub_cls}",
+                    img {
+                        class: "ui-attribute-orb-badge",
+                        src: "{resolve_ui_orb_asset_url(card.card_type_bits, card.attribute_bits)}",
+                        alt: "",
+                        width: "{badge_size}",
+                        height: "{badge_size}",
+                    }
+                    if let Some((p_name, _p_sym, p_icon)) = resolve_ui_property_badge(card.card_type_bits) {
+                        img {
+                            class: "ui-property-icon-badge",
+                            "data-property-icon": "{p_name}",
+                            src: "{p_icon}",
+                            alt: "{p_name}",
+                            width: "{badge_size}",
+                            height: "{badge_size}",
+                        }
+                    }
+                    span { "{subtitle}" }
+                }
+            }
+        }
+    }
+}

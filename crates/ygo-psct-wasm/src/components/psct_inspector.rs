@@ -1,0 +1,1105 @@
+use crate::components::{resolve_highlighted_step_range, ActiveRequirementQuery};
+use dioxus::prelude::*;
+use ygo_psct_core::query::{build_archetype_query, format_archetype_label, CardQuery};
+use ygo_psct_core::svg_card::ocg_circled_number;
+use ygo_psct_core::types::{
+    AnnotatedSpan, Block, CardData, CardDocument, ConjunctionKind, EntitySpan, ParsedSentence,
+};
+use ygo_psct_core::visualizer::VisualStep;
+
+#[derive(Clone, PartialEq)]
+pub struct IndexedSentence {
+    pub sentence: ParsedSentence,
+    pub cond_range: Option<(usize, usize)>,
+    pub cost_range: Option<(usize, usize)>,
+    pub sub_ranges: Vec<(usize, usize)>,
+}
+
+#[derive(Clone, PartialEq)]
+pub struct IndexedBullet {
+    pub step_start: usize,
+    pub step_count: usize,
+    pub indexed_sentence: IndexedSentence,
+}
+
+#[derive(Clone, PartialEq)]
+pub enum IndexedBlock {
+    MaterialLine {
+        block_idx: usize,
+        leaves: Vec<AnnotatedSpan>,
+        query: Option<CardQuery>,
+    },
+    SummonCondition {
+        block_idx: usize,
+        leaves: Vec<AnnotatedSpan>,
+    },
+    InherentSummon {
+        block_idx: usize,
+        step_start: usize,
+        step_count: usize,
+        leaves: Vec<AnnotatedSpan>,
+    },
+    NumberedEffect {
+        block_idx: usize,
+        effect_index: u8,
+        step_start: usize,
+        step_count: usize,
+        sentences: Vec<IndexedSentence>,
+        bullets: Vec<IndexedBullet>,
+    },
+    RestrictionBlock {
+        block_idx: usize,
+        leaves: Vec<AnnotatedSpan>,
+    },
+    FlavorOrReminder {
+        block_idx: usize,
+        leaves: Vec<AnnotatedSpan>,
+    },
+}
+
+pub fn index_sentence_steps(sent: &ParsedSentence, cursor: &mut usize) -> IndexedSentence {
+    let cond_range = sent.condition.as_ref().map(|cond| {
+        let start = *cursor;
+        let count = cond.visual_steps.len();
+        *cursor += count;
+        (start, count)
+    });
+    let cost_range = sent.cost_or_target.as_ref().map(|cost| {
+        let start = *cursor;
+        let count = cost.visual_steps.len();
+        *cursor += count;
+        (start, count)
+    });
+    let sub_ranges = sent
+        .resolution
+        .sub_clauses
+        .iter()
+        .map(|sub| {
+            let start = *cursor;
+            let count = sub.visual_steps.len();
+            *cursor += count;
+            (start, count)
+        })
+        .collect();
+
+    IndexedSentence {
+        sentence: sent.clone(),
+        cond_range,
+        cost_range,
+        sub_ranges,
+    }
+}
+
+pub fn index_blocks_with_offset(blocks: &[Block], cursor: &mut usize) -> Vec<IndexedBlock> {
+    let mut out = Vec::new();
+    for (block_idx, block) in blocks.iter().enumerate() {
+        match block {
+            Block::HeaderMarker { .. } | Block::TriviaGap { .. } => {}
+            Block::MaterialLine { leaves, query, .. } => {
+                out.push(IndexedBlock::MaterialLine {
+                    block_idx,
+                    leaves: leaves.clone(),
+                    query: query.clone(),
+                });
+            }
+            Block::SummonCondition { leaves, .. } => {
+                out.push(IndexedBlock::SummonCondition {
+                    block_idx,
+                    leaves: leaves.clone(),
+                });
+            }
+            Block::InherentSummon {
+                leaves,
+                visual_steps,
+                ..
+            } => {
+                let step_start = *cursor;
+                let step_count = visual_steps.len();
+                *cursor += step_count;
+                out.push(IndexedBlock::InherentSummon {
+                    block_idx,
+                    step_start,
+                    step_count,
+                    leaves: leaves.clone(),
+                });
+            }
+            Block::NumberedEffect {
+                index,
+                sentences,
+                bullets,
+                ..
+            } => {
+                let step_start = *cursor;
+                let indexed_sentences = sentences
+                    .iter()
+                    .map(|s| index_sentence_steps(s, cursor))
+                    .collect();
+                let indexed_bullets = bullets
+                    .iter()
+                    .map(|b| {
+                        let b_start = *cursor;
+                        let indexed_sentence = index_sentence_steps(&b.sentence, cursor);
+                        let b_count = *cursor - b_start;
+                        IndexedBullet {
+                            step_start: b_start,
+                            step_count: b_count,
+                            indexed_sentence,
+                        }
+                    })
+                    .collect();
+                let step_count = *cursor - step_start;
+                out.push(IndexedBlock::NumberedEffect {
+                    block_idx,
+                    effect_index: *index,
+                    step_start,
+                    step_count,
+                    sentences: indexed_sentences,
+                    bullets: indexed_bullets,
+                });
+            }
+            Block::RestrictionBlock { leaves, .. } => {
+                out.push(IndexedBlock::RestrictionBlock {
+                    block_idx,
+                    leaves: leaves.clone(),
+                });
+            }
+            Block::FlavorOrReminder { leaves, .. } => {
+                out.push(IndexedBlock::FlavorOrReminder {
+                    block_idx,
+                    leaves: leaves.clone(),
+                });
+            }
+        }
+    }
+    out
+}
+
+fn is_step_range_active(
+    visual_steps: &[VisualStep],
+    active_step_idx: Option<usize>,
+    active_step_range: (usize, usize),
+    clause_start: usize,
+    clause_count: usize,
+) -> bool {
+    let total_steps = visual_steps.len();
+    if clause_count == 0 || total_steps == 0 {
+        return false;
+    }
+    let clause_end = clause_start + clause_count;
+    if let Some(step_idx) = active_step_idx {
+        if step_idx < total_steps && step_idx >= clause_start && step_idx < clause_end {
+            return true;
+        }
+    }
+    let (range_start, range_count) = if active_step_range.1 > 0 && active_step_range.0 < total_steps
+    {
+        (
+            active_step_range.0,
+            active_step_range.1.min(total_steps - active_step_range.0),
+        )
+    } else if let Some(idx) = active_step_idx {
+        if idx < total_steps {
+            resolve_highlighted_step_range(visual_steps, idx, 1)
+        } else {
+            resolve_highlighted_step_range(visual_steps, 0, 1)
+        }
+    } else {
+        resolve_highlighted_step_range(visual_steps, 0, 1)
+    };
+    if range_count > 0 {
+        let range_end = range_start + range_count;
+        return clause_start < range_end && range_start < clause_end;
+    }
+    false
+}
+
+fn short_conjunction_ruling_tag(kind: ConjunctionKind) -> &'static str {
+    match kind {
+        ConjunctionKind::AndIfYouDo => "Same time • A required",
+        ConjunctionKind::Then => "Then • A required",
+        ConjunctionKind::Also => "Same time • Independent",
+        ConjunctionKind::AlsoAfterThat => "After that • Independent",
+        ConjunctionKind::And => "Same time • Both",
+    }
+}
+
+fn select_clause_step_range(
+    evt: &Event<MouseData>,
+    steps: &[VisualStep],
+    start: usize,
+    count: usize,
+    is_playing: &mut Signal<bool>,
+    active_step_idx: &mut Signal<Option<usize>>,
+    active_step_range: &mut Signal<(usize, usize)>,
+) {
+    if count > 0 {
+        evt.stop_propagation();
+        is_playing.set(false);
+        let range = resolve_highlighted_step_range(steps, start, count);
+        active_step_idx.set(Some(range.0));
+        active_step_range.set(range);
+    }
+}
+
+fn hover_clause_step_range(
+    steps: &[VisualStep],
+    start: usize,
+    count: usize,
+    is_playing: Signal<bool>,
+    active_step_idx: &mut Signal<Option<usize>>,
+    active_step_range: &mut Signal<(usize, usize)>,
+) {
+    if count > 0 && !is_playing() {
+        let range = resolve_highlighted_step_range(steps, start, count);
+        active_step_idx.set(Some(range.0));
+        active_step_range.set(range);
+    }
+}
+
+#[component]
+pub fn PsctInspectorView(
+    card: CardData,
+    document: CardDocument,
+    visual_steps: Vec<VisualStep>,
+    active_step_idx: Signal<Option<usize>>,
+    active_step_range: Signal<(usize, usize)>,
+    active_conjunction: Signal<Option<ConjunctionKind>>,
+    active_query: Signal<Option<ActiveRequirementQuery>>,
+    is_playing: Signal<bool>,
+) -> Element {
+    let mut step_cursor = 0usize;
+    let pend_indexed = index_blocks_with_offset(&document.pendulum_blocks, &mut step_cursor);
+    let monster_indexed = index_blocks_with_offset(&document.monster_blocks, &mut step_cursor);
+    let has_pendulum = !pend_indexed.is_empty();
+    let _ = &card;
+
+    // Determine if the active step has a conjunction so the guide highlights automatically when clicked
+    let step_conj = active_step_idx()
+        .and_then(|idx| visual_steps.get(idx))
+        .and_then(|st| st.conjunction);
+    let highlighted_conj = active_conjunction().or(step_conj);
+
+    rsx! {
+        section { class: "panel panel-center",
+            div { class: "panel-header",
+                div {
+                    h2 { "Effect Breakdown" }
+                    span { class: "brand-sub",
+                        "How this card's text is structured — click any highlighted card or group to see matching cards."
+                    }
+                }
+            }
+
+            div { class: "psct-legend",
+                span { class: "legend-chip legend-cond",
+                    strong { "Condition" }
+                    " "
+                    span { class: "legend-sub", "(When you can activate)" }
+                }
+                span { class: "legend-chip legend-cost",
+                    strong { "Cost / Target" }
+                    " "
+                    span { class: "legend-sub", "(What you pay or target at activation)" }
+                }
+                span { class: "legend-chip legend-eff",
+                    strong { "Effect" }
+                    " "
+                    span { class: "legend-sub", "(What happens when it resolves)" }
+                }
+            }
+
+            if has_pendulum {
+                div {
+                    id: "pendulum-inspector-section",
+                    class: "psct-inspector-section",
+                    div { class: "section-tag",
+                        "Pendulum Effect"
+                    }
+                    div {
+                        id: "pendulum-inspector-body",
+                        class: "psct-inspector-body",
+                        PsctBlocksView {
+                            raw_text: document.raw_text.clone(),
+                            blocks: pend_indexed,
+                            visual_steps: visual_steps.clone(),
+                            show_clause_badges: true,
+                            active_step_idx,
+                            active_step_range,
+                            active_conjunction,
+                            active_query,
+                            is_playing,
+                        }
+                    }
+                }
+            } else {
+                div {
+                    id: "pendulum-inspector-section",
+                    class: "psct-inspector-section hidden",
+                    div { id: "pendulum-inspector-body", class: "psct-inspector-body" }
+                }
+            }
+
+            div { class: "psct-inspector-section",
+                div { class: "section-tag", id: "monster-section-tag",
+                    if has_pendulum {
+                        "Monster Effect"
+                    } else {
+                        "Card Effect"
+                    }
+                }
+                div {
+                    id: "monster-inspector-body",
+                    class: "psct-inspector-body",
+                    PsctBlocksView {
+                        raw_text: document.raw_text.clone(),
+                        blocks: monster_indexed,
+                        visual_steps: visual_steps.clone(),
+                        show_clause_badges: true,
+                        active_step_idx,
+                        active_step_range,
+                        active_conjunction,
+                        active_query,
+                        is_playing,
+                    }
+                }
+            }
+
+            details {
+                class: "disclosure-card conjunction-matrix",
+                open: active_conjunction().is_some(),
+                summary { class: "disclosure-summary",
+                    span { class: "disclosure-title",
+                        "Timing Words Guide (\"and if you do\", \"then\", \"also\")"
+                    }
+                    span { class: "disclosure-hint",
+                        "How timing words work ▾"
+                    }
+                }
+                div { class: "disclosure-body",
+                    div { class: "timing-guide-list",
+                        div {
+                            class: if highlighted_conj == Some(ConjunctionKind::AndIfYouDo) { "timing-guide-item conj-row-active" } else { "timing-guide-item" },
+                            "data-conj-row": "AndIfYouDo",
+                            onclick: move |_| active_conjunction.set(Some(ConjunctionKind::AndIfYouDo)),
+                            code { class: "timing-word-pill", "and if you do" }
+                            span { class: "timing-word-desc",
+                                "Happens at the same time. Part A must succeed for Part B to happen."
+                            }
+                        }
+                        div {
+                            class: if highlighted_conj == Some(ConjunctionKind::Then) { "timing-guide-item conj-row-active" } else { "timing-guide-item" },
+                            "data-conj-row": "Then",
+                            onclick: move |_| active_conjunction.set(Some(ConjunctionKind::Then)),
+                            code { class: "timing-word-pill", "then" }
+                            span { class: "timing-word-desc",
+                                "Happens one after another. Part A must succeed for Part B to happen."
+                            }
+                        }
+                        div {
+                            class: if highlighted_conj == Some(ConjunctionKind::Also) { "timing-guide-item conj-row-active" } else { "timing-guide-item" },
+                            "data-conj-row": "Also",
+                            onclick: move |_| active_conjunction.set(Some(ConjunctionKind::Also)),
+                            code { class: "timing-word-pill", "also" }
+                            span { class: "timing-word-desc",
+                                "Happens at the same time. Both parts happen independently."
+                            }
+                        }
+                        div {
+                            class: if highlighted_conj == Some(ConjunctionKind::AlsoAfterThat) { "timing-guide-item conj-row-active" } else { "timing-guide-item" },
+                            "data-conj-row": "AlsoAfterThat",
+                            onclick: move |_| active_conjunction.set(Some(ConjunctionKind::AlsoAfterThat)),
+                            code { class: "timing-word-pill", "also, after that" }
+                            span { class: "timing-word-desc",
+                                "Happens one after another. Part B still happens even if Part A didn't."
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[component]
+pub fn PsctBlocksView(
+    raw_text: String,
+    blocks: Vec<IndexedBlock>,
+    visual_steps: Vec<VisualStep>,
+    show_clause_badges: bool,
+    active_step_idx: Signal<Option<usize>>,
+    active_step_range: Signal<(usize, usize)>,
+    active_conjunction: Signal<Option<ConjunctionKind>>,
+    active_query: Signal<Option<ActiveRequirementQuery>>,
+    is_playing: Signal<bool>,
+) -> Element {
+    rsx! {
+        for block in blocks {
+            match block {
+                IndexedBlock::MaterialLine { block_idx, leaves, query } => {
+                    let raw = raw_text.clone();
+                    let q_clone = query.clone();
+                    rsx! {
+                        div {
+                            key: "block-{block_idx}",
+                            class: "psct-block psct-material",
+                            "data-block-idx": "{block_idx}",
+                            onclick: move |_| {
+                                if let Some(q) = &q_clone {
+                                    active_query.set(Some(ActiveRequirementQuery {
+                                        label: "Summoning Materials".to_string(),
+                                        rule_note: "Cards that match this monster's summoning material requirements.".to_string(),
+                                        query: q.clone(),
+                                    }));
+                                }
+                            },
+                            if show_clause_badges {
+                                span { class: "psct-badge psct-badge-material", "Materials" }
+                                " "
+                            }
+                            PsctLeavesView {
+                                raw_text: raw,
+                                leaves,
+                                active_query,
+                            }
+                        }
+                    }
+                }
+                IndexedBlock::SummonCondition { block_idx, leaves } => {
+                    let raw = raw_text.clone();
+                    rsx! {
+                        div {
+                            key: "block-{block_idx}",
+                            class: "psct-block psct-summon-cond",
+                            "data-block-idx": "{block_idx}",
+                            if show_clause_badges {
+                                span { class: "psct-badge psct-badge-summon", "Summon Condition" }
+                                " "
+                            }
+                            PsctLeavesView {
+                                raw_text: raw,
+                                leaves,
+                                active_query,
+                            }
+                        }
+                    }
+                }
+                IndexedBlock::InherentSummon { block_idx, step_start, step_count, leaves } => {
+                    let raw = raw_text.clone();
+                    let steps_click = visual_steps.clone();
+                    let steps_hover = visual_steps.clone();
+                    let is_active = is_step_range_active(
+                        &visual_steps,
+                        active_step_idx(),
+                        active_step_range(),
+                        step_start,
+                        step_count,
+                    );
+                    let cls = if is_active {
+                        "psct-block psct-inherent-summon clause-step-active"
+                    } else {
+                        "psct-block psct-inherent-summon"
+                    };
+                    rsx! {
+                        div {
+                            key: "block-{block_idx}",
+                            class: "{cls}",
+                            "data-block-idx": "{block_idx}",
+                            "data-step-start": "{step_start}",
+                            "data-step-count": "{step_count}",
+                            onclick: move |evt| {
+                                select_clause_step_range(
+                                    &evt,
+                                    &steps_click,
+                                    step_start,
+                                    step_count,
+                                    &mut is_playing,
+                                    &mut active_step_idx,
+                                    &mut active_step_range,
+                                );
+                            },
+                            onmouseenter: move |_| {
+                                hover_clause_step_range(
+                                    &steps_hover,
+                                    step_start,
+                                    step_count,
+                                    is_playing,
+                                    &mut active_step_idx,
+                                    &mut active_step_range,
+                                );
+                            },
+                            if show_clause_badges {
+                                span { class: "psct-badge psct-badge-inherent", "Summon Procedure" }
+                                " "
+                            }
+                            PsctLeavesView {
+                                raw_text: raw,
+                                leaves,
+                                active_query,
+                            }
+                        }
+                    }
+                }
+                IndexedBlock::NumberedEffect {
+                    block_idx,
+                    effect_index,
+                    step_start,
+                    step_count,
+                    sentences,
+                    bullets,
+                } => {
+                    let circled = ocg_circled_number(effect_index);
+                    let raw = raw_text.clone();
+                    let steps_for_effect = visual_steps.clone();
+                    rsx! {
+                        div {
+                            key: "block-{block_idx}",
+                            class: "psct-block psct-effect",
+                            "data-block-idx": "{block_idx}",
+                            "data-effect-index": "{effect_index}",
+                            "data-step-start": "{step_start}",
+                            "data-step-count": "{step_count}",
+                            span {
+                                class: "psct-effect-num",
+                                title: "Click to highlight Effect {circled}",
+                                onclick: {
+                                    let steps_all = steps_for_effect.clone();
+                                    move |evt: Event<MouseData>| {
+                                        select_clause_step_range(
+                                            &evt,
+                                            &steps_all,
+                                            step_start,
+                                            step_count,
+                                            &mut is_playing,
+                                            &mut active_step_idx,
+                                            &mut active_step_range,
+                                        );
+                                    }
+                                },
+                                "{circled}"
+                            }
+                            div { class: "psct-effect-body",
+                                for (s_idx , indexed_sent) in sentences.into_iter().enumerate() {
+                                    span {
+                                        key: "sent-{s_idx}",
+                                        if s_idx > 0 {
+                                            " "
+                                        }
+                                        PsctSentenceView {
+                                            raw_text: raw.clone(),
+                                            indexed_sent,
+                                            visual_steps: visual_steps.clone(),
+                                            show_clause_badges,
+                                            active_step_idx,
+                                            active_step_range,
+                                            active_conjunction,
+                                            active_query,
+                                            is_playing,
+                                        }
+                                    }
+                                }
+                                if !show_clause_badges {
+                                    " "
+                                }
+                                if !bullets.is_empty() {
+                                    ul { class: "psct-bullet-list",
+                                        for (b_idx , bullet) in bullets.into_iter().enumerate() {
+                                            {
+                                                let b_start = bullet.step_start;
+                                                let b_count = bullet.step_count;
+                                                let b_active = is_step_range_active(
+                                                    &visual_steps,
+                                                    active_step_idx(),
+                                                    active_step_range(),
+                                                    b_start,
+                                                    b_count,
+                                                );
+                                                let b_cls = if b_active {
+                                                    "psct-bullet-item clause-step-active"
+                                                } else {
+                                                    "psct-bullet-item"
+                                                };
+                                                let steps_b_click = visual_steps.clone();
+                                                let steps_b_hover = visual_steps.clone();
+                                                rsx! {
+                                                    li {
+                                                        key: "bullet-{b_idx}",
+                                                        class: "{b_cls}",
+                                                        "data-step-start": "{b_start}",
+                                                        "data-step-count": "{b_count}",
+                                                        onclick: move |evt| {
+                                                            select_clause_step_range(
+                                                                &evt,
+                                                                &steps_b_click,
+                                                                b_start,
+                                                                b_count,
+                                                                &mut is_playing,
+                                                                &mut active_step_idx,
+                                                                &mut active_step_range,
+                                                            );
+                                                        },
+                                                        onmouseenter: move |_| {
+                                                            hover_clause_step_range(
+                                                                &steps_b_hover,
+                                                                b_start,
+                                                                b_count,
+                                                                is_playing,
+                                                                &mut active_step_idx,
+                                                                &mut active_step_range,
+                                                            );
+                                                        },
+                                                        span { class: "psct-bullet-marker", "●" }
+                                                        " "
+                                                        PsctSentenceView {
+                                                            raw_text: raw.clone(),
+                                                            indexed_sent: bullet.indexed_sentence,
+                                                            visual_steps: visual_steps.clone(),
+                                                            show_clause_badges,
+                                                            active_step_idx,
+                                                            active_step_range,
+                                                            active_conjunction,
+                                                            active_query,
+                                                            is_playing,
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                IndexedBlock::RestrictionBlock { block_idx, leaves } => {
+                    let raw = raw_text.clone();
+                    rsx! {
+                        div {
+                            key: "block-{block_idx}",
+                            class: "psct-block psct-restriction",
+                            "data-block-idx": "{block_idx}",
+                            if show_clause_badges {
+                                span { class: "psct-badge psct-badge-opt", "Once Per Turn" }
+                                " "
+                            }
+                            PsctLeavesView {
+                                raw_text: raw,
+                                leaves,
+                                active_query,
+                            }
+                        }
+                    }
+                }
+                IndexedBlock::FlavorOrReminder { block_idx, leaves } => {
+                    let raw = raw_text.clone();
+                    rsx! {
+                        div {
+                            key: "block-{block_idx}",
+                            class: "psct-block psct-flavor",
+                            "data-block-idx": "{block_idx}",
+                            PsctLeavesView {
+                                raw_text: raw,
+                                leaves,
+                                active_query,
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[component]
+pub fn PsctSentenceView(
+    raw_text: String,
+    indexed_sent: IndexedSentence,
+    visual_steps: Vec<VisualStep>,
+    show_clause_badges: bool,
+    active_step_idx: Signal<Option<usize>>,
+    active_step_range: Signal<(usize, usize)>,
+    active_conjunction: Signal<Option<ConjunctionKind>>,
+    active_query: Signal<Option<ActiveRequirementQuery>>,
+    is_playing: Signal<bool>,
+) -> Element {
+    let sent = &indexed_sent.sentence;
+
+    rsx! {
+        span { class: "psct-sentence",
+            if let (Some(cond), Some((s_start, s_count))) = (&sent.condition, indexed_sent.cond_range) {
+                {
+                    let is_active = is_step_range_active(
+                        &visual_steps,
+                        active_step_idx(),
+                        active_step_range(),
+                        s_start,
+                        s_count,
+                    );
+                    let cls = if is_active {
+                        "psct-condition clause-step-active"
+                    } else {
+                        "psct-condition"
+                    };
+                    let steps_click = visual_steps.clone();
+                    let steps_hover = visual_steps.clone();
+                    let raw = raw_text.clone();
+                    let leaves = cond.leaves.clone();
+                    rsx! {
+                        span {
+                            class: "{cls}",
+                            "data-timing": "Condition",
+                            "data-step-start": "{s_start}",
+                            "data-step-count": "{s_count}",
+                            onclick: move |evt| {
+                                select_clause_step_range(
+                                    &evt,
+                                    &steps_click,
+                                    s_start,
+                                    s_count,
+                                    &mut is_playing,
+                                    &mut active_step_idx,
+                                    &mut active_step_range,
+                                );
+                            },
+                            onmouseenter: move |_| {
+                                hover_clause_step_range(
+                                    &steps_hover,
+                                    s_start,
+                                    s_count,
+                                    is_playing,
+                                    &mut active_step_idx,
+                                    &mut active_step_range,
+                                );
+                            },
+                            if show_clause_badges {
+                                span { class: "psct-clause-tag tag-cond", "Condition" }
+                            }
+                            PsctLeavesView {
+                                raw_text: raw,
+                                leaves,
+                                active_query,
+                            }
+                            span { class: "psct-delimiter psct-colon", ":" }
+                        }
+                    }
+                }
+            }
+
+            if let (Some(cost), Some((s_start, s_count))) = (&sent.cost_or_target, indexed_sent.cost_range) {
+                {
+                    let is_active = is_step_range_active(
+                        &visual_steps,
+                        active_step_idx(),
+                        active_step_range(),
+                        s_start,
+                        s_count,
+                    );
+                    let cls = if is_active {
+                        "psct-cost clause-step-active"
+                    } else {
+                        "psct-cost"
+                    };
+                    let steps_click = visual_steps.clone();
+                    let steps_hover = visual_steps.clone();
+                    let raw = raw_text.clone();
+                    let leaves = cost.leaves.clone();
+                    rsx! {
+                        span {
+                            class: "{cls}",
+                            "data-timing": "Cost",
+                            "data-step-start": "{s_start}",
+                            "data-step-count": "{s_count}",
+                            onclick: move |evt| {
+                                select_clause_step_range(
+                                    &evt,
+                                    &steps_click,
+                                    s_start,
+                                    s_count,
+                                    &mut is_playing,
+                                    &mut active_step_idx,
+                                    &mut active_step_range,
+                                );
+                            },
+                            onmouseenter: move |_| {
+                                hover_clause_step_range(
+                                    &steps_hover,
+                                    s_start,
+                                    s_count,
+                                    is_playing,
+                                    &mut active_step_idx,
+                                    &mut active_step_range,
+                                );
+                            },
+                            if show_clause_badges {
+                                span { class: "psct-clause-tag tag-cost", "Cost / Target" }
+                            }
+                            PsctLeavesView {
+                                raw_text: raw,
+                                leaves,
+                                active_query,
+                            }
+                            span { class: "psct-delimiter psct-semicolon", ";" }
+                        }
+                    }
+                }
+            }
+
+            span { class: "psct-resolution", "data-timing": "Resolution",
+                for (sub_idx , sub) in sent.resolution.sub_clauses.iter().enumerate() {
+                    span {
+                        key: "sub-wrap-{sub_idx}",
+                        if let Some(conj) = &sub.leading_conjunction {
+                            {
+                                let conj_kind = conj.kind;
+                                let conj_text = conj.span.slice(&raw_text).to_string();
+                                let timeline_str = format!("{:?}", conj_kind.timeline());
+                                let dep_str = format!("{:?}", conj_kind.dependency());
+                                let ruling_tag = short_conjunction_ruling_tag(conj_kind);
+                                rsx! {
+                                    span {
+                                        class: "psct-conjunction",
+                                        "data-conjunction": "{conj_kind:?}",
+                                        "data-timeline": "{timeline_str}",
+                                        "data-dependency": "{dep_str}",
+                                        onclick: move |evt| {
+                                            evt.stop_propagation();
+                                            active_conjunction.set(Some(conj_kind));
+                                        },
+                                        onmouseenter: move |_| {
+                                            active_conjunction.set(Some(conj_kind));
+                                        },
+                                        onmouseleave: move |_| {
+                                            active_conjunction.set(None);
+                                        },
+                                        "{conj_text}"
+                                        if show_clause_badges {
+                                            span { class: "psct-conj-meta", "{ruling_tag}" }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        {
+                            let (s_start, s_count) = indexed_sent
+                                .sub_ranges
+                                .get(sub_idx)
+                                .copied()
+                                .unwrap_or((0, 0));
+                            let is_active = is_step_range_active(
+                                &visual_steps,
+                                active_step_idx(),
+                                active_step_range(),
+                                s_start,
+                                s_count,
+                            );
+                            let cls = if is_active {
+                                "psct-subclause clause-step-active"
+                            } else {
+                                "psct-subclause"
+                            };
+                            let steps_click = visual_steps.clone();
+                            let steps_hover = visual_steps.clone();
+                            let raw = raw_text.clone();
+                            let leaves = sub.leaves.clone();
+                            rsx! {
+                                span {
+                                    class: "{cls}",
+                                    "data-step-start": "{s_start}",
+                                    "data-step-count": "{s_count}",
+                                    onclick: move |evt| {
+                                        select_clause_step_range(
+                                            &evt,
+                                            &steps_click,
+                                            s_start,
+                                            s_count,
+                                            &mut is_playing,
+                                            &mut active_step_idx,
+                                            &mut active_step_range,
+                                        );
+                                    },
+                                    onmouseenter: move |_| {
+                                        hover_clause_step_range(
+                                            &steps_hover,
+                                            s_start,
+                                            s_count,
+                                            is_playing,
+                                            &mut active_step_idx,
+                                            &mut active_step_range,
+                                        );
+                                    },
+                                    if show_clause_badges && sub_idx == 0 && (sent.condition.is_some() || sent.cost_or_target.is_some()) {
+                                        span { class: "psct-clause-tag tag-eff", "Effect" }
+                                    }
+                                    PsctLeavesView {
+                                        raw_text: raw,
+                                        leaves,
+                                        active_query,
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[component]
+pub fn PsctLeavesView(
+    raw_text: String,
+    leaves: Vec<AnnotatedSpan>,
+    active_query: Signal<Option<ActiveRequirementQuery>>,
+) -> Element {
+    rsx! {
+        for (leaf_idx , leaf) in leaves.into_iter().enumerate() {
+            {
+                let text = leaf.span.slice(&raw_text).to_string();
+                match leaf.entity {
+                    EntitySpan::PlainText => rsx! {
+                        span { key: "leaf-{leaf_idx}", "{text}" }
+                    },
+                    EntitySpan::Card { id, name } => {
+                        let card_name = name.clone();
+                        rsx! {
+                            span {
+                                key: "leaf-{leaf_idx}",
+                                class: "psct-entity psct-entity-card",
+                                "data-entity-type": "card",
+                                "data-card-id": "{id}",
+                                "data-card-name": "{name}",
+                                title: "Click to view \"{name}\" and cards that mention it",
+                                onclick: move |evt| {
+                                    evt.stop_propagation();
+                                    if id > 0 {
+                                        active_query.set(Some(ActiveRequirementQuery {
+                                            label: format!("Cards that mention \"{}\"", card_name),
+                                            rule_note: format!(
+                                                "Ruling Tip: Only includes cards that specifically mention the card name \"{card_name}\" in their text. Cards that only say '\"{card_name}\" monster' (like \"The Eye of Timaeus\") refer to the archetype instead and are not included."
+                                            ),
+                                            query: CardQuery::MentionsCard(id),
+                                        }));
+                                    }
+                                },
+                                "{text}"
+                            }
+                        }
+                    }
+                    EntitySpan::Archetype {
+                        name,
+                        setcode,
+                        category_suffix,
+                    } => {
+                        let code = setcode.unwrap_or(0);
+                        let code_hex = format!("0x{code:04x}");
+                        let arch_name = name.clone();
+                        let cat_suffix = category_suffix.clone();
+                        rsx! {
+                            span {
+                                key: "leaf-{leaf_idx}",
+                                class: "psct-entity psct-entity-archetype",
+                                "data-entity-type": "archetype",
+                                "data-archetype": "{name}",
+                                "data-setcode": "{code_hex}",
+                                "data-category": "{category_suffix}",
+                                title: "Click to view all \"{name}\" {category_suffix}",
+                                onclick: move |evt| {
+                                    evt.stop_propagation();
+                                    let query = build_archetype_query(&arch_name, setcode, &cat_suffix);
+                                    let label = format_archetype_label(&arch_name, &cat_suffix);
+                                    active_query.set(Some(ActiveRequirementQuery {
+                                        label,
+                                        rule_note: format!(
+                                            "Ruling Tip: Matches any card with \"{arch_name}\" in its name (or treated as an \"{arch_name}\" card). Saying '\"{arch_name}\" monster' does not count as specifically mentioning the card \"{arch_name}\"."
+                                        ),
+                                        query,
+                                    }));
+                                },
+                                "{text}"
+                            }
+                        }
+                    }
+                    EntitySpan::Token { name } => {
+                        let token_name = name.clone();
+                        rsx! {
+                            span {
+                                key: "leaf-{leaf_idx}",
+                                class: "psct-entity psct-entity-token",
+                                "data-entity-type": "token",
+                                "data-token-name": "{name}",
+                                title: "Click to view cards that summon \"{name}\"",
+                                onclick: move |evt| {
+                                    evt.stop_propagation();
+                                    active_query.set(Some(ActiveRequirementQuery {
+                                        label: format!("Cards that summon \"{}\"", token_name),
+                                        rule_note: format!(
+                                            "Ruling Tip: Tokens are Special Summoned onto the field by card effects and do not go in the Main or Extra Deck. Below are cards whose effect text mentions \"{token_name}\"."
+                                        ),
+                                        query: CardQuery::Archetype {
+                                            name: token_name.clone(),
+                                            setcode: None,
+                                        },
+                                    }));
+                                },
+                                "{text}"
+                            }
+                        }
+                    }
+                    EntitySpan::Counter { name } => {
+                        let counter_name = name.clone();
+                        rsx! {
+                            span {
+                                key: "leaf-{leaf_idx}",
+                                class: "psct-entity psct-entity-counter",
+                                "data-entity-type": "counter",
+                                "data-counter-name": "{name}",
+                                title: "Click to view cards that use \"{name}\"",
+                                onclick: move |evt| {
+                                    evt.stop_propagation();
+                                    active_query.set(Some(ActiveRequirementQuery {
+                                        label: format!("Cards that use \"{}\"", counter_name),
+                                        rule_note: format!(
+                                            "Ruling Tip: \"{counter_name}\" is placed on face-up cards on the field. Below are cards whose effect text uses \"{counter_name}\"."
+                                        ),
+                                        query: CardQuery::Archetype {
+                                            name: counter_name.clone(),
+                                            setcode: None,
+                                        },
+                                    }));
+                                },
+                                "{text}"
+                            }
+                        }
+                    }
+                    EntitySpan::Requirement { label, query } => {
+                        let req_label = label.clone();
+                        let req_query = query.clone();
+                        rsx! {
+                            span {
+                                key: "leaf-{leaf_idx}",
+                                class: "psct-entity psct-entity-requirement",
+                                "data-entity-type": "requirement",
+                                "data-label": "{label}",
+                                onclick: move |evt| {
+                                    evt.stop_propagation();
+                                    active_query.set(Some(ActiveRequirementQuery {
+                                        label: req_label.clone(),
+                                        rule_note: "Cards that match this requirement.".to_string(),
+                                        query: req_query.clone(),
+                                    }));
+                                },
+                                "{text}"
+                            }
+                        }
+                    }
+                    EntitySpan::QuickEffectMarker => rsx! {
+                        span {
+                            key: "leaf-{leaf_idx}",
+                            class: "psct-badge psct-badge-quick",
+                            "{text}"
+                        }
+                    },
+                }
+            }
+        }
+    }
+}

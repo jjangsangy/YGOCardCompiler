@@ -1,0 +1,508 @@
+use crate::components::card_tile::{CardTileVariant, CardTileView};
+use crate::components::{format_card_subtitle, ActiveRequirementQuery};
+use crate::{CardSummary, ResolvedRequirementSet};
+use dioxus::prelude::*;
+use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
+use ygo_psct_core::db::CardIndex;
+use ygo_psct_core::query::{CardCategoryFilter, CardQuery, CmpOp};
+use ygo_psct_core::rate_limiter::{
+    compute_section_page_size, paginate_items, MAX_DRAWER_TOTAL_CARDS,
+};
+use ygo_psct_core::types::{Attribute, Race};
+
+const MAX_DISPLAYED_GROUPS: usize = 6;
+
+/// Strips compiler/filter prefixes and converts requirement labels into natural Yu-Gi-Oh! player headings.
+pub fn format_friendly_group_title(raw_label: &str) -> String {
+    let stripped = raw_label
+        .strip_prefix("Resolution Filter: ")
+        .or_else(|| raw_label.strip_prefix("Cost/Target Filter: "))
+        .or_else(|| raw_label.strip_prefix("Cost / Target Filter: "))
+        .or_else(|| raw_label.strip_prefix("Resolution Clause Filter: "))
+        .or_else(|| raw_label.strip_prefix("Requirement Filter: "))
+        .or_else(|| raw_label.strip_prefix("Step Filter: "))
+        .unwrap_or(raw_label)
+        .trim();
+
+    if let Some(rest) = stripped.strip_prefix("Spell/Trap that mentions ") {
+        return format!("Spells/Traps that mention {rest}");
+    }
+    if let Some(rest) = stripped.strip_prefix("Cards mentioning ") {
+        return format!("Cards that mention {rest}");
+    }
+    if let Some(prefix) = stripped.strip_suffix(" monster") {
+        return format!("{prefix} Monsters");
+    }
+    if let Some(prefix) = stripped.strip_suffix(" monsters") {
+        return format!("{prefix} Monsters");
+    }
+    if let Some(prefix) = stripped.strip_suffix(" card") {
+        return format!("{prefix} Cards");
+    }
+    if let Some(prefix) = stripped.strip_suffix(" cards") {
+        return format!("{prefix} Cards");
+    }
+    if let Some(prefix) = stripped.strip_suffix(" Spell/Trap") {
+        return format!("{prefix} Spells/Traps");
+    }
+    stripped.to_string()
+}
+
+/// Returns an optional plain-English ruling tip when a group involves "mentions", archetype, counter, or token rules.
+fn friendly_ruling_tip(query: &CardQuery, raw_note: &str) -> Option<String> {
+    if raw_note.starts_with("Ruling Tip:") {
+        return Some(raw_note.to_string());
+    }
+    match query {
+        CardQuery::MentionsCard(_) => Some(
+            "Ruling Tip: Only includes cards that specifically write this card's exact name in their text. Cards that only refer to an archetype (such as '\"Dark Magician\" monster' on The Eye of Timaeus) are not included."
+                .to_string(),
+        ),
+        CardQuery::And(children)
+            if children
+                .iter()
+                .any(|c| matches!(c, CardQuery::MentionsCard(_))) =>
+        {
+            Some(
+                "Ruling Tip: This effect only searches cards that specifically write the card's exact name in their text. Cards that only say '\"Dark Magician\" monster' (like The Eye of Timaeus) refer to the archetype instead and cannot be searched."
+                    .to_string(),
+            )
+        }
+        CardQuery::Archetype { name, .. } => Some(format!(
+            "Ruling Tip: Includes any card with \"{name}\" in its name (or always treated as an \"{name}\" card)."
+        )),
+        _ => None,
+    }
+}
+
+/// Filters a list of `CardSummary` items by a case-insensitive local search query across name, subtitle, and passcode.
+pub fn filter_similar_cards(cards: &[CardSummary], raw_query: &str) -> Vec<CardSummary> {
+    let q = raw_query.trim().to_ascii_lowercase();
+    if q.is_empty() {
+        return cards.to_vec();
+    }
+    cards
+        .iter()
+        .filter(|c| {
+            if c.name.to_ascii_lowercase().contains(&q) {
+                return true;
+            }
+            if c.id.to_string().contains(&q) {
+                return true;
+            }
+            let sub = format_card_subtitle(
+                c.card_type_bits,
+                c.attribute_bits,
+                c.race_bits,
+                c.level as u32,
+                c.atk,
+                c.def,
+            )
+            .to_ascii_lowercase();
+            sub.contains(&q)
+        })
+        .cloned()
+        .collect()
+}
+
+#[component]
+pub fn RequirementDrawerView(
+    current_card_id: u32,
+    card_index: Signal<Rc<CardIndex>>,
+    card_requirements: Vec<ResolvedRequirementSet>,
+    active_query: Signal<Option<ActiveRequirementQuery>>,
+    is_visible: bool,
+    on_select_card: EventHandler<u32>,
+) -> Element {
+    let mut section_pages = use_signal(HashMap::<usize, usize>::new);
+    let mut section_searches = use_signal(HashMap::<usize, String>::new);
+    let mut last_card_id = use_signal(|| current_card_id);
+
+    if last_card_id() != current_card_id {
+        last_card_id.set(current_card_id);
+        section_pages.set(HashMap::new());
+        section_searches.set(HashMap::new());
+    }
+
+    let active_req = active_query();
+    let idx_rc = card_index();
+
+    let mut expanded_requirements: Vec<ResolvedRequirementSet> = Vec::new();
+    let mut seen_named_cards: HashSet<u32> = HashSet::new();
+
+    let base_sets: Vec<ResolvedRequirementSet> = if let Some(req) = &active_req {
+        let mut matches: Vec<CardSummary> = if req.label.starts_with("Cards that use ")
+            || req.label.starts_with("Cards that summon ")
+        {
+            if let CardQuery::Archetype { name, .. } = &req.query {
+                idx_rc
+                    .find_cards_with_desc_substring(name, current_card_id)
+                    .into_iter()
+                    .map(CardSummary::from)
+                    .collect()
+            } else {
+                Vec::new()
+            }
+        } else {
+            idx_rc
+                .evaluate_query(&req.query)
+                .into_iter()
+                .map(CardSummary::from)
+                .collect()
+        };
+
+        if matches.is_empty() {
+            if let CardQuery::Archetype {
+                name,
+                setcode: None,
+            } = &req.query
+            {
+                matches = idx_rc
+                    .find_cards_with_desc_substring(name, current_card_id)
+                    .into_iter()
+                    .map(CardSummary::from)
+                    .collect();
+            }
+        }
+
+        let mut combined = vec![ResolvedRequirementSet {
+            label: req.label.clone(),
+            rule_note: req.rule_note.clone(),
+            query: req.query.clone(),
+            cards: matches,
+        }];
+        for existing in &card_requirements {
+            if existing.label != req.label && existing.query != req.query {
+                combined.push(existing.clone());
+            }
+        }
+        combined
+    } else {
+        card_requirements.clone()
+    };
+
+    let mut primary_active_sets: Vec<ResolvedRequirementSet> = Vec::new();
+    let mut named_cards: Vec<CardSummary> = Vec::new();
+    let mut other_sets: Vec<ResolvedRequirementSet> = Vec::new();
+
+    for (idx, set) in base_sets.into_iter().enumerate() {
+        let is_active_first = active_req.is_some() && idx == 0;
+        if let CardQuery::MentionsCard(target_id) = set.query {
+            if target_id != current_card_id && seen_named_cards.insert(target_id) {
+                if let Some(target_card) = idx_rc.get_card(target_id) {
+                    if is_active_first {
+                        primary_active_sets.push(ResolvedRequirementSet {
+                            label: format!("\"{}\"", target_card.name),
+                            rule_note: String::new(),
+                            query: CardQuery::NamedCard(target_id),
+                            cards: vec![CardSummary::from(target_card)],
+                        });
+                    } else {
+                        named_cards.push(CardSummary::from(target_card));
+                    }
+                }
+            }
+            let other_mentions: Vec<CardSummary> = set
+                .cards
+                .into_iter()
+                .filter(|c| c.id != current_card_id)
+                .collect();
+            if !other_mentions.is_empty() {
+                let mention_entry = ResolvedRequirementSet {
+                    label: set.label,
+                    rule_note: set.rule_note,
+                    query: set.query,
+                    cards: other_mentions,
+                };
+                if is_active_first {
+                    primary_active_sets.push(mention_entry);
+                } else {
+                    other_sets.push(mention_entry);
+                }
+            }
+        } else if is_active_first {
+            primary_active_sets.push(set);
+        } else {
+            other_sets.push(set);
+        }
+    }
+
+    expanded_requirements.extend(primary_active_sets);
+    if !named_cards.is_empty() {
+        let label = if named_cards.len() == 1 {
+            format!("\"{}\"", named_cards[0].name)
+        } else {
+            "Specifically Named Cards".to_string()
+        };
+        let query = if named_cards.len() == 1 {
+            CardQuery::NamedCard(named_cards[0].id)
+        } else {
+            CardQuery::Or(
+                named_cards
+                    .iter()
+                    .map(|c| CardQuery::NamedCard(c.id))
+                    .collect(),
+            )
+        };
+        expanded_requirements.push(ResolvedRequirementSet {
+            label,
+            rule_note: String::new(),
+            query,
+            cards: named_cards,
+        });
+    }
+    expanded_requirements.extend(other_sets);
+    if expanded_requirements.len() > MAX_DISPLAYED_GROUPS {
+        expanded_requirements.truncate(MAX_DISPLAYED_GROUPS);
+    }
+
+    let group_count = expanded_requirements.len().max(1);
+    let section_page_size = compute_section_page_size(group_count, MAX_DRAWER_TOTAL_CARDS);
+
+    rsx! {
+        div { class: "requirement-drawer",
+            div { class: "drawer-header",
+                div { class: "drawer-title-row",
+                    div {
+                        h3 { "Related & Searchable Cards" }
+                        span { class: "drawer-subtitle", id: "drawer-subtitle",
+                            "Cards that work with or can be searched by this effect ({section_page_size} per page)."
+                        }
+                    }
+                    if active_req.is_some() {
+                        button {
+                            r#type: "button",
+                            class: "filter-chip",
+                            onclick: move |_| {
+                                active_query.set(None);
+                                section_pages.set(HashMap::new());
+                            },
+                            "Show all cards for this effect"
+                        }
+                    }
+                }
+            }
+
+            div { class: "drawer-quick-queries",
+                span { class: "preset-label", "Popular Searches:" }
+                button {
+                    r#type: "button",
+                    class: "filter-chip",
+                    "data-query-preset": "mentions-dm",
+                    onclick: move |_| {
+                        section_pages.set(HashMap::new());
+                        active_query.set(Some(ActiveRequirementQuery {
+                            label: "Cards that mention \"Dark Magician\"".to_string(),
+                            rule_note: "Ruling Tip: Only includes cards that specifically write \"Dark Magician\" in their text. Cards that only say '\"Dark Magician\" monster' (like The Eye of Timaeus) are not included.".to_string(),
+                            query: CardQuery::MentionsCard(46986414),
+                        }));
+                    },
+                    "Mentions \"Dark Magician\""
+                }
+                button {
+                    r#type: "button",
+                    class: "filter-chip",
+                    "data-query-preset": "archetype-dm",
+                    onclick: move |_| {
+                        section_pages.set(HashMap::new());
+                        active_query.set(Some(ActiveRequirementQuery {
+                            label: "\"Dark Magician\" Cards".to_string(),
+                            rule_note: "Ruling Tip: Includes any card with \"Dark Magician\" in its name.".to_string(),
+                            query: CardQuery::Archetype {
+                                name: "Dark Magician".to_string(),
+                                setcode: Some(0x10a2),
+                            },
+                        }));
+                    },
+                    "\"Dark Magician\" Archetype"
+                }
+                button {
+                    r#type: "button",
+                    class: "filter-chip",
+                    "data-query-preset": "rod-spell-trap",
+                    onclick: move |_| {
+                        section_pages.set(HashMap::new());
+                        active_query.set(Some(ActiveRequirementQuery {
+                            label: "Spells/Traps that mention \"Dark Magician\"".to_string(),
+                            rule_note: "Ruling Tip: Magician's Rod searches Spells/Traps that specifically mention \"Dark Magician\". The Eye of Timaeus says '\"Dark Magician\" monster' (archetype), so it cannot be searched by Magician's Rod.".to_string(),
+                            query: CardQuery::And(vec![
+                                CardQuery::Category(CardCategoryFilter::SpellOrTrap),
+                                CardQuery::MentionsCard(46986414),
+                            ]),
+                        }));
+                    },
+                    "Magician's Rod Search"
+                }
+                button {
+                    r#type: "button",
+                    class: "filter-chip",
+                    "data-query-preset": "lv4-dark-spellcaster",
+                    onclick: move |_| {
+                        section_pages.set(HashMap::new());
+                        active_query.set(Some(ActiveRequirementQuery {
+                            label: "Level 4 or lower DARK Spellcaster Monsters".to_string(),
+                            rule_note: String::new(),
+                            query: CardQuery::And(vec![
+                                CardQuery::LevelRankLink { op: CmpOp::Le, value: 4 },
+                                CardQuery::Attribute(Attribute::DARK.bits()),
+                                CardQuery::Race(Race::SPELLCASTER.bits()),
+                                CardQuery::Category(CardCategoryFilter::Monster),
+                            ]),
+                        }));
+                    },
+                    "Lv≤4 DARK Spellcasters"
+                }
+            }
+
+            div {
+                id: "requirement-sets-container",
+                class: "requirement-sets-container",
+                if expanded_requirements.is_empty() {
+                    div { class: "requirement-set-box",
+                        div { class: "requirement-rule-note",
+                            "This card has a general effect and does not require a specific card name or archetype."
+                        }
+                    }
+                } else {
+                    for (set_idx , set) in expanded_requirements.into_iter().enumerate() {
+                        {
+                            let friendly_title = format_friendly_group_title(&set.label);
+                            let tip_opt = friendly_ruling_tip(&set.query, &set.rule_note);
+                            let total_unfiltered = set.cards.len();
+                            let search_val = section_searches()
+                                .get(&set_idx)
+                                .cloned()
+                                .unwrap_or_default();
+                            let filtered_cards = filter_similar_cards(&set.cards, &search_val);
+                            let match_count = filtered_cards.len();
+                            let count_word = if match_count == 1 { "card" } else { "cards" };
+
+                            let requested_page = section_pages().get(&set_idx).copied().unwrap_or(0);
+                            let page_slice = paginate_items(&filtered_cards, requested_page, section_page_size);
+                            let current_page = page_slice.page;
+                            let total_pages = page_slice.total_pages;
+                            let has_prev = page_slice.has_prev;
+                            let has_next = page_slice.has_next;
+                            let range_start = page_slice.display_start;
+                            let range_end = page_slice.display_end;
+                            let visible_cards = page_slice.items;
+
+                            rsx! {
+                                div {
+                                    key: "req-set-{set_idx}-{friendly_title}",
+                                    class: "requirement-set-box",
+                                    "data-similar-section": "{set_idx}",
+                                    div { class: "requirement-set-header",
+                                        div { class: "requirement-set-title",
+                                            "{friendly_title} "
+                                            span { class: "req-match-count",
+                                                if search_val.trim().is_empty() {
+                                                    "({match_count} {count_word})"
+                                                } else {
+                                                    "({match_count} of {total_unfiltered} {count_word})"
+                                                }
+                                            }
+                                        }
+                                    }
+
+                                    // Per-section search & pagination toolbar so users can search and pan through similar cards
+                                    div {
+                                        class: "similar-cards-toolbar",
+                                        "data-section-toolbar": "{set_idx}",
+                                        div { class: "similar-search-wrap",
+                                            input {
+                                                r#type: "search",
+                                                class: "similar-search-input",
+                                                "data-similar-search": "{set_idx}",
+                                                placeholder: "Filter {friendly_title} by name, type, or ID...",
+                                                value: "{search_val}",
+                                                oninput: move |evt| {
+                                                    let val = evt.value();
+                                                    section_searches.write().insert(set_idx, val);
+                                                    section_pages.write().insert(set_idx, 0);
+                                                },
+                                            }
+                                            if !search_val.is_empty() {
+                                                button {
+                                                    r#type: "button",
+                                                    class: "pagination-btn similar-search-clear",
+                                                    onclick: move |_| {
+                                                        section_searches.write().remove(&set_idx);
+                                                        section_pages.write().insert(set_idx, 0);
+                                                    },
+                                                    "Clear"
+                                                }
+                                            }
+                                        }
+                                        div {
+                                            class: "similar-pagination-controls",
+                                            "data-similar-pagination": "{set_idx}",
+                                            button {
+                                                r#type: "button",
+                                                class: "pagination-btn pagination-prev",
+                                                "data-page-action": "prev",
+                                                disabled: !has_prev,
+                                                onclick: move |_| {
+                                                    if current_page > 0 {
+                                                        section_pages.write().insert(set_idx, current_page - 1);
+                                                    }
+                                                },
+                                                "‹ Prev"
+                                            }
+                                            span {
+                                                class: "pagination-info",
+                                                "data-page-current": "{current_page + 1}",
+                                                "data-page-total": "{total_pages}",
+                                                "Page {current_page + 1} / {total_pages} ({range_start}–{range_end} of {match_count})"
+                                            }
+                                            button {
+                                                r#type: "button",
+                                                class: "pagination-btn pagination-next",
+                                                "data-page-action": "next",
+                                                disabled: !has_next,
+                                                onclick: move |_| {
+                                                    if has_next {
+                                                        section_pages.write().insert(set_idx, current_page + 1);
+                                                    }
+                                                },
+                                                "Next ›"
+                                            }
+                                        }
+                                    }
+
+                                    if let Some(tip) = tip_opt {
+                                        div { class: "ruling-tip-banner",
+                                            "{tip}"
+                                        }
+                                    }
+
+                                    div { class: "requirement-pills",
+                                        if visible_cards.is_empty() {
+                                            span { class: "req-empty-note", "No matching cards found for this filter." }
+                                        } else {
+                                            for c in visible_cards {
+                                                {
+                                                    let cid = c.id;
+                                                    rsx! {
+                                                        CardTileView {
+                                                            key: "req-pill-{cid}",
+                                                            card: c,
+                                                            variant: CardTileVariant::RequirementPill,
+                                                            load_artwork: is_visible,
+                                                            on_select: move |id| on_select_card.call(id),
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

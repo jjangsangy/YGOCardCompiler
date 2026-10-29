@@ -1,0 +1,47 @@
+pub mod db;
+pub mod lexer;
+pub mod ner;
+pub mod parser;
+pub mod query;
+pub mod rate_limiter;
+pub mod splitter;
+pub mod svg_card;
+pub mod types;
+pub mod visual_audit;
+pub mod visualizer;
+pub mod yugilife;
+pub mod yugilife_s10_data;
+
+use crate::db::CardIndex;
+use crate::ner::annotate_document;
+use crate::splitter::split_card_text;
+use crate::types::{CardData, CardDocument, CardType};
+use crate::visualizer::populate_visual_steps;
+
+/// Runs the full 3-pass PSCT compiler pipeline over `raw_text`:
+/// - Pass 1 (`splitter.rs`): Pendulum dual-box separation, quote/paren-safe sentence segmentation,
+///   OCG `① ② ③` effect numbering, continuation sentence grouping, and modal `●` bullets.
+/// - Pass 2 (`parser.rs`): Condition (`:`), Cost/Target (`;`), and PSCT conjunction sub-clauses.
+/// - Pass 3 (`ner.rs` & `visualizer.rs`): `aho-corasick` (`MatchKind::LeftmostLongest`) + lookahead
+///   entity disambiguation, `CardQuery` extraction, and `VisualStep` mechanic frame extraction.
+pub fn compile_card_text(
+    raw_text: &str,
+    card_type: Option<CardType>,
+    index: Option<&CardIndex>,
+) -> CardDocument {
+    let (pendulum_blocks, monster_blocks) = split_card_text(raw_text, card_type);
+    let mut doc = CardDocument {
+        raw_text: raw_text.to_string(),
+        pendulum_blocks,
+        monster_blocks,
+        unclassified_warnings: Vec::new(),
+    };
+    annotate_document(&mut doc, index);
+    populate_visual_steps(&mut doc, index);
+    doc
+}
+
+/// Compiles a `CardData` entry using its `CardType` bitflags and optional `CardIndex`.
+pub fn compile_card(card: &CardData, index: Option<&CardIndex>) -> CardDocument {
+    compile_card_text(&card.desc, Some(card.card_type), index)
+}

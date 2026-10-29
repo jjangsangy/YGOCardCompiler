@@ -1,0 +1,63 @@
+name: Weekly Card & Art Ingestion Pipeline
+
+"on":
+  schedule:
+    - cron: "0 6 * * 1" # Every Monday at 06:00 UTC
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+jobs:
+  sync-and-deploy:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain & wasm32 target
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+
+      - name: Fetch latest ProjectIgnis BabelCDB strings.conf
+        run: |
+          mkdir -p data
+          curl -fsSL https://raw.githubusercontent.com/ProjectIgnis/BabelCDB/master/strings.conf -o data/strings.conf || true
+
+      - name: Run sync-assets CLI & Automated Parser Gate
+        run: |
+          if [ -f data/strings.conf ]; then
+            cargo run --release --bin sync-assets -- --output-dir web/public/data --strings-conf data/strings.conf
+          else
+            cargo run --release --bin sync-assets -- --output-dir web/public/data
+          fi
+
+      - name: Run Ruling & Oracle Test Gate
+        run: cargo test --workspace
+
+      - name: Build Rust WASM Module (ygo-psct-wasm)
+        run: |
+          cargo install wasm-bindgen-cli --version 0.2.129 --bin wasm-bindgen --locked
+          cargo build -p ygo-psct-wasm --target wasm32-unknown-unknown --release
+          wasm-bindgen --target web --out-dir web/src/pkg target/wasm32-unknown-unknown/release/ygo_psct_wasm.wasm
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@v2
+
+      - name: Build TypeScript + Vite Frontend with Bun
+        working-directory: web
+        run: |
+          bun install --frozen-lockfile
+          bun run build
+
+      - name: Upload GitHub Pages artifact
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: web/dist
+
+      - name: Deploy to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v4

@@ -1,0 +1,29 @@
+[package]
+name = "ygo-psct-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Pure-Rust Yu-Gi-Oh! PSCT compiler, NER disambiguator, requirement query engine, mechanic visualizer, and SVG card renderer"
+
+[dependencies]
+aho-corasick.workspace = true
+bincode.workspace = true
+bitflags.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true
+insta.workspace = true
+
+[[test]]
+name = "golden_rulings"
+path = "../../tests/golden_rulings.rs"
+
+[[test]]
+name = "oracle_corpus"
+path = "../../tests/oracle_corpus.rs"
+
+[[test]]
+name = "visual_similarity"
+path = "../../tests/visual_similarity.rs"

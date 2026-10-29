@@ -1,0 +1,27 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/ygo-psct-core",
+    "crates/ygo-psct-wasm",
+    "crates/sync-assets",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+
+[workspace.dependencies]
+aho-corasick = "1.1"
+bincode = "1.3"
+bitflags = { version = "2.6", features = ["serde"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+wasm-bindgen = "0.2"
+wasm-bindgen-futures = "0.4"
+js-sys = "0.3"
+web-sys = { version = "0.3", features = ["Window", "Document", "Element", "HtmlElement", "console"] }
+dioxus = { version = "0.7.10", default-features = false, features = ["macro", "html", "signals", "hooks", "mounted"] }
+dioxus-web = { version = "0.7.10", default-features = false, features = ["mounted"] }
+proptest = "1.5"
+insta = { version = "1.40", features = ["json", "yaml"] }

@@ -5,3 +5,28 @@
 .beads-credential-key
 .beads/proxieddb/
 *.gate.lock*
+
+# Rust / Cargo build artifacts
+/target/
+**/*.rs.bk
+
+# Generated binary packs and raw upstream CDBs (do not commit 200MB+ packs to main)
+/data/*.pack
+/data/*.bin
+/data/*.cdb
+/data/*.conf
+/data/art/
+/web/node_modules/
+/web/dist/
+/web/public/data/*.pack
+/web/public/data/*.bin
+/web/public/data/frames/
+
+# Never commit copyrighted card scan fixtures or test images
+/tests/fixtures/
+/tests/**/*.jpg
+/tests/**/*.jpeg
+/tests/**/*.png
+/tests/**/*.webp
+/tests/**/*.bmp
+/tests/**/*.gif

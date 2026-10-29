@@ -43,14 +43,15 @@ graph TD
         WASM_Build["ygo-psct-wasm"] --> GH_WASM["pkg/ygo_psct.wasm (~300 KB)"]
     end
 
-    subgraph Browser["Browser Client"]
-        GH_WASM --> Engine["Rust WASM Compiler & Query Engine"]
+    subgraph Browser["Browser Client (Dioxus 0.7 + dioxus-web VirtualDOM)"]
+        GH_WASM --> Engine["Dioxus Rust WASM App & 3-Pass Compiler"]
         GH_Index -->|Cached in IndexedDB| Engine
-        GH_Art -->|HTTP Range + Cache API| ArtLoader["Art Blob Loader"]
-        Engine --> SVGRenderer["SVG Card Renderer + foreignObject PSCT"]
+        GH_Art -->|HTTP 206 Range + Cache API| ArtLoader["Art Blob Loader (ygo-art-v1)"]
+        Engine --> SVGRenderer["CardSvgView RSX + <foreignObject> PsctBlocksView"]
         ArtLoader --> SVGRenderer
-        Engine --> Drawer["Matching Cards Requirement Drawer"]
-        Engine --> Board["2D SVG Duel Zone Visualizer"]
+        Engine --> Inspector["PsctInspectorView RSX (OCG ①②③ & Conjunction Matrix)"]
+        Engine --> Drawer["RequirementDrawerView RSX + CardQueryTreeView"]
+        Engine --> Board["DuelBoardView RSX (2D SVG Board & Live Zone Counters)"]
     end
 ```
 
@@ -63,7 +64,7 @@ YGOCardCompiler/
 ├── Cargo.toml
 ├── DESIGN.md
 ├── crates/
-│   ├── ygo-psct-core/         # Pure-Rust compiler, NER, query engine, visualizer, SVG renderer
+│   ├── ygo-psct-core/         # Pure-Rust compiler, NER, query engine, visualizer, SVG layout engine
 │   │   └── src/
 │   │       ├── lib.rs
 │   │       ├── types.rs       # CardData, CardType bitflags, Attribute, Race, LinkMarkers
@@ -73,13 +74,41 @@ YGOCardCompiler/
 │   │       ├── parser.rs      # PSCT Clause parser (: Condition, ; Cost, Conjunctions)
 │   │       ├── ner.rs         # Aho-Corasick + token lookahead entity disambiguator
 │   │       ├── query.rs       # CardQuery AST builder & evaluator ("mentions X", stats)
-│   │       ├── visualizer.rs  # Semantic frame extractor -> VisualStep transitions
-│   │       └── svg_card.rs    # Vector SVG card frame + <foreignObject> lore renderer
-│   ├── ygo-psct-wasm/         # wasm-bindgen bindings for the browser frontend
-│   │   └── src/lib.rs
+│   │       ├── visualizer.rs  # Semantic frame extractor -> VisualStep & PlaybackFrame
+│   │       ├── svg_card.rs    # CardSvgLayout geometry & Matrix Small-Caps model
+│   │       └── visual_audit.rs # RgbImage pixel buffer & 6-metric SSIM visual similarity auditor
+│   ├── ygo-psct-wasm/         # Declarative Dioxus (dioxus + dioxus-web) WASM Web Application
+│   │   └── src/
+│   │       ├── lib.rs         # mount_dioxus_app() entry point & WasmPsctEngine API
+│   │       ├── app.rs         # Root Dioxus App, Corpus Filter, Live PSCT Editor & Signals
+│   │       ├── bridge.rs      # wasm-bindgen async bridge to IndexedDB (cards-index.bin)
+│   │       ├── requirements.rs # ResolvedRequirementSet & CardSummary requirement builder
+│   │       └── components/
+│   │           ├── mod.rs
+│   │           ├── card_svg.rs           # CardSvgView RSX component (viewBox="0 0 813 1185")
+│   │           ├── card_tile.rs          # Shared CardTileView RSX component for corpus & requirement grids
+│   │           ├── psct_inspector.rs     # PsctInspectorView, PsctBlocksView, PsctLeavesView RSX
+│   │           ├── duel_board.rs         # DuelBoardView RSX (2D SVG board, scrubber & counters)
+│   │           └── requirement_drawer.rs # RequirementDrawerView & CardQueryTreeView RSX
 │   └── sync-assets/           # CLI tool for ingesting BabelCDB, packing art-{n}.pack, running oracle checks
-│       └── src/main.rs
-├── web/                       # Static web frontend (HTML/CSS/TS + Cache API Range loader + 2D Board)
+│       └── src/
+│           ├── main.rs        # CLI entry point & parser/art pack verification gate
+│           ├── cdb.rs         # SQLite BabelCDB loader & featured showcase ordering
+│           ├── pack.rs        # Incremental WebP chunk packer, content hash diffing & pre-release migration
+│           └── bin/
+│               └── extract_frames.rs # Extracts frame templates, orbs, brackets & icons to web/public/data/frames
+├── web/                       # Vite static bootstrap & HTTP 206 Range + IndexedDB storage bridge
+│   ├── index.html             # Mounts Dioxus VirtualDOM on <div id="app"></div>
+│   ├── styles.css             # Canonical application stylesheet
+│   ├── public/
+│   │   ├── sw.js              # Off-main-thread HTTP 206 Range coalescing Service Worker
+│   │   └── data/              # Single canonical asset directory (manifest.json, cards-index.bin, art-0.pack, frames/)
+│   └── src/
+│       ├── main.ts            # Minimal bootstrap calling initWasm() + mount_dioxus_app()
+│       ├── art-pointer.ts     # Shared manifest pointer & slice URL resolver
+│       ├── sw-client.ts       # Service Worker registration & telemetry client
+│       ├── index-idb-cache.ts # IndexedDB cards-index.bin persistence layer
+│       └── storage-cache.ts   # Window storage bridge assembler
 └── tests/
     ├── golden_rulings.rs      # Snapshot tests ("Judge's Hall of Shame" edge cases)
     └── oracle_corpus.rs       # Full-corpus lossless round-trip & CardScripts/OCG oracle validation
@@ -210,11 +239,18 @@ When a user clicks or hovers over a clause or effect on the card:
 
 ---
 
-## 7. Vector SVG Card Renderer (`svg_card.rs`)
+## 7. Declarative Dioxus RSX Component Architecture & Vector SVG Card Renderer (`svg_card.rs` & `ygo-psct-wasm`)
 
-Instead of shipping static raster scans with baked-in, unformatted text, `svg_card.rs` renders a high-precision SVG card (`viewBox="0 0 813 1185"`):
+Instead of shipping static raster scans or imperative `innerHTML` string concatenation, the frontend is implemented as a declarative **Dioxus** (`dioxus` + `dioxus-web`) Rust WebAssembly application mounted on `#app`. `svg_card.rs` computes a strongly-typed `CardSvgLayout` model consumed directly by `CardSvgView` (`viewBox="0 0 813 1185"`):
 
-1. **Dynamic SVG Frame Geometry & Palettes (Driven by `card.type` Bitflags)**:
+1. **Reactive Dioxus Signals (`app.rs`)**:
+   - `card_index: Signal<Rc<CardIndex>>`: In-memory card & archetype index upgraded asynchronously from `IndexedDB` (`/data/cards-index.bin`).
+   - `editor_card: Signal<CardData>`: Live-editable card metadata (Name, Frame Type, Attribute, Race, Level/Rank/Link Rating, ATK/DEF, Pendulum Scales, Link Markers, Raw PSCT Textarea) recompiled on every edit.
+   - `active_step_idx: Signal<Option<usize>>` & `active_step_range: Signal<(usize, usize)>`: Synchronizes clause highlighting between `CardSvgView`, `PsctInspectorView`, and `DuelBoardView`.
+   - `active_conjunction: Signal<Option<ConjunctionKind>>`: Synchronizes PSCT conjunction badges with the Conjunction Ruling Reference matrix.
+   - `active_query: Signal<Option<ActiveRequirementQuery>>`: Synchronizes clicked entity spans (`EntitySpan::Card`, `EntitySpan::Archetype`, `EntitySpan::Requirement`) and visual step filters with `RequirementDrawerView`.
+   - `art_urls: Signal<HashMap<u32, String>>`: Stores `blob:` object URLs streamed via HTTP `206 Partial Content` `Range: bytes=offset..end` from `/data/art-{n}.pack` and cached in `CacheStorage` (`ygo-art-v1`).
+2. **Dynamic SVG Frame Geometry & Palettes (`CardSvgView`)**:
    - **Normal Monster**: Classic parchment yellow (`#D5B56E`).
    - **Effect Monster**: Effect orange (`#C87543`).
    - **Ritual Monster**: Ritual sky-blue (`#5B84B8`).
@@ -222,13 +258,16 @@ Instead of shipping static raster scans with baked-in, unformatted text, `svg_ca
    - **Synchro Monster**: Synchro platinum-white (`#E6E8EB`).
    - **Xyz Monster**: Deep space black (`#1C1E24`) with left-aligned Rank stars (`#F4C430`).
    - **Pendulum Monster**: Top half matches base monster type; bottom half blends into Pendulum teal-green (`#2E8B78`), widening the artwork viewport (`x: 55, y: 210, w: 703, h: 525`), adding Left/Right Pendulum Scale diamonds, and rendering a dedicated Pendulum `<foreignObject>` box above the Monster lore box.
-   - **Link Monster**: Cyber dark-blue (`#1E4C8A`) with 8 directional Link Arrow SVG polygons toggled directly by the `card.def` Link Marker bitmask (`LINK_MARKER_BOTTOM_LEFT` through `LINK_MARKER_TOP_RIGHT`), and `LINK-N` rendered in place of `DEF`.
+   - **Link Monster**: Cyber dark-blue (`#1E4C8A`) with 8 interactive directional Link Arrow SVG `<polygon>` elements toggled directly by the `card.def` Link Marker bitmask (`LINK_MARKER_BOTTOM_LEFT` through `LINK_MARKER_TOP_RIGHT`), and `LINK-N` rendered in place of `DEF`.
    - **Spell Card**: Spell teal (`#1D8274`) with Property emblem (`Normal`, `Quick-Play ⚡`, `Continuous ∞`, `Equip +`, `Field ✦`, `Ritual 🔥`).
    - **Trap Card**: Trap magenta (`#9E336E`) with Property emblem (`Normal`, `Continuous ∞`, `Counter ↩`).
-2. **`<foreignObject>` Interactive PSCT Lore Box**:
-   - Embeds semantic HTML/CSS inside the card's text box (`x: 62, y: 885, w: 689, h: 215`).
+3. **`<foreignObject>` Interactive PSCT Lore Box & `PsctInspectorView`**:
+   - Both `CardSvgView` and `PsctInspectorView` render `PsctBlocksView`, `PsctSentenceView`, and `PsctLeavesView` via Dioxus `rsx!`.
    - Renders hanging indents for `①`, `②`, `③` and modal `●` bullets.
-   - Renders color-coded spans for Condition (`:`), Cost (`;`), Conjunctions, and interactive entity chips (`"Dark Magician"`, `"Dark Magician" monster`).
+   - Renders reactive Dioxus spans for Condition (`:`), Cost/Target (`;`), Conjunctions, and interactive entity chips (`"Dark Magician"`, `"Dark Magician" monster`, Tokens, Counters).
+4. **2D SVG Duel Board (`DuelBoardView`) & Requirement Drawer (`RequirementDrawerView`)**:
+   - `DuelBoardView` renders the 9 duel zones with live reactive card counters, animated quadratic Bezier `<path>` movement arcs (`<animateMotion>`), and step scrubber controls (`◀ Prev`, `▶ Animate Steps / ⏸ Pause`, `Next ▶`, and conjunction-grouped frame pills).
+   - `RequirementDrawerView` evaluates `CardQuery` directly against `CardIndex` in Rust/WASM, renders the recursive `CardQueryTreeView` AST, explains *The Eye of Timaeus* ruling, and displays matching cards with byte-range WebP artwork thumbnails.
 
 ---
 

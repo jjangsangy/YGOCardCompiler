@@ -1,0 +1,17 @@
+[package]
+name = "sync-assets"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "CLI tool for ingesting BabelCDB/strings.conf, packing WebP art chunks, and running oracle validation"
+default-run = "sync-assets"
+
+[[bin]]
+name = "sync-assets"
+path = "src/main.rs"
+
+[dependencies]
+ygo-psct-core = { path = "../ygo-psct-core" }
+bincode.workspace = true
+serde.workspace = true
+serde_json.workspace = true

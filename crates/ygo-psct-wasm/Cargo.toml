@@ -1,0 +1,20 @@
+[package]
+name = "ygo-psct-wasm"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "WebAssembly bindings for YGOCardCompiler"
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+ygo-psct-core = { path = "../ygo-psct-core" }
+serde.workspace = true
+serde_json.workspace = true
+wasm-bindgen.workspace = true
+wasm-bindgen-futures.workspace = true
+js-sys.workspace = true
+web-sys.workspace = true
+dioxus.workspace = true
+dioxus-web.workspace = true

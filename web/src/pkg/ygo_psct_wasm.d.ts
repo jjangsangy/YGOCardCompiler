@@ -35,7 +35,7 @@ export class WasmPsctEngine {
      */
     query_mentions_card_json(card_id: number): string;
     /**
-     * Searches cards by substring in name or text and returns a JSON array of `CardSummary`
+     * Searches cards by fuzzy card-name matching and returns a ranked JSON array of `CardSummary`
      * capped to `MAX_PAGE_DOWNLOAD_CARDS` (256) per page.
      */
     search_cards_json(query: string, limit: number): string;

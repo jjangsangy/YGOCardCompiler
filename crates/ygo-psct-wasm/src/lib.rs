@@ -71,27 +71,16 @@ impl WasmPsctEngine {
         self.index.cards().len()
     }
 
-    /// Searches cards by substring in name or text and returns a JSON array of `CardSummary`
+    /// Searches cards by fuzzy card-name matching and returns a ranked JSON array of `CardSummary`
     /// capped to `MAX_PAGE_DOWNLOAD_CARDS` (256) per page.
     pub fn search_cards_json(&self, query: &str, limit: usize) -> String {
-        let q = query.trim().to_ascii_lowercase();
         let max = if limit == 0 {
             MAX_PAGE_DOWNLOAD_CARDS
         } else {
             limit.min(MAX_PAGE_DOWNLOAD_CARDS)
         };
-        let results: Vec<CardSummary> = self
-            .index
-            .cards()
-            .iter()
-            .filter(|c| {
-                q.is_empty()
-                    || c.name.to_ascii_lowercase().contains(&q)
-                    || c.desc.to_ascii_lowercase().contains(&q)
-            })
-            .take(max)
-            .map(CardSummary::from)
-            .collect();
+        let (_, matched) = self.index.search_cards_by_name(query, None, max);
+        let results: Vec<CardSummary> = matched.into_iter().map(CardSummary::from).collect();
         serde_json::to_string(&results).unwrap_or_else(|_| "[]".to_string())
     }
 
@@ -365,5 +354,14 @@ mod tests {
 
         let page_slice = ygo_psct_core::rate_limiter::paginate_items(&dm_req.cards, 0, 500);
         assert!(page_slice.items.len() <= MAX_PAGE_DOWNLOAD_CARDS);
+
+        // 6. Fuzzy name-only search in WasmPsctEngine::search_cards_json
+        let engine = WasmPsctEngine::new();
+        let sp_json = engine.search_cards_json("sp little knight", 5);
+        assert!(sp_json.contains("S:P Little Knight"));
+        let baronne_json = engine.search_cards_json("barone de fluer", 5);
+        assert!(baronne_json.contains("Baronne de Fleur"));
+        let desc_only_json = engine.search_cards_json("excavate", 10);
+        assert!(!desc_only_json.contains("Pot of Prosperity"));
     }
 }

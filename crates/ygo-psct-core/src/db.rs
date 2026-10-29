@@ -1,3 +1,4 @@
+use crate::fuzzy::{PreparedQuery, SearchEntry};
 use crate::ner::{annotate_document, GazetteerEntry, NerEngine};
 use crate::query::CardQuery;
 use crate::splitter::split_card_text;
@@ -34,6 +35,7 @@ pub struct CardIndex {
     archetype_by_name: HashMap<String, u16>,
     /// `mentioned_card_id` -> set of `source_card_id`s whose parsed AST contains `EntitySpan::Card { id: mentioned_card_id }`.
     mentions_index: HashMap<u32, HashSet<u32>>,
+    fuzzy_entries: Vec<SearchEntry>,
     ner: NerEngine,
 }
 
@@ -70,10 +72,12 @@ impl CardIndex {
             name_to_id,
             archetype_by_name,
             mentions_index: HashMap::new(),
+            fuzzy_entries: Vec::new(),
             ner,
         };
 
         index.rebuild_mentions_index();
+        index.build_fuzzy_entries();
         index
     }
 
@@ -112,11 +116,13 @@ impl CardIndex {
             name_to_id,
             archetype_by_name,
             mentions_index,
+            fuzzy_entries: Vec::new(),
             ner,
         };
         if idx.mentions_index.is_empty() && !idx.cards.is_empty() {
             idx.rebuild_mentions_index();
         }
+        idx.build_fuzzy_entries();
         idx
     }
 
@@ -184,6 +190,93 @@ impl CardIndex {
             }
         }
         self.mentions_index = mentions_map;
+    }
+
+    fn build_fuzzy_entries(&mut self) {
+        self.fuzzy_entries = self
+            .cards
+            .iter()
+            .map(|card| {
+                let mentions_count = self
+                    .mentions_index
+                    .get(&card.id)
+                    .map(|s| s.len())
+                    .unwrap_or(0);
+                SearchEntry::new(&card.name, mentions_count)
+            })
+            .collect();
+    }
+
+    /// Searches non-Token cards by name (with optional archetype filter), returning `(total_matches, top_limit_matches)`.
+    pub fn search_cards_by_name(
+        &self,
+        query: &str,
+        archetype: Option<&str>,
+        limit: usize,
+    ) -> (usize, Vec<&CardData>) {
+        let arch_filter = archetype
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|arch| {
+                let setcode = self.lookup_archetype_setcode(arch);
+                let arch_lower = arch.to_ascii_lowercase();
+                (setcode, arch_lower)
+            });
+
+        self.search_cards_by_name_with_filter(query, limit, |c| {
+            if let Some((setcode, ref arch_lower)) = arch_filter {
+                if let Some(code) = setcode {
+                    if code != 0 && c.has_setcode(code) {
+                        return true;
+                    }
+                }
+                c.name.to_ascii_lowercase().contains(arch_lower)
+            } else {
+                true
+            }
+        })
+    }
+
+    /// Searches non-Token cards matching `filter` by fuzzy name scoring, returning `(total_matches, top_limit_matches)`.
+    pub fn search_cards_by_name_with_filter<F>(
+        &self,
+        query: &str,
+        limit: usize,
+        filter: F,
+    ) -> (usize, Vec<&CardData>)
+    where
+        F: Fn(&CardData) -> bool,
+    {
+        if query.trim().is_empty() {
+            let mut total = 0usize;
+            let mut top = Vec::with_capacity(limit.min(self.cards.len()));
+            for card in &self.cards {
+                if card.card_type.contains(CardType::TOKEN) || !filter(card) {
+                    continue;
+                }
+                total += 1;
+                if top.len() < limit {
+                    top.push(card);
+                }
+            }
+            return (total, top);
+        }
+
+        let prepared = PreparedQuery::new(query);
+        let mut scored: Vec<(i32, &CardData)> = Vec::new();
+        for (card, entry) in self.cards.iter().zip(self.fuzzy_entries.iter()) {
+            if card.card_type.contains(CardType::TOKEN) || !filter(card) {
+                continue;
+            }
+            if let Some(s) = entry.score(&prepared) {
+                scored.push((s, card));
+            }
+        }
+
+        let total = scored.len();
+        scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.name.cmp(&b.1.name)));
+        let top = scored.into_iter().take(limit).map(|(_, c)| c).collect();
+        (total, top)
     }
 
     #[inline]

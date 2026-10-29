@@ -1,10 +1,11 @@
 use crate::components::card_tile::{CardTileVariant, CardTileView};
-use crate::components::{format_card_subtitle, ActiveRequirementQuery};
+use crate::components::ActiveRequirementQuery;
 use crate::{CardSummary, ResolvedRequirementSet};
 use dioxus::prelude::*;
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 use ygo_psct_core::db::CardIndex;
+use ygo_psct_core::fuzzy::{score_name, PreparedQuery};
 use ygo_psct_core::query::{CardCategoryFilter, CardQuery, CmpOp};
 use ygo_psct_core::rate_limiter::{
     compute_section_page_size, paginate_items, MAX_DRAWER_TOTAL_CARDS,
@@ -76,34 +77,18 @@ fn friendly_ruling_tip(query: &CardQuery, raw_note: &str) -> Option<String> {
     }
 }
 
-/// Filters a list of `CardSummary` items by a case-insensitive local search query across name, subtitle, and passcode.
+/// Filters and ranks a list of `CardSummary` items by fuzzy card-name matching.
 pub fn filter_similar_cards(cards: &[CardSummary], raw_query: &str) -> Vec<CardSummary> {
-    let q = raw_query.trim().to_ascii_lowercase();
-    if q.is_empty() {
+    if raw_query.trim().is_empty() {
         return cards.to_vec();
     }
-    cards
+    let prepared = PreparedQuery::new(raw_query);
+    let mut scored: Vec<(i32, &CardSummary)> = cards
         .iter()
-        .filter(|c| {
-            if c.name.to_ascii_lowercase().contains(&q) {
-                return true;
-            }
-            if c.id.to_string().contains(&q) {
-                return true;
-            }
-            let sub = format_card_subtitle(
-                c.card_type_bits,
-                c.attribute_bits,
-                c.race_bits,
-                c.level as u32,
-                c.atk,
-                c.def,
-            )
-            .to_ascii_lowercase();
-            sub.contains(&q)
-        })
-        .cloned()
-        .collect()
+        .filter_map(|c| score_name(&c.name, &prepared).map(|s| (s, c)))
+        .collect();
+    scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.name.cmp(&b.1.name)));
+    scored.into_iter().map(|(_, c)| c.clone()).collect()
 }
 
 #[component]
@@ -415,7 +400,7 @@ pub fn RequirementDrawerView(
                                                 r#type: "search",
                                                 class: "similar-search-input",
                                                 "data-similar-search": "{set_idx}",
-                                                placeholder: "Filter {friendly_title} by name, type, or ID...",
+                                                placeholder: "Filter {friendly_title} by name...",
                                                 value: "{search_val}",
                                                 oninput: move |evt| {
                                                     let val = evt.value();
@@ -504,5 +489,54 @@ pub fn RequirementDrawerView(
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ygo_psct_core::db::CardIndex;
+
+    #[test]
+    fn filter_similar_cards_fuzzy_matches_and_ranks_by_name_only() {
+        let index = CardIndex::builtin_demo_index();
+        let summaries: Vec<CardSummary> = index.cards().iter().map(CardSummary::from).collect();
+
+        // Empty query preserves original slice
+        let all = filter_similar_cards(&summaries, "   ");
+        assert_eq!(all.len(), summaries.len());
+
+        // Exact & ambiguous base ranking ("dark magician" ranks "Dark Magician" #1 ahead of "Dark Magician Girl")
+        let dm = filter_similar_cards(&summaries, "dark magician");
+        assert!(!dm.is_empty());
+        assert_eq!(dm[0].name, "Dark Magician");
+
+        // Missing punctuation ("sp little knight" -> "S:P Little Knight", "aa zeus" -> "Divine Arsenal AA-ZEUS - Sky Thunder", "magicians rod" -> "Magician's Rod")
+        let sp = filter_similar_cards(&summaries, "sp little knight");
+        assert_eq!(sp[0].name, "S:P Little Knight");
+
+        let zeus = filter_similar_cards(&summaries, "aa zeus");
+        assert_eq!(zeus[0].name, "Divine Arsenal AA-ZEUS - Sky Thunder");
+
+        let rod = filter_similar_cards(&summaries, "magicians rod");
+        assert_eq!(rod[0].name, "Magician's Rod");
+
+        let souls = filter_similar_cards(&summaries, "magician's souls");
+        assert_eq!(souls[0].name, "Magicians' Souls");
+
+        // Typo tolerance & transposition ("barone de fluer" -> "Baronne de Fleur", "solem judgement" -> "Solemn Judgment")
+        let baronne = filter_similar_cards(&summaries, "barone de fluer");
+        assert_eq!(baronne[0].name, "Baronne de Fleur");
+
+        let solemn = filter_similar_cards(&summaries, "solem judgement");
+        assert_eq!(solemn[0].name, "Solemn Judgment");
+
+        // Initialism ("dmg" -> "Dark Magician Girl")
+        let dmg = filter_similar_cards(&summaries, "dmg");
+        assert_eq!(dmg[0].name, "Dark Magician Girl");
+
+        // Description-only words ("excavate") must NOT match
+        let desc_only = filter_similar_cards(&summaries, "excavate");
+        assert!(desc_only.is_empty());
     }
 }

@@ -320,45 +320,11 @@ pub fn App() -> Element {
     // Memoize card search & category filtering so it only runs when search_query, category_filter, or card_index changes
     let filtered_state = use_memo(move || {
         let idx = card_index();
-        let q_lower = search_query().trim().to_ascii_lowercase();
+        let q = search_query();
         let cat = category_filter();
-        let mut total_count = 0usize;
-        let cards: Vec<CardSummary> = if q_lower.is_empty() {
-            let iter = idx
-                .cards()
-                .iter()
-                .filter(|c| cat.matches(c.card_type.bits()));
-            let mut top = Vec::with_capacity(1200);
-            for c in iter {
-                total_count += 1;
-                if top.len() < 1200 {
-                    top.push(CardSummary::from(c));
-                }
-            }
-            top
-        } else {
-            let mut name_hits = Vec::new();
-            let mut desc_hits = Vec::new();
-            for c in idx.cards() {
-                if !cat.matches(c.card_type.bits()) {
-                    continue;
-                }
-                if c.name.to_ascii_lowercase().contains(&q_lower) {
-                    total_count += 1;
-                    if name_hits.len() < 1200 {
-                        name_hits.push(CardSummary::from(c));
-                    }
-                } else if c.desc.to_ascii_lowercase().contains(&q_lower) {
-                    total_count += 1;
-                    if name_hits.len() + desc_hits.len() < 1200 {
-                        desc_hits.push(CardSummary::from(c));
-                    }
-                }
-            }
-            name_hits.extend(desc_hits);
-            name_hits.truncate(1200);
-            name_hits
-        };
+        let (total_count, matched) =
+            idx.search_cards_by_name_with_filter(&q, 1200, |c| cat.matches(c.card_type.bits()));
+        let cards: Vec<CardSummary> = matched.into_iter().map(CardSummary::from).collect();
         (cards, total_count)
     });
     let (all_filtered_cards, total_filtered_count) = filtered_state();
@@ -445,7 +411,7 @@ pub fn App() -> Element {
                         input {
                             r#type: "search",
                             id: "card-search-input",
-                            placeholder: "Search {idx_rc.cards().len()} cards by name or effect text (click to open Card Explorer)...",
+                            placeholder: "Search {idx_rc.cards().len()} cards by name (click to open Card Explorer)...",
                             autocomplete: "off",
                             value: "{search_query}",
                             onfocus: move |_| search_overlay_open.set(true),
@@ -560,7 +526,7 @@ pub fn App() -> Element {
                                 r#type: "search",
                                 id: "overlay-search-input",
                                 class: "similar-search-input",
-                                placeholder: "Filter cards by name or effect text...",
+                                placeholder: "Filter cards by name...",
                                 value: "{search_query}",
                                 oninput: move |evt| {
                                     search_query.set(evt.value());

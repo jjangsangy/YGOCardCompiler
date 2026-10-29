@@ -1,4 +1,5 @@
 pub mod db;
+pub mod fuzzy;
 pub mod lexer;
 pub mod ner;
 pub mod parser;

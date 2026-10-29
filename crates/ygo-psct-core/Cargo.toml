@@ -9,6 +9,7 @@ description = "Pure-Rust Yu-Gi-Oh! PSCT compiler, NER disambiguator, requirement
 aho-corasick.workspace = true
 bincode.workspace = true
 bitflags.workspace = true
+rapidfuzz.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 

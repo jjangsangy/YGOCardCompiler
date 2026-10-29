@@ -915,40 +915,39 @@ pub fn monster_lore_char_len(desc: &str) -> usize {
     desc.trim().len()
 }
 
-/// Computes dynamic typography sizing for the `709x228` SVG lore box.
+/// Computes dynamic typography sizing for the `709x228` SVG lore box (`813x1185` viewBox).
+/// Returns `(font_size_px, line_height)` calibrated so rendered card text is clearly readable
+/// on screen (`~12px–15px` effective screen CSS px at ~0.455x SVG scale), while long card text
+/// maintains a readable minimum font size (`>= 26.5px` SVG units) and scrolls vertically inside `.ygo-lore-box`.
 pub fn compute_lore_typography(char_len: usize, is_monster: bool) -> (f32, f32) {
     if !is_monster {
-        return if char_len <= 160 {
-            (24.5, 1.22)
+        return if char_len <= 120 {
+            (32.0, 1.26)
+        } else if char_len <= 200 {
+            (30.5, 1.25)
         } else if char_len <= 280 {
-            (23.5, 1.20)
-        } else if char_len <= 415 {
-            (22.6, 1.19)
-        } else if char_len <= 490 {
-            (21.4, 1.16)
-        } else if char_len <= 580 {
-            (19.2, 1.13)
-        } else if char_len <= 700 {
-            (17.4, 1.11)
+            (29.0, 1.24)
+        } else if char_len <= 380 {
+            (28.0, 1.23)
+        } else if char_len <= 500 {
+            (27.0, 1.22)
         } else {
-            (15.8, 1.09)
+            (26.5, 1.22)
         };
     }
 
-    if char_len <= 90 {
-        (23.5, 1.20)
-    } else if char_len <= 185 {
-        (21.6, 1.17)
-    } else if char_len <= 265 {
-        (19.6, 1.14)
-    } else if char_len <= 355 {
-        (17.8, 1.12)
-    } else if char_len <= 460 {
-        (16.0, 1.10)
-    } else if char_len <= 580 {
-        (14.4, 1.08)
+    if char_len <= 75 {
+        (32.5, 1.26)
+    } else if char_len <= 160 {
+        (30.0, 1.24)
+    } else if char_len <= 220 {
+        (28.5, 1.23)
+    } else if char_len <= 300 {
+        (27.5, 1.22)
+    } else if char_len <= 420 {
+        (27.0, 1.22)
     } else {
-        (13.2, 1.06)
+        (26.5, 1.22)
     }
 }
 
@@ -1057,5 +1056,57 @@ pub fn ocg_circled_number(index: u8) -> &'static str {
         9 => "⑨",
         10 => "⑩",
         _ => "●",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::db::CardIndex;
+
+    #[test]
+    fn lore_typography_maintains_screen_readable_font_sizes_across_all_lengths() {
+        // Short Normal Monster flavor text (e.g. Dark Magician, 51 chars)
+        let (dm_px, dm_lh) = compute_lore_typography(51, true);
+        assert!(
+            dm_px >= 32.0,
+            "Expected >= 32px for short monster flavor text, got {dm_px}"
+        );
+        assert!(dm_lh >= 1.24);
+
+        // Medium Normal Monster flavor text (e.g. Blue-Eyes White Dragon, 150 chars)
+        let (bewd_px, bewd_lh) = compute_lore_typography(150, true);
+        assert!(
+            bewd_px >= 29.5,
+            "Expected >= 29.5px for medium monster flavor text, got {bewd_px}"
+        );
+        assert!(bewd_lh >= 1.22);
+
+        // Long Effect Monster text (e.g. Relinquished / Nirvana High Paladin / Dragoon, 450+ chars)
+        let (long_px, long_lh) = compute_lore_typography(550, true);
+        assert!(
+            long_px >= 26.5,
+            "Expected >= 26.5px minimum SVG font size for long monster text so it remains readable and scrolls, got {long_px}"
+        );
+        assert!(long_lh >= 1.20);
+
+        // Spells and Traps
+        let (short_spell_px, _) = compute_lore_typography(100, false);
+        let (long_spell_px, _) = compute_lore_typography(620, false);
+        assert!(short_spell_px >= 31.0);
+        assert!(long_spell_px >= 26.5);
+
+        // Verify across builtin demo index
+        let index = CardIndex::builtin_demo_index();
+        for card in index.cards() {
+            let layout = compute_card_svg_layout(card);
+            assert!(
+                layout.lore_box.font_size_px >= 26.5,
+                "Card {} (#{}) lore_box.font_size_px too small: {}",
+                card.name,
+                card.id,
+                layout.lore_box.font_size_px
+            );
+        }
     }
 }

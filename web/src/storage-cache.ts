@@ -54,12 +54,71 @@ export interface ArtRangeTelemetry {
 
 const globalRateLimiter = new YgoProDeckRateLimiter();
 let observerInstalled = false;
+let wheelHandlerInstalled = false;
+
+function installLoreBoxWheelHandler(): void {
+  if (wheelHandlerInstalled || typeof document === "undefined") {
+    return;
+  }
+  wheelHandlerInstalled = true;
+
+  document.addEventListener(
+    "wheel",
+    (evt: WheelEvent) => {
+      const target = evt.target;
+      if (!(target instanceof Element)) {
+        return;
+      }
+      const loreBox = target.closest(".ygo-lore-box") as HTMLElement | null;
+      if (!loreBox) {
+        return;
+      }
+      const maxScroll = loreBox.scrollHeight - loreBox.clientHeight;
+      if (maxScroll <= 0) {
+        return;
+      }
+      let dy = evt.deltaY;
+      if (evt.deltaMode === 1) {
+        dy *= 24;
+      } else if (evt.deltaMode === 2) {
+        dy *= loreBox.clientHeight;
+      }
+      if (dy === 0) {
+        return;
+      }
+      const atTop = loreBox.scrollTop <= 0 && dy < 0;
+      const atBottom = loreBox.scrollTop >= maxScroll - 0.5 && dy > 0;
+      if (!atTop && !atBottom) {
+        if (evt.cancelable) {
+          evt.preventDefault();
+        }
+        evt.stopPropagation();
+        loreBox.scrollTop = Math.max(
+          0,
+          Math.min(maxScroll, loreBox.scrollTop + dy),
+        );
+      }
+    },
+    { passive: false, capture: true },
+  );
+}
 
 function installArtworkDomObserver(): void {
   if (observerInstalled || typeof document === "undefined") {
     return;
   }
   observerInstalled = true;
+
+  const resetLoreBoxScroll = (root: ParentNode | Element) => {
+    if (root instanceof HTMLElement && root.classList.contains("ygo-lore-box")) {
+      root.scrollTop = 0;
+    }
+    root.querySelectorAll(".ygo-lore-box").forEach((box) => {
+      if (box instanceof HTMLElement) {
+        box.scrollTop = 0;
+      }
+    });
+  };
 
   const scanNode = (node: Node) => {
     if (node instanceof Element) {
@@ -70,6 +129,7 @@ function installArtworkDomObserver(): void {
         '[data-artwork-url]:not([data-artwork-url=""])',
       );
       children.forEach((child) => globalRateLimiter.scheduleElement(child));
+      resetLoreBoxScroll(node);
     }
   };
 
@@ -81,6 +141,12 @@ function installArtworkDomObserver(): void {
         m.target instanceof Element
       ) {
         globalRateLimiter.scheduleElement(m.target);
+      } else if (
+        m.type === "attributes" &&
+        m.attributeName === "data-card-id" &&
+        m.target instanceof Element
+      ) {
+        resetLoreBoxScroll(document);
       } else if (m.type === "childList") {
         m.addedNodes.forEach(scanNode);
       }
@@ -94,7 +160,7 @@ function installArtworkDomObserver(): void {
       childList: true,
       subtree: true,
       attributes: true,
-      attributeFilter: ["data-artwork-url"],
+      attributeFilter: ["data-artwork-url", "data-card-id"],
     });
     globalRateLimiter.scanRoot(document);
   };
@@ -177,6 +243,7 @@ declare global {
 
 export function registerYgoStorageBridge(): void {
   installArtworkDomObserver();
+  installLoreBoxWheelHandler();
   window.__YGO_STORAGE__ = {
     loadIndexBinWithCache,
     loadCardArtRange,

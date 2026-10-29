@@ -5,8 +5,9 @@ use ygo_psct_core::svg_card::compute_card_svg_layout;
 use ygo_psct_core::types::{Block, CardData, CardDocument, ConjunctionKind, LinkMarkers};
 use ygo_psct_core::visualizer::VisualStep;
 
-/// Computes `(font_size_px, line_height)` so all rendered PSCT/flavor blocks fit inside
-/// `box_w × box_h` with `scrollHeight <= clientHeight` and zero vertical clipping.
+/// Computes `(font_size_px, line_height)` so short and medium PSCT/flavor blocks fit cleanly
+/// inside `box_w × box_h` without clipping, while dense multi-effect cards clamp to a readable
+/// floor (`min_px`) and scroll vertically via `.ygo-lore-box` (`overflow-y: auto`).
 fn fit_lore_box_typography(
     blocks: &[Block],
     raw_text: &str,
@@ -15,24 +16,22 @@ fn fit_lore_box_typography(
     initial_px: f32,
     min_px: f32,
 ) -> (f32, f32) {
-    let usable_w = (box_w - 12.0).max(120.0);
-    let usable_h = (box_h - 6.0).max(40.0);
-    let mut px = initial_px;
+    let usable_w = (box_w - 11.0).max(120.0);
+    let usable_h = (box_h - 8.0).max(40.0);
+    let mut px = initial_px.max(min_px);
 
     loop {
-        let lh = if px <= 11.5 {
-            1.05
-        } else if px <= 13.0 {
-            1.08
-        } else if px <= 15.0 {
-            1.12
-        } else if px <= 17.5 {
-            1.16
+        let lh = if px >= 31.0 {
+            1.26
+        } else if px >= 28.5 {
+            1.24
+        } else if px >= 26.0 {
+            1.22
         } else {
             1.20
         };
-        // Account for average glyph width + word-wrap slack at end of lines
-        let chars_per_line = (usable_w / (px * 0.56)).floor().max(18.0);
+        // Proportional book-serif glyph advance (`MatrixBook` / `ITCStoneSerifMediumItalic`)
+        let chars_per_line = (usable_w / (px * 0.45)).floor().max(20.0);
         let mut total_lines = 0.0f32;
         let mut total_margins = 0.0f32;
 
@@ -62,7 +61,7 @@ fn fit_lore_box_typography(
         if est_h <= usable_h || px <= min_px {
             return (px, lh);
         }
-        px = (px - 0.3).max(min_px);
+        px = (px - 0.5).max(min_px);
     }
 }
 
@@ -106,34 +105,40 @@ pub fn CardSvgView(
         "#140E12"
     };
 
-    // Lore box foreignObject coordinates (matching yugilife Series-10 template.json)
+    // Lore box foreignObject coordinates (matching yugilife Series-10 template.json,
+    // with clean vertical margins below [Race/Type] header at y=913 and above ATK/DEF line at y=1078)
     let lore_fo_y = if layout.monster_type_line.is_some() {
-        919
+        920
     } else {
-        892
+        893
     };
     let lore_fo_h = if layout.footer_stat_line.is_some() {
-        153
+        150
     } else if layout.monster_type_line.is_some() {
-        190
+        188
     } else {
-        218
+        216
     };
     let lore_div_cls = if style.is_normal_monster {
         "ygo-lore-box ygo-normal-flavor-lore"
     } else {
         "ygo-lore-box"
     };
-    // Formatted multi-block legibility scaling inside the 689px lore box viewport,
-    // accounting for both character count (`lb.font_size_px`), word-wrap slack, and discrete block count.
-    let initial_lore_px = (lb.font_size_px * 0.84).clamp(10.0, 20.0);
+    // Screen-readable multi-block typography inside the 689px SVG lore box viewport:
+    // short/medium texts fit at 28px–32.5px (~12.7px–14.8px on screen), while dense effects
+    // clamp at a 26.5px floor (~12.1px on screen) and scroll smoothly via `overflow-y: auto`.
+    let initial_lore_px = if style.is_normal_monster {
+        lb.font_size_px.clamp(28.0, 32.5)
+    } else {
+        lb.font_size_px.clamp(26.5, 32.0)
+    };
     let (formatted_px, formatted_lh) = fit_lore_box_typography(
         &document.monster_blocks,
         &document.raw_text,
         689.0,
         lore_fo_h as f32,
         initial_lore_px,
-        9.5,
+        26.5,
     );
     let lore_inline_style = format!(
         "font-size: {:.1}px; line-height: {:.2};",
@@ -143,9 +148,9 @@ pub fn CardSvgView(
         &document.pendulum_blocks,
         &document.raw_text,
         561.0,
-        118.0,
-        15.2,
-        9.2,
+        114.0,
+        26.5,
+        24.5,
     );
     let pend_inline_style = format!("font-size: {:.1}px; line-height: {:.2};", pend_px, pend_lh);
     let art_preserve_aspect_ratio = if style.is_pendulum {
@@ -409,22 +414,26 @@ pub fn CardSvgView(
                 }
                 foreignObject {
                     x: "126",
-                    y: "746",
+                    y: "748",
                     width: "561",
-                    height: "118",
-                    div {
-                        class: "ygo-lore-box ygo-pendulum-lore",
-                        style: "{pend_inline_style}",
-                        PsctBlocksView {
-                            raw_text: document.raw_text.clone(),
-                            blocks: pend_indexed,
-                            visual_steps: visual_steps.clone(),
-                            show_clause_badges: false,
-                            active_step_idx,
-                            active_step_range,
-                            active_conjunction,
-                            active_query,
-                            is_playing,
+                    height: "114",
+                    for card_id in [card.id] {
+                        div {
+                            key: "pend-lore-box-{card_id}",
+                            "data-card-id": "{card_id}",
+                            class: "ygo-lore-box ygo-pendulum-lore",
+                            style: "{pend_inline_style}",
+                            PsctBlocksView {
+                                raw_text: document.raw_text.clone(),
+                                blocks: pend_indexed.clone(),
+                                visual_steps: visual_steps.clone(),
+                                show_clause_badges: false,
+                                active_step_idx,
+                                active_step_range,
+                                active_conjunction,
+                                active_query,
+                                is_playing,
+                            }
                         }
                     }
                 }
@@ -450,19 +459,23 @@ pub fn CardSvgView(
                 y: "{lore_fo_y}",
                 width: "689",
                 height: "{lore_fo_h}",
-                div {
-                    class: "{lore_div_cls}",
-                    style: "{lore_inline_style}",
-                    PsctBlocksView {
-                        raw_text: document.raw_text.clone(),
-                        blocks: monster_indexed,
-                        visual_steps: visual_steps.clone(),
-                        show_clause_badges: false,
-                        active_step_idx,
-                        active_step_range,
-                        active_conjunction,
-                        active_query,
-                        is_playing,
+                for card_id in [card.id] {
+                    div {
+                        key: "lore-box-{card_id}",
+                        "data-card-id": "{card_id}",
+                        class: "{lore_div_cls}",
+                        style: "{lore_inline_style}",
+                        PsctBlocksView {
+                            raw_text: document.raw_text.clone(),
+                            blocks: monster_indexed.clone(),
+                            visual_steps: visual_steps.clone(),
+                            show_clause_badges: false,
+                            active_step_idx,
+                            active_step_range,
+                            active_conjunction,
+                            active_query,
+                            is_playing,
+                        }
                     }
                 }
             }
@@ -512,5 +525,69 @@ pub fn CardSvgView(
                 "1st Edition"
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ygo_psct_core::compile_card;
+    use ygo_psct_core::db::CardIndex;
+
+    #[test]
+    fn fit_lore_box_typography_preserves_readable_sizes_and_scroll_floor() {
+        let index = CardIndex::builtin_demo_index();
+
+        // Dark Magician (Normal Monster, short flavor text)
+        let dm = index.get_card(46986414).expect("Dark Magician");
+        let dm_doc = compile_card(dm, Some(&index));
+        let dm_layout = compute_card_svg_layout(dm);
+        let (dm_px, dm_lh) = fit_lore_box_typography(
+            &dm_doc.monster_blocks,
+            &dm_doc.raw_text,
+            689.0,
+            150.0,
+            dm_layout.lore_box.font_size_px.clamp(28.0, 32.5),
+            26.5,
+        );
+        assert!(
+            dm_px >= 32.0,
+            "Dark Magician flavor text should render at >= 32px SVG units, got {dm_px}"
+        );
+        assert!(dm_lh >= 1.24);
+
+        // Red-Eyes Dark Dragoon (dense 5-effect Fusion Monster)
+        let dragoon = index.get_card(37818794).expect("Red-Eyes Dark Dragoon");
+        let dragoon_doc = compile_card(dragoon, Some(&index));
+        let dragoon_layout = compute_card_svg_layout(dragoon);
+        let (dragoon_px, dragoon_lh) = fit_lore_box_typography(
+            &dragoon_doc.monster_blocks,
+            &dragoon_doc.raw_text,
+            689.0,
+            150.0,
+            dragoon_layout.lore_box.font_size_px.clamp(26.5, 32.0),
+            26.5,
+        );
+        assert!(
+            dragoon_px >= 26.5,
+            "Dense effect monster must clamp at readable >= 26.5px floor (to scroll), got {dragoon_px}"
+        );
+        assert!(dragoon_lh >= 1.20);
+
+        // Astrograph Sorcerer (Pendulum Effect + Monster Effect)
+        let astro = index.get_card(76794549).expect("Astrograph Sorcerer");
+        let astro_doc = compile_card(astro, Some(&index));
+        let (pend_px, _) = fit_lore_box_typography(
+            &astro_doc.pendulum_blocks,
+            &astro_doc.raw_text,
+            561.0,
+            114.0,
+            26.5,
+            24.5,
+        );
+        assert!(
+            pend_px >= 24.5,
+            "Pendulum lore box must clamp at readable >= 24.5px floor, got {pend_px}"
+        );
     }
 }

@@ -24,7 +24,7 @@ export async function ensureArtServiceWorkerReady(): Promise<boolean> {
   if (!swReadyPromise) {
     swReadyPromise = (async () => {
       try {
-        await navigator.serviceWorker.register("./sw.js", { scope: "./" });
+        await navigator.serviceWorker.register("/sw.js", { scope: "/" });
         await Promise.race([
           navigator.serviceWorker.ready,
           new Promise((resolve) => window.setTimeout(resolve, 1200)),

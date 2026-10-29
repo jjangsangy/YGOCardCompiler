@@ -22,6 +22,9 @@
 /web/public/data/*.bin
 /web/public/data/frames/
 
+# Generated wasm-bindgen JS snippets (e.g. dioxus-web eval.js / inline0.js)
+/web/src/pkg/snippets/
+
 # Never commit copyrighted card scan fixtures or test images
 /tests/fixtures/
 /tests/**/*.jpg

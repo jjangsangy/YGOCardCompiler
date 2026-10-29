@@ -11,17 +11,32 @@ use crate::components::{
 };
 use crate::{build_resolved_requirements, CardSummary};
 use dioxus::prelude::*;
+use std::fmt;
 use std::rc::Rc;
+use std::str::FromStr;
 use ygo_psct_core::compile_card;
 use ygo_psct_core::db::CardIndex;
+use ygo_psct_core::query::{CardCategoryFilter, CardQuery, CmpOp};
 use ygo_psct_core::rate_limiter::{paginate_items, EXPLORER_MODAL_PAGE_SIZE};
 use ygo_psct_core::types::{
     Attribute, Block, CardData, CardType, ConjunctionKind, LinkMarkers, Race,
 };
 use ygo_psct_core::visualizer::{build_conjunction_playback_frames, VisualStep};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub const DEFAULT_CARD_ID: u32 = 92714517;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RouteParamParseError(pub &'static str);
+
+impl fmt::Display for RouteParamParseError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.0)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum CorpusCategoryFilter {
+    #[default]
     All,
     Monster,
     Spell,
@@ -31,6 +46,37 @@ pub enum CorpusCategoryFilter {
 }
 
 impl CorpusCategoryFilter {
+    pub const ALL_VARIANTS: [CorpusCategoryFilter; 6] = [
+        CorpusCategoryFilter::All,
+        CorpusCategoryFilter::Monster,
+        CorpusCategoryFilter::Spell,
+        CorpusCategoryFilter::Trap,
+        CorpusCategoryFilter::ExtraDeck,
+        CorpusCategoryFilter::Pendulum,
+    ];
+
+    pub fn code(self) -> &'static str {
+        match self {
+            CorpusCategoryFilter::All => "ALL",
+            CorpusCategoryFilter::Monster => "MONSTER",
+            CorpusCategoryFilter::Spell => "SPELL",
+            CorpusCategoryFilter::Trap => "TRAP",
+            CorpusCategoryFilter::ExtraDeck => "EXTRADEK",
+            CorpusCategoryFilter::Pendulum => "PENDULUM",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            CorpusCategoryFilter::All => "All",
+            CorpusCategoryFilter::Monster => "Monsters",
+            CorpusCategoryFilter::Spell => "Spells",
+            CorpusCategoryFilter::Trap => "Traps",
+            CorpusCategoryFilter::ExtraDeck => "Extra Deck",
+            CorpusCategoryFilter::Pendulum => "Pendulum",
+        }
+    }
+
     pub fn matches(self, bits: u32) -> bool {
         let ct = CardType::from_bits_truncate(bits);
         match self {
@@ -44,22 +90,369 @@ impl CorpusCategoryFilter {
     }
 }
 
+impl fmt::Display for CorpusCategoryFilter {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let slug = match self {
+            CorpusCategoryFilter::All => "all",
+            CorpusCategoryFilter::Monster => "monster",
+            CorpusCategoryFilter::Spell => "spell",
+            CorpusCategoryFilter::Trap => "trap",
+            CorpusCategoryFilter::ExtraDeck => "extradeck",
+            CorpusCategoryFilter::Pendulum => "pendulum",
+        };
+        f.write_str(slug)
+    }
+}
+
+impl FromStr for CorpusCategoryFilter {
+    type Err = RouteParamParseError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "" | "all" => Ok(CorpusCategoryFilter::All),
+            "monster" | "monsters" => Ok(CorpusCategoryFilter::Monster),
+            "spell" | "spells" => Ok(CorpusCategoryFilter::Spell),
+            "trap" | "traps" => Ok(CorpusCategoryFilter::Trap),
+            "extradeck" | "extradek" | "extra" | "extra-deck" | "extra_deck" => {
+                Ok(CorpusCategoryFilter::ExtraDeck)
+            }
+            "pendulum" | "pendulums" => Ok(CorpusCategoryFilter::Pendulum),
+            _ => Err(RouteParamParseError("Invalid corpus category filter")),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ActiveMode {
     Corpus,
     Sandbox,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum WorkspaceTab {
+    #[default]
     Psct,
     Board,
     Matches,
     Studio,
 }
 
+impl fmt::Display for WorkspaceTab {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let slug = match self {
+            WorkspaceTab::Psct => "psct",
+            WorkspaceTab::Board => "board",
+            WorkspaceTab::Matches => "matches",
+            WorkspaceTab::Studio => "studio",
+        };
+        f.write_str(slug)
+    }
+}
+
+impl FromStr for WorkspaceTab {
+    type Err = RouteParamParseError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "psct" | "effects" | "breakdown" => Ok(WorkspaceTab::Psct),
+            "board" | "playthrough" | "visualizer" => Ok(WorkspaceTab::Board),
+            "matches" | "related" | "requirements" => Ok(WorkspaceTab::Matches),
+            "studio" | "custom" | "sandbox" => Ok(WorkspaceTab::Studio),
+            _ => Err(RouteParamParseError("Invalid workspace tab")),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SandboxPresetKey {
+    #[default]
+    Punctuation,
+    Conjunctions,
+    Pendulum,
+    Modals,
+    Link,
+}
+
+impl fmt::Display for SandboxPresetKey {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let slug = match self {
+            SandboxPresetKey::Punctuation => "punctuation",
+            SandboxPresetKey::Conjunctions => "conjunctions",
+            SandboxPresetKey::Pendulum => "pendulum",
+            SandboxPresetKey::Modals => "modals",
+            SandboxPresetKey::Link => "link",
+        };
+        f.write_str(slug)
+    }
+}
+
+impl FromStr for SandboxPresetKey {
+    type Err = RouteParamParseError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "punctuation" => Ok(SandboxPresetKey::Punctuation),
+            "conjunctions" => Ok(SandboxPresetKey::Conjunctions),
+            "pendulum" => Ok(SandboxPresetKey::Pendulum),
+            "modals" => Ok(SandboxPresetKey::Modals),
+            "link" => Ok(SandboxPresetKey::Link),
+            _ => Err(RouteParamParseError("Invalid sandbox preset key")),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum RequirementPresetKey {
+    #[default]
+    MentionsDm,
+    ArchetypeDm,
+    RodSpellTrap,
+    Lv4DarkSpellcaster,
+}
+
+impl RequirementPresetKey {
+    pub fn button_label(self) -> &'static str {
+        match self {
+            RequirementPresetKey::MentionsDm => "Mentions \"Dark Magician\"",
+            RequirementPresetKey::ArchetypeDm => "\"Dark Magician\" Archetype",
+            RequirementPresetKey::RodSpellTrap => "Magician's Rod Search",
+            RequirementPresetKey::Lv4DarkSpellcaster => "Lv≤4 DARK Spellcasters",
+        }
+    }
+
+    pub fn to_active_query(self) -> ActiveRequirementQuery {
+        match self {
+            RequirementPresetKey::MentionsDm => ActiveRequirementQuery {
+                label: "Cards that mention \"Dark Magician\"".to_string(),
+                rule_note: "Ruling Tip: Only includes cards that specifically write \"Dark Magician\" in their text. Cards that only say '\"Dark Magician\" monster' (like The Eye of Timaeus) are not included.".to_string(),
+                query: CardQuery::MentionsCard(46986414),
+            },
+            RequirementPresetKey::ArchetypeDm => ActiveRequirementQuery {
+                label: "\"Dark Magician\" Cards".to_string(),
+                rule_note: "Ruling Tip: Includes any card with \"Dark Magician\" in its name.".to_string(),
+                query: CardQuery::Archetype {
+                    name: "Dark Magician".to_string(),
+                    setcode: Some(0x10a2),
+                },
+            },
+            RequirementPresetKey::RodSpellTrap => ActiveRequirementQuery {
+                label: "Spells/Traps that mention \"Dark Magician\"".to_string(),
+                rule_note: "Ruling Tip: Magician's Rod searches Spells/Traps that specifically mention \"Dark Magician\". The Eye of Timaeus says '\"Dark Magician\" monster' (archetype), so it cannot be searched by Magician's Rod.".to_string(),
+                query: CardQuery::And(vec![
+                    CardQuery::Category(CardCategoryFilter::SpellOrTrap),
+                    CardQuery::MentionsCard(46986414),
+                ]),
+            },
+            RequirementPresetKey::Lv4DarkSpellcaster => ActiveRequirementQuery {
+                label: "Level 4 or lower DARK Spellcaster Monsters".to_string(),
+                rule_note: String::new(),
+                query: CardQuery::And(vec![
+                    CardQuery::LevelRankLink {
+                        op: CmpOp::Le,
+                        value: 4,
+                    },
+                    CardQuery::Attribute(Attribute::DARK.bits()),
+                    CardQuery::Race(Race::SPELLCASTER.bits()),
+                    CardQuery::Category(CardCategoryFilter::Monster),
+                ]),
+            },
+        }
+    }
+}
+
+impl fmt::Display for RequirementPresetKey {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let slug = match self {
+            RequirementPresetKey::MentionsDm => "mentions-dm",
+            RequirementPresetKey::ArchetypeDm => "archetype-dm",
+            RequirementPresetKey::RodSpellTrap => "rod-spell-trap",
+            RequirementPresetKey::Lv4DarkSpellcaster => "lv4-dark-spellcaster",
+        };
+        f.write_str(slug)
+    }
+}
+
+impl FromStr for RequirementPresetKey {
+    type Err = RouteParamParseError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "mentions-dm" => Ok(RequirementPresetKey::MentionsDm),
+            "archetype-dm" => Ok(RequirementPresetKey::ArchetypeDm),
+            "rod-spell-trap" => Ok(RequirementPresetKey::RodSpellTrap),
+            "lv4-dark-spellcaster" => Ok(RequirementPresetKey::Lv4DarkSpellcaster),
+            _ => Err(RouteParamParseError("Invalid requirement preset key")),
+        }
+    }
+}
+
+/// Typed application routes powered by Dioxus Router (`#[derive(Routable)]`).
+#[derive(Routable, Clone, PartialEq, Eq, Debug)]
+#[rustfmt::skip]
+pub enum Route {
+    #[layout(AppShell)]
+        #[route("/?:q&:cat")]
+        Home {
+            q: String,
+            cat: CorpusCategoryFilter,
+        },
+        #[route("/browse?:q&:cat&:page")]
+        Browse {
+            q: String,
+            cat: CorpusCategoryFilter,
+            page: usize,
+        },
+        #[route("/card/:card_id?:q&:cat")]
+        Card {
+            card_id: u32,
+            q: String,
+            cat: CorpusCategoryFilter,
+        },
+        #[route("/card/:card_id/matches/:preset?:q&:cat")]
+        CardMatchesPreset {
+            card_id: u32,
+            preset: RequirementPresetKey,
+            q: String,
+            cat: CorpusCategoryFilter,
+        },
+        #[route("/card/:card_id/:tab?:q&:cat")]
+        CardTab {
+            card_id: u32,
+            tab: WorkspaceTab,
+            q: String,
+            cat: CorpusCategoryFilter,
+        },
+        #[route("/studio?:q&:cat")]
+        Studio {
+            q: String,
+            cat: CorpusCategoryFilter,
+        },
+        #[route("/studio/:preset?:q&:cat")]
+        StudioPreset {
+            preset: SandboxPresetKey,
+            q: String,
+            cat: CorpusCategoryFilter,
+        },
+        #[route("/:..segments")]
+        NotFound {
+            segments: Vec<String>,
+        },
+}
+
+impl Route {
+    pub fn search_query(&self) -> &str {
+        match self {
+            Route::Home { q, .. }
+            | Route::Browse { q, .. }
+            | Route::Card { q, .. }
+            | Route::CardMatchesPreset { q, .. }
+            | Route::CardTab { q, .. }
+            | Route::Studio { q, .. }
+            | Route::StudioPreset { q, .. } => q,
+            Route::NotFound { .. } => "",
+        }
+    }
+
+    pub fn category_filter(&self) -> CorpusCategoryFilter {
+        match self {
+            Route::Home { cat, .. }
+            | Route::Browse { cat, .. }
+            | Route::Card { cat, .. }
+            | Route::CardMatchesPreset { cat, .. }
+            | Route::CardTab { cat, .. }
+            | Route::Studio { cat, .. }
+            | Route::StudioPreset { cat, .. } => *cat,
+            Route::NotFound { .. } => CorpusCategoryFilter::All,
+        }
+    }
+
+    pub fn is_browse_open(&self) -> bool {
+        matches!(self, Route::Browse { .. })
+    }
+
+    pub fn browse_page(&self) -> usize {
+        match self {
+            Route::Browse { page, .. } => *page,
+            _ => 0,
+        }
+    }
+
+    pub fn active_card_id(&self, fallback_id: u32) -> u32 {
+        match self {
+            Route::Card { card_id, .. }
+            | Route::CardMatchesPreset { card_id, .. }
+            | Route::CardTab { card_id, .. } => *card_id,
+            Route::Home { .. } => DEFAULT_CARD_ID,
+            Route::Browse { .. } | Route::Studio { .. } => fallback_id,
+            Route::StudioPreset { .. } => 99999999,
+            Route::NotFound { .. } => fallback_id,
+        }
+    }
+
+    pub fn active_tab(&self, fallback_corpus_tab: WorkspaceTab) -> WorkspaceTab {
+        match self {
+            Route::Home { .. } | Route::Card { .. } => WorkspaceTab::Psct,
+            Route::Browse { .. } => fallback_corpus_tab,
+            Route::CardMatchesPreset { .. } => WorkspaceTab::Matches,
+            Route::CardTab { tab, .. } => *tab,
+            Route::Studio { .. } | Route::StudioPreset { .. } => WorkspaceTab::Studio,
+            Route::NotFound { .. } => WorkspaceTab::Psct,
+        }
+    }
+
+    pub fn with_category(&self, new_cat: CorpusCategoryFilter) -> Route {
+        self.with_search_and_category(self.search_query().to_string(), new_cat)
+    }
+
+    pub fn with_search_and_category(&self, new_q: String, new_cat: CorpusCategoryFilter) -> Route {
+        match self {
+            Route::Home { .. } => Route::Home {
+                q: new_q,
+                cat: new_cat,
+            },
+            Route::Browse { .. } => Route::Browse {
+                q: new_q,
+                cat: new_cat,
+                page: 0,
+            },
+            Route::Card { card_id, .. } => Route::Card {
+                card_id: *card_id,
+                q: new_q,
+                cat: new_cat,
+            },
+            Route::CardMatchesPreset {
+                card_id, preset, ..
+            } => Route::CardMatchesPreset {
+                card_id: *card_id,
+                preset: *preset,
+                q: new_q,
+                cat: new_cat,
+            },
+            Route::CardTab { card_id, tab, .. } => Route::CardTab {
+                card_id: *card_id,
+                tab: *tab,
+                q: new_q,
+                cat: new_cat,
+            },
+            Route::Studio { .. } => Route::Studio {
+                q: new_q,
+                cat: new_cat,
+            },
+            Route::StudioPreset { preset, .. } => Route::StudioPreset {
+                preset: *preset,
+                q: new_q,
+                cat: new_cat,
+            },
+            Route::NotFound { .. } => Route::Home {
+                q: new_q,
+                cat: new_cat,
+            },
+        }
+    }
+}
+
 struct SandboxPreset {
-    key: &'static str,
+    key: SandboxPresetKey,
     label: &'static str,
     name: &'static str,
     card_type_bits: u32,
@@ -73,7 +466,7 @@ struct SandboxPreset {
 
 const SANDBOX_PRESETS: &[SandboxPreset] = &[
     SandboxPreset {
-        key: "punctuation",
+        key: SandboxPresetKey::Punctuation,
         label: "Quick Effect & Search",
         name: "Magician of Problem-Solving",
         card_type_bits: (CardType::MONSTER.bits() | CardType::EFFECT.bits()),
@@ -85,7 +478,7 @@ const SANDBOX_PRESETS: &[SandboxPreset] = &[
         desc: "If \"D.D. Crow\", \"B.E.S. Big Core\", or \"Number 39: Utopia\" is in your GY (Quick Effect): You can discard 1 card, then target 1 \"Dark Magician\" monster you control; add 1 Spell/Trap that mentions \"Dark Magician\" from your Deck to your hand, and if you do, draw 1 card. You can only use this effect of \"Magician of Problem-Solving\" once per turn.",
     },
     SandboxPreset {
-        key: "conjunctions",
+        key: SandboxPresetKey::Conjunctions,
         label: "Timing Words",
         name: "Chronicle of the Four Conjunctions",
         card_type_bits: (CardType::SPELL.bits() | CardType::QUICKPLAY.bits()),
@@ -97,7 +490,7 @@ const SANDBOX_PRESETS: &[SandboxPreset] = &[
         desc: "Discard 1 card; destroy 1 monster on the field, and if you do, draw 1 card, then send 1 card from your hand to the GY, also, after that, banish 1 card from your GY.",
     },
     SandboxPreset {
-        key: "pendulum",
+        key: SandboxPresetKey::Pendulum,
         label: "Pendulum Monster",
         name: "Pendulum Savant of Dark Magic",
         card_type_bits: (CardType::MONSTER.bits()
@@ -111,7 +504,7 @@ const SANDBOX_PRESETS: &[SandboxPreset] = &[
         desc: "[ Pendulum Effect ]\nDuring your Main Phase: You can destroy this card, and if you do, add 1 Spell/Trap that mentions \"Dark Magician\" from your Deck to your hand.\n----------------------------------------\n[ Monster Effect ]\nIf this card is Normal or Special Summoned: You can send 1 Level 6 or higher Spellcaster monster from your Deck to the GY; Special Summon 1 \"Dark Magician\" from your hand or GY. You can only use this effect of \"Pendulum Savant of Dark Magic\" once per turn.",
     },
     SandboxPreset {
-        key: "modals",
+        key: SandboxPresetKey::Modals,
         label: "Bullet ● Choices",
         name: "Tome of Modal Rulings",
         card_type_bits: (CardType::TRAP.bits() | CardType::CONTINUOUS.bits()),
@@ -123,7 +516,7 @@ const SANDBOX_PRESETS: &[SandboxPreset] = &[
         desc: "You can target 1 \"Dark Magician\" monster you control; activate 1 of these effects;\n● Special Summon 1 \"Dark Magician\" from your hand or GY.\n● Add 1 Spell/Trap that mentions \"Dark Magician\" from your Deck to your hand, except \"Soul Servant\".\nYou can only use this effect of \"Tome of Modal Rulings\" once per turn.",
     },
     SandboxPreset {
-        key: "link",
+        key: SandboxPresetKey::Link,
         label: "Link-4 Monster",
         name: "Code Talker of Rulings",
         card_type_bits: (CardType::MONSTER.bits() | CardType::EFFECT.bits() | CardType::LINK.bits()),
@@ -201,43 +594,108 @@ const LINK_MARKER_BUTTONS: &[(LinkMarkers, &str, &str)] = &[
     (LinkMarkers::BOTTOM_RIGHT, "↘", "Bottom-Right"),
 ];
 
+pub const QUICK_DOCK_IDS: &[u32] = &[
+    92714517, // Big Welcome Labrynth (Normal Trap)
+    24224830, // Called by the Grave (Quick-Play Spell ⚡)
+    41420027, // Solemn Judgment (Counter Trap ↩)
+    32909498, // Kashtira Fenrir (EARTH Effect Monster)
+    84815190, // Baronne de Fleur (WIND Synchro Monster)
+    29301450, // S:P Little Knight (DARK Link-2 Monster)
+    46986414, // Dark Magician (Normal Monster)
+    38033121, // Dark Magician Girl (Effect Monster)
+    37818794, // Red-Eyes Dark Dragoon (Fusion Monster)
+    84013237, // Number 39: Utopia (Xyz Monster)
+    76794549, // Astrograph Sorcerer (Pendulum Monster)
+    55410871, // Blue-Eyes Chaos MAX Dragon (Ritual Monster)
+];
+
+#[derive(Clone, Copy)]
+struct AppContext {
+    card_index: Signal<Rc<CardIndex>>,
+    last_corpus_card_id: Signal<u32>,
+    last_corpus_tab: Signal<WorkspaceTab>,
+    editor_card: Signal<CardData>,
+    last_synced_target: Signal<(ActiveMode, u32, Option<SandboxPresetKey>)>,
+    last_synced_req_preset: Signal<Option<RequirementPresetKey>>,
+    last_synced_tab: Signal<WorkspaceTab>,
+    active_step_idx: Signal<Option<usize>>,
+    active_step_range: Signal<(usize, usize)>,
+    active_conjunction: Signal<Option<ConjunctionKind>>,
+    active_query: Signal<Option<ActiveRequirementQuery>>,
+    is_playing: Signal<bool>,
+}
+
+/// Root Dioxus application mounting the declarative `Router::<Route>`.
 #[component]
 pub fn App() -> Element {
+    rsx! {
+        Router::<Route> {}
+    }
+}
+
+/// Shared layout shell rendered across all routes via `#[layout(AppShell)]`.
+#[component]
+pub fn AppShell() -> Element {
     let initial_index = Rc::new(CardIndex::builtin_demo_index());
     let default_card = initial_index
-        .get_card(92714517)
+        .get_card(DEFAULT_CARD_ID)
         .cloned()
         .unwrap_or_else(|| initial_index.cards()[0].clone());
 
     let mut card_index = use_signal(|| initial_index);
-    let mut active_mode = use_signal(|| ActiveMode::Corpus);
-    let mut workspace_tab = use_signal(|| WorkspaceTab::Psct);
-    let mut search_query = use_signal(String::new);
-    let mut category_filter = use_signal(|| CorpusCategoryFilter::All);
-    let mut search_overlay_open = use_signal(|| false);
-    let mut explorer_page = use_signal(|| 0usize);
-    let mut selected_card_id = use_signal(|| default_card.id);
+    let last_corpus_card_id = use_signal(|| default_card.id);
+    let last_corpus_tab = use_signal(|| WorkspaceTab::Psct);
     let mut editor_card = use_signal(|| default_card);
+    let last_synced_target = use_signal(|| {
+        (
+            ActiveMode::Corpus,
+            DEFAULT_CARD_ID,
+            None::<SandboxPresetKey>,
+        )
+    });
+    let last_synced_req_preset = use_signal(|| None::<RequirementPresetKey>);
+    let last_synced_tab = use_signal(|| WorkspaceTab::Psct);
 
-    // Cross-panel reactive signals
     let mut active_step_idx = use_signal(|| Some(0usize));
     let mut active_step_range = use_signal(|| (0usize, 1usize));
     let active_conjunction = use_signal(|| None::<ConjunctionKind>);
-    let mut active_query = use_signal(|| None::<ActiveRequirementQuery>);
-    let mut is_playing = use_signal(|| false);
+    let active_query = use_signal(|| None::<ActiveRequirementQuery>);
+    let is_playing = use_signal(|| false);
 
-    // 1. On mount: load `cards-index.bin` from IndexedDB / network without blocking main-thread artwork loops
+    let ctx = use_context_provider(|| AppContext {
+        card_index,
+        last_corpus_card_id,
+        last_corpus_tab,
+        editor_card,
+        last_synced_target,
+        last_synced_req_preset,
+        last_synced_tab,
+        active_step_idx,
+        active_step_range,
+        active_conjunction,
+        active_query,
+        is_playing,
+    });
+
+    // Load `cards-index.bin` from IndexedDB / network on mount
     use_effect(move || {
         spawn(async move {
             if let Some(payload) = fetch_index_from_browser_cache().await {
                 if let Some(bytes) = payload.bytes {
                     if let Ok(loaded) = CardIndex::from_bincode_bytes(&bytes) {
-                        let current_id = selected_card_id();
-                        if let Some(updated_card) = loaded.get_card(current_id).cloned() {
-                            if active_mode() == ActiveMode::Corpus
-                                && *editor_card.peek() != updated_card
-                            {
-                                editor_card.set(updated_card);
+                        let (mode, target_id, _) = *last_synced_target.peek();
+                        if mode == ActiveMode::Corpus {
+                            if let Some(updated_card) = loaded.get_card(target_id).cloned() {
+                                if *editor_card.peek() != updated_card {
+                                    sync_step_signals_for_card(
+                                        &updated_card,
+                                        &loaded,
+                                        0,
+                                        &mut active_step_idx,
+                                        &mut active_step_range,
+                                    );
+                                    editor_card.set(updated_card);
+                                }
                             }
                         }
                         card_index.set(Rc::new(loaded));
@@ -247,11 +705,569 @@ pub fn App() -> Element {
         });
     });
 
-    // 2. Memoize card compilation & 14,139-card requirement resolution so UI interactions
-    //    (step playback, tab switches, search typing, overlay open/close) never re-run PSCT compilation
+    let current_route = use_route::<Route>();
+    let nav = use_navigator();
+
+    let idx_rc = (ctx.card_index)();
+    let q = current_route.search_query().to_string();
+    let cat = current_route.category_filter();
+    let overlay_is_open = current_route.is_browse_open();
+    let requested_page = current_route.browse_page();
+    let fallback_card_id = (ctx.last_corpus_card_id)();
+    let fallback_tab = (ctx.last_corpus_tab)();
+    let current_card_id = current_route.active_card_id(fallback_card_id);
+    let current_tab = current_route.active_tab(fallback_tab);
+
+    // Filtered card list for the Card Database Explorer modal
+    let q_for_memo = q.clone();
+    let idx_for_memo = idx_rc.clone();
+    let (all_filtered_cards, total_filtered_count) = {
+        let (total_count, matched) =
+            idx_for_memo.search_cards_by_name_with_filter(&q_for_memo, 1200, |c| {
+                cat.matches(c.card_type.bits())
+            });
+        let cards: Vec<CardSummary> = matched.into_iter().map(CardSummary::from).collect();
+        (cards, total_count)
+    };
+
+    let explorer_page_slice = paginate_items(
+        &all_filtered_cards,
+        requested_page,
+        EXPLORER_MODAL_PAGE_SIZE,
+    );
+    let filtered_cards = explorer_page_slice.items.clone();
+    let explorer_cur_page = explorer_page_slice.page;
+    let explorer_total_pages = explorer_page_slice.total_pages;
+    let explorer_has_prev = explorer_page_slice.has_prev;
+    let explorer_has_next = explorer_page_slice.has_next;
+    let explorer_start_idx = explorer_page_slice.display_start;
+    let explorer_end_idx = explorer_page_slice.display_end;
+
+    let close_overlay_route = Route::CardTab {
+        card_id: fallback_card_id,
+        tab: fallback_tab,
+        q: q.clone(),
+        cat,
+    };
+    let toggle_browse_route = if overlay_is_open {
+        close_overlay_route.clone()
+    } else {
+        Route::Browse {
+            q: q.clone(),
+            cat,
+            page: 0,
+        }
+    };
+    let toggle_studio_route = if current_tab == WorkspaceTab::Studio {
+        Route::CardTab {
+            card_id: fallback_card_id,
+            tab: WorkspaceTab::Psct,
+            q: q.clone(),
+            cat,
+        }
+    } else {
+        Route::Studio { q: q.clone(), cat }
+    };
+
+    let q_for_search_focus = q.clone();
+    let q_for_search_click = q.clone();
+    let close_for_backdrop = close_overlay_route.clone();
+    let q_for_prev_page = q.clone();
+    let q_for_next_page = q.clone();
+
+    rsx! {
+        div { class: "dioxus-app-shell",
+            // Clean Header Bar with Master Duel Meta–Inspired Search Overlay Trigger
+            header { class: "topbar",
+                div { class: "brand",
+                    h1 { "YGO Card Explorer" }
+                    span { class: "db-count-pill",
+                        "{idx_rc.cards().len()} Cards"
+                    }
+                }
+
+                div { class: "topbar-search-cluster",
+                    div { class: "search-row",
+                        input {
+                            r#type: "search",
+                            id: "card-search-input",
+                            placeholder: "Search {idx_rc.cards().len()} cards by name (click to open Card Explorer)...",
+                            autocomplete: "off",
+                            value: "{q}",
+                            onfocus: move |_| {
+                                if !overlay_is_open && !is_browser_currently_on_browse_path() {
+                                    nav.push(Route::Browse {
+                                        q: q_for_search_focus.clone(),
+                                        cat,
+                                        page: requested_page,
+                                    });
+                                }
+                            },
+                            onclick: move |_| {
+                                if !overlay_is_open && !is_browser_currently_on_browse_path() {
+                                    nav.push(Route::Browse {
+                                        q: q_for_search_click.clone(),
+                                        cat,
+                                        page: requested_page,
+                                    });
+                                }
+                            },
+                            oninput: move |evt| {
+                                let new_q = evt.value();
+                                let target = Route::Browse {
+                                    q: new_q,
+                                    cat,
+                                    page: 0,
+                                };
+                                if !overlay_is_open && !is_browser_currently_on_browse_path() {
+                                    nav.push(target);
+                                } else {
+                                    nav.replace(target);
+                                }
+                            },
+                        }
+                    }
+                    div {
+                        class: "corpus-filter-bar",
+                        role: "group",
+                        "aria-label": "Filter by Card Type",
+                        for filter_val in CorpusCategoryFilter::ALL_VARIANTS {
+                            {
+                                let filter_code = filter_val.code();
+                                let filter_label = filter_val.label();
+                                let target_route = Route::Browse {
+                                    q: q.clone(),
+                                    cat: filter_val,
+                                    page: 0,
+                                };
+                                rsx! {
+                                    Link {
+                                        key: "cat-{filter_code}",
+                                        to: target_route,
+                                        class: if cat == filter_val { "filter-chip active" } else { "filter-chip" },
+                                        "data-corpus-filter": "{filter_code}",
+                                        "{filter_label}"
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                div { class: "topbar-actions",
+                    Link {
+                        to: toggle_browse_route,
+                        class: if overlay_is_open { "tab-btn browse-overlay-btn active" } else { "tab-btn browse-overlay-btn" },
+                        id: "open-browser-btn",
+                        "⊞ Browse Cards"
+                    }
+                    Link {
+                        to: toggle_studio_route,
+                        class: if current_tab == WorkspaceTab::Studio { "tab-btn studio-toggle-btn active" } else { "tab-btn studio-toggle-btn" },
+                        id: "toggle-studio-btn",
+                        "Custom Card"
+                    }
+                }
+            }
+
+            // Master Duel Meta–Inspired Card Explorer Overlay Modal (deep-linked via `/browse`)
+            div {
+                id: "search-overlay-modal",
+                class: if overlay_is_open { "search-overlay-backdrop open" } else { "search-overlay-backdrop" },
+                onclick: move |_| {
+                    nav.push(close_for_backdrop.clone());
+                },
+                div {
+                    id: "view-corpus",
+                    class: "tab-view corpus-browser-box search-overlay-dialog",
+                    onclick: move |evt| evt.stop_propagation(),
+                    div { class: "overlay-header-bar",
+                        div { class: "overlay-title-cluster",
+                            span { class: "browser-title", "Card Database Explorer" }
+                            span { class: "browser-count-badge",
+                                "Showing {explorer_start_idx}–{explorer_end_idx} of {total_filtered_count} cards"
+                            }
+                        }
+                        div { class: "overlay-header-controls",
+                            if !q.is_empty() {
+                                Link {
+                                    to: Route::Browse {
+                                        q: String::new(),
+                                        cat,
+                                        page: 0,
+                                    },
+                                    class: "filter-chip",
+                                    id: "clear-search-btn",
+                                    "Clear Search"
+                                }
+                            }
+                            Link {
+                                to: close_overlay_route,
+                                id: "close-search-overlay-btn",
+                                class: "overlay-close-btn",
+                                "✕ Close"
+                            }
+                        }
+                    }
+
+                    div {
+                        class: "similar-cards-toolbar overlay-pagination-toolbar",
+                        "data-explorer-toolbar": "true",
+                        div { class: "similar-search-wrap",
+                            input {
+                                r#type: "search",
+                                id: "overlay-search-input",
+                                class: "similar-search-input",
+                                placeholder: "Filter cards by name...",
+                                value: "{q}",
+                                oninput: move |evt| {
+                                    let new_q = evt.value();
+                                    nav.replace(Route::Browse {
+                                        q: new_q,
+                                        cat,
+                                        page: 0,
+                                    });
+                                },
+                            }
+                        }
+                        div {
+                            class: "similar-pagination-controls",
+                            id: "explorer-pagination-controls",
+                            button {
+                                r#type: "button",
+                                id: "explorer-page-prev",
+                                class: "pagination-btn pagination-prev",
+                                "data-page-action": "prev",
+                                disabled: !explorer_has_prev,
+                                onclick: move |_| {
+                                    if explorer_cur_page > 0 {
+                                        nav.push(Route::Browse {
+                                            q: q_for_prev_page.clone(),
+                                            cat,
+                                            page: explorer_cur_page - 1,
+                                        });
+                                    }
+                                },
+                                "‹ Prev"
+                            }
+                            span {
+                                class: "pagination-info",
+                                id: "explorer-page-info",
+                                "data-page-current": "{explorer_cur_page + 1}",
+                                "data-page-total": "{explorer_total_pages}",
+                                "Page {explorer_cur_page + 1} / {explorer_total_pages}"
+                            }
+                            button {
+                                r#type: "button",
+                                id: "explorer-page-next",
+                                class: "pagination-btn pagination-next",
+                                "data-page-action": "next",
+                                disabled: !explorer_has_next,
+                                onclick: move |_| {
+                                    if explorer_has_next {
+                                        nav.push(Route::Browse {
+                                            q: q_for_next_page.clone(),
+                                            cat,
+                                            page: explorer_cur_page + 1,
+                                        });
+                                    }
+                                },
+                                "Next ›"
+                            }
+                        }
+                    }
+
+                    div {
+                        class: "card-list mdm-card-grid",
+                        id: "card-list",
+                        role: "listbox",
+                        "aria-label": "Yu-Gi-Oh! Card List",
+                        if filtered_cards.is_empty() {
+                            div { class: "card-list-empty",
+                                "No cards match \"{q}\" in this category."
+                            }
+                        } else {
+                            for card_item in filtered_cards {
+                                {
+                                    let cid = card_item.id;
+                                    let is_selected = current_card_id == cid;
+                                    let q_for_tile = q.clone();
+                                    rsx! {
+                                        CardTileView {
+                                            key: "card-item-{cid}",
+                                            card: card_item,
+                                            variant: CardTileVariant::CorpusList { is_selected },
+                                            load_artwork: overlay_is_open,
+                                            to: Route::CardTab {
+                                                card_id: cid,
+                                                tab: fallback_tab,
+                                                q: q_for_tile,
+                                                cat,
+                                            },
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            Outlet::<Route> {}
+        }
+    }
+}
+
+#[component]
+fn Home(q: String, cat: CorpusCategoryFilter) -> Element {
+    rsx! {
+        WorkspaceRouteContent {
+            mode: ActiveMode::Corpus,
+            card_id: DEFAULT_CARD_ID,
+            tab: WorkspaceTab::Psct,
+            sandbox_preset: None,
+            req_preset: None,
+            q,
+            cat,
+        }
+    }
+}
+
+#[component]
+fn Browse(q: String, cat: CorpusCategoryFilter, page: usize) -> Element {
+    let ctx = use_context::<AppContext>();
+    let cid = (ctx.last_corpus_card_id)();
+    let tab = (ctx.last_corpus_tab)();
+    let _ = page;
+    rsx! {
+        WorkspaceRouteContent {
+            mode: ActiveMode::Corpus,
+            card_id: cid,
+            tab,
+            sandbox_preset: None,
+            req_preset: None,
+            q,
+            cat,
+        }
+    }
+}
+
+#[component]
+fn Card(card_id: u32, q: String, cat: CorpusCategoryFilter) -> Element {
+    rsx! {
+        WorkspaceRouteContent {
+            mode: ActiveMode::Corpus,
+            card_id,
+            tab: WorkspaceTab::Psct,
+            sandbox_preset: None,
+            req_preset: None,
+            q,
+            cat,
+        }
+    }
+}
+
+#[component]
+fn CardMatchesPreset(
+    card_id: u32,
+    preset: RequirementPresetKey,
+    q: String,
+    cat: CorpusCategoryFilter,
+) -> Element {
+    rsx! {
+        WorkspaceRouteContent {
+            mode: ActiveMode::Corpus,
+            card_id,
+            tab: WorkspaceTab::Matches,
+            sandbox_preset: None,
+            req_preset: Some(preset),
+            q,
+            cat,
+        }
+    }
+}
+
+#[component]
+fn CardTab(card_id: u32, tab: WorkspaceTab, q: String, cat: CorpusCategoryFilter) -> Element {
+    let mode = if tab == WorkspaceTab::Studio {
+        ActiveMode::Sandbox
+    } else {
+        ActiveMode::Corpus
+    };
+    rsx! {
+        WorkspaceRouteContent {
+            mode,
+            card_id,
+            tab,
+            sandbox_preset: None,
+            req_preset: None,
+            q,
+            cat,
+        }
+    }
+}
+
+#[component]
+fn Studio(q: String, cat: CorpusCategoryFilter) -> Element {
+    let ctx = use_context::<AppContext>();
+    let cid = (ctx.last_corpus_card_id)();
+    rsx! {
+        WorkspaceRouteContent {
+            mode: ActiveMode::Sandbox,
+            card_id: cid,
+            tab: WorkspaceTab::Studio,
+            sandbox_preset: None,
+            req_preset: None,
+            q,
+            cat,
+        }
+    }
+}
+
+#[component]
+fn StudioPreset(preset: SandboxPresetKey, q: String, cat: CorpusCategoryFilter) -> Element {
+    rsx! {
+        WorkspaceRouteContent {
+            mode: ActiveMode::Sandbox,
+            card_id: 99999999,
+            tab: WorkspaceTab::Studio,
+            sandbox_preset: Some(preset),
+            req_preset: None,
+            q,
+            cat,
+        }
+    }
+}
+
+#[component]
+fn NotFound(segments: Vec<String>) -> Element {
+    let joined = segments.join("/");
+    rsx! {
+        main { class: "workspace-grid",
+            section {
+                class: "panel hero-card-overview-card",
+                id: "route-not-found-panel",
+                div { class: "hero-overview-top",
+                    div { class: "hero-overview-title-group",
+                        h2 { class: "hero-overview-title", "Page Not Found" }
+                        span { class: "brand-sub", "No route matched \"/{joined}\"." }
+                    }
+                    Link {
+                        to: Route::Home {
+                            q: String::new(),
+                            cat: CorpusCategoryFilter::All,
+                        },
+                        class: "primary-btn",
+                        id: "not-found-home-link",
+                        "Return to Card Explorer →"
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[component]
+fn WorkspaceRouteContent(
+    mode: ActiveMode,
+    card_id: u32,
+    tab: WorkspaceTab,
+    sandbox_preset: Option<SandboxPresetKey>,
+    req_preset: Option<RequirementPresetKey>,
+    q: String,
+    cat: CorpusCategoryFilter,
+) -> Element {
+    let mut ctx = use_context::<AppContext>();
+    let nav = use_navigator();
+    let current_route = use_route::<Route>();
+    let overlay_is_open = current_route.is_browse_open();
+
+    // Keep last corpus card ID and tab updated for `/browse` and `/studio` return links
+    if mode == ActiveMode::Corpus && card_id != 99999999 && (ctx.last_corpus_card_id)() != card_id {
+        ctx.last_corpus_card_id.set(card_id);
+    }
+    if tab != WorkspaceTab::Studio && (ctx.last_corpus_tab)() != tab {
+        ctx.last_corpus_tab.set(tab);
+    }
+
+    let idx_rc = (ctx.card_index)();
+    let target_key = (mode, card_id, sandbox_preset);
+
+    if (ctx.last_synced_target)() != target_key {
+        ctx.last_synced_target.set(target_key);
+        ctx.is_playing.set(false);
+
+        if let Some(preset_key) = sandbox_preset {
+            if let Some(preset_def) = SANDBOX_PRESETS.iter().find(|p| p.key == preset_key) {
+                apply_sandbox_preset(
+                    preset_def,
+                    &idx_rc,
+                    &mut ctx.editor_card,
+                    &mut ctx.active_step_idx,
+                    &mut ctx.active_step_range,
+                    &mut ctx.active_query,
+                    &mut ctx.is_playing,
+                );
+            }
+        } else if card_id != 99999999 {
+            if let Some(found) = idx_rc.get_card(card_id).cloned() {
+                sync_step_signals_for_card(
+                    &found,
+                    &idx_rc,
+                    0,
+                    &mut ctx.active_step_idx,
+                    &mut ctx.active_step_range,
+                );
+                ctx.editor_card.set(found);
+            }
+        } else {
+            let custom = (ctx.editor_card)();
+            sync_step_signals_for_card(
+                &custom,
+                &idx_rc,
+                0,
+                &mut ctx.active_step_idx,
+                &mut ctx.active_step_range,
+            );
+        }
+
+        ctx.last_synced_req_preset.set(req_preset);
+        ctx.active_query
+            .set(req_preset.map(|p| p.to_active_query()));
+        ctx.last_synced_tab.set(tab);
+    } else {
+        // If `cards-index.bin` just finished loading for a deep-linked card ID outside the 18 starter cards
+        if mode == ActiveMode::Corpus && card_id != 99999999 && (ctx.editor_card)().id != card_id {
+            if let Some(found) = idx_rc.get_card(card_id).cloned() {
+                sync_step_signals_for_card(
+                    &found,
+                    &idx_rc,
+                    0,
+                    &mut ctx.active_step_idx,
+                    &mut ctx.active_step_range,
+                );
+                ctx.editor_card.set(found);
+            }
+        }
+
+        if (ctx.last_synced_req_preset)() != req_preset {
+            ctx.last_synced_req_preset.set(req_preset);
+            ctx.active_query
+                .set(req_preset.map(|p| p.to_active_query()));
+        }
+
+        if (ctx.last_synced_tab)() != tab {
+            ctx.last_synced_tab.set(tab);
+            if tab != WorkspaceTab::Matches {
+                ctx.active_query.set(None);
+            }
+        }
+    }
+
+    // Memoize card compilation & 14,139-card requirement resolution
     let compiled_state = use_memo(move || {
-        let current = editor_card();
-        let idx = card_index();
+        let current = (ctx.editor_card)();
+        let idx = (ctx.card_index)();
         let doc = compile_card(&current, Some(&idx));
         let eff_count = doc
             .pendulum_blocks
@@ -264,85 +1280,55 @@ pub fn App() -> Element {
         (doc, eff_count, steps, reqs)
     });
 
-    let current_card = editor_card();
-    let idx_rc = card_index();
+    let current_card = (ctx.editor_card)();
     let (compiled_doc, effect_count, visual_steps, resolved_requirements) = compiled_state();
 
-    // 3. Automated step-by-step playback loop
+    // Automated step-by-step playback loop
     let steps_for_playback = visual_steps.clone();
+    let mut is_playing_sig = ctx.is_playing;
+    let mut active_step_idx_sig = ctx.active_step_idx;
+    let mut active_step_range_sig = ctx.active_step_range;
     use_effect(move || {
-        let playing = is_playing();
+        let playing = is_playing_sig();
         let steps = steps_for_playback.clone();
         if playing && !steps.is_empty() {
             spawn(async move {
                 let frames = build_conjunction_playback_frames(&steps);
                 for frame in frames {
-                    if !is_playing() {
+                    if !is_playing_sig() {
                         break;
                     }
                     let first = frame.indices.first().copied().unwrap_or(0);
                     let count = frame.indices.len();
-                    active_step_idx.set(Some(first));
-                    active_step_range.set((first, count));
+                    active_step_idx_sig.set(Some(first));
+                    active_step_range_sig.set((first, count));
                     sleep_ms(1200).await;
                 }
-                is_playing.set(false);
+                is_playing_sig.set(false);
             });
         }
     });
 
-    // 3b. Automatically switch to Related Cards tab when the user clicks an entity pill to inspect matching cards
+    // When the user clicks an inline entity pill in PsctInspectorView or DuelBoardView,
+    // navigate to the Related Cards (`Matches`) tab via Dioxus Router so Back returns to the previous tab.
+    let q_for_query_nav = q.clone();
+    let active_query_sig = ctx.active_query;
+    let mut last_tab_sig = ctx.last_synced_tab;
+    let card_id_for_query_nav = current_card.id;
     use_effect(move || {
-        if active_query().is_some() {
-            workspace_tab.set(WorkspaceTab::Matches);
+        if active_query_sig().is_some() && tab != WorkspaceTab::Matches && last_tab_sig() == tab {
+            last_tab_sig.set(WorkspaceTab::Matches);
+            nav.push(Route::CardTab {
+                card_id: card_id_for_query_nav,
+                tab: WorkspaceTab::Matches,
+                q: q_for_query_nav.clone(),
+                cat,
+            });
         }
     });
-
-    // Helper closure to select a card by ID from the database
-    let mut select_corpus_card = move |card_id: u32| {
-        let idx_for_select = card_index();
-        if let Some(found) = idx_for_select.get_card(card_id).cloned() {
-            is_playing.set(false);
-            active_mode.set(ActiveMode::Corpus);
-            selected_card_id.set(card_id);
-            sync_step_signals_for_card(
-                &found,
-                &idx_for_select,
-                0,
-                &mut active_step_idx,
-                &mut active_step_range,
-            );
-            active_query.set(None);
-            editor_card.set(found);
-        }
-    };
-
-    // Memoize card search & category filtering so it only runs when search_query, category_filter, or card_index changes
-    let filtered_state = use_memo(move || {
-        let idx = card_index();
-        let q = search_query();
-        let cat = category_filter();
-        let (total_count, matched) =
-            idx.search_cards_by_name_with_filter(&q, 1200, |c| cat.matches(c.card_type.bits()));
-        let cards: Vec<CardSummary> = matched.into_iter().map(CardSummary::from).collect();
-        (cards, total_count)
-    });
-    let (all_filtered_cards, total_filtered_count) = filtered_state();
-    let explorer_page_slice = paginate_items(
-        &all_filtered_cards,
-        explorer_page(),
-        EXPLORER_MODAL_PAGE_SIZE,
-    );
-    let filtered_cards = explorer_page_slice.items.clone();
-    let explorer_cur_page = explorer_page_slice.page;
-    let explorer_total_pages = explorer_page_slice.total_pages;
-    let explorer_has_prev = explorer_page_slice.has_prev;
-    let explorer_has_next = explorer_page_slice.has_next;
-    let explorer_start_idx = explorer_page_slice.display_start;
-    let explorer_end_idx = explorer_page_slice.display_end;
 
     let total_req_matches: usize = resolved_requirements.iter().map(|r| r.cards.len()).sum();
-    let current_tab = workspace_tab();
+    let current_tab = tab;
     let show_psct_pane = current_tab == WorkspaceTab::Psct;
     let show_board_pane = current_tab == WorkspaceTab::Board;
     let show_matches_pane = current_tab == WorkspaceTab::Matches;
@@ -371,794 +1357,642 @@ pub fn App() -> Element {
     );
 
     // Quick Showcase Dock (Featured Cards)
-    let quick_dock_ids: &[u32] = &[
-        92714517, // Big Welcome Labrynth (Normal Trap)
-        24224830, // Called by the Grave (Quick-Play Spell ⚡)
-        41420027, // Solemn Judgment (Counter Trap ↩)
-        32909498, // Kashtira Fenrir (EARTH Effect Monster)
-        84815190, // Baronne de Fleur (WIND Synchro Monster)
-        29301450, // S:P Little Knight (DARK Link-2 Monster)
-        46986414, // Dark Magician (Normal Monster)
-        38033121, // Dark Magician Girl (Effect Monster)
-        37818794, // Red-Eyes Dark Dragoon (Fusion Monster)
-        84013237, // Number 39: Utopia (Xyz Monster)
-        76794549, // Astrograph Sorcerer (Pendulum Monster)
-        55410871, // Blue-Eyes Chaos MAX Dragon (Ritual Monster)
-    ];
-    let quick_dock_cards: Vec<CardSummary> = quick_dock_ids
+    let quick_dock_cards: Vec<CardSummary> = QUICK_DOCK_IDS
         .iter()
         .filter_map(|&cid| idx_rc.get_card(cid).map(CardSummary::from))
         .collect();
-    let overlay_is_open = search_overlay_open();
 
-    let active_step_preview = active_step_idx()
+    let nav_target_tab = if current_tab == WorkspaceTab::Studio {
+        WorkspaceTab::Psct
+    } else {
+        current_tab
+    };
+
+    let active_step_preview = (ctx.active_step_idx)()
         .and_then(|idx| visual_steps.get(idx))
-        .map(|st| (active_step_idx().unwrap_or(0) + 1, st.clone()));
+        .map(|st| ((ctx.active_step_idx)().unwrap_or(0) + 1, st.clone()));
+
+    let mut editor_card_sig = ctx.editor_card;
 
     rsx! {
-        div { class: "dioxus-app-shell",
-            // Clean Header Bar with Master Duel Meta–Inspired Search Overlay Trigger
-            header { class: "topbar",
-                div { class: "brand",
-                    h1 { "YGO Card Explorer" }
-                    span { class: "db-count-pill",
-                        "{idx_rc.cards().len()} Cards"
-                    }
-                }
-
-                div { class: "topbar-search-cluster",
-                    div { class: "search-row",
-                        input {
-                            r#type: "search",
-                            id: "card-search-input",
-                            placeholder: "Search {idx_rc.cards().len()} cards by name (click to open Card Explorer)...",
-                            autocomplete: "off",
-                            value: "{search_query}",
-                            onfocus: move |_| search_overlay_open.set(true),
-                            onclick: move |_| search_overlay_open.set(true),
-                            oninput: move |evt| {
-                                search_query.set(evt.value());
-                                explorer_page.set(0);
-                                search_overlay_open.set(true);
+        main { class: "workspace-grid",
+            // Left Stage: Organic Hero Card Showcase + Quick Showcase Dock
+            aside { class: "panel panel-left hero-card-stage",
+                div {
+                    class: "svg-card-stage",
+                    "data-frame-theme": "{active_frame_lower}",
+                    div { class: "svg-card-container", id: "svg-card-container",
+                        CardSvgView {
+                            card: current_card.clone(),
+                            document: compiled_doc.clone(),
+                            visual_steps: visual_steps.clone(),
+                            art_url: active_art_url,
+                            active_step_idx: ctx.active_step_idx,
+                            active_step_range: ctx.active_step_range,
+                            active_conjunction: ctx.active_conjunction,
+                            active_query: ctx.active_query,
+                            is_playing: ctx.is_playing,
+                            on_toggle_link_marker: move |marker: LinkMarkers| {
+                                let mut card = editor_card_sig.write();
+                                toggle_card_link_marker(&mut card, marker, false);
                             },
                         }
                     }
-                    div {
-                        class: "corpus-filter-bar",
-                        role: "group",
-                        "aria-label": "Filter by Card Type",
-                        for (filter_val , filter_code , filter_label) in [
-                            (CorpusCategoryFilter::All, "ALL", "All"),
-                            (CorpusCategoryFilter::Monster, "MONSTER", "Monsters"),
-                            (CorpusCategoryFilter::Spell, "SPELL", "Spells"),
-                            (CorpusCategoryFilter::Trap, "TRAP", "Traps"),
-                            (CorpusCategoryFilter::ExtraDeck, "EXTRADEK", "Extra Deck"),
-                            (CorpusCategoryFilter::Pendulum, "PENDULUM", "Pendulum"),
-                        ] {
-                            button {
-                                key: "cat-{filter_code}",
-                                r#type: "button",
-                                class: if category_filter() == filter_val { "filter-chip active" } else { "filter-chip" },
-                                "data-corpus-filter": "{filter_code}",
-                                onclick: move |_| {
-                                    category_filter.set(filter_val);
-                                    explorer_page.set(0);
-                                    search_overlay_open.set(true);
-                                },
-                                "{filter_label}"
-                            }
-                        }
-                    }
                 }
 
-                div { class: "topbar-actions",
-                    button {
-                        class: if search_overlay_open() { "tab-btn browse-overlay-btn active" } else { "tab-btn browse-overlay-btn" },
-                        id: "open-browser-btn",
-                        r#type: "button",
-                        onclick: move |_| search_overlay_open.set(!search_overlay_open()),
-                        "⊞ Browse Cards"
-                    }
-                    button {
-                        class: if current_tab == WorkspaceTab::Studio { "tab-btn studio-toggle-btn active" } else { "tab-btn studio-toggle-btn" },
-                        id: "toggle-studio-btn",
-                        r#type: "button",
-                        onclick: move |_| {
-                            if workspace_tab() == WorkspaceTab::Studio {
-                                active_mode.set(ActiveMode::Corpus);
-                                workspace_tab.set(WorkspaceTab::Psct);
-                                let cid = selected_card_id();
-                                if let Some(c) = card_index().get_card(cid).cloned() {
-                                    editor_card.set(c);
-                                }
-                            } else {
-                                workspace_tab.set(WorkspaceTab::Studio);
-                            }
-                        },
-                        "Custom Card"
-                    }
-                }
-            }
-
-            // Master Duel Meta–Inspired Card Explorer Overlay Modal
-            div {
-                id: "search-overlay-modal",
-                class: if search_overlay_open() { "search-overlay-backdrop open" } else { "search-overlay-backdrop" },
-                onclick: move |_| search_overlay_open.set(false),
-                div {
-                    id: "view-corpus",
-                    class: "tab-view corpus-browser-box search-overlay-dialog",
-                    onclick: move |evt| evt.stop_propagation(),
-                    div { class: "overlay-header-bar",
-                        div { class: "overlay-title-cluster",
-                            span { class: "browser-title", "Card Database Explorer" }
-                            span { class: "browser-count-badge",
-                                "Showing {explorer_start_idx}–{explorer_end_idx} of {total_filtered_count} cards"
-                            }
-                        }
-                        div { class: "overlay-header-controls",
-                            if !search_query().is_empty() {
-                                button {
-                                    r#type: "button",
-                                    class: "filter-chip",
-                                    onclick: move |_| {
-                                        search_query.set(String::new());
-                                        explorer_page.set(0);
-                                    },
-                                    "Clear Search"
-                                }
-                            }
-                            button {
-                                r#type: "button",
-                                id: "close-search-overlay-btn",
-                                class: "overlay-close-btn",
-                                onclick: move |_| search_overlay_open.set(false),
-                                "✕ Close"
-                            }
+                // Organic Quick Showcase Dock (Featured Cards)
+                div { class: "hero-quick-dock",
+                    div { class: "quick-dock-header",
+                        span { class: "quick-dock-title", "Featured Cards" }
+                        Link {
+                            to: Route::Browse {
+                                q: q.clone(),
+                                cat,
+                                page: 0,
+                            },
+                            id: "hero-browse-btn",
+                            class: "quick-dock-browse-btn",
+                            "All {idx_rc.cards().len()} Cards ↗"
                         }
                     }
-
-                    div {
-                        class: "similar-cards-toolbar overlay-pagination-toolbar",
-                        "data-explorer-toolbar": "true",
-                        div { class: "similar-search-wrap",
-                            input {
-                                r#type: "search",
-                                id: "overlay-search-input",
-                                class: "similar-search-input",
-                                placeholder: "Filter cards by name...",
-                                value: "{search_query}",
-                                oninput: move |evt| {
-                                    search_query.set(evt.value());
-                                    explorer_page.set(0);
-                                },
-                            }
-                        }
-                        div {
-                            class: "similar-pagination-controls",
-                            id: "explorer-pagination-controls",
-                            button {
-                                r#type: "button",
-                                id: "explorer-page-prev",
-                                class: "pagination-btn pagination-prev",
-                                "data-page-action": "prev",
-                                disabled: !explorer_has_prev,
-                                onclick: move |_| {
-                                    if explorer_cur_page > 0 {
-                                        explorer_page.set(explorer_cur_page - 1);
-                                    }
-                                },
-                                "‹ Prev"
-                            }
-                            span {
-                                class: "pagination-info",
-                                id: "explorer-page-info",
-                                "data-page-current": "{explorer_cur_page + 1}",
-                                "data-page-total": "{explorer_total_pages}",
-                                "Page {explorer_cur_page + 1} / {explorer_total_pages}"
-                            }
-                            button {
-                                r#type: "button",
-                                id: "explorer-page-next",
-                                class: "pagination-btn pagination-next",
-                                "data-page-action": "next",
-                                disabled: !explorer_has_next,
-                                onclick: move |_| {
-                                    if explorer_has_next {
-                                        explorer_page.set(explorer_cur_page + 1);
-                                    }
-                                },
-                                "Next ›"
-                            }
-                        }
-                    }
-
-                    div {
-                        class: "card-list mdm-card-grid",
-                        id: "card-list",
-                        role: "listbox",
-                        "aria-label": "Yu-Gi-Oh! Card List",
-                        if filtered_cards.is_empty() {
-                            div { class: "card-list-empty",
-                                "No cards match \"{search_query}\" in this category."
-                            }
-                        } else {
-                            for card_item in filtered_cards {
-                                {
-                                    let cid = card_item.id;
-                                    let is_selected = active_mode() == ActiveMode::Corpus && selected_card_id() == cid;
-                                    rsx! {
-                                        CardTileView {
-                                            key: "card-item-{cid}",
-                                            card: card_item,
-                                            variant: CardTileVariant::CorpusList { is_selected },
-                                            load_artwork: search_overlay_open(),
-                                            on_select: move |id| {
-                                                select_corpus_card(id);
-                                                search_overlay_open.set(false);
-                                            },
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-
-            main { class: "workspace-grid",
-                // Left Stage: Organic Hero Card Showcase + Quick Showcase Dock
-                aside { class: "panel panel-left hero-card-stage",
-                    div {
-                        class: "svg-card-stage",
-                        "data-frame-theme": "{active_frame_lower}",
-                        div { class: "svg-card-container", id: "svg-card-container",
-                            CardSvgView {
-                                card: current_card.clone(),
-                                document: compiled_doc.clone(),
-                                visual_steps: visual_steps.clone(),
-                                art_url: active_art_url,
-                                active_step_idx,
-                                active_step_range,
-                                active_conjunction,
-                                active_query,
-                                is_playing,
-                                on_toggle_link_marker: move |marker: LinkMarkers| {
-                                    let mut card = editor_card.write();
-                                    toggle_card_link_marker(&mut card, marker, false);
-                                },
-                            }
-                        }
-                    }
-
-                    // Organic Quick Showcase Dock (Featured Cards)
-                    div { class: "hero-quick-dock",
-                        div { class: "quick-dock-header",
-                            span { class: "quick-dock-title", "Featured Cards" }
-                            button {
-                                r#type: "button",
-                                id: "hero-browse-btn",
-                                class: "quick-dock-browse-btn",
-                                onclick: move |_| search_overlay_open.set(true),
-                                "All {idx_rc.cards().len()} Cards ↗"
-                            }
-                        }
-                        div { class: "quick-dock-grid",
-                            for dock_card in quick_dock_cards {
-                                {
-                                    let dcid = dock_card.id;
-                                    let d_selected = active_mode() == ActiveMode::Corpus && selected_card_id() == dcid;
-                                    let d_frame = describe_frame_tag(dock_card.card_type_bits).to_ascii_lowercase();
-                                    let d_url = if !overlay_is_open {
-                                        resolve_card_art_url_from_ptr(dcid, dock_card.art)
-                                    } else {
-                                        None
-                                    };
-                                    let d_data_art_url = d_url.unwrap_or_default();
-                                    let d_placeholder = resolve_card_placeholder_url(dcid, dock_card.card_type_bits);
-                                    let d_cls = if d_selected {
-                                        format!("quick-dock-tile frame-border-{d_frame} active")
-                                    } else {
-                                        format!("quick-dock-tile frame-border-{d_frame}")
-                                    };
-                                    rsx! {
-                                        button {
-                                            key: "dock-{dcid}",
-                                            r#type: "button",
-                                            class: "{d_cls}",
-                                            "data-dock-card-id": "{dcid}",
-                                            title: "{dock_card.name}",
-                                            onclick: move |_| select_corpus_card(dcid),
-                                            img {
-                                                src: "{d_placeholder}",
-                                                "data-artwork-url": "{d_data_art_url}",
-                                                "data-fallback-src": "{d_placeholder}",
-                                                "data-card-id": "{dcid}",
-                                                alt: "{dock_card.name}",
-                                                decoding: "async",
-                                                width: "56",
-                                                height: "56",
-                                            }
-                                            span { class: "quick-dock-name", "{dock_card.name}" }
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-
-                // Right Stage: High-Contrast Card Overview & Player-Friendly Tabs
-                div { class: "right-stage-container",
-                    // Hero Card Identity & Large Readable Card Text Panel
-                    section { class: "panel hero-card-overview-card",
-                        div { class: "hero-overview-top",
-                            div { class: "hero-overview-title-group",
-                                h2 { class: "hero-overview-title", "{current_card.name}" }
-                                div { class: "hero-overview-badges",
-                                    span { class: "card-frame-tag frame-tag-{active_frame_lower}", "{active_frame_tag}" }
-                                    span { class: "hero-stat-pill",
+                    div { class: "quick-dock-grid",
+                        for dock_card in quick_dock_cards {
+                            {
+                                let dcid = dock_card.id;
+                                let d_selected = mode == ActiveMode::Corpus && current_card.id == dcid;
+                                let d_frame = describe_frame_tag(dock_card.card_type_bits).to_ascii_lowercase();
+                                let d_url = if !overlay_is_open {
+                                    resolve_card_art_url_from_ptr(dcid, dock_card.art)
+                                } else {
+                                    None
+                                };
+                                let d_data_art_url = d_url.unwrap_or_default();
+                                let d_placeholder = resolve_card_placeholder_url(dcid, dock_card.card_type_bits);
+                                let d_cls = if d_selected {
+                                    format!("quick-dock-tile frame-border-{d_frame} active")
+                                } else {
+                                    format!("quick-dock-tile frame-border-{d_frame}")
+                                };
+                                let q_for_dock = q.clone();
+                                rsx! {
+                                    Link {
+                                        key: "dock-{dcid}",
+                                        to: Route::CardTab {
+                                            card_id: dcid,
+                                            tab: nav_target_tab,
+                                            q: q_for_dock,
+                                            cat,
+                                        },
+                                        class: "{d_cls}",
+                                        "data-dock-card-id": "{dcid}",
+                                        "data-card-id": "{dcid}",
+                                        title: "{dock_card.name}",
                                         img {
-                                            class: "ui-attribute-orb-badge",
-                                            src: "{active_orb_url}",
-                                            alt: "Attribute Orb",
+                                            src: "{d_placeholder}",
+                                            "data-artwork-url": "{d_data_art_url}",
+                                            "data-fallback-src": "{d_placeholder}",
+                                            "data-card-id": "{dcid}",
+                                            alt: "{dock_card.name}",
+                                            decoding: "async",
+                                            width: "56",
+                                            height: "56",
+                                        }
+                                        span { class: "quick-dock-name", "{dock_card.name}" }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Right Stage: High-Contrast Card Overview & Player-Friendly Tabs
+            div { class: "right-stage-container",
+                section { class: "panel hero-card-overview-card",
+                    div { class: "hero-overview-top",
+                        div { class: "hero-overview-title-group",
+                            h2 { class: "hero-overview-title", "{current_card.name}" }
+                            div { class: "hero-overview-badges",
+                                span { class: "card-frame-tag frame-tag-{active_frame_lower}", "{active_frame_tag}" }
+                                span { class: "hero-stat-pill",
+                                    img {
+                                        class: "ui-attribute-orb-badge",
+                                        src: "{active_orb_url}",
+                                        alt: "Attribute Orb",
+                                        width: "20",
+                                        height: "20",
+                                    }
+                                    if let Some((prop_name, _prop_sym, prop_icon_url)) = active_prop_badge {
+                                        img {
+                                            class: "ui-property-icon-badge",
+                                            "data-property-icon": "{prop_name}",
+                                            src: "{prop_icon_url}",
+                                            alt: "{prop_name}",
+                                            title: "{prop_name} Icon",
                                             width: "20",
                                             height: "20",
                                         }
-                                        if let Some((prop_name, _prop_sym, prop_icon_url)) = active_prop_badge {
-                                            img {
-                                                class: "ui-property-icon-badge",
-                                                "data-property-icon": "{prop_name}",
-                                                src: "{prop_icon_url}",
-                                                alt: "{prop_name}",
-                                                title: "{prop_name} Icon",
-                                                width: "20",
-                                                height: "20",
-                                            }
-                                        }
-                                        span { "{active_card_subtitle}" }
                                     }
-                                    span { class: "hero-passcode-pill", "#{current_card.id:08}" }
+                                    span { "{active_card_subtitle}" }
                                 }
-                            }
-                            button {
-                                r#type: "button",
-                                class: "filter-chip",
-                                onclick: move |_| search_overlay_open.set(true),
-                                "Switch Card (⊞)"
+                                span { class: "hero-passcode-pill", "#{current_card.id:08}" }
                             }
                         }
-                        div {
-                            class: "hero-readable-lore-box",
-                            id: "hero-readable-lore-box",
-                            "{current_card.desc}"
-                        }
-                    }
-
-                    nav {
-                        class: "workspace-seg-bar",
-                        role: "tablist",
-                        "aria-label": "Card Guide Tabs",
-                        div { class: "seg-tabs-group",
-                            button {
-                                r#type: "button",
-                                id: "tab-psct",
-                                role: "tab",
-                                class: if current_tab == WorkspaceTab::Psct { "seg-tab-btn active" } else { "seg-tab-btn" },
-                                onclick: move |_| {
-                                    active_query.set(None);
-                                    workspace_tab.set(WorkspaceTab::Psct);
-                                },
-                                span { "Effect Breakdown" }
-                                if effect_count > 0 {
-                                    span { class: "seg-badge", "{effect_count}" }
-                                }
-                            }
-                            button {
-                                r#type: "button",
-                                id: "tab-board",
-                                role: "tab",
-                                class: if current_tab == WorkspaceTab::Board { "seg-tab-btn active" } else { "seg-tab-btn" },
-                                onclick: move |_| {
-                                    active_query.set(None);
-                                    workspace_tab.set(WorkspaceTab::Board);
-                                },
-                                span { "Board Playthrough" }
-                                if !visual_steps.is_empty() {
-                                    span { class: "seg-badge", "{visual_steps.len()}" }
-                                }
-                            }
-                            button {
-                                r#type: "button",
-                                id: "tab-matches",
-                                role: "tab",
-                                class: if current_tab == WorkspaceTab::Matches { "seg-tab-btn active" } else { "seg-tab-btn" },
-                                onclick: move |_| workspace_tab.set(WorkspaceTab::Matches),
-                                span { "Related Cards" }
-                                if total_req_matches > 0 {
-                                    span { class: "seg-badge", "{total_req_matches}" }
-                                }
-                            }
-                            if current_tab == WorkspaceTab::Studio {
-                                button {
-                                    r#type: "button",
-                                    id: "tab-custom",
-                                    role: "tab",
-                                    class: "seg-tab-btn active",
-                                    onclick: move |_| workspace_tab.set(WorkspaceTab::Studio),
-                                    span { "Custom Card" }
-                                }
-                            }
+                        Link {
+                            to: Route::Browse {
+                                q: q.clone(),
+                                cat,
+                                page: 0,
+                            },
+                            class: "filter-chip",
+                            "Switch Card (⊞)"
                         }
                     }
-
                     div {
-                        class: if current_tab == WorkspaceTab::Studio {
-                            "right-panes-stack studio-mode"
-                        } else {
-                            "right-panes-stack"
-                        },
+                        class: "hero-readable-lore-box",
+                        id: "hero-readable-lore-box",
+                        "{current_card.desc}"
+                    }
+                }
 
-                        // Pane 1: Effect Breakdown
-                        div {
-                            class: if show_psct_pane { "workspace-pane" } else { "workspace-pane workspace-pane-hidden" },
-                            PsctInspectorView {
-                                card: current_card.clone(),
-                                document: compiled_doc,
-                                visual_steps: visual_steps.clone(),
-                                active_step_idx,
-                                active_step_range,
-                                active_conjunction,
-                                active_query,
-                                is_playing,
+                nav {
+                    class: "workspace-seg-bar",
+                    role: "tablist",
+                    "aria-label": "Card Guide Tabs",
+                    div { class: "seg-tabs-group",
+                        Link {
+                            to: Route::CardTab {
+                                card_id: current_card.id,
+                                tab: WorkspaceTab::Psct,
+                                q: q.clone(),
+                                cat,
+                            },
+                            id: "tab-psct",
+                            role: "tab",
+                            class: if current_tab == WorkspaceTab::Psct { "seg-tab-btn active" } else { "seg-tab-btn" },
+                            onclick: move |_| {
+                                ctx.active_query.set(None);
+                            },
+                            span { "Effect Breakdown" }
+                            if effect_count > 0 {
+                                span { class: "seg-badge", "{effect_count}" }
                             }
+                        }
+                        Link {
+                            to: Route::CardTab {
+                                card_id: current_card.id,
+                                tab: WorkspaceTab::Board,
+                                q: q.clone(),
+                                cat,
+                            },
+                            id: "tab-board",
+                            role: "tab",
+                            class: if current_tab == WorkspaceTab::Board { "seg-tab-btn active" } else { "seg-tab-btn" },
+                            onclick: move |_| {
+                                ctx.active_query.set(None);
+                            },
+                            span { "Board Playthrough" }
+                            if !visual_steps.is_empty() {
+                                span { class: "seg-badge", "{visual_steps.len()}" }
+                            }
+                        }
+                        Link {
+                            to: Route::CardTab {
+                                card_id: current_card.id,
+                                tab: WorkspaceTab::Matches,
+                                q: q.clone(),
+                                cat,
+                            },
+                            id: "tab-matches",
+                            role: "tab",
+                            class: if current_tab == WorkspaceTab::Matches { "seg-tab-btn active" } else { "seg-tab-btn" },
+                            span { "Related Cards" }
+                            if total_req_matches > 0 {
+                                span { class: "seg-badge", "{total_req_matches}" }
+                            }
+                        }
+                        if current_tab == WorkspaceTab::Studio {
+                            Link {
+                                to: Route::Studio {
+                                    q: q.clone(),
+                                    cat,
+                                },
+                                id: "tab-custom",
+                                role: "tab",
+                                class: "seg-tab-btn active",
+                                span { "Custom Card" }
+                            }
+                        }
+                    }
+                }
 
-                            // Step-by-Step Quick Bar inside Effect Breakdown
-                            if current_tab == WorkspaceTab::Psct && !visual_steps.is_empty() {
-                                div { class: "compact-step-strip",
-                                    div { class: "compact-step-info",
-                                        if let Some((num, st)) = &active_step_preview {
-                                            span { class: "compact-step-pill",
-                                                "{format_friendly_step_title(*num, st)}"
-                                            }
-                                            span { class: "compact-step-desc",
-                                                "{st.subject_label}"
-                                            }
+                div {
+                    class: if current_tab == WorkspaceTab::Studio {
+                        "right-panes-stack studio-mode"
+                    } else {
+                        "right-panes-stack"
+                    },
+
+                    // Pane 1: Effect Breakdown
+                    div {
+                        class: if show_psct_pane { "workspace-pane" } else { "workspace-pane workspace-pane-hidden" },
+                        PsctInspectorView {
+                            card: current_card.clone(),
+                            document: compiled_doc,
+                            visual_steps: visual_steps.clone(),
+                            active_step_idx: ctx.active_step_idx,
+                            active_step_range: ctx.active_step_range,
+                            active_conjunction: ctx.active_conjunction,
+                            active_query: ctx.active_query,
+                            is_playing: ctx.is_playing,
+                        }
+
+                        // Step-by-Step Quick Bar inside Effect Breakdown
+                        if current_tab == WorkspaceTab::Psct && !visual_steps.is_empty() {
+                            div { class: "compact-step-strip",
+                                div { class: "compact-step-info",
+                                    if let Some((num, st)) = &active_step_preview {
+                                        span { class: "compact-step-pill",
+                                            "{format_friendly_step_title(*num, st)}"
+                                        }
+                                        span { class: "compact-step-desc",
+                                            "{st.subject_label}"
                                         }
                                     }
-                                    div { class: "compact-step-actions",
-                                        button {
-                                            r#type: "button",
-                                            class: "filter-chip",
-                                            onclick: move |_| {
-                                                workspace_tab.set(WorkspaceTab::Board);
+                                }
+                                div { class: "compact-step-actions",
+                                    Link {
+                                        to: Route::CardTab {
+                                            card_id: current_card.id,
+                                            tab: WorkspaceTab::Board,
+                                            q: q.clone(),
+                                            cat,
+                                        },
+                                        class: "filter-chip",
+                                        "Board Playthrough ↗"
+                                    }
+                                    if total_req_matches > 0 {
+                                        Link {
+                                            to: Route::CardTab {
+                                                card_id: current_card.id,
+                                                tab: WorkspaceTab::Matches,
+                                                q: q.clone(),
+                                                cat,
                                             },
-                                            "Board Playthrough ↗"
+                                            class: "filter-chip",
+                                            "Related Cards ↗"
                                         }
-                                        if total_req_matches > 0 {
-                                            button {
-                                                r#type: "button",
-                                                class: "filter-chip",
-                                                onclick: move |_| {
-                                                    workspace_tab.set(WorkspaceTab::Matches);
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    // Pane 2: Step-by-Step Board Playthrough
+                    div {
+                        class: if show_board_pane { "workspace-pane" } else { "workspace-pane workspace-pane-hidden" },
+                        DuelBoardView {
+                            visual_steps: visual_steps.clone(),
+                            active_step_idx: ctx.active_step_idx,
+                            active_step_range: ctx.active_step_range,
+                            active_query: ctx.active_query,
+                            is_playing: ctx.is_playing,
+                            div {}
+                        }
+                    }
+
+                    // Pane 3: Related & Searchable Cards
+                    div {
+                        class: if show_matches_pane { "workspace-pane" } else { "workspace-pane workspace-pane-hidden" },
+                        RequirementDrawerView {
+                            current_card_id: current_card.id,
+                            card_index: ctx.card_index,
+                            card_requirements: resolved_requirements,
+                            active_query: ctx.active_query,
+                            active_preset: req_preset,
+                            search_query: q.clone(),
+                            category_filter: cat,
+                            is_visible: show_matches_pane && !overlay_is_open,
+                        }
+                    }
+
+                    // Pane 4: Custom Card Builder
+                    div {
+                        id: "view-custom",
+                        class: if show_studio_pane { "workspace-pane panel live-editor-panel" } else { "workspace-pane panel live-editor-panel workspace-pane-hidden" },
+                        div { class: "panel-header",
+                            div {
+                                h2 { "Custom Card Builder" }
+                                span { class: "brand-sub", "Write or edit any card effect to see its breakdown and board playthrough in real time." }
+                            }
+                        }
+                        div { class: "custom-form",
+                            div { class: "sandbox-presets",
+                                span { class: "preset-label", "Example Templates:" }
+                                for preset in SANDBOX_PRESETS {
+                                    {
+                                        let p_key = preset.key;
+                                        let p_slug = p_key.to_string();
+                                        let is_preset_active = sandbox_preset == Some(p_key);
+                                        let p_cls = if is_preset_active {
+                                            "filter-chip active"
+                                        } else {
+                                            "filter-chip"
+                                        };
+                                        let q_for_preset = q.clone();
+                                        rsx! {
+                                            Link {
+                                                key: "preset-{p_slug}",
+                                                to: Route::StudioPreset {
+                                                    preset: p_key,
+                                                    q: q_for_preset,
+                                                    cat,
                                                 },
-                                                "Related Cards ↗"
+                                                class: "{p_cls}",
+                                                "data-sandbox-preset": "{p_slug}",
+                                                "{preset.label}"
                                             }
                                         }
                                     }
                                 }
                             }
-                        }
 
-                        // Pane 2: Step-by-Step Board Playthrough
-                        div {
-                            class: if show_board_pane { "workspace-pane" } else { "workspace-pane workspace-pane-hidden" },
-                            DuelBoardView {
-                                visual_steps: visual_steps.clone(),
-                                active_step_idx,
-                                active_step_range,
-                                active_query,
-                                is_playing,
-                                div {}
-                            }
-                        }
-
-                        // Pane 3: Related & Searchable Cards
-                        div {
-                            class: if show_matches_pane { "workspace-pane" } else { "workspace-pane workspace-pane-hidden" },
-                            RequirementDrawerView {
-                                current_card_id: current_card.id,
-                                card_index,
-                                card_requirements: resolved_requirements,
-                                active_query,
-                                is_visible: show_matches_pane && !overlay_is_open,
-                                on_select_card: select_corpus_card,
-                            }
-                        }
-
-                        // Pane 4: Custom Card Builder
-                        div {
-                            id: "view-custom",
-                            class: if show_studio_pane { "workspace-pane panel live-editor-panel" } else { "workspace-pane panel live-editor-panel workspace-pane-hidden" },
-                            div { class: "panel-header",
-                                div {
-                                    h2 { "Custom Card Builder" }
-                                    span { class: "brand-sub", "Write or edit any card effect to see its breakdown and board playthrough in real time." }
+                            label {
+                                "Card Effect Text"
+                                textarea {
+                                    id: "custom-card-desc",
+                                    rows: "4",
+                                    value: "{current_card.desc}",
+                                    oninput: move |evt| {
+                                        let new_desc = evt.value();
+                                        let idx_in = (ctx.card_index)();
+                                        let mut updated = (ctx.editor_card)();
+                                        updated.id = 99999999;
+                                        updated.art = None;
+                                        updated.desc = new_desc;
+                                        let cur = (ctx.active_step_idx)().unwrap_or(0);
+                                        sync_step_signals_for_card(
+                                            &updated,
+                                            &idx_in,
+                                            cur,
+                                            &mut ctx.active_step_idx,
+                                            &mut ctx.active_step_range,
+                                        );
+                                        ctx.editor_card.set(updated);
+                                    },
                                 }
                             }
-                            div { class: "custom-form",
-                                div { class: "sandbox-presets",
-                                    span { class: "preset-label", "Example Templates:" }
-                                    for preset in SANDBOX_PRESETS {
-                                        button {
-                                            key: "preset-{preset.key}",
-                                            r#type: "button",
-                                            class: "filter-chip",
-                                            "data-sandbox-preset": "{preset.key}",
-                                            onclick: move |_| {
-                                                active_mode.set(ActiveMode::Sandbox);
-                                                let idx_p = card_index();
-                                                apply_sandbox_preset(
-                                                    preset,
-                                                    &idx_p,
-                                                    &mut editor_card,
-                                                    &mut active_step_idx,
-                                                    &mut active_step_range,
-                                                    &mut active_query,
-                                                    &mut is_playing,
-                                                );
-                                            },
-                                            "{preset.label}"
-                                        }
-                                    }
-                                }
 
+                            div { class: "editor-grid-2col",
                                 label {
-                                    "Card Effect Text"
-                                    textarea {
-                                        id: "custom-card-desc",
-                                        rows: "4",
-                                        value: "{current_card.desc}",
+                                    "Card Name"
+                                    input {
+                                        r#type: "text",
+                                        id: "custom-card-name",
+                                        value: "{current_card.name}",
                                         oninput: move |evt| {
-                                            let new_desc = evt.value();
-                                            let idx_in = card_index();
-                                            let mut updated = editor_card();
-                                            updated.desc = new_desc;
-                                            let cur = active_step_idx().unwrap_or(0);
-                                            sync_step_signals_for_card(
-                                                &updated,
-                                                &idx_in,
-                                                cur,
-                                                &mut active_step_idx,
-                                                &mut active_step_range,
-                                            );
-                                            editor_card.set(updated);
+                                            let mut card = ctx.editor_card.write();
+                                            card.id = 99999999;
+                                            card.art = None;
+                                            card.name = evt.value();
                                         },
                                     }
                                 }
-
-                                div { class: "editor-grid-2col",
-                                    label {
-                                        "Card Name"
-                                        input {
-                                            r#type: "text",
-                                            id: "custom-card-name",
-                                            value: "{current_card.name}",
-                                            oninput: move |evt| {
-                                                editor_card.write().name = evt.value();
-                                            },
-                                        }
-                                    }
-                                    label {
-                                        "Card Frame"
-                                        select {
-                                            id: "custom-card-type",
-                                            value: "{current_card.card_type.bits()}",
-                                            onchange: move |evt| {
-                                                if let Ok(bits) = evt.value().parse::<u32>() {
-                                                    let mut card = editor_card.write();
-                                                    card.card_type = CardType::from_bits_truncate(bits);
-                                                    if card.card_type.is_pendulum() && card.left_scale() == 0 {
-                                                        let lv = card.level_or_rank().max(1);
-                                                        card.level = (8 << 24) | (8 << 16) | (lv as u32);
-                                                    }
+                                label {
+                                    "Card Frame"
+                                    select {
+                                        id: "custom-card-type",
+                                        value: "{current_card.card_type.bits()}",
+                                        onchange: move |evt| {
+                                            if let Ok(bits) = evt.value().parse::<u32>() {
+                                                let mut card = ctx.editor_card.write();
+                                                card.id = 99999999;
+                                                card.art = None;
+                                                card.card_type = CardType::from_bits_truncate(bits);
+                                                if card.card_type.is_pendulum() && card.left_scale() == 0 {
+                                                    let lv = card.level_or_rank().max(1);
+                                                    card.level = (8 << 24) | (8 << 16) | (lv as u32);
                                                 }
-                                            },
-                                            for &(bits , label) in FRAME_OPTIONS {
-                                                option {
-                                                    key: "frame-opt-{bits}",
-                                                    value: "{bits}",
-                                                    selected: current_card.card_type.bits() == bits,
-                                                    "{label}"
-                                                }
+                                            }
+                                        },
+                                        for &(bits, label) in FRAME_OPTIONS {
+                                            option {
+                                                key: "frame-opt-{bits}",
+                                                value: "{bits}",
+                                                selected: current_card.card_type.bits() == bits,
+                                                "{label}"
                                             }
                                         }
                                     }
                                 }
+                            }
 
-                                div { class: "editor-grid-3col",
-                                    label {
-                                        "Attribute"
-                                        select {
-                                            id: "custom-card-attribute",
-                                            value: "{current_card.attribute.bits()}",
-                                            onchange: move |evt| {
-                                                if let Ok(bits) = evt.value().parse::<u32>() {
-                                                    editor_card.write().attribute = Attribute::from_bits_truncate(bits);
-                                                }
-                                            },
-                                            for &(bits , label) in ATTRIBUTE_OPTIONS {
-                                                option {
-                                                    key: "attr-opt-{bits}",
-                                                    value: "{bits}",
-                                                    selected: current_card.attribute.bits() == bits,
-                                                    "{label}"
-                                                }
+                            div { class: "editor-grid-3col",
+                                label {
+                                    "Attribute"
+                                    select {
+                                        id: "custom-card-attribute",
+                                        value: "{current_card.attribute.bits()}",
+                                        onchange: move |evt| {
+                                            if let Ok(bits) = evt.value().parse::<u32>() {
+                                                let mut card = ctx.editor_card.write();
+                                                card.id = 99999999;
+                                                card.art = None;
+                                                card.attribute = Attribute::from_bits_truncate(bits);
+                                            }
+                                        },
+                                        for &(bits, label) in ATTRIBUTE_OPTIONS {
+                                            option {
+                                                key: "attr-opt-{bits}",
+                                                value: "{bits}",
+                                                selected: current_card.attribute.bits() == bits,
+                                                "{label}"
                                             }
                                         }
                                     }
-                                    label {
-                                        "Monster Type"
-                                        select {
-                                            id: "custom-card-race",
-                                            value: "{current_card.race.bits()}",
-                                            onchange: move |evt| {
-                                                if let Ok(bits) = evt.value().parse::<u64>() {
-                                                    editor_card.write().race = Race::from_bits_truncate(bits);
-                                                }
-                                            },
-                                            for &(bits , label) in RACE_OPTIONS {
-                                                option {
-                                                    key: "race-opt-{bits}",
-                                                    value: "{bits}",
-                                                    selected: current_card.race.bits() == bits,
-                                                    "{label}"
-                                                }
+                                }
+                                label {
+                                    "Monster Type"
+                                    select {
+                                        id: "custom-card-race",
+                                        value: "{current_card.race.bits()}",
+                                        onchange: move |evt| {
+                                            if let Ok(bits) = evt.value().parse::<u64>() {
+                                                let mut card = ctx.editor_card.write();
+                                                card.id = 99999999;
+                                                card.art = None;
+                                                card.race = Race::from_bits_truncate(bits);
+                                            }
+                                        },
+                                        for &(bits, label) in RACE_OPTIONS {
+                                            option {
+                                                key: "race-opt-{bits}",
+                                                value: "{bits}",
+                                                selected: current_card.race.bits() == bits,
+                                                "{label}"
                                             }
                                         }
                                     }
-                                    label {
-                                        if is_link_monster {
-                                            "Link Rating"
-                                        } else {
-                                            "Level / Rank"
-                                        }
+                                }
+                                label {
+                                    if is_link_monster {
+                                        "Link Rating"
+                                    } else {
+                                        "Level / Rank"
+                                    }
+                                    input {
+                                        r#type: "number",
+                                        id: "custom-card-level",
+                                        min: "0",
+                                        max: "13",
+                                        value: "{current_level_num}",
+                                        oninput: move |evt| {
+                                            if let Ok(lv) = evt.value().parse::<u8>() {
+                                                let clamped = lv.min(13) as u32;
+                                                let mut card = ctx.editor_card.write();
+                                                card.id = 99999999;
+                                                card.art = None;
+                                                card.level = (card.level & 0xFFFF_0000) | clamped;
+                                            }
+                                        },
+                                    }
+                                }
+                            }
+
+                            div { class: "editor-grid-3col",
+                                label {
+                                    "ATK"
+                                    input {
+                                        r#type: "number",
+                                        id: "custom-card-atk",
+                                        step: "100",
+                                        value: "{current_card.atk}",
+                                        oninput: move |evt| {
+                                            if let Ok(val) = evt.value().parse::<i32>() {
+                                                let mut card = ctx.editor_card.write();
+                                                card.id = 99999999;
+                                                card.art = None;
+                                                card.atk = val;
+                                            }
+                                        },
+                                    }
+                                }
+                                label {
+                                    if is_link_monster {
+                                        "Link Arrows Mask"
+                                    } else {
+                                        "DEF"
+                                    }
+                                    input {
+                                        r#type: "number",
+                                        id: "custom-card-def",
+                                        step: "100",
+                                        value: "{current_card.def}",
+                                        oninput: move |evt| {
+                                            if let Ok(val) = evt.value().parse::<i32>() {
+                                                let mut card = ctx.editor_card.write();
+                                                card.id = 99999999;
+                                                card.art = None;
+                                                card.def = val;
+                                            }
+                                        },
+                                    }
+                                }
+                                label {
+                                    "Pendulum Scales (L/R)"
+                                    div { class: "scale-inputs-row",
                                         input {
                                             r#type: "number",
-                                            id: "custom-card-level",
+                                            id: "custom-card-left-scale",
                                             min: "0",
                                             max: "13",
-                                            value: "{current_level_num}",
+                                            disabled: !is_pendulum_monster,
+                                            value: "{current_left_scale}",
                                             oninput: move |evt| {
-                                                if let Ok(lv) = evt.value().parse::<u8>() {
-                                                    let clamped = lv.min(13) as u32;
-                                                    let mut card = editor_card.write();
-                                                    card.level = (card.level & 0xFFFF_0000) | clamped;
+                                                if let Ok(ls) = evt.value().parse::<u8>() {
+                                                    let clamped = (ls.min(13) as u32) << 24;
+                                                    let mut card = ctx.editor_card.write();
+                                                    card.id = 99999999;
+                                                    card.art = None;
+                                                    card.level = (card.level & 0x00FF_FFFF) | clamped;
+                                                }
+                                            },
+                                        }
+                                        input {
+                                            r#type: "number",
+                                            id: "custom-card-right-scale",
+                                            min: "0",
+                                            max: "13",
+                                            disabled: !is_pendulum_monster,
+                                            value: "{current_right_scale}",
+                                            oninput: move |evt| {
+                                                if let Ok(rs) = evt.value().parse::<u8>() {
+                                                    let clamped = (rs.min(13) as u32) << 16;
+                                                    let mut card = ctx.editor_card.write();
+                                                    card.id = 99999999;
+                                                    card.art = None;
+                                                    card.level = (card.level & 0xFF00_FFFF) | clamped;
                                                 }
                                             },
                                         }
                                     }
                                 }
+                            }
 
-                                div { class: "editor-grid-3col",
-                                    label {
-                                        "ATK"
-                                        input {
-                                            r#type: "number",
-                                            id: "custom-card-atk",
-                                            step: "100",
-                                            value: "{current_card.atk}",
-                                            oninput: move |evt| {
-                                                if let Ok(val) = evt.value().parse::<i32>() {
-                                                    editor_card.write().atk = val;
-                                                }
-                                            },
-                                        }
-                                    }
-                                    label {
-                                        if is_link_monster {
-                                            "Link Arrows Mask"
+                            // Link Arrow 8-Direction Selector
+                            div { class: "link-marker-bar",
+                                span { class: "preset-label", "Link Arrows:" }
+                                for &(marker, sym, title_str) in LINK_MARKER_BUTTONS {
+                                    {
+                                        let is_on = current_link_markers.contains(marker);
+                                        let btn_cls = if is_on && is_link_monster {
+                                            "filter-chip link-marker-btn active"
                                         } else {
-                                            "DEF"
-                                        }
-                                        input {
-                                            r#type: "number",
-                                            id: "custom-card-def",
-                                            step: "100",
-                                            value: "{current_card.def}",
-                                            oninput: move |evt| {
-                                                if let Ok(val) = evt.value().parse::<i32>() {
-                                                    editor_card.write().def = val;
-                                                }
-                                            },
-                                        }
-                                    }
-                                    label {
-                                        "Pendulum Scales (L/R)"
-                                        div { class: "scale-inputs-row",
-                                            input {
-                                                r#type: "number",
-                                                id: "custom-card-left-scale",
-                                                min: "0",
-                                                max: "13",
-                                                disabled: !is_pendulum_monster,
-                                                value: "{current_left_scale}",
-                                                oninput: move |evt| {
-                                                    if let Ok(ls) = evt.value().parse::<u8>() {
-                                                        let clamped = (ls.min(13) as u32) << 24;
-                                                        let mut card = editor_card.write();
-                                                        card.level = (card.level & 0x00FF_FFFF) | clamped;
-                                                    }
+                                            "filter-chip link-marker-btn"
+                                        };
+                                        rsx! {
+                                            button {
+                                                key: "lm-{sym}",
+                                                r#type: "button",
+                                                class: "{btn_cls}",
+                                                title: "Toggle Link Arrow {title_str}",
+                                                "data-link-marker": "{title_str}",
+                                                onclick: move |_| {
+                                                    let mut card = ctx.editor_card.write();
+                                                    card.id = 99999999;
+                                                    card.art = None;
+                                                    toggle_card_link_marker(&mut card, marker, true);
                                                 },
-                                            }
-                                            input {
-                                                r#type: "number",
-                                                id: "custom-card-right-scale",
-                                                min: "0",
-                                                max: "13",
-                                                disabled: !is_pendulum_monster,
-                                                value: "{current_right_scale}",
-                                                oninput: move |evt| {
-                                                    if let Ok(rs) = evt.value().parse::<u8>() {
-                                                        let clamped = (rs.min(13) as u32) << 16;
-                                                        let mut card = editor_card.write();
-                                                        card.level = (card.level & 0xFF00_FFFF) | clamped;
-                                                    }
-                                                },
+                                                "{sym}"
                                             }
                                         }
                                     }
                                 }
+                            }
 
-                                // Link Arrow 8-Direction Selector
-                                div { class: "link-marker-bar",
-                                    span { class: "preset-label", "Link Arrows:" }
-                                    for &(marker , sym , title_str) in LINK_MARKER_BUTTONS {
-                                        {
-                                            let is_on = current_link_markers.contains(marker);
-                                            let btn_cls = if is_on && is_link_monster {
-                                                "filter-chip link-marker-btn active"
-                                            } else {
-                                                "filter-chip link-marker-btn"
-                                            };
-                                            rsx! {
-                                                button {
-                                                    key: "lm-{sym}",
-                                                    r#type: "button",
-                                                    class: "{btn_cls}",
-                                                    title: "Toggle Link Arrow {title_str}",
-                                                    "data-link-marker": "{title_str}",
-                                                    onclick: move |_| {
-                                                        let mut card = editor_card.write();
-                                                        toggle_card_link_marker(&mut card, marker, true);
-                                                    },
-                                                    "{sym}"
-                                                }
-                                            }
-                                        }
-                                    }
-                                }
-
-                                div { class: "studio-footer-actions",
-                                    button {
-                                        class: "primary-btn",
-                                        id: "compile-custom-btn",
-                                        r#type: "button",
-                                        onclick: move |_| {
-                                            is_playing.set(false);
-                                            let idx_btn = card_index();
-                                            let c = editor_card();
-                                            sync_step_signals_for_card(
-                                                &c,
-                                                &idx_btn,
-                                                0,
-                                                &mut active_step_idx,
-                                                &mut active_step_range,
-                                            );
-                                            workspace_tab.set(WorkspaceTab::Psct);
-                                        },
-                                        "View Effect Breakdown →"
-                                    }
+                            div { class: "studio-footer-actions",
+                                Link {
+                                    to: Route::CardTab {
+                                        card_id: current_card.id,
+                                        tab: WorkspaceTab::Psct,
+                                        q: q.clone(),
+                                        cat,
+                                    },
+                                    class: "primary-btn",
+                                    id: "compile-custom-btn",
+                                    onclick: move |_| {
+                                        ctx.is_playing.set(false);
+                                        let idx_btn = (ctx.card_index)();
+                                        let c = (ctx.editor_card)();
+                                        sync_step_signals_for_card(
+                                            &c,
+                                            &idx_btn,
+                                            0,
+                                            &mut ctx.active_step_idx,
+                                            &mut ctx.active_step_range,
+                                        );
+                                    },
+                                    "View Effect Breakdown →"
                                 }
                             }
                         }
@@ -1167,6 +2001,13 @@ pub fn App() -> Element {
             }
         }
     }
+}
+
+fn is_browser_currently_on_browse_path() -> bool {
+    web_sys::window()
+        .and_then(|w| w.location().pathname().ok())
+        .map(|p| p == "/browse")
+        .unwrap_or(false)
 }
 
 fn sync_step_signals_for_card(
@@ -1232,4 +2073,189 @@ fn apply_sandbox_preset(
     sync_step_signals_for_card(&synthetic, index, 0, active_step_idx, active_step_range);
     active_query.set(None);
     editor_card.set(synthetic);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn route_routable_display_and_from_str_roundtrip_all_variants_and_queries() {
+        let cases = vec![
+            (
+                Route::Home {
+                    q: String::new(),
+                    cat: CorpusCategoryFilter::All,
+                },
+                "/?q=&cat=all",
+            ),
+            (
+                Route::Home {
+                    q: "dark magician".to_string(),
+                    cat: CorpusCategoryFilter::Monster,
+                },
+                "/?q=dark%20magician&cat=monster",
+            ),
+            (
+                Route::Browse {
+                    q: "labrynth".to_string(),
+                    cat: CorpusCategoryFilter::Trap,
+                    page: 2,
+                },
+                "/browse?q=labrynth&cat=trap&page=2",
+            ),
+            (
+                Route::Card {
+                    card_id: 92714517,
+                    q: String::new(),
+                    cat: CorpusCategoryFilter::All,
+                },
+                "/card/92714517?q=&cat=all",
+            ),
+            (
+                Route::CardTab {
+                    card_id: 24224830,
+                    tab: WorkspaceTab::Board,
+                    q: "called by".to_string(),
+                    cat: CorpusCategoryFilter::Spell,
+                },
+                "/card/24224830/board?q=called%20by&cat=spell",
+            ),
+            (
+                Route::CardTab {
+                    card_id: 84013237,
+                    tab: WorkspaceTab::Matches,
+                    q: String::new(),
+                    cat: CorpusCategoryFilter::ExtraDeck,
+                },
+                "/card/84013237/matches?q=&cat=extradeck",
+            ),
+            (
+                Route::CardMatchesPreset {
+                    card_id: 46986414,
+                    preset: RequirementPresetKey::RodSpellTrap,
+                    q: String::new(),
+                    cat: CorpusCategoryFilter::Spell,
+                },
+                "/card/46986414/matches/rod-spell-trap?q=&cat=spell",
+            ),
+            (
+                Route::Studio {
+                    q: String::new(),
+                    cat: CorpusCategoryFilter::Pendulum,
+                },
+                "/studio?q=&cat=pendulum",
+            ),
+            (
+                Route::StudioPreset {
+                    preset: SandboxPresetKey::Conjunctions,
+                    q: "timing".to_string(),
+                    cat: CorpusCategoryFilter::Spell,
+                },
+                "/studio/conjunctions?q=timing&cat=spell",
+            ),
+        ];
+
+        for (route, expected_url) in cases {
+            let formatted = route.to_string();
+            assert_eq!(formatted, expected_url);
+            let parsed =
+                Route::from_str(&formatted).expect("Route should parse from formatted URL");
+            assert_eq!(parsed, route);
+        }
+    }
+
+    #[test]
+    fn route_parses_clean_paths_without_query_params_and_handles_aliases() {
+        assert_eq!(
+            Route::from_str("/").unwrap(),
+            Route::Home {
+                q: String::new(),
+                cat: CorpusCategoryFilter::All,
+            }
+        );
+        assert_eq!(
+            Route::from_str("/browse").unwrap(),
+            Route::Browse {
+                q: String::new(),
+                cat: CorpusCategoryFilter::All,
+                page: 0,
+            }
+        );
+        assert_eq!(
+            Route::from_str("/card/92714517").unwrap(),
+            Route::Card {
+                card_id: 92714517,
+                q: String::new(),
+                cat: CorpusCategoryFilter::All,
+            }
+        );
+        assert_eq!(
+            Route::from_str("/card/24224830/board").unwrap(),
+            Route::CardTab {
+                card_id: 24224830,
+                tab: WorkspaceTab::Board,
+                q: String::new(),
+                cat: CorpusCategoryFilter::All,
+            }
+        );
+        assert_eq!(
+            Route::from_str("/card/46986414/matches/mentions-dm").unwrap(),
+            Route::CardMatchesPreset {
+                card_id: 46986414,
+                preset: RequirementPresetKey::MentionsDm,
+                q: String::new(),
+                cat: CorpusCategoryFilter::All,
+            }
+        );
+        assert_eq!(
+            Route::from_str("/studio").unwrap(),
+            Route::Studio {
+                q: String::new(),
+                cat: CorpusCategoryFilter::All,
+            }
+        );
+        assert_eq!(
+            Route::from_str("/studio/pendulum").unwrap(),
+            Route::StudioPreset {
+                preset: SandboxPresetKey::Pendulum,
+                q: String::new(),
+                cat: CorpusCategoryFilter::All,
+            }
+        );
+        assert_eq!(
+            Route::from_str("/unknown/deep/path").unwrap(),
+            Route::NotFound {
+                segments: vec![
+                    "unknown".to_string(),
+                    "deep".to_string(),
+                    "path".to_string()
+                ],
+            }
+        );
+    }
+
+    #[test]
+    fn route_helper_methods_preserve_context_when_switching_filters() {
+        let r = Route::CardTab {
+            card_id: 29301450,
+            tab: WorkspaceTab::Psct,
+            q: "little knight".to_string(),
+            cat: CorpusCategoryFilter::All,
+        };
+        let updated = r.with_category(CorpusCategoryFilter::ExtraDeck);
+        assert_eq!(
+            updated,
+            Route::CardTab {
+                card_id: 29301450,
+                tab: WorkspaceTab::Psct,
+                q: "little knight".to_string(),
+                cat: CorpusCategoryFilter::ExtraDeck,
+            }
+        );
+        assert_eq!(updated.active_card_id(DEFAULT_CARD_ID), 29301450);
+        assert_eq!(updated.active_tab(WorkspaceTab::Board), WorkspaceTab::Psct);
+        assert_eq!(updated.search_query(), "little knight");
+        assert_eq!(updated.category_filter(), CorpusCategoryFilter::ExtraDeck);
+    }
 }

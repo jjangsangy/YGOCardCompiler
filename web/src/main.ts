@@ -6,7 +6,8 @@ import {
 
 async function bootstrapDioxusApp(): Promise<void> {
   registerYgoStorageBridge();
-  await Promise.all([ensureArtServiceWorkerReady(), initWasm()]);
+  void ensureArtServiceWorkerReady();
+  await initWasm();
   mount_dioxus_app();
 }
 

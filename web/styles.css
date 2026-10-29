@@ -135,6 +135,18 @@ body {
   flex-shrink: 0;
 }
 
+a.tab-btn,
+a.seg-tab-btn,
+a.filter-chip,
+a.quick-dock-browse-btn,
+a.quick-dock-tile,
+a.card-list-item,
+a.req-card-pill,
+a.overlay-close-btn,
+a.primary-btn {
+  text-decoration: none;
+}
+
 .brand h1 {
   font-size: 1.2rem;
   margin: 0;

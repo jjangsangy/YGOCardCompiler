@@ -1,3 +1,4 @@
+use crate::app::{CorpusCategoryFilter, RequirementPresetKey, Route, WorkspaceTab};
 use crate::components::card_tile::{CardTileVariant, CardTileView};
 use crate::components::ActiveRequirementQuery;
 use crate::{CardSummary, ResolvedRequirementSet};
@@ -6,11 +7,10 @@ use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 use ygo_psct_core::db::CardIndex;
 use ygo_psct_core::fuzzy::{score_name, PreparedQuery};
-use ygo_psct_core::query::{CardCategoryFilter, CardQuery, CmpOp};
+use ygo_psct_core::query::CardQuery;
 use ygo_psct_core::rate_limiter::{
     compute_section_page_size, paginate_items, MAX_DRAWER_TOTAL_CARDS,
 };
-use ygo_psct_core::types::{Attribute, Race};
 
 const MAX_DISPLAYED_GROUPS: usize = 6;
 
@@ -97,8 +97,11 @@ pub fn RequirementDrawerView(
     card_index: Signal<Rc<CardIndex>>,
     card_requirements: Vec<ResolvedRequirementSet>,
     active_query: Signal<Option<ActiveRequirementQuery>>,
+    active_preset: Option<RequirementPresetKey>,
+    search_query: String,
+    category_filter: CorpusCategoryFilter,
     is_visible: bool,
-    on_select_card: EventHandler<u32>,
+    #[props(default)] on_select_card: Option<EventHandler<u32>>,
 ) -> Element {
     let mut section_pages = use_signal(HashMap::<usize, usize>::new);
     let mut section_searches = use_signal(HashMap::<usize, String>::new);
@@ -256,9 +259,15 @@ pub fn RequirementDrawerView(
                         }
                     }
                     if active_req.is_some() {
-                        button {
-                            r#type: "button",
+                        Link {
+                            to: Route::CardTab {
+                                card_id: current_card_id,
+                                tab: WorkspaceTab::Matches,
+                                q: search_query.clone(),
+                                cat: category_filter,
+                            },
                             class: "filter-chip",
+                            id: "show-all-effect-cards-link",
                             onclick: move |_| {
                                 active_query.set(None);
                                 section_pages.set(HashMap::new());
@@ -271,72 +280,40 @@ pub fn RequirementDrawerView(
 
             div { class: "drawer-quick-queries",
                 span { class: "preset-label", "Popular Searches:" }
-                button {
-                    r#type: "button",
-                    class: "filter-chip",
-                    "data-query-preset": "mentions-dm",
-                    onclick: move |_| {
-                        section_pages.set(HashMap::new());
-                        active_query.set(Some(ActiveRequirementQuery {
-                            label: "Cards that mention \"Dark Magician\"".to_string(),
-                            rule_note: "Ruling Tip: Only includes cards that specifically write \"Dark Magician\" in their text. Cards that only say '\"Dark Magician\" monster' (like The Eye of Timaeus) are not included.".to_string(),
-                            query: CardQuery::MentionsCard(46986414),
-                        }));
-                    },
-                    "Mentions \"Dark Magician\""
-                }
-                button {
-                    r#type: "button",
-                    class: "filter-chip",
-                    "data-query-preset": "archetype-dm",
-                    onclick: move |_| {
-                        section_pages.set(HashMap::new());
-                        active_query.set(Some(ActiveRequirementQuery {
-                            label: "\"Dark Magician\" Cards".to_string(),
-                            rule_note: "Ruling Tip: Includes any card with \"Dark Magician\" in its name.".to_string(),
-                            query: CardQuery::Archetype {
-                                name: "Dark Magician".to_string(),
-                                setcode: Some(0x10a2),
-                            },
-                        }));
-                    },
-                    "\"Dark Magician\" Archetype"
-                }
-                button {
-                    r#type: "button",
-                    class: "filter-chip",
-                    "data-query-preset": "rod-spell-trap",
-                    onclick: move |_| {
-                        section_pages.set(HashMap::new());
-                        active_query.set(Some(ActiveRequirementQuery {
-                            label: "Spells/Traps that mention \"Dark Magician\"".to_string(),
-                            rule_note: "Ruling Tip: Magician's Rod searches Spells/Traps that specifically mention \"Dark Magician\". The Eye of Timaeus says '\"Dark Magician\" monster' (archetype), so it cannot be searched by Magician's Rod.".to_string(),
-                            query: CardQuery::And(vec![
-                                CardQuery::Category(CardCategoryFilter::SpellOrTrap),
-                                CardQuery::MentionsCard(46986414),
-                            ]),
-                        }));
-                    },
-                    "Magician's Rod Search"
-                }
-                button {
-                    r#type: "button",
-                    class: "filter-chip",
-                    "data-query-preset": "lv4-dark-spellcaster",
-                    onclick: move |_| {
-                        section_pages.set(HashMap::new());
-                        active_query.set(Some(ActiveRequirementQuery {
-                            label: "Level 4 or lower DARK Spellcaster Monsters".to_string(),
-                            rule_note: String::new(),
-                            query: CardQuery::And(vec![
-                                CardQuery::LevelRankLink { op: CmpOp::Le, value: 4 },
-                                CardQuery::Attribute(Attribute::DARK.bits()),
-                                CardQuery::Race(Race::SPELLCASTER.bits()),
-                                CardQuery::Category(CardCategoryFilter::Monster),
-                            ]),
-                        }));
-                    },
-                    "Lv≤4 DARK Spellcasters"
+                for preset_key in [
+                    RequirementPresetKey::MentionsDm,
+                    RequirementPresetKey::ArchetypeDm,
+                    RequirementPresetKey::RodSpellTrap,
+                    RequirementPresetKey::Lv4DarkSpellcaster,
+                ] {
+                    {
+                        let p_code = preset_key.to_string();
+                        let p_label = preset_key.button_label();
+                        let is_preset_active = active_preset == Some(preset_key);
+                        let chip_cls = if is_preset_active {
+                            "filter-chip active"
+                        } else {
+                            "filter-chip"
+                        };
+                        rsx! {
+                            Link {
+                                key: "req-preset-{p_code}",
+                                to: Route::CardMatchesPreset {
+                                    card_id: current_card_id,
+                                    preset: preset_key,
+                                    q: search_query.clone(),
+                                    cat: category_filter,
+                                },
+                                class: "{chip_cls}",
+                                "data-query-preset": "{p_code}",
+                                onclick: move |_| {
+                                    section_pages.set(HashMap::new());
+                                    active_query.set(Some(preset_key.to_active_query()));
+                                },
+                                "{p_label}"
+                            }
+                        }
+                    }
                 }
             }
 
@@ -469,13 +446,24 @@ pub fn RequirementDrawerView(
                                             for c in visible_cards {
                                                 {
                                                     let cid = c.id;
+                                                    let q_for_pill = search_query.clone();
                                                     rsx! {
                                                         CardTileView {
                                                             key: "req-pill-{cid}",
                                                             card: c,
                                                             variant: CardTileVariant::RequirementPill,
                                                             load_artwork: is_visible,
-                                                            on_select: move |id| on_select_card.call(id),
+                                                            to: Route::CardTab {
+                                                                card_id: cid,
+                                                                tab: WorkspaceTab::Psct,
+                                                                q: q_for_pill,
+                                                                cat: category_filter,
+                                                            },
+                                                            on_select: move |id| {
+                                                                if let Some(handler) = &on_select_card {
+                                                                    handler.call(id);
+                                                                }
+                                                            },
                                                         }
                                                     }
                                                 }

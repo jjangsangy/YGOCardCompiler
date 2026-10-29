@@ -24,7 +24,7 @@ export async function loadIndexBinWithCache(): Promise<IndexLoadTelemetry> {
       };
     }
 
-    const resp = await fetch("./data/cards-index.bin");
+    const resp = await fetch("/data/cards-index.bin");
     if (!resp.ok) {
       throw new Error(`HTTP ${resp.status}`);
     }

@@ -61,20 +61,53 @@ function handleDataMiddleware(
   res.end(fileBuf);
 }
 
+function handleSpaFallbackMiddleware(
+  req: IncomingMessage,
+  _res: ServerResponse,
+  next: () => void,
+): void {
+  const method = req.method || "GET";
+  if (method !== "GET" && method !== "HEAD") {
+    next();
+    return;
+  }
+  const rawUrl = req.url ? req.url.split("?")[0] : "/";
+  if (
+    rawUrl === "/" ||
+    rawUrl === "/index.html" ||
+    rawUrl.startsWith("/data/") ||
+    rawUrl.startsWith("/fonts/") ||
+    rawUrl.startsWith("/src/") ||
+    rawUrl.startsWith("/assets/") ||
+    rawUrl.startsWith("/@") ||
+    rawUrl.startsWith("/node_modules/") ||
+    /\.[a-zA-Z0-9]+$/.test(rawUrl)
+  ) {
+    next();
+    return;
+  }
+  const queryPart = req.url && req.url.includes("?") ? req.url.slice(req.url.indexOf("?")) : "";
+  req.url = `/index.html${queryPart}`;
+  next();
+}
+
 function ygoStaticDataPlugin(): Plugin {
   return {
     name: "ygo-static-data-plugin",
     configureServer(server) {
       server.middlewares.use(handleDataMiddleware);
+      server.middlewares.use(handleSpaFallbackMiddleware);
     },
     configurePreviewServer(server) {
       server.middlewares.use(handleDataMiddleware);
+      server.middlewares.use(handleSpaFallbackMiddleware);
     },
   };
 }
 
 export default defineConfig({
-  base: "./",
+  appType: "spa",
+  base: "/",
   publicDir: "public",
   plugins: [ygoStaticDataPlugin()],
   server: {

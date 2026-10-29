@@ -3,6 +3,9 @@ pub mod bridge;
 pub mod components;
 pub mod requirements;
 
+pub use crate::app::{
+    CorpusCategoryFilter, RequirementPresetKey, Route, SandboxPresetKey, WorkspaceTab,
+};
 pub use crate::requirements::{build_resolved_requirements, CardSummary, ResolvedRequirementSet};
 
 use serde::Serialize;

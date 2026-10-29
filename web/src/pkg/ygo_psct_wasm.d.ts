@@ -1,6 +1,12 @@
 /* tslint:disable */
 /* eslint-disable */
 
+export class JSOwner {
+    private constructor();
+    free(): void;
+    [Symbol.dispose](): void;
+}
+
 export class WasmPsctEngine {
     free(): void;
     [Symbol.dispose](): void;
@@ -50,6 +56,7 @@ export type InitInput = RequestInfo | URL | Response | BufferSource | WebAssembl
 
 export interface InitOutput {
     readonly memory: WebAssembly.Memory;
+    readonly __wbg_jsowner_free: (a: number, b: number) => void;
     readonly __wbg_wasmpsctengine_free: (a: number, b: number) => void;
     readonly mount_dioxus_app: () => void;
     readonly wasmpsctengine_card_count: (a: number) => number;
@@ -62,10 +69,11 @@ export interface InitOutput {
     readonly wasmpsctengine_query_archetype_json: (a: number, b: number, c: number, d: number) => [number, number];
     readonly wasmpsctengine_query_mentions_card_json: (a: number, b: number) => [number, number];
     readonly wasmpsctengine_search_cards_json: (a: number, b: number, c: number, d: number) => [number, number];
-    readonly wasm_bindgen_690ed056a51c6459___convert__closures_____invoke___js_sys_9f68830c044da7a3___Function_fn_wasm_bindgen_690ed056a51c6459___JsValue_____wasm_bindgen_690ed056a51c6459___sys__Undefined___js_sys_9f68830c044da7a3___Function_fn_wasm_bindgen_690ed056a51c6459___JsValue_____wasm_bindgen_690ed056a51c6459___sys__Undefined_______true_: (a: number, b: number, c: any, d: any) => void;
-    readonly wasm_bindgen_690ed056a51c6459___convert__closures_____invoke___wasm_bindgen_690ed056a51c6459___JsValue__core_ed718c3d60ebd546___result__Result_____wasm_bindgen_690ed056a51c6459___JsError___true_: (a: number, b: number, c: any) => [number, number];
-    readonly wasm_bindgen_690ed056a51c6459___convert__closures________invoke___web_sys_fd3d07afecd5694c___features__gen_Event__Event______true_: (a: number, b: number, c: any) => void;
-    readonly wasm_bindgen_690ed056a51c6459___convert__closures_____invoke_______true_: (a: number, b: number) => void;
+    readonly wasm_bindgen_a0d0d1ea8a14323a___convert__closures_____invoke___js_sys_652dfd22b8b5d81d___Function_fn_wasm_bindgen_a0d0d1ea8a14323a___JsValue_____wasm_bindgen_a0d0d1ea8a14323a___sys__Undefined___js_sys_652dfd22b8b5d81d___Function_fn_wasm_bindgen_a0d0d1ea8a14323a___JsValue_____wasm_bindgen_a0d0d1ea8a14323a___sys__Undefined_______true_: (a: number, b: number, c: any, d: any) => void;
+    readonly wasm_bindgen_a0d0d1ea8a14323a___convert__closures_____invoke___wasm_bindgen_a0d0d1ea8a14323a___JsValue__core_ed718c3d60ebd546___result__Result_____wasm_bindgen_a0d0d1ea8a14323a___JsError___true_: (a: number, b: number, c: any) => [number, number];
+    readonly wasm_bindgen_a0d0d1ea8a14323a___convert__closures________invoke___web_sys_3b01dabf45aa732___features__gen_Event__Event______true_: (a: number, b: number, c: any) => void;
+    readonly wasm_bindgen_a0d0d1ea8a14323a___convert__closures_____invoke___web_sys_3b01dabf45aa732___features__gen_Event__Event______true_: (a: number, b: number, c: any) => void;
+    readonly wasm_bindgen_a0d0d1ea8a14323a___convert__closures_____invoke_______true_: (a: number, b: number) => void;
     readonly __wbindgen_malloc: (a: number, b: number) => number;
     readonly __wbindgen_realloc: (a: number, b: number, c: number, d: number) => number;
     readonly __wbindgen_exn_store: (a: number) => void;

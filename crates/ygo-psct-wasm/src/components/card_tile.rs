@@ -16,7 +16,8 @@ pub fn CardTileView(
     card: CardSummary,
     variant: CardTileVariant,
     load_artwork: bool,
-    on_select: EventHandler<u32>,
+    #[props(into)] to: NavigationTarget,
+    #[props(default)] on_select: Option<EventHandler<u32>>,
 ) -> Element {
     let cid = card.id;
     let frame_tag = describe_frame_tag(card.card_type_bits);
@@ -77,11 +78,15 @@ pub fn CardTileView(
     };
 
     rsx! {
-        button {
-            r#type: "button",
+        Link {
+            to,
             class: "{btn_cls}",
             "data-card-id": "{cid}",
-            onclick: move |_| on_select.call(cid),
+            onclick: move |_| {
+                if let Some(handler) = &on_select {
+                    handler.call(cid);
+                }
+            },
             div { class: "{art_wrap_cls}",
                 img {
                     class: "{thumb_cls}",

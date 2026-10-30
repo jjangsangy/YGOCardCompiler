@@ -47,6 +47,19 @@ cp -rf source dest          # NOT: cp -r source dest
 - `apt-get` - use `-y` flag
 - `brew` - use `HOMEBREW_NO_AUTO_UPDATE=1` env var
 
+## Web Tooling (`bun`), CLI Tools (`cli-web-search`, `agent-browser`), & Filesystem Boundaries
+
+- **`node` and `npm` do NOT exist on this system**: You cannot run `node`, `npm`, or `npx`. Always use `bun` and `bunx` (e.g., `bun run build`, `bunx vite`) for all frontend package management, scripts, and builds.
+- **Web searches & browser automation on `PATH`**:
+  - Always use `cli-web-search` (e.g., `cli-web-search "your search query"`) to perform web searches.
+  - Both `cli-web-search` and `agent-browser` are installed on `PATH`—run them directly as commands rather than searching for their binary locations.
+- **Never search the host file tree** (e.g., `find /Users ...`, `find /opt ...`, `find /usr/local ...`) for `node` or other external binaries, and never traverse directories outside the project root.
+
+## External & Generated Data Assets (`data/`)
+
+- **Do NOT manually edit files in `data/`** (`data/cards.cdb`, `data/strings.conf`, `data/strings-delta.conf`, etc.). These are external upstream files fetched from ProjectIgnis/EDOPro (`ProjectIgnis/BabelCDB`, `ProjectIgnis/Distribution`, `ProjectIgnis/DeltaBagooska`) and are strictly off-limits for hand editing. Any data normalization or reconciliation must be implemented in Rust ingestion code (`crates/ygo-psct-core` / `crates/sync-assets`).
+- **Do NOT hand-edit generated assets in `web/public/data/`** (`cards-index.bin`, `manifest.json`, `art-*.pack`). Always regenerate them via `cargo run --release -p sync-assets`.
+
 <!-- BEGIN BEADS INTEGRATION v:1 profile:minimal hash:1105d646 -->
 ## Beads Issue Tracker
 

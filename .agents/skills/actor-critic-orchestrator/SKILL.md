@@ -35,8 +35,8 @@ Launch a fresh subagent via `spawn_agent` with this payload structure:
 
 Once the Actor returns a draft, launch a **completely separate** subagent with a fresh context (`session_id: null`).
 
-> **Critical Rule — No Passive Rubber-Stamping:**
-> The Critic MUST NOT merely read source code and return `"approved": true`. It must actively execute builds, tests, servers, and live browser/runtime inspections to catch real defects.
+> **Critical Rule — No Passive Rubber-Stamping or Happy-Path-Only Checks:**
+> The Critic MUST NOT merely read source code or only test the happy path and return `"approved": true`. It must actively execute builds, tests, servers, and live browser/runtime inspections, and must formulate and verify hypotheses on edge cases.
 
 Use this payload structure:
 
@@ -47,14 +47,15 @@ Use this payload structure:
 
   MANDATORY VERIFICATION PROCEDURE:
   1. Do NOT merely read code passively. You MUST execute the build, linter, and test suite (e.g., `cargo test`, `cargo clippy`, `bun run build`) to confirm they pass.
-  2. For web/UI or server tasks, start or connect to the live running server and inspect it with `agent-browser`:
+  2. Do NOT only test the happy path or the examples cited in the Actor's summary. You MUST formulate and verify hypotheses on edge cases, boundary conditions, negative/exclusion cases, and non-default inputs by querying/testing the codebase and dataset programmatically.
+  3. For web/UI or server tasks, start or connect to the live running server and inspect it with `agent-browser`:
      - Take screenshots (`agent-browser screenshot ...`) and inspect the actual PNG files using `read_file` to verify visual layout, alignment, image loading (`naturalWidth > 0`), above-the-fold usability, and visual polish.
      - Check `agent-browser errors` and network activity for console errors, failed fetches, CORS issues, or broken assets.
      - Test beyond the default showcase/happy-path items: search for and interact with random, non-default, and edge-case items across the dataset.
-  3. Verify UX & domain clarity:
+  4. Verify UX & domain clarity:
      - Ensure complexity is hidden through progressive disclosure rather than dumping cluttered panels onto one screen.
      - Ensure zero internal compiler/developer/network jargon (e.g., raw AST dumps, Rust enum names, HTTP status/range telemetry, cache internals) leaks into a user-facing UI unless explicitly requested.
-  4. Verify all constraints, negative constraints, calculations, and edge cases from the original prompt.
+  5. Verify all constraints, negative constraints, calculations, and edge cases from the original prompt.
 
   Output Schema (Strict JSON only):
   {

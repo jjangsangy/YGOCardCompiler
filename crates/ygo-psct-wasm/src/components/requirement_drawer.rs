@@ -13,8 +13,6 @@ use ygo_psct_core::rate_limiter::{
     compute_section_page_size, paginate_items, MAX_DRAWER_TOTAL_CARDS,
 };
 
-pub const MAX_DISPLAYED_GROUPS: usize = 16;
-
 /// Strips compiler/filter prefixes and converts requirement labels into natural Yu-Gi-Oh! player headings.
 pub fn format_friendly_group_title(raw_label: &str) -> String {
     let stripped = raw_label
@@ -155,7 +153,7 @@ pub fn expand_requirements_for_drawer(
     active_req: Option<&ActiveRequirementQuery>,
     idx_rc: &CardIndex,
 ) -> Vec<ResolvedRequirementSet> {
-    let mut expanded_requirements: Vec<ResolvedRequirementSet> = if let Some(req) = active_req {
+    if let Some(req) = active_req {
         let req_friendly = format_friendly_group_title(&req.label);
         let first_group = if let Some(existing) = card_requirements
             .iter()
@@ -264,13 +262,7 @@ pub fn expand_requirements_for_drawer(
         combined
     } else {
         card_requirements.to_vec()
-    };
-
-    if expanded_requirements.len() > MAX_DISPLAYED_GROUPS {
-        expanded_requirements.truncate(MAX_DISPLAYED_GROUPS);
     }
-
-    expanded_requirements
 }
 
 #[component]
@@ -309,7 +301,7 @@ pub fn RequirementDrawerView(
     );
 
     let group_count = expanded_requirements.len().max(1);
-    let section_page_size = compute_section_page_size(group_count, MAX_DRAWER_TOTAL_CARDS);
+    let section_page_size = compute_section_page_size(group_count, MAX_DRAWER_TOTAL_CARDS).max(6);
 
     rsx! {
         div { class: "requirement-drawer",
@@ -589,5 +581,54 @@ mod tests {
         // Description-only words ("excavate") must NOT match
         let desc_only = filter_similar_cards(&summaries, "excavate");
         assert!(desc_only.is_empty());
+    }
+
+    #[test]
+    fn expand_requirements_for_drawer_preserves_all_groups_beyond_16() {
+        let index = CardIndex::builtin_demo_index();
+        let summaries: Vec<CardSummary> = index
+            .cards()
+            .iter()
+            .take(2)
+            .map(CardSummary::from)
+            .collect();
+
+        let groups: Vec<ResolvedRequirementSet> = (0..20)
+            .map(|i| ResolvedRequirementSet {
+                label: format!("Requirement Group #{i}"),
+                rule_note: format!("Note #{i}"),
+                query: CardQuery::NamedCard(1000 + i as u32),
+                cards: summaries.clone(),
+            })
+            .collect();
+
+        // When active_req is None, all 20 groups are returned without truncation
+        let expanded_none = expand_requirements_for_drawer(46986414, &groups, None, &index);
+        assert_eq!(expanded_none.len(), 20);
+        for (i, group) in expanded_none.iter().enumerate() {
+            assert_eq!(group.label, format!("Requirement Group #{i}"));
+        }
+
+        // When active_req matches an existing group (e.g. group #18), it moves to index 0 and all 20 groups are preserved
+        let active_existing = ActiveRequirementQuery {
+            label: "Requirement Group #18".to_string(),
+            rule_note: "Note #18".to_string(),
+            query: CardQuery::NamedCard(1018),
+        };
+        let expanded_some =
+            expand_requirements_for_drawer(46986414, &groups, Some(&active_existing), &index);
+        assert_eq!(expanded_some.len(), 20);
+        assert_eq!(expanded_some[0].label, "Requirement Group #18");
+
+        // When active_req is a distinct query not in `groups`, all 20 existing groups plus the active group (21 total) are returned
+        let active_new = ActiveRequirementQuery {
+            label: "Distinct Extra Group".to_string(),
+            rule_note: "Extra Note".to_string(),
+            query: CardQuery::NamedCard(46986414),
+        };
+        let expanded_extra =
+            expand_requirements_for_drawer(46986414, &groups, Some(&active_new), &index);
+        assert_eq!(expanded_extra.len(), 21);
+        assert_eq!(expanded_extra[0].label, "Distinct Extra Group");
     }
 }

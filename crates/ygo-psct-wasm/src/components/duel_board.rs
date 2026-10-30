@@ -1,6 +1,9 @@
+use crate::components::psct_inspector::AnnotatedTextSliceView;
 use crate::components::{resolve_highlighted_step_range, ActiveRequirementQuery};
 use dioxus::prelude::*;
 use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
+use ygo_psct_core::db::CardIndex;
 use ygo_psct_core::visualizer::{
     build_conjunction_playback_frames, DuelZone, StepTiming, VisualStep,
 };
@@ -263,6 +266,7 @@ pub fn DuelBoardView(
     active_step_range: Signal<(usize, usize)>,
     active_query: Signal<Option<ActiveRequirementQuery>>,
     is_playing: Signal<bool>,
+    #[props(default)] card_index: Option<Signal<Rc<CardIndex>>>,
     children: Element,
 ) -> Element {
     let total_steps = visual_steps.len();
@@ -778,7 +782,6 @@ pub fn DuelBoardView(
                                 Some(ygo_psct_core::types::ConjunctionKind::And) => "and (same time)",
                                 None => "",
                             };
-                            let _ = &active_query;
                             let all_steps = visual_steps.clone();
                             rsx! {
                                 div {
@@ -799,7 +802,17 @@ pub fn DuelBoardView(
                                                 span { class: "step-conj-pill", "{conj_label}" }
                                             }
                                         }
-                                        div { class: "step-subject", "{step.subject_label}" }
+                                        div { class: "step-subject",
+                                            if let Some(idx_sig) = card_index {
+                                                AnnotatedTextSliceView {
+                                                    text: step.subject_label.clone(),
+                                                    card_index: idx_sig,
+                                                    active_query,
+                                                }
+                                            } else {
+                                                "{step.subject_label}"
+                                            }
+                                        }
                                     }
                                     code { class: "step-zone-code", "{zone_str}" }
                                 }

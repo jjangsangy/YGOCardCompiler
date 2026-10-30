@@ -198,9 +198,18 @@ fn annotate_block(raw_text: &str, block: &mut Block, ner: &NerEngine, index: Opt
         }
         Block::SummonCondition { span, leaves }
         | Block::InherentSummon { span, leaves, .. }
-        | Block::RestrictionBlock { span, leaves, .. }
-        | Block::FlavorOrReminder { span, leaves } => {
+        | Block::RestrictionBlock { span, leaves, .. } => {
             *leaves = annotate_clause_span(raw_text, *span, ner, index);
+        }
+        Block::FlavorOrReminder { span, leaves } => {
+            if span.slice(raw_text).trim_start().starts_with('(') {
+                *leaves = annotate_clause_span(raw_text, *span, ner, index);
+            } else if !span.is_empty() {
+                *leaves = vec![AnnotatedSpan {
+                    span: *span,
+                    entity: EntitySpan::PlainText,
+                }];
+            }
         }
         Block::NumberedEffect {
             sentences, bullets, ..
@@ -336,13 +345,33 @@ pub fn annotate_clause_span(
 }
 
 pub(crate) fn is_token_entity_name(lower_inner: &str) -> bool {
-    lower_inner.ends_with(" token") || lower_inner.ends_with(" tokens")
+    lower_inner.ends_with(" token")
+        || lower_inner.ends_with(" tokens")
+        || lower_inner.ends_with(" token(s)")
 }
 
 pub(crate) fn is_counter_entity_name(lower_inner: &str) -> bool {
     lower_inner.ends_with(" counter")
         || lower_inner.ends_with(" counters")
+        || lower_inner.ends_with(" counter(s)")
         || lower_inner.ends_with("-counter")
+        || lower_inner.ends_with("-counters")
+}
+
+fn normalize_token_or_counter_name(name: &str) -> String {
+    if let Some(stripped) = name.strip_suffix("(s)") {
+        stripped.to_string()
+    } else {
+        let lower = name.to_ascii_lowercase();
+        if lower.ends_with(" tokens")
+            || lower.ends_with(" counters")
+            || lower.ends_with("-counters")
+        {
+            name[..name.len() - 1].to_string()
+        } else {
+            name.to_string()
+        }
+    }
 }
 
 pub(crate) fn is_preceded_by_card_mention_marker(before_quote: &str) -> bool {
@@ -350,11 +379,10 @@ pub(crate) fn is_preceded_by_card_mention_marker(before_quote: &str) -> bool {
     before_lower.ends_with("mentions")
         || before_lower.ends_with("lists the card")
         || before_lower.ends_with("named")
-        || before_lower.ends_with("treated as")
 }
 
 /// Disambiguates a quoted entity `"X"` using `LeftmostLongest` gazetteer lookup and
-/// contextual lookahead (`monster`, `Spell/Trap`, `card`, `Token`, `Counter`, `mentions`).
+/// contextual lookahead (`monster`, `Spell/Trap`, `card`, `Token`, `Counter`, `mentions`, `in their names`).
 fn classify_quoted_entity(
     inner: &str,
     before_quote: &str,
@@ -365,58 +393,170 @@ fn classify_quoted_entity(
     let trimmed_inner = inner.trim();
     let lower_inner = trimmed_inner.to_ascii_lowercase();
 
-    // 1. Token check (`"Kuriboh Token"`, `"Mecha Phantom Beast Token"`)
+    // Replacement effect sentences (e.g. `● Heads: "Your opponent must banish 1 monster they control".`)
+    if lower_inner.starts_with("your opponent ") || lower_inner.starts_with("you must ") {
+        return EntitySpan::PlainText;
+    }
+
+    // 1. Token check (`"Kuriboh Token"`, `"Mecha Phantom Beast Token"`, `"Shinobird Token(s)"`)
     if is_token_entity_name(&lower_inner) {
         return EntitySpan::Token {
-            name: trimmed_inner.to_string(),
+            name: normalize_token_or_counter_name(trimmed_inner),
         };
     }
 
-    // 2. Counter check (`"Predator Counter"`, `"A-Counter"`)
+    // 2. Counter check (`"Predator Counter"`, `"A-Counter"`, `"Spell Counters"`)
     if is_counter_entity_name(&lower_inner) {
         return EntitySpan::Counter {
-            name: trimmed_inner.to_string(),
+            name: normalize_token_or_counter_name(trimmed_inner),
         };
     }
 
-    // 3. Lookahead after closing quote: does a category noun (`monster`, `Spell/Trap`, `card`, `Tuner`, etc.)
-    // immediately follow `"X"` (or follow a conjoined `"X" or "Y" monster` list)?
-    if !is_preceded_by_card_mention_marker(before_quote) {
-        if let Some(category_suffix) = detect_archetype_category_suffix(after_quote) {
-            let setcode = index
-                .and_then(|idx| idx.lookup_archetype_setcode(trimmed_inner))
-                .or_else(|| ner.lookup_exact(trimmed_inner).and_then(|e| e.setcode));
-            return EntitySpan::Archetype {
-                name: trimmed_inner.to_string(),
-                setcode,
-                category_suffix,
-            };
-        }
+    // 3. Lookahead/context check: does a category noun (`monster`, `Spell/Trap`, `card`, `Tuner`, etc.),
+    // conjoined list (`"Pendulum Dragon", "Xyz Dragon", "Synchro Dragon", and "Fusion Dragon" in their names`),
+    // or post-nominal archetype (`monster "Fur Hire"`) apply?
+    if let Some(category_suffix) =
+        detect_archetype_context(trimmed_inner, before_quote, after_quote)
+    {
+        let setcode = index
+            .and_then(|idx| idx.lookup_archetype_setcode(trimmed_inner))
+            .or_else(|| ner.lookup_exact(trimmed_inner).and_then(|e| e.setcode));
+        return EntitySpan::Archetype {
+            name: trimmed_inner.to_string(),
+            setcode,
+            category_suffix,
+        };
     }
 
-    // 4. Resolve as a specific Card via exact lookup / LeftmostLongest automaton / CardIndex
-    let resolved_id = index
-        .and_then(|idx| idx.lookup_card_id_by_name(trimmed_inner))
-        .or_else(|| ner.lookup_exact(trimmed_inner).and_then(|e| e.card_id))
-        .or_else(|| {
-            // Try LeftmostLongest automaton match covering the full inner text
-            let matches = ner.find_longest_matches(trimmed_inner);
-            matches
-                .into_iter()
-                .find(|(sp, _)| sp.start == 0 && sp.end == trimmed_inner.len())
-                .and_then(|(_, e)| e.card_id)
-        })
-        .unwrap_or(0);
+    // 4. Resolve as a specific Card via exact lookup / depluralized lookup / LeftmostLongest automaton / CardIndex
+    if let Some((resolved_id, canonical_name)) = resolve_card_entity(trimmed_inner, ner, index) {
+        return EntitySpan::Card {
+            id: resolved_id,
+            name: canonical_name,
+        };
+    }
+
+    // 5. Fallback: if no specific card matched in the index/gazetteer, treat as an archetype/name-pattern
+    // reference so selecting it searches by archetype setcode, card name, or description text.
+    let setcode = index
+        .and_then(|idx| idx.lookup_archetype_setcode(trimmed_inner))
+        .or_else(|| ner.lookup_exact(trimmed_inner).and_then(|e| e.setcode));
+    if setcode.is_some() || index.is_some() {
+        return EntitySpan::Archetype {
+            name: trimmed_inner.to_string(),
+            setcode,
+            category_suffix: if setcode.is_some() {
+                "card".to_string()
+            } else {
+                String::new()
+            },
+        };
+    }
 
     EntitySpan::Card {
-        id: resolved_id,
+        id: 0,
         name: trimmed_inner.to_string(),
     }
 }
 
+fn lookup_single_card_id(
+    candidate: &str,
+    ner: &NerEngine,
+    index: Option<&CardIndex>,
+) -> Option<u32> {
+    index
+        .and_then(|idx| idx.lookup_card_id_by_name(candidate))
+        .or_else(|| ner.lookup_exact(candidate).and_then(|e| e.card_id))
+        .or_else(|| {
+            let matches = ner.find_longest_matches(candidate);
+            matches
+                .into_iter()
+                .find(|(sp, _)| sp.start == 0 && sp.end == candidate.len())
+                .and_then(|(_, e)| e.card_id)
+        })
+}
+
+fn resolve_card_entity(
+    trimmed_inner: &str,
+    ner: &NerEngine,
+    index: Option<&CardIndex>,
+) -> Option<(u32, String)> {
+    if let Some(id) = lookup_single_card_id(trimmed_inner, ner, index) {
+        return Some((id, trimmed_inner.to_string()));
+    }
+    if trimmed_inner.contains("(s)") {
+        let deplural = trimmed_inner.replace("(s)", "");
+        if let Some(id) = lookup_single_card_id(&deplural, ner, index) {
+            return Some((id, deplural));
+        }
+    }
+    if let Some(stem) = trimmed_inner
+        .strip_suffix("ies")
+        .or_else(|| trimmed_inner.strip_suffix("IES"))
+    {
+        let singular = format!("{stem}y");
+        if let Some(id) = lookup_single_card_id(&singular, ner, index) {
+            return Some((id, singular));
+        }
+    }
+    if let Some(singular) = trimmed_inner
+        .strip_suffix('s')
+        .or_else(|| trimmed_inner.strip_suffix('S'))
+    {
+        if let Some(id) = lookup_single_card_id(singular, ner, index) {
+            return Some((id, singular.to_string()));
+        }
+    }
+    None
+}
+
+/// Detects whether a quoted string `"X"` is used in an archetype or name-pattern context,
+/// returning its canonical category suffix (e.g., `"monster"`, `"monsters"`, `"Spell/Trap"`, `"card"`).
+pub(crate) fn detect_archetype_context(
+    inner: &str,
+    before_quote: &str,
+    after_quote: &str,
+) -> Option<String> {
+    // Post-nominal `"Fur Hire"` (e.g., `1 monster "Fur Hire"`, `cards "Fur Hire"`)
+    if inner.eq_ignore_ascii_case("fur hire") {
+        let before_lower = before_quote.trim_end().to_ascii_lowercase();
+        if before_lower.ends_with("monsters") || before_lower.ends_with("monster(s)") {
+            return Some("monsters".to_string());
+        } else if before_lower.ends_with("monster") {
+            return Some("monster".to_string());
+        } else if before_lower.ends_with("spells/traps") || before_lower.ends_with("spell/trap") {
+            return Some("Spell/Trap".to_string());
+        } else if before_lower.ends_with("cards") || before_lower.ends_with("card(s)") {
+            return Some("cards".to_string());
+        } else if before_lower.ends_with("card") {
+            return Some("card".to_string());
+        }
+    }
+
+    if !is_preceded_by_card_mention_marker(before_quote) {
+        if let Some(cat) = detect_archetype_category_suffix(after_quote) {
+            return Some(cat);
+        }
+        if has_name_containment_suffix(after_quote) {
+            return Some(infer_category_from_before_quote(before_quote));
+        }
+    }
+
+    // Text-mention category phrases like `mentions "Union monster" in its text`
+    if after_quote
+        .trim_start()
+        .to_ascii_lowercase()
+        .starts_with("in its text")
+    {
+        return Some("card".to_string());
+    }
+
+    None
+}
+
 /// Checks whether the text immediately after a closing quote `"` starts with an archetype
 /// category classifier (`monster`, `monsters`, `Spell/Trap`, `card`, `Tuner`, `Fusion Monster`, etc.),
-/// or ` or "Y" <classifier>`.
+/// or a conjoined list of quoted archetypes (`"A", "B", and/or "C" <classifier>`).
 pub(crate) fn detect_archetype_category_suffix(after_quote: &str) -> Option<String> {
     let trimmed = after_quote.trim_start();
     if trimmed.is_empty() {
@@ -428,30 +568,162 @@ pub(crate) fn detect_archetype_category_suffix(after_quote: &str) -> Option<Stri
         return Some(cat.to_string());
     }
 
-    // Conjoined archetype check: e.g., `"Elemental HERO" or "Neo-Spacian" monster`
-    let lower = trimmed.to_ascii_lowercase();
-    if lower.starts_with("or \"") || lower.starts_with("and/or \"") {
-        if let Some(first_q) = trimmed.find('"') {
-            if let Some(second_q_rel) = trimmed[first_q + 1..].find('"') {
-                let after_second = trimmed[first_q + 1 + second_q_rel + 1..].trim_start();
-                if let Some(cat) = match_leading_category_noun(after_second) {
-                    return Some(cat.to_string());
-                }
-            }
+    // Conjoined archetype list check: e.g., `"Elemental HERO" or "Neo-Spacian" monster`,
+    // `"True Draco" and "True King" monsters`, `"A", "B", or "C" cards`
+    let after_list = skip_conjoined_quoted_list(trimmed);
+    if after_list.len() < trimmed.len() {
+        if let Some(cat) = match_leading_category_noun(after_list) {
+            return Some(cat.to_string());
         }
     }
 
     None
 }
 
+pub(crate) fn has_name_containment_suffix(after_quote: &str) -> bool {
+    let trimmed = after_quote.trim_start();
+    if trimmed.is_empty() {
+        return false;
+    }
+    if matches_in_its_name_phrase(trimmed) {
+        return true;
+    }
+    let after_list = skip_conjoined_quoted_list(trimmed);
+    after_list.len() < trimmed.len() && matches_in_its_name_phrase(after_list)
+}
+
+fn matches_in_its_name_phrase(s: &str) -> bool {
+    let lower = s.trim_start().to_ascii_lowercase();
+    for prefix in [
+        "in their names",
+        "in their name",
+        "in its name",
+        "in their original names",
+        "in its original name",
+        "in the card name",
+        "in their card names",
+    ] {
+        if let Some(rest) = lower.strip_prefix(prefix) {
+            let boundary_ok = match rest.as_bytes().first().copied() {
+                None => true,
+                Some(b) => !b.is_ascii_alphanumeric(),
+            };
+            if boundary_ok {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn infer_category_from_before_quote(before_quote: &str) -> String {
+    let lower = before_quote.to_ascii_lowercase();
+    if lower.contains("monsters") || lower.contains("monster(s)") {
+        "monsters".to_string()
+    } else if lower.contains("monster") {
+        "monster".to_string()
+    } else if lower.contains("spell/trap") || lower.contains("spells/traps") {
+        "Spell/Trap".to_string()
+    } else if lower.contains("spell") {
+        "Spell".to_string()
+    } else if lower.contains("trap") {
+        "Trap".to_string()
+    } else {
+        "card".to_string()
+    }
+}
+
+fn skip_conjoined_quoted_list(mut s: &str) -> &str {
+    loop {
+        let trimmed = s.trim_start();
+        let lower = trimmed.to_ascii_lowercase();
+        let conj_len = [
+            ", and/or \"",
+            ", and \"",
+            ", or \"",
+            ", \"",
+            "and/or \"",
+            "and \"",
+            "or \"",
+            "through \"",
+        ]
+        .into_iter()
+        .find_map(|prefix| {
+            if lower.starts_with(prefix) {
+                Some(prefix.len() - 1)
+            } else {
+                None
+            }
+        });
+
+        let Some(q_open) = conj_len else {
+            break;
+        };
+        let after_open = &trimmed[q_open + 1..];
+        let Some(q_close_rel) = after_open.find('"') else {
+            break;
+        };
+        s = &after_open[q_close_rel + 1..];
+    }
+    s.trim_start()
+}
+
 fn match_leading_category_noun(s: &str) -> Option<&'static str> {
     let lower = s.to_ascii_lowercase();
     // Ordered longest first
     const CATEGORY_SUFFIXES: &[(&str, &str)] = &[
+        ("fusion, synchro, xyz, and/or link monsters", "monsters"),
+        ("fusion, synchro, xyz, and/or link monster", "monster"),
+        ("fusion, synchro, xyz, or link monsters", "monsters"),
+        ("fusion, synchro, xyz, or link monster", "monster"),
+        ("beast-warrior-type monsters", "monsters"),
+        ("beast-warrior-type monster", "monster"),
+        ("winged beast-type monsters", "monsters"),
+        ("winged beast-type monster", "monster"),
+        ("sea serpent-type monsters", "monsters"),
+        ("sea serpent-type monster", "monster"),
+        ("quick-play spell cards", "Quick-Play Spells"),
+        ("quick-play spell card", "Quick-Play Spell"),
+        ("continuous spell cards", "Continuous Spells"),
+        ("continuous spell card", "Continuous Spell"),
+        ("continuous spell/traps", "Spells/Traps"),
+        ("continuous spell/trap", "Spell/Trap"),
+        ("continuous trap cards", "Continuous Traps"),
+        ("continuous trap card", "Continuous Trap"),
+        ("normal or quick-play spells", "Spells"),
+        ("normal or quick-play spell", "Spell"),
+        ("field or continuous spells", "Spells"),
+        ("field or continuous spell", "Spell"),
+        ("fusion or synchro monsters", "monsters"),
+        ("fusion or synchro monster", "monster"),
+        ("synchro or xyz monsters", "monsters"),
+        ("synchro or xyz monster", "monster"),
+        ("fusion or link monsters", "monsters"),
+        ("fusion or link monster", "monster"),
+        ("xyz or link monsters", "monsters"),
+        ("xyz or link monster", "monster"),
+        ("or dinosaur monsters", "monsters"),
+        ("or dinosaur monster", "monster"),
+        ("counter trap cards", "Counter Traps"),
+        ("counter trap card", "Counter Trap"),
+        ("ritual spell cards", "Ritual Spells"),
+        ("ritual spell card", "Ritual Spell"),
+        ("normal spell cards", "Spells"),
+        ("normal spell card", "Spell"),
+        ("normal trap cards", "Traps"),
+        ("normal trap card", "Trap"),
+        ("normal spells/traps", "Spells/Traps"),
+        ("normal spell/trap", "Spell/Trap"),
+        ("equip spell cards", "Equip Spells"),
+        ("equip spell card", "Equip Spell"),
+        ("field spell cards", "Field Spells"),
+        ("field spell card", "Field Spell"),
         ("pendulum monsters", "Pendulum Monsters"),
         ("pendulum monster", "Pendulum Monster"),
         ("synchro monsters", "Synchro Monsters"),
         ("synchro monster", "Synchro Monster"),
+        ("synchro tuners", "Tuners"),
+        ("synchro tuner", "Tuner"),
         ("fusion monsters", "Fusion Monsters"),
         ("fusion monster", "Fusion Monster"),
         ("ritual monsters", "Ritual Monsters"),
@@ -460,6 +732,14 @@ fn match_leading_category_noun(s: &str) -> Option<&'static str> {
         ("normal monster", "Normal Monster"),
         ("effect monsters", "Effect Monsters"),
         ("effect monster", "Effect Monster"),
+        ("spirit monsters", "monsters"),
+        ("spirit monster", "monster"),
+        ("gemini monsters", "monsters"),
+        ("gemini monster", "monster"),
+        ("union monsters", "monsters"),
+        ("union monster", "monster"),
+        ("tuner monsters", "Tuners"),
+        ("tuner monster", "Tuner"),
         ("link monsters", "Link Monsters"),
         ("link monster", "Link Monster"),
         ("xyz monsters", "Xyz Monsters"),
@@ -478,10 +758,21 @@ fn match_leading_category_noun(s: &str) -> Option<&'static str> {
         ("continuous trap", "Continuous Trap"),
         ("counter traps", "Counter Traps"),
         ("counter trap", "Counter Trap"),
+        ("normal spells", "Spells"),
+        ("normal spell", "Spell"),
+        ("normal traps", "Traps"),
+        ("normal trap", "Trap"),
         ("equip spells", "Equip Spells"),
         ("equip spell", "Equip Spell"),
+        ("equip cards", "cards"),
+        ("equip card", "card"),
         ("field spells", "Field Spells"),
         ("field spell", "Field Spell"),
+        ("spell/trap cards", "Spells/Traps"),
+        ("spell/trap card", "Spell/Trap"),
+        ("spell or trap cards", "Spells/Traps"),
+        ("spell or trap card", "Spell/Trap"),
+        ("spells or traps", "Spells/Traps"),
         ("spells/traps", "Spells/Traps"),
         ("spell/trap", "Spell/Trap"),
         ("spell or trap", "Spell or Trap"),
@@ -491,6 +782,8 @@ fn match_leading_category_noun(s: &str) -> Option<&'static str> {
         ("spell card", "Spell Card"),
         ("trap cards", "Trap Cards"),
         ("trap card", "Trap Card"),
+        ("non-tuner monsters", "non-Tuners"),
+        ("non-tuner monster", "non-Tuner"),
         ("non-tuners", "non-Tuners"),
         ("non-tuner", "non-Tuner"),
         ("monsters", "monsters"),

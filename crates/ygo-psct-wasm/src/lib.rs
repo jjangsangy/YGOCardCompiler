@@ -6,6 +6,10 @@ pub mod requirements;
 pub use crate::app::{
     CorpusCategoryFilter, RequirementPresetKey, Route, SandboxPresetKey, WorkspaceTab,
 };
+pub use crate::components::psct_inspector::active_query_for_entity;
+pub use crate::components::requirement_drawer::{
+    expand_requirements_for_drawer, format_friendly_group_title,
+};
 pub use crate::requirements::{build_resolved_requirements, CardSummary, ResolvedRequirementSet};
 
 use serde::Serialize;
@@ -366,5 +370,134 @@ mod tests {
         assert!(baronne_json.contains("Baronne de Fleur"));
         let desc_only_json = engine.search_cards_json("excavate", 10);
         assert!(!desc_only_json.contains("Pot of Prosperity"));
+    }
+
+    #[test]
+    fn astrograph_sorcerer_and_corpus_selectable_entities_open_related_cards_entries() {
+        let index = CardIndex::builtin_demo_index();
+        let astro = index.get_card(76794549).expect("Astrograph Sorcerer");
+        let astro_doc = compile_card(astro, Some(&index));
+        let astro_reqs = build_resolved_requirements(astro, &astro_doc, &index);
+
+        // 1. Default Related Cards drawer for Astrograph Sorcerer includes all 4 Dragon groups + named cards
+        let default_drawer = expand_requirements_for_drawer(astro.id, &astro_reqs, None, &index);
+        let default_titles: Vec<String> = default_drawer
+            .iter()
+            .map(|r| format_friendly_group_title(&r.label))
+            .collect();
+        for expected_title in [
+            "Specifically Named Cards",
+            "\"Pendulum Dragon\" Monsters",
+            "\"Xyz Dragon\" Monsters",
+            "\"Synchro Dragon\" Monsters",
+            "\"Fusion Dragon\" Monsters",
+        ] {
+            let group = default_drawer
+                .iter()
+                .find(|r| format_friendly_group_title(&r.label) == expected_title)
+                .unwrap_or_else(|| {
+                    panic!(
+                        "Astrograph Sorcerer Related Cards missing '{expected_title}' in {default_titles:?}"
+                    )
+                });
+            assert!(
+                !group.cards.is_empty(),
+                "Related Cards group '{expected_title}' on Astrograph Sorcerer must not be empty"
+            );
+        }
+
+        // 2. Selecting each selectable entity in Astrograph Sorcerer resolves an ActiveRequirementQuery
+        //    and places its corresponding non-empty Related Cards entry at index 0
+        let selectable_entities: Vec<_> = astro_doc
+            .all_entities()
+            .into_iter()
+            .filter(|ann| active_query_for_entity(&ann.entity).is_some())
+            .collect();
+        assert_eq!(
+            selectable_entities.len(),
+            7,
+            "Astrograph Sorcerer must have 7 selectable entities (Stargazer Magician, Astrograph Sorcerer, Pendulum Dragon, Xyz Dragon, Synchro Dragon, Fusion Dragon, Supreme King Z-ARC)"
+        );
+
+        for ann in selectable_entities {
+            let active_req = active_query_for_entity(&ann.entity)
+                .expect("Selectable entity must produce ActiveRequirementQuery");
+            let expanded =
+                expand_requirements_for_drawer(astro.id, &astro_reqs, Some(&active_req), &index);
+            assert!(
+                !expanded.is_empty(),
+                "Selecting {:?} on Astrograph Sorcerer must produce Related Cards groups",
+                ann.entity
+            );
+            assert!(
+                !expanded[0].cards.is_empty(),
+                "Top Related Cards group '{}' for {:?} on Astrograph Sorcerer must have matching cards",
+                expanded[0].label,
+                ann.entity
+            );
+        }
+
+        // 3. Full 14,139-card corpus invariant: every non-Normal-Monster card in cards-index.bin
+        //    has zero unresolved EntitySpan::Card { id: 0 } entities, and selecting any entity
+        //    on multi-reference cards opens a non-empty Related Cards entry at index 0.
+        let bin_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .and_then(|p| p.parent())
+            .unwrap()
+            .join("web/public/data/cards-index.bin");
+        if let Ok(bytes) = std::fs::read(&bin_path) {
+            let full_index = CardIndex::from_bincode_bytes(&bytes).expect("decode cards-index.bin");
+            assert!(full_index.cards().len() > 14000);
+
+            let mut unresolved_effect_cards = Vec::new();
+            for card in full_index.cards() {
+                if card.card_type.contains(CardType::NORMAL) && !card.card_type.is_pendulum() {
+                    continue;
+                }
+                let doc = compile_card(card, Some(&full_index));
+                for ann in doc.all_entities() {
+                    if let ygo_psct_core::types::EntitySpan::Card { id: 0, name } = &ann.entity {
+                        unresolved_effect_cards.push((card.id, card.name.clone(), name.clone()));
+                    }
+                }
+            }
+            assert!(
+                unresolved_effect_cards.is_empty(),
+                "Found unresolved EntitySpan::Card {{ id: 0 }} in effect cards: {:?}",
+                &unresolved_effect_cards[..unresolved_effect_cards.len().min(20)]
+            );
+
+            // Check representative complex cards in the full 14k corpus
+            for &cid in &[
+                76794549u32, // Astrograph Sorcerer
+                23020408,    // Soul Servant
+                47222536,    // Dark Magical Circle
+                1784686,     // The Eye of Timaeus
+                92714517,    // Big Welcome Labrynth
+                23893227,    // Cyber Dragon Core
+                92731385,    // Tearlaments Kitkallos
+            ] {
+                let c = full_index.get_card(cid).expect("card in full index");
+                let doc = compile_card(c, Some(&full_index));
+                let reqs = build_resolved_requirements(c, &doc, &full_index);
+                for ann in doc.all_entities() {
+                    if let Some(active_q) = active_query_for_entity(&ann.entity) {
+                        let expanded = expand_requirements_for_drawer(
+                            c.id,
+                            &reqs,
+                            Some(&active_q),
+                            &full_index,
+                        );
+                        assert!(
+                            !expanded.is_empty() && !expanded[0].cards.is_empty(),
+                            "Card {} ({}) entity {:?} failed to open non-empty Related Cards entry",
+                            c.name,
+                            c.id,
+                            ann.entity
+                        );
+                    }
+                }
+            }
+        }
     }
 }

@@ -1,9 +1,6 @@
 use crate::db::CardIndex;
 use crate::lexer::ProtectionMap;
-use crate::ner::{
-    detect_archetype_category_suffix, is_counter_entity_name, is_preceded_by_card_mention_marker,
-    is_token_entity_name,
-};
+use crate::ner::{detect_archetype_context, is_counter_entity_name, is_token_entity_name};
 use crate::types::{Attribute, CardData, CardType, Race};
 use serde::{Deserialize, Serialize};
 
@@ -392,16 +389,15 @@ pub fn extract_queries_from_clause(
             continue;
         }
         let before_quote = &clause_text[..q.outer.start];
-        if is_preceded_by_card_mention_marker(before_quote)
-            || before_quote
-                .trim_end()
-                .to_ascii_lowercase()
-                .ends_with("except")
+        if before_quote
+            .trim_end()
+            .to_ascii_lowercase()
+            .ends_with("except")
         {
             continue;
         }
         let after_quote = &clause_text[q.outer.end..];
-        if let Some(category_suffix) = detect_archetype_category_suffix(after_quote) {
+        if let Some(category_suffix) = detect_archetype_context(inner, before_quote, after_quote) {
             let setcode = index.lookup_archetype_setcode(inner);
             let base_query = build_archetype_query(inner, setcode, &category_suffix);
             let final_query = attach_except_clause(base_query, after_quote, index);

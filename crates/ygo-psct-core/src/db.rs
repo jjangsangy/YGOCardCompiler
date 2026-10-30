@@ -300,7 +300,24 @@ impl CardIndex {
     }
 
     pub fn lookup_card_id_by_name(&self, name: &str) -> Option<u32> {
-        self.name_to_id.get(&name.to_ascii_lowercase()).copied()
+        let lower = name.to_ascii_lowercase();
+        if let Some(&id) = self.name_to_id.get(&lower) {
+            return Some(id);
+        }
+        let alias_target = match lower.as_str() {
+            "frog the jam" => Some("slime toad"),
+            "null and void" => Some("muko"),
+            "dark trap hole" => Some("darkfall"),
+            "legendary dragon timaeus" => Some("the eye of timaeus"),
+            "legendary dragon critias" => Some("the fang of critias"),
+            "legendary dragon hermos" => Some("the claw of hermos"),
+            "i" => Some("spirit message \"i\""),
+            "n" => Some("spirit message \"n\""),
+            "a" => Some("spirit message \"a\""),
+            "l" => Some("spirit message \"l\""),
+            _ => None,
+        };
+        alias_target.and_then(|target| self.name_to_id.get(target).copied())
     }
 
     pub fn lookup_archetype_setcode(&self, name: &str) -> Option<u16> {
@@ -458,6 +475,30 @@ impl CardIndex {
             ArchetypeEntry {
                 setcode: 0x2e,
                 name: "Gravekeeper's".to_string(),
+            },
+            ArchetypeEntry {
+                setcode: 0x10f2,
+                name: "Pendulum Dragon".to_string(),
+            },
+            ArchetypeEntry {
+                setcode: 0x2073,
+                name: "Xyz Dragon".to_string(),
+            },
+            ArchetypeEntry {
+                setcode: 0x2017,
+                name: "Synchro Dragon".to_string(),
+            },
+            ArchetypeEntry {
+                setcode: 0x1046,
+                name: "Fusion Dragon".to_string(),
+            },
+            ArchetypeEntry {
+                setcode: 0x20f8,
+                name: "Supreme King Dragon".to_string(),
+            },
+            ArchetypeEntry {
+                setcode: 0x99,
+                name: "Odd-Eyes".to_string(),
             },
         ];
 
@@ -700,7 +741,97 @@ impl CardIndex {
                 race: Race::SPELLCASTER,
                 attribute: Attribute::DARK,
                 setcode: 0,
-                desc: "[ Pendulum Effect ]\nDuring your Main Phase: You can destroy this card, and if you do, take 1 \"Stargazer Magician\" from your hand or Deck, and either place it in your Pendulum Zone or Special Summon it. You can only use this effect of \"Astrograph Sorcerer\" once per turn.\n----------------------------------------\n[ Monster Effect ]\nIf a card(s) you control is destroyed by battle or card effect: You can Special Summon this card from your hand, then you can choose 1 monster in the GY, Extra Deck, or that is banished, that was destroyed this turn, and add 1 monster with the same name from your Deck to your hand.".to_string(),
+                desc: "[ Pendulum Effect ]\nDuring your Main Phase: You can destroy this card, and if you do, take 1 \"Stargazer Magician\" from your hand or Deck, and either place it in your Pendulum Zone or Special Summon it. You can only use this effect of \"Astrograph Sorcerer\" once per turn.\n----------------------------------------\n[ Monster Effect ]\nIf a card(s) you control is destroyed by battle or card effect: You can Special Summon this card from your hand, then you can choose 1 monster in the GY, Extra Deck, or that is banished, and that was destroyed this turn, and add 1 monster with the same name from your Deck to your hand. You can banish this card you control, plus 4 monsters from your hand, field, and/or GY (1 each with \"Pendulum Dragon\", \"Xyz Dragon\", \"Synchro Dragon\", and \"Fusion Dragon\" in their names); Special Summon 1 \"Supreme King Z-ARC\" from your Extra Deck. (This is treated as a Fusion Summon.)".to_string(),
+                art: None,
+            },
+            CardData {
+                id: 94415058,
+                alias: 0,
+                conditional_alias: None,
+                name: "Stargazer Magician".to_string(),
+                card_type: CardType::MONSTER | CardType::PENDULUM | CardType::EFFECT,
+                atk: 1200,
+                def: 2400,
+                level: 5 | (1 << 24) | (1 << 16),
+                race: Race::SPELLCASTER,
+                attribute: Attribute::DARK,
+                setcode: 0x98,
+                desc: "[ Pendulum Effect ]\nIf a Pendulum Monster you control battles, your opponent cannot activate Spell Cards until the end of the Damage Step. Unless you have a \"Magician\" card or \"Odd-Eyes\" card in your other Pendulum Zone, this card's Pendulum Scale becomes 4.\n----------------------------------------\n[ Monster Effect ]\nOnce per turn, when exactly 1 other Pendulum Monster you control (and no other cards) is returned to your hand by an opponent's card effect (except during the Damage Step): You can Special Summon 1 monster from your hand with the same name as that returned to the hand.".to_string(),
+                art: None,
+            },
+            CardData {
+                id: 13331639,
+                alias: 0,
+                conditional_alias: None,
+                name: "Supreme King Z-ARC".to_string(),
+                card_type: CardType::MONSTER | CardType::FUSION | CardType::PENDULUM | CardType::EFFECT,
+                atk: 4000,
+                def: 4000,
+                level: 12 | (1 << 24) | (1 << 16),
+                race: Race::DRAGON,
+                attribute: Attribute::DARK,
+                setcode: 0xf8,
+                desc: "[ Pendulum Effect ]\nFusion, Synchro, and Xyz Monsters your opponent controls cannot activate their effects. Once per turn, when a card(s) is added from the Main Deck to your opponent's hand (except during the Draw Phase or the Damage Step): You can destroy that card(s).\n----------------------------------------\n[ Monster Effect ]\n4 Dragon monsters (1 Fusion, 1 Synchro, 1 Xyz, and 1 Pendulum)\nMust be Fusion Summoned. If this card is Special Summoned: Destroy all cards your opponent controls. Cannot be destroyed by your opponent's card effects. Your opponent cannot target this card with card effects. When this card destroys an opponent's monster by battle: You can Special Summon 1 \"Supreme King Dragon\" monster from your Deck or Extra Deck. If this card in the Monster Zone is destroyed by battle or card effect: You can place this card in your Pendulum Zone.".to_string(),
+                art: None,
+            },
+            CardData {
+                id: 16178681,
+                alias: 0,
+                conditional_alias: None,
+                name: "Odd-Eyes Pendulum Dragon".to_string(),
+                card_type: CardType::MONSTER | CardType::PENDULUM | CardType::EFFECT,
+                atk: 2500,
+                def: 2000,
+                level: 7 | (4 << 24) | (4 << 16),
+                race: Race::DRAGON,
+                attribute: Attribute::DARK,
+                setcode: 0x10f2_0099,
+                desc: "[ Pendulum Effect ]\nYou can reduce the battle damage you take from an attack involving a Pendulum Monster you control to 0. During your End Phase: You can destroy this card, and if you do, add 1 Pendulum Monster with 1500 or less ATK from your Deck to your hand. You can only use each Pendulum Effect of \"Odd-Eyes Pendulum Dragon\" once per turn.\n----------------------------------------\n[ Monster Effect ]\nIf this card battles an opponent's monster, any battle damage this card inflicts to your opponent is doubled.".to_string(),
+                art: None,
+            },
+            CardData {
+                id: 16195942,
+                alias: 0,
+                conditional_alias: None,
+                name: "Dark Rebellion Xyz Dragon".to_string(),
+                card_type: CardType::MONSTER | CardType::XYZ | CardType::EFFECT,
+                atk: 2500,
+                def: 2000,
+                level: 4,
+                race: Race::DRAGON,
+                attribute: Attribute::DARK,
+                setcode: 0x2073,
+                desc: "2 Level 4 monsters\nYou can detach 2 materials from this card, then target 1 face-up monster your opponent controls; its ATK becomes half its current ATK, and if it does, this card gains that lost ATK.".to_string(),
+                art: None,
+            },
+            CardData {
+                id: 82044279,
+                alias: 0,
+                conditional_alias: None,
+                name: "Clear Wing Synchro Dragon".to_string(),
+                card_type: CardType::MONSTER | CardType::SYNCHRO | CardType::EFFECT,
+                atk: 2500,
+                def: 2000,
+                level: 7,
+                race: Race::DRAGON,
+                attribute: Attribute::WIND,
+                setcode: 0x2017,
+                desc: "1 Tuner + 1+ non-Tuner monsters\nOnce per turn, when another Level 5 or higher monster activates its effect on the field (Quick Effect): You can negate the activation, and if you do, destroy it. Once per turn, when a monster effect is activated that targets 1 Level 5 or higher monster on the field (and no other cards) (Quick Effect): You can negate the activation, and if you do, destroy it. If this card's effect destroys a monster, this card gains ATK equal to the destroyed monster's original ATK until the end of this turn.".to_string(),
+                art: None,
+            },
+            CardData {
+                id: 41209827,
+                alias: 0,
+                conditional_alias: None,
+                name: "Starving Venom Fusion Dragon".to_string(),
+                card_type: CardType::MONSTER | CardType::FUSION | CardType::EFFECT,
+                atk: 2800,
+                def: 2000,
+                level: 8,
+                race: Race::DRAGON,
+                attribute: Attribute::DARK,
+                setcode: 0x1046,
+                desc: "2 DARK monsters on the field, except Tokens\nIf this card is Fusion Summoned: You can make this card gain ATK equal to 1 opponent's Special Summoned monster, until the end of this turn. Once per turn: You can target 1 Level 5 or higher monster your opponent controls; until the End Phase, this card's name becomes that monster's original name, and replace this effect with that monster's original effects. If this Fusion Summoned card is destroyed: You can destroy all your opponent's Special Summoned monsters.".to_string(),
                 art: None,
             },
             CardData {
@@ -977,8 +1108,14 @@ pub fn is_restriction_self_reference(raw_text: &str, span: crate::types::Span) -
     if prefix_lower.contains("this effect of")
         || prefix_lower.contains("following effect of")
         || prefix_lower.contains("each effect of")
+        || prefix_lower.contains("previous effect of")
+        || prefix_lower.contains("pendulum effect of")
+        || prefix_lower.contains("monster effect of")
         || prefix_lower.contains("only use")
         || prefix_lower.contains("only activate")
+        || prefix_lower.contains("only special summon")
+        || prefix_lower.contains("only control 1")
+        || prefix_lower.contains("always treated as")
         || prefix_lower.trim_end().ends_with("except")
     {
         return true;

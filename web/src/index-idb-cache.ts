@@ -1,6 +1,6 @@
 const IDB_NAME = "ygo-psct-index-db";
 const IDB_STORE = "index-blobs";
-const INDEX_CACHE_KEY = "cards-index-r8-v6";
+const INDEX_CACHE_KEY = "cards-index-r8-v7";
 
 export interface IndexLoadTelemetry {
   bytes: Uint8Array | null;

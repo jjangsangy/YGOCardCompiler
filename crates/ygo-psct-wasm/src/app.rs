@@ -2,7 +2,7 @@ use crate::bridge::{fetch_index_from_browser_cache, sleep_ms};
 use crate::components::card_svg::CardSvgView;
 use crate::components::card_tile::{CardTileVariant, CardTileView};
 use crate::components::duel_board::{format_friendly_step_title, DuelBoardView};
-use crate::components::psct_inspector::PsctInspectorView;
+use crate::components::psct_inspector::{AnnotatedTextSliceView, PsctInspectorView};
 use crate::components::requirement_drawer::RequirementDrawerView;
 use crate::components::{
     describe_frame_tag, format_card_subtitle, resolve_card_art_url_from_ptr,
@@ -1316,20 +1316,26 @@ fn WorkspaceRouteContent(
         }
     });
 
-    // When the user clicks an inline entity pill in PsctInspectorView or DuelBoardView,
+    // When the user clicks an inline entity pill in PsctInspectorView, CardSvgView, Hero Lore, or DuelBoardView,
     // navigate to the Related Cards (`Matches`) tab via Dioxus Router so Back returns to the previous tab.
-    let q_for_query_nav = q.clone();
+    let mut current_nav_params = use_signal(|| (current_card.id, tab, q.clone(), cat));
+    if *current_nav_params.peek() != (current_card.id, tab, q.clone(), cat) {
+        current_nav_params.set((current_card.id, tab, q.clone(), cat));
+    }
     let active_query_sig = ctx.active_query;
     let mut last_tab_sig = ctx.last_synced_tab;
-    let card_id_for_query_nav = current_card.id;
     use_effect(move || {
-        if active_query_sig().is_some() && tab != WorkspaceTab::Matches && last_tab_sig() == tab {
+        let (cur_card_id, cur_tab, cur_q, cur_cat) = current_nav_params();
+        if active_query_sig().is_some()
+            && cur_tab != WorkspaceTab::Matches
+            && last_tab_sig() == cur_tab
+        {
             last_tab_sig.set(WorkspaceTab::Matches);
             nav.push(Route::CardTab {
-                card_id: card_id_for_query_nav,
+                card_id: cur_card_id,
                 tab: WorkspaceTab::Matches,
-                q: q_for_query_nav.clone(),
-                cat,
+                q: cur_q,
+                cat: cur_cat,
             });
         }
     });
@@ -1518,7 +1524,11 @@ fn WorkspaceRouteContent(
                     div {
                         class: "hero-readable-lore-box",
                         id: "hero-readable-lore-box",
-                        "{current_card.desc}"
+                        AnnotatedTextSliceView {
+                            text: current_card.desc.clone(),
+                            card_index: ctx.card_index,
+                            active_query: ctx.active_query,
+                        }
                     }
                 }
 
@@ -1623,7 +1633,11 @@ fn WorkspaceRouteContent(
                                             "{format_friendly_step_title(*num, st)}"
                                         }
                                         span { class: "compact-step-desc",
-                                            "{st.subject_label}"
+                                            AnnotatedTextSliceView {
+                                                text: st.subject_label.clone(),
+                                                card_index: ctx.card_index,
+                                                active_query: ctx.active_query,
+                                            }
                                         }
                                     }
                                 }
@@ -1664,6 +1678,7 @@ fn WorkspaceRouteContent(
                             active_step_range: ctx.active_step_range,
                             active_query: ctx.active_query,
                             is_playing: ctx.is_playing,
+                            card_index: Some(ctx.card_index),
                             div {}
                         }
                     }

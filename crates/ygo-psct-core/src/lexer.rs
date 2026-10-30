@@ -37,10 +37,29 @@ impl ProtectionMap {
                     for flag in &mut in_quote[i..=close] {
                         *flag = true;
                     }
-                    quoted_spans.push(QuotedRegion {
-                        outer: Span::new(i, close + 1),
-                        inner: Span::new(i + 1, close),
-                    });
+                    if is_replacement_effect_quote(bytes, i) {
+                        let mut j = i + 1;
+                        while j < close {
+                            if bytes[j] == b'"' {
+                                if let Some(q_close) =
+                                    find_closing_quote_bounded(bytes, j + 1, close)
+                                {
+                                    quoted_spans.push(QuotedRegion {
+                                        outer: Span::new(j, q_close + 1),
+                                        inner: Span::new(j + 1, q_close),
+                                    });
+                                    j = q_close + 1;
+                                    continue;
+                                }
+                            }
+                            j += 1;
+                        }
+                    } else {
+                        quoted_spans.push(QuotedRegion {
+                            outer: Span::new(i, close + 1),
+                            inner: Span::new(i + 1, close),
+                        });
+                    }
                     i = close + 1;
                     continue;
                 }
@@ -108,28 +127,59 @@ impl ProtectionMap {
     }
 }
 
+fn is_replacement_effect_quote(bytes: &[u8], quote_pos: usize) -> bool {
+    let start = quote_pos.saturating_sub(50);
+    let prefix = String::from_utf8_lossy(&bytes[start..quote_pos]);
+    let lower = prefix.trim_end().to_ascii_lowercase();
+    lower.ends_with("effect become")
+        || lower.ends_with("effect becomes")
+        || lower.ends_with("effect instead becomes")
+        || lower.ends_with("effect to resolve becomes")
+        || lower.ends_with("effect of that normal spell becomes")
+        || lower.ends_with("effect activated by your opponent becomes")
+        || lower.ends_with("effect,")
+        || lower.ends_with("\" becomes")
+        || lower.ends_with("this card's effect")
+        || lower.ends_with("heads:")
+        || lower.ends_with("tails:")
+}
+
 fn find_closing_quote(bytes: &[u8], start: usize) -> Option<usize> {
-    let mut i = start;
-    while i < bytes.len() {
-        if bytes[i] == b'\n' || bytes[i] == b'\r' {
-            return None;
-        }
-        if bytes[i] == b'"' {
-            return Some(i);
-        }
-        i += 1;
-    }
-    None
+    find_closing_quote_bounded(bytes, start, bytes.len())
 }
 
 fn find_closing_quote_bounded(bytes: &[u8], start: usize, limit: usize) -> Option<usize> {
+    let max_end = limit.min(bytes.len());
+    let mut line_end = start;
+    while line_end < max_end && bytes[line_end] != b'\n' && bytes[line_end] != b'\r' {
+        line_end += 1;
+    }
+
+    let eff = start > 0 && is_replacement_effect_quote(bytes, start - 1);
+    let mut depth = 1usize;
     let mut i = start;
-    while i < limit && i < bytes.len() {
-        if bytes[i] == b'\n' || bytes[i] == b'\r' {
-            return None;
-        }
+    while i < line_end {
         if bytes[i] == b'"' {
-            return Some(i);
+            let rem_quotes = bytes[i + 1..line_end]
+                .iter()
+                .filter(|&&b| b == b'"')
+                .count();
+            let preceded_by_space_or_start = i == start || bytes[i - 1] == b' ';
+            let followed_by_word =
+                i + 1 < line_end && bytes[i + 1] != b'"' && !bytes[i + 1].is_ascii_whitespace();
+            if depth == 1
+                && preceded_by_space_or_start
+                && followed_by_word
+                && rem_quotes >= 2
+                && (eff || (i - start) <= 44)
+            {
+                depth += 1;
+            } else {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(i);
+                }
+            }
         }
         i += 1;
     }

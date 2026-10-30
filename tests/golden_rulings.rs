@@ -368,3 +368,88 @@ fn svg_card_renderer_supports_all_frame_types_and_link_arrows() {
         }
     }
 }
+
+#[test]
+fn astrograph_sorcerer_conjoined_dragon_archetypes_and_card_references() {
+    let index = CardIndex::builtin_demo_index();
+    let astro = index
+        .get_card(76794549)
+        .expect("Astrograph Sorcerer exists");
+    let doc = compile_card(astro, Some(&index));
+    assert_eq!(doc.reconstruct(), astro.desc);
+
+    let entities = doc.all_entities();
+    let archetypes: Vec<(&str, Option<u16>, &str)> = entities
+        .iter()
+        .filter_map(|ann| match &ann.entity {
+            EntitySpan::Archetype {
+                name,
+                setcode,
+                category_suffix,
+            } => Some((name.as_str(), *setcode, category_suffix.as_str())),
+            _ => None,
+        })
+        .collect();
+
+    assert_eq!(
+        archetypes,
+        vec![
+            ("Pendulum Dragon", Some(0x10f2), "monsters"),
+            ("Xyz Dragon", Some(0x2073), "monsters"),
+            ("Synchro Dragon", Some(0x2017), "monsters"),
+            ("Fusion Dragon", Some(0x1046), "monsters"),
+        ]
+    );
+
+    let card_refs: Vec<(u32, &str)> = entities
+        .iter()
+        .filter_map(|ann| match &ann.entity {
+            EntitySpan::Card { id, name } => Some((*id, name.as_str())),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        card_refs,
+        vec![
+            (94415058, "Stargazer Magician"),
+            (76794549, "Astrograph Sorcerer"),
+            (13331639, "Supreme King Z-ARC"),
+        ]
+    );
+
+    for (arch_name, setcode, expected_member) in [
+        ("Pendulum Dragon", Some(0x10f2), "Odd-Eyes Pendulum Dragon"),
+        ("Xyz Dragon", Some(0x2073), "Dark Rebellion Xyz Dragon"),
+        ("Synchro Dragon", Some(0x2017), "Clear Wing Synchro Dragon"),
+        (
+            "Fusion Dragon",
+            Some(0x1046),
+            "Starving Venom Fusion Dragon",
+        ),
+    ] {
+        let q = ygo_psct_core::query::build_archetype_query(arch_name, setcode, "monsters");
+        let hits: Vec<&str> = index
+            .evaluate_query(&q)
+            .iter()
+            .map(|c| c.name.as_str())
+            .collect();
+        assert!(
+            hits.contains(&expected_member),
+            "Archetype query for {arch_name} must match {expected_member}, got {hits:?}"
+        );
+    }
+
+    // Verify replacement effect quotes protect outer punctuation while tagging inner archetype entities
+    let replacement_text = r#"When a monster effect is activated (Quick Effect): You can Tribute this card; the activated effect becomes "Destroy 1 "Dark Magician" monster on the field"."#;
+    let rep_doc = compile_card_text(replacement_text, None, Some(&index));
+    assert_eq!(rep_doc.reconstruct(), replacement_text);
+    let rep_archetypes: Vec<&str> = rep_doc
+        .all_entities()
+        .into_iter()
+        .filter_map(|ann| match &ann.entity {
+            EntitySpan::Archetype { name, .. } => Some(name.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(rep_archetypes, vec!["Dark Magician"]);
+}

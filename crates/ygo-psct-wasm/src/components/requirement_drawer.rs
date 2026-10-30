@@ -12,7 +12,7 @@ use ygo_psct_core::rate_limiter::{
     compute_section_page_size, paginate_items, MAX_DRAWER_TOTAL_CARDS,
 };
 
-const MAX_DISPLAYED_GROUPS: usize = 6;
+pub const MAX_DISPLAYED_GROUPS: usize = 16;
 
 /// Strips compiler/filter prefixes and converts requirement labels into natural Yu-Gi-Oh! player headings.
 pub fn format_friendly_group_title(raw_label: &str) -> String {
@@ -91,35 +91,18 @@ pub fn filter_similar_cards(cards: &[CardSummary], raw_query: &str) -> Vec<CardS
     scored.into_iter().map(|(_, c)| c.clone()).collect()
 }
 
-#[component]
-pub fn RequirementDrawerView(
+/// Expands and orders the requirement sets displayed in the Related Cards drawer.
+/// When `active_req` is `Some`, its resolved group(s) are placed first at index 0.
+pub fn expand_requirements_for_drawer(
     current_card_id: u32,
-    card_index: Signal<Rc<CardIndex>>,
-    card_requirements: Vec<ResolvedRequirementSet>,
-    active_query: Signal<Option<ActiveRequirementQuery>>,
-    active_preset: Option<RequirementPresetKey>,
-    search_query: String,
-    category_filter: CorpusCategoryFilter,
-    is_visible: bool,
-    #[props(default)] on_select_card: Option<EventHandler<u32>>,
-) -> Element {
-    let mut section_pages = use_signal(HashMap::<usize, usize>::new);
-    let mut section_searches = use_signal(HashMap::<usize, String>::new);
-    let mut last_card_id = use_signal(|| current_card_id);
-
-    if last_card_id() != current_card_id {
-        last_card_id.set(current_card_id);
-        section_pages.set(HashMap::new());
-        section_searches.set(HashMap::new());
-    }
-
-    let active_req = active_query();
-    let idx_rc = card_index();
-
+    card_requirements: &[ResolvedRequirementSet],
+    active_req: Option<&ActiveRequirementQuery>,
+    idx_rc: &CardIndex,
+) -> Vec<ResolvedRequirementSet> {
     let mut expanded_requirements: Vec<ResolvedRequirementSet> = Vec::new();
     let mut seen_named_cards: HashSet<u32> = HashSet::new();
 
-    let base_sets: Vec<ResolvedRequirementSet> = if let Some(req) = &active_req {
+    let base_sets: Vec<ResolvedRequirementSet> = if let Some(req) = active_req {
         let mut matches: Vec<CardSummary> = if req.label.starts_with("Cards that use ")
             || req.label.starts_with("Cards that summon ")
         {
@@ -141,16 +124,31 @@ pub fn RequirementDrawerView(
         };
 
         if matches.is_empty() {
-            if let CardQuery::Archetype {
-                name,
-                setcode: None,
-            } = &req.query
-            {
-                matches = idx_rc
-                    .find_cards_with_desc_substring(name, current_card_id)
-                    .into_iter()
-                    .map(CardSummary::from)
-                    .collect();
+            match &req.query {
+                CardQuery::Archetype {
+                    name,
+                    setcode: None,
+                } => {
+                    matches = idx_rc
+                        .find_cards_with_desc_substring(name, current_card_id)
+                        .into_iter()
+                        .map(CardSummary::from)
+                        .collect();
+                }
+                CardQuery::And(children) => {
+                    if let Some(CardQuery::Archetype {
+                        name,
+                        setcode: None,
+                    }) = children.first()
+                    {
+                        matches = idx_rc
+                            .find_cards_with_desc_substring(name, current_card_id)
+                            .into_iter()
+                            .map(CardSummary::from)
+                            .collect();
+                    }
+                }
+                _ => {}
             }
         }
 
@@ -160,14 +158,18 @@ pub fn RequirementDrawerView(
             query: req.query.clone(),
             cards: matches,
         }];
-        for existing in &card_requirements {
-            if existing.label != req.label && existing.query != req.query {
+        let req_friendly = format_friendly_group_title(&req.label);
+        for existing in card_requirements {
+            if existing.label != req.label
+                && existing.query != req.query
+                && format_friendly_group_title(&existing.label) != req_friendly
+            {
                 combined.push(existing.clone());
             }
         }
         combined
     } else {
-        card_requirements.clone()
+        card_requirements.to_vec()
     };
 
     let mut primary_active_sets: Vec<ResolvedRequirementSet> = Vec::new();
@@ -177,7 +179,9 @@ pub fn RequirementDrawerView(
     for (idx, set) in base_sets.into_iter().enumerate() {
         let is_active_first = active_req.is_some() && idx == 0;
         if let CardQuery::MentionsCard(target_id) = set.query {
-            if target_id != current_card_id && seen_named_cards.insert(target_id) {
+            if (target_id != current_card_id || is_active_first)
+                && seen_named_cards.insert(target_id)
+            {
                 if let Some(target_card) = idx_rc.get_card(target_id) {
                     if is_active_first {
                         primary_active_sets.push(ResolvedRequirementSet {
@@ -244,6 +248,44 @@ pub fn RequirementDrawerView(
     if expanded_requirements.len() > MAX_DISPLAYED_GROUPS {
         expanded_requirements.truncate(MAX_DISPLAYED_GROUPS);
     }
+
+    expanded_requirements
+}
+
+#[component]
+pub fn RequirementDrawerView(
+    current_card_id: u32,
+    card_index: Signal<Rc<CardIndex>>,
+    card_requirements: Vec<ResolvedRequirementSet>,
+    active_query: Signal<Option<ActiveRequirementQuery>>,
+    active_preset: Option<RequirementPresetKey>,
+    search_query: String,
+    category_filter: CorpusCategoryFilter,
+    is_visible: bool,
+    #[props(default)] on_select_card: Option<EventHandler<u32>>,
+) -> Element {
+    let mut section_pages = use_signal(HashMap::<usize, usize>::new);
+    let mut section_searches = use_signal(HashMap::<usize, String>::new);
+    let mut last_card_id = use_signal(|| current_card_id);
+    let mut last_active_label = use_signal(|| None::<String>);
+
+    let active_req = active_query();
+    let active_label = active_req.as_ref().map(|r| r.label.clone());
+
+    if last_card_id() != current_card_id || last_active_label() != active_label {
+        last_card_id.set(current_card_id);
+        last_active_label.set(active_label);
+        section_pages.set(HashMap::new());
+        section_searches.set(HashMap::new());
+    }
+
+    let idx_rc = card_index();
+    let expanded_requirements = expand_requirements_for_drawer(
+        current_card_id,
+        &card_requirements,
+        active_req.as_ref(),
+        &idx_rc,
+    );
 
     let group_count = expanded_requirements.len().max(1);
     let section_page_size = compute_section_page_size(group_count, MAX_DRAWER_TOTAL_CARDS);

@@ -1,9 +1,12 @@
 use crate::components::{resolve_highlighted_step_range, ActiveRequirementQuery};
 use dioxus::prelude::*;
+use std::rc::Rc;
+use ygo_psct_core::db::CardIndex;
+use ygo_psct_core::ner::annotate_clause_span;
 use ygo_psct_core::query::{build_archetype_query, format_archetype_label, CardQuery};
 use ygo_psct_core::svg_card::ocg_circled_number;
 use ygo_psct_core::types::{
-    AnnotatedSpan, Block, CardData, CardDocument, ConjunctionKind, EntitySpan, ParsedSentence,
+    AnnotatedSpan, Block, CardData, CardDocument, ConjunctionKind, EntitySpan, ParsedSentence, Span,
 };
 use ygo_psct_core::visualizer::VisualStep;
 
@@ -944,6 +947,75 @@ pub fn PsctSentenceView(
     }
 }
 
+/// Builds the `ActiveRequirementQuery` corresponding to a selectable `EntitySpan`.
+pub fn active_query_for_entity(entity: &EntitySpan) -> Option<ActiveRequirementQuery> {
+    match entity {
+        EntitySpan::PlainText | EntitySpan::QuickEffectMarker => None,
+        EntitySpan::Card { id, name } => {
+            if *id > 0 {
+                Some(ActiveRequirementQuery {
+                    label: format!("Cards that mention \"{}\"", name),
+                    rule_note: format!(
+                        "Ruling Tip: Only includes cards that specifically mention the card name \"{name}\" in their text. Cards that only say '\"{name}\" monster' (like \"The Eye of Timaeus\") refer to the archetype instead and are not included."
+                    ),
+                    query: CardQuery::MentionsCard(*id),
+                })
+            } else {
+                Some(ActiveRequirementQuery {
+                    label: format!("Cards that mention \"{}\"", name),
+                    rule_note: format!(
+                        "Ruling Tip: Matches cards whose name or effect text mentions \"{name}\"."
+                    ),
+                    query: CardQuery::Archetype {
+                        name: name.clone(),
+                        setcode: None,
+                    },
+                })
+            }
+        }
+        EntitySpan::Archetype {
+            name,
+            setcode,
+            category_suffix,
+        } => {
+            let query = build_archetype_query(name, *setcode, category_suffix);
+            let label = format_archetype_label(name, category_suffix);
+            Some(ActiveRequirementQuery {
+                label,
+                rule_note: format!(
+                    "Ruling Tip: Matches any card with \"{name}\" in its name (or treated as an \"{name}\" card). Saying '\"{name}\" monster' does not count as specifically mentioning the card \"{name}\"."
+                ),
+                query,
+            })
+        }
+        EntitySpan::Token { name } => Some(ActiveRequirementQuery {
+            label: format!("Cards that summon \"{}\"", name),
+            rule_note: format!(
+                "Ruling Tip: Tokens are Special Summoned onto the field by card effects and do not go in the Main or Extra Deck. Below are cards whose effect text mentions \"{name}\"."
+            ),
+            query: CardQuery::Archetype {
+                name: name.clone(),
+                setcode: None,
+            },
+        }),
+        EntitySpan::Counter { name } => Some(ActiveRequirementQuery {
+            label: format!("Cards that use \"{}\"", name),
+            rule_note: format!(
+                "Ruling Tip: \"{name}\" is placed on face-up cards on the field. Below are cards whose effect text uses \"{name}\"."
+            ),
+            query: CardQuery::Archetype {
+                name: name.clone(),
+                setcode: None,
+            },
+        }),
+        EntitySpan::Requirement { label, query } => Some(ActiveRequirementQuery {
+            label: label.clone(),
+            rule_note: "Cards that match this requirement.".to_string(),
+            query: query.clone(),
+        }),
+    }
+}
+
 #[component]
 pub fn PsctLeavesView(
     raw_text: String,
@@ -954,12 +1026,12 @@ pub fn PsctLeavesView(
         for (leaf_idx , leaf) in leaves.into_iter().enumerate() {
             {
                 let text = leaf.span.slice(&raw_text).to_string();
+                let entity_for_click = leaf.entity.clone();
                 match leaf.entity {
                     EntitySpan::PlainText => rsx! {
                         span { key: "leaf-{leaf_idx}", "{text}" }
                     },
                     EntitySpan::Card { id, name } => {
-                        let card_name = name.clone();
                         rsx! {
                             span {
                                 key: "leaf-{leaf_idx}",
@@ -970,14 +1042,8 @@ pub fn PsctLeavesView(
                                 title: "Click to view \"{name}\" and cards that mention it",
                                 onclick: move |evt| {
                                     evt.stop_propagation();
-                                    if id > 0 {
-                                        active_query.set(Some(ActiveRequirementQuery {
-                                            label: format!("Cards that mention \"{}\"", card_name),
-                                            rule_note: format!(
-                                                "Ruling Tip: Only includes cards that specifically mention the card name \"{card_name}\" in their text. Cards that only say '\"{card_name}\" monster' (like \"The Eye of Timaeus\") refer to the archetype instead and are not included."
-                                            ),
-                                            query: CardQuery::MentionsCard(id),
-                                        }));
+                                    if let Some(q) = active_query_for_entity(&entity_for_click) {
+                                        active_query.set(Some(q));
                                     }
                                 },
                                 "{text}"
@@ -991,8 +1057,6 @@ pub fn PsctLeavesView(
                     } => {
                         let code = setcode.unwrap_or(0);
                         let code_hex = format!("0x{code:04x}");
-                        let arch_name = name.clone();
-                        let cat_suffix = category_suffix.clone();
                         rsx! {
                             span {
                                 key: "leaf-{leaf_idx}",
@@ -1004,22 +1068,15 @@ pub fn PsctLeavesView(
                                 title: "Click to view all \"{name}\" {category_suffix}",
                                 onclick: move |evt| {
                                     evt.stop_propagation();
-                                    let query = build_archetype_query(&arch_name, setcode, &cat_suffix);
-                                    let label = format_archetype_label(&arch_name, &cat_suffix);
-                                    active_query.set(Some(ActiveRequirementQuery {
-                                        label,
-                                        rule_note: format!(
-                                            "Ruling Tip: Matches any card with \"{arch_name}\" in its name (or treated as an \"{arch_name}\" card). Saying '\"{arch_name}\" monster' does not count as specifically mentioning the card \"{arch_name}\"."
-                                        ),
-                                        query,
-                                    }));
+                                    if let Some(q) = active_query_for_entity(&entity_for_click) {
+                                        active_query.set(Some(q));
+                                    }
                                 },
                                 "{text}"
                             }
                         }
                     }
                     EntitySpan::Token { name } => {
-                        let token_name = name.clone();
                         rsx! {
                             span {
                                 key: "leaf-{leaf_idx}",
@@ -1029,23 +1086,15 @@ pub fn PsctLeavesView(
                                 title: "Click to view cards that summon \"{name}\"",
                                 onclick: move |evt| {
                                     evt.stop_propagation();
-                                    active_query.set(Some(ActiveRequirementQuery {
-                                        label: format!("Cards that summon \"{}\"", token_name),
-                                        rule_note: format!(
-                                            "Ruling Tip: Tokens are Special Summoned onto the field by card effects and do not go in the Main or Extra Deck. Below are cards whose effect text mentions \"{token_name}\"."
-                                        ),
-                                        query: CardQuery::Archetype {
-                                            name: token_name.clone(),
-                                            setcode: None,
-                                        },
-                                    }));
+                                    if let Some(q) = active_query_for_entity(&entity_for_click) {
+                                        active_query.set(Some(q));
+                                    }
                                 },
                                 "{text}"
                             }
                         }
                     }
                     EntitySpan::Counter { name } => {
-                        let counter_name = name.clone();
                         rsx! {
                             span {
                                 key: "leaf-{leaf_idx}",
@@ -1055,16 +1104,9 @@ pub fn PsctLeavesView(
                                 title: "Click to view cards that use \"{name}\"",
                                 onclick: move |evt| {
                                     evt.stop_propagation();
-                                    active_query.set(Some(ActiveRequirementQuery {
-                                        label: format!("Cards that use \"{}\"", counter_name),
-                                        rule_note: format!(
-                                            "Ruling Tip: \"{counter_name}\" is placed on face-up cards on the field. Below are cards whose effect text uses \"{counter_name}\"."
-                                        ),
-                                        query: CardQuery::Archetype {
-                                            name: counter_name.clone(),
-                                            setcode: None,
-                                        },
-                                    }));
+                                    if let Some(q) = active_query_for_entity(&entity_for_click) {
+                                        active_query.set(Some(q));
+                                    }
                                 },
                                 "{text}"
                             }
@@ -1100,6 +1142,24 @@ pub fn PsctLeavesView(
                     },
                 }
             }
+        }
+    }
+}
+
+/// Renders an arbitrary card/clause text snippet with annotated selectable entity spans (`PsctLeavesView`).
+#[component]
+pub fn AnnotatedTextSliceView(
+    text: String,
+    card_index: Signal<Rc<CardIndex>>,
+    active_query: Signal<Option<ActiveRequirementQuery>>,
+) -> Element {
+    let idx_rc = card_index();
+    let leaves = annotate_clause_span(&text, Span::new(0, text.len()), idx_rc.ner(), Some(&idx_rc));
+    rsx! {
+        PsctLeavesView {
+            raw_text: text,
+            leaves,
+            active_query,
         }
     }
 }

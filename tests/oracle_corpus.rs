@@ -422,3 +422,270 @@ fn single_canonical_asset_and_stylesheet_locations_have_zero_duplicates() {
         );
     }
 }
+
+#[test]
+fn full_14k_corpus_quote_integrity_mentions_and_move_reason_invariants() {
+    let root = repo_root();
+    let bytes = std::fs::read(root.join("web/public/data/cards-index.bin"))
+        .expect("web/public/data/cards-index.bin must exist");
+    let index = CardIndex::from_bincode_bytes(&bytes).expect("deserialize cards-index.bin");
+    assert!(index.cards().len() >= 14000);
+
+    // 1. Quote Integrity Invariant across all 14,140 cards:
+    //    `ProtectionMap::build` and `tokenize_psct` must produce zero empty (`""`) or trailing-whitespace
+    //    corrupted quote spans across the entire corpus (including doubled quotes `""A Case for K9""`
+    //    and long embedded quotes like `Layer 19 "Sudden Incursion! Super Quantum Black!!"` on 98349765).
+    for card in index.cards() {
+        let map = ygo_psct_core::lexer::ProtectionMap::build(&card.desc);
+        for q in map.quoted_regions() {
+            let inner = q.inner.slice(&card.desc);
+            assert!(
+                !inner.trim().is_empty(),
+                "Card {} ({}) produced empty quoted region in ProtectionMap: {:?}",
+                card.id,
+                card.name,
+                card.desc
+            );
+            assert!(
+                !inner.ends_with(' '),
+                "Card {} ({}) produced trailing-space corrupted quote {:?} in {:?}",
+                card.id,
+                card.name,
+                inner,
+                card.desc
+            );
+        }
+
+        let tokens = ygo_psct_core::lexer::tokenize_psct(&card.desc);
+        for tok in tokens
+            .iter()
+            .filter(|t| t.tok == ygo_psct_core::lexer::Token::Quoted)
+        {
+            let inner = tok.unquoted_inner();
+            assert!(
+                !inner.trim().is_empty(),
+                "Card {} ({}) produced empty Token::Quoted in tokenize_psct",
+                card.id,
+                card.name
+            );
+            assert!(
+                !inner.ends_with(' '),
+                "Card {} ({}) produced trailing-space Token::Quoted {:?}",
+                card.id,
+                card.name,
+                inner
+            );
+        }
+    }
+
+    // Explicitly verify card 98349765 (`Layer 19 "Sudden Incursion! Super Quantum Black!!"`)
+    let card_98349765 = index.get_card(98349765).expect("98349765 in corpus");
+    let toks_98349765 = ygo_psct_core::lexer::tokenize_psct(&card_98349765.desc);
+    let quoted_98349765: Vec<&str> = toks_98349765
+        .iter()
+        .filter(|t| t.tok == ygo_psct_core::lexer::Token::Quoted)
+        .map(|t| t.unquoted_inner())
+        .collect();
+    assert!(
+        quoted_98349765.contains(&r#"Layer 19 "Sudden Incursion! Super Quantum Black!!""#),
+        "Expected full embedded quote on 98349765, got {quoted_98349765:?}"
+    );
+
+    // 2. Pre-Series-11 `"specifically lists [the card] 'X' in its text"` MentionsCard Invariant:
+    //    All 17 pre-Series-11 cards (and every card in the corpus using `lists [the card] "X" in its text`)
+    //    must register in `index.card_mentions(source_id, target_id)`.
+    let expected_mentions_pairs: &[(u32, u32, &str)] = &[
+        (
+            64655485,
+            89943723,
+            "Elemental HERO Brave Neos -> Elemental HERO Neos",
+        ),
+        (
+            1278431,
+            83104731,
+            "Ancient Gear Frame -> Ancient Gear Golem",
+        ),
+        (
+            41735184,
+            46986414,
+            "Dark Magic Inheritance -> Dark Magician",
+        ),
+        (
+            41735184,
+            38033121,
+            "Dark Magic Inheritance -> Dark Magician Girl",
+        ),
+        (
+            15771991,
+            10000010,
+            "Guardian Slime -> The Winged Dragon of Ra",
+        ),
+        (91500017, 15259703, "Toon Bookmark -> Toon World"),
+        (39392286, 12206212, "Harpie Perfumer -> Harpie Lady Sisters"),
+        (66386380, 12206212, "Harpie Oracle -> Harpie Lady Sisters"),
+        (71036835, 40640057, "Kuribee -> Kuriboh"),
+        (365213, 44508094, "Arrive in Light -> Stardust Dragon"),
+        (39015, 80280737, "Assault Sentinel -> Assault Mode Activate"),
+        (
+            48589580,
+            56433456,
+            "Celestial Knightlord Parshath -> The Sanctuary in the Sky",
+        ),
+        (
+            72283691,
+            72283691,
+            "Golden Castle of Stromberg -> Golden Castle of Stromberg",
+        ),
+    ];
+    for &(source_id, target_id, desc) in expected_mentions_pairs {
+        assert!(
+            index.card_mentions(source_id, target_id),
+            "MentionsCard invariant failed for {desc} ({source_id} -> {target_id})"
+        );
+    }
+
+    // Corpus-wide invariant: every card whose text has `lists [the card] "X" in its text` for a known card X
+    // must classify `"X"` as `EntitySpan::Card` (never `EntitySpan::Archetype`) and satisfy `card_mentions`.
+    let mut verified_in_its_text_cards = 0usize;
+    for card in index.cards() {
+        if !card.desc.contains("in its text") {
+            continue;
+        }
+        let doc = compile_card(card, Some(&index));
+        for ann in doc.all_entities() {
+            let before = &card.desc[..ann.span.start];
+            let after = &card.desc[ann.span.end..];
+            let has_mention_marker = ygo_psct_core::lexer::tokenize_psct(before)
+                .iter()
+                .rev()
+                .take(4)
+                .any(|t| t.tok == ygo_psct_core::lexer::Token::MentionsMarker);
+            if after.contains("in its text") && has_mention_marker {
+                let inner = ann.span.slice(&card.desc).trim_matches('"').trim();
+                if let Some(target_id) = index.lookup_card_id_by_name(inner) {
+                    assert!(
+                        matches!(ann.entity, EntitySpan::Card { id, .. } if id == target_id),
+                        "Card {} ({}) misclassified '{}' before 'in its text' as {:?}",
+                        card.id,
+                        card.name,
+                        inner,
+                        ann.entity
+                    );
+                    assert!(
+                        index.card_mentions(card.id, target_id),
+                        "Card {} ({}) missing from mentions_index for {}",
+                        card.id,
+                        card.name,
+                        inner
+                    );
+                    verified_in_its_text_cards += 1;
+                }
+            }
+        }
+    }
+    assert!(
+        verified_in_its_text_cards >= 17,
+        "Expected at least 17 'lists ... in its text' card mentions across corpus, found {verified_in_its_text_cards}"
+    );
+
+    // 3. MoveReason Coverage Invariant:
+    //    Verify all 13 `MoveReason` variants (`Send`, `Discard`, `Tribute`, `Destroy`, `Banish`, `Return`,
+    //    `AddToHand`, `Draw`, `SpecialSummon`, `NormalSummon`, `Set`, `Attach`, `Detach`) are emitted across the corpus.
+    let mut seen_reasons: HashSet<String> = HashSet::new();
+    for card in index.cards().iter().take(1500) {
+        let doc = compile_card(card, Some(&index));
+        for step in doc.all_visual_steps() {
+            if let Some(reason) = step.move_reason {
+                seen_reasons.insert(reason.as_str().to_string());
+            }
+        }
+    }
+    for expected_reason in [
+        MoveReason::Send,
+        MoveReason::Discard,
+        MoveReason::Tribute,
+        MoveReason::Destroy,
+        MoveReason::Banish,
+        MoveReason::Return,
+        MoveReason::AddToHand,
+        MoveReason::Draw,
+        MoveReason::SpecialSummon,
+        MoveReason::NormalSummon,
+        MoveReason::Set,
+        MoveReason::Attach,
+        MoveReason::Detach,
+    ] {
+        assert!(
+            seen_reasons.contains(expected_reason.as_str()),
+            "MoveReason::{:?} was never emitted across corpus sample",
+            expected_reason
+        );
+    }
+
+    // 4. Corpus-Wide Setcode Provenance & Reconciliation Invariants:
+    //    Every non-zero 16-bit setcode slot across all 14,141 cards in `cards-index.bin` must map to
+    //    a registered archetype in `index.archetypes()`, and `0x066`-family bitmask archetypes must
+    //    resolve without cross-contamination.
+    let registered_setcodes: HashSet<u16> = index.archetypes().iter().map(|a| a.setcode).collect();
+    let mut cdb_setcodes: HashSet<u16> = HashSet::new();
+    for card in index.cards() {
+        let mut raw = card.setcode;
+        for _ in 0..4 {
+            let part = (raw & 0xFFFF) as u16;
+            if part != 0 {
+                cdb_setcodes.insert(part);
+            }
+            raw >>= 16;
+        }
+    }
+    assert!(
+        cdb_setcodes.len() >= 615,
+        "Expected at least 615 distinct 16-bit setcodes in corpus, found {}",
+        cdb_setcodes.len()
+    );
+    for sc in &cdb_setcodes {
+        assert!(
+            registered_setcodes.contains(sc),
+            "16-bit setcode 0x{sc:04x} present in cards.cdb is missing from index.archetypes()"
+        );
+    }
+
+    assert_eq!(index.lookup_archetype_setcode("Magnet"), Some(0x1066));
+    assert_eq!(index.lookup_archetype_setcode("Warrior"), Some(0x2066));
+    assert_eq!(
+        index.lookup_archetype_setcode("Magnet Warrior"),
+        Some(0x3066)
+    );
+    assert_eq!(
+        index.lookup_archetype_setcode("Symphonic Warrior"),
+        Some(0x6066)
+    );
+    assert_eq!(
+        index.lookup_archetype_setcode("Magnet Warrior Sigma"),
+        Some(0xb066)
+    );
+    assert_eq!(index.lookup_archetype_setcode("Dark Tuner"), Some(0x01d5));
+    assert_eq!(index.lookup_archetype_setcode("White Knight"), Some(0x01d9));
+    assert_eq!(index.lookup_archetype_setcode("Dracotail"), Some(0x01c0));
+
+    // Verify stale un-layered Distribution strings.conf is also automatically reconciled against cards
+    let stale_conf = "\
+!setname 0x66 Warrior
+!setname 0x1066 Symphonic Warrior
+!setname 0x2066 Magnet Warrior
+!setname 0x534 Magnet
+!setname 0x600 Dark Tuner
+";
+    let stale_parsed = CardIndex::parse_strings_conf(stale_conf);
+    let mut cards_clone = index.cards().to_vec();
+    let reconciled = CardIndex::reconcile_archetypes_with_cards(&mut cards_clone, stale_parsed);
+    let rec_map: std::collections::HashMap<String, u16> = reconciled
+        .into_iter()
+        .map(|a| (a.name.to_ascii_lowercase(), a.setcode))
+        .collect();
+    assert_eq!(rec_map.get("warrior"), Some(&0x2066));
+    assert_eq!(rec_map.get("symphonic warrior"), Some(&0x6066));
+    assert_eq!(rec_map.get("magnet warrior"), Some(&0x3066));
+    assert_eq!(rec_map.get("magnet"), Some(&0x1066));
+    assert_eq!(rec_map.get("dark tuner"), Some(&0x01d5));
+}

@@ -248,6 +248,7 @@ impl RequirementPresetKey {
                 rule_note: String::new(),
                 query: CardQuery::And(vec![
                     CardQuery::LevelRankLink {
+                        kind: ygo_psct_core::lexer::LevelKind::Level,
                         op: CmpOp::Le,
                         value: 4,
                     },

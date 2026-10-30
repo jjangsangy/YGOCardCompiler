@@ -1,5 +1,5 @@
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::BTreeMap;
 use std::fs;
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -15,11 +15,11 @@ pub struct AssetManifest {
     pub archetype_count: usize,
     pub chunk_count: u8,
     /// Maps `card_id` -> 64-bit content hash for incremental errata detection.
-    pub content_hashes: HashMap<u32, u64>,
+    pub content_hashes: BTreeMap<u32, u64>,
     /// Maps `card_id` -> `ArtPointer` so existing packed art offsets are never re-downloaded.
-    pub art_pointers: HashMap<u32, ArtPointer>,
+    pub art_pointers: BTreeMap<u32, ArtPointer>,
     /// Maps normalized lowercase card name -> `(old_prerelease_id, ArtPointer)` for 9-digit -> 8-digit migration.
-    pub prerelease_name_art: HashMap<String, (u32, ArtPointer)>,
+    pub prerelease_name_art: BTreeMap<String, (u32, ArtPointer)>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

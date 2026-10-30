@@ -1,9 +1,10 @@
 use crate::app::{CorpusCategoryFilter, RequirementPresetKey, Route, WorkspaceTab};
 use crate::components::card_tile::{CardTileVariant, CardTileView};
 use crate::components::ActiveRequirementQuery;
+use crate::requirements::{matches_non_archetype_constraints, query_references_archetype};
 use crate::{CardSummary, ResolvedRequirementSet};
 use dioxus::prelude::*;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::rc::Rc;
 use ygo_psct_core::db::CardIndex;
 use ygo_psct_core::fuzzy::{score_name, PreparedQuery};
@@ -20,19 +21,48 @@ pub fn format_friendly_group_title(raw_label: &str) -> String {
         .strip_prefix("Resolution Filter: ")
         .or_else(|| raw_label.strip_prefix("Cost/Target Filter: "))
         .or_else(|| raw_label.strip_prefix("Cost / Target Filter: "))
+        .or_else(|| raw_label.strip_prefix("Condition Filter: "))
+        .or_else(|| raw_label.strip_prefix("Material Filter: "))
+        .or_else(|| raw_label.strip_prefix("Summon Filter: "))
         .or_else(|| raw_label.strip_prefix("Resolution Clause Filter: "))
         .or_else(|| raw_label.strip_prefix("Requirement Filter: "))
         .or_else(|| raw_label.strip_prefix("Step Filter: "))
         .unwrap_or(raw_label)
         .trim();
 
-    if let Some(rest) = stripped.strip_prefix("Spell/Trap that mentions ") {
-        return format!("Spells/Traps that mention {rest}");
+    if let Some((cat_head, rest)) = stripped.split_once(" that mentions ") {
+        let plural_head = if cat_head == "Spell/Trap" {
+            "Spells/Traps".to_string()
+        } else if cat_head == "Monster" {
+            "Monsters".to_string()
+        } else if let Some(prefix) = cat_head.strip_suffix(" Monster") {
+            format!("{prefix} Monsters")
+        } else if cat_head == "Spell" {
+            "Spells".to_string()
+        } else if let Some(prefix) = cat_head.strip_suffix(" Spell") {
+            format!("{prefix} Spells")
+        } else if cat_head == "Trap" {
+            "Traps".to_string()
+        } else if let Some(prefix) = cat_head.strip_suffix(" Trap") {
+            format!("{prefix} Traps")
+        } else {
+            format!("{cat_head}s")
+        };
+        return format!("{plural_head} that mention {rest}");
     }
     if let Some(rest) = stripped.strip_prefix("Cards mentioning ") {
         return format!("Cards that mention {rest}");
     }
+    if let Some((head_part, stat_part)) = stripped.split_once(" with ") {
+        let plural_head = format_friendly_group_title(head_part);
+        if plural_head != head_part {
+            return format!("{plural_head} with {stat_part}");
+        }
+    }
     if let Some(prefix) = stripped.strip_suffix(" monster") {
+        return format!("{prefix} Monsters");
+    }
+    if let Some(prefix) = stripped.strip_suffix(" Monster") {
         return format!("{prefix} Monsters");
     }
     if let Some(prefix) = stripped.strip_suffix(" monsters") {
@@ -46,6 +76,18 @@ pub fn format_friendly_group_title(raw_label: &str) -> String {
     }
     if let Some(prefix) = stripped.strip_suffix(" Spell/Trap") {
         return format!("{prefix} Spells/Traps");
+    }
+    if let Some(prefix) = stripped.strip_suffix(" Spell") {
+        return format!("{prefix} Spells");
+    }
+    if let Some(prefix) = stripped.strip_suffix(" Trap") {
+        return format!("{prefix} Traps");
+    }
+    if let Some(prefix) = stripped.strip_suffix(" Tuner") {
+        return format!("{prefix} Tuners");
+    }
+    if let Some(prefix) = stripped.strip_suffix(" non-Tuner") {
+        return format!("{prefix} non-Tuners");
     }
     stripped.to_string()
 }
@@ -70,7 +112,10 @@ fn friendly_ruling_tip(query: &CardQuery, raw_note: &str) -> Option<String> {
                     .to_string(),
             )
         }
-        CardQuery::Archetype { name, .. } => Some(format!(
+        CardQuery::Archetype {
+            name,
+            setcode: Some(_),
+        } => Some(format!(
             "Ruling Tip: Includes any card with \"{name}\" in its name (or always treated as an \"{name}\" card)."
         )),
         _ => None,
@@ -91,6 +136,17 @@ pub fn filter_similar_cards(cards: &[CardSummary], raw_query: &str) -> Vec<CardS
     scored.into_iter().map(|(_, c)| c.clone()).collect()
 }
 
+fn extract_primary_archetype_name(q: &CardQuery) -> Option<&str> {
+    match q {
+        CardQuery::Archetype { name, .. } => Some(name.as_str()),
+        CardQuery::And(children) | CardQuery::Or(children) => {
+            children.iter().find_map(extract_primary_archetype_name)
+        }
+        CardQuery::Except(base, _) => extract_primary_archetype_name(base),
+        _ => None,
+    }
+}
+
 /// Expands and orders the requirement sets displayed in the Related Cards drawer.
 /// When `active_req` is `Some`, its resolved group(s) are placed first at index 0.
 pub fn expand_requirements_for_drawer(
@@ -99,70 +155,108 @@ pub fn expand_requirements_for_drawer(
     active_req: Option<&ActiveRequirementQuery>,
     idx_rc: &CardIndex,
 ) -> Vec<ResolvedRequirementSet> {
-    let mut expanded_requirements: Vec<ResolvedRequirementSet> = Vec::new();
-    let mut seen_named_cards: HashSet<u32> = HashSet::new();
-
-    let base_sets: Vec<ResolvedRequirementSet> = if let Some(req) = active_req {
-        let mut matches: Vec<CardSummary> = if req.label.starts_with("Cards that use ")
-            || req.label.starts_with("Cards that summon ")
-        {
-            if let CardQuery::Archetype { name, .. } = &req.query {
-                idx_rc
-                    .find_cards_with_desc_substring(name, current_card_id)
-                    .into_iter()
-                    .map(CardSummary::from)
-                    .collect()
-            } else {
-                Vec::new()
-            }
+    let mut expanded_requirements: Vec<ResolvedRequirementSet> = if let Some(req) = active_req {
+        let req_friendly = format_friendly_group_title(&req.label);
+        let first_group = if let Some(existing) = card_requirements
+            .iter()
+            .find(|existing| {
+                !existing.cards.is_empty()
+                    && (existing.query == req.query
+                        || existing.label == req.label
+                        || format_friendly_group_title(&existing.label) == req_friendly)
+            })
+            .or_else(|| {
+                let target_arch = extract_primary_archetype_name(&req.query)?;
+                card_requirements.iter().find(|existing| {
+                    !existing.cards.is_empty()
+                        && query_references_archetype(&existing.query, target_arch)
+                })
+            }) {
+            existing.clone()
         } else {
-            idx_rc
+            let mut matches: Vec<CardSummary> = idx_rc
                 .evaluate_query(&req.query)
                 .into_iter()
                 .map(CardSummary::from)
-                .collect()
-        };
+                .collect();
 
-        if matches.is_empty() {
-            match &req.query {
-                CardQuery::Archetype {
-                    name,
-                    setcode: None,
-                } => {
-                    matches = idx_rc
-                        .find_cards_with_desc_substring(name, current_card_id)
-                        .into_iter()
-                        .map(CardSummary::from)
-                        .collect();
-                }
-                CardQuery::And(children) => {
-                    if let Some(CardQuery::Archetype {
+            if matches.is_empty() {
+                match &req.query {
+                    CardQuery::NamedCard(target_id) => {
+                        if let Some(c) = idx_rc.get_card(*target_id) {
+                            matches.push(CardSummary::from(c));
+                        }
+                    }
+                    CardQuery::Archetype {
                         name,
                         setcode: None,
-                    }) = children.first()
-                    {
+                    } => {
                         matches = idx_rc
                             .find_cards_with_desc_substring(name, current_card_id)
                             .into_iter()
+                            .filter(|c| matches_non_archetype_constraints(c, &req.query, idx_rc))
                             .map(CardSummary::from)
                             .collect();
+                        if matches.is_empty() {
+                            matches = idx_rc
+                                .find_cards_with_desc_substring(name, 0)
+                                .into_iter()
+                                .filter(|c| {
+                                    matches_non_archetype_constraints(c, &req.query, idx_rc)
+                                })
+                                .map(CardSummary::from)
+                                .collect();
+                        }
                     }
+                    CardQuery::And(children) => {
+                        if let Some(CardQuery::Archetype {
+                            name,
+                            setcode: None,
+                        }) = children
+                            .iter()
+                            .find(|c| matches!(c, CardQuery::Archetype { setcode: None, .. }))
+                        {
+                            matches = idx_rc
+                                .find_cards_with_desc_substring(name, current_card_id)
+                                .into_iter()
+                                .filter(|c| {
+                                    matches_non_archetype_constraints(c, &req.query, idx_rc)
+                                })
+                                .map(CardSummary::from)
+                                .collect();
+                            if matches.is_empty() {
+                                matches = idx_rc
+                                    .find_cards_with_desc_substring(name, 0)
+                                    .into_iter()
+                                    .filter(|c| {
+                                        matches_non_archetype_constraints(c, &req.query, idx_rc)
+                                    })
+                                    .map(CardSummary::from)
+                                    .collect();
+                            }
+                        }
+                    }
+                    _ => {}
                 }
-                _ => {}
             }
-        }
 
-        let mut combined = vec![ResolvedRequirementSet {
-            label: req.label.clone(),
-            rule_note: req.rule_note.clone(),
-            query: req.query.clone(),
-            cards: matches,
-        }];
-        let req_friendly = format_friendly_group_title(&req.label);
+            ResolvedRequirementSet {
+                label: req.label.clone(),
+                rule_note: req.rule_note.clone(),
+                query: req.query.clone(),
+                cards: matches,
+            }
+        };
+
+        let first_friendly = format_friendly_group_title(&first_group.label);
+        let mut combined = vec![first_group.clone()];
         for existing in card_requirements {
             if existing.label != req.label
                 && existing.query != req.query
                 && format_friendly_group_title(&existing.label) != req_friendly
+                && existing.label != first_group.label
+                && existing.query != first_group.query
+                && format_friendly_group_title(&existing.label) != first_friendly
             {
                 combined.push(existing.clone());
             }
@@ -172,79 +266,6 @@ pub fn expand_requirements_for_drawer(
         card_requirements.to_vec()
     };
 
-    let mut primary_active_sets: Vec<ResolvedRequirementSet> = Vec::new();
-    let mut named_cards: Vec<CardSummary> = Vec::new();
-    let mut other_sets: Vec<ResolvedRequirementSet> = Vec::new();
-
-    for (idx, set) in base_sets.into_iter().enumerate() {
-        let is_active_first = active_req.is_some() && idx == 0;
-        if let CardQuery::MentionsCard(target_id) = set.query {
-            if (target_id != current_card_id || is_active_first)
-                && seen_named_cards.insert(target_id)
-            {
-                if let Some(target_card) = idx_rc.get_card(target_id) {
-                    if is_active_first {
-                        primary_active_sets.push(ResolvedRequirementSet {
-                            label: format!("\"{}\"", target_card.name),
-                            rule_note: String::new(),
-                            query: CardQuery::NamedCard(target_id),
-                            cards: vec![CardSummary::from(target_card)],
-                        });
-                    } else {
-                        named_cards.push(CardSummary::from(target_card));
-                    }
-                }
-            }
-            let other_mentions: Vec<CardSummary> = set
-                .cards
-                .into_iter()
-                .filter(|c| c.id != current_card_id)
-                .collect();
-            if !other_mentions.is_empty() {
-                let mention_entry = ResolvedRequirementSet {
-                    label: set.label,
-                    rule_note: set.rule_note,
-                    query: set.query,
-                    cards: other_mentions,
-                };
-                if is_active_first {
-                    primary_active_sets.push(mention_entry);
-                } else {
-                    other_sets.push(mention_entry);
-                }
-            }
-        } else if is_active_first {
-            primary_active_sets.push(set);
-        } else {
-            other_sets.push(set);
-        }
-    }
-
-    expanded_requirements.extend(primary_active_sets);
-    if !named_cards.is_empty() {
-        let label = if named_cards.len() == 1 {
-            format!("\"{}\"", named_cards[0].name)
-        } else {
-            "Specifically Named Cards".to_string()
-        };
-        let query = if named_cards.len() == 1 {
-            CardQuery::NamedCard(named_cards[0].id)
-        } else {
-            CardQuery::Or(
-                named_cards
-                    .iter()
-                    .map(|c| CardQuery::NamedCard(c.id))
-                    .collect(),
-            )
-        };
-        expanded_requirements.push(ResolvedRequirementSet {
-            label,
-            rule_note: String::new(),
-            query,
-            cards: named_cards,
-        });
-    }
-    expanded_requirements.extend(other_sets);
     if expanded_requirements.len() > MAX_DISPLAYED_GROUPS {
         expanded_requirements.truncate(MAX_DISPLAYED_GROUPS);
     }

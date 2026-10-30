@@ -1,4 +1,6 @@
-use crate::lexer::{find_top_level_byte, ProtectionMap};
+use crate::lexer::{
+    tokenize_psct, ActionVerbToken, HeadCategory, ProtectionMap, SpannedToken, SubTypeToken, Token,
+};
 use crate::parser::parse_sentence;
 use crate::types::{
     AnnotatedSpan, Block, CardType, EntitySpan, ModalBullet, ParsedSentence, RestrictionKind, Span,
@@ -10,62 +12,68 @@ pub fn split_card_text(raw_text: &str, card_type: Option<CardType>) -> (Vec<Bloc
         return (Vec::new(), Vec::new());
     }
 
-    if let Some((pend_span, monster_span)) = detect_pendulum_split(raw_text) {
-        let pend_blocks = split_section(raw_text, pend_span, card_type, true);
-        let monster_blocks = split_section(raw_text, monster_span, card_type, false);
-        (pend_blocks, monster_blocks)
-    } else {
-        let monster_blocks =
-            split_section(raw_text, Span::new(0, raw_text.len()), card_type, false);
-        (Vec::new(), monster_blocks)
+    match detect_pendulum_split(raw_text) {
+        Some((pend_span, monster_span)) => {
+            let pend_blocks = split_section(raw_text, pend_span, card_type, true);
+            let monster_blocks = split_section(raw_text, monster_span, card_type, false);
+            (pend_blocks, monster_blocks)
+        }
+        None => {
+            let monster_blocks =
+                split_section(raw_text, Span::new(0, raw_text.len()), card_type, false);
+            (Vec::new(), monster_blocks)
+        }
     }
 }
 
-/// Detects `[ Pendulum Effect ]` ... `[ Monster Effect ]` / `[ Flavor Text ]` sections,
-/// returning contiguous `(pendulum_span, monster_span)` covering `0..raw_text.len()`.
+/// Detects `[ Pendulum Effect ]` ... `[ Monster Effect ]` / `[ Flavor Text ]` sections
+/// using `logos` section header tokens, returning contiguous `(pendulum_span, monster_span)` covering `0..raw_text.len()`.
 fn detect_pendulum_split(raw_text: &str) -> Option<(Span, Span)> {
-    let lower = raw_text.to_ascii_lowercase();
-    let has_pend_header =
-        lower.contains("[ pendulum effect ]") || lower.contains("[pendulum effect]");
+    let tokens = tokenize_psct(raw_text);
+    let has_pend_header = tokens.iter().any(|t| t.tok == Token::HeaderPendulumEffect);
 
-    if let Some(monster_idx) = lower
-        .find("[ monster effect ]")
-        .or_else(|| lower.find("[monster effect]"))
-        .or_else(|| lower.find("[ flavor text ]"))
-        .or_else(|| lower.find("[flavor text]"))
-    {
-        // Include any preceding "---..." divider line at the start of the monster section
-        let before = &raw_text[..monster_idx];
-        let split_at = find_divider_start_before(before).unwrap_or(monster_idx);
-        if split_at > 0 {
-            return Some((Span::new(0, split_at), Span::new(split_at, raw_text.len())));
+    let monster_header_idx = tokens
+        .iter()
+        .find(|t| matches!(t.tok, Token::HeaderMonsterEffect | Token::HeaderFlavorText))
+        .map(|t| t.span.start);
+
+    match (monster_header_idx, has_pend_header) {
+        (Some(monster_idx), _) => {
+            let before = &raw_text[..monster_idx];
+            let split_at = find_divider_start_before(before).unwrap_or(monster_idx);
+            match split_at > 0 {
+                true => Some((Span::new(0, split_at), Span::new(split_at, raw_text.len()))),
+                false => None,
+            }
         }
-    } else if has_pend_header {
-        // Fallback: split on "----" divider line if present
-        if let Some(div_idx) = raw_text.find("----") {
+        (None, true) => {
+            let div_idx = tokens
+                .iter()
+                .find(|t| t.tok == Token::Divider)
+                .map(|t| t.span.start)?;
             let line_start = raw_text[..div_idx]
                 .rfind('\n')
                 .map(|i| i + 1)
                 .unwrap_or(div_idx);
-            if line_start > 0 {
-                return Some((
+            match line_start > 0 {
+                true => Some((
                     Span::new(0, line_start),
                     Span::new(line_start, raw_text.len()),
-                ));
+                )),
+                false => None,
             }
         }
+        _ => None,
     }
-    None
 }
 
 fn find_divider_start_before(before: &str) -> Option<usize> {
     let trimmed = before.trim_end_matches([' ', '\t', '\r', '\n']);
     let last_line_start = trimmed.rfind('\n').map(|i| i + 1).unwrap_or(0);
     let last_line = trimmed[last_line_start..].trim();
-    if last_line.starts_with("---") {
-        Some(last_line_start)
-    } else {
-        None
+    match last_line.starts_with("---") {
+        true => Some(last_line_start),
+        false => None,
     }
 }
 
@@ -102,7 +110,9 @@ fn split_section(
             continue;
         }
 
-        if is_section_header_or_divider(trimmed) {
+        let line_tokens = tokenize_psct(trimmed);
+
+        if is_section_header_or_divider(&line_tokens) {
             blocks.push(Block::HeaderMarker {
                 span: line_span,
                 leaves: vec![AnnotatedSpan {
@@ -113,7 +123,7 @@ fn split_section(
             continue;
         }
 
-        if trimmed.starts_with('*') {
+        if matches!(line_tokens.first().map(|t| t.tok), Some(Token::Star)) || is_normal_monster {
             blocks.push(Block::FlavorOrReminder {
                 span: line_span,
                 leaves: vec![AnnotatedSpan {
@@ -121,23 +131,14 @@ fn split_section(
                     entity: EntitySpan::PlainText,
                 }],
             });
+            if is_normal_monster {
+                seen_content_line = true;
+            }
             continue;
         }
 
-        if is_normal_monster {
-            blocks.push(Block::FlavorOrReminder {
-                span: line_span,
-                leaves: vec![AnnotatedSpan {
-                    span: line_span,
-                    entity: EntitySpan::PlainText,
-                }],
-            });
-            seen_content_line = true;
-            continue;
-        }
-
-        // First content line of an Extra Deck monster (or heuristic material line)
-        if !is_pendulum_box && !seen_content_line && is_material_line(trimmed, card_type) {
+        // First content line of an Extra Deck monster (or token-classified material line)
+        if !is_pendulum_box && !seen_content_line && is_material_line(&line_tokens, card_type) {
             blocks.push(Block::MaterialLine {
                 span: line_span,
                 leaves: vec![AnnotatedSpan {
@@ -177,63 +178,61 @@ fn split_section(
                             continue;
                         }
 
-                        if is_parenthetical_reminder(sent_str) || sent_str.starts_with('*') {
-                            blocks.push(Block::FlavorOrReminder {
-                                span: sent_span,
-                                leaves: vec![AnnotatedSpan {
+                        let sent_tokens = tokenize_psct(sent_str);
+                        match classify_non_effect_sentence(sent_str, &sent_tokens) {
+                            Some(NonEffectSentenceKind::FlavorOrReminder) => {
+                                blocks.push(Block::FlavorOrReminder {
                                     span: sent_span,
-                                    entity: EntitySpan::PlainText,
-                                }],
-                            });
-                            continue;
-                        }
-
-                        if is_summon_condition(sent_str) {
-                            blocks.push(Block::SummonCondition {
-                                span: sent_span,
-                                leaves: vec![AnnotatedSpan {
+                                    leaves: vec![AnnotatedSpan {
+                                        span: sent_span,
+                                        entity: EntitySpan::PlainText,
+                                    }],
+                                });
+                            }
+                            Some(NonEffectSentenceKind::SummonCondition) => {
+                                blocks.push(Block::SummonCondition {
                                     span: sent_span,
-                                    entity: EntitySpan::PlainText,
-                                }],
-                            });
-                            continue;
-                        }
-
-                        if let Some(kind) = classify_restriction_sentence(sent_str) {
-                            blocks.push(Block::RestrictionBlock {
-                                span: sent_span,
-                                kind,
-                                leaves: vec![AnnotatedSpan {
+                                    leaves: vec![AnnotatedSpan {
+                                        span: sent_span,
+                                        entity: EntitySpan::PlainText,
+                                    }],
+                                });
+                            }
+                            Some(NonEffectSentenceKind::Restriction(kind)) => {
+                                blocks.push(Block::RestrictionBlock {
                                     span: sent_span,
-                                    entity: EntitySpan::PlainText,
-                                }],
-                            });
-                            continue;
-                        }
-
-                        if is_inherent_summon(sent_str) {
-                            blocks.push(Block::InherentSummon {
-                                span: sent_span,
-                                leaves: vec![AnnotatedSpan {
+                                    kind,
+                                    leaves: vec![AnnotatedSpan {
+                                        span: sent_span,
+                                        entity: EntitySpan::PlainText,
+                                    }],
+                                });
+                            }
+                            Some(NonEffectSentenceKind::InherentSummon) => {
+                                blocks.push(Block::InherentSummon {
                                     span: sent_span,
-                                    entity: EntitySpan::PlainText,
-                                }],
-                                visual_steps: Vec::new(),
-                            });
-                            continue;
-                        }
-
-                        let parsed = parse_sentence(raw_text, sent_span);
-                        if should_attach_as_continuation(sent_str, &blocks) {
-                            attach_continuation_to_blocks(&mut blocks, parsed);
-                        } else {
-                            effect_index = effect_index.saturating_add(1);
-                            blocks.push(Block::NumberedEffect {
-                                index: effect_index,
-                                span: sent_span,
-                                sentences: vec![parsed],
-                                bullets: Vec::new(),
-                            });
+                                    leaves: vec![AnnotatedSpan {
+                                        span: sent_span,
+                                        entity: EntitySpan::PlainText,
+                                    }],
+                                    visual_steps: Vec::new(),
+                                });
+                            }
+                            None => {
+                                let parsed = parse_sentence(raw_text, sent_span);
+                                match should_attach_as_continuation(&sent_tokens, &blocks) {
+                                    true => attach_continuation_to_blocks(&mut blocks, parsed),
+                                    false => {
+                                        effect_index = effect_index.saturating_add(1);
+                                        blocks.push(Block::NumberedEffect {
+                                            index: effect_index,
+                                            span: sent_span,
+                                            sentences: vec![parsed],
+                                            bullets: Vec::new(),
+                                        });
+                                    }
+                                }
+                            }
                         }
                     }
                 }
@@ -242,6 +241,35 @@ fn split_section(
     }
 
     blocks
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum NonEffectSentenceKind {
+    FlavorOrReminder,
+    SummonCondition,
+    Restriction(RestrictionKind),
+    InherentSummon,
+}
+
+fn classify_non_effect_sentence(
+    sent_str: &str,
+    tokens: &[SpannedToken<'_>],
+) -> Option<NonEffectSentenceKind> {
+    if is_parenthetical_reminder(sent_str)
+        || matches!(tokens.first().map(|t| t.tok), Some(Token::Star))
+    {
+        return Some(NonEffectSentenceKind::FlavorOrReminder);
+    }
+    if is_summon_condition(tokens) {
+        return Some(NonEffectSentenceKind::SummonCondition);
+    }
+    if let Some(kind) = classify_restriction_sentence(tokens) {
+        return Some(NonEffectSentenceKind::Restriction(kind));
+    }
+    if is_inherent_summon(tokens) {
+        return Some(NonEffectSentenceKind::InherentSummon);
+    }
+    None
 }
 
 /// Splits `section_span` into physical lines, keeping each line's `\r\n` or `\n` attached to the end of that line.
@@ -264,61 +292,62 @@ fn split_physical_lines(raw_text: &str, section_span: Span) -> Vec<Span> {
     lines
 }
 
-fn is_section_header_or_divider(trimmed: &str) -> bool {
-    let lower = trimmed.to_ascii_lowercase();
-    lower == "[ pendulum effect ]"
-        || lower == "[pendulum effect]"
-        || lower == "[ monster effect ]"
-        || lower == "[monster effect]"
-        || lower == "[ flavor text ]"
-        || lower == "[flavor text]"
-        || trimmed.starts_with("----")
+fn is_section_header_or_divider(tokens: &[SpannedToken<'_>]) -> bool {
+    matches!(
+        tokens.first().map(|t| t.tok),
+        Some(
+            Token::HeaderPendulumEffect
+                | Token::HeaderMonsterEffect
+                | Token::HeaderFlavorText
+                | Token::Divider
+        )
+    )
 }
 
-fn is_material_line(trimmed: &str, card_type: Option<CardType>) -> bool {
-    let is_extra = card_type.map(|ct| ct.is_extra_deck()).unwrap_or(false);
-    let map = ProtectionMap::build(trimmed);
+fn is_material_line(tokens: &[SpannedToken<'_>], card_type: Option<CardType>) -> bool {
+    if tokens.is_empty() {
+        return false;
+    }
 
-    // Material lines never contain top-level `:` or `;`
-    if find_top_level_byte(trimmed, &map, b':').is_some()
-        || find_top_level_byte(trimmed, &map, b';').is_some()
+    // Material lines never contain top-level `:` or `;` or end with `.`
+    if tokens
+        .iter()
+        .any(|t| !t.in_paren && matches!(t.tok, Token::Colon | Token::Semicolon))
+    {
+        return false;
+    }
+    if tokens
+        .iter()
+        .rfind(|t| !t.in_paren)
+        .is_some_and(|t| t.tok == Token::Period)
     {
         return false;
     }
 
-    // Check for top-level " + "
-    let bytes = trimmed.as_bytes();
-    let mut has_top_level_plus = false;
-    for i in 0..bytes.len().saturating_sub(2) {
-        if &bytes[i..i + 3] == b" + " && !map.is_protected(i + 1) {
-            has_top_level_plus = true;
-            break;
-        }
-    }
-    if has_top_level_plus && !trimmed.ends_with('.') {
+    // Top-level `+` (`"Dark Magician" + 1 Dragon monster`)
+    if tokens.iter().any(|t| !t.in_paren && t.tok == Token::Plus) {
         return true;
     }
 
-    if is_extra && !trimmed.ends_with('.') {
+    if card_type.is_some_and(|ct| ct.is_extra_deck()) {
         return true;
     }
 
-    // Heuristic for when card_type is not supplied (e.g. Xyz/Link material line like "2 Level 4 monsters" or "2+ Effect Monsters")
-    if !trimmed.ends_with('.') {
-        let lower = trimmed.to_ascii_lowercase();
-        let starts_with_count = lower
-            .chars()
-            .next()
-            .map(|c| c.is_ascii_digit())
-            .unwrap_or(false);
-        if starts_with_count
-            && (lower.contains("monster") || lower.contains("token") || lower.contains("card"))
-        {
-            return true;
-        }
-    }
-
-    false
+    // Heuristic when `card_type` is not supplied (`2 Level 4 monsters`, `2+ Effect Monsters`)
+    matches!(
+        tokens.first().map(|t| t.tok),
+        Some(Token::Number(_) | Token::CountPlus(_))
+    ) && tokens.iter().any(|t| {
+        matches!(
+            t.tok,
+            Token::HeadCategory(
+                HeadCategory::Monster
+                    | HeadCategory::Tuner
+                    | HeadCategory::NonTuner
+                    | HeadCategory::Card
+            )
+        )
+    })
 }
 
 #[derive(Debug)]
@@ -331,7 +360,7 @@ enum LineSegment {
     },
 }
 
-/// Splits a physical line into non-bullet sentence runs and `●` bullet segments.
+/// Splits a physical line into non-bullet sentence runs and `●` bullet segments using `logos` tokens.
 fn split_line_into_segments(raw_text: &str, line_span: Span) -> Vec<LineSegment> {
     let line_str = line_span.slice(raw_text);
     let base = line_span.start;
@@ -342,13 +371,12 @@ fn split_line_into_segments(raw_text: &str, line_span: Span) -> Vec<LineSegment>
         ))];
     }
 
-    let map = ProtectionMap::build(line_str);
-    let mut bullet_positions = Vec::new();
-    for (byte_idx, ch) in line_str.char_indices() {
-        if ch == '●' && !map.is_protected(byte_idx) {
-            bullet_positions.push(byte_idx);
-        }
-    }
+    let tokens = tokenize_psct(line_str);
+    let bullet_positions: Vec<usize> = tokens
+        .iter()
+        .filter(|t| !t.in_paren && t.tok == Token::Bullet)
+        .map(|t| t.span.start)
+        .collect();
 
     if bullet_positions.is_empty() {
         return vec![LineSegment::Sentences(split_sentences_in_range(
@@ -359,23 +387,22 @@ fn split_line_into_segments(raw_text: &str, line_span: Span) -> Vec<LineSegment>
     let mut segments = Vec::new();
     let first_bullet = bullet_positions[0];
 
-    // Check if there is non-whitespace text before the first `●` on this line
     let prefix_str = &line_str[..first_bullet];
-    let first_bullet_lead_start = if prefix_str.trim().is_empty() {
-        0
-    } else {
-        let pre_span = Span::new(base, base + first_bullet);
-        segments.push(LineSegment::Sentences(split_sentences_in_range(
-            raw_text, pre_span,
-        )));
-        first_bullet
+    let first_bullet_lead_start = match prefix_str.trim().is_empty() {
+        true => 0,
+        false => {
+            let pre_span = Span::new(base, base + first_bullet);
+            segments.push(LineSegment::Sentences(split_sentences_in_range(
+                raw_text, pre_span,
+            )));
+            first_bullet
+        }
     };
 
     for (idx, &b_pos) in bullet_positions.iter().enumerate() {
-        let seg_start = if idx == 0 {
-            first_bullet_lead_start
-        } else {
-            b_pos
+        let seg_start = match idx {
+            0 => first_bullet_lead_start,
+            _ => b_pos,
         };
         let seg_end = bullet_positions
             .get(idx + 1)
@@ -383,11 +410,9 @@ fn split_line_into_segments(raw_text: &str, line_span: Span) -> Vec<LineSegment>
             .unwrap_or(line_str.len());
 
         let after_bullet = b_pos + '●'.len_utf8();
-        // Include a single space after `●` in marker_span if present
-        let marker_end = if line_str[after_bullet..seg_end].starts_with(' ') {
-            after_bullet + 1
-        } else {
-            after_bullet
+        let marker_end = match line_str[after_bullet..seg_end].starts_with(' ') {
+            true => after_bullet + 1,
+            false => after_bullet,
         };
 
         segments.push(LineSegment::Bullet {
@@ -427,7 +452,6 @@ pub fn split_sentences_in_range(raw_text: &str, range_span: Span) -> Vec<Span> {
 
         if is_top_period || is_paren_sentence_end {
             let mut end_idx = i + 1;
-            // If only whitespace remains until the end of `slice`, attach trailing whitespace to this sentence
             if slice[end_idx..].trim().is_empty() {
                 end_idx = len;
             }
@@ -447,14 +471,12 @@ pub fn split_sentences_in_range(raw_text: &str, range_span: Span) -> Vec<Span> {
 }
 
 fn is_valid_sentence_period(bytes: &[u8], idx: usize) -> bool {
-    // Don't split on ellipsis `...`
     if idx + 1 < bytes.len() && bytes[idx + 1] == b'.' {
         return false;
     }
     if idx > 0 && bytes[idx - 1] == b'.' {
         return false;
     }
-    // Next byte (if any) must be whitespace, newline, quote, or opening paren
     match bytes.get(idx + 1) {
         None => true,
         Some(&next) => next.is_ascii_whitespace() || next == b'(' || next == b'"' || next >= 0x80,
@@ -471,139 +493,327 @@ fn is_parenthetical_reminder(trimmed: &str) -> bool {
     trimmed.starts_with('(') && trimmed.ends_with(')')
 }
 
-fn is_summon_condition(trimmed: &str) -> bool {
-    let lower = trimmed.to_ascii_lowercase();
-    lower.starts_with("cannot be normal summoned")
-        || lower.starts_with("cannot be special summoned")
-        || lower.starts_with("must be special summoned")
-        || lower.starts_with("must be fusion summoned")
-        || lower.starts_with("must be synchro summoned")
-        || lower.starts_with("must be ritual summoned")
-        || lower.starts_with("must be xyz summoned")
-        || lower.starts_with("must be link summoned")
-        || lower.starts_with("must be pendulum summoned")
-        || lower.starts_with("must first be special summoned")
-        || lower.starts_with("must first be fusion summoned")
-        || lower.starts_with("must first be synchro summoned")
-        || lower.starts_with("must first be ritual summoned")
-        || lower.starts_with("must first be xyz summoned")
-        || lower.starts_with("must first be link summoned")
+fn is_summon_condition(tokens: &[SpannedToken<'_>]) -> bool {
+    let has_clause_sep = tokens
+        .iter()
+        .any(|t| !t.in_paren && matches!(t.tok, Token::Colon | Token::Semicolon));
+    if has_clause_sep || tokens.len() < 3 {
+        return false;
+    }
+
+    // 1. `Cannot be [Normal / Special / ...] Summoned...`
+    if tokens[0].slice.eq_ignore_ascii_case("cannot")
+        && tokens[1].slice.eq_ignore_ascii_case("be")
+        && tokens[2..tokens.len().min(7)].iter().any(|t| {
+            t.slice.eq_ignore_ascii_case("summoned")
+                || t.slice.eq_ignore_ascii_case("summoned/set")
+                || matches!(
+                    t.tok,
+                    Token::ActionVerb(
+                        ActionVerbToken::NormalSummon
+                            | ActionVerbToken::SpecialSummon
+                            | ActionVerbToken::ExtraSummon
+                    )
+                )
+        })
+    {
+        return true;
+    }
+
+    // 2. `Must [be / first be / either be] ...`
+    if tokens[0].slice.eq_ignore_ascii_case("must")
+        && (tokens[1].slice.eq_ignore_ascii_case("be")
+            || tokens[1].slice.eq_ignore_ascii_case("first")
+            || tokens[1].slice.eq_ignore_ascii_case("either"))
+    {
+        return true;
+    }
+
+    // 3. `You can Ritual Summon this card with ...`
+    if tokens.len() >= 5
+        && tokens[0].slice.eq_ignore_ascii_case("you")
+        && tokens[1].slice.eq_ignore_ascii_case("can")
+        && tokens[2].tok == Token::ActionVerb(ActionVerbToken::SpecialSummon)
+        && tokens[2]
+            .slice
+            .get(..6)
+            .is_some_and(|p| p.eq_ignore_ascii_case("ritual"))
+        && tokens[3].slice.eq_ignore_ascii_case("this")
+        && tokens[4].tok == Token::HeadCategory(HeadCategory::Card)
+    {
+        return true;
+    }
+
+    false
 }
 
-fn classify_restriction_sentence(trimmed: &str) -> Option<RestrictionKind> {
-    let lower = trimmed.to_ascii_lowercase();
-    let is_opt_use_prefix = lower.starts_with("you can only use this effect of ")
-        || lower.starts_with("you can only use each effect of ")
-        || lower.starts_with("you can only use each of the following effects of ")
-        || lower.starts_with("you can only use the following effect of ")
-        || lower.starts_with("you can only use 1 of the following effects of ")
-        || lower.starts_with("you can only use 1 ")
-        || lower.starts_with("you can only use the ");
-    if is_opt_use_prefix && lower.contains("once per duel") {
-        return Some(RestrictionKind::OncePerDuel);
-    }
-    if is_opt_use_prefix || lower.starts_with("you can only gain this effect once per turn") {
-        return Some(RestrictionKind::HardOncePerTurnUse);
-    }
-    if lower.starts_with("you can only activate 1 ") || lower.starts_with("you can only activate ")
-    {
-        if lower.contains("once per duel") {
-            return Some(RestrictionKind::OncePerDuel);
+fn classify_restriction_sentence(tokens: &[SpannedToken<'_>]) -> Option<RestrictionKind> {
+    let has_once_per_duel = tokens.iter().any(|t| t.tok == Token::OncePerDuel);
+    let has_once_per_turn = tokens.iter().any(|t| {
+        matches!(
+            t.tok,
+            Token::OncePerTurn | Token::EffectPerTurn | Token::PerTurn
+        )
+    });
+    let has_clause_sep = tokens
+        .iter()
+        .any(|t| !t.in_paren && matches!(t.tok, Token::Colon | Token::Semicolon));
+
+    // Token-based classification for `"You can only <verb> ..."` sentences
+    if let [first, second, ..] = tokens {
+        if first.tok == Token::YouCanOnly {
+            if second.slice.eq_ignore_ascii_case("use")
+                || second.slice.eq_ignore_ascii_case("gain")
+                || second.slice.eq_ignore_ascii_case("apply")
+            {
+                if has_once_per_duel {
+                    return Some(RestrictionKind::OncePerDuel);
+                }
+                if has_once_per_turn {
+                    return Some(RestrictionKind::HardOncePerTurnUse);
+                }
+            } else if second.slice.eq_ignore_ascii_case("activate") {
+                return match has_once_per_duel {
+                    true => Some(RestrictionKind::OncePerDuel),
+                    false => Some(RestrictionKind::HardOncePerTurnActivate),
+                };
+            } else if (second.slice.eq_ignore_ascii_case("control") && !has_clause_sep)
+                || (matches!(
+                    second.tok,
+                    Token::ActionVerb(
+                        ActionVerbToken::SpecialSummon
+                            | ActionVerbToken::ExtraSummon
+                            | ActionVerbToken::NormalSummon
+                    ) | Token::SubType(_)
+                ) && (has_once_per_duel || has_once_per_turn))
+            {
+                return Some(RestrictionKind::OtherRestriction);
+            }
         }
-        return Some(RestrictionKind::HardOncePerTurnActivate);
     }
-    if lower.starts_with("you can only special summon ")
-        && (lower.contains("once per turn") || lower.contains("once per duel"))
-    {
-        return Some(RestrictionKind::OtherRestriction);
+
+    if !has_clause_sep && tokens.len() >= 4 {
+        let has_turn_word = tokens
+            .iter()
+            .any(|t| t.slice.eq_ignore_ascii_case("turn") || matches!(t.tok, Token::PerTurn));
+        // `You cannot ... the turn you activate / Special Summon ...`
+        if tokens[0].slice.eq_ignore_ascii_case("you")
+            && tokens[1].slice.eq_ignore_ascii_case("cannot")
+            && has_turn_word
+        {
+            return Some(RestrictionKind::OtherRestriction);
+        }
+        // `[This card] cannot attack the turn ...`
+        let starts_cannot_attack = (tokens[0].slice.eq_ignore_ascii_case("cannot")
+            && tokens[1].slice.eq_ignore_ascii_case("attack"))
+            || (tokens[0].slice.eq_ignore_ascii_case("this")
+                && tokens[1].tok == Token::HeadCategory(HeadCategory::Card)
+                && tokens[2].slice.eq_ignore_ascii_case("cannot")
+                && tokens[3].slice.eq_ignore_ascii_case("attack"));
+        if starts_cannot_attack && has_turn_word {
+            return Some(RestrictionKind::OtherRestriction);
+        }
+        // `There can only be 1 "..." on the field.`
+        if tokens.len() >= 5
+            && tokens[0].slice.eq_ignore_ascii_case("there")
+            && tokens[1].slice.eq_ignore_ascii_case("can")
+            && tokens[2].slice.eq_ignore_ascii_case("only")
+            && tokens[3].slice.eq_ignore_ascii_case("be")
+            && tokens[4].tok == Token::Number(1)
+        {
+            return Some(RestrictionKind::OtherRestriction);
+        }
     }
-    let map = ProtectionMap::build(trimmed);
-    let has_clause_sep = find_top_level_byte(trimmed, &map, b':').is_some()
-        || find_top_level_byte(trimmed, &map, b';').is_some();
-    if !has_clause_sep
-        && ((lower.starts_with("you cannot ")
-            && (lower.contains("the turn you activate")
-                || lower.contains("the turn you special summon")
-                || lower.contains("during the turn you")))
-            || lower.starts_with("cannot attack the turn ")
-            || lower.starts_with("this card cannot attack the turn "))
-    {
-        return Some(RestrictionKind::OtherRestriction);
-    }
+
     None
 }
 
-fn is_inherent_summon(trimmed: &str) -> bool {
-    let map = ProtectionMap::build(trimmed);
+fn is_inherent_summon(tokens: &[SpannedToken<'_>]) -> bool {
     // Inherent summons NEVER have a top-level `:` or `;` (they do not start a Chain)
-    if find_top_level_byte(trimmed, &map, b':').is_some()
-        || find_top_level_byte(trimmed, &map, b';').is_some()
+    if tokens
+        .iter()
+        .any(|t| !t.in_paren && matches!(t.tok, Token::Colon | Token::Semicolon))
     {
         return false;
     }
 
-    let lower = trimmed.to_ascii_lowercase();
-    lower.contains("you can special summon this card")
-        || lower.contains("you can normal summon this card without tributing")
-        || lower.contains("you can normal summon/set this card without tributing")
+    for idx in 0..tokens.len() {
+        let rem = &tokens[idx..];
+        // `you can [also] Special/Xyz/Link/Normal Summon[/Set] this card`
+        if rem.len() >= 5
+            && rem[0].slice.eq_ignore_ascii_case("you")
+            && rem[1].slice.eq_ignore_ascii_case("can")
+        {
+            let verb_idx = match rem[2].slice.eq_ignore_ascii_case("also") {
+                true => 3,
+                false => 2,
+            };
+            if rem.len() >= verb_idx + 3
+                && matches!(
+                    rem[verb_idx].tok,
+                    Token::ActionVerb(
+                        ActionVerbToken::SpecialSummon
+                            | ActionVerbToken::ExtraSummon
+                            | ActionVerbToken::NormalSummon
+                    )
+                )
+                && rem[verb_idx + 1].slice.eq_ignore_ascii_case("this")
+                && rem[verb_idx + 2].tok == Token::HeadCategory(HeadCategory::Card)
+            {
+                return true;
+            }
+        }
+    }
+
+    // `This card can also be Xyz/Special Summoned ...`
+    if tokens.len() >= 6
+        && tokens[0].slice.eq_ignore_ascii_case("this")
+        && tokens[1].tok == Token::HeadCategory(HeadCategory::Card)
+        && tokens[2].slice.eq_ignore_ascii_case("can")
+        && tokens[3].slice.eq_ignore_ascii_case("also")
+        && tokens[4].slice.eq_ignore_ascii_case("be")
+    {
+        return true;
+    }
+
+    false
 }
 
-/// Checks whether `sent_str` is a continuation sentence that belongs to the
-/// immediately preceding `Block::NumberedEffect` rather than starting a new `① ② ③` effect.
-fn should_attach_as_continuation(sent_str: &str, blocks: &[Block]) -> bool {
-    // Find the last non-trivia block
+/// Checks whether `tokens` is a continuation sentence that belongs to the
+/// immediately preceding `Block::NumberedEffect` or `Block::InherentSummon`
+/// rather than starting a new `① ② ③` effect.
+fn should_attach_as_continuation(tokens: &[SpannedToken<'_>], blocks: &[Block]) -> bool {
     let last_non_trivia = blocks
         .iter()
         .rev()
         .find(|b| !matches!(b, Block::TriviaGap { .. }));
-    let Some(Block::NumberedEffect { bullets, .. }) = last_non_trivia else {
-        return false;
-    };
-    if !bullets.is_empty() {
+    match last_non_trivia {
+        Some(Block::NumberedEffect { bullets, .. }) if bullets.is_empty() => {}
+        Some(Block::InherentSummon { .. }) => {}
+        _ => return false,
+    }
+
+    if tokens
+        .iter()
+        .any(|t| !t.in_paren && matches!(t.tok, Token::Colon | Token::Semicolon))
+    {
         return false;
     }
 
-    let lower = sent_str.to_ascii_lowercase();
-    const CONTINUATION_PREFIXES: &[&str] = &[
-        "if you do",
-        "if you did",
-        "if it is",
-        "if they are",
-        "their effects are negated",
-        "its effects are negated",
-        "it cannot attack",
-        "they cannot attack",
-        "this card cannot attack",
-        "also, after that",
-        "also, ",
-        "for the rest of this turn",
-        "until the end of this turn",
-        "until the end of the next turn",
-        "destroy it during the end phase",
-        "banish it when it leaves the field",
-        "shuffle it into the deck during the end phase",
-        "these tokens cannot",
-        "this token cannot",
-        "it is treated as a",
-    ];
-
-    CONTINUATION_PREFIXES.iter().any(|p| lower.starts_with(p))
+    match tokens {
+        [t0, t1, t2, ..]
+            if t0.slice.eq_ignore_ascii_case("if")
+                && t1.slice.eq_ignore_ascii_case("you")
+                && (t2.slice.eq_ignore_ascii_case("do")
+                    || t2.slice.eq_ignore_ascii_case("did")) =>
+        {
+            true
+        }
+        [t0, t1, t2, ..]
+            if t0.slice.eq_ignore_ascii_case("if")
+                && ((t1.slice.eq_ignore_ascii_case("it")
+                    && t2.slice.eq_ignore_ascii_case("is"))
+                    || (t1.slice.eq_ignore_ascii_case("they")
+                        && t2.slice.eq_ignore_ascii_case("are"))
+                    || (t1.slice.eq_ignore_ascii_case("summoned")
+                        && t2.slice.eq_ignore_ascii_case("this"))) =>
+        {
+            true
+        }
+        [t0, t1, ..]
+            if (t0.slice.eq_ignore_ascii_case("its") || t0.slice.eq_ignore_ascii_case("their"))
+                && (t1.tok == Token::SubType(SubTypeToken::Effect)
+                    || t1.slice.eq_ignore_ascii_case("effects")
+                    || t1.slice.eq_ignore_ascii_case("effect(s)")) =>
+        {
+            true
+        }
+        [t0, t1, t2, ..]
+            if (t0.slice.eq_ignore_ascii_case("it") || t0.slice.eq_ignore_ascii_case("they"))
+                && t1.slice.eq_ignore_ascii_case("cannot")
+                && t2.slice.eq_ignore_ascii_case("attack") =>
+        {
+            true
+        }
+        [t0, t1, t2, t3, ..]
+            if t0.slice.eq_ignore_ascii_case("this")
+                && t1.tok == Token::HeadCategory(HeadCategory::Card)
+                && t2.slice.eq_ignore_ascii_case("cannot")
+                && t3.slice.eq_ignore_ascii_case("attack") =>
+        {
+            true
+        }
+        [t0, t1, ..] if t0.slice.eq_ignore_ascii_case("also") && t1.tok == Token::Comma => true,
+        [t0, t1, t2, t3, ..]
+            if t0.slice.eq_ignore_ascii_case("for")
+                && t1.slice.eq_ignore_ascii_case("the")
+                && t2.slice.eq_ignore_ascii_case("rest")
+                && t3.slice.eq_ignore_ascii_case("of") =>
+        {
+            true
+        }
+        [t0, t1, t2, t3, ..]
+            if t0.slice.eq_ignore_ascii_case("until")
+                && t1.slice.eq_ignore_ascii_case("the")
+                && t2.slice.eq_ignore_ascii_case("end")
+                && t3.slice.eq_ignore_ascii_case("of") =>
+        {
+            true
+        }
+        [t0, t1, ..]
+            if matches!(
+                t0.tok,
+                Token::ActionVerb(
+                    ActionVerbToken::Destroy | ActionVerbToken::Banish | ActionVerbToken::Shuffle
+                )
+            ) && (t1.slice.eq_ignore_ascii_case("it")
+                || t1.slice.eq_ignore_ascii_case("them")) =>
+        {
+            true
+        }
+        [t0, t1, t2, ..]
+            if (t0.slice.eq_ignore_ascii_case("these")
+                || t0.slice.eq_ignore_ascii_case("this"))
+                && (t1.slice.eq_ignore_ascii_case("tokens")
+                    || t1.slice.eq_ignore_ascii_case("token"))
+                && t2.slice.eq_ignore_ascii_case("cannot") =>
+        {
+            true
+        }
+        [t0, t1, t2, t3, ..]
+            if t0.slice.eq_ignore_ascii_case("it")
+                && t1.slice.eq_ignore_ascii_case("is")
+                && t2.slice.eq_ignore_ascii_case("treated")
+                && t3.slice.eq_ignore_ascii_case("as") =>
+        {
+            true
+        }
+        _ => false,
+    }
 }
 
 fn attach_continuation_to_blocks(blocks: &mut Vec<Block>, mut parsed: ParsedSentence) {
-    // If there is a TriviaGap immediately before, fold it into `parsed.leading_trivia`
     if let Some(&Block::TriviaGap { span: gap_span }) = blocks.last() {
         blocks.pop();
         parsed.leading_trivia = Span::new(gap_span.start, parsed.leading_trivia.end);
         parsed.span = Span::new(gap_span.start, parsed.span.end);
     }
 
-    if let Some(Block::NumberedEffect {
-        span, sentences, ..
-    }) = blocks.last_mut()
-    {
-        span.end = parsed.span.end;
-        sentences.push(parsed);
+    match blocks.last_mut() {
+        Some(Block::NumberedEffect {
+            span, sentences, ..
+        }) => {
+            span.end = parsed.span.end;
+            sentences.push(parsed);
+        }
+        Some(Block::InherentSummon { span, leaves, .. }) => {
+            span.end = parsed.span.end;
+            *leaves = vec![AnnotatedSpan {
+                span: *span,
+                entity: EntitySpan::PlainText,
+            }];
+        }
+        _ => {}
     }
 }
 
@@ -614,7 +824,6 @@ fn attach_bullet_to_blocks(
     mut marker_span: Span,
     parsed: ParsedSentence,
 ) {
-    // Fold any preceding TriviaGap into the bullet's leading trivia so the parent effect span stays contiguous
     if let Some(&Block::TriviaGap { span: gap_span }) = blocks.last() {
         if matches!(
             blocks.get(blocks.len().saturating_sub(2)),

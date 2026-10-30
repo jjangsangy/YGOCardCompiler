@@ -101,23 +101,17 @@ bitflags! {
 }
 
 impl Attribute {
-    pub fn display_name(self) -> &'static str {
-        if self.contains(Attribute::DARK) {
-            "DARK"
-        } else if self.contains(Attribute::LIGHT) {
-            "LIGHT"
-        } else if self.contains(Attribute::EARTH) {
-            "EARTH"
-        } else if self.contains(Attribute::WATER) {
-            "WATER"
-        } else if self.contains(Attribute::FIRE) {
-            "FIRE"
-        } else if self.contains(Attribute::WIND) {
-            "WIND"
-        } else if self.contains(Attribute::DIVINE) {
-            "DIVINE"
-        } else {
-            ""
+    pub const fn display_name(self) -> &'static str {
+        let primary = Self::from_bits_retain(self.bits() & self.bits().wrapping_neg());
+        match primary {
+            Self::DARK => "DARK",
+            Self::LIGHT => "LIGHT",
+            Self::EARTH => "EARTH",
+            Self::WATER => "WATER",
+            Self::FIRE => "FIRE",
+            Self::WIND => "WIND",
+            Self::DIVINE => "DIVINE",
+            _ => "",
         }
     }
 }
@@ -156,61 +150,36 @@ bitflags! {
 }
 
 impl Race {
-    pub fn display_name(self) -> &'static str {
-        if self.contains(Race::WARRIOR) {
-            "Warrior"
-        } else if self.contains(Race::SPELLCASTER) {
-            "Spellcaster"
-        } else if self.contains(Race::FAIRY) {
-            "Fairy"
-        } else if self.contains(Race::FIEND) {
-            "Fiend"
-        } else if self.contains(Race::ZOMBIE) {
-            "Zombie"
-        } else if self.contains(Race::MACHINE) {
-            "Machine"
-        } else if self.contains(Race::AQUA) {
-            "Aqua"
-        } else if self.contains(Race::PYRO) {
-            "Pyro"
-        } else if self.contains(Race::ROCK) {
-            "Rock"
-        } else if self.contains(Race::WINGEDBEAST) {
-            "Winged Beast"
-        } else if self.contains(Race::PLANT) {
-            "Plant"
-        } else if self.contains(Race::INSECT) {
-            "Insect"
-        } else if self.contains(Race::THUNDER) {
-            "Thunder"
-        } else if self.contains(Race::DRAGON) {
-            "Dragon"
-        } else if self.contains(Race::BEAST) {
-            "Beast"
-        } else if self.contains(Race::BEASTWARRIOR) {
-            "Beast-Warrior"
-        } else if self.contains(Race::DINOSAUR) {
-            "Dinosaur"
-        } else if self.contains(Race::FISH) {
-            "Fish"
-        } else if self.contains(Race::SEASERPENT) {
-            "Sea Serpent"
-        } else if self.contains(Race::REPTILE) {
-            "Reptile"
-        } else if self.contains(Race::PSYCHIC) {
-            "Psychic"
-        } else if self.contains(Race::DIVINE) {
-            "Divine-Beast"
-        } else if self.contains(Race::CREATORGOD) {
-            "Creator God"
-        } else if self.contains(Race::WYRM) {
-            "Wyrm"
-        } else if self.contains(Race::CYBERSE) {
-            "Cyberse"
-        } else if self.contains(Race::ILLUSION) {
-            "Illusion"
-        } else {
-            ""
+    pub const fn display_name(self) -> &'static str {
+        let primary = Self::from_bits_retain(self.bits() & self.bits().wrapping_neg());
+        match primary {
+            Self::WARRIOR => "Warrior",
+            Self::SPELLCASTER => "Spellcaster",
+            Self::FAIRY => "Fairy",
+            Self::FIEND => "Fiend",
+            Self::ZOMBIE => "Zombie",
+            Self::MACHINE => "Machine",
+            Self::AQUA => "Aqua",
+            Self::PYRO => "Pyro",
+            Self::ROCK => "Rock",
+            Self::WINGEDBEAST => "Winged Beast",
+            Self::PLANT => "Plant",
+            Self::INSECT => "Insect",
+            Self::THUNDER => "Thunder",
+            Self::DRAGON => "Dragon",
+            Self::BEAST => "Beast",
+            Self::BEASTWARRIOR => "Beast-Warrior",
+            Self::DINOSAUR => "Dinosaur",
+            Self::FISH => "Fish",
+            Self::SEASERPENT => "Sea Serpent",
+            Self::REPTILE => "Reptile",
+            Self::PSYCHIC => "Psychic",
+            Self::DIVINE => "Divine-Beast",
+            Self::CREATORGOD => "Creator God",
+            Self::WYRM => "Wyrm",
+            Self::CYBERSE => "Cyberse",
+            Self::ILLUSION => "Illusion",
+            _ => "",
         }
     }
 }
@@ -282,7 +251,8 @@ impl CardData {
     }
 
     /// Checks whether the 64-bit packed setcode matches a 16-bit target setcode
-    /// using YGOPro's 12-bit base archetype + 4-bit sub-archetype matching rule.
+    /// using YGOPro/EDOPro's 12-bit base archetype + 4-bit sub-archetype bitmask rule
+    /// (`(part & 0x0fff) == (target & 0x0fff) && (part & target) == target`).
     pub fn has_setcode(&self, target: u16) -> bool {
         if target == 0 {
             return false;
@@ -295,7 +265,7 @@ impl CardData {
             if part != 0 {
                 let part_base = part & 0x0FFF;
                 let part_sub = part & 0xF000;
-                if part_base == target_base && (target_sub == 0 || part_sub == target_sub) {
+                if part_base == target_base && (part_sub & target_sub) == target_sub {
                     return true;
                 }
             }
@@ -339,7 +309,11 @@ impl CardDocument {
     /// Collects all resolved `EntitySpan` instances across the document.
     pub fn all_entities(&self) -> Vec<&AnnotatedSpan> {
         let mut out = Vec::new();
-        for block in self.pendulum_blocks.iter().chain(self.monster_blocks.iter()) {
+        for block in self
+            .pendulum_blocks
+            .iter()
+            .chain(self.monster_blocks.iter())
+        {
             block.collect_entities(&mut out);
         }
         out
@@ -348,7 +322,11 @@ impl CardDocument {
     /// Collects all `VisualStep` transitions across the document.
     pub fn all_visual_steps(&self) -> Vec<&VisualStep> {
         let mut out = Vec::new();
-        for block in self.pendulum_blocks.iter().chain(self.monster_blocks.iter()) {
+        for block in self
+            .pendulum_blocks
+            .iter()
+            .chain(self.monster_blocks.iter())
+        {
             block.collect_visual_steps(&mut out);
         }
         out
@@ -399,9 +377,7 @@ pub enum Block {
         leaves: Vec<AnnotatedSpan>,
     },
     /// Whitespace / newline trivia between blocks to guarantee byte-for-byte lossless reconstruction.
-    TriviaGap {
-        span: Span,
-    },
+    TriviaGap { span: Span },
 }
 
 impl Block {

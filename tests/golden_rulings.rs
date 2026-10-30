@@ -278,6 +278,7 @@ fn requirement_query_engine_level_attribute_race_and_except() {
     // "1 Level 4 or lower DARK Spellcaster monster, except \"Magician's Rod\""
     let base = CardQuery::And(vec![
         CardQuery::LevelRankLink {
+            kind: ygo_psct_core::lexer::LevelKind::Level,
             op: CmpOp::Le,
             value: 4,
         },
@@ -452,4 +453,328 @@ fn astrograph_sorcerer_conjoined_dragon_archetypes_and_card_references() {
         })
         .collect();
     assert_eq!(rep_archetypes, vec!["Dark Magician"]);
+}
+
+#[test]
+fn compositional_and_disjunctive_query_invariants_across_report_edge_cases() {
+    let manifest_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let root = if manifest_dir.ends_with("crates/ygo-psct-core") {
+        manifest_dir
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .to_path_buf()
+    } else {
+        manifest_dir
+    };
+    let bytes = std::fs::read(root.join("web/public/data/cards-index.bin"))
+        .expect("web/public/data/cards-index.bin must exist");
+    let index = CardIndex::from_bincode_bytes(&bytes).expect("deserialize cards-index.bin");
+
+    // 1. A.I.'s Show (`54374642`): `While you control a Link-3 or higher "@Ignister" monster`
+    //    Must preserve `Link >= 3` conjoined with `Archetype("@Ignister")`.
+    let ais_show_clause = r#"While you control a Link-3 or higher "@Ignister" monster"#;
+    let ais_queries = ygo_psct_core::query::extract_queries_from_clause(ais_show_clause, &index);
+    assert_eq!(ais_queries.len(), 1);
+    assert_eq!(
+        ais_queries[0].1,
+        CardQuery::And(vec![
+            CardQuery::LevelRankLink {
+                kind: ygo_psct_core::lexer::LevelKind::Link,
+                op: CmpOp::Ge,
+                value: 3,
+            },
+            CardQuery::Archetype {
+                name: "@Ignister".to_string(),
+                setcode: Some(0x0135),
+            },
+            CardQuery::Category(CardCategoryFilter::Monster),
+        ])
+    );
+    let ais_hits = index.evaluate_query(&ais_queries[0].1);
+    assert!(!ais_hits.is_empty());
+    assert!(
+        ais_hits.iter().all(|c| c.level_or_rank() >= 3),
+        "All matches for A.I.'s Show query must have Level/Rank/Link >= 3"
+    );
+    assert!(
+        ais_hits.iter().any(|c| c.name == "Dark Templar @Ignister"),
+        "A.I.'s Show query must match Link-3 Dark Templar @Ignister"
+    );
+    assert!(
+        !ais_hits.iter().any(|c| c.name == "Dark Infant @Ignister"),
+        "A.I.'s Show query must exclude Link-1 Dark Infant @Ignister"
+    );
+
+    // 2. Gravekeeper's Trap (`98715423`): `add 1 "Gravekeeper's" or EARTH Fairy monster from your Deck to your hand`
+    //    Must compile to `CardQuery::Or` between `"Gravekeeper's" monster` and `EARTH Fairy monster`.
+    let gk_trap = index
+        .get_card(98715423)
+        .expect("Gravekeeper's Trap in corpus");
+    let gk_doc = compile_card(gk_trap, Some(&index));
+    let gk_queries: Vec<&CardQuery> = gk_doc
+        .monster_blocks
+        .iter()
+        .filter_map(|b| match b {
+            Block::NumberedEffect { sentences, .. } => Some(sentences),
+            _ => None,
+        })
+        .flatten()
+        .flat_map(|s| &s.resolution.sub_clauses)
+        .flat_map(|sub| &sub.queries)
+        .collect();
+    assert!(!gk_queries.is_empty());
+    assert!(matches!(gk_queries[0], CardQuery::Or(_)));
+    let gk_hits = index.evaluate_query(gk_queries[0]);
+    // Must match DARK Spellcaster Gravekeeper's monsters AND non-Gravekeeper EARTH Fairy monsters
+    assert!(
+        gk_hits.iter().any(|c| c.name == "Gravekeeper's Spy"),
+        "Gravekeeper's Trap query must match DARK Spellcaster 'Gravekeeper's Spy'"
+    );
+    assert!(
+        gk_hits.iter().any(|c| c.attribute == Attribute::EARTH
+            && c.race == Race::FAIRY
+            && !c.has_setcode(0x2e)),
+        "Gravekeeper's Trap query must match non-Gravekeeper EARTH Fairy monsters"
+    );
+    assert!(
+        !gk_hits.iter().any(|c| c.name == "Dark Magician"),
+        "Gravekeeper's Trap query must exclude non-Gravekeeper DARK Spellcasters"
+    );
+
+    // 3. Harr, Generaider Boss of Storms (`68199168`): `Tribute 2 "Generaider" and/or Spellcaster monsters`
+    let harr_clause = r#"Tribute 2 "Generaider" and/or Spellcaster monsters"#;
+    let harr_queries = ygo_psct_core::query::extract_queries_from_clause(harr_clause, &index);
+    assert_eq!(harr_queries.len(), 1);
+    assert!(matches!(harr_queries[0].1, CardQuery::Or(_)));
+    let harr_hits = index.evaluate_query(&harr_queries[0].1);
+    assert!(
+        harr_hits
+            .iter()
+            .any(|c| c.has_setcode(0x134) && c.race != Race::SPELLCASTER),
+        "Harr query must match non-Spellcaster Generaider monsters"
+    );
+    assert!(
+        harr_hits
+            .iter()
+            .any(|c| c.race == Race::SPELLCASTER && !c.has_setcode(0x134)),
+        "Harr query must match non-Generaider Spellcaster monsters"
+    );
+    assert!(
+        !harr_hits.iter().any(|c| c.name == "Blue-Eyes White Dragon"),
+        "Harr query must exclude non-Generaider non-Spellcaster monsters"
+    );
+
+    // 4. Over Fusion (`52553471`): `reveal 1 "Elemental HERO", "Neo-Spacian", or Level 10 monster from your hand`
+    let over_fusion = index.get_card(52553471).expect("Over Fusion in corpus");
+    let of_doc = compile_card(over_fusion, Some(&index));
+    let Block::NumberedEffect { sentences, .. } = &of_doc.monster_blocks[0] else {
+        panic!("Expected NumberedEffect on Over Fusion");
+    };
+    let of_queries = &sentences[0].resolution.sub_clauses[0].queries;
+    assert_eq!(
+        of_queries.len(),
+        3,
+        "Over Fusion must extract 3 disjunct queries (Elemental HERO, Neo-Spacian, Level 10 monster), got {of_queries:?}"
+    );
+    let ehero_hits = index.evaluate_query(&of_queries[0]);
+    let neospacian_hits = index.evaluate_query(&of_queries[1]);
+    let lv10_hits = index.evaluate_query(&of_queries[2]);
+    assert!(
+        ehero_hits
+            .iter()
+            .any(|c| c.name == "Elemental HERO Stratos"),
+        "Over Fusion branch 1 must match Level 4 Elemental HERO Stratos"
+    );
+    assert!(
+        neospacian_hits
+            .iter()
+            .any(|c| c.name == "Neo-Spacian Grand Mole"),
+        "Over Fusion branch 2 must match Level 3 Neo-Spacian Grand Mole"
+    );
+    assert!(
+        lv10_hits
+            .iter()
+            .any(|c| c.level_or_rank() == 10 && !c.has_setcode(0x3008) && !c.has_setcode(0x1f)),
+        "Over Fusion branch 3 must match non-HERO/non-Neo-Spacian Level 10 monsters"
+    );
+
+    // 5. Accellight (`34838437`): `Special Summon 1 Level 4 or lower "Photon" or "Galaxy" monster from your Deck.`
+    let accellight = index.get_card(34838437).expect("Accellight in corpus");
+    let acc_doc = compile_card(accellight, Some(&index));
+    let Block::NumberedEffect {
+        sentences: acc_sents,
+        ..
+    } = &acc_doc.monster_blocks[0]
+    else {
+        panic!("Expected NumberedEffect on Accellight");
+    };
+    let acc_queries = &acc_sents[0].resolution.sub_clauses[0].queries;
+    assert_eq!(acc_queries.len(), 2);
+    for q in acc_queries {
+        let hits = index.evaluate_query(q);
+        assert!(!hits.is_empty());
+        assert!(
+            hits.iter().all(|c| c.level_or_rank() <= 4),
+            "Accellight query {q:?} must only match Level <= 4 monsters"
+        );
+    }
+
+    // 6. Abyss Actor - Trendy Understudy (`39024589`):
+    //    Both Pendulum Effect (`1 Level 1 or 8 "Abyss Actor" Pendulum Monster`) and Monster Effect
+    //    (`1 face-up Level 1 or 8 "Abyss Actor" Pendulum Monster`) must preserve `Or([Level == 1, Level == 8])`.
+    let understudy = index
+        .get_card(39024589)
+        .expect("Abyss Actor - Trendy Understudy in corpus");
+    let und_doc = compile_card(understudy, Some(&index));
+    for blocks in [&und_doc.pendulum_blocks, &und_doc.monster_blocks] {
+        let q = blocks
+            .iter()
+            .filter_map(|b| match b {
+                Block::NumberedEffect { sentences, .. } => {
+                    sentences[0].resolution.sub_clauses[0].queries.first()
+                }
+                _ => None,
+            })
+            .next()
+            .expect("Understudy effect must have a query");
+        let hits = index.evaluate_query(q);
+        assert!(
+            hits.iter().any(|c| c.level_or_rank() == 1)
+                && hits.iter().any(|c| c.level_or_rank() == 8),
+            "Understudy query must match both Level 1 and Level 8 Abyss Actor Pendulum Monsters"
+        );
+        assert!(
+            hits.iter()
+                .all(|c| c.level_or_rank() == 1 || c.level_or_rank() == 8),
+            "Understudy query must exclude Level 2..7 Abyss Actor monsters"
+        );
+    }
+
+    // 7. Draco Awakening (`66092596`) & Dark Magic Inheritance (`41735184`)
+    let draco = index.get_card(66092596).expect("Draco Awakening in corpus");
+    let draco_doc = compile_card(draco, Some(&index));
+    let Block::NumberedEffect {
+        sentences: draco_sents,
+        ..
+    } = &draco_doc.monster_blocks[0]
+    else {
+        panic!("Expected NumberedEffect on Draco Awakening");
+    };
+    let draco_queries = &draco_sents[0].resolution.sub_clauses[0].queries;
+    assert_eq!(
+        draco_queries.len(),
+        4,
+        "Draco Awakening must extract all 4 parenthetical archetypes (True Draco, True King, Dracoslayer, Dracoverlord)"
+    );
+
+    let dmi = index
+        .get_card(41735184)
+        .expect("Dark Magic Inheritance in corpus");
+    let dmi_doc = compile_card(dmi, Some(&index));
+    let Block::NumberedEffect {
+        sentences: dmi_sents,
+        ..
+    } = &dmi_doc.monster_blocks[0]
+    else {
+        panic!("Expected NumberedEffect on Dark Magic Inheritance");
+    };
+    let dmi_queries = &dmi_sents[0].resolution.sub_clauses[0].queries;
+    assert_eq!(
+        dmi_queries.len(),
+        2,
+        "Dark Magic Inheritance must extract both Dark Magician and Dark Magician Girl mention queries"
+    );
+    let dmi_dm_hits = index.evaluate_query(&dmi_queries[0]);
+    let dmi_dmg_hits = index.evaluate_query(&dmi_queries[1]);
+    assert!(dmi_dm_hits.iter().any(|c| c.name == "Dark Magical Circle"));
+    assert!(dmi_dmg_hits.iter().any(|c| c.name == "Soul Servant"));
+    assert!(!dmi_dmg_hits.iter().any(|c| c.name == "Dark Burning Attack"));
+    assert!(!dmi_dm_hits.iter().any(|c| c.id == 41735184));
+    assert!(dmi_dm_hits.iter().all(|c| {
+        c.card_type.intersects(
+            ygo_psct_core::types::CardType::SPELL | ygo_psct_core::types::CardType::TRAP,
+        )
+    }));
+
+    // 8. Disjunctive post-head Stat clause (`with 2000 ATK or 1500 DEF`) & Phase 4 Splitter/Visualizer invariants
+    let disj_stat_queries = ygo_psct_core::query::extract_queries_from_clause(
+        "add 1 monster with 2500 ATK or 2000 DEF from your Deck to your hand",
+        &index,
+    );
+    assert_eq!(disj_stat_queries.len(), 1);
+    assert_eq!(
+        disj_stat_queries[0].1,
+        CardQuery::And(vec![
+            CardQuery::Or(vec![
+                CardQuery::Stat {
+                    kind: StatKind::Atk,
+                    op: CmpOp::Eq,
+                    value: 2500,
+                },
+                CardQuery::Stat {
+                    kind: StatKind::Def,
+                    op: CmpOp::Eq,
+                    value: 2000,
+                },
+            ]),
+            CardQuery::Category(CardCategoryFilter::Monster),
+        ])
+    );
+
+    // Verify relative clause zone scoping (`Target 1 monster that was Special Summoned from the Extra Deck`)
+    let rel_steps = ygo_psct_core::visualizer::extract_steps_from_clause(
+        "Target 1 monster that was Special Summoned from the Extra Deck",
+        StepTiming::Target,
+        None,
+        None,
+    );
+    assert_eq!(rel_steps.len(), 1);
+    assert_eq!(rel_steps[0].from_zones, vec![DuelZone::Field]);
+
+    // Verify Cyber Dragon Herz (`56364287`), `20073910`, Battlin' Boxer Sparrer (`32750341`), and `56252810`
+    let herz = index.get_card(56364287).unwrap();
+    let herz_doc = compile_card(herz, Some(&index));
+    assert!(herz_doc.monster_blocks.iter().any(|b| matches!(
+        b,
+        Block::RestrictionBlock {
+            kind: RestrictionKind::HardOncePerTurnUse,
+            ..
+        }
+    )));
+
+    let card_20073910 = index.get_card(20073910).unwrap();
+    let doc_20073910 = compile_card(card_20073910, Some(&index));
+    assert!(doc_20073910
+        .monster_blocks
+        .iter()
+        .any(|b| matches!(b, Block::SummonCondition { .. })));
+
+    let sparrer = index.get_card(32750341).unwrap();
+    let sparrer_doc = compile_card(sparrer, Some(&index));
+    assert_eq!(
+        sparrer_doc
+            .monster_blocks
+            .iter()
+            .filter(|b| matches!(b, Block::NumberedEffect { .. }))
+            .count(),
+        0,
+        "Battlin' Boxer Sparrer continuation after InherentSummon must not create a false NumberedEffect"
+    );
+
+    let card_56252810 = index.get_card(56252810).unwrap();
+    let doc_56252810 = compile_card(card_56252810, Some(&index));
+    let Block::NumberedEffect {
+        sentences: sents_56252810,
+        ..
+    } = &doc_56252810.monster_blocks[1]
+    else {
+        panic!("Expected NumberedEffect on 56252810");
+    };
+    assert_eq!(
+        sents_56252810.len(),
+        3,
+        "56252810 'Its effect(s)...' and 'If it is...' sentences must attach as continuations"
+    );
 }

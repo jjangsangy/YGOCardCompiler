@@ -158,6 +158,11 @@ pub fn resolve_frame_style(ct: CardType) -> FrameStyle {
         && !ct.contains(CardType::EFFECT)
         && !is_token;
 
+    let is_synchro = ct.contains(CardType::SYNCHRO);
+    let is_fusion = ct.contains(CardType::FUSION);
+    let is_ritual = ct.contains(CardType::RITUAL);
+    let is_effect = ct.contains(CardType::EFFECT);
+
     let (
         frame_variant,
         yugilife_frame_preset,
@@ -168,8 +173,20 @@ pub fn resolve_frame_style(ct: CardType) -> FrameStyle {
         marble_highlight_hex,
         marble_shadow_hex,
         lore_bg_hex,
-    ) = if ct.is_spell() {
-        (
+    ) = match (
+        ct.is_spell(),
+        ct.is_trap(),
+        is_token,
+        is_link,
+        is_pendulum,
+        is_xyz,
+        is_synchro,
+        is_fusion,
+        is_ritual,
+        is_normal_monster,
+        is_effect,
+    ) {
+        (true, _, _, _, _, _, _, _, _, _, _) => (
             "spell",
             "spell-frame-s10",
             "spell-effect-box-s10",
@@ -179,9 +196,8 @@ pub fn resolve_frame_style(ct: CardType) -> FrameStyle {
             "#2DB5A0",
             "#075E51",
             "#B6D8D1",
-        )
-    } else if ct.is_trap() {
-        (
+        ),
+        (_, true, _, _, _, _, _, _, _, _, _) => (
             "trap",
             "trap-frame-s10",
             "trap-effect-box-s10",
@@ -191,9 +207,8 @@ pub fn resolve_frame_style(ct: CardType) -> FrameStyle {
             "#CC4A96",
             "#7A1453",
             "#E6C4D7",
-        )
-    } else if is_token {
-        (
+        ),
+        (_, _, true, _, _, _, _, _, _, _, _) => (
             "token",
             "token-frame-s10",
             "token-effect-box-s10",
@@ -203,9 +218,8 @@ pub fn resolve_frame_style(ct: CardType) -> FrameStyle {
             "#949EAE",
             "#3E4554",
             "#E2E5EB",
-        )
-    } else if is_link {
-        (
+        ),
+        (_, _, _, true, _, _, _, _, _, _, _) => (
             "link",
             "link-frame-s10",
             "link-effect-box-s10",
@@ -215,9 +229,8 @@ pub fn resolve_frame_style(ct: CardType) -> FrameStyle {
             "#326EC2",
             "#0B2754",
             "#DAE4F2",
-        )
-    } else if is_pendulum && is_xyz {
-        (
+        ),
+        (_, _, _, _, true, true, _, _, _, _, _) => (
             "pendulum-xyz",
             "xyz-frame-s10+spell-frame-s10",
             "spell-effect-box-s10",
@@ -227,9 +240,8 @@ pub fn resolve_frame_style(ct: CardType) -> FrameStyle {
             "#363C52",
             "#07080D",
             "#DCEAE6",
-        )
-    } else if is_pendulum && ct.contains(CardType::SYNCHRO) {
-        (
+        ),
+        (_, _, _, _, true, _, true, _, _, _, _) => (
             "pendulum-synchro",
             "synchro-frame-s10+spell-frame-s10",
             "spell-effect-box-s10",
@@ -239,9 +251,8 @@ pub fn resolve_frame_style(ct: CardType) -> FrameStyle {
             "#FFFFFF",
             "#B0B7C6",
             "#DCEAE6",
-        )
-    } else if is_pendulum && ct.contains(CardType::FUSION) {
-        (
+        ),
+        (_, _, _, _, true, _, _, true, _, _, _) => (
             "pendulum-fusion",
             "fusion-frame-s10+spell-frame-s10",
             "spell-effect-box-s10",
@@ -251,9 +262,8 @@ pub fn resolve_frame_style(ct: CardType) -> FrameStyle {
             "#9862BA",
             "#482066",
             "#DCEAE6",
-        )
-    } else if is_pendulum && ct.contains(CardType::RITUAL) {
-        (
+        ),
+        (_, _, _, _, true, _, _, _, true, _, _) => (
             "pendulum-ritual",
             "ritual-frame-s10+spell-frame-s10",
             "spell-effect-box-s10",
@@ -263,9 +273,8 @@ pub fn resolve_frame_style(ct: CardType) -> FrameStyle {
             "#6E94D8",
             "#274480",
             "#DCEAE6",
-        )
-    } else if is_pendulum && is_normal_monster {
-        (
+        ),
+        (_, _, _, _, true, _, _, _, _, true, _) => (
             "pendulum-normal",
             "normal-frame-s10+spell-frame-s10",
             "spell-effect-box-s10",
@@ -275,9 +284,8 @@ pub fn resolve_frame_style(ct: CardType) -> FrameStyle {
             "#DAB670",
             "#936D2E",
             "#DCEAE6",
-        )
-    } else if is_pendulum {
-        (
+        ),
+        (_, _, _, _, true, _, _, _, _, _, _) => (
             "pendulum-effect",
             "effect-frame-s10+spell-frame-s10",
             "spell-effect-box-s10",
@@ -287,9 +295,8 @@ pub fn resolve_frame_style(ct: CardType) -> FrameStyle {
             "#D88044",
             "#843A0E",
             "#DCEAE6",
-        )
-    } else if is_xyz {
-        (
+        ),
+        (_, _, _, _, false, true, _, _, _, _, _) => (
             "xyz",
             "xyz-frame-s10",
             "xyz-effect-box-s10",
@@ -299,9 +306,8 @@ pub fn resolve_frame_style(ct: CardType) -> FrameStyle {
             "#363C52",
             "#07080D",
             "#E2E5EC",
-        )
-    } else if ct.contains(CardType::SYNCHRO) {
-        (
+        ),
+        (_, _, _, _, false, _, true, _, _, _, _) => (
             "synchro",
             "synchro-frame-s10",
             "synchro-effect-box-s10",
@@ -311,9 +317,8 @@ pub fn resolve_frame_style(ct: CardType) -> FrameStyle {
             "#FFFFFF",
             "#B0B7C6",
             "#F2F4F8",
-        )
-    } else if ct.contains(CardType::FUSION) {
-        (
+        ),
+        (_, _, _, _, false, _, _, true, _, _, _) => (
             "fusion",
             "fusion-frame-s10",
             "fusion-effect-box-s10",
@@ -323,9 +328,8 @@ pub fn resolve_frame_style(ct: CardType) -> FrameStyle {
             "#9862BA",
             "#482066",
             "#E5D7EE",
-        )
-    } else if ct.contains(CardType::RITUAL) {
-        (
+        ),
+        (_, _, _, _, false, _, _, _, true, _, _) => (
             "ritual",
             "ritual-frame-s10",
             "ritual-effect-box-s10",
@@ -335,9 +339,8 @@ pub fn resolve_frame_style(ct: CardType) -> FrameStyle {
             "#6E94D8",
             "#274480",
             "#DCE6F5",
-        )
-    } else if ct.contains(CardType::EFFECT) {
-        (
+        ),
+        (_, _, _, _, false, _, _, _, _, _, true) => (
             "effect",
             "effect-frame-s10",
             "effect-box-s10",
@@ -347,9 +350,8 @@ pub fn resolve_frame_style(ct: CardType) -> FrameStyle {
             "#D88044",
             "#843A0E",
             "#EFE0D1",
-        )
-    } else {
-        (
+        ),
+        _ => (
             "normal",
             "normal-frame-s10",
             "normal-effect-box-s10",
@@ -359,7 +361,7 @@ pub fn resolve_frame_style(ct: CardType) -> FrameStyle {
             "#DAB670",
             "#936D2E",
             "#EDE0CD",
-        )
+        ),
     };
 
     let secondary_hex = if is_pendulum {
@@ -403,98 +405,90 @@ pub fn resolve_frame_style(ct: CardType) -> FrameStyle {
 /// Resolves the 3D Attribute / Spell / Trap orb procedural SVG data URI, palette, label, and Kanji from `(card_type, attribute)`.
 pub fn resolve_orb_style(card_type: CardType, attr: Attribute) -> OrbStyle {
     let assets = yugilife_assets();
-    let (orb_asset_url, fill_hex, highlight_hex, shadow_hex, label, kanji) = if card_type.is_spell()
-    {
-        (
-            assets.orb_spell.as_str(),
-            "#128574",
-            "#5CE6CF",
-            "#04362E",
-            "SPELL",
-            "魔",
-        )
-    } else if card_type.is_trap() {
-        (
-            assets.orb_trap.as_str(),
-            "#8E2060",
-            "#EC6AB8",
-            "#360624",
-            "TRAP",
-            "罠",
-        )
-    } else if attr.contains(Attribute::DARK) {
-        (
-            assets.orb_dark.as_str(),
-            "#63228E",
-            "#B86CD9",
-            "#1F0538",
-            "DARK",
-            "闇",
-        )
-    } else if attr.contains(Attribute::LIGHT) {
-        (
-            assets.orb_light.as_str(),
-            "#C9961A",
-            "#FFF099",
-            "#5C3E04",
-            "LIGHT",
-            "光",
-        )
-    } else if attr.contains(Attribute::EARTH) {
-        (
-            assets.orb_earth.as_str(),
-            "#5A3E28",
-            "#A88464",
-            "#24160C",
-            "EARTH",
-            "地",
-        )
-    } else if attr.contains(Attribute::WATER) {
-        (
-            assets.orb_water.as_str(),
-            "#1474AE",
-            "#6EC8F5",
-            "#052C47",
-            "WATER",
-            "水",
-        )
-    } else if attr.contains(Attribute::FIRE) {
-        (
-            assets.orb_fire.as_str(),
-            "#C8281C",
-            "#FF846E",
-            "#4A0A05",
-            "FIRE",
-            "炎",
-        )
-    } else if attr.contains(Attribute::WIND) {
-        (
-            assets.orb_wind.as_str(),
-            "#218E46",
-            "#7AE59C",
-            "#083818",
-            "WIND",
-            "風",
-        )
-    } else if attr.contains(Attribute::DIVINE) {
-        (
-            assets.orb_divine.as_str(),
-            "#B47B18",
-            "#FFE680",
-            "#4A2E04",
-            "DIVINE",
-            "神",
-        )
-    } else {
-        (
-            assets.orb_dark.as_str(),
-            "#475569",
-            "#94A3B8",
-            "#1E293B",
-            "?",
-            "？",
-        )
-    };
+    let primary_attr = Attribute::from_bits_retain(attr.bits() & attr.bits().wrapping_neg());
+    let (orb_asset_url, fill_hex, highlight_hex, shadow_hex, label, kanji) =
+        match (card_type.is_spell(), card_type.is_trap(), primary_attr) {
+            (true, _, _) => (
+                assets.orb_spell.as_str(),
+                "#128574",
+                "#5CE6CF",
+                "#04362E",
+                "SPELL",
+                "魔",
+            ),
+            (_, true, _) => (
+                assets.orb_trap.as_str(),
+                "#8E2060",
+                "#EC6AB8",
+                "#360624",
+                "TRAP",
+                "罠",
+            ),
+            (_, _, Attribute::DARK) => (
+                assets.orb_dark.as_str(),
+                "#63228E",
+                "#B86CD9",
+                "#1F0538",
+                "DARK",
+                "闇",
+            ),
+            (_, _, Attribute::LIGHT) => (
+                assets.orb_light.as_str(),
+                "#C9961A",
+                "#FFF099",
+                "#5C3E04",
+                "LIGHT",
+                "光",
+            ),
+            (_, _, Attribute::EARTH) => (
+                assets.orb_earth.as_str(),
+                "#5A3E28",
+                "#A88464",
+                "#24160C",
+                "EARTH",
+                "地",
+            ),
+            (_, _, Attribute::WATER) => (
+                assets.orb_water.as_str(),
+                "#1474AE",
+                "#6EC8F5",
+                "#052C47",
+                "WATER",
+                "水",
+            ),
+            (_, _, Attribute::FIRE) => (
+                assets.orb_fire.as_str(),
+                "#C8281C",
+                "#FF846E",
+                "#4A0A05",
+                "FIRE",
+                "炎",
+            ),
+            (_, _, Attribute::WIND) => (
+                assets.orb_wind.as_str(),
+                "#218E46",
+                "#7AE59C",
+                "#083818",
+                "WIND",
+                "風",
+            ),
+            (_, _, Attribute::DIVINE) => (
+                assets.orb_divine.as_str(),
+                "#B47B18",
+                "#FFE680",
+                "#4A2E04",
+                "DIVINE",
+                "神",
+            ),
+            _ => (
+                assets.orb_dark.as_str(),
+                "#475569",
+                "#94A3B8",
+                "#1E293B",
+                "?",
+                "？",
+            ),
+        };
     OrbStyle {
         orb_asset_url,
         fill_hex,
@@ -597,20 +591,21 @@ pub fn resolve_property_icon_badge(
         return None;
     }
     let assets = yugilife_assets();
-    if ct.contains(CardType::QUICKPLAY) {
-        Some(("Quick-Play", "⚡", assets.icon_quickplay.as_str()))
-    } else if ct.contains(CardType::COUNTER) {
-        Some(("Counter", "↩", assets.icon_counter.as_str()))
-    } else if ct.contains(CardType::CONTINUOUS) {
-        Some(("Continuous", "∞", assets.icon_continuous.as_str()))
-    } else if ct.contains(CardType::FIELD) {
-        Some(("Field", "✦", assets.icon_field.as_str()))
-    } else if ct.contains(CardType::EQUIP) {
-        Some(("Equip", "+", assets.icon_equip.as_str()))
-    } else if ct.contains(CardType::RITUAL) {
-        Some(("Ritual", "🔥", assets.icon_ritual.as_str()))
-    } else {
-        None
+    let prop_bits = ct
+        & (CardType::QUICKPLAY
+            | CardType::COUNTER
+            | CardType::CONTINUOUS
+            | CardType::FIELD
+            | CardType::EQUIP
+            | CardType::RITUAL);
+    match prop_bits {
+        CardType::QUICKPLAY => Some(("Quick-Play", "⚡", assets.icon_quickplay.as_str())),
+        CardType::COUNTER => Some(("Counter", "↩", assets.icon_counter.as_str())),
+        CardType::CONTINUOUS => Some(("Continuous", "∞", assets.icon_continuous.as_str())),
+        CardType::FIELD => Some(("Field", "✦", assets.icon_field.as_str())),
+        CardType::EQUIP => Some(("Equip", "+", assets.icon_equip.as_str())),
+        CardType::RITUAL => Some(("Ritual", "🔥", assets.icon_ritual.as_str())),
+        _ => None,
     }
 }
 

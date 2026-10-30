@@ -22,10 +22,12 @@ jobs:
         with:
           targets: wasm32-unknown-unknown
 
-      - name: Fetch latest ProjectIgnis BabelCDB strings.conf
+      - name: Fetch latest ProjectIgnis BabelCDB & EDOPro strings.conf (Distribution + DeltaBagooska)
         run: |
           mkdir -p data
-          curl -fsSL https://raw.githubusercontent.com/ProjectIgnis/BabelCDB/master/strings.conf -o data/strings.conf || true
+          curl -fsSL https://raw.githubusercontent.com/ProjectIgnis/BabelCDB/master/cards.cdb -o data/cards.cdb || true
+          curl -fsSL https://raw.githubusercontent.com/ProjectIgnis/Distribution/master/config/strings.conf -o data/strings.conf || true
+          curl -fsSL https://raw.githubusercontent.com/ProjectIgnis/DeltaBagooska/master/strings.conf -o data/strings-delta.conf || true
 
       - name: Run sync-assets CLI & Automated Parser Gate
         run: |

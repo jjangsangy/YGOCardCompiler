@@ -33,6 +33,7 @@ pub struct CardIndex {
     by_id: HashMap<u32, usize>,
     name_to_id: HashMap<String, u32>,
     archetype_by_name: HashMap<String, u16>,
+    archetype_setcodes_by_name: HashMap<String, Vec<u16>>,
     /// `mentioned_card_id` -> set of `source_card_id`s whose parsed AST contains `EntitySpan::Card { id: mentioned_card_id }`.
     mentions_index: HashMap<u32, HashSet<u32>>,
     fuzzy_entries: Vec<SearchEntry>,
@@ -55,7 +56,7 @@ impl CardIndex {
         // Detect zone-conditional name replacements (e.g., "This card's name becomes \"Cyber Dragon\" while on the field or in the GY")
         let mut temp_name_to_id: HashMap<String, u32> = HashMap::with_capacity(cards.len());
         for c in &cards {
-            temp_name_to_id.insert(c.name.to_ascii_lowercase(), c.canonical_id());
+            temp_name_to_id.insert(c.name.to_ascii_lowercase(), c.id);
         }
         for c in &mut cards {
             if c.conditional_alias.is_none() {
@@ -63,7 +64,10 @@ impl CardIndex {
             }
         }
 
-        let (by_id, name_to_id, archetype_by_name, ner) = build_lookup_tables(&cards, &archetypes);
+        let archetypes = Self::reconcile_archetypes_with_cards(&mut cards, archetypes);
+
+        let (by_id, name_to_id, archetype_by_name, archetype_setcodes_by_name, ner) =
+            build_lookup_tables(&cards, &archetypes);
 
         let mut index = Self {
             cards,
@@ -71,6 +75,7 @@ impl CardIndex {
             by_id,
             name_to_id,
             archetype_by_name,
+            archetype_setcodes_by_name,
             mentions_index: HashMap::new(),
             fuzzy_entries: Vec::new(),
             ner,
@@ -83,24 +88,9 @@ impl CardIndex {
 
     /// Reconstructs a `CardIndex` from a `CardIndexSnapshot` (loaded from `cards-index.bin`).
     pub fn from_snapshot(mut snapshot: CardIndexSnapshot) -> Self {
-        if !snapshot.cards.is_empty() && !snapshot.cards.iter().any(|c| c.id == 3285552) {
-            snapshot.cards.push(CardData {
-                id: 3285552,
-                alias: 0,
-                conditional_alias: None,
-                name: "Adventurer Token".to_string(),
-                card_type: CardType::MONSTER | CardType::NORMAL | CardType::TOKEN,
-                atk: 2000,
-                def: 2000,
-                level: 4,
-                race: Race::FAIRY,
-                attribute: Attribute::EARTH,
-                setcode: 0,
-                desc: "This card can be used as an \"Adventurer Token\".".to_string(),
-                art: None,
-            });
-        }
-        let (by_id, name_to_id, archetype_by_name, ner) =
+        snapshot.archetypes =
+            Self::reconcile_archetypes_with_cards(&mut snapshot.cards, snapshot.archetypes);
+        let (by_id, name_to_id, archetype_by_name, archetype_setcodes_by_name, ner) =
             build_lookup_tables(&snapshot.cards, &snapshot.archetypes);
 
         let mut mentions_index: HashMap<u32, HashSet<u32>> =
@@ -115,12 +105,30 @@ impl CardIndex {
             by_id,
             name_to_id,
             archetype_by_name,
+            archetype_setcodes_by_name,
             mentions_index,
             fuzzy_entries: Vec::new(),
             ner,
         };
         if idx.mentions_index.is_empty() && !idx.cards.is_empty() {
             idx.rebuild_mentions_index();
+        } else if !idx.cards.is_empty() {
+            for (token_id, token_needle) in [
+                (3285552u32, "\"adventurer token\""),
+                (21593978u32, "\"engine token\""),
+            ] {
+                if !idx.mentions_index.contains_key(&token_id) {
+                    let mut tok_mentions = HashSet::new();
+                    for c in &idx.cards {
+                        if c.id != token_id && c.desc.to_ascii_lowercase().contains(token_needle) {
+                            tok_mentions.insert(c.id);
+                        }
+                    }
+                    if !tok_mentions.is_empty() {
+                        idx.mentions_index.insert(token_id, tok_mentions);
+                    }
+                }
+            }
         }
         idx.build_fuzzy_entries();
         idx
@@ -173,18 +181,39 @@ impl CardIndex {
                 let mut block_entities = Vec::new();
                 block.collect_entities(&mut block_entities);
                 for ann in block_entities {
-                    if let EntitySpan::Card { id, .. } = &ann.entity {
-                        if *id != 0 {
+                    match &ann.entity {
+                        EntitySpan::Card { id, .. } if *id != 0 => {
+                            if is_negative_or_excluded_card_reference(&doc.raw_text, ann.span) {
+                                continue;
+                            }
                             // Self-references inside a card's own OPT restriction ("You can only use this effect of 'X' once per turn"
                             // or "...to activate this effect of 'X'") do not count as cross-card mentions
-                            if *id == card.canonical_id()
+                            if (*id == card.id || *id == card.canonical_id())
                                 && (is_restriction
-                                    || is_restriction_self_reference(&doc.raw_text, ann.span))
+                                    || is_restriction_self_reference(&doc.raw_text, ann.span)
+                                    || doc.raw_text[..ann.span.start.min(doc.raw_text.len())]
+                                        .to_ascii_lowercase()
+                                        .trim_end()
+                                        .ends_with("other than"))
                             {
                                 continue;
                             }
                             mentions_map.entry(*id).or_default().insert(card.id);
+                            if let Some(target_card) = self.get_card(*id) {
+                                let canon = target_card.canonical_id();
+                                if canon != *id {
+                                    mentions_map.entry(canon).or_default().insert(card.id);
+                                }
+                            }
                         }
+                        EntitySpan::Token { name } => {
+                            if let Some(token_id) = self.lookup_card_id_by_name(name) {
+                                if token_id != 0 && card.id != token_id {
+                                    mentions_map.entry(token_id).or_default().insert(card.id);
+                                }
+                            }
+                        }
+                        _ => {}
                     }
                 }
             }
@@ -219,15 +248,19 @@ impl CardIndex {
             .filter(|s| !s.is_empty())
             .map(|arch| {
                 let setcode = self.lookup_archetype_setcode(arch);
+                let all_setcodes = self.lookup_all_archetype_setcodes(arch);
                 let arch_lower = arch.to_ascii_lowercase();
-                (setcode, arch_lower)
+                (setcode, all_setcodes, arch_lower)
             });
 
         self.search_cards_by_name_with_filter(query, limit, |c| {
-            if let Some((setcode, ref arch_lower)) = arch_filter {
+            if let Some((setcode, all_setcodes, ref arch_lower)) = arch_filter {
                 if let Some(code) = setcode {
-                    if code != 0 && c.has_setcode(code) {
-                        return true;
+                    if code != 0 {
+                        return c.has_setcode(code)
+                            || all_setcodes
+                                .iter()
+                                .any(|&alt| alt != 0 && c.has_setcode(alt));
                     }
                 }
                 c.name.to_ascii_lowercase().contains(arch_lower)
@@ -304,6 +337,16 @@ impl CardIndex {
         if let Some(&id) = self.name_to_id.get(&lower) {
             return Some(id);
         }
+        // Also check quoted official card names (e.g., `"A Case for K9"`, `"Infernoble Arms - Almace"`)
+        let quoted_lower = format!("\"{lower}\"");
+        if let Some(&id) = self.name_to_id.get(&quoted_lower) {
+            return Some(id);
+        }
+        match lower.as_str() {
+            "adventurer token" => return Some(3285552),
+            "engine token" => return Some(21593978),
+            _ => {}
+        }
         let alias_target = match lower.as_str() {
             "frog the jam" => Some("slime toad"),
             "null and void" => Some("muko"),
@@ -325,6 +368,15 @@ impl CardIndex {
             .get(&name.to_ascii_lowercase())
             .copied()
             .or_else(|| self.ner.lookup_exact(name).and_then(|e| e.setcode))
+    }
+
+    /// Returns all YGOPro 16-bit setcodes associated with `name` (handling duplicate setname entries
+    /// like `"Magician"` `0x0098`/`0x00a2` or `"Number"` `0x0048`/`0x016c`).
+    pub fn lookup_all_archetype_setcodes(&self, name: &str) -> &[u16] {
+        self.archetype_setcodes_by_name
+            .get(&name.to_ascii_lowercase())
+            .map(Vec::as_slice)
+            .unwrap_or(&[])
     }
 
     /// Finds all non-Token cards (excluding `exclude_card_id`) whose effect description
@@ -364,18 +416,18 @@ impl CardIndex {
         matches
     }
 
-    /// Parses `!setname 0x... <name>` lines from ProjectIgnis `strings.conf`.
+    /// Parses `!setname 0x... <name>` lines from ProjectIgnis `strings.conf`,
+    /// splitting pipe-separated aliases (such as `0x46 Polymerization|Fusion` and `0xf9 True Draco|True King`)
+    /// and applying EDOPro `DataManager::LoadStrings` (`LocaleStringHelper::SetMain`) override semantics
+    /// so later `!setname` declarations for the same 16-bit setcode (e.g. from `DeltaBagooska`) replace earlier ones.
     pub fn parse_strings_conf(conf_text: &str) -> Vec<ArchetypeEntry> {
-        let mut entries = Vec::new();
+        let mut entries: Vec<ArchetypeEntry> = Vec::new();
         for line in conf_text.lines() {
             let trimmed = line.trim();
             if let Some(rest) = trimmed.strip_prefix("!setname ") {
                 let rest = rest.trim_start();
                 let mut parts = rest.splitn(2, char::is_whitespace);
-                let Some(hex_part) = parts.next() else {
-                    continue;
-                };
-                let Some(name_part) = parts.next() else {
+                let (Some(hex_part), Some(name_part)) = (parts.next(), parts.next()) else {
                     continue;
                 };
                 let hex_clean = hex_part
@@ -387,15 +439,299 @@ impl CardIndex {
                 };
                 // Strip optional trailing tab/comment in strings.conf (e.g. `0x10a2 Dark Magician\t...`)
                 let clean_name = name_part.split('\t').next().unwrap_or(name_part).trim();
-                if !clean_name.is_empty() {
-                    entries.push(ArchetypeEntry {
-                        setcode,
-                        name: clean_name.to_string(),
-                    });
+                if clean_name.is_empty() {
+                    continue;
+                }
+                // EDOPro `SetMain` semantics: a later `!setname 0xXXXX <name>` overrides any previous mapping for `0xXXXX`
+                entries.retain(|e| e.setcode != setcode);
+                for alias in clean_name.split('|') {
+                    let alias_trimmed = alias.trim();
+                    if !alias_trimmed.is_empty() {
+                        entries.push(ArchetypeEntry {
+                            setcode,
+                            name: alias_trimmed.to_string(),
+                        });
+                    }
                 }
             }
         }
         entries
+    }
+
+    /// Empirically verifies and reconciles `!setname` archetype setcodes against `cards` (`datas.setcode`):
+    /// 1. Reassigns stale sub-archetype setcodes whose exact 16-bit slot in `cards` belongs to a different archetype
+    ///    (e.g. `0x1066 Symphonic Warrior -> 0x6066`, `0x2066 Magnet Warrior -> 0x3066` when an un-layered `Distribution`
+    ///    `strings.conf` is used against `BabelCDB`).
+    /// 2. Upgrades split base setcodes (`(sc & 0xF000) == 0`, e.g. `0x0066 Warrior -> 0x2066`) when the base family
+    ///    contains a non-matching sub-archetype (`0x1066 Magnet`) alongside a dedicated single-bit sub-archetype (`0x2066`),
+    ///    and normalizes any legacy card still carrying the un-subtyped base slot (e.g. *Assault Sonic Warrior*).
+    /// 3. Recovers unmapped official 16-bit setcode slots for 0-card anime/unofficial entries (e.g. `0x0534 Magnet -> 0x1066`).
+    /// 4. Deduplicates `(setcode, name)` pairs and prunes shadowed anime/0-card duplicate setcodes when an active official
+    ///    setcode exists for the same archetype name.
+    pub fn reconcile_archetypes_with_cards(
+        cards: &mut [CardData],
+        archetypes: Vec<ArchetypeEntry>,
+    ) -> Vec<ArchetypeEntry> {
+        if cards.is_empty() || archetypes.is_empty() {
+            return archetypes;
+        }
+
+        let mut slot_to_cards: HashMap<u16, Vec<usize>> = HashMap::new();
+        for (idx, card) in cards.iter().enumerate() {
+            let mut raw = card.setcode;
+            for _ in 0..4 {
+                let part = (raw & 0xFFFF) as u16;
+                if part != 0 {
+                    slot_to_cards.entry(part).or_default().push(idx);
+                }
+                raw >>= 16;
+            }
+        }
+
+        let mut sc_aliases: HashMap<u16, Vec<String>> = HashMap::new();
+        for arch in &archetypes {
+            let list = sc_aliases.entry(arch.setcode).or_default();
+            let lower = arch.name.to_ascii_lowercase();
+            if !list.contains(&lower) {
+                list.push(lower);
+            }
+        }
+
+        let mut step1: Vec<ArchetypeEntry> = Vec::with_capacity(archetypes.len());
+        let mut legacy_base_upgrades: Vec<(u16, u16, String)> = Vec::new();
+
+        for arch in archetypes {
+            let sc = arch.setcode;
+            let nl = arch.name.to_ascii_lowercase();
+            let exact_indices = slot_to_cards.get(&sc).map(Vec::as_slice).unwrap_or(&[]);
+            let aliases = sc_aliases.get(&sc).map(Vec::as_slice).unwrap_or(&[]);
+            let exact_matching_count = exact_indices
+                .iter()
+                .filter(|&&idx| {
+                    let cname = cards[idx].name.to_ascii_lowercase();
+                    let cdesc = cards[idx].desc.to_ascii_lowercase();
+                    aliases
+                        .iter()
+                        .any(|a| cname.contains(a) || cdesc.contains(a))
+                })
+                .count();
+
+            let mut new_sc = sc;
+            if exact_indices.len() >= 2 && exact_matching_count == 0 {
+                // Rule 1A: Stale/reassigned sub-archetype setcode
+                let name_cards: Vec<usize> = cards
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(i, c)| c.name.to_ascii_lowercase().contains(&nl).then_some(i))
+                    .collect();
+                if name_cards.len() >= 2 {
+                    let mut slot_counts: HashMap<u16, usize> = HashMap::new();
+                    for &idx in &name_cards {
+                        let mut raw = cards[idx].setcode;
+                        for _ in 0..4 {
+                            let p = (raw & 0xFFFF) as u16;
+                            if p != 0 && (p & 0x0FFF) == (sc & 0x0FFF) {
+                                *slot_counts.entry(p).or_insert(0) += 1;
+                            }
+                            raw >>= 16;
+                        }
+                    }
+                    if slot_counts.is_empty() {
+                        for &idx in &name_cards {
+                            let mut raw = cards[idx].setcode;
+                            for _ in 0..4 {
+                                let p = (raw & 0xFFFF) as u16;
+                                if p != 0 {
+                                    *slot_counts.entry(p).or_insert(0) += 1;
+                                }
+                                raw >>= 16;
+                            }
+                        }
+                    }
+                    if let Some((&best_slot, &best_cnt)) = slot_counts
+                        .iter()
+                        .max_by(|a, b| a.1.cmp(b.1).then_with(|| b.0.cmp(a.0)))
+                    {
+                        if best_cnt * 2 >= name_cards.len() {
+                            new_sc = best_slot;
+                        }
+                    }
+                }
+            } else if (sc & 0xF000) == 0 && exact_indices.len() <= 1 {
+                // Rule 1B: Split base setcode (e.g. `0x0066 Warrior -> 0x2066`)
+                let base = sc & 0x0FFF;
+                let mut non_matching_sub = false;
+                let mut best_sub: Option<(u16, usize)> = None;
+                let mut sub_slots: Vec<u16> = slot_to_cards
+                    .keys()
+                    .copied()
+                    .filter(|&p| (p & 0x0FFF) == base && (p & 0xF000) != 0)
+                    .collect();
+                sub_slots.sort_unstable();
+                for p in sub_slots {
+                    let p_indices = &slot_to_cards[&p];
+                    let p_match = p_indices
+                        .iter()
+                        .filter(|&&idx| cards[idx].name.to_ascii_lowercase().contains(&nl))
+                        .count();
+                    if p_indices.len() >= 3 && (p_indices.len() - p_match) > p_match {
+                        non_matching_sub = true;
+                    }
+                    if ((p >> 12) & 0xF).count_ones() == 1
+                        && p_match >= 10
+                        && p_match * 5 >= p_indices.len() * 4
+                        && best_sub.is_none_or(|(_, best_cnt)| p_match > best_cnt)
+                    {
+                        best_sub = Some((p, p_match));
+                    }
+                }
+                if non_matching_sub {
+                    if let Some((sub_sc, _)) = best_sub {
+                        new_sc = sub_sc;
+                        legacy_base_upgrades.push((sc, sub_sc, nl));
+                    }
+                }
+            }
+
+            step1.push(ArchetypeEntry {
+                setcode: new_sc,
+                name: arch.name,
+            });
+        }
+
+        for (old_base_sc, new_sub_sc, nl) in legacy_base_upgrades {
+            if let Some(indices) = slot_to_cards.get(&old_base_sc) {
+                for &idx in indices {
+                    if cards[idx].name.to_ascii_lowercase().contains(&nl) {
+                        let mut raw = cards[idx].setcode;
+                        let mut updated = 0u64;
+                        for shift in 0..4 {
+                            let part = ((raw >> (shift * 16)) & 0xFFFF) as u16;
+                            let repl = if part == old_base_sc {
+                                new_sub_sc
+                            } else {
+                                part
+                            };
+                            updated |= (repl as u64) << (shift * 16);
+                            raw &= !(0xFFFFu64 << (shift * 16));
+                        }
+                        cards[idx].setcode = updated;
+                    }
+                }
+            }
+        }
+
+        // Rule 1C: Recover unmapped official 16-bit slots for 0-card anime/unofficial entries
+        let mut mapped_scs: HashSet<u16> = step1.iter().map(|e| e.setcode).collect();
+        let mut official_slots: Vec<u16> = slot_to_cards
+            .keys()
+            .copied()
+            .filter(|&p| (p & 0x0FFF) < 0x0500 && p != 0x0316)
+            .collect();
+        official_slots.sort_unstable();
+
+        for entry in &mut step1 {
+            let sc = entry.setcode;
+            let nl = entry.name.to_ascii_lowercase();
+            if ((sc & 0x0FFF) >= 0x0500 || sc == 0x0600)
+                && !slot_to_cards.contains_key(&sc)
+                && nl.len() >= 4
+            {
+                let mut best_unmapped: Option<(u16, usize)> = None;
+                for &p in &official_slots {
+                    if mapped_scs.contains(&p) {
+                        continue;
+                    }
+                    let p_indices = &slot_to_cards[&p];
+                    if p_indices.len() >= 2 {
+                        let m = p_indices
+                            .iter()
+                            .filter(|&&idx| {
+                                cards[idx].name.to_ascii_lowercase().contains(&nl)
+                                    || cards[idx].desc.to_ascii_lowercase().contains(&nl)
+                            })
+                            .count();
+                        if m * 10 >= p_indices.len() * 7
+                            && best_unmapped.is_none_or(|(_, best_m)| m > best_m)
+                        {
+                            best_unmapped = Some((p, m));
+                        }
+                    }
+                }
+                if let Some((best_p, _)) = best_unmapped {
+                    entry.setcode = best_p;
+                    mapped_scs.insert(best_p);
+                }
+            }
+        }
+
+        // Step 2: Deduplicate (setcode, name_lower) pairs preserving order
+        let mut deduped: Vec<ArchetypeEntry> = Vec::with_capacity(step1.len());
+        let mut seen_pairs: HashSet<(u16, String)> = HashSet::with_capacity(step1.len());
+        for entry in step1 {
+            let key = (entry.setcode, entry.name.to_ascii_lowercase());
+            if seen_pairs.insert(key) {
+                deduped.push(entry);
+            }
+        }
+
+        // Step 3: Drop shadowed anime/0-card duplicate setcodes when an active official setcode exists
+        let mut by_name: HashMap<String, Vec<u16>> = HashMap::new();
+        for entry in &deduped {
+            by_name
+                .entry(entry.name.to_ascii_lowercase())
+                .or_default()
+                .push(entry.setcode);
+        }
+
+        deduped
+            .into_iter()
+            .filter(|entry| {
+                let nl = entry.name.to_ascii_lowercase();
+                let scs = &by_name[&nl];
+                if scs.len() <= 1 {
+                    return true;
+                }
+                let has_active_official = scs.iter().any(|&other| {
+                    other != entry.setcode
+                        && (other & 0x0FFF) < 0x0500
+                        && other != 0x0600
+                        && (slot_to_cards.contains_key(&other)
+                            || cards.iter().any(|c| c.has_setcode(other)))
+                });
+                if has_active_official {
+                    let sc = entry.setcode;
+                    let is_unofficial = (sc & 0x0FFF) >= 0x0500 || sc == 0x0600;
+                    let is_empty = !cards.iter().any(|c| c.has_setcode(sc));
+                    let is_unsubtyped_unused_base =
+                        (sc & 0xF000) == 0 && !slot_to_cards.contains_key(&sc);
+                    if is_unofficial || is_empty || is_unsubtyped_unused_base {
+                        return false;
+                    }
+                }
+                true
+            })
+            .collect()
+    }
+
+    /// Parses `!counter 0x... <name>` lines from ProjectIgnis `strings.conf`.
+    pub fn parse_strings_conf_counters(conf_text: &str) -> Vec<String> {
+        let mut counters = Vec::new();
+        for line in conf_text.lines() {
+            let trimmed = line.trim();
+            if let Some(rest) = trimmed.strip_prefix("!counter ") {
+                let rest = rest.trim_start();
+                let mut parts = rest.splitn(2, char::is_whitespace);
+                let (Some(_hex_part), Some(name_part)) = (parts.next(), parts.next()) else {
+                    continue;
+                };
+                let clean_name = name_part.split('\t').next().unwrap_or(name_part).trim();
+                if !clean_name.is_empty() && !clean_name.starts_with("Counter (") {
+                    counters.push(clean_name.to_string());
+                }
+            }
+        }
+        counters
     }
 
     /// Built-in curated card & archetype index covering all card frames (Normal, Effect, Ritual,
@@ -500,6 +836,22 @@ impl CardIndex {
                 setcode: 0x99,
                 name: "Odd-Eyes".to_string(),
             },
+            ArchetypeEntry {
+                setcode: 0x8,
+                name: "HERO".to_string(),
+            },
+            ArchetypeEntry {
+                setcode: 0x3008,
+                name: "Elemental HERO".to_string(),
+            },
+            ArchetypeEntry {
+                setcode: 0x1f,
+                name: "Neo-Spacian".to_string(),
+            },
+            ArchetypeEntry {
+                setcode: 0xcf,
+                name: "Chaos".to_string(),
+            },
         ];
 
         let cards = vec![
@@ -544,7 +896,7 @@ impl CardIndex {
                 level: 6,
                 race: Race::SPELLCASTER,
                 attribute: Attribute::DARK,
-                setcode: 0x62,
+                setcode: 0x30a2_0062,
                 desc: "Cannot be Normal Summoned/Set. Must first be Special Summoned (from your hand) by Tributing 1 monster, while you control \"Toon World\". Gains 300 ATK for every \"Dark Magician\" or \"Magician of Black Chaos\" in the GYs.".to_string(),
                 art: None,
             },
@@ -1089,6 +1441,216 @@ impl CardIndex {
                 desc: "This card can be used as an \"Adventurer Token\".".to_string(),
                 art: None,
             },
+            CardData {
+                id: 30208479,
+                alias: 0,
+                conditional_alias: None,
+                name: "Magician of Black Chaos".to_string(),
+                card_type: CardType::MONSTER | CardType::RITUAL,
+                atk: 2800,
+                def: 2600,
+                level: 8,
+                race: Race::SPELLCASTER,
+                attribute: Attribute::DARK,
+                setcode: 0xcf,
+                desc: "You can Ritual Summon this card with \"Black Magic Ritual\".".to_string(),
+                art: None,
+            },
+            CardData {
+                id: 76792184,
+                alias: 0,
+                conditional_alias: None,
+                name: "Black Magic Ritual".to_string(),
+                card_type: CardType::SPELL | CardType::RITUAL,
+                atk: 0,
+                def: 0,
+                level: 0,
+                race: Race::empty(),
+                attribute: Attribute::empty(),
+                setcode: 0xcf,
+                desc: "This card is used to Ritual Summon \"Magician of Black Chaos\". You must also Tribute monsters from your hand or field whose total Levels equal 8 or more.".to_string(),
+                art: None,
+            },
+            CardData {
+                id: 41735184,
+                alias: 0,
+                conditional_alias: None,
+                name: "Dark Magic Inheritance".to_string(),
+                card_type: CardType::SPELL | CardType::QUICKPLAY,
+                atk: 0,
+                def: 0,
+                level: 0,
+                race: Race::empty(),
+                attribute: Attribute::empty(),
+                setcode: 0,
+                desc: "Banish 2 Spells from your GY; add 1 Spell/Trap from your Deck to your hand, that specifically lists the card \"Dark Magician\" or \"Dark Magician Girl\" in its text, except \"Dark Magic Inheritance\". You can only activate 1 \"Dark Magic Inheritance\" per turn.".to_string(),
+                art: None,
+            },
+            CardData {
+                id: 64655485,
+                alias: 0,
+                conditional_alias: None,
+                name: "Elemental HERO Brave Neos".to_string(),
+                card_type: CardType::MONSTER | CardType::FUSION | CardType::EFFECT,
+                atk: 2500,
+                def: 2000,
+                level: 7,
+                race: Race::WARRIOR,
+                attribute: Attribute::LIGHT,
+                setcode: 0x9008_3008,
+                desc: "\"Elemental HERO Neos\" + 1 Level 4 or lower Effect Monster\nMust be Fusion Summoned. Gains 100 ATK for each \"Neo-Spacian\" and \"HERO\" monster in your GY. When this card destroys an opponent's monster by battle: You can add 1 Spell/Trap from your Deck to your hand that specifically lists the card \"Elemental HERO Neos\" in its text.".to_string(),
+                art: None,
+            },
+            CardData {
+                id: 89943723,
+                alias: 0,
+                conditional_alias: None,
+                name: "Elemental HERO Neos".to_string(),
+                card_type: CardType::MONSTER | CardType::NORMAL,
+                atk: 2500,
+                def: 2000,
+                level: 7,
+                race: Race::WARRIOR,
+                attribute: Attribute::LIGHT,
+                setcode: 0x9008_3008,
+                desc: "A new Elemental HERO has arrived from Neo-Space! When he initiates a Contact Fusion with a Neo-Spacian his unknown powers are unleashed.".to_string(),
+                art: None,
+            },
+            CardData {
+                id: 80344569,
+                alias: 0,
+                conditional_alias: None,
+                name: "Neo-Spacian Grand Mole".to_string(),
+                card_type: CardType::MONSTER | CardType::EFFECT,
+                atk: 900,
+                def: 300,
+                level: 3,
+                race: Race::ROCK,
+                attribute: Attribute::EARTH,
+                setcode: 0x1f,
+                desc: "At the start of the Damage Step, if this card battles an opponent's monster: You can return both the opponent's monster and this card to the hand.".to_string(),
+                art: None,
+            },
+            CardData {
+                id: 14088859,
+                alias: 0,
+                conditional_alias: None,
+                name: "Neos Fusion".to_string(),
+                card_type: CardType::SPELL,
+                atk: 0,
+                def: 0,
+                level: 0,
+                race: Race::empty(),
+                attribute: Attribute::empty(),
+                setcode: 0x46_0009,
+                desc: "Special Summon 1 Fusion Monster from your Extra Deck that lists exactly 2 monsters as material, including \"Elemental HERO Neos\", by sending those monsters from your hand, Deck, or field, ignoring its Summoning conditions. For the rest of this turn after this card resolves, you cannot Special Summon monsters. If a Fusion Monster(s) you control that lists \"Elemental HERO Neos\" as material would be destroyed by battle or card effect, or shuffled into the Extra Deck by its own effect, you can banish this card from your GY instead.".to_string(),
+                art: None,
+            },
+            CardData {
+                id: 15259703,
+                alias: 0,
+                conditional_alias: None,
+                name: "Toon World".to_string(),
+                card_type: CardType::SPELL | CardType::CONTINUOUS,
+                atk: 0,
+                def: 0,
+                level: 0,
+                race: Race::empty(),
+                attribute: Attribute::empty(),
+                setcode: 0x62,
+                desc: "Activate this card by paying 1000 LP.".to_string(),
+                art: None,
+            },
+            CardData {
+                id: 2314238,
+                alias: 0,
+                conditional_alias: None,
+                name: "Dark Magic Attack".to_string(),
+                card_type: CardType::SPELL,
+                atk: 0,
+                def: 0,
+                level: 0,
+                race: Race::empty(),
+                attribute: Attribute::empty(),
+                setcode: 0,
+                desc: "If you control \"Dark Magician\": Destroy all Spells and Traps your opponent controls.".to_string(),
+                art: None,
+            },
+            CardData {
+                id: 63391643,
+                alias: 0,
+                conditional_alias: None,
+                name: "Thousand Knives".to_string(),
+                card_type: CardType::SPELL,
+                atk: 0,
+                def: 0,
+                level: 0,
+                race: Race::empty(),
+                attribute: Attribute::empty(),
+                setcode: 0,
+                desc: "If you control \"Dark Magician\": Target 1 monster your opponent controls; destroy that target.".to_string(),
+                art: None,
+            },
+            CardData {
+                id: 74677422,
+                alias: 0,
+                conditional_alias: None,
+                name: "Red-Eyes Black Dragon".to_string(),
+                card_type: CardType::MONSTER | CardType::NORMAL,
+                atk: 2400,
+                def: 2000,
+                level: 7,
+                race: Race::DRAGON,
+                attribute: Attribute::DARK,
+                setcode: 0x3b,
+                desc: "A ferocious dragon with a deadly attack.".to_string(),
+                art: None,
+            },
+            CardData {
+                id: 89631139,
+                alias: 0,
+                conditional_alias: None,
+                name: "Blue-Eyes White Dragon".to_string(),
+                card_type: CardType::MONSTER | CardType::NORMAL,
+                atk: 3000,
+                def: 2500,
+                level: 8,
+                race: Race::DRAGON,
+                attribute: Attribute::LIGHT,
+                setcode: 0xdd,
+                desc: "This legendary dragon is a powerful engine of destruction. Virtually invincible, very few have faced this awesome creature and lived to tell the tale.".to_string(),
+                art: None,
+            },
+            CardData {
+                id: 21082832,
+                alias: 0,
+                conditional_alias: None,
+                name: "Chaos Form".to_string(),
+                card_type: CardType::SPELL | CardType::RITUAL,
+                atk: 0,
+                def: 0,
+                level: 0,
+                race: Race::empty(),
+                attribute: Attribute::empty(),
+                setcode: 0xcf,
+                desc: "This card can be used to Ritual Summon any \"Chaos\" or \"Black Luster Soldier\" Ritual Monster. You must also Tribute monsters from your hand or field and/or banish \"Blue-Eyes White Dragon\" or \"Dark Magician\" from your GY, whose total Levels exactly equal the Level of the \"Chaos\" or \"Black Luster Soldier\" Ritual Monster you Ritual Summon.".to_string(),
+                art: None,
+            },
+            CardData {
+                id: 60600126,
+                alias: 0,
+                conditional_alias: None,
+                name: "Cyber Emergency".to_string(),
+                card_type: CardType::SPELL,
+                atk: 0,
+                def: 0,
+                level: 0,
+                race: Race::empty(),
+                attribute: Attribute::empty(),
+                setcode: 0x93,
+                desc: "Add 1 LIGHT Machine monster that cannot be Normal Summoned/Set, or 1 \"Cyber Dragon\" monster, from your Deck to your hand. If the activation of this card in its owner's possession was negated by your opponent's card effect and sent to your GY: You can discard 1 card; add this card to your hand. You can only activate 1 \"Cyber Emergency\" per turn.".to_string(),
+                art: None,
+            },
         ];
 
         Self::from_cards_and_archetypes(cards, archetypes)
@@ -1096,17 +1658,126 @@ impl CardIndex {
 }
 
 /// Returns `true` when a quoted card span at `span` inside `raw_text` appears inside
+/// a negative exclusion phrase (`except "X"`, `(except "X")`, `except a/an/the "X"`, `except "X" or "Y"`)
+/// or a negative Contact Fusion reminder parenthetical (`(You do not use "Polymerization".)`).
+pub fn is_negative_or_excluded_card_reference(raw_text: &str, span: crate::types::Span) -> bool {
+    use crate::lexer::{tokenize_psct, Token};
+
+    let end = span.start.min(raw_text.len());
+    let start = raw_text[..end]
+        .rfind(['.', ':', ';', '\n'])
+        .map(|i| i + 1)
+        .unwrap_or(0);
+    let prefix = &raw_text[start..end];
+    let prefix_lower = prefix.to_ascii_lowercase();
+    if prefix_lower.trim_end().ends_with("do not use") || prefix_lower.contains("not treated as") {
+        return true;
+    }
+
+    let prefix_tokens = tokenize_psct(prefix);
+    let mut idx = prefix_tokens.len();
+    while idx > 0 {
+        let tok = &prefix_tokens[idx - 1];
+        if tok.tok == Token::Except {
+            return true;
+        }
+        if tok.slice.eq_ignore_ascii_case("than")
+            && idx >= 2
+            && prefix_tokens[idx - 2].slice.eq_ignore_ascii_case("other")
+        {
+            let has_prior_quote = prefix_tokens[..idx - 2]
+                .iter()
+                .any(|t| t.tok == Token::Quoted);
+            let inner = span.slice(raw_text).trim_matches('"').trim();
+            let after_quote = &raw_text[span.end.min(raw_text.len())..];
+            let is_arch = !inner.is_empty()
+                && crate::ner::detect_archetype_context_with_card_check(
+                    inner,
+                    &raw_text[..end],
+                    after_quote,
+                    false,
+                )
+                .is_some();
+            let raw_lower = raw_text.to_ascii_lowercase();
+            let inner_lower = inner.to_ascii_lowercase();
+            let is_self_in_text = !inner_lower.is_empty()
+                && (raw_lower.contains(&format!("effect of \"{inner_lower}\""))
+                    || raw_lower.contains(&format!("effects of \"{inner_lower}\""))
+                    || raw_lower.contains(&format!("\"{inner_lower}\" once per turn"))
+                    || raw_lower.contains(&format!("\"{inner_lower}\" per turn")));
+            return has_prior_quote || is_arch || is_self_in_text;
+        }
+        if matches!(tok.tok, Token::Number(1)) {
+            if idx >= 2 && prefix_tokens[idx - 2].tok == Token::Except {
+                idx -= 1;
+                continue;
+            }
+            break;
+        }
+        if tok.slice.eq_ignore_ascii_case("a")
+            || tok.slice.eq_ignore_ascii_case("an")
+            || tok.slice.eq_ignore_ascii_case("the")
+            || matches!(
+                tok.tok,
+                Token::Quoted | Token::Comma | Token::Or | Token::And | Token::AndOr
+            )
+        {
+            idx -= 1;
+        } else {
+            break;
+        }
+    }
+
+    false
+}
+
+/// Returns `true` when a quoted card span at `span` inside `raw_text` appears inside
 /// an OPT restriction phrase (`"this effect of \"...\""`, `"only use ... \"...\""`, `"activate 1 \"...\" per turn"`)
 /// or a self-exclusion clause (`", except \"...\""`).
 pub fn is_restriction_self_reference(raw_text: &str, span: crate::types::Span) -> bool {
+    use crate::lexer::{tokenize_psct, Token};
+
     let end = span.start.min(raw_text.len());
-    let mut start = end.saturating_sub(80);
+    let sent_start = raw_text[..end]
+        .rfind(['.', '\n'])
+        .map(|i| i + 1)
+        .unwrap_or(0);
+    let mut start = end.saturating_sub(120).max(sent_start);
     while start < end && !raw_text.is_char_boundary(start) {
         start += 1;
     }
-    let prefix_lower = raw_text[start..end].to_ascii_lowercase();
+    let prefix = &raw_text[start..end];
+    let prefix_tokens = tokenize_psct(prefix);
+    let prefix_lower = prefix.to_ascii_lowercase();
+    if prefix_tokens.last().is_some_and(|t| t.tok == Token::Except)
+        || prefix_lower.contains("always treated as")
+    {
+        return true;
+    }
+
+    let inner = span.slice(raw_text).trim_matches('"').trim();
+    let after_quote = &raw_text[span.end.min(raw_text.len())..];
+    if !inner.is_empty()
+        && crate::ner::detect_archetype_context_with_card_check(
+            inner,
+            &raw_text[..end],
+            after_quote,
+            true,
+        )
+        .is_some()
+    {
+        return false;
+    }
+
+    if prefix_tokens.iter().any(|t| t.tok == Token::YouCanOnly) {
+        return true;
+    }
+
     if prefix_lower.contains("this effect of")
         || prefix_lower.contains("following effect of")
+        || prefix_lower.contains("following effects of")
+        || prefix_lower.contains("these effects of")
+        || prefix_lower.contains("preceding effects of")
         || prefix_lower.contains("each effect of")
         || prefix_lower.contains("previous effect of")
         || prefix_lower.contains("pendulum effect of")
@@ -1115,8 +1786,6 @@ pub fn is_restriction_self_reference(raw_text: &str, span: crate::types::Span) -
         || prefix_lower.contains("only activate")
         || prefix_lower.contains("only special summon")
         || prefix_lower.contains("only control 1")
-        || prefix_lower.contains("always treated as")
-        || prefix_lower.trim_end().ends_with("except")
     {
         return true;
     }
@@ -1126,10 +1795,24 @@ pub fn is_restriction_self_reference(raw_text: &str, span: crate::types::Span) -
     while s_end > s_start && !raw_text.is_char_boundary(s_end) {
         s_end -= 1;
     }
-    let suffix_lower = raw_text[s_start..s_end].to_ascii_lowercase();
-    suffix_lower.starts_with(" once per turn")
-        || suffix_lower.starts_with(" per turn")
-        || suffix_lower.starts_with(" effect per turn")
+    let suffix_tokens = tokenize_psct(&raw_text[s_start..s_end]);
+    match suffix_tokens.as_slice() {
+        [first, ..]
+            if matches!(
+                first.tok,
+                Token::OncePerTurn | Token::OncePerDuel | Token::EffectPerTurn
+            ) =>
+        {
+            true
+        }
+        [first, second, ..]
+            if first.slice.eq_ignore_ascii_case("per")
+                && second.slice.eq_ignore_ascii_case("turn") =>
+        {
+            true
+        }
+        _ => false,
+    }
 }
 
 #[allow(clippy::type_complexity)]
@@ -1140,24 +1823,58 @@ fn build_lookup_tables(
     HashMap<u32, usize>,
     HashMap<String, u32>,
     HashMap<String, u16>,
+    HashMap<String, Vec<u16>>,
     NerEngine,
 ) {
     let mut by_id = HashMap::with_capacity(cards.len());
     let mut name_to_id = HashMap::with_capacity(cards.len());
+    let mut sub_family_roots: HashSet<u16> = HashSet::new();
     for (idx, card) in cards.iter().enumerate() {
         by_id.insert(card.id, idx);
         name_to_id
             .entry(card.name.to_ascii_lowercase())
-            .or_insert_with(|| card.canonical_id());
+            .or_insert(card.id);
+        let mut raw = card.setcode;
+        for _ in 0..4 {
+            let part = (raw & 0xFFFF) as u16;
+            if part != 0 && (part & 0xF000) != 0 {
+                sub_family_roots.insert(part & 0x0FFF);
+            }
+            raw >>= 16;
+        }
     }
 
     let mut archetype_by_name = HashMap::with_capacity(archetypes.len());
+    let mut archetype_setcodes_by_name: HashMap<String, Vec<u16>> =
+        HashMap::with_capacity(archetypes.len());
     for arch in archetypes {
-        archetype_by_name.insert(arch.name.to_ascii_lowercase(), arch.setcode);
+        // Split any pipe-separated names that may already be stored in a snapshot
+        for alias in arch.name.split('|') {
+            let trimmed = alias.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let key = trimmed.to_ascii_lowercase();
+            // Preserve the first (official) setcode rather than overwriting with later anime/duplicate setcodes
+            archetype_by_name.entry(key.clone()).or_insert(arch.setcode);
+            let list = archetype_setcodes_by_name.entry(key).or_default();
+            let is_shadowed_family_root = !list.is_empty()
+                && (arch.setcode & 0xF000) == 0
+                && sub_family_roots.contains(&arch.setcode);
+            if !is_shadowed_family_root && !list.contains(&arch.setcode) {
+                list.push(arch.setcode);
+            }
+        }
     }
 
     let ner = build_ner_engine(cards, archetypes, &archetype_by_name);
-    (by_id, name_to_id, archetype_by_name, ner)
+    (
+        by_id,
+        name_to_id,
+        archetype_by_name,
+        archetype_setcodes_by_name,
+        ner,
+    )
 }
 
 fn build_ner_engine(
@@ -1173,13 +1890,13 @@ fn build_ner_engine(
         let setcode = archetype_by_name.get(&key).copied();
         if let Some(&existing_idx) = seen.get(&key) {
             if entries[existing_idx].card_id.is_none() {
-                entries[existing_idx].card_id = Some(card.canonical_id());
+                entries[existing_idx].card_id = Some(card.id);
             }
         } else {
             let idx = entries.len();
             entries.push(GazetteerEntry {
                 canonical_name: card.name.clone(),
-                card_id: Some(card.canonical_id()),
+                card_id: Some(card.id),
                 setcode,
                 is_counter: false,
             });
@@ -1188,20 +1905,26 @@ fn build_ner_engine(
     }
 
     for arch in archetypes {
-        let key = arch.name.to_ascii_lowercase();
-        if let Some(&existing_idx) = seen.get(&key) {
-            if entries[existing_idx].setcode.is_none() {
-                entries[existing_idx].setcode = Some(arch.setcode);
+        for alias in arch.name.split('|') {
+            let trimmed = alias.trim();
+            if trimmed.is_empty() {
+                continue;
             }
-        } else {
-            let idx = entries.len();
-            entries.push(GazetteerEntry {
-                canonical_name: arch.name.clone(),
-                card_id: None,
-                setcode: Some(arch.setcode),
-                is_counter: false,
-            });
-            seen.insert(key, idx);
+            let key = trimmed.to_ascii_lowercase();
+            if let Some(&existing_idx) = seen.get(&key) {
+                if entries[existing_idx].setcode.is_none() {
+                    entries[existing_idx].setcode = Some(arch.setcode);
+                }
+            } else {
+                let idx = entries.len();
+                entries.push(GazetteerEntry {
+                    canonical_name: trimmed.to_string(),
+                    card_id: None,
+                    setcode: Some(arch.setcode),
+                    is_counter: false,
+                });
+                seen.insert(key, idx);
+            }
         }
     }
 

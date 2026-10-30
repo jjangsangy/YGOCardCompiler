@@ -1,8 +1,12 @@
+use crate::components::requirement_drawer::format_friendly_group_title;
 use serde::Serialize;
 use std::collections::HashSet;
-use ygo_psct_core::db::{is_restriction_self_reference, CardIndex};
+use ygo_psct_core::db::{
+    is_negative_or_excluded_card_reference, is_restriction_self_reference, CardIndex,
+};
 use ygo_psct_core::query::{
-    build_archetype_query, extract_queries_from_clause, format_archetype_label, CardQuery,
+    build_archetype_query, extract_queries_from_clause_with_anchor_info, format_archetype_label,
+    is_archetype_span_constrained_or_disjunctive, CardQuery,
 };
 use ygo_psct_core::types::{ArtPointer, Block, CardData, CardDocument, EntitySpan};
 
@@ -43,23 +47,6 @@ impl From<&CardData> for CardSummary {
     }
 }
 
-fn collect_query_mentioned_ids(query: &CardQuery, out: &mut HashSet<u32>) {
-    match query {
-        CardQuery::MentionsCard(id) => {
-            out.insert(*id);
-        }
-        CardQuery::And(items) | CardQuery::Or(items) => {
-            for item in items {
-                collect_query_mentioned_ids(item, out);
-            }
-        }
-        CardQuery::Except(base, _) => {
-            collect_query_mentioned_ids(base, out);
-        }
-        _ => {}
-    }
-}
-
 fn extract_text_fallback_name(query: &CardQuery) -> Option<&str> {
     match query {
         CardQuery::Archetype {
@@ -72,30 +59,151 @@ fn extract_text_fallback_name(query: &CardQuery) -> Option<&str> {
     }
 }
 
+pub fn extract_archetype_name(q: &CardQuery) -> Option<&str> {
+    match q {
+        CardQuery::Archetype { name, .. } => Some(name.as_str()),
+        CardQuery::And(children) | CardQuery::Or(children) => {
+            children.iter().find_map(extract_archetype_name)
+        }
+        CardQuery::Except(base, _) => extract_archetype_name(base),
+        _ => None,
+    }
+}
+
+fn is_redundant_archetype_group(
+    query: &CardQuery,
+    matches: &[CardSummary],
+    out: &[ResolvedRequirementSet],
+) -> bool {
+    let Some(cand_arch) = extract_archetype_name(query) else {
+        return false;
+    };
+    out.iter().any(|existing| {
+        let Some(ex_arch) = extract_archetype_name(&existing.query) else {
+            return false;
+        };
+        let same_cards = existing.cards.len() == matches.len()
+            && existing
+                .cards
+                .iter()
+                .zip(matches.iter())
+                .all(|(a, b)| a.id == b.id);
+        same_cards && (!cand_arch.eq_ignore_ascii_case(ex_arch) || matches.len() >= 2)
+    })
+}
+
+pub fn query_references_archetype(q: &CardQuery, target_name: &str) -> bool {
+    match q {
+        CardQuery::Archetype { name, .. } => name.eq_ignore_ascii_case(target_name),
+        CardQuery::And(children) | CardQuery::Or(children) => children
+            .iter()
+            .any(|child| query_references_archetype(child, target_name)),
+        CardQuery::Except(base, _) => query_references_archetype(base, target_name),
+        _ => false,
+    }
+}
+
+pub fn is_unconstrained_archetype_query(q: &CardQuery, target_name: &str) -> bool {
+    match q {
+        CardQuery::Archetype { name, .. } => name.eq_ignore_ascii_case(target_name),
+        CardQuery::And(children) => {
+            let has_arch = children.iter().any(|c| {
+                matches!(c, CardQuery::Archetype { name, .. } if name.eq_ignore_ascii_case(target_name))
+            });
+            let only_arch_and_cat = children.iter().all(|c| {
+                matches!(c, CardQuery::Archetype { .. } | CardQuery::Category(_))
+                    || matches!(c, CardQuery::Or(cats) if cats.iter().all(|inner| matches!(inner, CardQuery::Category(_))))
+            });
+            has_arch && only_arch_and_cat
+        }
+        CardQuery::Except(base, excluded) => {
+            matches!(excluded.as_ref(), CardQuery::NamedCard(_))
+                && is_unconstrained_archetype_query(base, target_name)
+        }
+        _ => false,
+    }
+}
+
+pub fn matches_non_archetype_constraints(
+    card: &CardData,
+    query: &CardQuery,
+    index: &CardIndex,
+) -> bool {
+    match query {
+        CardQuery::Archetype { .. } => true,
+        CardQuery::And(children) => children
+            .iter()
+            .all(|child| matches_non_archetype_constraints(card, child, index)),
+        CardQuery::Except(base, excluded) => {
+            matches_non_archetype_constraints(card, base, index) && !excluded.matches(card, index)
+        }
+        other => other.matches(card, index),
+    }
+}
+
+pub fn query_has_specific_anchor(q: &CardQuery) -> bool {
+    match q {
+        CardQuery::Archetype { .. } | CardQuery::MentionsCard(_) | CardQuery::NamedCard(_) => true,
+        CardQuery::And(children) | CardQuery::Or(children) => {
+            children.iter().any(query_has_specific_anchor)
+        }
+        CardQuery::Except(base, _) => query_has_specific_anchor(base),
+        _ => false,
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn record_clause_queries(
     clause_text: &str,
+    sentence_prefix: &str,
     prefix: &str,
     rule_note: &str,
     exclude_card_id: u32,
+    allow_generic: bool,
     index: &CardIndex,
+    seen_named_card_ids: &HashSet<u32>,
     seen_labels: &mut HashSet<String>,
     seen_queries: &mut Vec<CardQuery>,
-    clause_mentioned_ids: &mut HashSet<u32>,
     out: &mut Vec<ResolvedRequirementSet>,
 ) {
-    for (label, query) in extract_queries_from_clause(clause_text, index) {
+    for (label, query, is_anchored) in
+        extract_queries_from_clause_with_anchor_info(clause_text, sentence_prefix, index)
+    {
+        if !allow_generic && !is_anchored && !query_has_specific_anchor(&query) {
+            continue;
+        }
         let full_label = format!("{prefix}: {label}");
+        let friendly = format_friendly_group_title(&label);
+        if let CardQuery::Except(base, excluded) = &query {
+            let can_upgrade = match excluded.as_ref() {
+                CardQuery::NamedCard(id) => *id == exclude_card_id,
+                _ => true,
+            };
+            if can_upgrade {
+                if let Some(existing) = out.iter_mut().find(|r| {
+                    r.query == **base && format_friendly_group_title(&r.label) == friendly
+                }) {
+                    if !matches!(existing.query, CardQuery::Except(..)) {
+                        let refined_matches: Vec<CardSummary> = index
+                            .evaluate_query(&query)
+                            .into_iter()
+                            .map(CardSummary::from)
+                            .collect();
+                        if !refined_matches.is_empty() {
+                            existing.query = query.clone();
+                            existing.cards = refined_matches;
+                            seen_queries.push(query);
+                        }
+                        continue;
+                    }
+                }
+            }
+        }
         if !seen_queries.contains(&query)
             && !seen_labels.contains(&label)
+            && !seen_labels.contains(&friendly)
             && seen_labels.insert(full_label.clone())
         {
-            seen_labels.insert(label);
-            collect_query_mentioned_ids(&query, clause_mentioned_ids);
-            seen_queries.push(query.clone());
-            if let CardQuery::Except(base, _) = &query {
-                seen_queries.push((**base).clone());
-            }
             let mut matches: Vec<CardSummary> = index
                 .evaluate_query(&query)
                 .into_iter()
@@ -103,11 +211,38 @@ fn record_clause_queries(
                 .collect();
             if matches.is_empty() {
                 if let Some(name) = extract_text_fallback_name(&query) {
-                    matches = index
-                        .find_cards_with_desc_substring(name, exclude_card_id)
-                        .into_iter()
-                        .map(CardSummary::from)
-                        .collect();
+                    if index.lookup_card_id_by_name(name).is_none() {
+                        matches = index
+                            .find_cards_with_desc_substring(name, exclude_card_id)
+                            .into_iter()
+                            .filter(|c| matches_non_archetype_constraints(c, &query, index))
+                            .map(CardSummary::from)
+                            .collect();
+                    }
+                }
+            }
+            if extract_text_fallback_name(&query).is_some()
+                && !matches.is_empty()
+                && matches.iter().all(|m| seen_named_card_ids.contains(&m.id))
+            {
+                seen_labels.remove(&full_label);
+                continue;
+            }
+            if matches.is_empty() {
+                seen_labels.remove(&full_label);
+                continue;
+            }
+            if is_redundant_archetype_group(&query, &matches, out) {
+                seen_labels.remove(&full_label);
+                seen_queries.push(query);
+                continue;
+            }
+            seen_labels.insert(label);
+            seen_labels.insert(friendly);
+            seen_queries.push(query.clone());
+            if let CardQuery::Except(base, excluded) = &query {
+                if matches!(excluded.as_ref(), CardQuery::NamedCard(_)) {
+                    seen_queries.push((**base).clone());
                 }
             }
             out.push(ResolvedRequirementSet {
@@ -128,38 +263,144 @@ pub fn build_resolved_requirements(
     let mut out = Vec::new();
     let mut seen_labels = HashSet::new();
     let mut seen_queries: Vec<CardQuery> = Vec::new();
-    let mut clause_mentioned_ids = HashSet::new();
-    let own_canonical_id = card.canonical_id();
 
+    // 1. Collect all non-self `EntitySpan::Card` references across pendulum and monster blocks
+    //    into a single `"Specifically Named Cards"` group (never fabricating transitive MentionsCard groups).
+    let mut named_cards: Vec<CardSummary> = Vec::new();
+    let mut seen_named_card_ids: HashSet<u32> = HashSet::new();
+
+    for block in doc.pendulum_blocks.iter().chain(doc.monster_blocks.iter()) {
+        let mut block_entities = Vec::new();
+        block.collect_entities(&mut block_entities);
+        for ann in block_entities {
+            match &ann.entity {
+                EntitySpan::Card { id, name } => {
+                    if *id == card.id
+                        || name.eq_ignore_ascii_case(&card.name)
+                        || is_negative_or_excluded_card_reference(&doc.raw_text, ann.span)
+                        || (card.id == 0 && is_restriction_self_reference(&doc.raw_text, ann.span))
+                    {
+                        continue;
+                    }
+                    let target_card_opt = if *id != 0 {
+                        index.get_card(*id)
+                    } else {
+                        index
+                            .lookup_card_id_by_name(name)
+                            .and_then(|cid| index.get_card(cid))
+                    };
+                    if let Some(target_card) = target_card_opt {
+                        if target_card.id != card.id && seen_named_card_ids.insert(target_card.id) {
+                            named_cards.push(CardSummary::from(target_card));
+                        }
+                    }
+                }
+                EntitySpan::Archetype {
+                    name,
+                    setcode: None,
+                    ..
+                } => {
+                    if name.eq_ignore_ascii_case(&card.name)
+                        || is_negative_or_excluded_card_reference(&doc.raw_text, ann.span)
+                        || is_restriction_self_reference(&doc.raw_text, ann.span)
+                    {
+                        continue;
+                    }
+                    if let Some(cid) = index.lookup_card_id_by_name(name) {
+                        if cid != card.id {
+                            let arch_matches = index.evaluate_query(&CardQuery::Archetype {
+                                name: name.clone(),
+                                setcode: None,
+                            });
+                            if arch_matches.len() == 1 && arch_matches[0].id == cid {
+                                if let Some(target_card) = index.get_card(cid) {
+                                    if seen_named_card_ids.insert(target_card.id) {
+                                        named_cards.push(CardSummary::from(target_card));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    if !named_cards.is_empty() {
+        let query = if named_cards.len() == 1 {
+            CardQuery::NamedCard(named_cards[0].id)
+        } else {
+            CardQuery::Or(
+                named_cards
+                    .iter()
+                    .map(|c| CardQuery::NamedCard(c.id))
+                    .collect(),
+            )
+        };
+        seen_queries.push(query.clone());
+        for nc in &named_cards {
+            seen_queries.push(CardQuery::NamedCard(nc.id));
+        }
+        seen_labels.insert("Specifically Named Cards".to_string());
+        out.push(ResolvedRequirementSet {
+            label: "Specifically Named Cards".to_string(),
+            rule_note: "Cards specifically named in this card's text.".to_string(),
+            query,
+            cards: named_cards,
+        });
+    }
+
+    // 2. Collect Cost/Target and Resolution queries from NumberedEffect sentences and bullets
     for block in doc.pendulum_blocks.iter().chain(doc.monster_blocks.iter()) {
         if let Block::NumberedEffect {
             sentences, bullets, ..
         } = block
         {
-            for sent in sentences.iter().chain(bullets.iter().map(|b| &b.sentence)) {
+            let bullet_intro_prefix = sentences
+                .last()
+                .map(|s| s.span.slice(&doc.raw_text))
+                .unwrap_or("");
+            for (is_bullet, sent) in sentences
+                .iter()
+                .map(|s| (false, s))
+                .chain(bullets.iter().map(|b| (true, &b.sentence)))
+            {
+                let intro_ctx = if is_bullet { bullet_intro_prefix } else { "" };
                 if let Some(cost) = &sent.cost_or_target {
                     record_clause_queries(
                         cost.span.slice(&doc.raw_text),
+                        intro_ctx,
                         "Cost/Target Filter",
                         "Evaluated via composable CardQuery AST on Cost/Target clause (`;`).",
                         card.id,
+                        false,
                         index,
+                        &seen_named_card_ids,
                         &mut seen_labels,
                         &mut seen_queries,
-                        &mut clause_mentioned_ids,
                         &mut out,
                     );
                 }
                 for sub in &sent.resolution.sub_clauses {
+                    let prefix_end = sub.span.start.clamp(sent.span.start, doc.raw_text.len());
+                    let local_prefix = &doc.raw_text[sent.span.start..prefix_end];
+                    let combined_prefix = if is_bullet && !bullet_intro_prefix.is_empty() {
+                        format!("{bullet_intro_prefix} {local_prefix}")
+                    } else {
+                        local_prefix.to_string()
+                    };
                     record_clause_queries(
                         sub.span.slice(&doc.raw_text),
+                        &combined_prefix,
                         "Resolution Filter",
                         "Evaluated via composable CardQuery AST on Resolution sub-clause (enforces category, stat, MentionsCard, and Except rules).",
                         card.id,
+                        false,
                         index,
+                        &seen_named_card_ids,
                         &mut seen_labels,
                         &mut seen_queries,
-                        &mut clause_mentioned_ids,
                         &mut out,
                     );
                 }
@@ -167,151 +408,166 @@ pub fn build_resolved_requirements(
         }
     }
 
+    // 3. Collect Condition, Extra Deck MaterialLine, SummonCondition, and InherentSummon queries
     for block in doc.pendulum_blocks.iter().chain(doc.monster_blocks.iter()) {
-        if matches!(block, Block::RestrictionBlock { .. }) {
-            continue;
+        match block {
+            Block::NumberedEffect {
+                sentences, bullets, ..
+            } => {
+                for sent in sentences.iter().chain(bullets.iter().map(|b| &b.sentence)) {
+                    if let Some(cond) = &sent.condition {
+                        record_clause_queries(
+                            cond.span.slice(&doc.raw_text),
+                            "",
+                            "Condition Filter",
+                            "Evaluated via composable CardQuery AST on Condition clause (`:`).",
+                            card.id,
+                            false,
+                            index,
+                            &seen_named_card_ids,
+                            &mut seen_labels,
+                            &mut seen_queries,
+                            &mut out,
+                        );
+                    }
+                }
+            }
+            Block::MaterialLine { span, .. } => {
+                record_clause_queries(
+                    span.slice(&doc.raw_text),
+                    "",
+                    "Material Filter",
+                    "Evaluated via composable CardQuery AST on Extra Deck material line.",
+                    card.id,
+                    true,
+                    index,
+                    &seen_named_card_ids,
+                    &mut seen_labels,
+                    &mut seen_queries,
+                    &mut out,
+                );
+            }
+            Block::SummonCondition { span, .. } | Block::InherentSummon { span, .. } => {
+                record_clause_queries(
+                    span.slice(&doc.raw_text),
+                    "",
+                    "Summon Filter",
+                    "Evaluated via composable CardQuery AST on Summon Condition / Procedure.",
+                    card.id,
+                    false,
+                    index,
+                    &seen_named_card_ids,
+                    &mut seen_labels,
+                    &mut seen_queries,
+                    &mut out,
+                );
+            }
+            Block::RestrictionBlock { span, .. } => {
+                record_clause_queries(
+                    span.slice(&doc.raw_text),
+                    "",
+                    "Condition Filter",
+                    "Evaluated via composable CardQuery AST on Condition / Restriction clause.",
+                    card.id,
+                    false,
+                    index,
+                    &seen_named_card_ids,
+                    &mut seen_labels,
+                    &mut seen_queries,
+                    &mut out,
+                );
+            }
+            _ => {}
         }
+    }
+
+    // 4. Collect remaining Archetype entity groups
+    for block in doc.pendulum_blocks.iter().chain(doc.monster_blocks.iter()) {
         let mut block_entities = Vec::new();
         block.collect_entities(&mut block_entities);
         for ann in block_entities {
-            match &ann.entity {
-                EntitySpan::Card { id, name } => {
-                    if (*id == own_canonical_id || name.eq_ignore_ascii_case(&card.name))
-                        && is_restriction_self_reference(&doc.raw_text, ann.span)
+            if let EntitySpan::Archetype {
+                name,
+                setcode,
+                category_suffix,
+            } = &ann.entity
+            {
+                if name.eq_ignore_ascii_case(&card.name)
+                    || is_restriction_self_reference(&doc.raw_text, ann.span)
+                    || is_negative_or_excluded_card_reference(&doc.raw_text, ann.span)
+                {
+                    continue;
+                }
+                if seen_queries
+                    .iter()
+                    .any(|q| is_unconstrained_archetype_query(q, name))
+                {
+                    continue;
+                }
+                if is_archetype_span_constrained_or_disjunctive(
+                    &doc.raw_text,
+                    ann.span,
+                    name,
+                    category_suffix,
+                    index,
+                ) && seen_queries
+                    .iter()
+                    .any(|q| query_references_archetype(q, name))
+                {
+                    continue;
+                }
+                let label = format_archetype_label(name, category_suffix);
+                let friendly = format_friendly_group_title(&label);
+                let query = build_archetype_query(name, *setcode, category_suffix);
+                if !seen_queries.contains(&query)
+                    && !seen_labels.contains(&label)
+                    && !seen_labels.contains(&friendly)
+                {
+                    let mut matches: Vec<CardSummary> = index
+                        .evaluate_query(&query)
+                        .into_iter()
+                        .map(CardSummary::from)
+                        .collect();
+                    if matches.is_empty()
+                        && setcode.is_none()
+                        && index.lookup_card_id_by_name(name).is_none()
+                    {
+                        matches = index
+                            .find_cards_with_desc_substring(name, card.id)
+                            .into_iter()
+                            .filter(|c| matches_non_archetype_constraints(c, &query, index))
+                            .map(CardSummary::from)
+                            .collect();
+                    }
+                    if setcode.is_none()
+                        && !matches.is_empty()
+                        && matches.iter().all(|m| seen_named_card_ids.contains(&m.id))
                     {
                         continue;
                     }
-                    if *id != 0 {
-                        if clause_mentioned_ids.contains(id) {
-                            continue;
-                        }
-                        let label = format!("Cards mentioning \"{}\"", name);
-                        let query = CardQuery::MentionsCard(*id);
-                        if !seen_queries.contains(&query) && seen_labels.insert(label.clone()) {
-                            seen_queries.push(query.clone());
-                            let matches: Vec<CardSummary> = index
-                                .evaluate_query(&query)
-                                .into_iter()
-                                .map(CardSummary::from)
-                                .collect();
-                            out.push(ResolvedRequirementSet {
-                                label,
-                                rule_note: format!(
-                                    "Matches cards with EntitySpan::Card({id}). Excludes archetype-only references like '\"{name}\" monster' (The Eye of Timaeus ruling)."
-                                ),
-                                query,
-                                cards: matches,
-                            });
-                        }
-                    } else {
-                        let label = format!("Cards mentioning \"{}\"", name);
-                        let query = CardQuery::Archetype {
-                            name: name.clone(),
-                            setcode: None,
-                        };
-                        if !seen_queries.contains(&query) && seen_labels.insert(label.clone()) {
-                            seen_queries.push(query.clone());
-                            let mut matches: Vec<CardSummary> = index
-                                .evaluate_query(&query)
-                                .into_iter()
-                                .map(CardSummary::from)
-                                .collect();
-                            if matches.is_empty() {
-                                matches = index
-                                    .find_cards_with_desc_substring(name, card.id)
-                                    .into_iter()
-                                    .map(CardSummary::from)
-                                    .collect();
-                            }
-                            out.push(ResolvedRequirementSet {
-                                label,
-                                rule_note: format!(
-                                    "Ruling Tip: Matches cards whose name or effect text mentions \"{name}\"."
-                                ),
-                                query,
-                                cards: matches,
-                            });
-                        }
+                    if matches.is_empty() {
+                        continue;
                     }
-                }
-                EntitySpan::Archetype {
-                    name,
-                    setcode,
-                    category_suffix,
-                } => {
-                    let label = format_archetype_label(name, category_suffix);
-                    let query = build_archetype_query(name, *setcode, category_suffix);
-                    if !seen_queries.contains(&query) && seen_labels.insert(label.clone()) {
-                        seen_queries.push(query.clone());
-                        let mut matches: Vec<CardSummary> = index
-                            .evaluate_query(&query)
-                            .into_iter()
-                            .map(CardSummary::from)
-                            .collect();
-                        if matches.is_empty() && setcode.is_none() {
-                            matches = index
-                                .find_cards_with_desc_substring(name, card.id)
-                                .into_iter()
-                                .map(CardSummary::from)
-                                .collect();
-                        }
-                        out.push(ResolvedRequirementSet {
-                            label,
-                            rule_note: format!(
-                                "Archetype match (setcode: {}). Does NOT count as specifically mentioning the card \"{}\".",
-                                setcode
-                                    .map(|s| format!("0x{s:04x}"))
-                                    .unwrap_or_else(|| "name-match".to_string()),
-                                name
-                            ),
-                            query,
-                            cards: matches,
-                        });
+                    if is_redundant_archetype_group(&query, &matches, &out) {
+                        seen_queries.push(query);
+                        continue;
                     }
+                    seen_labels.insert(label.clone());
+                    seen_labels.insert(friendly);
+                    seen_queries.push(query.clone());
+                    out.push(ResolvedRequirementSet {
+                        label,
+                        rule_note: format!(
+                            "Archetype match (setcode: {}). Does NOT count as specifically mentioning the card \"{}\".",
+                            setcode
+                                .map(|s| format!("0x{s:04x}"))
+                                .unwrap_or_else(|| "name-match".to_string()),
+                            name
+                        ),
+                        query,
+                        cards: matches,
+                    });
                 }
-                EntitySpan::Counter { name } => {
-                    let label = format!("Cards that use \"{}\"", name);
-                    if seen_labels.insert(label.clone()) {
-                        let matches: Vec<CardSummary> = index
-                            .find_cards_with_desc_substring(name, card.id)
-                            .into_iter()
-                            .map(CardSummary::from)
-                            .collect();
-                        out.push(ResolvedRequirementSet {
-                            label,
-                            rule_note: format!(
-                                "Ruling Tip: \"{name}\" is placed on face-up cards on the field. Below are cards whose effect text uses \"{name}\"."
-                            ),
-                            query: CardQuery::Archetype {
-                                name: name.clone(),
-                                setcode: None,
-                            },
-                            cards: matches,
-                        });
-                    }
-                }
-                EntitySpan::Token { name } => {
-                    let label = format!("Cards that summon \"{}\"", name);
-                    if seen_labels.insert(label.clone()) {
-                        let matches: Vec<CardSummary> = index
-                            .find_cards_with_desc_substring(name, card.id)
-                            .into_iter()
-                            .map(CardSummary::from)
-                            .collect();
-                        out.push(ResolvedRequirementSet {
-                            label,
-                            rule_note: format!(
-                                "Ruling Tip: Tokens are Special Summoned onto the field by card effects and do not go in the Main or Extra Deck. Below are cards whose effect text mentions \"{name}\"."
-                            ),
-                            query: CardQuery::Archetype {
-                                name: name.clone(),
-                                setcode: None,
-                            },
-                            cards: matches,
-                        });
-                    }
-                }
-                _ => {}
             }
         }
     }

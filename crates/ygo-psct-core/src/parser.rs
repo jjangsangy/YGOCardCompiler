@@ -1,11 +1,12 @@
-use crate::lexer::{find_top_level_byte, split_outer_trivia, ProtectionMap};
+use crate::lexer::{split_outer_trivia, tokenize_psct, SpannedToken, Token};
 use crate::types::{
     AnnotatedSpan, ConditionClause, ConjunctionKind, ConjunctionToken, CostOrTargetClause,
     EntitySpan, ParsedSentence, ResolutionClause, ResolutionSubClause, Span,
 };
 
 /// Parses a single sentence slice `raw_text[sentence_span.start..sentence_span.end]`
-/// into its PSCT Condition (`:`), Cost/Target (`;`), and Resolution sub-clauses.
+/// into its PSCT Condition (`:`), Cost/Target (`;`), and Resolution sub-clauses
+/// using the `logos` DFA token stream.
 ///
 /// Initially populates leaf spans with `EntitySpan::PlainText`; Pass 3 (`ner.rs`)
 /// and `visualizer.rs` enrich those leaf spans and attach `VisualStep`s.
@@ -30,10 +31,16 @@ pub fn parse_sentence(raw_text: &str, sentence_span: Span) -> ParsedSentence {
 
     let content_str = content_span.slice(raw_text);
     let base = content_span.start;
-    let map = ProtectionMap::build(content_str);
+    let tokens = tokenize_psct(content_str);
 
-    let colon_rel = find_top_level_byte(content_str, &map, b':');
-    let semi_rel = find_top_level_byte(content_str, &map, b';');
+    let colon_rel = tokens
+        .iter()
+        .find(|t| !t.in_paren && t.tok == Token::Colon)
+        .map(|t| t.span.start);
+    let semi_rel = tokens
+        .iter()
+        .find(|t| !t.in_paren && t.tok == Token::Semicolon)
+        .map(|t| t.span.start);
 
     // A colon is only a valid Condition separator if it precedes any semicolon
     let valid_colon_rel = match (colon_rel, semi_rel) {
@@ -44,30 +51,29 @@ pub fn parse_sentence(raw_text: &str, sentence_span: Span) -> ParsedSentence {
 
     let mut cursor_rel = 0usize;
 
-    let condition = if let Some(c_rel) = valid_colon_rel {
-        let clause_span = Span::new(base, base + c_rel);
-        let colon_span = Span::new(base + c_rel, base + c_rel + 1);
-        let clause_text = &content_str[..c_rel];
-        let is_quick_effect = contains_quick_effect_marker(clause_text);
-        cursor_rel = c_rel + 1;
-        Some(ConditionClause {
-            span: clause_span,
-            colon_span,
-            leaves: initial_leaves(clause_span),
-            is_quick_effect,
-            visual_steps: Vec::new(),
-        })
-    } else {
-        None
+    let condition = match valid_colon_rel {
+        Some(c_rel) => {
+            let clause_span = Span::new(base, base + c_rel);
+            let colon_span = Span::new(base + c_rel, base + c_rel + 1);
+            let is_quick_effect = has_quick_effect_token(&tokens, 0, c_rel);
+            cursor_rel = c_rel + 1;
+            Some(ConditionClause {
+                span: clause_span,
+                colon_span,
+                leaves: initial_leaves(clause_span),
+                is_quick_effect,
+                visual_steps: Vec::new(),
+            })
+        }
+        None => None,
     };
 
-    let cost_or_target = if let Some(s_rel) = semi_rel {
-        if s_rel >= cursor_rel {
+    let cost_or_target = match semi_rel {
+        Some(s_rel) if s_rel >= cursor_rel => {
             let clause_span = Span::new(base + cursor_rel, base + s_rel);
             let semicolon_span = Span::new(base + s_rel, base + s_rel + 1);
-            let clause_text = &content_str[cursor_rel..s_rel];
-            let is_quick_effect = contains_quick_effect_marker(clause_text);
-            let targets = contains_target_keyword(clause_text);
+            let is_quick_effect = has_quick_effect_token(&tokens, cursor_rel, s_rel);
+            let targets = has_target_token(&tokens, cursor_rel, s_rel);
             cursor_rel = s_rel + 1;
             Some(CostOrTargetClause {
                 span: clause_span,
@@ -77,11 +83,8 @@ pub fn parse_sentence(raw_text: &str, sentence_span: Span) -> ParsedSentence {
                 targets,
                 visual_steps: Vec::new(),
             })
-        } else {
-            None
         }
-    } else {
-        None
+        _ => None,
     };
 
     let res_span = Span::new(base + cursor_rel, content_span.end);
@@ -98,27 +101,33 @@ pub fn parse_sentence(raw_text: &str, sentence_span: Span) -> ParsedSentence {
 }
 
 fn initial_leaves(span: Span) -> Vec<AnnotatedSpan> {
-    if span.is_empty() {
-        Vec::new()
-    } else {
-        vec![AnnotatedSpan {
+    match span.is_empty() {
+        true => Vec::new(),
+        false => vec![AnnotatedSpan {
             span,
             entity: EntitySpan::PlainText,
-        }]
+        }],
     }
 }
 
-fn contains_quick_effect_marker(text: &str) -> bool {
-    let lower = text.to_ascii_lowercase();
-    lower.contains("(quick effect)") || lower.contains("during either player's")
+fn has_quick_effect_token(tokens: &[SpannedToken<'_>], start: usize, end: usize) -> bool {
+    tokens.iter().any(|t| {
+        t.span.start >= start
+            && t.span.end <= end
+            && matches!(t.tok, Token::QuickEffectMarker | Token::DuringEitherPlayers)
+    })
 }
 
-fn contains_target_keyword(text: &str) -> bool {
-    let lower = text.to_ascii_lowercase();
-    lower.contains("target ")
+fn has_target_token(tokens: &[SpannedToken<'_>], start: usize, end: usize) -> bool {
+    tokens.iter().any(|t| {
+        !t.in_paren
+            && t.span.start >= start
+            && t.span.end <= end
+            && t.slice.eq_ignore_ascii_case("target")
+    })
 }
 
-/// Splits a resolution clause at top-level PSCT conjunctions:
+/// Splits a resolution clause at top-level PSCT conjunctions (`Token::Conjunction`):
 /// - `", and if you do, "`
 /// - `", also, after that, "`
 /// - `", then "` / `", then, "`
@@ -132,46 +141,16 @@ pub fn parse_resolution_clause(raw_text: &str, res_span: Span) -> ResolutionClau
     }
 
     let res_str = res_span.slice(raw_text);
-    let map = ProtectionMap::build(res_str);
-    let lower = res_str.to_ascii_lowercase();
-    let bytes = lower.as_bytes();
-    let len = bytes.len();
+    let len = res_str.len();
+    let tokens = tokenize_psct(res_str);
 
-    // Ordered from longest/most-specific to shortest so ", also, after that" wins over ", also"
-    const PATTERNS: &[(&str, ConjunctionKind)] = &[
-        (", and if you do, ", ConjunctionKind::AndIfYouDo),
-        (", and if you do,", ConjunctionKind::AndIfYouDo),
-        (", also, after that, ", ConjunctionKind::AlsoAfterThat),
-        (", also, after that,", ConjunctionKind::AlsoAfterThat),
-        (", then, ", ConjunctionKind::Then),
-        (", then ", ConjunctionKind::Then),
-        (", also, ", ConjunctionKind::Also),
-        (", also ", ConjunctionKind::Also),
-    ];
-
-    let mut matches: Vec<(usize, usize, ConjunctionKind)> = Vec::new();
-    let mut i = 0usize;
-    while i < len {
-        if bytes[i] == b',' && !map.is_protected(i) {
-            let mut matched = None;
-            for &(pat, kind) in PATTERNS {
-                if lower[i..].starts_with(pat) {
-                    let pat_end = i + pat.len();
-                    // Verify no byte of the conjunction is protected
-                    if !(i..pat_end).any(|idx| map.is_protected(idx)) {
-                        matched = Some((i, pat_end, kind));
-                        break;
-                    }
-                }
-            }
-            if let Some((m_start, m_end, kind)) = matched {
-                matches.push((m_start, m_end, kind));
-                i = m_end;
-                continue;
-            }
-        }
-        i += 1;
-    }
+    let matches: Vec<(usize, usize, ConjunctionKind)> = tokens
+        .iter()
+        .filter_map(|t| match (!t.in_paren, t.tok) {
+            (true, Token::Conjunction(kind)) => Some((t.span.start, t.span.end, kind)),
+            _ => None,
+        })
+        .collect();
 
     let base = res_span.start;
     if matches.is_empty() {

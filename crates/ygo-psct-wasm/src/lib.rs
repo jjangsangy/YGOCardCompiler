@@ -4,8 +4,7 @@ pub mod components;
 pub mod requirements;
 
 pub use crate::app::{
-    CardSearchFilter, CorpusCategoryFilter, RequirementPresetKey, Route, SandboxPresetKey,
-    WorkspaceTab,
+    CardSearchFilter, RequirementPresetKey, Route, SandboxPresetKey, WorkspaceTab,
 };
 pub use crate::components::psct_inspector::active_query_for_entity;
 pub use crate::components::requirement_drawer::{
@@ -225,6 +224,7 @@ pub fn build_compiled_bundle<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ygo_psct_core::query::CorpusCategoryFilter;
 
     #[test]
     fn wasm_engine_compiles_card_and_resolves_requirements() {

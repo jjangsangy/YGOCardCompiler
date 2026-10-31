@@ -10,7 +10,6 @@ use crate::types::{Attribute, CardData, CardType, Race, Span};
 use crate::visualizer::DuelZone;
 use serde::{Deserialize, Serialize};
 use std::fmt;
-use std::str::FromStr;
 use winnow::combinator::{alt, opt, repeat};
 use winnow::error::{ContextError, ErrMode};
 use winnow::prelude::*;
@@ -49,15 +48,6 @@ pub enum CorpusCategoryFilter {
 }
 
 impl CorpusCategoryFilter {
-    pub const ALL_VARIANTS: [CorpusCategoryFilter; 6] = [
-        CorpusCategoryFilter::All,
-        CorpusCategoryFilter::Monster,
-        CorpusCategoryFilter::Spell,
-        CorpusCategoryFilter::Trap,
-        CorpusCategoryFilter::ExtraDeck,
-        CorpusCategoryFilter::Pendulum,
-    ];
-
     pub fn code(self) -> &'static str {
         match self {
             CorpusCategoryFilter::All => "ALL",
@@ -89,38 +79,6 @@ impl CorpusCategoryFilter {
             CorpusCategoryFilter::Trap => ct.is_trap(),
             CorpusCategoryFilter::ExtraDeck => ct.is_extra_deck(),
             CorpusCategoryFilter::Pendulum => ct.is_pendulum(),
-        }
-    }
-}
-
-impl fmt::Display for CorpusCategoryFilter {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let slug = match self {
-            CorpusCategoryFilter::All => "all",
-            CorpusCategoryFilter::Monster => "monster",
-            CorpusCategoryFilter::Spell => "spell",
-            CorpusCategoryFilter::Trap => "trap",
-            CorpusCategoryFilter::ExtraDeck => "extradeck",
-            CorpusCategoryFilter::Pendulum => "pendulum",
-        };
-        f.write_str(slug)
-    }
-}
-
-impl FromStr for CorpusCategoryFilter {
-    type Err = RouteParamParseError;
-
-    fn from_str(s: &str) -> Result<Self, Self::Err> {
-        match s.trim().to_ascii_lowercase().as_str() {
-            "" | "all" => Ok(CorpusCategoryFilter::All),
-            "monster" | "monsters" => Ok(CorpusCategoryFilter::Monster),
-            "spell" | "spells" => Ok(CorpusCategoryFilter::Spell),
-            "trap" | "traps" => Ok(CorpusCategoryFilter::Trap),
-            "extradeck" | "extradek" | "extra" | "extra-deck" | "extra_deck" => {
-                Ok(CorpusCategoryFilter::ExtraDeck)
-            }
-            "pendulum" | "pendulums" => Ok(CorpusCategoryFilter::Pendulum),
-            _ => Err(RouteParamParseError("Invalid corpus category filter")),
         }
     }
 }

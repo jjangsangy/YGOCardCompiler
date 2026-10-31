@@ -1,4 +1,4 @@
-use crate::app::{CorpusCategoryFilter, Route, WorkspaceTab};
+use crate::app::{Route, WorkspaceTab};
 use crate::components::card_tile::{CardTileVariant, CardTileView};
 use crate::components::ActiveRequirementQuery;
 use crate::requirements::matches_non_archetype_constraints;
@@ -8,7 +8,7 @@ use std::collections::HashMap;
 use std::rc::Rc;
 use ygo_psct_core::db::CardIndex;
 use ygo_psct_core::fuzzy::{score_name, PreparedQuery};
-use ygo_psct_core::query::{CardQuery, CardSearchFilter};
+use ygo_psct_core::query::{CardQuery, CardSearchFilter, CorpusCategoryFilter};
 use ygo_psct_core::rate_limiter::{
     compute_section_page_size, paginate_items, MAX_DRAWER_TOTAL_CARDS,
 };
@@ -384,7 +384,6 @@ pub fn RequirementDrawerView(
     card_requirements: Vec<ResolvedRequirementSet>,
     active_query: Signal<Option<ActiveRequirementQuery>>,
     search_query: String,
-    category_filter: CorpusCategoryFilter,
     is_visible: bool,
     #[props(default)] on_select_card: Option<EventHandler<u32>>,
 ) -> Element {
@@ -445,7 +444,6 @@ pub fn RequirementDrawerView(
                                 card_id: current_card_id,
                                 tab: WorkspaceTab::Matches,
                                 q: search_query.clone(),
-                                cat: category_filter,
                             },
                             class: "filter-chip",
                             id: "show-all-effect-cards-link",
@@ -1044,7 +1042,6 @@ pub fn RequirementDrawerView(
                                                                 card_id: cid,
                                                                 tab: WorkspaceTab::Psct,
                                                                 q: q_for_pill,
-                                                                cat: category_filter,
                                                             },
                                                             on_select: move |id| {
                                                                 if let Some(handler) = &on_select_card {

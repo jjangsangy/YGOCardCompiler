@@ -17,8 +17,7 @@ use std::str::FromStr;
 use ygo_psct_core::compile_card;
 use ygo_psct_core::db::CardIndex;
 pub use ygo_psct_core::query::{
-    CardCategoryFilter, CardQuery, CardSearchFilter, CmpOp, CorpusCategoryFilter,
-    RouteParamParseError,
+    CardCategoryFilter, CardQuery, CardSearchFilter, CmpOp, RouteParamParseError,
 };
 use ygo_psct_core::rate_limiter::{paginate_items, EXPLORER_MODAL_PAGE_SIZE};
 use ygo_psct_core::types::{
@@ -198,47 +197,40 @@ impl FromStr for RequirementPresetKey {
 #[rustfmt::skip]
 pub enum Route {
     #[layout(AppShell)]
-        #[route("/?:q&:cat")]
+        #[route("/?:q")]
         Home {
             q: String,
-            cat: CorpusCategoryFilter,
         },
-        #[route("/browse?:q&:cat&:page")]
+        #[route("/browse?:q&:page")]
         Browse {
             q: String,
-            cat: CorpusCategoryFilter,
             page: usize,
         },
-        #[route("/card/:card_id?:q&:cat")]
+        #[route("/card/:card_id?:q")]
         Card {
             card_id: u32,
             q: String,
-            cat: CorpusCategoryFilter,
         },
-        #[route("/card/:card_id/matches/:preset?:q&:cat")]
+        #[route("/card/:card_id/matches/:preset?:q")]
         CardMatchesPreset {
             card_id: u32,
             preset: RequirementPresetKey,
             q: String,
-            cat: CorpusCategoryFilter,
         },
-        #[route("/card/:card_id/:tab?:q&:cat")]
+        #[route("/card/:card_id/:tab?:q")]
         CardTab {
             card_id: u32,
             tab: WorkspaceTab,
             q: String,
-            cat: CorpusCategoryFilter,
         },
-        #[route("/studio?:q&:cat")]
+        #[route("/studio?:q")]
         Studio {
             q: String,
-            cat: CorpusCategoryFilter,
         },
-        #[route("/studio/:preset?:q&:cat")]
+        #[route("/studio/:preset?:q")]
         StudioPreset {
             preset: SandboxPresetKey,
             q: String,
-            cat: CorpusCategoryFilter,
         },
         #[route("/:..segments")]
         NotFound {
@@ -249,27 +241,14 @@ pub enum Route {
 impl Route {
     pub fn search_query(&self) -> &str {
         match self {
-            Route::Home { q, .. }
+            Route::Home { q }
             | Route::Browse { q, .. }
             | Route::Card { q, .. }
             | Route::CardMatchesPreset { q, .. }
             | Route::CardTab { q, .. }
-            | Route::Studio { q, .. }
+            | Route::Studio { q }
             | Route::StudioPreset { q, .. } => q,
             Route::NotFound { .. } => "",
-        }
-    }
-
-    pub fn category_filter(&self) -> CorpusCategoryFilter {
-        match self {
-            Route::Home { cat, .. }
-            | Route::Browse { cat, .. }
-            | Route::Card { cat, .. }
-            | Route::CardMatchesPreset { cat, .. }
-            | Route::CardTab { cat, .. }
-            | Route::Studio { cat, .. }
-            | Route::StudioPreset { cat, .. } => *cat,
-            Route::NotFound { .. } => CorpusCategoryFilter::All,
         }
     }
 
@@ -304,56 +283,6 @@ impl Route {
             Route::CardTab { tab, .. } => *tab,
             Route::Studio { .. } | Route::StudioPreset { .. } => WorkspaceTab::Studio,
             Route::NotFound { .. } => WorkspaceTab::Psct,
-        }
-    }
-
-    pub fn with_category(&self, new_cat: CorpusCategoryFilter) -> Route {
-        self.with_search_and_category(self.search_query().to_string(), new_cat)
-    }
-
-    pub fn with_search_and_category(&self, new_q: String, new_cat: CorpusCategoryFilter) -> Route {
-        match self {
-            Route::Home { .. } => Route::Home {
-                q: new_q,
-                cat: new_cat,
-            },
-            Route::Browse { .. } => Route::Browse {
-                q: new_q,
-                cat: new_cat,
-                page: 0,
-            },
-            Route::Card { card_id, .. } => Route::Card {
-                card_id: *card_id,
-                q: new_q,
-                cat: new_cat,
-            },
-            Route::CardMatchesPreset {
-                card_id, preset, ..
-            } => Route::CardMatchesPreset {
-                card_id: *card_id,
-                preset: *preset,
-                q: new_q,
-                cat: new_cat,
-            },
-            Route::CardTab { card_id, tab, .. } => Route::CardTab {
-                card_id: *card_id,
-                tab: *tab,
-                q: new_q,
-                cat: new_cat,
-            },
-            Route::Studio { .. } => Route::Studio {
-                q: new_q,
-                cat: new_cat,
-            },
-            Route::StudioPreset { preset, .. } => Route::StudioPreset {
-                preset: *preset,
-                q: new_q,
-                cat: new_cat,
-            },
-            Route::NotFound { .. } => Route::Home {
-                q: new_q,
-                cat: new_cat,
-            },
         }
     }
 }
@@ -632,7 +561,6 @@ pub fn AppShell() -> Element {
 
     let idx_rc = (ctx.card_index)();
     let q = current_route.search_query().to_string();
-    let cat = current_route.category_filter();
     let overlay_is_open = current_route.is_browse_open();
     let requested_page = current_route.browse_page();
     let fallback_card_id = (ctx.last_corpus_card_id)();
@@ -644,8 +572,7 @@ pub fn AppShell() -> Element {
     // Paginates `&CardData` references BEFORE converting the <=30 visible page items to `CardSummary`
     let q_for_memo = q.clone();
     let idx_for_memo = idx_rc.clone();
-    let mut active_explorer_filter = explorer_filter();
-    active_explorer_filter.sanitize_for_category(cat);
+    let active_explorer_filter = explorer_filter();
     let explorer_facet_count = active_explorer_filter.active_facet_count();
     let has_active_explorer_facets = explorer_facet_count > 0;
     let explorer_arch_val = active_explorer_filter.archetype.clone().unwrap_or_default();
@@ -654,21 +581,6 @@ pub fn AppShell() -> Element {
         .map(|v| v.to_string())
         .unwrap_or_default();
     let selected_explorer_race_bits = active_explorer_filter.race_mask.bits();
-    let is_explorer_spell_trap = matches!(
-        cat,
-        CorpusCategoryFilter::Spell | CorpusCategoryFilter::Trap
-    );
-    let is_explorer_monster_only = matches!(
-        cat,
-        CorpusCategoryFilter::Monster
-            | CorpusCategoryFilter::ExtraDeck
-            | CorpusCategoryFilter::Pendulum
-    );
-    let explorer_st_options = match cat {
-        CorpusCategoryFilter::Spell => CardSearchFilter::SPELL_SUBTYPE_OPTIONS,
-        CorpusCategoryFilter::Trap => CardSearchFilter::TRAP_SUBTYPE_OPTIONS,
-        _ => CardSearchFilter::SPELL_TRAP_SUBTYPE_OPTIONS,
-    };
 
     let (total_filtered_count, matched_refs) = idx_for_memo.search_cards_by_name_with_filter(
         &q_for_memo,
@@ -694,14 +606,12 @@ pub fn AppShell() -> Element {
         card_id: fallback_card_id,
         tab: fallback_tab,
         q: q.clone(),
-        cat,
     };
     let toggle_browse_route = if overlay_is_open {
         close_overlay_route.clone()
     } else {
         Route::Browse {
             q: q.clone(),
-            cat,
             page: 0,
         }
     };
@@ -710,10 +620,9 @@ pub fn AppShell() -> Element {
             card_id: fallback_card_id,
             tab: WorkspaceTab::Psct,
             q: q.clone(),
-            cat,
         }
     } else {
-        Route::Studio { q: q.clone(), cat }
+        Route::Studio { q: q.clone() }
     };
 
     let q_for_search_focus = q.clone();
@@ -726,7 +635,6 @@ pub fn AppShell() -> Element {
             let cur = router().current::<Route>();
             nav.replace(Route::Browse {
                 q: cur.search_query().to_string(),
-                cat,
                 page: 0,
             });
         }
@@ -772,7 +680,6 @@ pub fn AppShell() -> Element {
                                 if !overlay_is_open && !is_browser_currently_on_browse_path() {
                                     nav.push(Route::Browse {
                                         q: q_for_search_focus.clone(),
-                                        cat,
                                         page: requested_page,
                                     });
                                 }
@@ -781,7 +688,6 @@ pub fn AppShell() -> Element {
                                 if !overlay_is_open && !is_browser_currently_on_browse_path() {
                                     nav.push(Route::Browse {
                                         q: q_for_search_click.clone(),
-                                        cat,
                                         page: requested_page,
                                     });
                                 }
@@ -790,7 +696,6 @@ pub fn AppShell() -> Element {
                                 let new_q = evt.value();
                                 let target = Route::Browse {
                                     q: new_q,
-                                    cat,
                                     page: 0,
                                 };
                                 if !overlay_is_open && !is_browser_currently_on_browse_path() {
@@ -799,34 +704,6 @@ pub fn AppShell() -> Element {
                                     nav.replace(target);
                                 }
                             },
-                        }
-                    }
-                    div {
-                        class: "corpus-filter-bar",
-                        role: "group",
-                        "aria-label": "Filter by Card Type",
-                        for filter_val in CorpusCategoryFilter::ALL_VARIANTS {
-                            {
-                                let filter_code = filter_val.code();
-                                let filter_label = filter_val.label();
-                                let target_route = Route::Browse {
-                                    q: q.clone(),
-                                    cat: filter_val,
-                                    page: 0,
-                                };
-                                rsx! {
-                                    Link {
-                                        key: "cat-{filter_code}",
-                                        to: target_route,
-                                        class: if cat == filter_val { "filter-chip active" } else { "filter-chip" },
-                                        "data-corpus-filter": "{filter_code}",
-                                        onclick: move |_| {
-                                            explorer_filter.write().sanitize_for_category(filter_val);
-                                        },
-                                        "{filter_label}"
-                                    }
-                                }
-                            }
                         }
                     }
                 }
@@ -866,11 +743,10 @@ pub fn AppShell() -> Element {
                             }
                         }
                         div { class: "overlay-header-controls",
-                            if !q.is_empty() || cat != CorpusCategoryFilter::All || has_active_explorer_facets {
+                            if !q.is_empty() || has_active_explorer_facets {
                                 Link {
                                     to: Route::Browse {
                                         q: String::new(),
-                                        cat: CorpusCategoryFilter::All,
                                         page: 0,
                                     },
                                     class: "filter-chip mdm-reset-chip",
@@ -904,7 +780,6 @@ pub fn AppShell() -> Element {
                                     let new_q = evt.value();
                                     nav.replace(Route::Browse {
                                         q: new_q,
-                                        cat,
                                         page: 0,
                                     });
                                 },
@@ -958,7 +833,6 @@ pub fn AppShell() -> Element {
                                     if explorer_cur_page > 0 {
                                         nav.push(Route::Browse {
                                             q: q_for_prev_page.clone(),
-                                            cat,
                                             page: explorer_cur_page - 1,
                                         });
                                     }
@@ -982,7 +856,6 @@ pub fn AppShell() -> Element {
                                     if explorer_has_next {
                                         nav.push(Route::Browse {
                                             q: q_for_next_page.clone(),
-                                            cat,
                                             page: explorer_cur_page + 1,
                                         });
                                     }
@@ -998,90 +871,56 @@ pub fn AppShell() -> Element {
                             id: "explorer-facet-panel",
                             class: "mdm-facet-panel",
                             div { class: "mdm-facet-top-row",
-                                if is_explorer_spell_trap {
-                                    div { class: "mdm-facet-group",
-                                        span { class: "preset-label", "Spell / Trap Subtypes:" }
-                                        for &(sub_cat, label) in explorer_st_options {
-                                            {
-                                                let is_on = active_explorer_filter.has_sub_category(sub_cat);
-                                                let cls = if is_on { "filter-chip active" } else { "filter-chip" };
-                                                rsx! {
-                                                    button {
-                                                        key: "exp-st-primary-{label}",
-                                                        r#type: "button",
-                                                        class: "{cls}",
-                                                        "data-filter-spelltrap": "{label}",
-                                                        onclick: move |_| {
-                                                            let mut f = explorer_filter.write();
-                                                            f.sanitize_for_category(cat);
-                                                            f.toggle_sub_category(sub_cat);
-                                                            drop(f);
-                                                            reset_browse_page();
-                                                        },
-                                                        "{label}"
-                                                    }
+                                div { class: "mdm-facet-group",
+                                    span { class: "preset-label", "Monster / Extra Deck:" }
+                                    for &(flag, label) in &[
+                                        (CardType::NORMAL, "Normal"),
+                                        (CardType::EFFECT, "Effect"),
+                                        (CardType::RITUAL, "Ritual"),
+                                        (CardType::FUSION, "Fusion"),
+                                        (CardType::SYNCHRO, "Synchro"),
+                                        (CardType::XYZ, "Xyz"),
+                                        (CardType::PENDULUM, "Pendulum"),
+                                        (CardType::LINK, "Link"),
+                                        (CardType::TUNER, "Tuner"),
+                                    ] {
+                                        {
+                                            let is_on = active_explorer_filter.card_type_mask.contains(flag);
+                                            let cls = if is_on { "filter-chip active" } else { "filter-chip" };
+                                            rsx! {
+                                                button {
+                                                    key: "exp-ct-{label}",
+                                                    r#type: "button",
+                                                    class: "{cls}",
+                                                    "data-filter-subtype": "{label}",
+                                                    onclick: move |_| {
+                                                        explorer_filter.write().toggle_card_type(flag);
+                                                        reset_browse_page();
+                                                    },
+                                                    "{label}"
                                                 }
                                             }
                                         }
                                     }
-                                } else {
-                                    div { class: "mdm-facet-group",
-                                        span { class: "preset-label", "Monster / Extra Deck:" }
-                                        for &(flag, label) in &[
-                                            (CardType::NORMAL, "Normal"),
-                                            (CardType::EFFECT, "Effect"),
-                                            (CardType::RITUAL, "Ritual"),
-                                            (CardType::FUSION, "Fusion"),
-                                            (CardType::SYNCHRO, "Synchro"),
-                                            (CardType::XYZ, "Xyz"),
-                                            (CardType::PENDULUM, "Pendulum"),
-                                            (CardType::LINK, "Link"),
-                                            (CardType::TUNER, "Tuner"),
-                                        ] {
-                                            {
-                                                let is_on = active_explorer_filter.card_type_mask.contains(flag);
-                                                let cls = if is_on { "filter-chip active" } else { "filter-chip" };
-                                                rsx! {
-                                                    button {
-                                                        key: "exp-ct-{label}",
-                                                        r#type: "button",
-                                                        class: "{cls}",
-                                                        "data-filter-subtype": "{label}",
-                                                        onclick: move |_| {
-                                                            let mut f = explorer_filter.write();
-                                                            f.sanitize_for_category(cat);
-                                                            f.toggle_card_type(flag);
-                                                            drop(f);
-                                                            reset_browse_page();
-                                                        },
-                                                        "{label}"
-                                                    }
-                                                }
-                                            }
-                                        }
-                                    }
+                                }
 
-                                    div { class: "mdm-facet-group",
-                                        span { class: "preset-label", "Attribute:" }
-                                        for &(attr, label) in Attribute::ALL_ATTRIBUTES {
-                                            {
-                                                let is_on = active_explorer_filter.attribute_mask.contains(attr);
-                                                let cls = if is_on { "filter-chip active" } else { "filter-chip" };
-                                                rsx! {
-                                                    button {
-                                                        key: "exp-attr-{label}",
-                                                        r#type: "button",
-                                                        class: "{cls}",
-                                                        "data-filter-attribute": "{label}",
-                                                        onclick: move |_| {
-                                                            let mut f = explorer_filter.write();
-                                                            f.sanitize_for_category(cat);
-                                                            f.toggle_attribute(attr);
-                                                            drop(f);
-                                                            reset_browse_page();
-                                                        },
-                                                        "{label}"
-                                                    }
+                                div { class: "mdm-facet-group",
+                                    span { class: "preset-label", "Attribute:" }
+                                    for &(attr, label) in Attribute::ALL_ATTRIBUTES {
+                                        {
+                                            let is_on = active_explorer_filter.attribute_mask.contains(attr);
+                                            let cls = if is_on { "filter-chip active" } else { "filter-chip" };
+                                            rsx! {
+                                                button {
+                                                    key: "exp-attr-{label}",
+                                                    r#type: "button",
+                                                    class: "{cls}",
+                                                    "data-filter-attribute": "{label}",
+                                                    onclick: move |_| {
+                                                        explorer_filter.write().toggle_attribute(attr);
+                                                        reset_browse_page();
+                                                    },
+                                                    "{label}"
                                                 }
                                             }
                                         }
@@ -1090,83 +929,74 @@ pub fn AppShell() -> Element {
                             }
 
                             div { class: "mdm-facet-controls-row",
-                                if !is_explorer_spell_trap {
-                                    div { class: "mdm-facet-select-wrap",
-                                        span { class: "preset-label", "Monster Type:" }
-                                        select {
-                                            id: "explorer-race-select",
-                                            class: "mdm-facet-select",
-                                            "data-filter-race-select": "true",
-                                            value: "{selected_explorer_race_bits}",
-                                            onchange: move |evt| {
-                                                let val = evt.value().parse::<u64>().unwrap_or(0);
-                                                let mut f = explorer_filter.write();
-                                                f.sanitize_for_category(cat);
-                                                f.race_mask = Race::from_bits_truncate(val);
-                                                drop(f);
-                                                reset_browse_page();
-                                            },
-                                            option { value: "0", "All 26 Monster Types" }
-                                            for &(race, label) in Race::ALL_RACES {
-                                                option {
-                                                    key: "exp-race-opt-{label}",
-                                                    value: "{race.bits()}",
-                                                    selected: selected_explorer_race_bits == race.bits(),
-                                                    "{label}"
-                                                }
+                                div { class: "mdm-facet-select-wrap",
+                                    span { class: "preset-label", "Monster Type:" }
+                                    select {
+                                        id: "explorer-race-select",
+                                        class: "mdm-facet-select",
+                                        "data-filter-race-select": "true",
+                                        value: "{selected_explorer_race_bits}",
+                                        onchange: move |evt| {
+                                            let val = evt.value().parse::<u64>().unwrap_or(0);
+                                            explorer_filter.write().race_mask = Race::from_bits_truncate(val);
+                                            reset_browse_page();
+                                        },
+                                        option { value: "0", "All 26 Monster Types" }
+                                        for &(race, label) in Race::ALL_RACES {
+                                            option {
+                                                key: "exp-race-opt-{label}",
+                                                value: "{race.bits()}",
+                                                selected: selected_explorer_race_bits == race.bits(),
+                                                "{label}"
                                             }
                                         }
                                     }
+                                }
 
-                                    div { class: "mdm-facet-select-wrap",
-                                        span { class: "preset-label", "Lv / Rk / Link:" }
-                                        select {
-                                            id: "explorer-level-select",
-                                            class: "mdm-facet-select",
-                                            "data-filter-level-select": "true",
-                                            value: "{explorer_level_val}",
-                                            onchange: move |evt| {
-                                                let lv_opt = evt.value().parse::<u8>().ok();
-                                                let mut f = explorer_filter.write();
-                                                f.sanitize_for_category(cat);
-                                                f.level_rank_link = lv_opt;
-                                                drop(f);
-                                                reset_browse_page();
-                                            },
-                                            option { value: "", "Any" }
-                                            for lv in 1u8..=13u8 {
-                                                option {
-                                                    key: "exp-lv-opt-{lv}",
-                                                    value: "{lv}",
-                                                    selected: active_explorer_filter.level_rank_link == Some(lv),
-                                                    "Lv/Rk/Link {lv}"
-                                                }
+                                div { class: "mdm-facet-select-wrap",
+                                    span { class: "preset-label", "Lv / Rk / Link:" }
+                                    select {
+                                        id: "explorer-level-select",
+                                        class: "mdm-facet-select",
+                                        "data-filter-level-select": "true",
+                                        value: "{explorer_level_val}",
+                                        onchange: move |evt| {
+                                            let lv_opt = evt.value().parse::<u8>().ok();
+                                            explorer_filter.write().level_rank_link = lv_opt;
+                                            reset_browse_page();
+                                        },
+                                        option { value: "", "Any" }
+                                        for lv in 1u8..=13u8 {
+                                            option {
+                                                key: "exp-lv-opt-{lv}",
+                                                value: "{lv}",
+                                                selected: active_explorer_filter.level_rank_link == Some(lv),
+                                                "Lv/Rk/Link {lv}"
                                             }
                                         }
-                                        div { class: "mdm-quick-level-pills",
-                                            for lv in [1u8, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12] {
-                                                {
-                                                    let is_on = active_explorer_filter.level_rank_link == Some(lv);
-                                                    let cls = if is_on { "filter-chip mdm-lv-chip active" } else { "filter-chip mdm-lv-chip" };
-                                                    rsx! {
-                                                        button {
-                                                            key: "exp-lv-btn-{lv}",
-                                                            r#type: "button",
-                                                            class: "{cls}",
-                                                            "data-filter-level": "{lv}",
-                                                            onclick: move |_| {
-                                                                let mut f = explorer_filter.write();
-                                                                f.sanitize_for_category(cat);
-                                                                if f.level_rank_link == Some(lv) {
-                                                                    f.level_rank_link = None;
-                                                                } else {
-                                                                    f.level_rank_link = Some(lv);
-                                                                }
-                                                                drop(f);
-                                                                reset_browse_page();
-                                                            },
-                                                            "{lv}"
-                                                        }
+                                    }
+                                    div { class: "mdm-quick-level-pills",
+                                        for lv in [1u8, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12] {
+                                            {
+                                                let is_on = active_explorer_filter.level_rank_link == Some(lv);
+                                                let cls = if is_on { "filter-chip mdm-lv-chip active" } else { "filter-chip mdm-lv-chip" };
+                                                rsx! {
+                                                    button {
+                                                        key: "exp-lv-btn-{lv}",
+                                                        r#type: "button",
+                                                        class: "{cls}",
+                                                        "data-filter-level": "{lv}",
+                                                        onclick: move |_| {
+                                                            let mut f = explorer_filter.write();
+                                                            if f.level_rank_link == Some(lv) {
+                                                                f.level_rank_link = None;
+                                                            } else {
+                                                                f.level_rank_link = Some(lv);
+                                                            }
+                                                            drop(f);
+                                                            reset_browse_page();
+                                                        },
+                                                        "{lv}"
                                                     }
                                                 }
                                             }
@@ -1186,37 +1016,30 @@ pub fn AppShell() -> Element {
                                         value: "{explorer_arch_val}",
                                         oninput: move |evt| {
                                             let val = evt.value();
-                                            let mut f = explorer_filter.write();
-                                            f.sanitize_for_category(cat);
-                                            f.archetype = if val.trim().is_empty() {
+                                            explorer_filter.write().archetype = if val.trim().is_empty() {
                                                 None
                                             } else {
                                                 Some(val)
                                             };
-                                            drop(f);
                                             reset_browse_page();
                                         },
                                     }
                                 }
 
-                                if !is_explorer_spell_trap {
-                                    button {
-                                        r#type: "button",
-                                        id: "explorer-more-facets-btn",
-                                        class: if show_more_explorer_facets() { "filter-chip active" } else { "filter-chip" },
-                                        onclick: move |_| show_more_explorer_facets.set(!show_more_explorer_facets()),
-                                        if show_more_explorer_facets() {
-                                            "Fewer Subtypes ▴"
-                                        } else if is_explorer_monster_only {
-                                            "More Monster Types & Abilities ▾"
-                                        } else {
-                                            "Spell/Trap & Ability Subtypes ▾"
-                                        }
+                                button {
+                                    r#type: "button",
+                                    id: "explorer-more-facets-btn",
+                                    class: if show_more_explorer_facets() { "filter-chip active" } else { "filter-chip" },
+                                    onclick: move |_| show_more_explorer_facets.set(!show_more_explorer_facets()),
+                                    if show_more_explorer_facets() {
+                                        "Fewer Subtypes ▴"
+                                    } else {
+                                        "Spell/Trap & Ability Subtypes ▾"
                                     }
                                 }
                             }
 
-                            if show_more_explorer_facets() && !is_explorer_spell_trap {
+                            if show_more_explorer_facets() {
                                 div { class: "mdm-facet-expanded-box",
                                     div { class: "mdm-facet-group mdm-race-pills-row",
                                         span { class: "preset-label", "Monster Types:" }
@@ -1231,10 +1054,7 @@ pub fn AppShell() -> Element {
                                                         class: "{cls}",
                                                         "data-filter-race": "{label}",
                                                         onclick: move |_| {
-                                                            let mut f = explorer_filter.write();
-                                                            f.sanitize_for_category(cat);
-                                                            f.toggle_race(race);
-                                                            drop(f);
+                                                            explorer_filter.write().toggle_race(race);
                                                             reset_browse_page();
                                                         },
                                                         "{label}"
@@ -1262,10 +1082,7 @@ pub fn AppShell() -> Element {
                                                         class: "{cls}",
                                                         "data-filter-subtype": "{label}",
                                                         onclick: move |_| {
-                                                            let mut f = explorer_filter.write();
-                                                            f.sanitize_for_category(cat);
-                                                            f.toggle_card_type(flag);
-                                                            drop(f);
+                                                            explorer_filter.write().toggle_card_type(flag);
                                                             reset_browse_page();
                                                         },
                                                         "{label}"
@@ -1274,28 +1091,23 @@ pub fn AppShell() -> Element {
                                             }
                                         }
                                     }
-                                    if !is_explorer_monster_only {
-                                        div { class: "mdm-facet-group",
-                                            span { class: "preset-label", "Spell / Trap Subtypes:" }
-                                            for &(sub_cat, label) in explorer_st_options {
-                                                {
-                                                    let is_on = active_explorer_filter.has_sub_category(sub_cat);
-                                                    let cls = if is_on { "filter-chip active" } else { "filter-chip" };
-                                                    rsx! {
-                                                        button {
-                                                            key: "exp-st-{label}",
-                                                            r#type: "button",
-                                                            class: "{cls}",
-                                                            "data-filter-spelltrap": "{label}",
-                                                            onclick: move |_| {
-                                                                let mut f = explorer_filter.write();
-                                                                f.sanitize_for_category(cat);
-                                                                f.toggle_sub_category(sub_cat);
-                                                                drop(f);
-                                                                reset_browse_page();
-                                                            },
-                                                            "{label}"
-                                                        }
+                                    div { class: "mdm-facet-group",
+                                        span { class: "preset-label", "Spell / Trap Subtypes:" }
+                                        for &(sub_cat, label) in CardSearchFilter::SPELL_TRAP_SUBTYPE_OPTIONS {
+                                            {
+                                                let is_on = active_explorer_filter.has_sub_category(sub_cat);
+                                                let cls = if is_on { "filter-chip active" } else { "filter-chip" };
+                                                rsx! {
+                                                    button {
+                                                        key: "exp-st-{label}",
+                                                        r#type: "button",
+                                                        class: "{cls}",
+                                                        "data-filter-spelltrap": "{label}",
+                                                        onclick: move |_| {
+                                                            explorer_filter.write().toggle_sub_category(sub_cat);
+                                                            reset_browse_page();
+                                                        },
+                                                        "{label}"
                                                     }
                                                 }
                                             }
@@ -1313,7 +1125,7 @@ pub fn AppShell() -> Element {
                         "aria-label": "Yu-Gi-Oh! Card List",
                         if filtered_cards.is_empty() {
                             div { class: "card-list-empty",
-                                "No cards match \"{q}\" in this category."
+                                "No cards match \"{q}\"."
                             }
                         } else {
                             for card_item in filtered_cards {
@@ -1331,7 +1143,6 @@ pub fn AppShell() -> Element {
                                                 card_id: cid,
                                                 tab: fallback_tab,
                                                 q: q_for_tile,
-                                                cat,
                                             },
                                         }
                                     }
@@ -1348,7 +1159,7 @@ pub fn AppShell() -> Element {
 }
 
 #[component]
-fn Home(q: String, cat: CorpusCategoryFilter) -> Element {
+fn Home(q: String) -> Element {
     rsx! {
         WorkspaceRouteContent {
             mode: ActiveMode::Corpus,
@@ -1357,13 +1168,12 @@ fn Home(q: String, cat: CorpusCategoryFilter) -> Element {
             sandbox_preset: None,
             req_preset: None,
             q,
-            cat,
         }
     }
 }
 
 #[component]
-fn Browse(q: String, cat: CorpusCategoryFilter, page: usize) -> Element {
+fn Browse(q: String, page: usize) -> Element {
     let ctx = use_context::<AppContext>();
     let cid = (ctx.last_corpus_card_id)();
     let tab = (ctx.last_corpus_tab)();
@@ -1376,13 +1186,12 @@ fn Browse(q: String, cat: CorpusCategoryFilter, page: usize) -> Element {
             sandbox_preset: None,
             req_preset: None,
             q,
-            cat,
         }
     }
 }
 
 #[component]
-fn Card(card_id: u32, q: String, cat: CorpusCategoryFilter) -> Element {
+fn Card(card_id: u32, q: String) -> Element {
     rsx! {
         WorkspaceRouteContent {
             mode: ActiveMode::Corpus,
@@ -1391,18 +1200,12 @@ fn Card(card_id: u32, q: String, cat: CorpusCategoryFilter) -> Element {
             sandbox_preset: None,
             req_preset: None,
             q,
-            cat,
         }
     }
 }
 
 #[component]
-fn CardMatchesPreset(
-    card_id: u32,
-    preset: RequirementPresetKey,
-    q: String,
-    cat: CorpusCategoryFilter,
-) -> Element {
+fn CardMatchesPreset(card_id: u32, preset: RequirementPresetKey, q: String) -> Element {
     rsx! {
         WorkspaceRouteContent {
             mode: ActiveMode::Corpus,
@@ -1411,13 +1214,12 @@ fn CardMatchesPreset(
             sandbox_preset: None,
             req_preset: Some(preset),
             q,
-            cat,
         }
     }
 }
 
 #[component]
-fn CardTab(card_id: u32, tab: WorkspaceTab, q: String, cat: CorpusCategoryFilter) -> Element {
+fn CardTab(card_id: u32, tab: WorkspaceTab, q: String) -> Element {
     let mode = if tab == WorkspaceTab::Studio {
         ActiveMode::Sandbox
     } else {
@@ -1431,13 +1233,12 @@ fn CardTab(card_id: u32, tab: WorkspaceTab, q: String, cat: CorpusCategoryFilter
             sandbox_preset: None,
             req_preset: None,
             q,
-            cat,
         }
     }
 }
 
 #[component]
-fn Studio(q: String, cat: CorpusCategoryFilter) -> Element {
+fn Studio(q: String) -> Element {
     let ctx = use_context::<AppContext>();
     let cid = (ctx.last_corpus_card_id)();
     rsx! {
@@ -1448,13 +1249,12 @@ fn Studio(q: String, cat: CorpusCategoryFilter) -> Element {
             sandbox_preset: None,
             req_preset: None,
             q,
-            cat,
         }
     }
 }
 
 #[component]
-fn StudioPreset(preset: SandboxPresetKey, q: String, cat: CorpusCategoryFilter) -> Element {
+fn StudioPreset(preset: SandboxPresetKey, q: String) -> Element {
     rsx! {
         WorkspaceRouteContent {
             mode: ActiveMode::Sandbox,
@@ -1463,7 +1263,6 @@ fn StudioPreset(preset: SandboxPresetKey, q: String, cat: CorpusCategoryFilter) 
             sandbox_preset: Some(preset),
             req_preset: None,
             q,
-            cat,
         }
     }
 }
@@ -1484,7 +1283,6 @@ fn NotFound(segments: Vec<String>) -> Element {
                     Link {
                         to: Route::Home {
                             q: String::new(),
-                            cat: CorpusCategoryFilter::All,
                         },
                         class: "primary-btn",
                         id: "not-found-home-link",
@@ -1504,7 +1302,6 @@ fn WorkspaceRouteContent(
     sandbox_preset: Option<SandboxPresetKey>,
     req_preset: Option<RequirementPresetKey>,
     q: String,
-    cat: CorpusCategoryFilter,
 ) -> Element {
     let mut ctx = use_context::<AppContext>();
     let nav = use_navigator();
@@ -1640,14 +1437,14 @@ fn WorkspaceRouteContent(
 
     // When the user clicks an inline entity pill in PsctInspectorView, CardSvgView, Hero Lore, or DuelBoardView,
     // navigate to the Related Cards (`Matches`) tab via Dioxus Router so Back returns to the previous tab.
-    let mut current_nav_params = use_signal(|| (current_card.id, tab, q.clone(), cat));
-    if *current_nav_params.peek() != (current_card.id, tab, q.clone(), cat) {
-        current_nav_params.set((current_card.id, tab, q.clone(), cat));
+    let mut current_nav_params = use_signal(|| (current_card.id, tab, q.clone()));
+    if *current_nav_params.peek() != (current_card.id, tab, q.clone()) {
+        current_nav_params.set((current_card.id, tab, q.clone()));
     }
     let active_query_sig = ctx.active_query;
     let mut last_tab_sig = ctx.last_synced_tab;
     use_effect(move || {
-        let (cur_card_id, cur_tab, cur_q, cur_cat) = current_nav_params();
+        let (cur_card_id, cur_tab, cur_q) = current_nav_params();
         if active_query_sig().is_some()
             && cur_tab != WorkspaceTab::Matches
             && last_tab_sig() == cur_tab
@@ -1657,7 +1454,6 @@ fn WorkspaceRouteContent(
                 card_id: cur_card_id,
                 tab: WorkspaceTab::Matches,
                 q: cur_q,
-                cat: cur_cat,
             });
         }
     });
@@ -1742,7 +1538,6 @@ fn WorkspaceRouteContent(
                         Link {
                             to: Route::Browse {
                                 q: q.clone(),
-                                cat,
                                 page: 0,
                             },
                             id: "hero-browse-btn",
@@ -1776,7 +1571,6 @@ fn WorkspaceRouteContent(
                                             card_id: dcid,
                                             tab: nav_target_tab,
                                             q: q_for_dock,
-                                            cat,
                                         },
                                         class: "{d_cls}",
                                         "data-dock-card-id": "{dcid}",
@@ -1836,7 +1630,6 @@ fn WorkspaceRouteContent(
                         Link {
                             to: Route::Browse {
                                 q: q.clone(),
-                                cat,
                                 page: 0,
                             },
                             class: "filter-chip",
@@ -1866,7 +1659,6 @@ fn WorkspaceRouteContent(
                                 card_id: current_card.id,
                                 tab: WorkspaceTab::Psct,
                                 q: q.clone(),
-                                cat,
                             },
                             id: "tab-psct",
                             role: "tab",
@@ -1884,7 +1676,6 @@ fn WorkspaceRouteContent(
                                 card_id: current_card.id,
                                 tab: WorkspaceTab::Board,
                                 q: q.clone(),
-                                cat,
                             },
                             id: "tab-board",
                             role: "tab",
@@ -1902,7 +1693,6 @@ fn WorkspaceRouteContent(
                                 card_id: current_card.id,
                                 tab: WorkspaceTab::Matches,
                                 q: q.clone(),
-                                cat,
                             },
                             id: "tab-matches",
                             role: "tab",
@@ -1916,7 +1706,6 @@ fn WorkspaceRouteContent(
                             Link {
                                 to: Route::Studio {
                                     q: q.clone(),
-                                    cat,
                                 },
                                 id: "tab-custom",
                                 role: "tab",
@@ -1971,7 +1760,6 @@ fn WorkspaceRouteContent(
                                             card_id: current_card.id,
                                             tab: WorkspaceTab::Board,
                                             q: q.clone(),
-                                            cat,
                                         },
                                         class: "filter-chip",
                                         "Board Playthrough ↗"
@@ -1982,7 +1770,6 @@ fn WorkspaceRouteContent(
                                                 card_id: current_card.id,
                                                 tab: WorkspaceTab::Matches,
                                                 q: q.clone(),
-                                                cat,
                                             },
                                             class: "filter-chip",
                                             "Related Cards ↗"
@@ -2016,7 +1803,6 @@ fn WorkspaceRouteContent(
                             card_requirements: resolved_requirements,
                             active_query: ctx.active_query,
                             search_query: q.clone(),
-                            category_filter: cat,
                             is_visible: show_matches_pane && !overlay_is_open,
                         }
                     }
@@ -2051,7 +1837,6 @@ fn WorkspaceRouteContent(
                                                 to: Route::StudioPreset {
                                                     preset: p_key,
                                                     q: q_for_preset,
-                                                    cat,
                                                 },
                                                 class: "{p_cls}",
                                                 "data-sandbox-preset": "{p_slug}",
@@ -2321,7 +2106,6 @@ fn WorkspaceRouteContent(
                                         card_id: current_card.id,
                                         tab: WorkspaceTab::Psct,
                                         q: q.clone(),
-                                        cat,
                                     },
                                     class: "primary-btn",
                                     id: "compile-custom-btn",
@@ -2427,77 +2211,58 @@ mod tests {
     #[test]
     fn route_routable_display_and_from_str_roundtrip_all_variants_and_queries() {
         let cases = vec![
-            (
-                Route::Home {
-                    q: String::new(),
-                    cat: CorpusCategoryFilter::All,
-                },
-                "/?q=&cat=all",
-            ),
+            (Route::Home { q: String::new() }, "/?q="),
             (
                 Route::Home {
                     q: "dark magician".to_string(),
-                    cat: CorpusCategoryFilter::Monster,
                 },
-                "/?q=dark%20magician&cat=monster",
+                "/?q=dark%20magician",
             ),
             (
                 Route::Browse {
                     q: "labrynth".to_string(),
-                    cat: CorpusCategoryFilter::Trap,
                     page: 2,
                 },
-                "/browse?q=labrynth&cat=trap&page=2",
+                "/browse?q=labrynth&page=2",
             ),
             (
                 Route::Card {
                     card_id: 92714517,
                     q: String::new(),
-                    cat: CorpusCategoryFilter::All,
                 },
-                "/card/92714517?q=&cat=all",
+                "/card/92714517?q=",
             ),
             (
                 Route::CardTab {
                     card_id: 24224830,
                     tab: WorkspaceTab::Board,
                     q: "called by".to_string(),
-                    cat: CorpusCategoryFilter::Spell,
                 },
-                "/card/24224830/board?q=called%20by&cat=spell",
+                "/card/24224830/board?q=called%20by",
             ),
             (
                 Route::CardTab {
                     card_id: 84013237,
                     tab: WorkspaceTab::Matches,
                     q: String::new(),
-                    cat: CorpusCategoryFilter::ExtraDeck,
                 },
-                "/card/84013237/matches?q=&cat=extradeck",
+                "/card/84013237/matches?q=",
             ),
             (
                 Route::CardMatchesPreset {
                     card_id: 46986414,
                     preset: RequirementPresetKey::RodSpellTrap,
                     q: String::new(),
-                    cat: CorpusCategoryFilter::Spell,
                 },
-                "/card/46986414/matches/rod-spell-trap?q=&cat=spell",
+                "/card/46986414/matches/rod-spell-trap?q=",
             ),
-            (
-                Route::Studio {
-                    q: String::new(),
-                    cat: CorpusCategoryFilter::Pendulum,
-                },
-                "/studio?q=&cat=pendulum",
-            ),
+            (Route::Studio { q: String::new() }, "/studio?q="),
             (
                 Route::StudioPreset {
                     preset: SandboxPresetKey::Conjunctions,
                     q: "timing".to_string(),
-                    cat: CorpusCategoryFilter::Spell,
                 },
-                "/studio/conjunctions?q=timing&cat=spell",
+                "/studio/conjunctions?q=timing",
             ),
         ];
 
@@ -2514,16 +2279,12 @@ mod tests {
     fn route_parses_clean_paths_without_query_params_and_handles_aliases() {
         assert_eq!(
             Route::from_str("/").unwrap(),
-            Route::Home {
-                q: String::new(),
-                cat: CorpusCategoryFilter::All,
-            }
+            Route::Home { q: String::new() }
         );
         assert_eq!(
             Route::from_str("/browse").unwrap(),
             Route::Browse {
                 q: String::new(),
-                cat: CorpusCategoryFilter::All,
                 page: 0,
             }
         );
@@ -2532,7 +2293,6 @@ mod tests {
             Route::Card {
                 card_id: 92714517,
                 q: String::new(),
-                cat: CorpusCategoryFilter::All,
             }
         );
         assert_eq!(
@@ -2541,7 +2301,6 @@ mod tests {
                 card_id: 24224830,
                 tab: WorkspaceTab::Board,
                 q: String::new(),
-                cat: CorpusCategoryFilter::All,
             }
         );
         assert_eq!(
@@ -2550,22 +2309,17 @@ mod tests {
                 card_id: 46986414,
                 preset: RequirementPresetKey::MentionsDm,
                 q: String::new(),
-                cat: CorpusCategoryFilter::All,
             }
         );
         assert_eq!(
             Route::from_str("/studio").unwrap(),
-            Route::Studio {
-                q: String::new(),
-                cat: CorpusCategoryFilter::All,
-            }
+            Route::Studio { q: String::new() }
         );
         assert_eq!(
             Route::from_str("/studio/pendulum").unwrap(),
             Route::StudioPreset {
                 preset: SandboxPresetKey::Pendulum,
                 q: String::new(),
-                cat: CorpusCategoryFilter::All,
             }
         );
         assert_eq!(
@@ -2581,26 +2335,16 @@ mod tests {
     }
 
     #[test]
-    fn route_helper_methods_preserve_context_when_switching_filters() {
+    fn route_helper_methods_resolve_active_context() {
         let r = Route::CardTab {
             card_id: 29301450,
             tab: WorkspaceTab::Psct,
             q: "little knight".to_string(),
-            cat: CorpusCategoryFilter::All,
         };
-        let updated = r.with_category(CorpusCategoryFilter::ExtraDeck);
-        assert_eq!(
-            updated,
-            Route::CardTab {
-                card_id: 29301450,
-                tab: WorkspaceTab::Psct,
-                q: "little knight".to_string(),
-                cat: CorpusCategoryFilter::ExtraDeck,
-            }
-        );
-        assert_eq!(updated.active_card_id(DEFAULT_CARD_ID), 29301450);
-        assert_eq!(updated.active_tab(WorkspaceTab::Board), WorkspaceTab::Psct);
-        assert_eq!(updated.search_query(), "little knight");
-        assert_eq!(updated.category_filter(), CorpusCategoryFilter::ExtraDeck);
+        assert_eq!(r.active_card_id(DEFAULT_CARD_ID), 29301450);
+        assert_eq!(r.active_tab(WorkspaceTab::Board), WorkspaceTab::Psct);
+        assert_eq!(r.search_query(), "little knight");
+        assert!(!r.is_browse_open());
+        assert_eq!(r.browse_page(), 0);
     }
 }

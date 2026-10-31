@@ -4,7 +4,10 @@ use crate::lexer::{
     SubTypeToken, Token,
 };
 use crate::query::{
-    extract_material_line_query, extract_queries_from_clause_with_context, scan_clause_nps, NPItem,
+    contains_ignore_ascii_case, extract_material_line_query,
+    extract_queries_from_clause_with_context, is_np_followed_by_mentions_clause,
+    is_np_prohibited_or_effect_reference, parse_headless_monster_bullet_np, scan_clause_nps,
+    NPItem,
 };
 use crate::types::{AnnotatedSpan, Block, CardDocument, EntitySpan, ParsedSentence, Span};
 use aho_corasick::{AhoCorasick, MatchKind};
@@ -320,11 +323,21 @@ fn annotate_block(raw_text: &str, block: &mut Block, ner: &NerEngine, index: Opt
         Block::NumberedEffect {
             sentences, bullets, ..
         } => {
+            let bullet_intro_prefix = sentences
+                .last()
+                .map(|s| s.span.slice(raw_text))
+                .unwrap_or("");
             for sent in sentences {
-                annotate_sentence(raw_text, sent, ner, index);
+                annotate_sentence(raw_text, sent, "", ner, index);
             }
             for bullet in bullets {
-                annotate_sentence(raw_text, &mut bullet.sentence, ner, index);
+                annotate_sentence(
+                    raw_text,
+                    &mut bullet.sentence,
+                    bullet_intro_prefix,
+                    ner,
+                    index,
+                );
             }
         }
         Block::HeaderMarker { .. } | Block::TriviaGap { .. } => {}
@@ -334,14 +347,39 @@ fn annotate_block(raw_text: &str, block: &mut Block, ner: &NerEngine, index: Opt
 fn annotate_sentence(
     raw_text: &str,
     sent: &mut ParsedSentence,
+    bullet_intro_prefix: &str,
     ner: &NerEngine,
     index: Option<&CardIndex>,
 ) {
     if let Some(cond) = &mut sent.condition {
         cond.leaves = annotate_clause_span(raw_text, cond.span, ner, index);
+        if let Some(idx) = index {
+            if !cond.span.is_empty() {
+                let extracted =
+                    extract_queries_from_clause_with_context(cond.span.slice(raw_text), "", idx);
+                cond.queries = extracted.into_iter().map(|(_, q)| q).collect();
+            }
+        }
     }
     if let Some(cost) = &mut sent.cost_or_target {
         cost.leaves = annotate_clause_span(raw_text, cost.span, ner, index);
+        if let Some(idx) = index {
+            if !cost.span.is_empty() {
+                let prefix_end = cost.span.start.clamp(sent.span.start, raw_text.len());
+                let local_prefix = &raw_text[sent.span.start..prefix_end];
+                let sentence_prefix = if bullet_intro_prefix.is_empty() {
+                    local_prefix.to_string()
+                } else {
+                    format!("{bullet_intro_prefix} {local_prefix}")
+                };
+                let extracted = extract_queries_from_clause_with_context(
+                    cost.span.slice(raw_text),
+                    &sentence_prefix,
+                    idx,
+                );
+                cost.queries = extracted.into_iter().map(|(_, q)| q).collect();
+            }
+        }
     }
     for sub in &mut sent.resolution.sub_clauses {
         let body_span = get_sub_body_span(sub);
@@ -349,10 +387,15 @@ fn annotate_sentence(
         if let Some(idx) = index {
             if !body_span.is_empty() {
                 let prefix_end = body_span.start.clamp(sent.span.start, raw_text.len());
-                let sentence_prefix = &raw_text[sent.span.start..prefix_end];
+                let local_prefix = &raw_text[sent.span.start..prefix_end];
+                let sentence_prefix = if bullet_intro_prefix.is_empty() {
+                    local_prefix.to_string()
+                } else {
+                    format!("{bullet_intro_prefix} {local_prefix}")
+                };
                 let extracted = extract_queries_from_clause_with_context(
                     body_span.slice(raw_text),
-                    sentence_prefix,
+                    &sentence_prefix,
                     idx,
                 );
                 sub.queries = extracted.into_iter().map(|(_, q)| q).collect();
@@ -424,7 +467,23 @@ pub fn annotate_clause_span(
 
     // 4. Emit `EntitySpan::Requirement` for unquoted `CardRequirementNP` spans when `index` resolves matching cards
     if let Some(idx) = index {
-        for np in scan_clause_nps(&tokens) {
+        let mut clause_nps = scan_clause_nps(&tokens);
+        if clause_nps.is_empty()
+            && contains_ignore_ascii_case(
+                &raw_text[..clause_span.start.min(raw_text.len())],
+                "following monsters",
+            )
+        {
+            if let Some(bullet_np) = parse_headless_monster_bullet_np(&tokens) {
+                clause_nps.push(bullet_np);
+            }
+        }
+        for np in clause_nps {
+            if is_np_followed_by_mentions_clause(&np, &tokens)
+                || is_np_prohibited_or_effect_reference(&np, &tokens)
+            {
+                continue;
+            }
             let has_quoted = np
                 .items
                 .iter()
@@ -553,6 +612,9 @@ fn classify_quoted_entity(
     // or `the activated effect becomes "Destroy 1 Spell/Trap your opponent controls"`)
     if lower_inner.starts_with("your opponent ")
         || lower_inner.starts_with("you must ")
+        || lower_inner.starts_with("both players ")
+        || lower_inner.starts_with("each player ")
+        || lower_inner.starts_with("neither player ")
         || is_replacement_effect_quote(before_quote.as_bytes(), before_quote.len())
     {
         return EntitySpan::PlainText;
@@ -566,6 +628,19 @@ fn classify_quoted_entity(
     }
 
     let resolved_card = resolve_card_entity(trimmed_inner, ner, index);
+
+    if resolved_card.is_none()
+        && ner.lookup_exact(trimmed_inner).is_none()
+        && (lower_inner.starts_with("destroy ")
+            || lower_inner.starts_with("draw ")
+            || lower_inner.starts_with("discard ")
+            || lower_inner.starts_with("send ")
+            || lower_inner.starts_with("banish ")
+            || lower_inner.starts_with("return ")
+            || lower_inner.starts_with("special summon "))
+    {
+        return EntitySpan::PlainText;
+    }
 
     // 2. Counter check (`"Predator Counter"`, `"A-Counter"`, `"Spell Counters"`)
     if resolved_card.is_none() && is_counter_entity_name(&lower_inner) {
@@ -819,8 +894,15 @@ fn parse_conjoined_quoted_step<'a>(
     let _ = any
         .verify(|t: &SpannedToken<'a>| t.tok == Token::Quoted)
         .parse_next(input)?;
-    let _ = opt(any.verify(|t: &SpannedToken<'a>| t.tok == Token::SubType(SubTypeToken::Pendulum)))
-        .parse_next(input)?;
+    if input
+        .first()
+        .is_some_and(|t| t.tok == Token::SubType(SubTypeToken::Pendulum))
+        && !input
+            .get(1)
+            .is_some_and(|next| matches!(next.tok, Token::HeadCategory(_)))
+    {
+        *input = &input[1..];
+    }
     Ok(())
 }
 
@@ -927,6 +1009,14 @@ const fn format_canonical_category_suffix(
         _ => None,
     };
     match (single_sub, head_cat, is_plural) {
+        (Some(SubTypeToken::Normal), HeadCategory::SpellOrTrap, false) => "Normal Spell/Trap",
+        (Some(SubTypeToken::Normal), HeadCategory::SpellOrTrap, true) => "Normal Spells/Traps",
+        (Some(SubTypeToken::Continuous), HeadCategory::SpellOrTrap, false) => {
+            "Continuous Spell/Trap"
+        }
+        (Some(SubTypeToken::Continuous), HeadCategory::SpellOrTrap, true) => {
+            "Continuous Spells/Traps"
+        }
         (_, HeadCategory::SpellOrTrap, false) => "Spell/Trap",
         (_, HeadCategory::SpellOrTrap, true) => "Spells/Traps",
         (_, HeadCategory::Tuner, false) => "Tuner",

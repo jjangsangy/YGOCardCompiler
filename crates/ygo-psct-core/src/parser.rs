@@ -62,6 +62,7 @@ pub fn parse_sentence(raw_text: &str, sentence_span: Span) -> ParsedSentence {
                 colon_span,
                 leaves: initial_leaves(clause_span),
                 is_quick_effect,
+                queries: Vec::new(),
                 visual_steps: Vec::new(),
             })
         }
@@ -81,6 +82,7 @@ pub fn parse_sentence(raw_text: &str, sentence_span: Span) -> ParsedSentence {
                 leaves: initial_leaves(clause_span),
                 is_quick_effect,
                 targets,
+                queries: Vec::new(),
                 visual_steps: Vec::new(),
             })
         }
@@ -237,5 +239,39 @@ mod tests {
         sent.collect_leaf_spans(&mut leaves);
         let reconstructed: String = leaves.iter().map(|s| s.slice(text)).collect();
         assert_eq!(reconstructed, text);
+    }
+
+    #[test]
+    fn parses_rokket_loader_and_clause_queries_across_condition_cost_and_resolution() {
+        use crate::compile_card_text;
+        use crate::db::CardIndex;
+        use crate::lexer::LevelKind;
+        use crate::query::{CardCategoryFilter, CardQuery, CmpOp};
+        use crate::types::{Attribute, Block, Race};
+
+        let index = CardIndex::builtin_demo_index();
+        let rokket_loader_text = "If this card is Normal or Special Summoned: You can add 1 Level 7 DARK Dragon monster from your Deck to your hand, also you cannot Special Summon from the Extra Deck for the rest of this turn, except DARK monsters. You can target 1 face-up monster on the field and declare 1 Attribute; that monster becomes that Attribute until the end of this turn. You can only use each effect of \"Rokket Loader\" once per turn.";
+        let doc = compile_card_text(rokket_loader_text, None, Some(&index));
+        assert_eq!(doc.reconstruct(), rokket_loader_text);
+
+        let Block::NumberedEffect { sentences, .. } = &doc.monster_blocks[0] else {
+            panic!("Expected NumberedEffect on Rokket Loader");
+        };
+        let sent = &sentences[0];
+        assert_eq!(sent.resolution.sub_clauses.len(), 2);
+        let expected_lv7_dark_dragon = CardQuery::And(vec![
+            CardQuery::LevelRankLink {
+                kind: LevelKind::Level,
+                op: CmpOp::Eq,
+                value: 7,
+            },
+            CardQuery::Attribute(Attribute::DARK.bits()),
+            CardQuery::Race(Race::DRAGON.bits()),
+            CardQuery::Category(CardCategoryFilter::Monster),
+        ]);
+        assert!(
+            sent.all_queries().contains(&&expected_lv7_dark_dragon),
+            "Rokket Loader parsed sentence must include Level 7 DARK Dragon monster query"
+        );
     }
 }

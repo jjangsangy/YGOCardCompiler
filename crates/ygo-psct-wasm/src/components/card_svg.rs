@@ -433,6 +433,8 @@ pub fn CardSvgView(
                                 active_conjunction,
                                 active_query,
                                 is_playing,
+                                card_id: card.id,
+                                card_name: card.name.clone(),
                             }
                         }
                     }
@@ -475,6 +477,8 @@ pub fn CardSvgView(
                             active_conjunction,
                             active_query,
                             is_playing,
+                            card_id: card.id,
+                            card_name: card.name.clone(),
                         }
                     }
                 }

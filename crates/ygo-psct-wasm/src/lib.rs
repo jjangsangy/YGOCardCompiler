@@ -4,11 +4,13 @@ pub mod components;
 pub mod requirements;
 
 pub use crate::app::{
-    CorpusCategoryFilter, RequirementPresetKey, Route, SandboxPresetKey, WorkspaceTab,
+    CardSearchFilter, CorpusCategoryFilter, RequirementPresetKey, Route, SandboxPresetKey,
+    WorkspaceTab,
 };
 pub use crate::components::psct_inspector::active_query_for_entity;
 pub use crate::components::requirement_drawer::{
-    expand_requirements_for_drawer, format_friendly_group_title,
+    expand_requirements_for_drawer, filter_similar_cards, filter_similar_cards_with_facets,
+    format_friendly_group_title,
 };
 pub use crate::requirements::{build_resolved_requirements, CardSummary, ResolvedRequirementSet};
 
@@ -727,14 +729,13 @@ mod tests {
                 for ann in ents {
                     match &ann.entity {
                         ygo_psct_core::types::EntitySpan::Card { id, name } => {
+                            let is_self = *id == card.id || name.eq_ignore_ascii_case(&card.name);
                             if *id != 0
-                                && *id != card.id
-                                && !name.eq_ignore_ascii_case(&card.name)
                                 && !ygo_psct_core::db::is_negative_or_excluded_card_reference(
                                     &doc.raw_text,
                                     ann.span,
                                 )
-                                && !(card.id == 0
+                                && !((is_self || card.id == 0)
                                     && ygo_psct_core::db::is_restriction_self_reference(
                                         &doc.raw_text,
                                         ann.span,
@@ -1176,8 +1177,11 @@ mod tests {
                 }
             }
 
-            // Defect 10: No generic non-material filters on Magician's Rod, Big Welcome Labrynth, Baronne de Fleur, Blue-Eyes Abyss Dragon, Return of the Dragon Lords, Swordsoul of Mo Ye, Joker's Wild
-            for (cid, forbidden_title) in [
+            // Defect 10: Card specifications in PSCT card text (Rokket Loader, Blue-Eyes Abyss Dragon,
+            // Return of the Dragon Lords, Baronne de Fleur, Joker's Wild, Swordsoul of Mo Ye,
+            // Magician's Rod, Big Welcome Labrynth) always appear in the Related Cards section
+            for (cid, expected_title) in [
+                (25554552, "Level 7 DARK Dragon Monsters"),
                 (7084129, "Spellcaster Monsters"),
                 (92714517, "Fiend Monsters"),
                 (92714517, "Level 8 or higher Fiend Monsters"),
@@ -1197,11 +1201,160 @@ mod tests {
                         .map(|g| format_friendly_group_title(&g.label))
                         .collect();
                     assert!(
-                        !titles.contains(&forbidden_title.to_string()),
-                        "Card {} ({}) must not emit generic non-material group '{}', got {titles:?}",
+                        titles.contains(&expected_title.to_string()),
+                        "Card {} ({}) must include card-text specification group '{}', got {titles:?}",
                         c.id,
                         c.name,
-                        forbidden_title
+                        expected_title
+                    );
+                }
+            }
+
+            // Verify Rokket Loader (25554552) resolves Level 7 DARK Dragon monsters
+            if let Some(rokket_loader) = full_index.get_card(25554552) {
+                let doc = compile_card(rokket_loader, Some(full_index));
+                let reqs = build_resolved_requirements(rokket_loader, &doc, full_index);
+                let drawer =
+                    expand_requirements_for_drawer(rokket_loader.id, &reqs, None, full_index);
+                let lv7_group = drawer
+                    .iter()
+                    .find(|g| {
+                        format_friendly_group_title(&g.label) == "Level 7 DARK Dragon Monsters"
+                    })
+                    .expect("Rokket Loader must have 'Level 7 DARK Dragon Monsters' group");
+                assert!(
+                    lv7_group.cards.len() >= 20,
+                    "Rokket Loader Level 7 DARK Dragon Monsters must resolve all matching corpus cards, got {}",
+                    lv7_group.cards.len()
+                );
+                assert!(
+                    lv7_group.cards.iter().all(|c| {
+                        let ct = CardType::from_bits_truncate(c.card_type_bits);
+                        ct.is_monster()
+                            && !ct.intersects(CardType::XYZ | CardType::LINK)
+                            && c.level == 7
+                            && (c.attribute_bits & Attribute::DARK.bits()) != 0
+                            && (c.race_bits & Race::DRAGON.bits()) != 0
+                    }),
+                    "Every card in Rokket Loader's 'Level 7 DARK Dragon Monsters' group must be a Level 7 DARK Dragon monster"
+                );
+                // Known Level 7 DARK Dragon monsters must be included (e.g. Red-Eyes Black Dragon, Odd-Eyes Pendulum Dragon, Absorouter Dragon)
+                let ids: Vec<u32> = lv7_group.cards.iter().map(|c| c.id).collect();
+                assert!(
+                    ids.contains(&74677422),
+                    "Must include Red-Eyes Black Dragon"
+                );
+                assert!(
+                    ids.contains(&16178681),
+                    "Must include Odd-Eyes Pendulum Dragon"
+                );
+                assert!(ids.contains(&67748760), "Must include Absorouter Dragon");
+            }
+
+            // Verify Astrograph Sorcerer (76794549) resolves both exact quoted Dimension Dragon archetypes
+            // AND the full Subtype + Race monster sets against cards-index.bin
+            if let Some(astro) = full_index.get_card(76794549) {
+                let doc = compile_card(astro, Some(full_index));
+                let reqs = build_resolved_requirements(astro, &doc, full_index);
+                let drawer = expand_requirements_for_drawer(astro.id, &reqs, None, full_index);
+                for (expected_title, expected_count) in [
+                    ("\"Pendulum Dragon\" Monsters", 7usize),
+                    ("\"Xyz Dragon\" Monsters", 6usize),
+                    ("\"Synchro Dragon\" Monsters", 6usize),
+                    ("\"Fusion Dragon\" Monsters", 5usize),
+                    ("Pendulum + Dragon Monsters", 48usize),
+                    ("Xyz + Dragon Monsters", 73usize),
+                    ("Synchro + Dragon Monsters", 123usize),
+                    ("Fusion + Dragon Monsters", 86usize),
+                ] {
+                    let group = drawer
+                        .iter()
+                        .find(|g| format_friendly_group_title(&g.label) == expected_title)
+                        .unwrap_or_else(|| {
+                            panic!(
+                                "Astrograph Sorcerer missing group '{}' in full corpus drawer",
+                                expected_title
+                            )
+                        });
+                    assert_eq!(
+                        group.cards.len(),
+                        expected_count,
+                        "Astrograph Sorcerer group '{}' count mismatch",
+                        expected_title
+                    );
+                }
+            }
+
+            // Verify CardSearchFilter across all 26 Races, all 7 Attributes, Subtypes, Level/Rank/Link, and Archetype
+            {
+                let xyz_dragon_filter = CardSearchFilter {
+                    card_type_mask: CardType::XYZ,
+                    race_mask: Race::DRAGON,
+                    ..Default::default()
+                };
+                let (xyz_dragon_count, _) = full_index.filter_cards("", &xyz_dragon_filter, 200);
+                assert_eq!(xyz_dragon_count, 73);
+
+                let synchro_dragon_filter = CardSearchFilter {
+                    card_type_mask: CardType::SYNCHRO,
+                    race_mask: Race::DRAGON,
+                    ..Default::default()
+                };
+                let (synchro_dragon_count, _) =
+                    full_index.filter_cards("", &synchro_dragon_filter, 200);
+                assert_eq!(synchro_dragon_count, 123);
+
+                let fusion_dragon_filter = CardSearchFilter {
+                    card_type_mask: CardType::FUSION,
+                    race_mask: Race::DRAGON,
+                    ..Default::default()
+                };
+                let (fusion_dragon_count, _) =
+                    full_index.filter_cards("", &fusion_dragon_filter, 200);
+                assert_eq!(fusion_dragon_count, 86);
+
+                let pendulum_dragon_filter = CardSearchFilter {
+                    card_type_mask: CardType::PENDULUM,
+                    race_mask: Race::DRAGON,
+                    ..Default::default()
+                };
+                let (pendulum_dragon_count, _) =
+                    full_index.filter_cards("", &pendulum_dragon_filter, 200);
+                assert_eq!(pendulum_dragon_count, 48);
+
+                let arch_xyz_dragon_filter = CardSearchFilter {
+                    archetype: Some("Xyz Dragon".to_string()),
+                    ..Default::default()
+                };
+                let (arch_xyz_dragon_count, _) =
+                    full_index.filter_cards("", &arch_xyz_dragon_filter, 50);
+                assert_eq!(arch_xyz_dragon_count, 6);
+
+                for &(race, label) in Race::ALL_RACES {
+                    let f = CardSearchFilter {
+                        race_mask: race,
+                        ..Default::default()
+                    };
+                    let (cnt, _) = full_index.filter_cards("", &f, 10);
+                    assert!(
+                        cnt > 0,
+                        "Race filter '{}' ({:?}) must match at least 1 card in 14k corpus",
+                        label,
+                        race
+                    );
+                }
+
+                for &(attr, label) in Attribute::ALL_ATTRIBUTES {
+                    let f = CardSearchFilter {
+                        attribute_mask: attr,
+                        ..Default::default()
+                    };
+                    let (cnt, _) = full_index.filter_cards("", &f, 10);
+                    assert!(
+                        cnt > 0,
+                        "Attribute filter '{}' ({:?}) must match at least 1 card in 14k corpus",
+                        label,
+                        attr
                     );
                 }
             }
@@ -1970,8 +2123,8 @@ mod tests {
                 (18239909, "non-Tuner Pendulum Monsters"),
                 (27381364, "Level/Rank/Link 2 Monsters"),
                 (72329844, "Level/Rank/Link 2 Monsters"),
-                (41739381, "non-Link Machine 1000 or less ATK Monsters"),
-                (3149401, "2500 ATK 2500 DEF Monsters"),
+                (41739381, "non-Link Machine Monsters with 1000 or less ATK"),
+                (3149401, "Monsters with 2500 ATK and 2500 DEF"),
             ] {
                 if let Some(c) = full_index.get_card(cid) {
                     let doc = compile_card(c, Some(full_index));
@@ -2268,6 +2421,1207 @@ mod tests {
                         }
                     }
                 }
+            }
+
+            // Round 4 Defect 1: Normal/Continuous Spell/Trap, Ritual/Pendulum/Normal/Fusion/Synchro/Xyz/Link Monster, and Tuner groups
+            if let Some(thrust) = full_index.get_card(35269904) {
+                let doc = compile_card(thrust, Some(full_index));
+                assert!(
+                    doc.all_entities().iter().any(|ann| matches!(
+                        &ann.entity,
+                        ygo_psct_core::types::EntitySpan::Requirement { label, .. }
+                            if label == "Normal Spell/Trap"
+                    )),
+                    "Triple Tactics Thrust must highlight '1 Normal Spell/Trap' as EntitySpan::Requirement"
+                );
+                let reqs = build_resolved_requirements(thrust, &doc, full_index);
+                let drawer = expand_requirements_for_drawer(thrust.id, &reqs, None, full_index);
+                let grp = drawer
+                    .iter()
+                    .find(|g| format_friendly_group_title(&g.label) == "Normal Spells/Traps")
+                    .expect("Triple Tactics Thrust Normal Spells/Traps group");
+                assert!(!grp.cards.is_empty());
+                assert!(
+                    !grp.cards.iter().any(|m| m.id == 35269904),
+                    "Triple Tactics Thrust must exclude itself"
+                );
+            }
+            for (cid, expected_title) in [
+                (23401839u32, "Ritual Monsters"), // Senju of the Thousand Hands
+                (18988396, "Ritual Monsters"),    // Miracle Raven
+                (37458564, "Ritual Monsters"),    // Cyberse Contract Witch
+                (44376395, "Ritual Monsters"),    // ASHLAN U1000
+                (95492061, "Ritual Monsters"),    // Manju of the Ten Thousand Hands
+                (95492061, "Ritual Spells"),      // Manju of the Ten Thousand Hands
+                (13048472, "Ritual Spells"),      // Pre-Preparation of Rites
+                (13048472, "Ritual Monsters"),    // Pre-Preparation of Rites
+                (24094258, "Pendulum Monsters"),  // Heavymetalfoes Electrumite
+                (22125101, "Pendulum Monsters"),  // Beyond the Pendulum
+                (31222701, "Pendulum Monsters"),  // Wavering Eyes
+                (58092907, "Pendulum Monsters"),  // Performapal Celestial Magician
+                (45221020, "Normal Monsters"),    // Treasure Panda
+                (84824728, "Normal Monsters"),    // Treasure Panther
+                (46052429, "Normal Monsters"),    // Advanced Ritual Art
+                (69015963, "Fusion Monsters"),    // Cyber-Stein
+                (821049, "Tuners"),               // Visas Amritara
+                (821049, "LIGHT Monsters"),       // Visas Amritara
+            ] {
+                if let Some(c) = full_index.get_card(cid) {
+                    let doc = compile_card(c, Some(full_index));
+                    let reqs = build_resolved_requirements(c, &doc, full_index);
+                    let drawer = expand_requirements_for_drawer(c.id, &reqs, None, full_index);
+                    let titles: Vec<String> = drawer
+                        .iter()
+                        .map(|g| format_friendly_group_title(&g.label))
+                        .collect();
+                    assert!(
+                        titles.contains(&expected_title.to_string()),
+                        "Card {} ({}) missing '{}', got {titles:?}",
+                        c.id,
+                        c.name,
+                        expected_title
+                    );
+                }
+            }
+            if let Some(timaeus) = full_index.get_card(1784686) {
+                let doc = compile_card(timaeus, Some(full_index));
+                let reqs = build_resolved_requirements(timaeus, &doc, full_index);
+                let drawer = expand_requirements_for_drawer(timaeus.id, &reqs, None, full_index);
+                let titles: Vec<String> = drawer
+                    .iter()
+                    .map(|g| format_friendly_group_title(&g.label))
+                    .collect();
+                assert_eq!(
+                    titles,
+                    vec!["\"Dark Magician\" Monsters"],
+                    "The Eye of Timaeus must not emit unscoped 'Fusion Monsters', got {titles:?}"
+                );
+            }
+
+            // Round 4 Defect 2: No unscoped EntitySpan::Requirement leak on `<NP> that mentions "X"` or `cannot activate non-<Attr> monster effects`
+            for (cid, forbidden_title) in [
+                (2333466u32, "Level 7 or lower Monsters"), // Gandora-G
+                (6089145, "Monsters"),                     // Clear Wall
+                (22819092, "Level 7 or lower Monsters"),   // Fish Sonar
+                (27623932, "Equip Spells"),                // Thunder Discharge
+                (30680659, "Field Spells"),                // Water Enchantress of the Temple
+                (32270212, "Level 4 or lower Monsters"),   // Ties That Bind
+                (39568067, "Equip Spells"),                // Fateful Adventure
+                (64018647, "Equip Spells"),                // Breath of Resurrection
+                (64230128, "Field Spells"),                // Zaralaam the Dark Palace
+                (91228233, "Field Spells"),                // Forest of Lost Flowers
+                (98684220, "Continuous Traps"),            // Black Chaos
+                (15746348, "non-WATER Monsters"),          // Eria the Water Channeler
+                (9238125, "non-EARTH Monsters"),           // Vernusylph of the Thawing Mountains
+                (5908650, "non-LIGHT Monsters"),           // Shopina the Melodious Maestra
+            ] {
+                if let Some(c) = full_index.get_card(cid) {
+                    let doc = compile_card(c, Some(full_index));
+                    let reqs = build_resolved_requirements(c, &doc, full_index);
+                    let drawer = expand_requirements_for_drawer(c.id, &reqs, None, full_index);
+                    let titles: Vec<String> = drawer
+                        .iter()
+                        .map(|g| format_friendly_group_title(&g.label))
+                        .collect();
+                    assert!(
+                        !titles.contains(&forbidden_title.to_string()),
+                        "Card {} ({}) leaked forbidden unscoped group '{}', got {titles:?}",
+                        c.id,
+                        c.name,
+                        forbidden_title
+                    );
+                }
+            }
+
+            // Round 4 Defect 3: Post-head stat titles (`with ... ATK and/or ... DEF`) and bulleted headless monster chains
+            for (cid, expected_title) in [
+                (
+                    48800175u32,
+                    "Dragon Monsters with 3000 or more ATK and 2500 or less DEF",
+                ), // The Melody of Awakening Dragon
+                (26202165, "Monsters with 1500 or less ATK"), // Sangan
+                (77406972, "Level 7 DARK Dragon Monsters"),   // Giltia the D. Knight - Soul Spear
+                (77406972, "Level 6 DARK Machine Monsters"),
+                (77406972, "Level 5 WATER Warrior Monsters"),
+            ] {
+                if let Some(c) = full_index.get_card(cid) {
+                    let doc = compile_card(c, Some(full_index));
+                    let reqs = build_resolved_requirements(c, &doc, full_index);
+                    let drawer = expand_requirements_for_drawer(c.id, &reqs, None, full_index);
+                    let titles: Vec<String> = drawer
+                        .iter()
+                        .map(|g| format_friendly_group_title(&g.label))
+                        .collect();
+                    assert!(
+                        titles.contains(&expected_title.to_string()),
+                        "Card {} ({}) missing '{}', got {titles:?}",
+                        c.id,
+                        c.name,
+                        expected_title
+                    );
+                }
+            }
+
+            // Round 4 Defect 4: Mutually exclusive monster frame OR-matching vs additive modifier AND-matching in CardSearchFilter
+            let fusion_or_synchro = ygo_psct_core::query::CardSearchFilter {
+                card_type_mask: ygo_psct_core::types::CardType::FUSION
+                    | ygo_psct_core::types::CardType::SYNCHRO,
+                ..Default::default()
+            };
+            let fs_matches: Vec<_> = full_index
+                .cards()
+                .iter()
+                .filter(|c| fusion_or_synchro.matches_card(c, full_index))
+                .collect();
+            assert!(
+                fs_matches
+                    .iter()
+                    .any(|c| c.card_type.contains(ygo_psct_core::types::CardType::FUSION))
+                    && fs_matches.iter().any(|c| c
+                        .card_type
+                        .contains(ygo_psct_core::types::CardType::SYNCHRO)),
+                "Fusion + Synchro filter must match both Fusion and Synchro monsters"
+            );
+
+            let xyz_or_link = ygo_psct_core::query::CardSearchFilter {
+                card_type_mask: ygo_psct_core::types::CardType::XYZ
+                    | ygo_psct_core::types::CardType::LINK,
+                ..Default::default()
+            };
+            let xl_matches: Vec<_> = full_index
+                .cards()
+                .iter()
+                .filter(|c| xyz_or_link.matches_card(c, full_index))
+                .collect();
+            assert!(
+                xl_matches
+                    .iter()
+                    .any(|c| c.card_type.contains(ygo_psct_core::types::CardType::XYZ))
+                    && xl_matches
+                        .iter()
+                        .any(|c| c.card_type.contains(ygo_psct_core::types::CardType::LINK)),
+                "Xyz + Link filter must match both Xyz and Link monsters"
+            );
+
+            let normal_or_effect = ygo_psct_core::query::CardSearchFilter {
+                card_type_mask: ygo_psct_core::types::CardType::NORMAL
+                    | ygo_psct_core::types::CardType::EFFECT,
+                ..Default::default()
+            };
+            let ne_matches: Vec<_> = full_index
+                .cards()
+                .iter()
+                .filter(|c| normal_or_effect.matches_card(c, full_index))
+                .collect();
+            assert!(
+                ne_matches
+                    .iter()
+                    .any(|c| c.card_type.contains(ygo_psct_core::types::CardType::NORMAL))
+                    && ne_matches
+                        .iter()
+                        .any(|c| c.card_type.contains(ygo_psct_core::types::CardType::EFFECT)),
+                "Normal + Effect filter must match both Normal and Effect monsters"
+            );
+
+            let synchro_tuner = ygo_psct_core::query::CardSearchFilter {
+                card_type_mask: ygo_psct_core::types::CardType::SYNCHRO
+                    | ygo_psct_core::types::CardType::TUNER,
+                ..Default::default()
+            };
+            let st_matches: Vec<_> = full_index
+                .cards()
+                .iter()
+                .filter(|c| synchro_tuner.matches_card(c, full_index))
+                .collect();
+            assert!(!st_matches.is_empty());
+            assert!(
+                st_matches.iter().all(|c| c.card_type.contains(
+                    ygo_psct_core::types::CardType::SYNCHRO | ygo_psct_core::types::CardType::TUNER
+                )),
+                "Synchro + Tuner filter must require both SYNCHRO and TUNER"
+            );
+
+            // Round 5 Defect 1 & 2: Passive `cannot be ... except for/with/by/unless` and `that cannot` relative clauses,
+            // plus `&` stat connectors and `, with <stat>` post-head stat clauses
+            for (cid, expected_title) in [
+                (1003028u32, "Warrior Monsters"),                   // Doggy Diver
+                (66853752, "WATER Synchro Monsters"),               // Fishborg Launcher
+                (35058857, "DARK Synchro Monsters"),                // Magical King Moonstar
+                (28151978, "WIND Dragon/Machine Synchro Monsters"), // Speedroid Dominobutterfly
+                (44682448, "DARK Monsters"),                        // Garbage Lord
+                (57985393, "Level 8 or lower Monsters"),            // Broomy
+                (67136033, "FIRE Warrior Monsters"),                // Coach Captain Bearman
+                (2815176, "Fiend Monsters"), // Zebufera, Vaalmonican Hallow Heathen
+                (1662004, "Beast-Warrior Monsters"), // Brotherhood of the Fire Fist - Spirit
+                (10736540, "Warrior Monsters"), // Lady of the Lake
+                (14212201, "DARK Monsters"), // Shadow Vampire
+                (14761450, "WATER Monsters"), // Penguin Squire
+                (14943837, "Dragon Monsters"), // Debris Dragon
+                (73906480, "Beast/Beast-Warrior/Winged Beast Monsters"), // Bujincarnation
+                (33609262, "Monsters with 2400 ATK and 1000 DEF"), // Tenacity of the Monarchs
+                (9283801, "Monsters with 2400 or more ATK and 1000 DEF"), // The Monarchs Revolt
+            ] {
+                if let Some(c) = full_index.get_card(cid) {
+                    let doc = compile_card(c, Some(full_index));
+                    let reqs = build_resolved_requirements(c, &doc, full_index);
+                    let drawer = expand_requirements_for_drawer(c.id, &reqs, None, full_index);
+                    let titles: Vec<String> = drawer
+                        .iter()
+                        .map(|g| format_friendly_group_title(&g.label))
+                        .collect();
+                    assert!(
+                        titles.contains(&expected_title.to_string()),
+                        "Card {} ({}) missing '{}', got {titles:?}",
+                        c.id,
+                        c.name,
+                        expected_title
+                    );
+                }
+            }
+            if let Some(mozarta) = full_index.get_card(3395226) {
+                let doc = compile_card(mozarta, Some(full_index));
+                let reqs = build_resolved_requirements(mozarta, &doc, full_index);
+                let drawer = expand_requirements_for_drawer(mozarta.id, &reqs, None, full_index);
+                let titles: Vec<String> = drawer
+                    .iter()
+                    .map(|g| format_friendly_group_title(&g.label))
+                    .collect();
+                assert_eq!(
+                    titles,
+                    vec!["LIGHT Fairy Monsters"],
+                    "Mozarta must only emit 'LIGHT Fairy Monsters' and suppress turn-lock 'LIGHT Monsters', got {titles:?}"
+                );
+            }
+
+            // Round 6 Defect 1: Spirit + Gemini OR-group, multi-select Spell/Trap subtypes,
+            // Xyz + Quick-Play Spell cross-category union, and sanitize_for_category
+            {
+                let mut spirit_gemini = CardSearchFilter::default();
+                spirit_gemini.toggle_card_type(ygo_psct_core::types::CardType::SPIRIT);
+                spirit_gemini.toggle_card_type(ygo_psct_core::types::CardType::GEMINI);
+                let (sg_count, sg_cards) = full_index.filter_cards("", &spirit_gemini, 200);
+                assert!(
+                    sg_count >= 80,
+                    "Spirit + Gemini should union both ability types, got {sg_count}"
+                );
+                assert!(sg_cards
+                    .iter()
+                    .any(|c| c.card_type.contains(ygo_psct_core::types::CardType::SPIRIT)));
+                assert!(sg_cards
+                    .iter()
+                    .any(|c| c.card_type.contains(ygo_psct_core::types::CardType::GEMINI)));
+
+                let mut multi_st = CardSearchFilter::default();
+                multi_st.toggle_sub_category(ygo_psct_core::query::CardCategoryFilter::NormalSpell);
+                multi_st
+                    .toggle_sub_category(ygo_psct_core::query::CardCategoryFilter::QuickPlaySpell);
+                assert_eq!(multi_st.active_facet_count(), 2);
+                let (st_count, _) = full_index.filter_cards("", &multi_st, 2000);
+                assert!(
+                    st_count > 1500,
+                    "Normal Spell + Quick-Play Spell should union both subtypes, got {st_count}"
+                );
+
+                let mut xyz_and_qp = CardSearchFilter::default();
+                xyz_and_qp.toggle_card_type(ygo_psct_core::types::CardType::XYZ);
+                xyz_and_qp
+                    .toggle_sub_category(ygo_psct_core::query::CardCategoryFilter::QuickPlaySpell);
+                let (xq_count, _) = full_index.filter_cards("", &xyz_and_qp, 2000);
+                assert!(
+                    xq_count > 1000,
+                    "Xyz + Quick-Play Spell in All category should union both, got {xq_count}"
+                );
+
+                xyz_and_qp.sanitize_for_category(CorpusCategoryFilter::Spell);
+                assert!(xyz_and_qp.card_type_mask.is_empty());
+            }
+
+            // Round 6 Defect 3: Self-treatment (`as a Normal Monster`, `treated as a Tuner`),
+            // anaphoric `that/the/another <SubType> Monster`, and `you can only Special Summon` turn-locks
+            for cid in [
+                1154611u32, 2376209, 9336190, 2372506, 3918345, 15767889, 16146511, 16984449,
+                17871506, 18993198, 30079770,
+            ] {
+                if let Some(c) = full_index.get_card(cid) {
+                    let doc = compile_card(c, Some(full_index));
+                    let reqs = build_resolved_requirements(c, &doc, full_index);
+                    let titles: Vec<String> = reqs
+                        .iter()
+                        .map(|g| format_friendly_group_title(&g.label))
+                        .collect();
+                    assert!(
+                        !titles.contains(&"Normal Monsters".to_string()),
+                        "Card {} ({}) must not fabricate 'Normal Monsters', got {titles:?}",
+                        c.id,
+                        c.name
+                    );
+                }
+            }
+            for cid in [
+                4398189u32, 5614808, 8316661, 8736823, 12975671, 3891471, 7721912, 60306277,
+            ] {
+                if let Some(c) = full_index.get_card(cid) {
+                    let doc = compile_card(c, Some(full_index));
+                    let reqs = build_resolved_requirements(c, &doc, full_index);
+                    let titles: Vec<String> = reqs
+                        .iter()
+                        .map(|g| format_friendly_group_title(&g.label))
+                        .collect();
+                    assert!(
+                        !titles.contains(&"Tuners".to_string()),
+                        "Card {} ({}) must not fabricate 'Tuners', got {titles:?}",
+                        c.id,
+                        c.name
+                    );
+                }
+            }
+            for (cid, forbidden_title) in [
+                (39114494u32, "Ritual Monsters"),
+                (51296484, "Ritual Monsters"),
+                (1686814, "Synchro Monsters"),
+                (8736823, "Level/Rank 3 or higher Monsters"),
+                (12571621, "Level/Rank 3 or higher Monsters"),
+                (20799347, "Level/Rank 3 or higher Monsters"),
+                (49088914, "Level/Rank 3 or higher Monsters"),
+                (49966326, "Level/Rank 3 or higher Monsters"),
+            ] {
+                if let Some(c) = full_index.get_card(cid) {
+                    let doc = compile_card(c, Some(full_index));
+                    let reqs = build_resolved_requirements(c, &doc, full_index);
+                    let titles: Vec<String> = reqs
+                        .iter()
+                        .map(|g| format_friendly_group_title(&g.label))
+                        .collect();
+                    assert!(
+                        !titles.contains(&forbidden_title.to_string()),
+                        "Card {} ({}) must not emit '{}', got {titles:?}",
+                        c.id,
+                        c.name,
+                        forbidden_title
+                    );
+                }
+            }
+
+            // Round 6 Defect 4 & 5: Normal/Continuous Spell/Trap archetypes, Rank/Link N,
+            // post-head parenthesized Race/Attribute, appositive parenthesized NPs,
+            // battle-position/summon-state adjectives, post-zone `or` stats, and `? ATK`
+            for (cid, expected_title) in [
+                (3048768u32, "\"Vaalmonica\" Normal Spells/Traps"),
+                (30432463, "\"Vaalmonica\" Normal Spells/Traps"),
+                (32731036, "\"Branded\" Continuous Spells/Traps"),
+                (32756828, "\"Branded\" Continuous Spells/Traps"),
+                (25801745, "\"Voiceless Voice\" Continuous Spells/Traps"),
+                (25801745, "LIGHT Warrior/Dragon Ritual Monsters"),
+                (8653757, "\"Photon\" Continuous Spells/Traps"),
+                (8653757, "\"Galaxy\" Continuous Spells/Traps"),
+                (20715411, "\"Dark Contract\" Continuous Spells/Traps"),
+                (59138498, "\"Sacred Beast\" Continuous Spells/Traps"),
+                (10966439, "\"Yummy\" Spells/Traps"),
+                (10966439, "\"Yummy\" Continuous Spells/Traps"),
+                (2311090, "Rank/Link 2 Monsters"),
+                (10774240, "Warrior/Dragon Ritual Monsters"),
+                (39114494, "LIGHT Warrior/Dragon Ritual Monsters"),
+                (51296484, "LIGHT Warrior/Dragon Ritual Monsters"),
+                (86310763, "LIGHT Warrior/Dragon Ritual Monsters"),
+                (88284599, "LIGHT Warrior/Dragon Ritual Monsters"),
+                (92221402, "Level 5 or higher LIGHT/DARK Pyro/Aqua Monsters"),
+                (53087962, "Level 8 or higher Tuners"),
+                (53087962, "non-Tuner Synchro Monsters"),
+                (80086070, "Level 8 or higher Tuners"),
+                (80086070, "non-Tuner Synchro Monsters"),
+                (11047543, "Psychic Tuners"),
+                (11047543, "Psychic non-Tuners"),
+                (5795980, "Level 5 or higher Monsters"),
+                (88197162, "Level 4 Monsters"),
+                (5972394, "Level 2 or lower Monsters"),
+                (32003338, "Level 4 or lower Monsters"),
+                (32207100, "Level 2 or lower Monsters"),
+                (52158283, "Level 3 or higher Monsters"),
+                (62006866, "Level 4 or lower Monsters"),
+                (9763474, "Monsters with 2000 or less ATK"),
+                (55557574, "Level 10 non-DARK Monsters with ? ATK"),
+            ] {
+                if let Some(c) = full_index.get_card(cid) {
+                    let doc = compile_card(c, Some(full_index));
+                    let reqs = build_resolved_requirements(c, &doc, full_index);
+                    let drawer = expand_requirements_for_drawer(c.id, &reqs, None, full_index);
+                    let titles: Vec<String> = drawer
+                        .iter()
+                        .map(|g| format_friendly_group_title(&g.label))
+                        .collect();
+                    assert!(
+                        titles.contains(&expected_title.to_string()),
+                        "Card {} ({}) missing '{}', got {titles:?}",
+                        c.id,
+                        c.name,
+                        expected_title
+                    );
+                }
+            }
+            for cid in [
+                10804018u32,
+                23151193,
+                34873741,
+                37337327,
+                38798785,
+                43321985,
+                44857722,
+                48228390,
+                61480937,
+                82616239,
+                95448372,
+                98888032,
+            ] {
+                if let Some(c) = full_index.get_card(cid) {
+                    let doc = compile_card(c, Some(full_index));
+                    let reqs = build_resolved_requirements(c, &doc, full_index);
+                    let titles: Vec<String> = reqs
+                        .iter()
+                        .map(|g| format_friendly_group_title(&g.label))
+                        .collect();
+                    assert!(
+                        titles.iter().any(|t| t.contains('/')),
+                        "Card {} ({}) with parenthesized Race/Attribute must emit slash-joined Race/Attribute title, got {titles:?}",
+                        c.id,
+                        c.name
+                    );
+                }
+            }
+            if let Some(ts) = full_index.get_card(55557574) {
+                let doc = compile_card(ts, Some(full_index));
+                let reqs = build_resolved_requirements(ts, &doc, full_index);
+                let q_group = reqs
+                    .iter()
+                    .find(|g| {
+                        format_friendly_group_title(&g.label)
+                            == "Level 10 non-DARK Monsters with ? ATK"
+                    })
+                    .expect("Thunderspeed Summon must have ? ATK group");
+                assert_eq!(
+                    q_group.cards.len(),
+                    12,
+                    "Thunderspeed Summon ? ATK group should match 12 cards"
+                );
+                assert!(q_group.cards.iter().all(|c| c.atk == -2));
+            }
+
+            // Round 7 Defect 1: In CorpusCategoryFilter::All, CardType::NORMAL matches only Normal Monsters (722 cards, 0 Spells/Traps),
+            // and CardType::NORMAL | CardType::EFFECT matches only Normal or Effect Monsters (0 Spells/Traps)
+            {
+                let normal_monster_filter = CardSearchFilter {
+                    category: CorpusCategoryFilter::All,
+                    card_type_mask: ygo_psct_core::types::CardType::NORMAL,
+                    ..Default::default()
+                };
+                let (normal_count, normal_cards) =
+                    full_index.filter_cards("", &normal_monster_filter, 5000);
+                assert_eq!(
+                    normal_count, 722,
+                    "CardType::NORMAL in All category must match only the 722 Normal Monsters"
+                );
+                assert!(
+                    normal_cards.iter().all(|c| c.card_type.is_monster()
+                        && c.card_type.contains(ygo_psct_core::types::CardType::NORMAL)),
+                    "CardType::NORMAL in All category must not match any Spell or Trap cards"
+                );
+
+                let normal_or_effect_filter = CardSearchFilter {
+                    category: CorpusCategoryFilter::All,
+                    card_type_mask: ygo_psct_core::types::CardType::NORMAL
+                        | ygo_psct_core::types::CardType::EFFECT,
+                    ..Default::default()
+                };
+                let (ne_count, ne_cards) =
+                    full_index.filter_cards("", &normal_or_effect_filter, 15000);
+                assert!(ne_count > 9000);
+                assert!(
+                    ne_cards.iter().all(|c| c.card_type.is_monster()
+                        && !c.card_type.is_spell()
+                        && !c.card_type.is_trap()),
+                    "CardType::NORMAL | CardType::EFFECT in All category must match zero Spells/Traps"
+                );
+            }
+
+            // Round 7 Defect 2: Passive `This card can only be Special Summoned by ...` and protective `cannot target <NP>`
+            for (cid, expected_title) in [
+                (218704u32, "WATER Monsters"),        // Fenrir
+                (38837163, "Beast-Warrior Monsters"), // Akz, the Pumer
+                (73001017, "WIND Monsters"),          // Silpheed
+                (77527210, "LIGHT Monsters"),         // Soul of Purity and Light
+                (79080761, "EARTH Monsters"),         // Gigastone Omega
+                (95291684, "Tuners"),                 // D.D. Unicorn Knight
+                (96914272, "Beast Monsters"),         // Egotistical Ape
+                (1344018, "Spellcaster Monsters"),    // Time Pendulumgraph
+                (2460565, "Warrior Monsters"),        // Marauding Captain
+                (2986553, "Plant Monsters"),          // Twilight Rose Knight
+                (675319, "Beast-Warrior Monsters"),   // Zodiac Sign
+                (4167084, "Fairy Monsters"),          // The First Darklord
+            ] {
+                if let Some(c) = full_index.get_card(cid) {
+                    let doc = compile_card(c, Some(full_index));
+                    let reqs = build_resolved_requirements(c, &doc, full_index);
+                    let drawer = expand_requirements_for_drawer(c.id, &reqs, None, full_index);
+                    let titles: Vec<String> = drawer
+                        .iter()
+                        .map(|g| format_friendly_group_title(&g.label))
+                        .collect();
+                    assert!(
+                        titles.contains(&expected_title.to_string()),
+                        "Card {} ({}) missing '{}', got {titles:?}",
+                        c.id,
+                        c.name,
+                        expected_title
+                    );
+                }
+            }
+
+            // Round 7 Defect 3: Conjoined Pendulum archetypes (`"Supreme King Dragon" or "Supreme King Gate" Pendulum Monster`, etc.)
+            for (cid, expected_title, forbidden_title) in [
+                (
+                    82190203u32,
+                    "\"Supreme King Dragon\" Pendulum Monsters",
+                    Some("\"Supreme King Dragon\" Monsters"),
+                ),
+                (
+                    82190203,
+                    "\"Supreme King Gate\" Pendulum Monsters",
+                    Some("\"Supreme King Gate\" Monsters"),
+                ),
+                (
+                    14920218,
+                    "\"Magician\" Pendulum Monsters",
+                    Some("\"Magician\" Monsters"),
+                ),
+                (48654267, "\"Supreme King Dragon\" Pendulum Monsters", None),
+                (
+                    73511233,
+                    "\"Performapal\" Pendulum Monsters",
+                    Some("\"Performapal\" Monsters"),
+                ),
+                (
+                    73511233,
+                    "\"Odd-Eyes\" Pendulum Monsters",
+                    Some("\"Odd-Eyes\" Monsters"),
+                ),
+                (
+                    73511233,
+                    "\"Magician\" Pendulum Monsters",
+                    Some("\"Magician\" Monsters"),
+                ),
+            ] {
+                if let Some(c) = full_index.get_card(cid) {
+                    let doc = compile_card(c, Some(full_index));
+                    let reqs = build_resolved_requirements(c, &doc, full_index);
+                    let drawer = expand_requirements_for_drawer(c.id, &reqs, None, full_index);
+                    let titles: Vec<String> = drawer
+                        .iter()
+                        .map(|g| format_friendly_group_title(&g.label))
+                        .collect();
+                    assert!(
+                        titles.contains(&expected_title.to_string()),
+                        "Card {} ({}) missing '{}', got {titles:?}",
+                        c.id,
+                        c.name,
+                        expected_title
+                    );
+                    if let Some(forbidden) = forbidden_title {
+                        assert!(
+                            !titles.contains(&forbidden.to_string()),
+                            "Card {} ({}) must not mislabel Pendulum Monster archetype as '{}', got {titles:?}",
+                            c.id,
+                            c.name,
+                            forbidden
+                        );
+                    }
+                }
+            }
+
+            // Round 7 Defect 4: Unmodified `(1 Tuner and 1 non-Tuner)` appositive parens must not fabricate `"Tuners"`,
+            // and `with <stat>` after `(1 Tuner and 1 non-Tuner)` must be captured on Birth of the Prominence Flame (`5439384`)
+            for cid in [5439384u32, 69973414, 1686814, 27693363, 62714453, 90884403] {
+                if let Some(c) = full_index.get_card(cid) {
+                    let doc = compile_card(c, Some(full_index));
+                    let reqs = build_resolved_requirements(c, &doc, full_index);
+                    let drawer = expand_requirements_for_drawer(c.id, &reqs, None, full_index);
+                    let titles: Vec<String> = drawer
+                        .iter()
+                        .map(|g| format_friendly_group_title(&g.label))
+                        .collect();
+                    assert!(
+                        !titles.contains(&"Tuners".to_string()),
+                        "Card {} ({}) must not fabricate unscoped 'Tuners' from bare (1 Tuner and 1 non-Tuner), got {titles:?}",
+                        c.id,
+                        c.name
+                    );
+                }
+            }
+            if let Some(bopf) = full_index.get_card(5439384) {
+                let doc = compile_card(bopf, Some(full_index));
+                let reqs = build_resolved_requirements(bopf, &doc, full_index);
+                let drawer = expand_requirements_for_drawer(bopf.id, &reqs, None, full_index);
+                let titles: Vec<String> = drawer
+                    .iter()
+                    .map(|g| format_friendly_group_title(&g.label))
+                    .collect();
+                assert!(
+                    titles.contains(&"FIRE Monsters with 200 DEF".to_string()),
+                    "Birth of the Prominence Flame must emit 'FIRE Monsters with 200 DEF', got {titles:?}"
+                );
+            }
+
+            // Round 8 Defect 1 (Area 4): Spell/Trap-only requirement section filtering with CardType::NORMAL / CardType::RITUAL
+            if let Some(tenacity) = full_index.get_card(33609262) {
+                let doc = compile_card(tenacity, Some(full_index));
+                let reqs = build_resolved_requirements(tenacity, &doc, full_index);
+                let drawer = expand_requirements_for_drawer(tenacity.id, &reqs, None, full_index);
+                let st_group = drawer
+                    .iter()
+                    .find(|g| format_friendly_group_title(&g.label) == "\"Monarch\" Spells/Traps")
+                    .expect("Tenacity of the Monarchs \"Monarch\" Spells/Traps group");
+                let mut normal_st_filter = CardSearchFilter::default();
+                normal_st_filter.toggle_card_type(ygo_psct_core::types::CardType::NORMAL);
+                let normal_monarchs =
+                    crate::components::requirement_drawer::filter_similar_cards_with_facets(
+                        &st_group.cards,
+                        "",
+                        &normal_st_filter,
+                        Some(full_index),
+                    );
+                assert!(
+                    !normal_monarchs.is_empty(),
+                    "Toggling CardType::NORMAL on 'Monarch Spells/Traps' must match Normal Spells/Traps instead of returning 0 cards"
+                );
+            }
+
+            // Round 8 Defect 2 (Area 2a & Area 3b): Unquoted `non-<SubType> Monster` and `non-<Attribute>` / `non-<Race>` monsters
+            for (cid, expected_title) in [
+                (21834870u32, "non-Effect Monsters"), // Fists of the Unrivaled Tenyi
+                (39730727, "non-Effect Monsters"),    // Flawless Perfection of the Tenyi
+                (16165939, "non-Effect Monsters"),    // Supernatural Danger Zone
+                (51132012, "non-Effect Monsters"),    // Grand Knight of the Red Lotus
+                (30765615, "non-Effect Monsters"),    // Ringowurm
+                (38745520, "non-Effect Monsters"),    // Dracoback
+                (23656668, "non-Link Monsters"),      // Gravity Controller
+                (65741786, "non-Link Monsters"),      // I:P Masquerena
+                (98225108, "non-Normal Monsters"),    // Leotaur
+                (581014, "non-Effect Monsters"),      // Daigusto Emeral
+                (85679527, "non-Effect Monsters"),    // Cosmo Brain
+                (31897444, "non-Effect Monsters"),    // Defender of the Labyrinth
+                (98159737, "non-Effect Monsters"),    // Tenyi Spirit - Adhara
+                (87052196, "non-Effect Monsters"),    // Tenyi Spirit - Ashuna
+                (23431858, "non-Effect Monsters"),    // Tenyi Spirit - Vishuda
+                (78917791, "non-Effect Monsters"),    // Shaman of the Tenyi
+                (1041278, "non-Fusion Monsters"),     // Branded Expulsion
+                (81997228, "non-Fusion Monsters"),    // Prank-Kids Battle Butler
+                (75153328, "non-Link Monsters"),      // Packet Swap
+                (31822037, "non-Link Monsters"),      // Purification Power Patron
+                (32986898, "non-Link Monsters"),      // Steel Star Regulator
+                (52128900, "non-Synchro Monsters"),   // Synchro Gift
+                (26593852, "non-DARK Monsters"),      // Ally of Justice Catastor
+                (59235795, "non-WIND Monsters"),      // Destruction Cyclone
+                (13846680, "non-FIRE Monsters"),      // Firestorm Prominence
+                (38179121, "non-Dinosaur Monsters"),  // Double Evolution Pill
+                (88724332, "non-Wyrm Monsters"),      // Night Dragolich
+                (23931679, "non-WATER Monsters"),     // Ocean Dragon Lord - Kairyu-Shin
+                (96433300, "non-Reptile Monsters"),   // Ogdoadic Hollow
+                (96162588, "non-Plant Monsters"),     // Rikka Flurries
+                (86442081, "non-WATER Monsters"),     // Silent Abyss
+                (3897065, "non-Machine Monsters"),    // Super Vehicroid - Stealth Union
+            ] {
+                if let Some(c) = full_index.get_card(cid) {
+                    let doc = compile_card(c, Some(full_index));
+                    let reqs = build_resolved_requirements(c, &doc, full_index);
+                    let drawer = expand_requirements_for_drawer(c.id, &reqs, None, full_index);
+                    let titles: Vec<String> = drawer
+                        .iter()
+                        .map(|g| format_friendly_group_title(&g.label))
+                        .collect();
+                    assert!(
+                        titles.contains(&expected_title.to_string()),
+                        "Card {} ({}) [desc: {}] missing '{}', got {titles:?}",
+                        c.id,
+                        c.name,
+                        c.desc,
+                        expected_title
+                    );
+                }
+            }
+
+            // Round 8 Defect 3 (Area 3): Replacement effect quotes (`77297908`), self-clone search/summon (`9411399`, `55705473`, etc.),
+            // and dual-alias / multi-card Specifically Named Cards click deduplication
+            if let Some(theater) = full_index.get_card(77297908) {
+                let doc = compile_card(theater, Some(full_index));
+                assert!(
+                    !doc.all_entities().iter().any(|ann| matches!(
+                        &ann.entity,
+                        ygo_psct_core::types::EntitySpan::Archetype { name, .. }
+                            if name.starts_with("Destroy ")
+                    )),
+                    "Abyss Playhouse - Fantastic Theater must not tag replacement effect quote as EntitySpan::Archetype"
+                );
+            }
+            for cid in [
+                9411399u32, // Destiny HERO - Malicious
+                55705473,   // Baobaboon
+                72714226,   // Assault Dog
+                63142001,   // Batteryman AA
+                2656842,    // Beetrooper Scout Buggy
+                85431040,   // Evil Thorn
+                6142488,    // Fluffal Mouse
+                22587018,   // Hydrogeddon
+            ] {
+                if let Some(c) = full_index.get_card(cid) {
+                    let doc = compile_card(c, Some(full_index));
+                    let reqs = build_resolved_requirements(c, &doc, full_index);
+                    let drawer = expand_requirements_for_drawer(c.id, &reqs, None, full_index);
+                    let named = drawer
+                        .iter()
+                        .find(|g| g.label == "Specifically Named Cards")
+                        .unwrap_or_else(|| {
+                            panic!(
+                                "Self-clone card {} ({}) must have Specifically Named Cards",
+                                c.id, c.name
+                            )
+                        });
+                    assert!(
+                        named.cards.iter().any(|m| m.id == cid),
+                        "Self-clone card {} ({}) must include itself in Specifically Named Cards",
+                        c.id,
+                        c.name
+                    );
+                }
+            }
+            if let Some(dmg) = full_index.get_card(38033121) {
+                let doc = compile_card(dmg, Some(full_index));
+                let reqs = build_resolved_requirements(dmg, &doc, full_index);
+                let active_dm = crate::components::ActiveRequirementQuery {
+                    label: "Specifically Named: \"Dark Magician\"".to_string(),
+                    rule_note: String::new(),
+                    query: CardQuery::NamedCard(46986414),
+                };
+                let expanded =
+                    expand_requirements_for_drawer(dmg.id, &reqs, Some(&active_dm), full_index);
+                assert_eq!(
+                    expanded.len(),
+                    1,
+                    "Clicking 'Dark Magician' on Dark Magician Girl must match the existing Specifically Named Cards group without duplicating"
+                );
+            }
+            for dual_cid in [48048590u32, 3410461, 43698897, 13035077, 66092596] {
+                if let Some(c) = full_index.get_card(dual_cid) {
+                    let doc = compile_card(c, Some(full_index));
+                    let reqs = build_resolved_requirements(c, &doc, full_index);
+                    let base_len = reqs.len();
+                    for ann in doc.all_entities() {
+                        if ygo_psct_core::db::is_negative_or_excluded_card_reference(
+                            &doc.raw_text,
+                            ann.span,
+                        ) || ygo_psct_core::db::is_restriction_self_reference(
+                            &doc.raw_text,
+                            ann.span,
+                        ) {
+                            continue;
+                        }
+                        if let Some(active_q) = active_query_for_entity(&ann.entity) {
+                            let expanded = expand_requirements_for_drawer(
+                                c.id,
+                                &reqs,
+                                Some(&active_q),
+                                full_index,
+                            );
+                            assert_eq!(
+                                expanded.len(),
+                                base_len,
+                                "Clicking {:?} on {} ({}) must promote an existing group without synthesizing a duplicate",
+                                ann.entity,
+                                c.name,
+                                c.id
+                            );
+                        }
+                    }
+                }
+            }
+
+            // Round 8 Defect 4 (Area 2b & 2c): Nightmare-Eyes Restrict (`30138615`), Azamina Aphes (`39491690`), Angry Burger (`28306253`)
+            for (cid, expected_title) in [
+                (30138615u32, "Fiend/Illusion/Spellcaster Monsters"), // Nightmare-Eyes Restrict
+                (
+                    39491690,
+                    "Fiend/Illusion/Spellcaster Fusion or Synchro Monsters",
+                ), // Azamina Aphes
+                (28306253, "\"Hungry Burger\" with 2000 ATK"),        // Angry Burger
+            ] {
+                if let Some(c) = full_index.get_card(cid) {
+                    let doc = compile_card(c, Some(full_index));
+                    let reqs = build_resolved_requirements(c, &doc, full_index);
+                    let drawer = expand_requirements_for_drawer(c.id, &reqs, None, full_index);
+                    let titles: Vec<String> = drawer
+                        .iter()
+                        .map(|g| format_friendly_group_title(&g.label))
+                        .collect();
+                    assert!(
+                        titles.contains(&expected_title.to_string()),
+                        "Card {} ({}) missing '{}', got {titles:?}",
+                        c.id,
+                        c.name,
+                        expected_title
+                    );
+                }
+            }
+
+            // Round 8 Defect 5 (Area 1): CardSummary carries `setcode: u64` and matches setcode-backed archetypes directly
+            if let Some(summoned_skull) = full_index.get_card(70781052) {
+                let mut detached_summary = CardSummary::from(summoned_skull);
+                detached_summary.id = 999_999_999; // Prove setcode matching does not rely on `index.get_card(self.id)`
+                let archfiend_filter = CardSearchFilter {
+                    archetype: Some("Archfiend".to_string()),
+                    ..Default::default()
+                };
+                assert!(
+                    detached_summary.matches_filter(&archfiend_filter, Some(full_index)),
+                    "Summoned Skull CardSummary must match 'Archfiend' archetype via its packed setcode"
+                );
+            }
+
+            // Round 9 Defect 1: Passive OPT, turn-lock, multi-word except, negative control, self-uniqueness, and name-change self-references
+            for self_leak_cid in [
+                14198496u32, // Mystic Piper
+                52158283,    // Chronomaly Colossal Head
+                87347365,    // Revival Golem
+                1490690,     // Canopic Protector
+                6609736,     // Noh-P.U.N.K. Deer Note
+                5574510,     // Shateki
+                365213,      // Arrive in Light
+                45950291,    // Rank-Up-Magic Astral Force
+                71645242,    // Black Garden
+                7373632,     // Divine Evolution
+                12538374,    // Treeborn Frog
+                368382,      // Dinomist Brachion
+                3084730,     // Bio-Insect Armor
+                6764709,     // F.A. Dark Dragster
+                131182,      // Miracle Flipper
+                2372506,     // Chaos Magical Hats
+                14554127,    // Tiki Peace
+                47060528,    // Sakra Vendirage
+                12398280,    // Freya, Spirit of Victory
+                66436257,    // Volcanic Counter
+                69133798,    // Daidara-Bocchi
+            ] {
+                if let Some(c) = full_index.get_card(self_leak_cid) {
+                    let doc = compile_card(c, Some(full_index));
+                    let reqs = build_resolved_requirements(c, &doc, full_index);
+                    let drawer = expand_requirements_for_drawer(c.id, &reqs, None, full_index);
+                    for group in &drawer {
+                        if group.label == "Specifically Named Cards" {
+                            assert!(
+                                !group.cards.iter().any(|m| m.id == c.id),
+                                "Card {} ({}) leaked itself into Specifically Named Cards: {:?}",
+                                c.id,
+                                c.name,
+                                group.cards.iter().map(|m| &m.name).collect::<Vec<_>>()
+                            );
+                        }
+                    }
+                }
+            }
+            if let Some(arcray) = full_index.get_card(6218704) {
+                let doc = compile_card(arcray, Some(full_index));
+                for step in doc.all_visual_steps() {
+                    assert_ne!(
+                        step.subject_label, "\"Odd-Eyes Arcray Dragon\"",
+                        "Odd-Eyes Arcray Dragon OPT quote must not be extracted as an isolated step subject_label"
+                    );
+                }
+            }
+
+            // Round 10 Defects 1 & 2: Non-self references after "do not control", "control no",
+            // "name becomes", "only Special Summon ... with this effect", "cannot ... except with / unless",
+            // and "always treated as a \"Familiar-Possessed\" card"
+            assert!(
+                full_index.card_mentions(15520842, 93717133),
+                "Photon Hand (15520842) must mention Galaxy-Eyes Photon Dragon (93717133)"
+            );
+            for (cid, expected_card_name) in [
+                (15520842u32, "Galaxy-Eyes Photon Dragon"), // Photon Hand
+                (89194033, "Temple of the Kings"),          // Mystical Beast of Serket
+                (54656950, "Junk Warrior"),                 // Anchorbolt Hedgehog
+                (6172122, "Red-Eyes Black Dragon"),         // Red-Eyes Fusion
+                (7721912, "Fleur Synchron"),                // Noble Knight's Spearholder
+                (58153103, "Armed Dragon LV10"),            // Armed Dragon Thunder LV10
+                (17725109, "Blue-Eyes White Dragon"),       // Roar of the Blue-Eyed Dragons
+                (8062132, "Rise of the Snake Deity"),       // Vennominaga
+                (4162088, "Photon Generator Unit"),         // Cyber Laser Dragon
+                (9633505, "Rod of Silence - Kay'est"),      // Guardian Kay'est
+            ] {
+                if let Some(c) = full_index.get_card(cid) {
+                    let doc = compile_card(c, Some(full_index));
+                    let reqs = build_resolved_requirements(c, &doc, full_index);
+                    let named_group = reqs
+                        .iter()
+                        .find(|g| g.label == "Specifically Named Cards")
+                        .unwrap_or_else(|| {
+                            panic!(
+                                "Card {} ({}) missing Specifically Named Cards group",
+                                c.id, c.name
+                            )
+                        });
+                    assert!(
+                        named_group
+                            .cards
+                            .iter()
+                            .any(|m| m.name.eq_ignore_ascii_case(expected_card_name)),
+                        "Card {} ({}) missing '{}' in Specifically Named Cards: {:?}",
+                        c.id,
+                        c.name,
+                        expected_card_name,
+                        named_group
+                            .cards
+                            .iter()
+                            .map(|m| &m.name)
+                            .collect::<Vec<_>>()
+                    );
+                    for ann in doc.all_entities() {
+                        if let ygo_psct_core::types::EntitySpan::Card { name, .. } = &ann.entity {
+                            if name.eq_ignore_ascii_case(expected_card_name) {
+                                let is_self = name.eq_ignore_ascii_case(&c.name);
+                                assert!(
+                                    !ygo_psct_core::db::is_negative_or_excluded_card_reference(
+                                        &doc.raw_text,
+                                        ann.span
+                                    ) && !(is_self
+                                        && ygo_psct_core::db::is_restriction_self_reference(
+                                            &doc.raw_text,
+                                            ann.span
+                                        )),
+                                    "Non-self card '{}' on {} ({}) must not be suppressed as negative or restriction self-ref",
+                                    expected_card_name,
+                                    c.name,
+                                    c.id
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+            if let Some(dharc) = full_index.get_card(8264361) {
+                let doc = compile_card(dharc, Some(full_index));
+                let reqs = build_resolved_requirements(dharc, &doc, full_index);
+                let titles: Vec<String> = reqs
+                    .iter()
+                    .map(|g| format_friendly_group_title(&g.label))
+                    .collect();
+                assert!(
+                    titles.contains(&"\"Familiar-Possessed\" Cards".to_string()),
+                    "Dharc the Dark Charmer, Gloomy (8264361) must include '\"Familiar-Possessed\" Cards', got {titles:?}"
+                );
+            }
+
+            // Round 10 Defect 3: Post-nominal "Fur Hire", multi-kind/comparator level_constraints,
+            // and shared pre-quote modifiers before disjunctive unquoted branch
+            if let Some(whirlwind) = full_index.get_card(53557529) {
+                let doc = compile_card(whirlwind, Some(full_index));
+                let reqs = build_resolved_requirements(whirlwind, &doc, full_index);
+                let titles: Vec<String> = reqs
+                    .iter()
+                    .map(|g| format_friendly_group_title(&g.label))
+                    .collect();
+                assert!(
+                    titles.contains(&"Level 4 or lower \"Fur Hire\" Monsters".to_string()),
+                    "Whirlwind Fur Hire (53557529) must include 'Level 4 or lower \"Fur Hire\" Monsters', got {titles:?}"
+                );
+                assert!(
+                    !titles.contains(&"Level 4 or lower Monsters".to_string()),
+                    "Whirlwind Fur Hire (53557529) must not emit unconstrained 'Level 4 or lower Monsters', got {titles:?}"
+                );
+            }
+            if let Some(furtive) = full_index.get_card(59374259) {
+                let doc = compile_card(furtive, Some(full_index));
+                let reqs = build_resolved_requirements(furtive, &doc, full_index);
+                let titles: Vec<String> = reqs
+                    .iter()
+                    .map(|g| format_friendly_group_title(&g.label))
+                    .collect();
+                assert!(
+                    titles.contains(
+                        &"Level 8 or higher or Link-3 or higher \"Fur Hire\" Monsters".to_string()
+                    ),
+                    "Furtive Techniques Fur Hire (59374259) must include 'Level 8 or higher or Link-3 or higher \"Fur Hire\" Monsters', got {titles:?}"
+                );
+                assert!(
+                    !titles.iter().any(|t| t.contains("Level 8/3")),
+                    "Furtive Techniques Fur Hire (59374259) must not render corrupted 'Level 8/3', got {titles:?}"
+                );
+            }
+            if let Some(nanana) = full_index.get_card(98931003) {
+                let doc = compile_card(nanana, Some(full_index));
+                let reqs = build_resolved_requirements(nanana, &doc, full_index);
+                let titles: Vec<String> = reqs
+                    .iter()
+                    .map(|g| format_friendly_group_title(&g.label))
+                    .collect();
+                assert!(
+                    titles.contains(&"Level 7 or Rank 7 Monsters".to_string()),
+                    "Nanana (98931003) must include 'Level 7 or Rank 7 Monsters', got {titles:?}"
+                );
+            }
+            if let Some(selandea) = full_index.get_card(2618725) {
+                let doc = compile_card(selandea, Some(full_index));
+                let reqs = build_resolved_requirements(selandea, &doc, full_index);
+                let gmx_or_dino = reqs
+                    .iter()
+                    .find(|g| {
+                        format_friendly_group_title(&g.label)
+                            .starts_with("Level 4 or lower \"GMX\"")
+                    })
+                    .expect("GMX Partner Selandea must have Level 4 or lower \"GMX\" group");
+                assert!(
+                    gmx_or_dino.cards.iter().all(|c| c.level <= 4),
+                    "All matched cards in '{}' on GMX Partner Selandea must be Level 4 or lower",
+                    gmx_or_dino.label
+                );
+            }
+
+            // Round 10 Defect 4: Constrained archetype chip compound label resolution & sanitize_for_category clearing RITUAL/NORMAL
+            if let Some(kappa) = full_index.get_card(4729591) {
+                let doc = compile_card(kappa, Some(full_index));
+                let lv4_span = doc
+                    .all_entities()
+                    .into_iter()
+                    .find(|ann| {
+                        doc.raw_text[..ann.span.start]
+                            .ends_with("Special Summon 1 Level 4 or lower ")
+                    })
+                    .expect("Appliancer Kappa Scale must have 'Appliancer' entity after 'Level 4 or lower '");
+                let compound_lbl = ygo_psct_core::query::resolve_archetype_compound_label_in_text(
+                    &doc.raw_text,
+                    lv4_span.span,
+                    "Appliancer",
+                    "monster",
+                );
+                assert_eq!(
+                    compound_lbl.as_deref(),
+                    Some("Level 4 or lower \"Appliancer\" monster")
+                );
+                let reqs = build_resolved_requirements(kappa, &doc, full_index);
+                assert_eq!(reqs.len(), 3);
+                let mut active_q = active_query_for_entity(&lv4_span.entity).unwrap();
+                active_q.label = compound_lbl.unwrap();
+                let expanded =
+                    expand_requirements_for_drawer(kappa.id, &reqs, Some(&active_q), full_index);
+                assert_eq!(
+                    expanded.len(),
+                    3,
+                    "Clicking constrained 'Appliancer' chip on Appliancer Kappa Scale must preserve all 3 groups"
+                );
+                assert_eq!(
+                    format_friendly_group_title(&expanded[0].label),
+                    "Level 4 or lower \"Appliancer\" Monsters"
+                );
+            }
+            if let Some(selandea) = full_index.get_card(2618725) {
+                let doc = compile_card(selandea, Some(full_index));
+                let reqs = build_resolved_requirements(selandea, &doc, full_index);
+                let gmx_lv4_span = doc
+                    .all_entities()
+                    .into_iter()
+                    .find(|ann| {
+                        doc.raw_text[..ann.span.start]
+                            .ends_with("Special Summon 1 Level 4 or lower ")
+                    })
+                    .expect(
+                        "GMX Partner Selandea must have 'GMX' entity after 'Level 4 or lower '",
+                    );
+                let compound_lbl = ygo_psct_core::query::resolve_archetype_compound_label_in_text(
+                    &doc.raw_text,
+                    gmx_lv4_span.span,
+                    "GMX",
+                    "monster",
+                )
+                .expect("GMX Partner Selandea 4th GMX chip must have compound label");
+                let mut active_q = active_query_for_entity(&gmx_lv4_span.entity).unwrap();
+                active_q.label = compound_lbl;
+                let expanded =
+                    expand_requirements_for_drawer(selandea.id, &reqs, Some(&active_q), full_index);
+                assert_eq!(expanded.len(), reqs.len());
+                assert!(
+                    format_friendly_group_title(&expanded[0].label)
+                        .starts_with("Level 4 or lower \"GMX\" monster or "),
+                    "Clicking 4th 'GMX' chip on GMX Partner Selandea must promote disjunctive group to index 0, got '{}'",
+                    expanded[0].label
+                );
+            }
+            if let Some(fandora) = full_index.get_card(26162470) {
+                let doc = compile_card(fandora, Some(full_index));
+                let reqs = build_resolved_requirements(fandora, &doc, full_index);
+                let titles: Vec<String> = reqs
+                    .iter()
+                    .map(|g| format_friendly_group_title(&g.label))
+                    .collect();
+                assert!(
+                    titles.contains(&"\"Fur Hire\" Monsters".to_string())
+                        && titles.contains(&"\"Fur Hire\" Cards".to_string()),
+                    "Fandora, the Flying Fighting Furtress (26162470) must include both '\"Fur Hire\" Monsters' and '\"Fur Hire\" Cards', got {titles:?}"
+                );
+            }
+            if let Some(utopic_future) = full_index.get_card(65305468) {
+                let doc = compile_card(utopic_future, Some(full_index));
+                let reqs = build_resolved_requirements(utopic_future, &doc, full_index);
+                let xyz_group = reqs
+                    .iter()
+                    .find(|g| format_friendly_group_title(&g.label) == "Xyz Monsters")
+                    .expect("Number F0: Utopic Future must have Xyz Monsters group");
+                assert!(
+                    !xyz_group
+                        .cards
+                        .iter()
+                        .any(|c| c.name.starts_with("Number ")),
+                    "Number F0: Utopic Future Xyz Monsters group must exclude \"Number\" monsters"
+                );
+            }
+            if let Some(quick_chaos) = full_index.get_card(33252803) {
+                let doc = compile_card(quick_chaos, Some(full_index));
+                let reqs = build_resolved_requirements(quick_chaos, &doc, full_index);
+                let num_xyz_group = reqs
+                    .iter()
+                    .find(|g| format_friendly_group_title(&g.label) == "\"Number\" Xyz Monsters")
+                    .expect("Rank-Up-Magic Quick Chaos must have '\"Number\" Xyz Monsters' group");
+                assert!(
+                    !num_xyz_group
+                        .cards
+                        .iter()
+                        .any(|c| c.name.starts_with("Number C")),
+                    "Rank-Up-Magic Quick Chaos '\"Number\" Xyz Monsters' group must exclude \"Number C\" monsters"
+                );
+            }
+            for req_span_cid in [2254222u32, 2618725] {
+                if let Some(c) = full_index.get_card(req_span_cid) {
+                    let doc = compile_card(c, Some(full_index));
+                    for ann in doc.all_entities() {
+                        if matches!(
+                            ann.entity,
+                            ygo_psct_core::types::EntitySpan::Requirement { .. }
+                        ) {
+                            let slice = ann.span.slice(&doc.raw_text);
+                            assert!(
+                                !slice.starts_with("and ")
+                                    && !slice.starts_with("or ")
+                                    && !slice.starts_with(", ")
+                                    && !slice.starts_with('/'),
+                                "Requirement span on {} ({}) must not start with a connector: {:?}",
+                                c.name,
+                                c.id,
+                                slice
+                            );
+                        }
+                    }
+                }
+            }
+            {
+                let mut ritual_filter = CardSearchFilter::default();
+                ritual_filter.toggle_card_type(ygo_psct_core::types::CardType::RITUAL);
+                ritual_filter.sanitize_for_category(CorpusCategoryFilter::Spell);
+                assert!(ritual_filter.card_type_mask.is_empty());
+                assert_eq!(ritual_filter.active_facet_count(), 0);
             }
         }
     }

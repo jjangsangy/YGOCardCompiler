@@ -1,6 +1,6 @@
 use crate::fuzzy::{PreparedQuery, SearchEntry};
 use crate::ner::{annotate_document, GazetteerEntry, NerEngine};
-use crate::query::CardQuery;
+use crate::query::{contains_ignore_ascii_case, CardQuery, CardSearchFilter};
 use crate::splitter::split_card_text;
 use crate::types::{
     Attribute, Block, CardData, CardDocument, CardType, EntitySpan, LinkMarkers, Race,
@@ -249,12 +249,11 @@ impl CardIndex {
             .map(|arch| {
                 let setcode = self.lookup_archetype_setcode(arch);
                 let all_setcodes = self.lookup_all_archetype_setcodes(arch);
-                let arch_lower = arch.to_ascii_lowercase();
-                (setcode, all_setcodes, arch_lower)
+                (setcode, all_setcodes, arch)
             });
 
         self.search_cards_by_name_with_filter(query, limit, |c| {
-            if let Some((setcode, all_setcodes, ref arch_lower)) = arch_filter {
+            if let Some((setcode, all_setcodes, arch)) = arch_filter {
                 if let Some(code) = setcode {
                     if code != 0 {
                         return c.has_setcode(code)
@@ -263,11 +262,21 @@ impl CardIndex {
                                 .any(|&alt| alt != 0 && c.has_setcode(alt));
                     }
                 }
-                c.name.to_ascii_lowercase().contains(arch_lower)
+                contains_ignore_ascii_case(&c.name, arch)
             } else {
                 true
             }
         })
+    }
+
+    /// Searches non-Token cards matching a multi-faceted `CardSearchFilter` and optional fuzzy name query.
+    pub fn filter_cards(
+        &self,
+        query: &str,
+        filter: &CardSearchFilter,
+        limit: usize,
+    ) -> (usize, Vec<&CardData>) {
+        self.search_cards_by_name_with_filter(query, limit, |c| filter.matches_card(c, self))
     }
 
     /// Searches non-Token cards matching `filter` by fuzzy name scoring, returning `(total_matches, top_limit_matches)`.
@@ -386,13 +395,12 @@ impl CardIndex {
         needle: &str,
         exclude_card_id: u32,
     ) -> Vec<&CardData> {
-        let needle_lower = needle.to_ascii_lowercase();
         self.cards
             .iter()
             .filter(|c| {
                 c.id != exclude_card_id
                     && !c.card_type.contains(CardType::TOKEN)
-                    && c.desc.to_ascii_lowercase().contains(&needle_lower)
+                    && contains_ignore_ascii_case(&c.desc, needle)
             })
             .collect()
     }
@@ -851,6 +859,10 @@ impl CardIndex {
             ArchetypeEntry {
                 setcode: 0xcf,
                 name: "Chaos".to_string(),
+            },
+            ArchetypeEntry {
+                setcode: 0x102,
+                name: "Rokket".to_string(),
             },
         ];
 
@@ -1651,6 +1663,21 @@ impl CardIndex {
                 desc: "Add 1 LIGHT Machine monster that cannot be Normal Summoned/Set, or 1 \"Cyber Dragon\" monster, from your Deck to your hand. If the activation of this card in its owner's possession was negated by your opponent's card effect and sent to your GY: You can discard 1 card; add this card to your hand. You can only activate 1 \"Cyber Emergency\" per turn.".to_string(),
                 art: None,
             },
+            CardData {
+                id: 25554552,
+                alias: 0,
+                conditional_alias: None,
+                name: "Rokket Loader".to_string(),
+                card_type: CardType::MONSTER | CardType::EFFECT,
+                atk: 1500,
+                def: 1500,
+                level: 4,
+                race: Race::DRAGON,
+                attribute: Attribute::DARK,
+                setcode: 0x102,
+                desc: "If this card is Normal or Special Summoned: You can add 1 Level 7 DARK Dragon monster from your Deck to your hand, also you cannot Special Summon from the Extra Deck for the rest of this turn, except DARK monsters. You can target 1 face-up monster on the field and declare 1 Attribute; that monster becomes that Attribute until the end of this turn. You can only use each effect of \"Rokket Loader\" once per turn.".to_string(),
+                art: None,
+            },
         ];
 
         Self::from_cards_and_archetypes(cards, archetypes)
@@ -1671,6 +1698,24 @@ pub fn is_negative_or_excluded_card_reference(raw_text: &str, span: crate::types
     let prefix = &raw_text[start..end];
     let prefix_lower = prefix.to_ascii_lowercase();
     if prefix_lower.trim_end().ends_with("do not use") || prefix_lower.contains("not treated as") {
+        return true;
+    }
+
+    let has_direct_exclusion_phrase = [
+        "except by the effect of",
+        "except a monster(s) already affected by",
+        "except monsters already affected by",
+    ]
+    .iter()
+    .any(|phrase| {
+        if let Some(pos) = prefix_lower.rfind(phrase) {
+            let after_phrase = &prefix_lower[pos + phrase.len()..];
+            !after_phrase.contains(", ")
+        } else {
+            false
+        }
+    });
+    if has_direct_exclusion_phrase {
         return true;
     }
 
@@ -1749,10 +1794,14 @@ pub fn is_restriction_self_reference(raw_text: &str, span: crate::types::Span) -
     let prefix = &raw_text[start..end];
     let prefix_tokens = tokenize_psct(prefix);
     let prefix_lower = prefix.to_ascii_lowercase();
-    if prefix_tokens.last().is_some_and(|t| t.tok == Token::Except)
-        || prefix_lower.contains("always treated as")
-    {
+    if prefix_tokens.last().is_some_and(|t| t.tok == Token::Except) {
         return true;
+    }
+    if prefix_tokens
+        .last()
+        .is_some_and(|t| t.slice.eq_ignore_ascii_case("while"))
+    {
+        return false;
     }
 
     let inner = span.slice(raw_text).trim_matches('"').trim();
@@ -1769,7 +1818,71 @@ pub fn is_restriction_self_reference(raw_text: &str, span: crate::types::Span) -
         return false;
     }
 
-    if prefix_tokens.iter().any(|t| t.tok == Token::YouCanOnly) {
+    if prefix_lower.contains("always treated as")
+        || prefix_lower.contains("name is treated as")
+        || prefix_lower.contains("name becomes")
+        || prefix_lower.contains("names become")
+        || prefix_lower.trim_end().ends_with("other than")
+    {
+        return true;
+    }
+
+    let s_start = span.end.min(raw_text.len());
+    let sent_end = raw_text[s_start..]
+        .find(['.', '\n'])
+        .map(|i| s_start + i)
+        .unwrap_or(raw_text.len());
+    let sent_suffix_lower = raw_text[s_start..sent_end].to_ascii_lowercase();
+    let clause_start = raw_text[..end]
+        .rfind(['.', ':', ';', '\n'])
+        .map(|i| i + 1)
+        .unwrap_or(0);
+    let clause_prefix_lower = raw_text[clause_start..end].to_ascii_lowercase();
+    let clause_end = raw_text[s_start..]
+        .find(['.', ':', ';', '\n'])
+        .map(|i| s_start + i)
+        .unwrap_or(raw_text.len());
+    let clause_suffix_lower = raw_text[s_start..clause_end].to_ascii_lowercase();
+    let is_with_this_effect = clause_suffix_lower
+        .trim_start()
+        .starts_with("with this effect");
+
+    let raw_lower = raw_text.to_ascii_lowercase();
+    let inner_lower = inner.to_ascii_lowercase();
+    let is_self_in_text = !inner_lower.is_empty()
+        && (raw_lower.contains(&format!("effect of \"{inner_lower}\""))
+            || raw_lower.contains(&format!("effects of \"{inner_lower}\""))
+            || raw_lower.contains(&format!("\"{inner_lower}\" once per turn"))
+            || raw_lower.contains(&format!("\"{inner_lower}\" per turn")));
+
+    let has_self_uniqueness_phrase = ["do not control", "control no", "but no", "was not"]
+        .iter()
+        .any(|phrase| {
+            if let Some(pos) = clause_prefix_lower.rfind(phrase) {
+                !clause_prefix_lower[pos + phrase.len()..].contains(", ")
+            } else {
+                false
+            }
+        });
+    let window_start = end.saturating_sub(200);
+    let mut w_start = window_start;
+    while w_start < end && !raw_text.is_char_boundary(w_start) {
+        w_start += 1;
+    }
+    let window_lower = raw_text[w_start..sent_end].to_ascii_lowercase();
+    if has_self_uniqueness_phrase
+        && (is_self_in_text
+            || clause_prefix_lower.contains("but no")
+            || clause_prefix_lower.contains("was not")
+            || clause_suffix_lower.contains("in your monster zone")
+            || window_lower.contains("special summon this card")
+            || window_lower.contains("summon this card")
+            || window_lower.contains("equip this card"))
+    {
+        return true;
+    }
+
+    if prefix_tokens.iter().any(|t| t.tok == Token::YouCanOnly) && !is_with_this_effect {
         return true;
     }
 
@@ -1784,13 +1897,56 @@ pub fn is_restriction_self_reference(raw_text: &str, span: crate::types::Span) -
         || prefix_lower.contains("monster effect of")
         || prefix_lower.contains("only use")
         || prefix_lower.contains("only activate")
-        || prefix_lower.contains("only special summon")
+        || (prefix_lower.contains("only special summon") && !is_with_this_effect)
         || prefix_lower.contains("only control 1")
+        || prefix_lower.contains("only be 1")
+        || prefix_lower.contains("also xyz summon")
+        || prefix_lower.contains("also link summon")
+        || prefix_lower.contains("also synchro summon")
+        || prefix_lower.contains("also fusion summon")
+        || prefix_lower.contains("also pendulum summon")
     {
         return true;
     }
 
-    let s_start = span.end.min(raw_text.len());
+    let has_effect_of_prefix = prefix_lower.contains("the effect of")
+        || prefix_lower.contains("the effects of")
+        || prefix_lower.contains("same effect of")
+        || prefix_lower.contains("by the effect of");
+    let has_restriction_marker = [
+        "cannot",
+        "can't",
+        "only",
+        "per turn",
+        "per duel",
+        "this turn",
+        "again",
+    ]
+    .iter()
+    .any(|m| prefix_lower.contains(m) || sent_suffix_lower.contains(m));
+    if has_effect_of_prefix && has_restriction_marker {
+        return true;
+    }
+
+    if (clause_prefix_lower.contains("cannot ") || clause_prefix_lower.contains("can't "))
+        && !clause_prefix_lower.contains("except by ")
+        && !clause_prefix_lower.contains("except with ")
+        && !clause_prefix_lower.contains("unless ")
+    {
+        return true;
+    }
+
+    let immediate_suffix = clause_suffix_lower.split(',').next().unwrap_or("");
+    let suffix_has_restriction = !clause_prefix_lower.contains("must be special summoned with ")
+        && (["can only", "cannot ", "can't ", "per turn", "per duel"]
+            .iter()
+            .any(|m| immediate_suffix.contains(m))
+            || clause_suffix_lower.contains("cannot summon this card")
+            || clause_suffix_lower.contains("can't summon this card"));
+    if suffix_has_restriction {
+        return true;
+    }
+
     let mut s_end = (s_start + 36).min(raw_text.len());
     while s_end > s_start && !raw_text.is_char_boundary(s_end) {
         s_end -= 1;

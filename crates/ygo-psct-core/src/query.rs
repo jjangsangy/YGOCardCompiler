@@ -1,16 +1,533 @@
 use crate::db::CardIndex;
 use crate::lexer::{
-    tokenize_psct, HeadCategory, LevelKind, ProtectionMap, SpannedToken, SubTypeToken, Token,
+    tokenize_psct, ActionVerbToken, HeadCategory, LevelKind, ProtectionMap, SpannedToken,
+    SubTypeToken, Token,
 };
 use crate::ner::{
     detect_archetype_context_with_card_check, is_counter_entity_name, is_token_entity_name,
 };
 use crate::types::{Attribute, CardData, CardType, Race, Span};
+use crate::visualizer::DuelZone;
 use serde::{Deserialize, Serialize};
+use std::fmt;
+use std::str::FromStr;
 use winnow::combinator::{alt, opt, repeat};
 use winnow::error::{ContextError, ErrMode};
 use winnow::prelude::*;
 use winnow::token::any;
+
+/// Zero-allocation case-insensitive ASCII substring check.
+#[inline]
+pub fn contains_ignore_ascii_case(haystack: &str, needle: &str) -> bool {
+    if needle.is_empty() {
+        return true;
+    }
+    haystack
+        .as_bytes()
+        .windows(needle.len())
+        .any(|w| w.eq_ignore_ascii_case(needle.as_bytes()))
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RouteParamParseError(pub &'static str);
+
+impl fmt::Display for RouteParamParseError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.0)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum CorpusCategoryFilter {
+    #[default]
+    All,
+    Monster,
+    Spell,
+    Trap,
+    ExtraDeck,
+    Pendulum,
+}
+
+impl CorpusCategoryFilter {
+    pub const ALL_VARIANTS: [CorpusCategoryFilter; 6] = [
+        CorpusCategoryFilter::All,
+        CorpusCategoryFilter::Monster,
+        CorpusCategoryFilter::Spell,
+        CorpusCategoryFilter::Trap,
+        CorpusCategoryFilter::ExtraDeck,
+        CorpusCategoryFilter::Pendulum,
+    ];
+
+    pub fn code(self) -> &'static str {
+        match self {
+            CorpusCategoryFilter::All => "ALL",
+            CorpusCategoryFilter::Monster => "MONSTER",
+            CorpusCategoryFilter::Spell => "SPELL",
+            CorpusCategoryFilter::Trap => "TRAP",
+            CorpusCategoryFilter::ExtraDeck => "EXTRADEK",
+            CorpusCategoryFilter::Pendulum => "PENDULUM",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            CorpusCategoryFilter::All => "All",
+            CorpusCategoryFilter::Monster => "Monsters",
+            CorpusCategoryFilter::Spell => "Spells",
+            CorpusCategoryFilter::Trap => "Traps",
+            CorpusCategoryFilter::ExtraDeck => "Extra Deck",
+            CorpusCategoryFilter::Pendulum => "Pendulum",
+        }
+    }
+
+    pub fn matches(self, bits: u32) -> bool {
+        let ct = CardType::from_bits_truncate(bits);
+        match self {
+            CorpusCategoryFilter::All => true,
+            CorpusCategoryFilter::Monster => ct.is_monster(),
+            CorpusCategoryFilter::Spell => ct.is_spell(),
+            CorpusCategoryFilter::Trap => ct.is_trap(),
+            CorpusCategoryFilter::ExtraDeck => ct.is_extra_deck(),
+            CorpusCategoryFilter::Pendulum => ct.is_pendulum(),
+        }
+    }
+}
+
+impl fmt::Display for CorpusCategoryFilter {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let slug = match self {
+            CorpusCategoryFilter::All => "all",
+            CorpusCategoryFilter::Monster => "monster",
+            CorpusCategoryFilter::Spell => "spell",
+            CorpusCategoryFilter::Trap => "trap",
+            CorpusCategoryFilter::ExtraDeck => "extradeck",
+            CorpusCategoryFilter::Pendulum => "pendulum",
+        };
+        f.write_str(slug)
+    }
+}
+
+impl FromStr for CorpusCategoryFilter {
+    type Err = RouteParamParseError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "" | "all" => Ok(CorpusCategoryFilter::All),
+            "monster" | "monsters" => Ok(CorpusCategoryFilter::Monster),
+            "spell" | "spells" => Ok(CorpusCategoryFilter::Spell),
+            "trap" | "traps" => Ok(CorpusCategoryFilter::Trap),
+            "extradeck" | "extradek" | "extra" | "extra-deck" | "extra_deck" => {
+                Ok(CorpusCategoryFilter::ExtraDeck)
+            }
+            "pendulum" | "pendulums" => Ok(CorpusCategoryFilter::Pendulum),
+            _ => Err(RouteParamParseError("Invalid corpus category filter")),
+        }
+    }
+}
+
+/// Multi-faceted bitwise card filter over `CardData` and `CardSummary`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CardSearchFilter {
+    pub category: CorpusCategoryFilter,
+    pub card_type_mask: CardType,
+    #[serde(default)]
+    pub sub_categories: Vec<CardCategoryFilter>,
+    pub race_mask: Race,
+    pub attribute_mask: Attribute,
+    pub level_rank_link: Option<u8>,
+    pub archetype: Option<String>,
+}
+
+impl CardSearchFilter {
+    pub const MONSTER_SUBTYPE_OPTIONS: &[(CardType, &'static str)] = &[
+        (CardType::NORMAL, "Normal"),
+        (CardType::EFFECT, "Effect"),
+        (CardType::RITUAL, "Ritual"),
+        (CardType::FUSION, "Fusion"),
+        (CardType::SYNCHRO, "Synchro"),
+        (CardType::XYZ, "Xyz"),
+        (CardType::PENDULUM, "Pendulum"),
+        (CardType::LINK, "Link"),
+        (CardType::TUNER, "Tuner"),
+        (CardType::FLIP, "Flip"),
+        (CardType::SPIRIT, "Spirit"),
+        (CardType::UNION, "Union"),
+        (CardType::GEMINI, "Gemini"),
+        (CardType::TOON, "Toon"),
+    ];
+
+    pub const SPELL_SUBTYPE_OPTIONS: &[(CardCategoryFilter, &'static str)] = &[
+        (CardCategoryFilter::NormalSpell, "Normal Spell"),
+        (CardCategoryFilter::QuickPlaySpell, "Quick-Play Spell"),
+        (CardCategoryFilter::ContinuousSpell, "Continuous Spell"),
+        (CardCategoryFilter::EquipSpell, "Equip Spell"),
+        (CardCategoryFilter::FieldSpell, "Field Spell"),
+        (CardCategoryFilter::RitualSpell, "Ritual Spell"),
+    ];
+
+    pub const TRAP_SUBTYPE_OPTIONS: &[(CardCategoryFilter, &'static str)] = &[
+        (CardCategoryFilter::NormalTrap, "Normal Trap"),
+        (CardCategoryFilter::ContinuousTrap, "Continuous Trap"),
+        (CardCategoryFilter::CounterTrap, "Counter Trap"),
+    ];
+
+    pub const SPELL_TRAP_SUBTYPE_OPTIONS: &[(CardCategoryFilter, &'static str)] = &[
+        (CardCategoryFilter::NormalSpell, "Normal Spell"),
+        (CardCategoryFilter::QuickPlaySpell, "Quick-Play Spell"),
+        (CardCategoryFilter::ContinuousSpell, "Continuous Spell"),
+        (CardCategoryFilter::EquipSpell, "Equip Spell"),
+        (CardCategoryFilter::FieldSpell, "Field Spell"),
+        (CardCategoryFilter::RitualSpell, "Ritual Spell"),
+        (CardCategoryFilter::NormalTrap, "Normal Trap"),
+        (CardCategoryFilter::ContinuousTrap, "Continuous Trap"),
+        (CardCategoryFilter::CounterTrap, "Counter Trap"),
+    ];
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.category == CorpusCategoryFilter::All && !self.has_non_category_facets()
+    }
+
+    #[inline]
+    pub fn has_non_category_facets(&self) -> bool {
+        self.active_facet_count() > 0
+    }
+
+    #[inline]
+    pub fn active_facet_count(&self) -> usize {
+        (self.card_type_mask.bits().count_ones() as usize)
+            + self.sub_categories.len()
+            + (self.race_mask.bits().count_ones() as usize)
+            + (self.attribute_mask.bits().count_ones() as usize)
+            + usize::from(self.level_rank_link.is_some())
+            + usize::from(
+                self.archetype
+                    .as_deref()
+                    .is_some_and(|s| !s.trim().is_empty()),
+            )
+    }
+
+    pub fn reset_facets(&mut self) {
+        self.card_type_mask = CardType::empty();
+        self.sub_categories.clear();
+        self.race_mask = Race::empty();
+        self.attribute_mask = Attribute::empty();
+        self.level_rank_link = None;
+        self.archetype = None;
+    }
+
+    pub fn has_sub_category(&self, cat: CardCategoryFilter) -> bool {
+        self.sub_categories.contains(&cat)
+    }
+
+    pub fn toggle_card_type(&mut self, flag: CardType) {
+        if self.card_type_mask.contains(flag) {
+            self.card_type_mask.remove(flag);
+        } else {
+            self.card_type_mask.insert(flag);
+        }
+    }
+
+    pub fn toggle_sub_category(&mut self, cat: CardCategoryFilter) {
+        if let Some(pos) = self.sub_categories.iter().position(|&c| c == cat) {
+            self.sub_categories.remove(pos);
+        } else {
+            self.sub_categories.push(cat);
+        }
+    }
+
+    pub fn toggle_race(&mut self, race: Race) {
+        if self.race_mask.contains(race) {
+            self.race_mask.remove(race);
+        } else {
+            self.race_mask.insert(race);
+        }
+    }
+
+    pub fn toggle_attribute(&mut self, attr: Attribute) {
+        if self.attribute_mask.contains(attr) {
+            self.attribute_mask.remove(attr);
+        } else {
+            self.attribute_mask.insert(attr);
+        }
+    }
+
+    /// Updates `self.category = cat` and clears any facet masks that are incompatible with `cat`.
+    pub fn sanitize_for_category(&mut self, cat: CorpusCategoryFilter) {
+        self.category = cat;
+        match cat {
+            CorpusCategoryFilter::All => {}
+            CorpusCategoryFilter::Spell => {
+                self.race_mask = Race::empty();
+                self.attribute_mask = Attribute::empty();
+                self.level_rank_link = None;
+                self.card_type_mask = CardType::empty();
+                self.sub_categories.retain(|c| {
+                    matches!(
+                        c,
+                        CardCategoryFilter::NormalSpell
+                            | CardCategoryFilter::QuickPlaySpell
+                            | CardCategoryFilter::ContinuousSpell
+                            | CardCategoryFilter::EquipSpell
+                            | CardCategoryFilter::FieldSpell
+                            | CardCategoryFilter::RitualSpell
+                    )
+                });
+            }
+            CorpusCategoryFilter::Trap => {
+                self.race_mask = Race::empty();
+                self.attribute_mask = Attribute::empty();
+                self.level_rank_link = None;
+                self.card_type_mask = CardType::empty();
+                self.sub_categories.retain(|c| {
+                    matches!(
+                        c,
+                        CardCategoryFilter::NormalTrap
+                            | CardCategoryFilter::ContinuousTrap
+                            | CardCategoryFilter::CounterTrap
+                    )
+                });
+            }
+            CorpusCategoryFilter::Monster
+            | CorpusCategoryFilter::ExtraDeck
+            | CorpusCategoryFilter::Pendulum => {
+                self.sub_categories.clear();
+            }
+        }
+    }
+
+    #[inline]
+    fn matches_card_type_mask(&self, ct: CardType) -> bool {
+        if self.card_type_mask.is_empty() {
+            return true;
+        }
+        if self.card_type_mask == (CardType::SPELL | CardType::NORMAL)
+            || (self.category == CorpusCategoryFilter::Spell
+                && self.card_type_mask == CardType::NORMAL)
+        {
+            return matches_category(ct, CardCategoryFilter::NormalSpell);
+        }
+        if self.card_type_mask == (CardType::TRAP | CardType::NORMAL)
+            || (self.category == CorpusCategoryFilter::Trap
+                && self.card_type_mask == CardType::NORMAL)
+        {
+            return matches_category(ct, CardCategoryFilter::NormalTrap);
+        }
+        if self.category == CorpusCategoryFilter::Spell {
+            if !ct.is_spell() {
+                return false;
+            }
+            let mut matched_any = false;
+            let mut checked_any = false;
+            if self.card_type_mask.contains(CardType::NORMAL) {
+                checked_any = true;
+                matched_any |= matches_category(ct, CardCategoryFilter::NormalSpell);
+            }
+            if self.card_type_mask.contains(CardType::RITUAL) {
+                checked_any = true;
+                matched_any |= matches_category(ct, CardCategoryFilter::RitualSpell);
+            }
+            if self.card_type_mask.contains(CardType::CONTINUOUS) {
+                checked_any = true;
+                matched_any |= matches_category(ct, CardCategoryFilter::ContinuousSpell);
+            }
+            if self.card_type_mask.contains(CardType::EQUIP) {
+                checked_any = true;
+                matched_any |= matches_category(ct, CardCategoryFilter::EquipSpell);
+            }
+            if self.card_type_mask.contains(CardType::QUICKPLAY) {
+                checked_any = true;
+                matched_any |= matches_category(ct, CardCategoryFilter::QuickPlaySpell);
+            }
+            if self.card_type_mask.contains(CardType::FIELD) {
+                checked_any = true;
+                matched_any |= matches_category(ct, CardCategoryFilter::FieldSpell);
+            }
+            return !checked_any || matched_any;
+        }
+        if self.category == CorpusCategoryFilter::Trap {
+            if !ct.is_trap() {
+                return false;
+            }
+            let mut matched_any = false;
+            let mut checked_any = false;
+            if self.card_type_mask.contains(CardType::NORMAL) {
+                checked_any = true;
+                matched_any |= matches_category(ct, CardCategoryFilter::NormalTrap);
+            }
+            if self.card_type_mask.contains(CardType::CONTINUOUS) {
+                checked_any = true;
+                matched_any |= matches_category(ct, CardCategoryFilter::ContinuousTrap);
+            }
+            if self.card_type_mask.contains(CardType::COUNTER) {
+                checked_any = true;
+                matched_any |= matches_category(ct, CardCategoryFilter::CounterTrap);
+            }
+            return !checked_any || matched_any;
+        }
+
+        let ability_pool =
+            CardType::FLIP | CardType::SPIRIT | CardType::UNION | CardType::GEMINI | CardType::TOON;
+        let non_normal_frames_and_abilities = CardType::RITUAL
+            | CardType::FUSION
+            | CardType::SYNCHRO
+            | CardType::XYZ
+            | CardType::LINK
+            | ability_pool;
+        let effect_is_frame = !self
+            .card_type_mask
+            .intersects(non_normal_frames_and_abilities)
+            || self.card_type_mask.contains(CardType::NORMAL);
+        let frame_pool = CardType::NORMAL
+            | CardType::RITUAL
+            | CardType::FUSION
+            | CardType::SYNCHRO
+            | CardType::XYZ
+            | CardType::LINK
+            | if effect_is_frame {
+                CardType::EFFECT
+            } else {
+                CardType::empty()
+            };
+        let modifier_pool = CardType::PENDULUM
+            | CardType::TUNER
+            | if effect_is_frame {
+                CardType::empty()
+            } else {
+                CardType::EFFECT
+            };
+
+        let selected_frames = self.card_type_mask & frame_pool;
+        let selected_abilities = self.card_type_mask & ability_pool;
+        let selected_modifiers = self.card_type_mask & modifier_pool;
+        let other_flags = self.card_type_mask - (frame_pool | ability_pool | modifier_pool);
+
+        if !ct.is_monster() {
+            if !other_flags.is_empty()
+                && selected_frames.is_empty()
+                && selected_abilities.is_empty()
+                && selected_modifiers.is_empty()
+            {
+                return ct.contains(other_flags);
+            }
+            return false;
+        }
+
+        if !other_flags.is_empty() && !ct.contains(other_flags) {
+            return false;
+        }
+        if !selected_frames.is_empty() && !ct.intersects(selected_frames) {
+            return false;
+        }
+        if !selected_abilities.is_empty() && !ct.intersects(selected_abilities) {
+            return false;
+        }
+        if !selected_modifiers.is_empty() && !ct.contains(selected_modifiers) {
+            return false;
+        }
+        true
+    }
+
+    #[inline]
+    pub fn matches_bits(
+        &self,
+        card_type_bits: u32,
+        race_bits: u64,
+        attribute_bits: u32,
+        level: u8,
+    ) -> bool {
+        if !self.category.matches(card_type_bits) {
+            return false;
+        }
+        let ct = CardType::from_bits_truncate(card_type_bits);
+        let has_monster_only_stat_facets = !self.race_mask.is_empty()
+            || !self.attribute_mask.is_empty()
+            || self.level_rank_link.is_some();
+        let has_type_or_stat_facets =
+            !self.card_type_mask.is_empty() || has_monster_only_stat_facets;
+        let has_st_sub_facets = !self.sub_categories.is_empty();
+
+        if !has_type_or_stat_facets && !has_st_sub_facets {
+            return true;
+        }
+
+        let matches_st_sub_facets = self
+            .sub_categories
+            .iter()
+            .any(|&sub_cat| matches_category(ct, sub_cat));
+
+        let matches_type_and_stat_facets = {
+            let mut ok = true;
+            if !self.race_mask.is_empty()
+                && (!ct.is_monster() || (race_bits & self.race_mask.bits()) == 0)
+            {
+                ok = false;
+            }
+            if ok
+                && !self.attribute_mask.is_empty()
+                && (!ct.is_monster() || (attribute_bits & self.attribute_mask.bits()) == 0)
+            {
+                ok = false;
+            }
+            if ok {
+                if let Some(lv) = self.level_rank_link {
+                    if !ct.is_monster() || level != lv {
+                        ok = false;
+                    }
+                }
+            }
+            if ok && !self.card_type_mask.is_empty() {
+                ok = self.matches_card_type_mask(ct);
+            }
+            ok
+        };
+
+        match (has_type_or_stat_facets, has_st_sub_facets) {
+            (true, false) => matches_type_and_stat_facets,
+            (false, true) => matches_st_sub_facets,
+            (true, true) => {
+                if ct.is_monster() {
+                    matches_type_and_stat_facets
+                } else if ct.is_spell() || ct.is_trap() {
+                    matches_st_sub_facets
+                } else {
+                    false
+                }
+            }
+            (false, false) => true,
+        }
+    }
+
+    pub fn matches_card(&self, card: &CardData, index: &CardIndex) -> bool {
+        if card.card_type.contains(CardType::TOKEN) {
+            return false;
+        }
+        if !self.matches_bits(
+            card.card_type.bits(),
+            card.race.bits(),
+            card.attribute.bits(),
+            card.level_or_rank(),
+        ) {
+            return false;
+        }
+        if let Some(ref arch_raw) = self.archetype {
+            let arch = arch_raw.trim();
+            if !arch.is_empty() {
+                let alt_codes = index.lookup_all_archetype_setcodes(arch);
+                if alt_codes.iter().any(|&c| c != 0) {
+                    return alt_codes.iter().any(|&c| c != 0 && card.has_setcode(c));
+                }
+                if let Some(code) = index.lookup_archetype_setcode(arch) {
+                    if code != 0 {
+                        return card.has_setcode(code);
+                    }
+                }
+                return contains_ignore_ascii_case(&card.name, arch);
+            }
+        }
+        true
+    }
+}
 
 /// Composable query AST for resolving Yu-Gi-Oh! card requirements against `CardIndex`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -86,6 +603,8 @@ pub enum CmpOp {
     Ge,
 }
 
+pub const STAT_QUESTION_MARK: u32 = u32::MAX;
+
 impl CmpOp {
     pub const fn matches_u8(self, lhs: u8, rhs: u8) -> bool {
         match self {
@@ -96,6 +615,9 @@ impl CmpOp {
     }
 
     pub const fn matches_stat_u32(self, card_stat: i32, rhs: u32) -> bool {
+        if rhs == STAT_QUESTION_MARK {
+            return card_stat == -2;
+        }
         if card_stat < 0 {
             // `?` ATK/DEF (-2 in BabelCDB) cannot satisfy numeric stat comparisons in Deck/GY searches
             return false;
@@ -146,9 +668,7 @@ impl CardQuery {
                     return alt_codes.iter().any(|&c| c != 0 && card.has_setcode(c));
                 }
                 // Support name-substring matching for archetypes without a setcode
-                let lower_card = card.name.to_ascii_lowercase();
-                let lower_arch = name.to_ascii_lowercase();
-                lower_card.contains(&lower_arch)
+                contains_ignore_ascii_case(&card.name, name)
             }
             CardQuery::MentionsCard(target_id) => index.card_mentions(card.id, *target_id),
             CardQuery::Category(cat) => matches_category(card.card_type, *cat),
@@ -168,6 +688,9 @@ impl CardQuery {
                     LevelKind::Link => card.card_type.contains(CardType::LINK),
                     LevelKind::LevelRank => !card.card_type.contains(CardType::LINK),
                     LevelKind::LevelLink => !card.card_type.contains(CardType::XYZ),
+                    LevelKind::RankLink => {
+                        card.card_type.intersects(CardType::XYZ | CardType::LINK)
+                    }
                     LevelKind::LevelRankLink => true,
                 };
                 kind_ok && op.matches_u8(card.level_or_rank(), *value)
@@ -227,12 +750,16 @@ impl CardQuery {
                 format!("LevelRankLink({op_str} {value})")
             }
             CardQuery::Stat { kind, op, value } => {
-                let op_str = match op {
-                    CmpOp::Eq => "==",
-                    CmpOp::Le => "<=",
-                    CmpOp::Ge => ">=",
-                };
-                format!("Stat({kind:?} {op_str} {value})")
+                if *value == STAT_QUESTION_MARK {
+                    format!("Stat({kind:?} == ?)")
+                } else {
+                    let op_str = match op {
+                        CmpOp::Eq => "==",
+                        CmpOp::Le => "<=",
+                        CmpOp::Ge => ">=",
+                    };
+                    format!("Stat({kind:?} {op_str} {value})")
+                }
             }
             CardQuery::And(children) => {
                 let inner: Vec<String> = children.iter().map(CardQuery::summary).collect();
@@ -462,18 +989,60 @@ pub fn format_archetype_label(name: &str, category_suffix: &str) -> String {
     }
 }
 
+/// If `name` is a composite `<SubType> <Race>` monster phrase (such as `"Pendulum Dragon"`,
+/// `"Xyz Dragon"`, `"Synchro Dragon"`, or `"Fusion Dragon"`), returns `(SubTypeToken, CardCategoryFilter, Race)`.
+pub fn decompose_composite_subtype_race_archetype(
+    name: &str,
+) -> Option<(SubTypeToken, CardCategoryFilter, Race)> {
+    let tokens = tokenize_psct(name);
+    if let [first, second] = tokens.as_slice() {
+        if let (Token::SubType(st), Token::Race(race)) = (first.tok, second.tok) {
+            if let Some(cat) = resolve_category_filter(Some(st), HeadCategory::Monster) {
+                return Some((st, cat, race));
+            }
+        }
+    }
+    None
+}
+
 /// Constructs a `CardQuery` for an archetype and its optional category suffix.
 pub fn build_archetype_query(name: &str, setcode: Option<u16>, category_suffix: &str) -> CardQuery {
     let base = CardQuery::Archetype {
         name: name.to_string(),
         setcode,
     };
-    let is_non_tuner = tokenize_psct(category_suffix)
+    let tokens = tokenize_psct(category_suffix);
+    let is_non_tuner = tokens
         .iter()
         .any(|t| t.tok == Token::HeadCategory(HeadCategory::NonTuner));
-    let with_cat = match category_filter_from_suffix(category_suffix) {
-        Some(cat) => CardQuery::And(vec![base, CardQuery::Category(cat)]),
-        None => base,
+    let mut sub_type = None;
+    let mut head_cat = None;
+    for t in &tokens {
+        match t.tok {
+            Token::SubType(st) if sub_type.is_none() => sub_type = Some(st),
+            Token::HeadCategory(hc) => head_cat = Some(hc),
+            _ => {}
+        }
+    }
+    let with_cat = match (sub_type, head_cat) {
+        (Some(SubTypeToken::Normal), Some(HeadCategory::SpellOrTrap)) => CardQuery::And(vec![
+            base,
+            CardQuery::Or(vec![
+                CardQuery::Category(CardCategoryFilter::NormalSpell),
+                CardQuery::Category(CardCategoryFilter::NormalTrap),
+            ]),
+        ]),
+        (Some(SubTypeToken::Continuous), Some(HeadCategory::SpellOrTrap)) => CardQuery::And(vec![
+            base,
+            CardQuery::Or(vec![
+                CardQuery::Category(CardCategoryFilter::ContinuousSpell),
+                CardQuery::Category(CardCategoryFilter::ContinuousTrap),
+            ]),
+        ]),
+        _ => match category_filter_from_suffix(category_suffix) {
+            Some(cat) => CardQuery::And(vec![base, CardQuery::Category(cat)]),
+            None => base,
+        },
     };
     if is_non_tuner {
         wrap_with_exclusion(with_cat, CardQuery::Category(CardCategoryFilter::Tuner))
@@ -588,6 +1157,8 @@ pub(crate) fn parse_level_mod<'a>(
             (false, true) => LevelKind::LevelLink,
             (false, false) => LevelKind::Level,
         };
+    } else if kind == LevelKind::Rank && saw_link {
+        kind = LevelKind::RankLink;
     }
 
     let val = match inline_link_val {
@@ -650,6 +1221,7 @@ fn parse_single_stat_constraint<'a>(
     let val = any
         .verify_map(|t: SpannedToken<'a>| match (!t.in_paren, t.tok) {
             (true, Token::Number(n)) => Some(n),
+            (true, Token::Question) => Some(STAT_QUESTION_MARK),
             _ => None,
         })
         .parse_next(input)?;
@@ -690,7 +1262,9 @@ pub(crate) fn parse_post_stat_clause<'a>(
 
     let checkpoint = *input;
     let conn_opt = opt(any.verify(|t: &SpannedToken<'a>| {
-        !t.in_paren && matches!(t.tok, Token::And | Token::Or | Token::AndOr | Token::Slash)
+        !t.in_paren
+            && (matches!(t.tok, Token::And | Token::Or | Token::AndOr | Token::Slash)
+                || t.slice == "&")
     }))
     .parse_next(input)?;
     if let Some(conn_tok) = conn_opt {
@@ -746,6 +1320,94 @@ fn is_non_structural_adj(t: &SpannedToken<'_>) -> bool {
         && (t.slice.eq_ignore_ascii_case("face-up")
             || t.slice.eq_ignore_ascii_case("face-down")
             || t.slice.eq_ignore_ascii_case("other"))
+}
+
+fn consume_non_structural_adjectives<'a>(input: &mut &[SpannedToken<'a>]) {
+    loop {
+        if let Some(first) = input.first() {
+            if is_non_structural_adj(first) {
+                *input = &input[1..];
+                continue;
+            }
+        }
+        // `[Attack|Defense] Position`
+        if input.len() >= 2
+            && !input[0].in_paren
+            && !input[1].in_paren
+            && (input[0].slice.eq_ignore_ascii_case("attack")
+                || input[0].slice.eq_ignore_ascii_case("defense"))
+            && input[1].slice.eq_ignore_ascii_case("position")
+        {
+            *input = &input[2..];
+            continue;
+        }
+        // `Normal Summoned/Set`, `Special Summoned`, etc. (tokenized by logos as `ActionVerb(NormalSummon|SpecialSummon|ExtraSummon)` + `"ed"` [+ `"/"` + `"Set"`])
+        if input.len() >= 2
+            && !input[0].in_paren
+            && !input[1].in_paren
+            && matches!(
+                input[0].tok,
+                Token::ActionVerb(
+                    ActionVerbToken::NormalSummon
+                        | ActionVerbToken::SpecialSummon
+                        | ActionVerbToken::ExtraSummon
+                )
+            )
+            && input[1].slice.eq_ignore_ascii_case("ed")
+        {
+            let mut step = 2usize;
+            if input.len() >= 4
+                && !input[2].in_paren
+                && !input[3].in_paren
+                && input[2].tok == Token::Slash
+                && (input[3].tok == Token::ActionVerb(ActionVerbToken::Set)
+                    || input[3].slice.eq_ignore_ascii_case("set"))
+            {
+                step = 4;
+            }
+            if input.get(step).is_some_and(|next| {
+                !next.in_paren
+                    && (is_modifier_token(next.tok)
+                        || matches!(next.tok, Token::HeadCategory(_))
+                        || is_non_structural_adj(next))
+            }) {
+                *input = &input[step..];
+                continue;
+            }
+        }
+        // `Tribute Summoned`, `Flip Summoned`, etc.
+        if input.len() >= 2
+            && !input[0].in_paren
+            && !input[1].in_paren
+            && (matches!(input[0].tok, Token::HeadCategory(HeadCategory::Tribute))
+                || matches!(input[0].tok, Token::SubType(_))
+                || input[0].slice.eq_ignore_ascii_case("special")
+                || input[0].slice.eq_ignore_ascii_case("normal"))
+            && (input[1].slice.eq_ignore_ascii_case("summoned")
+                || input[1].slice.eq_ignore_ascii_case("summoned/set"))
+        {
+            let mut step = 2usize;
+            if input.len() >= 4
+                && !input[2].in_paren
+                && !input[3].in_paren
+                && input[2].tok == Token::Slash
+                && (input[3].tok == Token::ActionVerb(ActionVerbToken::Set)
+                    || input[3].slice.eq_ignore_ascii_case("set"))
+            {
+                step = 4;
+            }
+            if input.get(step).is_some_and(|next| {
+                !next.in_paren
+                    && (is_modifier_token(next.tok)
+                        || matches!(next.tok, Token::HeadCategory(_))
+                        || is_non_structural_adj(next))
+            }) {
+                *input = &input[step..];
+                continue;
+            }
+        }
+        break;
+    }
 }
 
 fn parse_connector_before_modifier<'a>(input: &mut &[SpannedToken<'a>]) -> ModalResult<NPItem<'a>> {
@@ -819,7 +1481,7 @@ fn parse_tuner_pre_item<'a>(input: &mut &[SpannedToken<'a>]) -> ModalResult<NPIt
 }
 
 pub(crate) fn parse_np_pre_item<'a>(input: &mut &[SpannedToken<'a>]) -> ModalResult<NPItem<'a>> {
-    alt((
+    let item = alt((
         parse_level_mod.map(NPItem::Level),
         parse_tuner_pre_item,
         any.verify_map(|t: SpannedToken<'a>| match (!t.in_paren, t.tok) {
@@ -851,7 +1513,9 @@ pub(crate) fn parse_np_pre_item<'a>(input: &mut &[SpannedToken<'a>]) -> ModalRes
         }),
         parse_connector_before_modifier,
     ))
-    .parse_next(input)
+    .parse_next(input)?;
+    consume_non_structural_adjectives(input);
+    Ok(item)
 }
 
 pub(crate) fn parse_head_category_token<'a>(
@@ -935,7 +1599,7 @@ pub(crate) fn parse_card_requirement_np<'a>(
         .ok_or_else(|| ErrMode::Backtrack(ContextError::new()))?;
 
     // Optional leading count determiner (`1`, `2`, `1 or more`, `2 or more`, `2+`, `up to 2`)
-    let has_count = opt(alt((
+    let _has_count = opt(alt((
         (
             any.verify(|t: &SpannedToken<'a>| !t.in_paren && t.tok == Token::UpToKw),
             any.verify(|t: &SpannedToken<'a>| !t.in_paren && matches!(t.tok, Token::Number(_))),
@@ -952,16 +1616,238 @@ pub(crate) fn parse_card_requirement_np<'a>(
     .parse_next(input)?
     .is_some();
 
-    if has_count {
-        repeat::<_, _, (), _, _>(0..=2, any.verify(is_non_structural_adj)).parse_next(input)?;
-    }
+    consume_non_structural_adjectives(input);
 
-    let items: Vec<NPItem<'a>> = repeat(0.., parse_np_pre_item).parse_next(input)?;
+    let mut items: Vec<NPItem<'a>> = repeat(0.., parse_np_pre_item).parse_next(input)?;
+    if !items.is_empty() {
+        let _ = opt(any.verify(|t: &SpannedToken<'a>| !t.in_paren && t.tok == Token::Comma))
+            .parse_next(input)?;
+    }
     let (head_cat, _head_is_plural, head_span) = parse_head_category_token.parse_next(input)?;
 
-    let (post_stats, post_stats_is_or) = opt(parse_post_stat_clause)
+    let mut end_offset = head_span.end;
+    if let Some(first_tok) = input.first() {
+        if !first_tok.in_paren && first_tok.tok == Token::Quoted {
+            let inner = first_tok.unquoted_inner().trim();
+            if inner.eq_ignore_ascii_case("Fur Hire") {
+                items.push(NPItem::Quoted(inner, first_tok.span));
+                end_offset = first_tok.span.end;
+                *input = &input[1..];
+            }
+        }
+    }
+
+    // Check for a following parenthesized Race/Attribute group (immediately or after `with different Types`, etc.),
+    // e.g. `1 LIGHT Ritual Monster (Warrior or Dragon)`, `1 LIGHT monster (Beast, Plant, or Fairy)`,
+    // or `2 monsters with different Types (Fiend, Illusion, or Spellcaster)`
+    let mut lparen_opt: Option<usize> = None;
+    for idx in 0..input.len().min(7) {
+        let t = &input[idx];
+        if t.in_paren {
+            continue;
+        }
+        if t.tok == Token::LParen {
+            lparen_opt = Some(idx);
+            break;
+        }
+        if matches!(
+            t.tok,
+            Token::Colon
+                | Token::Semicolon
+                | Token::Period
+                | Token::Conjunction(_)
+                | Token::HeadCategory(_)
+                | Token::Quoted
+                | Token::ActionVerb(_)
+                | Token::StatKw(_)
+                | Token::LevelRankLinkKw(_)
+                | Token::LinkRating(_)
+                | Token::Comma
+                | Token::Or
+                | Token::AndOr
+        ) {
+            break;
+        }
+    }
+    if let Some(lparen_idx) = lparen_opt {
+        if let Some(rparen_rel) = input[lparen_idx + 1..]
+            .iter()
+            .position(|t| !t.in_paren && t.tok == Token::RParen)
+        {
+            let rparen_idx = lparen_idx + 1 + rparen_rel;
+            let inner = &input[lparen_idx + 1..rparen_idx];
+            let has_race_or_attr = inner.iter().any(|t| {
+                matches!(
+                    t.tok,
+                    Token::Race(_)
+                        | Token::NonRace(_)
+                        | Token::Attribute(_)
+                        | Token::NonAttribute(_)
+                )
+            });
+            let all_valid = !inner.is_empty()
+                && inner.iter().all(|t| {
+                    matches!(
+                        t.tok,
+                        Token::Race(_)
+                            | Token::NonRace(_)
+                            | Token::Attribute(_)
+                            | Token::NonAttribute(_)
+                            | Token::Or
+                            | Token::And
+                            | Token::AndOr
+                            | Token::Comma
+                            | Token::Slash
+                            | Token::Number(1)
+                    )
+                });
+            if has_race_or_attr && all_valid {
+                for t in inner {
+                    match t.tok {
+                        Token::Race(r) => items.push(NPItem::Race(r)),
+                        Token::NonRace(r) => items.push(NPItem::NonRace(r)),
+                        Token::Attribute(a) => items.push(NPItem::Attr(a)),
+                        Token::NonAttribute(a) => items.push(NPItem::NonAttr(a)),
+                        _ => {}
+                    }
+                }
+                end_offset = input[rparen_idx].span.end;
+                *input = &input[rparen_idx + 1..];
+            }
+        }
+    }
+
+    // Check for post-head `that is/are <Race/Attribute list>` (directly or after short zone phrases like `in your field and GY`)
+    {
+        let lookahead = *input;
+        for idx in 0..lookahead.len().min(10) {
+            let t = &lookahead[idx];
+            if t.in_paren {
+                continue;
+            }
+            if matches!(
+                t.tok,
+                Token::Colon
+                    | Token::Semicolon
+                    | Token::Period
+                    | Token::Conjunction(_)
+                    | Token::HeadCategory(_)
+                    | Token::Quoted
+                    | Token::ActionVerb(_)
+            ) {
+                break;
+            }
+            if t.tok == Token::That
+                && lookahead.get(idx + 1).is_some_and(|next| {
+                    !next.in_paren
+                        && (next.slice.eq_ignore_ascii_case("is")
+                            || next.slice.eq_ignore_ascii_case("are"))
+                })
+            {
+                let mut cur = idx + 2;
+                let mut last_matched: Option<usize> = None;
+                let mut extracted = Vec::new();
+                while cur < lookahead.len() {
+                    let ct = &lookahead[cur];
+                    if ct.in_paren {
+                        break;
+                    }
+                    match ct.tok {
+                        Token::Race(r) => {
+                            extracted.push(NPItem::Race(r));
+                            last_matched = Some(cur);
+                            cur += 1;
+                        }
+                        Token::NonRace(r) => {
+                            extracted.push(NPItem::NonRace(r));
+                            last_matched = Some(cur);
+                            cur += 1;
+                        }
+                        Token::Attribute(a) => {
+                            extracted.push(NPItem::Attr(a));
+                            last_matched = Some(cur);
+                        }
+                        Token::NonAttribute(a) => {
+                            extracted.push(NPItem::NonAttr(a));
+                            last_matched = Some(cur);
+                        }
+                        Token::Comma | Token::Or | Token::And | Token::AndOr | Token::Slash
+                            if last_matched.is_some() =>
+                        {
+                            cur += 1;
+                            continue;
+                        }
+                        _ => break,
+                    }
+                    if matches!(ct.tok, Token::Attribute(_) | Token::NonAttribute(_)) {
+                        cur += 1;
+                    }
+                }
+                if let Some(last_idx) = last_matched {
+                    let followed_by_noun = lookahead.get(last_idx + 1).is_some_and(|next| {
+                        matches!(
+                            next.tok,
+                            Token::HeadCategory(_) | Token::SubType(_) | Token::NonSubType(_)
+                        )
+                    });
+                    if !followed_by_noun && !extracted.is_empty() {
+                        items.extend(extracted);
+                        end_offset = lookahead[last_idx].span.end;
+                        *input = &lookahead[last_idx + 1..];
+                    }
+                }
+                break;
+            }
+        }
+    }
+
+    let before_post_stats = *input;
+    let (mut post_stats, mut post_stats_is_or) = opt(parse_post_stat_clause)
         .parse_next(input)?
         .unwrap_or_default();
+    if !post_stats.is_empty() {
+        let consumed_stats = before_post_stats.len() - input.len();
+        if consumed_stats > 0 {
+            end_offset = before_post_stats[consumed_stats - 1].span.end;
+        }
+    }
+    if post_stats.is_empty() {
+        let lookahead = *input;
+        for idx in 0..lookahead.len().min(14) {
+            if lookahead[idx].in_paren {
+                continue;
+            }
+            if matches!(
+                lookahead[idx].tok,
+                Token::Colon
+                    | Token::Semicolon
+                    | Token::Period
+                    | Token::Conjunction(_)
+                    | Token::HeadCategory(_)
+                    | Token::Quoted
+            ) || (matches!(lookahead[idx].tok, Token::Or | Token::And | Token::AndOr)
+                && !lookahead[idx + 1..lookahead.len().min(idx + 4)]
+                    .iter()
+                    .any(|t| {
+                        matches!(t.tok, Token::Zone(_)) || t.slice.eq_ignore_ascii_case("field")
+                    }))
+                || (lookahead[idx].tok == Token::Comma
+                    && !lookahead
+                        .get(idx + 1)
+                        .is_some_and(|next| next.tok == Token::With))
+            {
+                break;
+            }
+            if !lookahead[idx].in_paren && lookahead[idx].tok == Token::With {
+                let mut stat_slice = &lookahead[idx..];
+                if let Ok((st, is_or)) = parse_post_stat_clause.parse_next(&mut stat_slice) {
+                    post_stats = st;
+                    post_stats_is_or = is_or;
+                }
+                break;
+            }
+        }
+    }
 
     // Check if an `except "X"` clause follows (either directly or after a short zone phrase like `from your hand or Deck in your Pendulum Zone, except "X"`)
     let mut except_names = opt(parse_except_clause)
@@ -992,7 +1878,6 @@ pub(crate) fn parse_card_requirement_np<'a>(
         }
     }
 
-    let end_offset = head_span.end;
     Ok(ParsedRequirementNP {
         span: Span::new(start_span.start, end_offset),
         items,
@@ -1005,35 +1890,60 @@ pub(crate) fn parse_card_requirement_np<'a>(
 
 impl<'a> ParsedRequirementNP<'a> {
     /// Returns true if this NP has at least one constraining filter (Level/Rank/Link, Attribute, Race, Stat,
-    /// compound `Tuner`/`non-Tuner` + `SubType`, or Quoted Archetype).
+    /// compound `Tuner`/`non-Tuner` + `SubType`, specific Monster/Spell/Trap SubType, or Quoted Archetype).
     pub fn has_constraining_filter(&self) -> bool {
-        let has_tuner_or_nontuner =
-            matches!(self.head_cat, HeadCategory::Tuner | HeadCategory::NonTuner)
-                || self
-                    .items
-                    .iter()
-                    .any(|item| matches!(item, NPItem::Tuner | NPItem::NonTuner));
+        let has_tuner = self.head_cat == HeadCategory::Tuner
+            || self.items.iter().any(|item| matches!(item, NPItem::Tuner));
+        let has_tuner_or_nontuner = has_tuner
+            || self.head_cat == HeadCategory::NonTuner
+            || self
+                .items
+                .iter()
+                .any(|item| matches!(item, NPItem::NonTuner));
         let has_subtype = self
             .items
             .iter()
             .any(|item| matches!(item, NPItem::SubType(_) | NPItem::NonSubType(_)));
 
-        let has_ability_subtype = self.items.iter().any(|item| {
+        let has_specific_monster_subtype = matches!(
+            self.head_cat,
+            HeadCategory::Monster
+                | HeadCategory::Tribute
+                | HeadCategory::Tuner
+                | HeadCategory::NonTuner
+        ) && self.items.iter().any(|item| {
             matches!(
                 item,
                 NPItem::SubType(
-                    SubTypeToken::Gemini
+                    SubTypeToken::Fusion
+                        | SubTypeToken::Synchro
+                        | SubTypeToken::Xyz
+                        | SubTypeToken::Link
+                        | SubTypeToken::Pendulum
+                        | SubTypeToken::Ritual
+                        | SubTypeToken::Normal
+                        | SubTypeToken::Gemini
                         | SubTypeToken::Spirit
                         | SubTypeToken::Union
                         | SubTypeToken::Flip
                         | SubTypeToken::Toon
-                )
+                ) | NPItem::NonSubType(_)
             )
         });
 
+        let has_spell_trap_subtype = matches!(
+            self.head_cat,
+            HeadCategory::Spell | HeadCategory::Trap | HeadCategory::SpellOrTrap
+        ) && self
+            .items
+            .iter()
+            .any(|item| matches!(item, NPItem::SubType(_) | NPItem::NonSubType(_)));
+
         !self.post_stats.is_empty()
+            || has_tuner
             || (has_tuner_or_nontuner && has_subtype)
-            || has_ability_subtype
+            || has_specific_monster_subtype
+            || has_spell_trap_subtype
             || self.items.iter().any(|item| {
                 matches!(
                     item,
@@ -1050,20 +1960,34 @@ impl<'a> ParsedRequirementNP<'a> {
     /// Returns true when an unquoted NP has a specific compound or level/stat/subtype constraint
     /// (excluding bare single-Race or single-Attribute generic monster filters like `1 Wyrm monster`).
     pub fn has_specific_disjunct_constraint(&self) -> bool {
-        if !self.post_stats.is_empty() {
+        if !self.post_stats.is_empty() || self.head_cat == HeadCategory::Tuner {
             return true;
         }
         if self.items.iter().any(|item| {
             matches!(
                 item,
                 NPItem::Level(..)
+                    | NPItem::Tuner
                     | NPItem::SubType(
-                        SubTypeToken::Gemini
+                        SubTypeToken::Fusion
+                            | SubTypeToken::Synchro
+                            | SubTypeToken::Xyz
+                            | SubTypeToken::Link
+                            | SubTypeToken::Pendulum
+                            | SubTypeToken::Ritual
+                            | SubTypeToken::Normal
+                            | SubTypeToken::Gemini
                             | SubTypeToken::Spirit
                             | SubTypeToken::Union
                             | SubTypeToken::Flip
                             | SubTypeToken::Toon
+                            | SubTypeToken::QuickPlay
+                            | SubTypeToken::Continuous
+                            | SubTypeToken::Equip
+                            | SubTypeToken::Field
+                            | SubTypeToken::Counter
                     )
+                    | NPItem::NonSubType(_)
             )
         }) {
             return true;
@@ -1105,6 +2029,33 @@ impl<'a> ParsedRequirementNP<'a> {
         let mut sub_cats = Vec::new();
         for item in &self.items {
             if let NPItem::SubType(st) = *item {
+                if self.head_cat == HeadCategory::SpellOrTrap {
+                    match st {
+                        SubTypeToken::Normal => {
+                            for c in [
+                                CardCategoryFilter::NormalSpell,
+                                CardCategoryFilter::NormalTrap,
+                            ] {
+                                if !sub_cats.contains(&c) {
+                                    sub_cats.push(c);
+                                }
+                            }
+                            continue;
+                        }
+                        SubTypeToken::Continuous => {
+                            for c in [
+                                CardCategoryFilter::ContinuousSpell,
+                                CardCategoryFilter::ContinuousTrap,
+                            ] {
+                                if !sub_cats.contains(&c) {
+                                    sub_cats.push(c);
+                                }
+                            }
+                            continue;
+                        }
+                        _ => {}
+                    }
+                }
                 if let Some(cat) = resolve_category_filter(Some(st), self.head_cat) {
                     if !sub_cats.contains(&cat) {
                         sub_cats.push(cat);
@@ -1187,19 +2138,10 @@ impl<'a> ParsedRequirementNP<'a> {
                     op,
                     value: val,
                 });
-                let prefix = kind.prefix_str();
-                let suffix = match op {
-                    CmpOp::Le => " or lower",
-                    CmpOp::Ge => " or higher",
-                    CmpOp::Eq => "",
-                };
-                label_parts.push(format!("{prefix}{val}{suffix}"));
+                label_parts.push(format_level_constraints_label(&[(kind, op, val)]));
             }
             many if !many.is_empty() => {
-                let kind = many[0].0;
-                let prefix = kind.prefix_str();
-                let nums: Vec<String> = many.iter().map(|(_, _, v)| v.to_string()).collect();
-                label_parts.push(format!("{prefix}{}", nums.join("/")));
+                label_parts.push(format_level_constraints_label(many));
                 filters.push(CardQuery::Or(
                     many.iter()
                         .map(|&(kind, op, value)| CardQuery::LevelRankLink { kind, op, value })
@@ -1243,6 +2185,7 @@ impl<'a> ParsedRequirementNP<'a> {
             filters.push(CardQuery::Race(race_bits));
             label_parts.push(race_names.join("/"));
         }
+        let mut post_stat_suffix = String::new();
         if include_post_stats && !self.post_stats.is_empty() {
             let mut stat_queries = Vec::with_capacity(self.post_stats.len());
             let mut stat_labels = Vec::with_capacity(self.post_stats.len());
@@ -1252,39 +2195,72 @@ impl<'a> ParsedRequirementNP<'a> {
                     StatKind::Atk => "ATK",
                     StatKind::Def => "DEF",
                 };
-                let op_str = match op {
-                    CmpOp::Le => " or less ",
-                    CmpOp::Ge => " or more ",
-                    CmpOp::Eq => " ",
-                };
-                stat_labels.push(format!("{value}{op_str}{stat_name}"));
+                if value == STAT_QUESTION_MARK {
+                    stat_labels.push(format!("? {stat_name}"));
+                } else {
+                    let op_str = match op {
+                        CmpOp::Le => " or less ",
+                        CmpOp::Ge => " or more ",
+                        CmpOp::Eq => " ",
+                    };
+                    stat_labels.push(format!("{value}{op_str}{stat_name}"));
+                }
             }
             if stat_queries.len() > 1 && self.post_stats_is_or {
                 filters.push(CardQuery::Or(stat_queries));
-                label_parts.push(stat_labels.join(" or "));
             } else {
                 filters.extend(stat_queries);
-                label_parts.extend(stat_labels);
             }
+            let joiner = if self.post_stats_is_or {
+                " or "
+            } else {
+                " and "
+            };
+            post_stat_suffix = format!(" with {}", stat_labels.join(joiner));
         }
 
         let cats = self.resolve_categories();
-        let has_ability_cat = cats.iter().any(|c| {
+        let has_specific_cat = cats.iter().any(|c| {
             matches!(
                 c,
-                CardCategoryFilter::GeminiMonster
+                CardCategoryFilter::RitualMonster
+                    | CardCategoryFilter::PendulumMonster
+                    | CardCategoryFilter::NormalMonster
+                    | CardCategoryFilter::FusionMonster
+                    | CardCategoryFilter::SynchroMonster
+                    | CardCategoryFilter::XyzMonster
+                    | CardCategoryFilter::LinkMonster
+                    | CardCategoryFilter::Tuner
+                    | CardCategoryFilter::GeminiMonster
                     | CardCategoryFilter::SpiritMonster
                     | CardCategoryFilter::UnionMonster
                     | CardCategoryFilter::FlipMonster
                     | CardCategoryFilter::ToonMonster
+                    | CardCategoryFilter::NormalSpell
+                    | CardCategoryFilter::QuickPlaySpell
+                    | CardCategoryFilter::ContinuousSpell
+                    | CardCategoryFilter::EquipSpell
+                    | CardCategoryFilter::FieldSpell
+                    | CardCategoryFilter::RitualSpell
+                    | CardCategoryFilter::NormalTrap
+                    | CardCategoryFilter::ContinuousTrap
+                    | CardCategoryFilter::CounterTrap
             )
         });
-        if filters.is_empty() && exclusions.is_empty() && !has_ability_cat {
+        if filters.is_empty() && exclusions.is_empty() && !has_specific_cat {
             return None;
         }
 
         match cats.as_slice() {
             [single] => {
+                if filters.is_empty() && has_specific_cat {
+                    let parent_cat = match self.head_cat {
+                        HeadCategory::Spell => CardCategoryFilter::Spell,
+                        HeadCategory::Trap => CardCategoryFilter::Trap,
+                        _ => CardCategoryFilter::Monster,
+                    };
+                    filters.push(CardQuery::Category(parent_cat));
+                }
                 if !filters.contains(&CardQuery::Category(*single)) {
                     filters.push(CardQuery::Category(*single));
                 }
@@ -1320,7 +2296,24 @@ impl<'a> ParsedRequirementNP<'a> {
                 filters.push(CardQuery::Or(
                     many.iter().copied().map(CardQuery::Category).collect(),
                 ));
-                label_parts.push(self.head_cat.canonical_singular().to_string());
+                let mut st_names: Vec<&str> = Vec::new();
+                for item in slice {
+                    if let NPItem::SubType(st) = *item {
+                        let name = st.display_name();
+                        if !st_names.contains(&name) {
+                            st_names.push(name);
+                        }
+                    }
+                }
+                if st_names.is_empty() {
+                    label_parts.push(self.head_cat.canonical_singular().to_string());
+                } else {
+                    label_parts.push(format!(
+                        "{} {}",
+                        st_names.join(" or "),
+                        self.head_cat.canonical_singular()
+                    ));
+                }
             }
             _ => {}
         }
@@ -1337,11 +2330,17 @@ impl<'a> ParsedRequirementNP<'a> {
             final_query = wrap_with_exclusion(final_query, ex);
         }
         for &ex_name in &self.except_names {
-            if let Some(ex_id) = index.lookup_card_id_by_name(ex_name) {
-                final_query = wrap_with_exclusion(final_query, CardQuery::NamedCard(ex_id));
+            if let Some(ex_q) = resolve_except_name_query(ex_name, index) {
+                final_query = wrap_with_exclusion(final_query, ex_q);
             }
         }
-        Some((label_parts.join(" "), final_query))
+        let base_label = label_parts.join(" ");
+        let full_label = if post_stat_suffix.is_empty() {
+            base_label
+        } else {
+            format!("{base_label}{post_stat_suffix}")
+        };
+        Some((full_label, final_query))
     }
 
     /// Builds a `(label, CardQuery)` for an unquoted `ParsedRequirementNP`.
@@ -1370,6 +2369,11 @@ impl<'a> ParsedRequirementNP<'a> {
 
         // Pre-quote modifiers separated from the first quote by a trailing `Connector`
         let pre_slice = &self.items[..first_quote_idx];
+        let conjunctive_pre = if matches!(pre_slice.last(), Some(NPItem::Connector)) {
+            &[][..]
+        } else {
+            pre_slice
+        };
         if matches!(pre_slice.last(), Some(NPItem::Connector)) {
             let seg = &pre_slice[..pre_slice.len() - 1];
             let has_constraint = seg.iter().any(|item| {
@@ -1404,7 +2408,18 @@ impl<'a> ParsedRequirementNP<'a> {
                     )
                 });
                 if has_constraint {
-                    if let Some(q) = self.build_unquoted_query_from_slice(seg, false, index) {
+                    let seg_has_level = seg.iter().any(|item| matches!(item, NPItem::Level(..)));
+                    if !conjunctive_pre.is_empty() && !seg_has_level {
+                        let mut combined = Vec::with_capacity(conjunctive_pre.len() + seg.len());
+                        combined.extend_from_slice(conjunctive_pre);
+                        combined.extend_from_slice(seg);
+                        if let Some(q) =
+                            self.build_unquoted_query_from_slice(&combined, false, index)
+                        {
+                            out.push(q);
+                        }
+                    } else if let Some(q) = self.build_unquoted_query_from_slice(seg, false, index)
+                    {
                         out.push(q);
                     }
                 }
@@ -1601,8 +2616,8 @@ impl<'a> ParsedRequirementNP<'a> {
             arch_query = wrap_with_exclusion(arch_query, ex);
         }
         for &ex_name in &self.except_names {
-            if let Some(ex_id) = index.lookup_card_id_by_name(ex_name) {
-                arch_query = wrap_with_exclusion(arch_query, CardQuery::NamedCard(ex_id));
+            if let Some(ex_q) = resolve_except_name_query(ex_name, index) {
+                arch_query = wrap_with_exclusion(arch_query, ex_q);
             }
         }
 
@@ -1733,23 +2748,8 @@ impl<'a> ParsedRequirementNP<'a> {
         }
 
         let mut prefix_parts = Vec::new();
-        match level_constraints.as_slice() {
-            &[(kind, op, val)] => {
-                let prefix = kind.prefix_str();
-                let suffix = match op {
-                    CmpOp::Le => " or lower",
-                    CmpOp::Ge => " or higher",
-                    CmpOp::Eq => "",
-                };
-                prefix_parts.push(format!("{prefix}{val}{suffix}"));
-            }
-            many if !many.is_empty() => {
-                let kind = many[0].0;
-                let prefix = kind.prefix_str();
-                let nums: Vec<String> = many.iter().map(|(_, _, v)| v.to_string()).collect();
-                prefix_parts.push(format!("{prefix}{}", nums.join("/")));
-            }
-            _ => {}
+        if !level_constraints.is_empty() {
+            prefix_parts.push(format_level_constraints_label(&level_constraints));
         }
         let lower_suffix = category_suffix.to_ascii_lowercase();
         if has_tuner && !lower_suffix.contains("tuner") {
@@ -1793,12 +2793,16 @@ impl<'a> ParsedRequirementNP<'a> {
                     StatKind::Atk => "ATK",
                     StatKind::Def => "DEF",
                 };
-                let op_str = match op {
-                    CmpOp::Le => " or less ",
-                    CmpOp::Ge => " or more ",
-                    CmpOp::Eq => " ",
-                };
-                stat_labels.push(format!("{value}{op_str}{stat_name}"));
+                if value == STAT_QUESTION_MARK {
+                    stat_labels.push(format!("? {stat_name}"));
+                } else {
+                    let op_str = match op {
+                        CmpOp::Le => " or less ",
+                        CmpOp::Ge => " or more ",
+                        CmpOp::Eq => " ",
+                    };
+                    stat_labels.push(format!("{value}{op_str}{stat_name}"));
+                }
             }
             let joiner = if self.post_stats_is_or {
                 " or "
@@ -1809,6 +2813,82 @@ impl<'a> ParsedRequirementNP<'a> {
         }
 
         label
+    }
+}
+
+fn format_level_constraints_label(many: &[(LevelKind, CmpOp, u8)]) -> String {
+    match many {
+        &[(kind, op, val)] => {
+            let prefix = kind.prefix_str();
+            let suffix = match op {
+                CmpOp::Le => " or lower",
+                CmpOp::Ge => " or higher",
+                CmpOp::Eq => "",
+            };
+            format!("{prefix}{val}{suffix}")
+        }
+        many if !many.is_empty() => {
+            let first_kind = many[0].0;
+            let all_same_kind_eq = many
+                .iter()
+                .all(|&(k, op, _)| k == first_kind && op == CmpOp::Eq);
+            if all_same_kind_eq {
+                let prefix = first_kind.prefix_str();
+                let nums: Vec<String> = many.iter().map(|(_, _, v)| v.to_string()).collect();
+                format!("{prefix}{}", nums.join("/"))
+            } else {
+                many.iter()
+                    .map(|&(kind, op, val)| {
+                        let prefix = kind.prefix_str();
+                        let suffix = match op {
+                            CmpOp::Le => " or lower",
+                            CmpOp::Ge => " or higher",
+                            CmpOp::Eq => "",
+                        };
+                        format!("{prefix}{val}{suffix}")
+                    })
+                    .collect::<Vec<_>>()
+                    .join(" or ")
+            }
+        }
+        _ => String::new(),
+    }
+}
+
+/// Resolves the enclosing `ParsedRequirementNP`'s compound archetype label when the quoted
+/// archetype at `span` in `raw_text` has compound modifiers (e.g., `Level 4 or lower "Appliancer" monster`
+/// or `Level 4 "Springans" monsters`).
+pub fn resolve_archetype_compound_label_in_text(
+    raw_text: &str,
+    span: Span,
+    arch_name: &str,
+    category_suffix: &str,
+) -> Option<String> {
+    let clause_start = raw_text[..span.start.min(raw_text.len())]
+        .rfind([':', ';', '.', '\n'])
+        .map(|i| i + 1)
+        .unwrap_or(0);
+    let clause_end = raw_text[span.end.min(raw_text.len())..]
+        .find([':', ';', '.', '\n'])
+        .map(|i| span.end + i)
+        .unwrap_or(raw_text.len());
+    let clause_slice = &raw_text[clause_start..clause_end];
+    let rel_span = Span::new(
+        span.start.saturating_sub(clause_start),
+        span.end.saturating_sub(clause_start),
+    );
+    let tokens = tokenize_psct(clause_slice);
+    let nps = scan_clause_nps(&tokens);
+    let np = nps.iter().find(|np| {
+        np.items
+            .iter()
+            .any(|item| matches!(item, NPItem::Quoted(_, sp) if *sp == rel_span))
+    })?;
+    let compound = np.format_compound_archetype_label(arch_name, category_suffix);
+    if compound != format_archetype_label(arch_name, category_suffix) {
+        Some(compound)
+    } else {
+        None
     }
 }
 
@@ -1865,6 +2945,12 @@ pub fn is_archetype_span_constrained_or_disjunctive(
 }
 
 fn is_excluded_start_in_tokens(tokens: &[SpannedToken<'_>], pos: usize) -> bool {
+    if matches!(
+        tokens[pos].tok,
+        Token::Comma | Token::Slash | Token::Or | Token::And | Token::AndOr | Token::Through
+    ) {
+        return true;
+    }
     if tokens[pos].tok == Token::SubType(SubTypeToken::Field) {
         if tokens[pos].slice == "field" {
             return true;
@@ -1893,7 +2979,10 @@ fn is_excluded_start_in_tokens(tokens: &[SpannedToken<'_>], pos: usize) -> bool 
     {
         return true;
     }
-    if tokens[pos].tok == Token::Quoted {
+    if matches!(
+        tokens[pos].tok,
+        Token::Quoted | Token::HeadCategory(_) | Token::SubType(_)
+    ) {
         let mut idx = pos;
         while idx > 0 {
             let tok = &tokens[idx - 1];
@@ -1904,9 +2993,10 @@ fn is_excluded_start_in_tokens(tokens: &[SpannedToken<'_>], pos: usize) -> bool 
                 && idx >= 2
                 && tokens[idx - 2].slice.eq_ignore_ascii_case("other")
             {
-                return tokens.get(pos + 1).is_some_and(|next| {
-                    matches!(next.tok, Token::HeadCategory(_) | Token::SubType(_))
-                });
+                return tokens[pos].tok != Token::Quoted
+                    || tokens.get(pos + 1).is_some_and(|next| {
+                        matches!(next.tok, Token::HeadCategory(_) | Token::SubType(_))
+                    });
             }
             if matches!(tok.tok, Token::Number(1)) {
                 if idx >= 2 && tokens[idx - 2].tok == Token::Except {
@@ -1920,7 +3010,12 @@ fn is_excluded_start_in_tokens(tokens: &[SpannedToken<'_>], pos: usize) -> bool 
                 || tok.slice.eq_ignore_ascii_case("the")
                 || matches!(
                     tok.tok,
-                    Token::Quoted | Token::Comma | Token::Or | Token::And | Token::AndOr
+                    Token::Quoted
+                        | Token::SubType(_)
+                        | Token::Comma
+                        | Token::Or
+                        | Token::And
+                        | Token::AndOr
                 )
             {
                 idx -= 1;
@@ -1937,6 +3032,61 @@ pub(crate) fn scan_clause_nps<'a>(tokens: &[SpannedToken<'a>]) -> Vec<ParsedRequ
     let mut nps = Vec::new();
     let mut i = 0usize;
     while i < tokens.len() {
+        // Also scan appositive parenthesized requirement lists like
+        // `(1 Level 8 or higher Tuner and 1 non-Tuner Synchro Monster)` or `(1 Psychic-Type Tuner and 1 Psychic-Type non-Tuner)`
+        if !tokens[i].in_paren && tokens[i].tok == Token::LParen {
+            if let Some(rparen_rel) = tokens[i + 1..]
+                .iter()
+                .position(|t| !t.in_paren && t.tok == Token::RParen)
+            {
+                let inner = &tokens[i + 1..i + 1 + rparen_rel];
+                let preceded_by_as = i > 0 && tokens[i - 1].slice.eq_ignore_ascii_case("as");
+                let has_head_cat = inner
+                    .iter()
+                    .any(|t| matches!(t.tok, Token::HeadCategory(_)));
+                let has_constraining_modifier = inner.iter().any(|t| {
+                    matches!(
+                        t.tok,
+                        Token::LevelRankLinkKw(_)
+                            | Token::LinkRating(_)
+                            | Token::Attribute(_)
+                            | Token::NonAttribute(_)
+                            | Token::Race(_)
+                            | Token::NonRace(_)
+                            | Token::SubType(_)
+                            | Token::NonSubType(_)
+                            | Token::Quoted
+                    )
+                });
+                let has_sentence_punct_or_stat_block = inner.iter().any(|t| {
+                    matches!(
+                        t.tok,
+                        Token::Period | Token::Colon | Token::Semicolon | Token::StatKw(_)
+                    )
+                });
+                let starts_with_req_count = inner
+                    .first()
+                    .is_some_and(|first| matches!(first.tok, Token::Number(1..=4) | Token::UpToKw));
+                if !preceded_by_as
+                    && has_head_cat
+                    && has_constraining_modifier
+                    && !has_sentence_punct_or_stat_block
+                    && starts_with_req_count
+                {
+                    let unparen_inner: Vec<SpannedToken<'a>> = inner
+                        .iter()
+                        .copied()
+                        .map(|mut t| {
+                            t.in_paren = false;
+                            t
+                        })
+                        .collect();
+                    nps.extend(scan_clause_nps(&unparen_inner));
+                }
+                i += rparen_rel + 2;
+                continue;
+            }
+        }
         // Do not start an NP at a quote or modifier that is preceded by `mentions` or `except`
         if is_excluded_start_in_tokens(tokens, i) {
             i += 1;
@@ -1952,6 +3102,46 @@ pub(crate) fn scan_clause_nps<'a>(tokens: &[SpannedToken<'a>]) -> Vec<ParsedRequ
         }
     }
     nps
+}
+
+/// Parses a pure modifier chain (`Level/Rank/Link` + `Attribute` + `Race`) with no trailing head category
+/// as an implied `HeadCategory::Monster` when the bullet intro sentence specifies `following monsters`.
+pub(crate) fn parse_headless_monster_bullet_np<'a>(
+    tokens: &[SpannedToken<'a>],
+) -> Option<ParsedRequirementNP<'a>> {
+    let start_tok = tokens
+        .iter()
+        .find(|t| !t.in_paren && t.tok != Token::Bullet)?;
+    let start_idx = tokens
+        .iter()
+        .position(|t| t.span.start == start_tok.span.start)?;
+    let mut slice = &tokens[start_idx..];
+    let items: Vec<NPItem<'a>> = repeat(1.., parse_np_pre_item).parse_next(&mut slice).ok()?;
+    let all_consumed = slice
+        .iter()
+        .all(|t| matches!(t.tok, Token::Period | Token::Comma));
+    if !all_consumed {
+        return None;
+    }
+    let has_modifier = items.iter().any(|item| {
+        matches!(
+            item,
+            NPItem::Level(..) | NPItem::Attr(_) | NPItem::Race(_) | NPItem::SubType(_)
+        )
+    });
+    if !has_modifier {
+        return None;
+    }
+    let consumed_count = tokens[start_idx..].len() - slice.len();
+    let end_span = tokens[start_idx + consumed_count.saturating_sub(1)].span;
+    Some(ParsedRequirementNP {
+        span: Span::new(start_tok.span.start, end_span.end),
+        items,
+        head_cat: HeadCategory::Monster,
+        post_stats: Vec::new(),
+        post_stats_is_or: false,
+        except_names: Vec::new(),
+    })
 }
 
 /// Attempts to parse a natural-language PSCT requirement clause or sub-clause into `CardQuery` ASTs
@@ -2003,7 +3193,12 @@ pub fn extract_queries_from_clause_with_anchor_info(
     }
 
     // Scan all compositional `CardRequirementNP` phrases in the token stream
-    let nps = scan_clause_nps(&tokens);
+    let mut nps = scan_clause_nps(&tokens);
+    if nps.is_empty() && contains_ignore_ascii_case(sentence_prefix, "following monsters") {
+        if let Some(bullet_np) = parse_headless_monster_bullet_np(&tokens) {
+            nps.push(bullet_np);
+        }
+    }
 
     // 2. Extract quoted archetype requirements, enriching them with any pre/post modifiers from their enclosing `CardRequirementNP`
     let mut folded_single_arch_nps = Vec::new();
@@ -2016,22 +3211,30 @@ pub fn extract_queries_from_clause_with_anchor_info(
         let lower_inner = inner.to_ascii_lowercase();
         if is_token_entity_name(&lower_inner)
             || (!is_known_card && is_counter_entity_name(&lower_inner))
-        {
-            continue;
-        }
-        if crate::db::is_negative_or_excluded_card_reference(clause_text, q.outer)
-            || crate::db::is_restriction_self_reference(clause_text, q.outer)
+            || lower_inner.starts_with("your opponent ")
+            || lower_inner.starts_with("you must ")
+            || lower_inner.starts_with("both players ")
+            || lower_inner.starts_with("each player ")
+            || lower_inner.starts_with("neither player ")
+            || crate::lexer::is_replacement_effect_quote(clause_text.as_bytes(), q.outer.start)
         {
             continue;
         }
         let before_quote = &clause_text[..q.outer.start];
         let after_quote = &clause_text[q.outer.end..];
-        if let Some(category_suffix) = detect_archetype_context_with_card_check(
+        let archetype_ctx = detect_archetype_context_with_card_check(
             inner,
             before_quote,
             after_quote,
             is_known_card,
-        ) {
+        );
+        if crate::db::is_negative_or_excluded_card_reference(clause_text, q.outer)
+            || (archetype_ctx.is_none()
+                && crate::db::is_restriction_self_reference(clause_text, q.outer))
+        {
+            continue;
+        }
+        if let Some(category_suffix) = archetype_ctx {
             let setcode = index.lookup_archetype_setcode(inner);
             let enclosing_np = nps.iter().find(|np| {
                 np.items
@@ -2101,6 +3304,48 @@ pub fn extract_queries_from_clause_with_anchor_info(
             if !results.iter().any(|(l, _, _)| l == &label) {
                 results.push((label, final_query, true));
             }
+        } else if is_known_card {
+            if let Some(card_id) = index.lookup_card_id_by_name(inner) {
+                let after_tokens = tokenize_psct(after_quote);
+                let mut stat_slice = after_tokens.as_slice();
+                if let Ok((post_stats, post_stats_is_or)) =
+                    parse_post_stat_clause.parse_next(&mut stat_slice)
+                {
+                    if !post_stats.is_empty() {
+                        let mut stat_queries = Vec::with_capacity(post_stats.len());
+                        let mut stat_labels = Vec::with_capacity(post_stats.len());
+                        for (kind, op, value) in post_stats {
+                            stat_queries.push(CardQuery::Stat { kind, op, value });
+                            let stat_name = match kind {
+                                StatKind::Atk => "ATK",
+                                StatKind::Def => "DEF",
+                            };
+                            if value == STAT_QUESTION_MARK {
+                                stat_labels.push(format!("? {stat_name}"));
+                            } else {
+                                let op_str = match op {
+                                    CmpOp::Le => " or less ",
+                                    CmpOp::Ge => " or more ",
+                                    CmpOp::Eq => " ",
+                                };
+                                stat_labels.push(format!("{value}{op_str}{stat_name}"));
+                            }
+                        }
+                        let mut conjuncts = vec![CardQuery::NamedCard(card_id)];
+                        if stat_queries.len() > 1 && post_stats_is_or {
+                            conjuncts.push(CardQuery::Or(stat_queries));
+                        } else {
+                            conjuncts.extend(stat_queries);
+                        }
+                        let joiner = if post_stats_is_or { " or " } else { " and " };
+                        let label = format!("\"{inner}\" with {}", stat_labels.join(joiner));
+                        let final_query = CardQuery::And(conjuncts);
+                        if !results.iter().any(|(l, _, _)| l == &label) {
+                            results.push((label, final_query, true));
+                        }
+                    }
+                }
+            }
         }
     }
 
@@ -2108,7 +3353,9 @@ pub fn extract_queries_from_clause_with_anchor_info(
     //    and any unquoted disjunct branches inside mixed NPs (e.g., `1 "Elemental HERO", "Neo-Spacian", or Level 10 monster`
     //    or `"Red-Eyes Black Dragon" or 1 Dragon Effect Monster`)
     for np in &nps {
-        if is_np_followed_by_mentions_clause(np, &tokens) {
+        if is_np_followed_by_mentions_clause(np, &tokens)
+            || is_np_prohibited_or_effect_reference(np, &tokens)
+        {
             continue;
         }
         let has_quoted = np
@@ -2142,7 +3389,7 @@ pub fn extract_queries_from_clause_with_anchor_info(
     results
 }
 
-fn is_np_followed_by_mentions_clause(
+pub(crate) fn is_np_followed_by_mentions_clause(
     np: &ParsedRequirementNP<'_>,
     tokens: &[SpannedToken<'_>],
 ) -> bool {
@@ -2150,7 +3397,7 @@ fn is_np_followed_by_mentions_clause(
         return false;
     };
     let tail = &tokens[after_idx..];
-    for idx in 0..tail.len().min(10) {
+    for idx in 0..tail.len().min(12) {
         let tok = &tail[idx];
         if !tok.in_paren
             && matches!(
@@ -2160,15 +3407,20 @@ fn is_np_followed_by_mentions_clause(
                     | Token::Period
                     | Token::Conjunction(_)
                     | Token::HeadCategory(_)
-                    | Token::Or
-                    | Token::And
-                    | Token::AndOr
             )
         {
             break;
         }
+        if !tok.in_paren && matches!(tok.tok, Token::Or | Token::And | Token::AndOr) {
+            let next_is_zone = tail[idx + 1..tail.len().min(idx + 4)]
+                .iter()
+                .any(|t| matches!(t.tok, Token::Zone(_)));
+            if !next_is_zone {
+                break;
+            }
+        }
         if tok.tok == Token::That
-            && tail[idx + 1..tail.len().min(idx + 4)]
+            && tail[idx + 1..tail.len().min(idx + 5)]
                 .iter()
                 .any(|t| t.tok == Token::MentionsMarker && !t.slice.eq_ignore_ascii_case("named"))
         {
@@ -2179,6 +3431,206 @@ fn is_np_followed_by_mentions_clause(
             && tail.get(idx + 2).is_some_and(|t| t.tok == Token::InItsText)
         {
             return true;
+        }
+    }
+    false
+}
+
+pub(crate) fn is_np_prohibited_or_effect_reference(
+    np: &ParsedRequirementNP<'_>,
+    tokens: &[SpannedToken<'_>],
+) -> bool {
+    let is_bare_category_np = np.post_stats.is_empty()
+        && np.except_names.is_empty()
+        && !np.items.iter().any(|item| {
+            matches!(
+                item,
+                NPItem::Level(..)
+                    | NPItem::Attr(_)
+                    | NPItem::NonAttr(_)
+                    | NPItem::Race(_)
+                    | NPItem::NonRace(_)
+                    | NPItem::Quoted(..)
+            )
+        });
+
+    if let Some(after_idx) = tokens.iter().position(|t| t.span.start >= np.span.end) {
+        if let Some(next_tok) = tokens.get(after_idx) {
+            if !next_tok.in_paren && next_tok.slice.to_ascii_lowercase().starts_with("effect") {
+                return true;
+            }
+        }
+        if is_bare_category_np {
+            let tail_window = &tokens[after_idx..tokens.len().min(after_idx + 8)];
+            let has_material = tail_window.iter().any(|t| {
+                t.slice.eq_ignore_ascii_case("material")
+                    || t.slice.eq_ignore_ascii_case("materials")
+            });
+            let has_this_card_or_it = tail_window.iter().any(|t| {
+                t.slice.eq_ignore_ascii_case("this") || t.slice.eq_ignore_ascii_case("it")
+            });
+            if has_material && has_this_card_or_it {
+                return true;
+            }
+        }
+    }
+    if let Some(np_idx) = tokens.iter().position(|t| t.span.start >= np.span.start) {
+        // 1. Suppress self-treatment phrases (`treated as a Normal Monster`, `Special Summon this card as a Tuner`,
+        //    `become an Effect Monster`, `While this card is a Normal Monster`)
+        let mut pre_idx = np_idx;
+        while pre_idx > 0
+            && (tokens[pre_idx - 1].slice.eq_ignore_ascii_case("a")
+                || tokens[pre_idx - 1].slice.eq_ignore_ascii_case("an")
+                || tokens[pre_idx - 1].slice.eq_ignore_ascii_case("the"))
+        {
+            pre_idx -= 1;
+        }
+        if pre_idx > 0 {
+            let prev_w = tokens[pre_idx - 1].slice;
+            if prev_w.eq_ignore_ascii_case("as")
+                || prev_w.eq_ignore_ascii_case("become")
+                || prev_w.eq_ignore_ascii_case("becomes")
+            {
+                return true;
+            }
+            if prev_w.eq_ignore_ascii_case("is")
+                && pre_idx >= 3
+                && tokens[pre_idx - 2].slice.eq_ignore_ascii_case("card")
+                && tokens[pre_idx - 3].slice.eq_ignore_ascii_case("this")
+            {
+                return true;
+            }
+        }
+
+        // 2. For bare single-category NPs (`Ritual Monster`, `Synchro Monster`, `Tuner`, `Normal Spell/Trap`, etc.),
+        //    suppress anaphoric determiners (`that`, `the`, `those`, `this`, `another`, `each`) and `opponent activates` triggers
+        if is_bare_category_np {
+            let mut det_idx = np_idx;
+            while det_idx > 0
+                && (matches!(tokens[det_idx - 1].tok, Token::Zone(DuelZone::Banished))
+                    || tokens[det_idx - 1].slice.eq_ignore_ascii_case("face-up")
+                    || tokens[det_idx - 1].slice.eq_ignore_ascii_case("face-down")
+                    || tokens[det_idx - 1].slice.eq_ignore_ascii_case("other"))
+            {
+                det_idx -= 1;
+            }
+            if det_idx > 0 {
+                let det_tok = &tokens[det_idx - 1];
+                if det_tok.tok == Token::That
+                    || det_tok.slice.eq_ignore_ascii_case("that")
+                    || det_tok.slice.eq_ignore_ascii_case("the")
+                    || det_tok.slice.eq_ignore_ascii_case("those")
+                    || det_tok.slice.eq_ignore_ascii_case("this")
+                    || det_tok.slice.eq_ignore_ascii_case("another")
+                    || det_tok.slice.eq_ignore_ascii_case("each")
+                {
+                    return true;
+                }
+            }
+        }
+
+        let mut idx = np_idx;
+        while idx > 0 {
+            let prev = &tokens[idx - 1];
+            if !prev.in_paren
+                && matches!(
+                    prev.tok,
+                    Token::Colon | Token::Semicolon | Token::Period | Token::Conjunction(_)
+                )
+            {
+                break;
+            }
+            if is_bare_category_np
+                && prev.slice.eq_ignore_ascii_case("activates")
+                && idx >= 2
+                && tokens[idx - 2].slice.eq_ignore_ascii_case("opponent")
+            {
+                return true;
+            }
+            if prev.slice.eq_ignore_ascii_case("unless") {
+                break;
+            }
+            if prev.tok == Token::Except && idx - 1 < np_idx - 1 {
+                let mut has_passive_cannot_be = false;
+                for k in (0..idx - 1).rev() {
+                    let t = &tokens[k];
+                    if !t.in_paren
+                        && matches!(
+                            t.tok,
+                            Token::Colon | Token::Semicolon | Token::Period | Token::Conjunction(_)
+                        )
+                    {
+                        break;
+                    }
+                    if (t.slice.eq_ignore_ascii_case("cannot")
+                        || t.slice.eq_ignore_ascii_case("can't"))
+                        && tokens
+                            .get(k + 1)
+                            .is_some_and(|next| next.slice.eq_ignore_ascii_case("be"))
+                    {
+                        has_passive_cannot_be = true;
+                        break;
+                    }
+                }
+                let is_except_by_or_with = tokens.get(idx).is_some_and(|next| {
+                    next.slice.eq_ignore_ascii_case("by") || next.slice.eq_ignore_ascii_case("with")
+                });
+                if has_passive_cannot_be || is_except_by_or_with {
+                    break;
+                }
+            }
+            if prev.slice.eq_ignore_ascii_case("cannot") || prev.slice.eq_ignore_ascii_case("can't")
+            {
+                let is_relative_that_cannot = idx >= 2 && tokens[idx - 2].tok == Token::That;
+                let is_protective_cannot_target = tokens.get(idx).is_some_and(|next| {
+                    next.tok == Token::ActionVerb(ActionVerbToken::Target)
+                        || next.slice.eq_ignore_ascii_case("target")
+                }) && tokens
+                    [(idx - 1).saturating_sub(5)..idx - 1]
+                    .iter()
+                    .any(|t| {
+                        t.slice.eq_ignore_ascii_case("opponent")
+                            || t.slice.eq_ignore_ascii_case("opponent's")
+                            || t.slice.eq_ignore_ascii_case("monsters")
+                            || t.slice.eq_ignore_ascii_case("they")
+                    });
+                if !is_relative_that_cannot && !is_protective_cannot_target {
+                    return true;
+                }
+            }
+            // 3. Turn-lock restrictions with `you can only [Special] Summon <NP>`
+            let is_you_can_only = prev.tok == Token::YouCanOnly
+                && !tokens
+                    .get(idx)
+                    .is_some_and(|next| next.slice.eq_ignore_ascii_case("be"));
+            if is_you_can_only {
+                let has_summon_between = tokens[idx..np_idx].iter().any(|t| {
+                    matches!(
+                        t.tok,
+                        Token::ActionVerb(
+                            ActionVerbToken::SpecialSummon
+                                | ActionVerbToken::NormalSummon
+                                | ActionVerbToken::ExtraSummon
+                        )
+                    ) || t.slice.to_ascii_lowercase().contains("summon")
+                });
+                let has_per_turn_tail =
+                    tokens[np_idx..tokens.len().min(np_idx + 10)]
+                        .iter()
+                        .any(|t| {
+                            matches!(
+                                t.tok,
+                                Token::OncePerTurn
+                                    | Token::OncePerDuel
+                                    | Token::PerTurn
+                                    | Token::EffectPerTurn
+                            )
+                        });
+                if has_summon_between && !has_per_turn_tail {
+                    return true;
+                }
+            }
+            idx -= 1;
         }
     }
     false
@@ -3037,6 +4489,25 @@ fn is_prohibition_except(tokens: &[SpannedToken<'_>], except_idx: usize) -> bool
     false
 }
 
+fn resolve_except_name_query(ex_name: &str, index: &CardIndex) -> Option<CardQuery> {
+    if is_token_entity_name(&ex_name.to_ascii_lowercase()) {
+        return None;
+    }
+    if let Some(ex_id) = index.lookup_card_id_by_name(ex_name) {
+        Some(CardQuery::NamedCard(ex_id))
+    } else if let Some(sc) = index.lookup_archetype_setcode(ex_name) {
+        Some(CardQuery::Archetype {
+            name: ex_name.to_string(),
+            setcode: Some(sc),
+        })
+    } else {
+        Some(CardQuery::Archetype {
+            name: ex_name.to_string(),
+            setcode: None,
+        })
+    }
+}
+
 fn attach_except_clause(base: CardQuery, after_text: &str, index: &CardIndex) -> CardQuery {
     let tokens = tokenize_psct(after_text);
     for (idx, tok) in tokens.iter().enumerate() {
@@ -3052,8 +4523,8 @@ fn attach_except_clause(base: CardQuery, after_text: &str, index: &CardIndex) ->
                 let mut result = base.clone();
                 let mut matched_any = false;
                 for excluded_name in excluded_names {
-                    if let Some(ex_id) = index.lookup_card_id_by_name(excluded_name) {
-                        result = wrap_with_exclusion(result, CardQuery::NamedCard(ex_id));
+                    if let Some(ex_q) = resolve_except_name_query(excluded_name, index) {
+                        result = wrap_with_exclusion(result, ex_q);
                         matched_any = true;
                     }
                 }

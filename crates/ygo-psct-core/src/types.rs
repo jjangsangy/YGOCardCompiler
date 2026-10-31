@@ -34,7 +34,7 @@ impl Span {
 
 bitflags! {
     /// Standard YGOPro / BabelCDB `datas.type` bitflags.
-    #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
     pub struct CardType: u32 {
         const MONSTER     = 0x1;
         const SPELL       = 0x2;
@@ -88,7 +88,7 @@ impl CardType {
 
 bitflags! {
     /// Standard YGOPro / BabelCDB `datas.attribute` bitflags.
-    #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
     pub struct Attribute: u32 {
         const EARTH  = 0x01;
         const WATER  = 0x02;
@@ -101,6 +101,16 @@ bitflags! {
 }
 
 impl Attribute {
+    pub const ALL_ATTRIBUTES: &[(Self, &'static str)] = &[
+        (Self::DARK, "DARK"),
+        (Self::LIGHT, "LIGHT"),
+        (Self::EARTH, "EARTH"),
+        (Self::WATER, "WATER"),
+        (Self::FIRE, "FIRE"),
+        (Self::WIND, "WIND"),
+        (Self::DIVINE, "DIVINE"),
+    ];
+
     pub const fn display_name(self) -> &'static str {
         let primary = Self::from_bits_retain(self.bits() & self.bits().wrapping_neg());
         match primary {
@@ -118,7 +128,7 @@ impl Attribute {
 
 bitflags! {
     /// Standard YGOPro / BabelCDB `datas.race` bitflags.
-    #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
     pub struct Race: u64 {
         const WARRIOR      = 0x1;
         const SPELLCASTER  = 0x2;
@@ -150,6 +160,35 @@ bitflags! {
 }
 
 impl Race {
+    pub const ALL_RACES: &[(Self, &'static str)] = &[
+        (Self::DRAGON, "Dragon"),
+        (Self::SPELLCASTER, "Spellcaster"),
+        (Self::WARRIOR, "Warrior"),
+        (Self::FIEND, "Fiend"),
+        (Self::FAIRY, "Fairy"),
+        (Self::ZOMBIE, "Zombie"),
+        (Self::MACHINE, "Machine"),
+        (Self::CYBERSE, "Cyberse"),
+        (Self::WINGEDBEAST, "Winged Beast"),
+        (Self::BEASTWARRIOR, "Beast-Warrior"),
+        (Self::BEAST, "Beast"),
+        (Self::AQUA, "Aqua"),
+        (Self::PYRO, "Pyro"),
+        (Self::ROCK, "Rock"),
+        (Self::PLANT, "Plant"),
+        (Self::INSECT, "Insect"),
+        (Self::THUNDER, "Thunder"),
+        (Self::DINOSAUR, "Dinosaur"),
+        (Self::FISH, "Fish"),
+        (Self::SEASERPENT, "Sea Serpent"),
+        (Self::REPTILE, "Reptile"),
+        (Self::PSYCHIC, "Psychic"),
+        (Self::WYRM, "Wyrm"),
+        (Self::ILLUSION, "Illusion"),
+        (Self::DIVINE, "Divine-Beast"),
+        (Self::CREATORGOD, "Creator God"),
+    ];
+
     pub const fn display_name(self) -> &'static str {
         let primary = Self::from_bits_retain(self.bits() & self.bits().wrapping_neg());
         match primary {
@@ -186,7 +225,7 @@ impl Race {
 
 bitflags! {
     /// Link Arrow bitmask stored in `card.def` for Link Monsters.
-    #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
     pub struct LinkMarkers: u32 {
         const BOTTOM_LEFT  = 0x001;
         const BOTTOM       = 0x002;
@@ -574,6 +613,21 @@ impl ParsedSentence {
             out.extend(sub.visual_steps.iter());
         }
     }
+
+    /// Collects all extracted `CardQuery` filters across Condition, Cost/Target, and Resolution sub-clauses.
+    pub fn all_queries(&self) -> Vec<&CardQuery> {
+        let mut out = Vec::new();
+        if let Some(cond) = &self.condition {
+            out.extend(cond.queries.iter());
+        }
+        if let Some(cost) = &self.cost_or_target {
+            out.extend(cost.queries.iter());
+        }
+        for sub in &self.resolution.sub_clauses {
+            out.extend(sub.queries.iter());
+        }
+        out
+    }
 }
 
 /// Clause preceding `:` (Activation condition, trigger timing, or soft OPT).
@@ -583,6 +637,8 @@ pub struct ConditionClause {
     pub colon_span: Span,
     pub leaves: Vec<AnnotatedSpan>,
     pub is_quick_effect: bool,
+    #[serde(default)]
+    pub queries: Vec<CardQuery>,
     pub visual_steps: Vec<VisualStep>,
 }
 
@@ -594,6 +650,8 @@ pub struct CostOrTargetClause {
     pub leaves: Vec<AnnotatedSpan>,
     pub is_quick_effect: bool,
     pub targets: bool,
+    #[serde(default)]
+    pub queries: Vec<CardQuery>,
     pub visual_steps: Vec<VisualStep>,
 }
 

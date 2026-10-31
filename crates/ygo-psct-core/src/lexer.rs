@@ -38,6 +38,7 @@ pub enum LevelKind {
     Link,
     LevelRank,
     LevelLink,
+    RankLink,
     LevelRankLink,
 }
 
@@ -49,6 +50,7 @@ impl LevelKind {
             Self::Link => "Link-",
             Self::LevelRank => "Level/Rank ",
             Self::LevelLink => "Level/Link ",
+            Self::RankLink => "Rank/Link ",
             Self::LevelRankLink => "Level/Rank/Link ",
         }
     }
@@ -756,7 +758,7 @@ impl ProtectionMap {
 }
 
 pub(crate) fn is_replacement_effect_quote(bytes: &[u8], quote_pos: usize) -> bool {
-    let mut start = quote_pos.saturating_sub(55);
+    let mut start = quote_pos.saturating_sub(80);
     while start < quote_pos && (bytes[start] & 0b1100_0000) == 0b1000_0000 {
         start += 1;
     }
@@ -764,16 +766,25 @@ pub(crate) fn is_replacement_effect_quote(bytes: &[u8], quote_pos: usize) -> boo
         return false;
     };
     let tokens = tokenize_psct(prefix);
-    match tokens.as_slice() {
-        [.., prev, last]
-            if (prev.tok == Token::SubType(SubTypeToken::Effect)
-                || prev.slice.eq_ignore_ascii_case("effects")
-                || prefix[..last.span.start].trim_end().ends_with('"'))
-                && (last.slice.eq_ignore_ascii_case("becomes")
-                    || last.slice.eq_ignore_ascii_case("become")) =>
-        {
-            true
+    if let Some(last) = tokens.last() {
+        if last.slice.eq_ignore_ascii_case("becomes") || last.slice.eq_ignore_ascii_case("become") {
+            let clause_tokens = match tokens[..tokens.len() - 1].iter().rposition(|t| {
+                !t.in_paren && matches!(t.tok, Token::Colon | Token::Semicolon | Token::Period)
+            }) {
+                Some(idx) => &tokens[idx + 1..tokens.len() - 1],
+                None => &tokens[..tokens.len() - 1],
+            };
+            if clause_tokens.iter().any(|t| {
+                t.tok == Token::SubType(SubTypeToken::Effect)
+                    || t.slice.eq_ignore_ascii_case("effect")
+                    || t.slice.eq_ignore_ascii_case("effects")
+            }) || prefix[..last.span.start].trim_end().ends_with('"')
+            {
+                return true;
+            }
         }
+    }
+    match tokens.as_slice() {
         [.., prev, last] => {
             (prev.slice.eq_ignore_ascii_case("effect") && last.tok == Token::Comma)
                 || (prev.slice.eq_ignore_ascii_case("card's")

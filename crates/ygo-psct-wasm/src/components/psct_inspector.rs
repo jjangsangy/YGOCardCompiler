@@ -3,7 +3,10 @@ use dioxus::prelude::*;
 use std::rc::Rc;
 use ygo_psct_core::db::CardIndex;
 use ygo_psct_core::ner::annotate_clause_span;
-use ygo_psct_core::query::{build_archetype_query, format_archetype_label, CardQuery};
+use ygo_psct_core::query::{
+    build_archetype_query, format_archetype_label, resolve_archetype_compound_label_in_text,
+    CardQuery,
+};
 use ygo_psct_core::svg_card::ocg_circled_number;
 use ygo_psct_core::types::{
     AnnotatedSpan, Block, CardData, CardDocument, ConjunctionKind, EntitySpan, ParsedSentence, Span,
@@ -331,6 +334,8 @@ pub fn PsctInspectorView(
                             active_conjunction,
                             active_query,
                             is_playing,
+                            card_id: card.id,
+                            card_name: card.name.clone(),
                         }
                     }
                 }
@@ -363,6 +368,8 @@ pub fn PsctInspectorView(
                         active_conjunction,
                         active_query,
                         is_playing,
+                        card_id: card.id,
+                        card_name: card.name.clone(),
                     }
                 }
             }
@@ -434,6 +441,8 @@ pub fn PsctBlocksView(
     active_conjunction: Signal<Option<ConjunctionKind>>,
     active_query: Signal<Option<ActiveRequirementQuery>>,
     is_playing: Signal<bool>,
+    #[props(default)] card_id: u32,
+    #[props(default)] card_name: String,
 ) -> Element {
     rsx! {
         for block in blocks {
@@ -441,6 +450,7 @@ pub fn PsctBlocksView(
                 IndexedBlock::MaterialLine { block_idx, leaves, query } => {
                     let raw = raw_text.clone();
                     let q_clone = query.clone();
+                    let cname = card_name.clone();
                     rsx! {
                         div {
                             key: "block-{block_idx}",
@@ -463,12 +473,15 @@ pub fn PsctBlocksView(
                                 raw_text: raw,
                                 leaves,
                                 active_query,
+                                card_id,
+                                card_name: cname,
                             }
                         }
                     }
                 }
                 IndexedBlock::SummonCondition { block_idx, leaves } => {
                     let raw = raw_text.clone();
+                    let cname = card_name.clone();
                     rsx! {
                         div {
                             key: "block-{block_idx}",
@@ -482,12 +495,15 @@ pub fn PsctBlocksView(
                                 raw_text: raw,
                                 leaves,
                                 active_query,
+                                card_id,
+                                card_name: cname,
                             }
                         }
                     }
                 }
                 IndexedBlock::InherentSummon { block_idx, step_start, step_count, leaves } => {
                     let raw = raw_text.clone();
+                    let cname = card_name.clone();
                     let steps_click = visual_steps.clone();
                     let steps_hover = visual_steps.clone();
                     let is_active = is_step_range_active(
@@ -538,6 +554,8 @@ pub fn PsctBlocksView(
                                 raw_text: raw,
                                 leaves,
                                 active_query,
+                                card_id,
+                                card_name: cname,
                             }
                         }
                     }
@@ -552,6 +570,7 @@ pub fn PsctBlocksView(
                 } => {
                     let circled = ocg_circled_number(effect_index);
                     let raw = raw_text.clone();
+                    let cname = card_name.clone();
                     let steps_for_effect = visual_steps.clone();
                     rsx! {
                         div {
@@ -597,6 +616,8 @@ pub fn PsctBlocksView(
                                             active_conjunction,
                                             active_query,
                                             is_playing,
+                                            card_id,
+                                            card_name: cname.clone(),
                                         }
                                     }
                                 }
@@ -623,6 +644,7 @@ pub fn PsctBlocksView(
                                                 };
                                                 let steps_b_click = visual_steps.clone();
                                                 let steps_b_hover = visual_steps.clone();
+                                                let b_cname = cname.clone();
                                                 rsx! {
                                                     li {
                                                         key: "bullet-{b_idx}",
@@ -662,6 +684,8 @@ pub fn PsctBlocksView(
                                                             active_conjunction,
                                                             active_query,
                                                             is_playing,
+                                                            card_id,
+                                                            card_name: b_cname,
                                                         }
                                                     }
                                                 }
@@ -675,6 +699,7 @@ pub fn PsctBlocksView(
                 }
                 IndexedBlock::RestrictionBlock { block_idx, leaves } => {
                     let raw = raw_text.clone();
+                    let cname = card_name.clone();
                     rsx! {
                         div {
                             key: "block-{block_idx}",
@@ -688,12 +713,15 @@ pub fn PsctBlocksView(
                                 raw_text: raw,
                                 leaves,
                                 active_query,
+                                card_id,
+                                card_name: cname,
                             }
                         }
                     }
                 }
                 IndexedBlock::FlavorOrReminder { block_idx, leaves } => {
                     let raw = raw_text.clone();
+                    let cname = card_name.clone();
                     rsx! {
                         div {
                             key: "block-{block_idx}",
@@ -703,6 +731,8 @@ pub fn PsctBlocksView(
                                 raw_text: raw,
                                 leaves,
                                 active_query,
+                                card_id,
+                                card_name: cname,
                             }
                         }
                     }
@@ -723,6 +753,8 @@ pub fn PsctSentenceView(
     active_conjunction: Signal<Option<ConjunctionKind>>,
     active_query: Signal<Option<ActiveRequirementQuery>>,
     is_playing: Signal<bool>,
+    #[props(default)] card_id: u32,
+    #[props(default)] card_name: String,
 ) -> Element {
     let sent = &indexed_sent.sentence;
 
@@ -745,6 +777,7 @@ pub fn PsctSentenceView(
                     let steps_click = visual_steps.clone();
                     let steps_hover = visual_steps.clone();
                     let raw = raw_text.clone();
+                    let cname = card_name.clone();
                     let leaves = cond.leaves.clone();
                     rsx! {
                         span {
@@ -780,6 +813,8 @@ pub fn PsctSentenceView(
                                 raw_text: raw,
                                 leaves,
                                 active_query,
+                                card_id,
+                                card_name: cname,
                             }
                             span { class: "psct-delimiter psct-colon", ":" }
                         }
@@ -804,6 +839,7 @@ pub fn PsctSentenceView(
                     let steps_click = visual_steps.clone();
                     let steps_hover = visual_steps.clone();
                     let raw = raw_text.clone();
+                    let cname = card_name.clone();
                     let leaves = cost.leaves.clone();
                     rsx! {
                         span {
@@ -839,6 +875,8 @@ pub fn PsctSentenceView(
                                 raw_text: raw,
                                 leaves,
                                 active_query,
+                                card_id,
+                                card_name: cname,
                             }
                             span { class: "psct-delimiter psct-semicolon", ";" }
                         }
@@ -902,6 +940,7 @@ pub fn PsctSentenceView(
                             let steps_click = visual_steps.clone();
                             let steps_hover = visual_steps.clone();
                             let raw = raw_text.clone();
+                            let cname = card_name.clone();
                             let leaves = sub.leaves.clone();
                             rsx! {
                                 span {
@@ -936,6 +975,8 @@ pub fn PsctSentenceView(
                                         raw_text: raw,
                                         leaves,
                                         active_query,
+                                        card_id,
+                                        card_name: cname,
                                     }
                                 }
                             }
@@ -1007,13 +1048,40 @@ pub fn PsctLeavesView(
     raw_text: String,
     leaves: Vec<AnnotatedSpan>,
     active_query: Signal<Option<ActiveRequirementQuery>>,
+    #[props(default)] card_id: u32,
+    #[props(default)] card_name: String,
 ) -> Element {
     rsx! {
         for (leaf_idx , leaf) in leaves.into_iter().enumerate() {
             {
                 let text = leaf.span.slice(&raw_text).to_string();
                 let entity_for_click = leaf.entity.clone();
-                match leaf.entity {
+                let is_self = match &leaf.entity {
+                    EntitySpan::Card { id, name } => {
+                        (card_id != 0 && *id == card_id)
+                            || (!card_name.is_empty() && name.eq_ignore_ascii_case(&card_name))
+                            || (card_id == 0 && card_name.is_empty())
+                    }
+                    EntitySpan::Archetype { name, .. } => {
+                        (!card_name.is_empty() && name.eq_ignore_ascii_case(&card_name))
+                            || (card_id == 0 && card_name.is_empty())
+                    }
+                    _ => false,
+                };
+                let is_suppressed_ref = matches!(
+                    leaf.entity,
+                    EntitySpan::Card { .. } | EntitySpan::Archetype { .. }
+                ) && (ygo_psct_core::db::is_negative_or_excluded_card_reference(
+                    &raw_text,
+                    leaf.span,
+                ) || (is_self
+                    && ygo_psct_core::db::is_restriction_self_reference(&raw_text, leaf.span)));
+                if is_suppressed_ref {
+                    rsx! {
+                        span { key: "leaf-{leaf_idx}", "{text}" }
+                    }
+                } else {
+                    match leaf.entity {
                     EntitySpan::PlainText => rsx! {
                         span { key: "leaf-{leaf_idx}", "{text}" }
                     },
@@ -1043,6 +1111,12 @@ pub fn PsctLeavesView(
                     } => {
                         let code = setcode.unwrap_or(0);
                         let code_hex = format!("0x{code:04x}");
+                        let compound_label_opt = resolve_archetype_compound_label_in_text(
+                            &raw_text,
+                            leaf.span,
+                            &name,
+                            &category_suffix,
+                        );
                         rsx! {
                             span {
                                 key: "leaf-{leaf_idx}",
@@ -1054,7 +1128,10 @@ pub fn PsctLeavesView(
                                 title: "Click to view all \"{name}\" {category_suffix}",
                                 onclick: move |evt| {
                                     evt.stop_propagation();
-                                    if let Some(q) = active_query_for_entity(&entity_for_click) {
+                                    if let Some(mut q) = active_query_for_entity(&entity_for_click) {
+                                        if let Some(ref compound_lbl) = compound_label_opt {
+                                            q.label = compound_lbl.clone();
+                                        }
                                         active_query.set(Some(q));
                                     }
                                 },
@@ -1115,6 +1192,7 @@ pub fn PsctLeavesView(
                         }
                     },
                 }
+                }
             }
         }
     }
@@ -1126,6 +1204,8 @@ pub fn AnnotatedTextSliceView(
     text: String,
     card_index: Signal<Rc<CardIndex>>,
     active_query: Signal<Option<ActiveRequirementQuery>>,
+    #[props(default)] card_id: u32,
+    #[props(default)] card_name: String,
 ) -> Element {
     let idx_rc = card_index();
     let leaves = annotate_clause_span(&text, Span::new(0, text.len()), idx_rc.ner(), Some(&idx_rc));
@@ -1134,6 +1214,8 @@ pub fn AnnotatedTextSliceView(
             raw_text: text,
             leaves,
             active_query,
+            card_id,
+            card_name,
         }
     }
 }

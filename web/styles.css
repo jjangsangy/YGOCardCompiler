@@ -1162,8 +1162,7 @@ a.primary-btn {
 }
 
 .corpus-filter-bar,
-.sandbox-presets,
-.drawer-quick-queries {
+.sandbox-presets {
   display: flex;
   flex-wrap: wrap;
   gap: 0.36rem;
@@ -1993,4 +1992,121 @@ a.primary-btn {
 .frame-tag-token {
   background: #64748b;
   color: #f8fafc;
+}
+
+/* Master Duel Meta–Style Multi-Faceted Filter Panels */
+.mdm-facet-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 0.55rem;
+  padding: 0.65rem 0.8rem;
+  background: rgba(15, 23, 42, 0.78);
+  border: 1px solid rgba(56, 189, 248, 0.25);
+  border-radius: 10px;
+}
+
+.drawer-facet-panel {
+  padding: 0.58rem 0.72rem;
+}
+
+.mdm-facet-top-row {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  align-items: center;
+  gap: 0.5rem 0.9rem;
+}
+
+.mdm-facet-group {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.32rem;
+}
+
+.mdm-facet-controls-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.55rem 0.85rem;
+}
+
+.mdm-facet-select-wrap {
+  display: flex;
+  align-items: center;
+  gap: 0.38rem;
+  flex-wrap: wrap;
+}
+
+.mdm-facet-select {
+  background: rgba(9, 13, 22, 0.92);
+  border: 1px solid rgba(71, 85, 105, 0.85);
+  border-radius: 6px;
+  color: #f8fafc;
+  padding: 0.28rem 0.52rem;
+  font-size: 0.76rem;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.mdm-facet-select:focus {
+  border-color: #38bdf8;
+  outline: none;
+}
+
+.mdm-quick-level-pills {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.22rem;
+}
+
+.mdm-lv-chip {
+  padding: 0.2rem 0.44rem;
+  font-size: 0.72rem;
+  min-width: 1.65rem;
+  text-align: center;
+}
+
+.mdm-archetype-wrap {
+  flex: 1 1 200px;
+}
+
+.mdm-archetype-input {
+  max-width: 260px;
+  padding: 0.28rem 0.55rem;
+  font-size: 0.76rem;
+}
+
+.mdm-race-pills-row {
+  padding-top: 0.2rem;
+  border-top: 1px solid rgba(51, 65, 85, 0.5);
+}
+
+.mdm-facet-expanded-box {
+  display: flex;
+  flex-direction: column;
+  gap: 0.45rem;
+  padding-top: 0.4rem;
+  border-top: 1px solid rgba(51, 65, 85, 0.6);
+}
+
+.mdm-reset-chip {
+  background: rgba(185, 28, 28, 0.25);
+  border-color: rgba(248, 113, 113, 0.6);
+  color: #fecaca;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.mdm-filter-toggle-btn {
+  white-space: nowrap;
+  flex-shrink: 0;
+  font-weight: 700;
+}
+
+.mdm-reset-chip:hover {
+  background: #dc2626;
+  border-color: #f87171;
+  color: #ffffff;
 }

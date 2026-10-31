@@ -5,8 +5,9 @@ use ygo_psct_core::db::{
     is_negative_or_excluded_card_reference, is_restriction_self_reference, CardIndex,
 };
 use ygo_psct_core::query::{
-    build_archetype_query, extract_queries_from_clause_with_anchor_info, format_archetype_label,
-    is_archetype_span_constrained_or_disjunctive, CardQuery,
+    build_archetype_query, contains_ignore_ascii_case, decompose_composite_subtype_race_archetype,
+    extract_queries_from_clause_with_anchor_info, format_archetype_label,
+    is_archetype_span_constrained_or_disjunctive, CardCategoryFilter, CardQuery, CardSearchFilter,
 };
 use ygo_psct_core::types::{ArtPointer, Block, CardData, CardDocument, EntitySpan};
 
@@ -28,6 +29,7 @@ pub struct CardSummary {
     pub level: u8,
     pub atk: i32,
     pub def: i32,
+    pub setcode: u64,
     pub art: Option<ArtPointer>,
 }
 
@@ -42,8 +44,63 @@ impl From<&CardData> for CardSummary {
             level: c.level_or_rank(),
             atk: c.atk,
             def: c.def,
+            setcode: c.setcode,
             art: c.art,
         }
+    }
+}
+
+impl CardSummary {
+    #[inline]
+    pub fn has_setcode(&self, target: u16) -> bool {
+        if target == 0 {
+            return false;
+        }
+        let target_base = target & 0x0FFF;
+        let target_sub = target & 0xF000;
+        let mut raw = self.setcode;
+        for _ in 0..4 {
+            let part = (raw & 0xFFFF) as u16;
+            if part != 0 {
+                let part_base = part & 0x0FFF;
+                let part_sub = part & 0xF000;
+                if part_base == target_base && (part_sub & target_sub) == target_sub {
+                    return true;
+                }
+            }
+            raw >>= 16;
+        }
+        false
+    }
+
+    #[inline]
+    pub fn matches_filter(&self, filter: &CardSearchFilter, index: Option<&CardIndex>) -> bool {
+        if !filter.matches_bits(
+            self.card_type_bits,
+            self.race_bits,
+            self.attribute_bits,
+            self.level,
+        ) {
+            return false;
+        }
+        if let Some(ref arch_raw) = filter.archetype {
+            let arch = arch_raw.trim();
+            if !arch.is_empty() {
+                if let Some(idx) = index {
+                    let alt_codes = idx.lookup_all_archetype_setcodes(arch);
+                    if alt_codes.iter().any(|&c| c != 0) {
+                        return alt_codes.iter().any(|&c| c != 0 && self.has_setcode(c));
+                    }
+                    if let Some(code) = idx.lookup_archetype_setcode(arch) {
+                        if code != 0 {
+                            return self.has_setcode(code);
+                        }
+                    }
+                }
+                return contains_ignore_ascii_case(&self.name, arch);
+            }
+        }
+        true
     }
 }
 
@@ -70,6 +127,17 @@ pub fn extract_archetype_name(q: &CardQuery) -> Option<&str> {
     }
 }
 
+fn has_category_constraint(q: &CardQuery) -> bool {
+    match q {
+        CardQuery::Category(_) => true,
+        CardQuery::And(children) | CardQuery::Or(children) => {
+            children.iter().any(has_category_constraint)
+        }
+        CardQuery::Except(base, _) => has_category_constraint(base),
+        _ => false,
+    }
+}
+
 fn is_redundant_archetype_group(
     query: &CardQuery,
     matches: &[CardSummary],
@@ -88,7 +156,11 @@ fn is_redundant_archetype_group(
                 .iter()
                 .zip(matches.iter())
                 .all(|(a, b)| a.id == b.id);
-        same_cards && (!cand_arch.eq_ignore_ascii_case(ex_arch) || matches.len() >= 2)
+        let one_is_bare_card =
+            !has_category_constraint(query) || !has_category_constraint(&existing.query);
+        same_cards
+            && (!cand_arch.eq_ignore_ascii_case(ex_arch)
+                || (one_is_bare_card && matches.len() >= 2))
     })
 }
 
@@ -143,12 +215,52 @@ pub fn matches_non_archetype_constraints(
 
 pub fn query_has_specific_anchor(q: &CardQuery) -> bool {
     match q {
-        CardQuery::Archetype { .. } | CardQuery::MentionsCard(_) | CardQuery::NamedCard(_) => true,
+        CardQuery::Archetype { .. }
+        | CardQuery::MentionsCard(_)
+        | CardQuery::NamedCard(_)
+        | CardQuery::LevelRankLink { .. }
+        | CardQuery::Attribute(_)
+        | CardQuery::Race(_)
+        | CardQuery::Stat { .. } => true,
+        CardQuery::Category(cat) => matches!(
+            cat,
+            CardCategoryFilter::RitualMonster
+                | CardCategoryFilter::PendulumMonster
+                | CardCategoryFilter::NormalMonster
+                | CardCategoryFilter::FusionMonster
+                | CardCategoryFilter::SynchroMonster
+                | CardCategoryFilter::XyzMonster
+                | CardCategoryFilter::LinkMonster
+                | CardCategoryFilter::Tuner
+                | CardCategoryFilter::GeminiMonster
+                | CardCategoryFilter::SpiritMonster
+                | CardCategoryFilter::UnionMonster
+                | CardCategoryFilter::FlipMonster
+                | CardCategoryFilter::ToonMonster
+                | CardCategoryFilter::NormalSpell
+                | CardCategoryFilter::QuickPlaySpell
+                | CardCategoryFilter::ContinuousSpell
+                | CardCategoryFilter::EquipSpell
+                | CardCategoryFilter::FieldSpell
+                | CardCategoryFilter::RitualSpell
+                | CardCategoryFilter::NormalTrap
+                | CardCategoryFilter::ContinuousTrap
+                | CardCategoryFilter::CounterTrap
+        ),
         CardQuery::And(children) | CardQuery::Or(children) => {
             children.iter().any(query_has_specific_anchor)
         }
-        CardQuery::Except(base, _) => query_has_specific_anchor(base),
-        _ => false,
+        CardQuery::Except(base, excluded) => {
+            query_has_specific_anchor(base)
+                || (!matches!(
+                    excluded.as_ref(),
+                    CardQuery::Category(CardCategoryFilter::Tuner)
+                ) && (query_has_specific_anchor(excluded)
+                    || matches!(
+                        excluded.as_ref(),
+                        CardQuery::Category(CardCategoryFilter::EffectMonster)
+                    )))
+        }
     }
 }
 
@@ -275,10 +387,10 @@ pub fn build_resolved_requirements(
         for ann in block_entities {
             match &ann.entity {
                 EntitySpan::Card { id, name } => {
-                    if *id == card.id
-                        || name.eq_ignore_ascii_case(&card.name)
-                        || is_negative_or_excluded_card_reference(&doc.raw_text, ann.span)
-                        || (card.id == 0 && is_restriction_self_reference(&doc.raw_text, ann.span))
+                    let is_self = *id == card.id || name.eq_ignore_ascii_case(&card.name);
+                    if is_negative_or_excluded_card_reference(&doc.raw_text, ann.span)
+                        || ((is_self || card.id == 0)
+                            && is_restriction_self_reference(&doc.raw_text, ann.span))
                     {
                         continue;
                     }
@@ -290,7 +402,7 @@ pub fn build_resolved_requirements(
                             .and_then(|cid| index.get_card(cid))
                     };
                     if let Some(target_card) = target_card_opt {
-                        if target_card.id != card.id && seen_named_card_ids.insert(target_card.id) {
+                        if seen_named_card_ids.insert(target_card.id) {
                             named_cards.push(CardSummary::from(target_card));
                         }
                     }
@@ -498,10 +610,69 @@ pub fn build_resolved_requirements(
                 {
                     continue;
                 }
-                if seen_queries
-                    .iter()
-                    .any(|q| is_unconstrained_archetype_query(q, name))
-                {
+
+                // For composite `<SubType> <Race>` archetypes (e.g., "Pendulum Dragon", "Xyz Dragon",
+                // "Synchro Dragon", "Fusion Dragon" on Astrograph Sorcerer), also expose the full
+                // Subtype + Race monster set alongside the quoted archetype match.
+                let emit_composite_subtype_race =
+                    |out: &mut Vec<ResolvedRequirementSet>,
+                     seen_labels: &mut HashSet<String>,
+                     seen_queries: &mut Vec<CardQuery>| {
+                        if let Some((st, cat, race)) =
+                            decompose_composite_subtype_race_archetype(name)
+                        {
+                            let comp_label =
+                                format!("{} + {} Monster", st.display_name(), race.display_name());
+                            let comp_friendly = format_friendly_group_title(&comp_label);
+                            let comp_query = CardQuery::And(vec![
+                                CardQuery::Category(cat),
+                                CardQuery::Race(race.bits()),
+                            ]);
+                            if !seen_queries.contains(&comp_query)
+                                && !seen_labels.contains(&comp_label)
+                                && !seen_labels.contains(&comp_friendly)
+                            {
+                                let comp_matches: Vec<CardSummary> = index
+                                    .evaluate_query(&comp_query)
+                                    .into_iter()
+                                    .map(CardSummary::from)
+                                    .collect();
+                                if !comp_matches.is_empty() {
+                                    seen_labels.insert(comp_label.clone());
+                                    seen_labels.insert(comp_friendly);
+                                    seen_queries.push(comp_query.clone());
+                                    out.push(ResolvedRequirementSet {
+                                    label: comp_label,
+                                    rule_note: format!(
+                                        "Ruling Tip: All {} {}-Type {} Monsters (Card Type: {} + Monster Type: {}). Contrast with the quoted \"{}\" archetype group, which only matches cards with \"{}\" in their name.",
+                                        comp_matches.len(),
+                                        race.display_name(),
+                                        st.display_name(),
+                                        st.display_name(),
+                                        race.display_name(),
+                                        name,
+                                        name
+                                    ),
+                                    query: comp_query,
+                                    cards: comp_matches,
+                                });
+                                }
+                            }
+                        }
+                    };
+
+                let label = format_archetype_label(name, category_suffix);
+                let friendly = format_friendly_group_title(&label);
+                let query = build_archetype_query(name, *setcode, category_suffix);
+                if seen_queries.iter().any(|q| {
+                    *q == query
+                        || matches!(
+                            q,
+                            CardQuery::Except(base, excluded)
+                                if **base == query && matches!(excluded.as_ref(), CardQuery::NamedCard(_))
+                        )
+                }) {
+                    emit_composite_subtype_race(&mut out, &mut seen_labels, &mut seen_queries);
                     continue;
                 }
                 if is_archetype_span_constrained_or_disjunctive(
@@ -514,11 +685,9 @@ pub fn build_resolved_requirements(
                     .iter()
                     .any(|q| query_references_archetype(q, name))
                 {
+                    emit_composite_subtype_race(&mut out, &mut seen_labels, &mut seen_queries);
                     continue;
                 }
-                let label = format_archetype_label(name, category_suffix);
-                let friendly = format_friendly_group_title(&label);
-                let query = build_archetype_query(name, *setcode, category_suffix);
                 if !seen_queries.contains(&query)
                     && !seen_labels.contains(&label)
                     && !seen_labels.contains(&friendly)
@@ -550,6 +719,7 @@ pub fn build_resolved_requirements(
                     }
                     if is_redundant_archetype_group(&query, &matches, &out) {
                         seen_queries.push(query);
+                        emit_composite_subtype_race(&mut out, &mut seen_labels, &mut seen_queries);
                         continue;
                     }
                     seen_labels.insert(label.clone());
@@ -567,6 +737,47 @@ pub fn build_resolved_requirements(
                         query,
                         cards: matches,
                     });
+                }
+                emit_composite_subtype_race(&mut out, &mut seen_labels, &mut seen_queries);
+            }
+        }
+    }
+
+    // 5. Ensure any remaining `EntitySpan::Requirement` spans annotated in the card text are present
+    for block in doc.pendulum_blocks.iter().chain(doc.monster_blocks.iter()) {
+        let mut block_entities = Vec::new();
+        block.collect_entities(&mut block_entities);
+        for ann in block_entities {
+            if let EntitySpan::Requirement { label, query } = &ann.entity {
+                if matches!(query, CardQuery::Category(_)) || !query_has_specific_anchor(query) {
+                    continue;
+                }
+                let friendly = format_friendly_group_title(label);
+                let full_label = format!("Requirement Filter: {label}");
+                if !seen_queries.contains(query)
+                    && !seen_labels.contains(label)
+                    && !seen_labels.contains(&friendly)
+                    && !seen_labels.contains(&full_label)
+                {
+                    let matches: Vec<CardSummary> = index
+                        .evaluate_query(query)
+                        .into_iter()
+                        .map(CardSummary::from)
+                        .collect();
+                    if !matches.is_empty() {
+                        seen_labels.insert(label.clone());
+                        seen_labels.insert(friendly);
+                        seen_labels.insert(full_label.clone());
+                        seen_queries.push(query.clone());
+                        out.push(ResolvedRequirementSet {
+                            label: full_label,
+                            rule_note:
+                                "Evaluated via composable CardQuery AST on card text requirement."
+                                    .to_string(),
+                            query: query.clone(),
+                            cards: matches,
+                        });
+                    }
                 }
             }
         }

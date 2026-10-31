@@ -1150,7 +1150,11 @@ fn infer_source_zones(tokens: &[SpannedToken<'_>], default_zones: &[DuelZone]) -
 }
 
 fn extract_subject_label(clause_text: &str, tokens: &[SpannedToken<'_>]) -> String {
-    if let Some(quoted_tok) = tokens.iter().find(|t| t.tok == Token::Quoted) {
+    if let Some(quoted_tok) = tokens.iter().find(|t| {
+        t.tok == Token::Quoted
+            && !crate::db::is_negative_or_excluded_card_reference(clause_text, t.span)
+            && !crate::db::is_restriction_self_reference(clause_text, t.span)
+    }) {
         return quoted_tok.slice.to_string();
     }
     let trimmed = clause_text.trim().trim_end_matches('.');

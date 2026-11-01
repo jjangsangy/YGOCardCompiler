@@ -9,9 +9,11 @@ pub mod rate_limiter;
 pub mod splitter;
 pub mod svg_card;
 pub mod types;
+#[cfg(not(target_arch = "wasm32"))]
 pub mod visual_audit;
 pub mod visualizer;
 pub mod yugilife;
+#[cfg(not(target_arch = "wasm32"))]
 pub mod yugilife_s10_data;
 
 use crate::db::CardIndex;

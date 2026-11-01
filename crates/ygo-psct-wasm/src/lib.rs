@@ -13,14 +13,22 @@ pub use crate::components::requirement_drawer::{
 };
 pub use crate::requirements::{build_resolved_requirements, CardSummary, ResolvedRequirementSet};
 
+#[cfg(not(target_arch = "wasm32"))]
 use serde::Serialize;
 use wasm_bindgen::prelude::*;
+#[cfg(not(target_arch = "wasm32"))]
 use ygo_psct_core::db::CardIndex;
+#[cfg(not(target_arch = "wasm32"))]
 use ygo_psct_core::query::CardQuery;
+#[cfg(not(target_arch = "wasm32"))]
 use ygo_psct_core::rate_limiter::MAX_PAGE_DOWNLOAD_CARDS;
+#[cfg(not(target_arch = "wasm32"))]
 use ygo_psct_core::svg_card::{compute_card_svg_layout, CardSvgLayout};
+#[cfg(not(target_arch = "wasm32"))]
 use ygo_psct_core::types::{Attribute, Block, CardData, CardDocument, CardType, Race};
+#[cfg(not(target_arch = "wasm32"))]
 use ygo_psct_core::visualizer::VisualStep;
+#[cfg(not(target_arch = "wasm32"))]
 use ygo_psct_core::{compile_card, compile_card_text};
 
 /// Mounts the declarative Dioxus web application onto `#app` in the browser DOM.
@@ -29,6 +37,7 @@ pub fn mount_dioxus_app() {
     dioxus_web::launch::launch_cfg(app::App, dioxus_web::Config::new().rootname("app"));
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 #[derive(Serialize)]
 pub struct CompiledCardBundle<'a> {
     pub card: &'a CardData,
@@ -46,20 +55,20 @@ pub struct CompiledCardBundle<'a> {
     pub resolved_requirements: Vec<ResolvedRequirementSet>,
 }
 
-#[wasm_bindgen]
+#[cfg(not(target_arch = "wasm32"))]
 pub struct WasmPsctEngine {
     index: CardIndex,
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 impl Default for WasmPsctEngine {
     fn default() -> Self {
         Self::new()
     }
 }
 
-#[wasm_bindgen]
+#[cfg(not(target_arch = "wasm32"))]
 impl WasmPsctEngine {
-    #[wasm_bindgen(constructor)]
     pub fn new() -> Self {
         Self {
             index: CardIndex::builtin_demo_index(),
@@ -172,6 +181,7 @@ impl WasmPsctEngine {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 impl WasmPsctEngine {
     fn evaluate_query_summaries(&self, query: &CardQuery) -> Vec<CardSummary> {
         self.index
@@ -182,6 +192,7 @@ impl WasmPsctEngine {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 pub fn build_compiled_bundle<'a>(
     card: &'a CardData,
     doc: CardDocument,

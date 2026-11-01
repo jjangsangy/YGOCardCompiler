@@ -1,10 +1,133 @@
 import fs from "node:fs";
 import path from "node:path";
+import zlib from "node:zlib";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { defineConfig, type Plugin } from "vite";
 
 const CANONICAL_DATA_DIR = path.resolve(__dirname, "public/data");
+const PKG_WASM_PATH = path.resolve(__dirname, "src/pkg/ygo_psct_wasm_bg.wasm");
+const DIST_DIR = path.resolve(__dirname, "dist");
 const fileBufferCache = new Map<string, { mtimeMs: number; buf: Buffer }>();
+const brotliBufferCache = new Map<string, { mtimeMs: number; buf: Buffer }>();
+
+function compressBrotliQuality11(raw: Buffer): Buffer {
+  return zlib.brotliCompressSync(raw, {
+    params: {
+      [zlib.constants.BROTLI_PARAM_QUALITY]: 11,
+      [zlib.constants.BROTLI_PARAM_SIZE_HINT]: raw.byteLength,
+    },
+  });
+}
+
+function ensureBrotliSidecar(filePath: string): Buffer {
+  const stat = fs.statSync(filePath);
+  const cached = brotliBufferCache.get(filePath);
+  if (cached && cached.mtimeMs === stat.mtimeMs) {
+    return cached.buf;
+  }
+  const brPath = `${filePath}.br`;
+  if (fs.existsSync(brPath)) {
+    const brStat = fs.statSync(brPath);
+    if (brStat.mtimeMs >= stat.mtimeMs && brStat.size > 0) {
+      const brBuf = fs.readFileSync(brPath);
+      brotliBufferCache.set(filePath, { mtimeMs: stat.mtimeMs, buf: brBuf });
+      return brBuf;
+    }
+  }
+  const raw = fs.readFileSync(filePath);
+  const brBuf = compressBrotliQuality11(raw);
+  fs.writeFileSync(brPath, brBuf);
+  brotliBufferCache.set(filePath, { mtimeMs: stat.mtimeMs, buf: brBuf });
+  return brBuf;
+}
+
+function resolveWasmFilePath(rawUrl: string): string | null {
+  if (!rawUrl.endsWith(".wasm") || rawUrl.includes("..")) {
+    return null;
+  }
+  const rel = rawUrl.replace(/^\/+/, "");
+  for (const rootDir of [__dirname, DIST_DIR]) {
+    const candidate = path.resolve(rootDir, rel);
+    if (
+      (candidate.startsWith(__dirname + path.sep) ||
+        candidate.startsWith(DIST_DIR + path.sep)) &&
+      fs.existsSync(candidate) &&
+      fs.statSync(candidate).isFile()
+    ) {
+      return candidate;
+    }
+  }
+  return null;
+}
+
+function handleBrotliWasmMiddleware(
+  req: IncomingMessage,
+  res: ServerResponse,
+  next: () => void,
+): void {
+  const method = req.method || "GET";
+  if (method !== "GET" && method !== "HEAD") {
+    next();
+    return;
+  }
+  const rawUrl = req.url ? req.url.split("?")[0] : "";
+  if (!rawUrl.endsWith(".wasm")) {
+    next();
+    return;
+  }
+  const wasmPath = resolveWasmFilePath(rawUrl);
+  if (!wasmPath) {
+    next();
+    return;
+  }
+
+  const acceptEncoding = String(req.headers["accept-encoding"] || "");
+  const supportsBrotli = /\bbr\b/i.test(acceptEncoding);
+
+  res.setHeader("Content-Type", "application/wasm");
+  res.setHeader("Vary", "Accept-Encoding");
+  res.setHeader("Access-Control-Allow-Origin", "*");
+
+  if (supportsBrotli) {
+    const brBuf = ensureBrotliSidecar(wasmPath);
+    res.statusCode = 200;
+    res.setHeader("Content-Encoding", "br");
+    res.setHeader("Content-Length", String(brBuf.byteLength));
+    if (method === "HEAD") {
+      res.end();
+    } else {
+      res.end(brBuf);
+    }
+    return;
+  }
+
+  const rawBuf = getCachedFileBuffer(wasmPath);
+  res.statusCode = 200;
+  res.setHeader("Content-Length", String(rawBuf.byteLength));
+  if (method === "HEAD") {
+    res.end();
+  } else {
+    res.end(rawBuf);
+  }
+}
+
+function precompressDirectoryBrotli(dirPath: string): void {
+  if (!fs.existsSync(dirPath)) {
+    return;
+  }
+  for (const entry of fs.readdirSync(dirPath, { withFileTypes: true })) {
+    const fullPath = path.join(dirPath, entry.name);
+    if (entry.isDirectory()) {
+      precompressDirectoryBrotli(fullPath);
+    } else if (
+      entry.isFile() &&
+      /\.(wasm|js|css)$/i.test(entry.name) &&
+      !entry.name.endsWith(".br")
+    ) {
+      ensureBrotliSidecar(fullPath);
+    }
+  }
+}
 
 function resolveDataFilePath(relPath: string): string | null {
   if (!relPath || relPath.includes("..")) {
@@ -76,6 +199,7 @@ function handleSpaFallbackMiddleware(
     rawUrl === "/" ||
     rawUrl === "/index.html" ||
     rawUrl.startsWith("/data/") ||
+    rawUrl.startsWith("/s10/") ||
     rawUrl.startsWith("/fonts/") ||
     rawUrl.startsWith("/src/") ||
     rawUrl.startsWith("/assets/") ||
@@ -94,11 +218,24 @@ function handleSpaFallbackMiddleware(
 function ygoStaticDataPlugin(): Plugin {
   return {
     name: "ygo-static-data-plugin",
+    buildStart() {
+      if (fs.existsSync(PKG_WASM_PATH)) {
+        ensureBrotliSidecar(PKG_WASM_PATH);
+      }
+    },
+    writeBundle() {
+      if (fs.existsSync(PKG_WASM_PATH)) {
+        ensureBrotliSidecar(PKG_WASM_PATH);
+      }
+      precompressDirectoryBrotli(DIST_DIR);
+    },
     configureServer(server) {
+      server.middlewares.use(handleBrotliWasmMiddleware);
       server.middlewares.use(handleDataMiddleware);
       server.middlewares.use(handleSpaFallbackMiddleware);
     },
     configurePreviewServer(server) {
+      server.middlewares.use(handleBrotliWasmMiddleware);
       server.middlewares.use(handleDataMiddleware);
       server.middlewares.use(handleSpaFallbackMiddleware);
     },

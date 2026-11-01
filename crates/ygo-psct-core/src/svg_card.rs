@@ -1,4 +1,5 @@
 use crate::types::{Attribute, CardData, CardType, LinkMarkers};
+#[cfg(not(target_arch = "wasm32"))]
 pub use crate::visual_audit::{
     audit_card_visual_similarity, audit_title_typography, composite_card_from_frame_assets,
     compute_frame_texture_variance_ratio, compute_patch_ssim, compute_property_icon_similarity,

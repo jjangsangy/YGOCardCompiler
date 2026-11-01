@@ -1,9 +1,13 @@
+#[cfg(not(target_arch = "wasm32"))]
 use crate::db::{is_negative_or_excluded_card_reference, is_restriction_self_reference};
+#[cfg(not(target_arch = "wasm32"))]
 use crate::lexer::ProtectionMap;
 use crate::query::contains_ignore_ascii_case;
 use crate::types::{CardData, CardType};
 use serde::{Deserialize, Serialize};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
+#[cfg(not(target_arch = "wasm32"))]
+use std::collections::HashSet;
 
 /// Maximum number of 16-bit setcode slots packed inside a 64-bit `CardData::setcode`.
 pub const MAX_SETCODE_SLOTS: usize = 4;
@@ -313,10 +317,51 @@ impl ArchetypeRegistry {
         }
     }
 
+    /// Lightweight `ArchetypeRegistry` builder for the small built-in starter index on `wasm32`
+    /// before `cards-index.bin` (which carries precomputed `resolved_archetypes`) finishes loading.
+    #[cfg(target_arch = "wasm32")]
+    pub fn build_minimal(cards: &[CardData], archetypes: &[ArchetypeEntry]) -> Self {
+        let mut resolved: Vec<ResolvedArchetype> = Vec::with_capacity(archetypes.len());
+        for arch in archetypes {
+            let trimmed = arch.name.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let name_lower = trimmed.to_ascii_lowercase();
+            let mut member_card_ids: Vec<u32> = cards
+                .iter()
+                .filter(|c| {
+                    !c.card_type.contains(CardType::TOKEN)
+                        && ((arch.setcode != 0 && packed_setcode_matches(c.setcode, arch.setcode))
+                            || contains_word_bounded_ignore_ascii_case(&c.name, trimmed))
+                })
+                .map(|c| c.id)
+                .collect();
+            member_card_ids.sort_unstable();
+            member_card_ids.dedup();
+            resolved.push(ResolvedArchetype {
+                name: trimmed.to_string(),
+                name_lower,
+                primary_setcode: arch.setcode,
+                setcodes: if arch.setcode != 0 {
+                    vec![arch.setcode]
+                } else {
+                    Vec::new()
+                },
+                anchor_card_ids: Vec::new(),
+                member_card_ids,
+                extra_mechanical_ids: Vec::new(),
+            });
+        }
+        resolved.sort_by(|a, b| a.name_lower.cmp(&b.name_lower));
+        Self::from_resolved(resolved)
+    }
+
     /// Builds the centralized `ArchetypeRegistry` from `cards`, reconciled `archetypes`, `name_to_id`,
     /// and `mentions_index`, discovering PSCT central-card series (such as `"Shining Sarcophagus"`,
     /// `"Fallen of Albaz"`, `"Visas Starfrost"`, `"Adventurer"`, `"Flame Swordsman"`, `"Skull Servant"`,
     /// `"Umi"`, etc.) and precomputing full card membership for every archetype.
+    #[cfg(not(target_arch = "wasm32"))]
     pub fn build(
         cards: &[CardData],
         mut archetypes: Vec<ArchetypeEntry>,
@@ -1293,6 +1338,7 @@ impl ArchetypeRegistry {
 }
 
 /// Checks whether a quote with `(before_window, after)` is inside a `(This card is [also] always treated as a "<Arch>" card)` clause.
+#[cfg(not(target_arch = "wasm32"))]
 fn is_always_treated_as_archetype_clause(before_window: &str, after: &str) -> bool {
     if !contains_ignore_ascii_case(before_window, "always treated as") {
         return false;
@@ -1318,6 +1364,7 @@ fn is_always_treated_as_archetype_clause(before_window: &str, after: &str) -> bo
 
 /// Checks whether a quoted card name at `(before, after)` in PSCT text is used as a central-card
 /// `"mentions '<Card>'"` / `"lists '<Card>' in its text"` / `"'<Card>' or ... that mentions it"` anchor.
+#[cfg(not(target_arch = "wasm32"))]
 fn is_psct_central_mention_context(before: &str, after: &str) -> bool {
     let tail_start = before.ceil_char_boundary(before.len().saturating_sub(48));
     let head_end = after.floor_char_boundary(after.len().min(56));
@@ -1339,6 +1386,7 @@ fn is_psct_central_mention_context(before: &str, after: &str) -> bool {
     false
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn resolve_central_card_id(lower_name: &str, name_to_id: &HashMap<String, u32>) -> Option<u32> {
     if let Some(&id) = name_to_id.get(lower_name) {
         return Some(id);
@@ -1430,14 +1478,7 @@ pub fn parse_strings_conf_counters(conf_text: &str) -> Vec<String> {
 }
 
 /// Empirically verifies and reconciles `!setname` archetype setcodes against `cards` (`datas.setcode`):
-/// 1. Reassigns stale sub-archetype setcodes whose exact 16-bit slot in `cards` belongs to a different archetype
-///    (e.g. `0x1066 Symphonic Warrior -> 0x6066`, `0x2066 Magnet Warrior -> 0x3066` when an un-layered `Distribution`
-///    `strings.conf` is used against `BabelCDB`).
-/// 2. Upgrades split base setcodes (`(sc & 0xF000) == 0`, e.g. `0x0066 Warrior -> 0x2066`) when the base family
-///    contains a non-matching sub-archetype (`0x1066 Magnet`) alongside a dedicated single-bit sub-archetype (`0x2066`),
-///    and normalizes any legacy card still carrying the un-subtyped base slot (e.g. *Assault Sonic Warrior*).
-/// 3. Recovers unmapped official 16-bit setcode slots for 0-card anime/unofficial entries (e.g. `0x0534 Magnet -> 0x1066`).
-/// 4. Deduplicates `(setcode, name)` pairs and prunes shadowed or unused 0-card anime setcodes (`>= 0x0500`, `0x0600`, `0x0316`).
+#[cfg(not(target_arch = "wasm32"))]
 pub fn reconcile_archetypes_with_cards(
     cards: &mut [CardData],
     archetypes: Vec<ArchetypeEntry>,

@@ -65,6 +65,7 @@ impl CardIndex {
             }
         }
 
+        #[cfg(not(target_arch = "wasm32"))]
         let archetypes = Self::reconcile_archetypes_with_cards(&mut cards, archetypes);
 
         let (by_id, name_to_id, archetype_by_name, archetype_setcodes_by_name, ner) =
@@ -84,22 +85,34 @@ impl CardIndex {
         };
 
         index.rebuild_mentions_index();
-        let (archetypes, archetype_registry) = ArchetypeRegistry::build(
-            &index.cards,
-            index.archetypes,
-            &index.name_to_id,
-            &index.mentions_index,
-        );
-        index.archetypes = archetypes;
-        index.archetype_registry = archetype_registry;
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let (archetypes, archetype_registry) = ArchetypeRegistry::build(
+                &index.cards,
+                index.archetypes,
+                &index.name_to_id,
+                &index.mentions_index,
+            );
+            index.archetypes = archetypes;
+            index.archetype_registry = archetype_registry;
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            index.archetype_registry =
+                ArchetypeRegistry::build_minimal(&index.cards, &index.archetypes);
+        }
         index.build_fuzzy_entries();
         index
     }
 
     /// Reconstructs a `CardIndex` from a `CardIndexSnapshot` (loaded from `cards-index.bin`).
+    #[cfg_attr(target_arch = "wasm32", allow(unused_mut))]
     pub fn from_snapshot(mut snapshot: CardIndexSnapshot) -> Self {
-        snapshot.archetypes =
-            Self::reconcile_archetypes_with_cards(&mut snapshot.cards, snapshot.archetypes);
+        #[cfg(not(target_arch = "wasm32"))]
+        if snapshot.resolved_archetypes.is_empty() {
+            snapshot.archetypes =
+                Self::reconcile_archetypes_with_cards(&mut snapshot.cards, snapshot.archetypes);
+        }
         let (by_id, name_to_id, archetype_by_name, archetype_setcodes_by_name, ner) =
             build_lookup_tables(&snapshot.cards, &snapshot.archetypes);
 
@@ -141,6 +154,7 @@ impl CardIndex {
                 }
             }
         }
+        #[cfg(not(target_arch = "wasm32"))]
         if !snapshot.resolved_archetypes.is_empty() {
             idx.archetype_registry = ArchetypeRegistry::from_resolved(snapshot.resolved_archetypes);
         } else {
@@ -152,6 +166,14 @@ impl CardIndex {
             );
             idx.archetypes = archetypes;
             idx.archetype_registry = archetype_registry;
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            idx.archetype_registry = if !snapshot.resolved_archetypes.is_empty() {
+                ArchetypeRegistry::from_resolved(snapshot.resolved_archetypes)
+            } else {
+                ArchetypeRegistry::build_minimal(&idx.cards, &idx.archetypes)
+            };
         }
         idx.build_fuzzy_entries();
         idx
@@ -483,6 +505,7 @@ impl CardIndex {
     }
 
     /// Empirically verifies and reconciles `!setname` archetype setcodes against `cards` (`datas.setcode`).
+    #[cfg(not(target_arch = "wasm32"))]
     pub fn reconcile_archetypes_with_cards(
         cards: &mut [CardData],
         archetypes: Vec<ArchetypeEntry>,

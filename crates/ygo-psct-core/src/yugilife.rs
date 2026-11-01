@@ -11,6 +11,7 @@
 //!   9 Attribute/Spell/Trap orbs, 9 Spell/Trap bracket headers, 6 Spell/Trap property icons,
 //!   2 Level/Rank star spheres, and 8 Link arrow sprites — requiring zero copyrighted static bitmaps on disk.
 
+#[cfg(not(target_arch = "wasm32"))]
 use crate::yugilife_s10_data::*;
 use std::sync::OnceLock;
 
@@ -455,6 +456,7 @@ pub fn encode_svg_data_uri(svg_xml: &str) -> String {
 /// `outerBevel`, `titleBevel`, `artworkBoxShadow`, `artworkBox`, `pendulumEffectBox`, `pendulumScaleMarkerLeft/Right`,
 /// `effectBoxTexture`, `effectBorderShadow`, `effectBorder`, and `sticker`), matching `serializeCardSvg`
 /// in `packages/yugilife-core/src/svg-export.ts`.
+#[cfg(not(target_arch = "wasm32"))]
 fn build_yugilife_frame_svg_data_uri(variant: &str, preset_name: &str, webp_uri: &str) -> String {
     let svg = format!(
         concat!(
@@ -469,6 +471,7 @@ fn build_yugilife_frame_svg_data_uri(variant: &str, preset_name: &str, webp_uri:
     encode_svg_data_uri(&svg)
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn build_yugilife_orb_svg_data_uri(
     webp_uri: &str,
     kanji_path: &str,
@@ -493,6 +496,7 @@ fn build_yugilife_orb_svg_data_uri(
     encode_svg_data_uri(&svg)
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn build_yugilife_property_icon_svg_data_uri(webp_uri: &str) -> String {
     let svg = format!(
         concat!(
@@ -505,6 +509,7 @@ fn build_yugilife_property_icon_svg_data_uri(webp_uri: &str) -> String {
     encode_svg_data_uri(&svg)
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn build_yugilife_bracket_svg_data_uri(path_d: &str) -> String {
     let svg = format!(
         concat!(
@@ -517,6 +522,7 @@ fn build_yugilife_bracket_svg_data_uri(path_d: &str) -> String {
     encode_svg_data_uri(&svg)
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn build_yugilife_star_svg_data_uri(webp_uri: &str) -> String {
     let svg = format!(
         concat!(
@@ -529,6 +535,7 @@ fn build_yugilife_star_svg_data_uri(webp_uri: &str) -> String {
     encode_svg_data_uri(&svg)
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn build_yugilife_arrow_svg_data_uri(w: i32, h: i32, webp_uri: &str) -> String {
     let svg = format!(
         concat!(
@@ -645,6 +652,77 @@ pub struct YugilifeGeneratedAssets {
 
 static GENERATED_ASSETS: OnceLock<YugilifeGeneratedAssets> = OnceLock::new();
 
+#[cfg(target_arch = "wasm32")]
+pub fn yugilife_assets() -> &'static YugilifeGeneratedAssets {
+    GENERATED_ASSETS.get_or_init(|| YugilifeGeneratedAssets {
+        frame_normal: "/s10/frame-normal.webp".to_string(),
+        frame_effect: "/s10/frame-effect.webp".to_string(),
+        frame_ritual: "/s10/frame-ritual.webp".to_string(),
+        frame_fusion: "/s10/frame-fusion.webp".to_string(),
+        frame_synchro: "/s10/frame-synchro.webp".to_string(),
+        frame_xyz: "/s10/frame-xyz.webp".to_string(),
+        frame_pendulum_normal: "/s10/frame-pendulum-normal.webp".to_string(),
+        frame_pendulum_effect: "/s10/frame-pendulum-effect.webp".to_string(),
+        frame_pendulum_ritual: "/s10/frame-pendulum-ritual.webp".to_string(),
+        frame_pendulum_fusion: "/s10/frame-pendulum-fusion.webp".to_string(),
+        frame_pendulum_synchro: "/s10/frame-pendulum-synchro.webp".to_string(),
+        frame_pendulum_xyz: "/s10/frame-pendulum-xyz.webp".to_string(),
+        frame_link: "/s10/frame-link.webp".to_string(),
+        frame_token: "/s10/frame-token.webp".to_string(),
+        frame_spell: "/s10/frame-spell.webp".to_string(),
+        frame_trap: "/s10/frame-trap.webp".to_string(),
+
+        orb_spell: "/s10/orb-spell.svg".to_string(),
+        orb_trap: "/s10/orb-trap.svg".to_string(),
+        orb_dark: "/s10/orb-dark.svg".to_string(),
+        orb_light: "/s10/orb-light.svg".to_string(),
+        orb_earth: "/s10/orb-earth.svg".to_string(),
+        orb_water: "/s10/orb-water.svg".to_string(),
+        orb_fire: "/s10/orb-fire.svg".to_string(),
+        orb_wind: "/s10/orb-wind.svg".to_string(),
+        orb_divine: "/s10/orb-divine.svg".to_string(),
+
+        icon_quickplay: "/s10/icon-quickplay.webp".to_string(),
+        icon_counter: "/s10/icon-counter.webp".to_string(),
+        icon_continuous: "/s10/icon-continuous.webp".to_string(),
+        icon_field: "/s10/icon-field.webp".to_string(),
+        icon_equip: "/s10/icon-equip.webp".to_string(),
+        icon_ritual: "/s10/icon-ritual.webp".to_string(),
+
+        bracket_spell_normal: "/s10/bracket-spell-normal.svg".to_string(),
+        bracket_spell_quickplay: "/s10/bracket-spell-icon.svg".to_string(),
+        bracket_spell_continuous: "/s10/bracket-spell-icon.svg".to_string(),
+        bracket_spell_equip: "/s10/bracket-spell-icon.svg".to_string(),
+        bracket_spell_field: "/s10/bracket-spell-icon.svg".to_string(),
+        bracket_spell_ritual: "/s10/bracket-spell-icon.svg".to_string(),
+        bracket_trap_normal: "/s10/bracket-trap-normal.svg".to_string(),
+        bracket_trap_continuous: "/s10/bracket-trap-icon.svg".to_string(),
+        bracket_trap_counter: "/s10/bracket-trap-icon.svg".to_string(),
+
+        star_level: "/s10/star-level.webp".to_string(),
+        star_rank: "/s10/star-rank.webp".to_string(),
+
+        arrow_top: "/s10/arrow-active-top.webp".to_string(),
+        arrow_bottom: "/s10/arrow-active-bottom.webp".to_string(),
+        arrow_left: "/s10/arrow-active-left.webp".to_string(),
+        arrow_right: "/s10/arrow-active-right.webp".to_string(),
+        arrow_top_left: "/s10/arrow-active-top-left.webp".to_string(),
+        arrow_top_right: "/s10/arrow-active-top-right.webp".to_string(),
+        arrow_bottom_left: "/s10/arrow-active-bottom-left.webp".to_string(),
+        arrow_bottom_right: "/s10/arrow-active-bottom-right.webp".to_string(),
+
+        arrow_inactive_top: "/s10/arrow-inactive-top.webp".to_string(),
+        arrow_inactive_bottom: "/s10/arrow-inactive-bottom.webp".to_string(),
+        arrow_inactive_left: "/s10/arrow-inactive-left.webp".to_string(),
+        arrow_inactive_right: "/s10/arrow-inactive-right.webp".to_string(),
+        arrow_inactive_top_left: "/s10/arrow-inactive-top-left.webp".to_string(),
+        arrow_inactive_top_right: "/s10/arrow-inactive-top-right.webp".to_string(),
+        arrow_inactive_bottom_left: "/s10/arrow-inactive-bottom-left.webp".to_string(),
+        arrow_inactive_bottom_right: "/s10/arrow-inactive-bottom-right.webp".to_string(),
+    })
+}
+
+#[cfg(not(target_arch = "wasm32"))]
 pub fn yugilife_assets() -> &'static YugilifeGeneratedAssets {
     GENERATED_ASSETS.get_or_init(|| YugilifeGeneratedAssets {
         frame_normal: build_yugilife_frame_svg_data_uri(

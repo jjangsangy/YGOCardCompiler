@@ -19,6 +19,12 @@ export const MAX_PAGE_DOWNLOAD_CARDS = 256;
 export const ARTWORK_CACHE_STORAGE_NAME = "ygo-ygoprodeck-artwork-v1";
 export const ARTWORK_LOCAL_STORAGE_KEY = "ygo-ygoprodeck-cached-urls-v1";
 
+export type ArtworkLoadingState =
+  | "loading"
+  | "loaded"
+  | "fallback"
+  | "placeholder";
+
 export interface RateLimiterTelemetry {
   maxCardsPerSecond: number;
   maxPageDownloadCards: number;
@@ -40,6 +46,13 @@ interface QueuedArtworkTask {
   elements: Set<Element>;
   priority: number;
   cacheCheckSettled: boolean;
+}
+
+interface InFlightArtworkEntry {
+  url: string;
+  elements: Set<Element>;
+  activeListeners: number;
+  settled: boolean;
 }
 
 function isValidCachedArtworkResponse(response: Response | undefined): boolean {
@@ -98,12 +111,21 @@ export function resolveCardArtSliceUrl(
  */
 export class YgoProDeckRateLimiter {
   private dispatchTimestamps: number[] = [];
-  private queue: QueuedArtworkTask[] = [];
-  private inFlightUrls = new Map<string, Set<Element>>();
+  private queuedTasks = new Map<string, QueuedArtworkTask>();
+  private inFlightUrls = new Map<string, InFlightArtworkEntry>();
   private completedUrls = new Set<string>();
   private sessionMarkedUrls = new Set<string>();
   private memoryCache = new Map<string, string>();
+  private elementCleanup = new WeakMap<Element, () => void>();
+  private elementTaskUrl = new WeakMap<Element, string>();
+  private elementWrappers = new WeakMap<
+    Element,
+    { wrap: Element | null; svg: Element | null }
+  >();
   private timerId: number | null = null;
+  private persistTimerId: number | null = null;
+  private pumpScheduled = false;
+  private batchDepth = 0;
   private dispatchedCount = 0;
   private cancelledCount = 0;
   private cacheHits = 0;
@@ -193,7 +215,8 @@ export class YgoProDeckRateLimiter {
     }
   }
 
-  private persistCachedUrlsToLocalStorage(): void {
+  private flushCachedUrlsToLocalStorage(): void {
+    this.persistTimerId = null;
     try {
       if (typeof localStorage !== "undefined") {
         const urls = Array.from(this.completedUrls).slice(-500);
@@ -202,6 +225,19 @@ export class YgoProDeckRateLimiter {
     } catch {
       // Ignore quota or storage errors
     }
+  }
+
+  private persistCachedUrlsToLocalStorage(): void {
+    if (typeof window === "undefined") {
+      this.flushCachedUrlsToLocalStorage();
+      return;
+    }
+    if (this.persistTimerId !== null) {
+      window.clearTimeout(this.persistTimerId);
+    }
+    this.persistTimerId = window.setTimeout(() => {
+      this.flushCachedUrlsToLocalStorage();
+    }, 200);
   }
 
   public isCached(url: string): boolean {
@@ -215,12 +251,15 @@ export class YgoProDeckRateLimiter {
     this.memoryCache.set(url, resolvedUrl);
     this.persistCachedUrlsToLocalStorage();
 
-    const queueIdx = this.queue.findIndex((item) => item.url === url);
-    if (queueIdx !== -1) {
-      const [task] = this.queue.splice(queueIdx, 1);
+    const task = this.queuedTasks.get(url);
+    if (task) {
+      this.queuedTasks.delete(url);
       this.cacheHits += 1;
       this.memoryCacheHits += 1;
       for (const el of task.elements) {
+        if (this.elementTaskUrl.get(el) === url) {
+          this.elementTaskUrl.delete(el);
+        }
         if (el.isConnected && el.getAttribute("data-artwork-url") === url) {
           this.applyResolvedArtworkToElement(el, url, resolvedUrl);
         }
@@ -265,53 +304,239 @@ export class YgoProDeckRateLimiter {
     return this.getNextWaitMs(now);
   }
 
-  private applyResolvedArtworkToElement(
+  private setElementArtworkState(
+    el: Element,
+    state: ArtworkLoadingState,
+  ): void {
+    if (el.getAttribute("data-artwork-state") !== state) {
+      el.setAttribute("data-artwork-state", state);
+    }
+    let wrappers = this.elementWrappers.get(el);
+    if (
+      !wrappers ||
+      (wrappers.wrap && !wrappers.wrap.isConnected) ||
+      (wrappers.svg && !wrappers.svg.isConnected)
+    ) {
+      wrappers = {
+        wrap: el.closest(
+          ".mdm-tile-art-wrap, .quick-dock-art-wrap, .svg-card-container",
+        ),
+        svg: el.closest(".ygo-svg-card"),
+      };
+      if (el.isConnected) {
+        this.elementWrappers.set(el, wrappers);
+      }
+    }
+    const { wrap, svg } = wrappers;
+    if (wrap && wrap.getAttribute("data-artwork-state") !== state) {
+      wrap.setAttribute("data-artwork-state", state);
+    }
+    if (svg && svg.getAttribute("data-artwork-state") !== state) {
+      svg.setAttribute("data-artwork-state", state);
+    }
+  }
+
+  private cleanupElementListeners(el: Element): void {
+    const cleanup = this.elementCleanup.get(el);
+    if (cleanup) {
+      this.elementCleanup.delete(el);
+      cleanup();
+    }
+  }
+
+  private removeElementFromPendingAndInFlight(
+    el: Element,
+    keepUrl?: string,
+  ): void {
+    const registeredUrl = this.elementTaskUrl.get(el);
+    if (!registeredUrl || registeredUrl === keepUrl) {
+      return;
+    }
+    this.elementTaskUrl.delete(el);
+
+    const queuedTask = this.queuedTasks.get(registeredUrl);
+    if (queuedTask && queuedTask.elements.delete(el)) {
+      if (queuedTask.elements.size === 0) {
+        this.queuedTasks.delete(registeredUrl);
+        this.cancelledCount += 1;
+      }
+    }
+
+    const inFlightEntry = this.inFlightUrls.get(registeredUrl);
+    if (inFlightEntry && inFlightEntry.elements.delete(el)) {
+      if (inFlightEntry.elements.size === 0) {
+        inFlightEntry.settled = true;
+        this.inFlightUrls.delete(registeredUrl);
+      }
+    }
+  }
+
+  private resetElementToFallbackPlaceholder(
+    el: Element,
+    state: "loading" | "fallback" | "placeholder",
+  ): void {
+    el.removeAttribute("data-loaded-artwork-url");
+    el.removeAttribute("data-resolved-artwork-url");
+    el.removeAttribute("data-loaded-card-id");
+    if (state === "fallback") {
+      el.setAttribute("data-artwork-error", "true");
+    } else {
+      el.removeAttribute("data-artwork-error");
+    }
+    this.applyFallbackToElement(el);
+    this.setElementArtworkState(el, state);
+  }
+
+  private bindElementLoadLifecycle(
     el: Element,
     originalUrl: string,
     resolvedUrl: string,
-    attachErrorFallback = true,
+    onSettled?: (ok: boolean) => void,
+    onCancelled?: () => void,
   ): void {
-    el.setAttribute("data-loaded-artwork-url", originalUrl);
-    el.setAttribute("data-resolved-artwork-url", resolvedUrl);
-    const fallback = el.getAttribute("data-fallback-src");
+    this.cleanupElementListeners(el);
+    const cardId = el.getAttribute("data-card-id") || "";
+
+    const markLoaded = () => {
+      el.setAttribute("data-loaded-artwork-url", originalUrl);
+      el.setAttribute("data-resolved-artwork-url", resolvedUrl);
+      if (cardId) {
+        el.setAttribute("data-loaded-card-id", cardId);
+      }
+      el.removeAttribute("data-artwork-error");
+      this.setElementArtworkState(el, "loaded");
+    };
+
+    const markFallback = () => {
+      this.fallbackCount += 1;
+      this.completedUrls.delete(originalUrl);
+      this.memoryCache.delete(originalUrl);
+      this.resetElementToFallbackPlaceholder(el, "fallback");
+    };
 
     if (el instanceof HTMLImageElement) {
-      if (attachErrorFallback) {
-        el.onerror = () => {
-          this.fallbackCount += 1;
-          if (fallback && el.src !== fallback) {
-            el.src = fallback;
-          }
-        };
+      if (el.getAttribute("src") === resolvedUrl && el.complete) {
+        if (el.naturalWidth > 0) {
+          markLoaded();
+          onSettled?.(true);
+          return;
+        }
+        markFallback();
+        onSettled?.(false);
+        return;
       }
+    } else if (
+      el.getAttribute("href") === resolvedUrl &&
+      el.getAttribute("data-loaded-artwork-url") === originalUrl &&
+      this.isCached(originalUrl)
+    ) {
+      markLoaded();
+      onSettled?.(true);
+      return;
+    }
+
+    this.setElementArtworkState(el, "loading");
+
+    let settled = false;
+    const detach = () => {
+      el.removeEventListener("load", onLoad);
+      el.removeEventListener("error", onError);
+      this.elementCleanup.delete(el);
+    };
+
+    const onLoad = () => {
+      if (settled) return;
+      const currentTarget = el.getAttribute("data-artwork-url") || "";
+      if (currentTarget && currentTarget !== originalUrl) {
+        return;
+      }
+      const currentAttr =
+        el instanceof HTMLImageElement
+          ? el.getAttribute("src")
+          : el.getAttribute("href");
+      if (currentAttr !== resolvedUrl) {
+        return;
+      }
+      if (el instanceof HTMLImageElement && el.naturalWidth === 0) {
+        settled = true;
+        detach();
+        markFallback();
+        onSettled?.(false);
+        return;
+      }
+      settled = true;
+      detach();
+      markLoaded();
+      onSettled?.(true);
+    };
+
+    const onError = () => {
+      if (settled) return;
+      const currentTarget = el.getAttribute("data-artwork-url") || "";
+      if (currentTarget && currentTarget !== originalUrl) {
+        return;
+      }
+      const currentAttr =
+        el instanceof HTMLImageElement
+          ? el.getAttribute("src")
+          : el.getAttribute("href");
+      if (currentAttr !== resolvedUrl) {
+        return;
+      }
+      settled = true;
+      detach();
+      markFallback();
+      onSettled?.(false);
+    };
+
+    this.elementCleanup.set(el, () => {
+      if (settled) return;
+      settled = true;
+      el.removeEventListener("load", onLoad);
+      el.removeEventListener("error", onError);
+      onCancelled?.();
+    });
+
+    el.addEventListener("load", onLoad);
+    el.addEventListener("error", onError);
+
+    if (el instanceof HTMLImageElement) {
       if (el.getAttribute("src") !== resolvedUrl) {
         el.src = resolvedUrl;
       }
-    } else {
-      if (attachErrorFallback) {
-        el.addEventListener(
-          "error",
-          () => {
-            this.fallbackCount += 1;
-            if (fallback && el.getAttribute("href") !== fallback) {
-              el.setAttribute("href", fallback);
-            }
-          },
-          { once: true },
-        );
+      if (!settled && el.getAttribute("src") === resolvedUrl && el.complete) {
+        if (el.naturalWidth > 0) {
+          settled = true;
+          detach();
+          markLoaded();
+          onSettled?.(true);
+        }
       }
+    } else {
       if (el.getAttribute("href") !== resolvedUrl) {
         el.setAttribute("href", resolvedUrl);
       }
     }
   }
 
+  private applyResolvedArtworkToElement(
+    el: Element,
+    originalUrl: string,
+    resolvedUrl: string,
+  ): void {
+    this.bindElementLoadLifecycle(el, originalUrl, resolvedUrl, (ok) => {
+      if (ok && !this.isCached(originalUrl)) {
+        this.markCached(originalUrl, resolvedUrl);
+      }
+    });
+  }
+
   private applyFallbackToElement(el: Element): void {
     const fallback = el.getAttribute("data-fallback-src");
     if (!fallback) return;
     if (el instanceof HTMLImageElement) {
-      if (el.src !== fallback) {
-        el.src = fallback;
+      if (el.getAttribute("src") !== fallback) {
+        el.setAttribute("src", fallback);
       }
     } else if (el.getAttribute("href") !== fallback) {
       el.setAttribute("href", fallback);
@@ -322,7 +547,7 @@ export class YgoProDeckRateLimiter {
     const { url } = task;
     if (typeof caches === "undefined" || this.isCached(url)) {
       task.cacheCheckSettled = true;
-      this.pumpQueue();
+      this.schedulePumpQueue();
       return;
     }
     void caches
@@ -331,7 +556,7 @@ export class YgoProDeckRateLimiter {
       .then((match) => {
         if (!isValidCachedArtworkResponse(match) || !match) {
           task.cacheCheckSettled = true;
-          this.pumpQueue();
+          this.schedulePumpQueue();
           return;
         }
         const resolvedUrl = match.headers.get("x-ygo-cached-url") || url;
@@ -340,12 +565,15 @@ export class YgoProDeckRateLimiter {
         this.persistCachedUrlsToLocalStorage();
 
         // Bypass the rate limiter immediately (0ms wait, 0 tokens consumed)
-        const queueIdx = this.queue.findIndex((item) => item.url === url);
-        if (queueIdx !== -1) {
-          const [hitTask] = this.queue.splice(queueIdx, 1);
+        const hitTask = this.queuedTasks.get(url);
+        if (hitTask) {
+          this.queuedTasks.delete(url);
           this.cacheHits += 1;
           this.persistentCacheHits += 1;
           for (const el of hitTask.elements) {
+            if (this.elementTaskUrl.get(el) === url) {
+              this.elementTaskUrl.delete(el);
+            }
             if (
               el.isConnected &&
               el.getAttribute("data-artwork-url") === url
@@ -354,123 +582,177 @@ export class YgoProDeckRateLimiter {
             }
           }
         }
-        this.pumpQueue();
+        this.schedulePumpQueue();
       })
       .catch(() => {
         task.cacheCheckSettled = true;
-        this.pumpQueue();
+        this.schedulePumpQueue();
       });
   }
 
-  private startSingleNetworkFetch(url: string, elements: Set<Element>): void {
-    const activeElements = Array.from(elements).filter(
-      (el) => el.isConnected && el.getAttribute("data-artwork-url") === url,
+  private attachElementToInFlightFetch(
+    el: Element,
+    url: string,
+    inFlightState: InFlightArtworkEntry,
+  ): void {
+    inFlightState.elements.add(el);
+    this.elementTaskUrl.set(el, url);
+    inFlightState.activeListeners += 1;
+
+    this.bindElementLoadLifecycle(
+      el,
+      url,
+      url,
+      (ok) => {
+        if (this.elementTaskUrl.get(el) === url) {
+          this.elementTaskUrl.delete(el);
+        }
+        inFlightState.activeListeners = Math.max(
+          0,
+          inFlightState.activeListeners - 1,
+        );
+        if (ok) {
+          if (!inFlightState.settled) {
+            inFlightState.settled = true;
+            this.inFlightUrls.delete(url);
+            this.markCached(url, url);
+            for (const waitingEl of inFlightState.elements) {
+              if (this.elementTaskUrl.get(waitingEl) === url) {
+                this.elementTaskUrl.delete(waitingEl);
+              }
+              if (
+                waitingEl !== el &&
+                waitingEl.isConnected &&
+                waitingEl.getAttribute("data-artwork-url") === url
+              ) {
+                this.applyResolvedArtworkToElement(waitingEl, url, url);
+              }
+            }
+          }
+        } else if (
+          !inFlightState.settled &&
+          inFlightState.activeListeners <= 0
+        ) {
+          inFlightState.settled = true;
+          this.inFlightUrls.delete(url);
+          for (const waitingEl of inFlightState.elements) {
+            if (this.elementTaskUrl.get(waitingEl) === url) {
+              this.elementTaskUrl.delete(waitingEl);
+            }
+            if (
+              waitingEl !== el &&
+              waitingEl.isConnected &&
+              waitingEl.getAttribute("data-artwork-url") === url
+            ) {
+              this.cleanupElementListeners(waitingEl);
+              this.resetElementToFallbackPlaceholder(waitingEl, "fallback");
+            }
+          }
+        }
+      },
+      () => {
+        inFlightState.elements.delete(el);
+        if (this.elementTaskUrl.get(el) === url) {
+          this.elementTaskUrl.delete(el);
+        }
+        inFlightState.activeListeners = Math.max(
+          0,
+          inFlightState.activeListeners - 1,
+        );
+        if (!inFlightState.settled && inFlightState.activeListeners <= 0) {
+          inFlightState.settled = true;
+          this.inFlightUrls.delete(url);
+        }
+      },
     );
-    if (activeElements.length === 0) {
+  }
+
+  private startSingleNetworkFetch(url: string, elements: Set<Element>): void {
+    let hasActive = false;
+    for (const el of elements) {
+      if (el.isConnected && el.getAttribute("data-artwork-url") === url) {
+        hasActive = true;
+        break;
+      }
+    }
+    if (!hasActive) {
+      for (const el of elements) {
+        if (this.elementTaskUrl.get(el) === url) {
+          this.elementTaskUrl.delete(el);
+        }
+      }
       this.cancelledCount += 1;
       return;
     }
 
-    const inFlightSet = new Set<Element>(activeElements);
-    this.inFlightUrls.set(url, inFlightSet);
-
-    let settled = false;
-    let remainingListeners = activeElements.length;
-
-    const finalizeSuccess = () => {
-      if (settled) return;
-      settled = true;
-      this.markCached(url, url);
-
-      const waitingElements = this.inFlightUrls.get(url);
-      this.inFlightUrls.delete(url);
-      if (waitingElements) {
-        for (const el of waitingElements) {
-          if (el.isConnected && el.getAttribute("data-artwork-url") === url) {
-            this.applyResolvedArtworkToElement(el, url, url, true);
-          }
-        }
-      }
+    const inFlightState: InFlightArtworkEntry = {
+      url,
+      elements: new Set<Element>(),
+      activeListeners: 0,
+      settled: false,
     };
+    this.inFlightUrls.set(url, inFlightState);
 
-    const finalizeFailure = () => {
-      if (settled) return;
-      settled = true;
-      this.fallbackCount += 1;
-      const waitingElements = this.inFlightUrls.get(url);
-      this.inFlightUrls.delete(url);
-      if (waitingElements) {
-        for (const el of waitingElements) {
-          if (el.isConnected && el.getAttribute("data-artwork-url") === url) {
-            this.applyFallbackToElement(el);
-          }
-        }
+    for (const el of elements) {
+      if (el.isConnected && el.getAttribute("data-artwork-url") === url) {
+        this.attachElementToInFlightFetch(el, url, inFlightState);
+      } else if (this.elementTaskUrl.get(el) === url) {
+        this.elementTaskUrl.delete(el);
       }
-    };
-
-    for (const el of activeElements) {
-      const onLoad = () => {
-        const currentAttr =
-          el instanceof HTMLImageElement
-            ? el.getAttribute("src")
-            : el.getAttribute("href");
-        if (currentAttr !== url) {
-          return;
-        }
-        el.removeEventListener("error", onError);
-        finalizeSuccess();
-      };
-
-      const onError = () => {
-        const currentAttr =
-          el instanceof HTMLImageElement
-            ? el.getAttribute("src")
-            : el.getAttribute("href");
-        if (currentAttr !== url) {
-          return;
-        }
-        el.removeEventListener("load", onLoad);
-        remainingListeners -= 1;
-        if (remainingListeners <= 0) {
-          finalizeFailure();
-        }
-      };
-
-      el.addEventListener("load", onLoad, { once: true });
-      el.addEventListener("error", onError, { once: true });
-      this.applyResolvedArtworkToElement(el, url, url, false);
     }
   }
 
   public scheduleElement(el: Element): void {
-    const url = el.getAttribute("data-artwork-url");
-    if (!url) return;
+    const url = el.getAttribute("data-artwork-url") || "";
+    const cardId = el.getAttribute("data-card-id") || "";
 
-    if (el.getAttribute("data-loaded-artwork-url") === url) {
-      const currentAttr =
-        el instanceof HTMLImageElement
-          ? el.getAttribute("src")
-          : el.getAttribute("href");
-      const expectedUrl = this.memoryCache.get(url) ?? url;
-      if (currentAttr === expectedUrl) {
+    if (!url) {
+      this.cleanupElementListeners(el);
+      this.removeElementFromPendingAndInFlight(el);
+      if (
+        cardId &&
+        cardId !== "99999999" &&
+        el.getAttribute("data-loaded-card-id") === cardId &&
+        el.getAttribute("data-artwork-state") === "loaded"
+      ) {
+        const currentAttr =
+          el instanceof HTMLImageElement
+            ? el.getAttribute("src")
+            : el.getAttribute("href");
+        const fallback = el.getAttribute("data-fallback-src");
+        if (currentAttr && currentAttr !== fallback) {
+          this.setElementArtworkState(el, "loaded");
+          return;
+        }
+      }
+      this.resetElementToFallbackPlaceholder(el, "placeholder");
+      return;
+    }
+
+    const currentAttr =
+      el instanceof HTMLImageElement
+        ? el.getAttribute("src")
+        : el.getAttribute("href");
+    const expectedUrl = this.memoryCache.get(url) ?? url;
+
+    if (
+      el.getAttribute("data-loaded-artwork-url") === url &&
+      (!cardId || el.getAttribute("data-loaded-card-id") === cardId) &&
+      currentAttr === expectedUrl
+    ) {
+      if (el instanceof HTMLImageElement) {
+        if (el.complete && el.naturalWidth > 0) {
+          this.setElementArtworkState(el, "loaded");
+          return;
+        }
+      } else {
+        this.setElementArtworkState(el, "loaded");
         return;
       }
     }
 
-    // Remove `el` from any previous queued task or in-flight set with a different URL
-    for (const task of this.queue) {
-      if (task.url !== url && task.elements.has(el)) {
-        task.elements.delete(el);
-      }
-    }
-    for (const [inFlightUrl, set] of this.inFlightUrls.entries()) {
-      if (inFlightUrl !== url && set.has(el)) {
-        set.delete(el);
-        if (set.size === 0) {
-          this.inFlightUrls.delete(inFlightUrl);
-        }
-      }
-    }
+    // Remove `el` from any previous queued task or in-flight set with a different URL ($O(1)$ WeakMap lookup)
+    this.removeElementFromPendingAndInFlight(el, url);
 
     // 1. Cache Hit Fast-Path: apply immediately with 0ms delay and 0 rate-limiter slots consumed
     if (this.isCached(url)) {
@@ -481,68 +763,129 @@ export class YgoProDeckRateLimiter {
       return;
     }
 
-    // 2. In-Flight Coalescing: subscribe to the single active fetch without triggering a second network request
-    const inFlightSet = this.inFlightUrls.get(url);
-    if (inFlightSet) {
-      if (!inFlightSet.has(el)) {
-        inFlightSet.add(el);
+    // 2. In-Flight Coalescing: check before resetting so already-attached elements keep their active fetch
+    const inFlightState = this.inFlightUrls.get(url);
+    if (inFlightState && !inFlightState.settled) {
+      if (!inFlightState.elements.has(el)) {
+        this.cleanupElementListeners(el);
+        this.resetElementToFallbackPlaceholder(el, "loading");
         this.cacheHits += 1;
+        this.attachElementToInFlightFetch(el, url, inFlightState);
+      } else {
+        this.setElementArtworkState(el, "loading");
       }
       return;
     }
 
     const priority = el.getAttribute("data-priority") === "hero" ? 0 : 1;
-    const existingTask = this.queue.find((item) => item.url === url);
+    const existingTask = this.queuedTasks.get(url);
     if (existingTask) {
-      if (!existingTask.elements.has(el)) {
-        existingTask.elements.add(el);
-        this.cacheHits += 1;
+      if (existingTask.elements.has(el)) {
+        existingTask.priority = Math.min(existingTask.priority, priority);
+        this.setElementArtworkState(el, "loading");
+        return;
       }
+      this.cleanupElementListeners(el);
+      this.resetElementToFallbackPlaceholder(el, "loading");
+      existingTask.elements.add(el);
+      this.elementTaskUrl.set(el, url);
+      this.cacheHits += 1;
       existingTask.priority = Math.min(existingTask.priority, priority);
     } else {
+      this.cleanupElementListeners(el);
+      this.resetElementToFallbackPlaceholder(el, "loading");
       const newTask: QueuedArtworkTask = {
         url,
         elements: new Set([el]),
         priority,
         cacheCheckSettled: typeof caches === "undefined",
       };
-      this.queue.push(newTask);
+      this.elementTaskUrl.set(el, url);
+      this.queuedTasks.set(url, newTask);
       this.checkPersistentCacheAndBypassIfHit(newTask);
     }
 
-    // Sort so Hero Card (priority 0) always dispatches before thumbnail tiles (priority 1)
-    this.queue.sort((a, b) => a.priority - b.priority);
+    this.schedulePumpQueue();
+  }
 
-    // Only prune disconnected DOM elements so connected visible cards on the page are never dropped from the rate-limiter queue while loading at 15 cards/second
-    this.pruneDisconnectedElements();
+  public beginBatch(): void {
+    this.batchDepth += 1;
+  }
 
-    this.pumpQueue();
+  public endBatch(): void {
+    if (this.batchDepth > 0) {
+      this.batchDepth -= 1;
+    }
+    if (this.batchDepth === 0 && this.pumpScheduled) {
+      this.pumpScheduled = false;
+      this.pumpQueue();
+    }
+  }
+
+  public scheduleElements(elements: Iterable<Element>): void {
+    this.beginBatch();
+    try {
+      for (const el of elements) {
+        this.scheduleElement(el);
+      }
+    } finally {
+      this.endBatch();
+    }
+  }
+
+  private schedulePumpQueue(): void {
+    if (this.timerId !== null) {
+      return;
+    }
+    if (this.batchDepth > 0) {
+      this.pumpScheduled = true;
+      return;
+    }
+    if (this.pumpScheduled) {
+      return;
+    }
+    this.pumpScheduled = true;
+    queueMicrotask(() => {
+      if (!this.pumpScheduled || this.batchDepth > 0) {
+        return;
+      }
+      this.pumpScheduled = false;
+      this.pumpQueue();
+    });
   }
 
   private pruneDisconnectedElements(): void {
-    const kept: QueuedArtworkTask[] = [];
-    for (const task of this.queue) {
-      for (const el of Array.from(task.elements)) {
+    for (const [url, task] of this.queuedTasks.entries()) {
+      for (const el of task.elements) {
         const currentTargetUrl = el.getAttribute("data-artwork-url");
-        if (!el.isConnected || currentTargetUrl !== task.url) {
+        if (!el.isConnected || currentTargetUrl !== url) {
           task.elements.delete(el);
+          if (this.elementTaskUrl.get(el) === url) {
+            this.elementTaskUrl.delete(el);
+          }
         }
       }
       if (task.elements.size === 0) {
+        this.queuedTasks.delete(url);
         this.cancelledCount += 1;
-      } else {
-        kept.push(task);
       }
     }
-    this.queue = kept;
 
-    for (const [inFlightUrl, set] of this.inFlightUrls.entries()) {
-      for (const el of Array.from(set)) {
-        if (!el.isConnected || el.getAttribute("data-artwork-url") !== inFlightUrl) {
-          set.delete(el);
+    for (const [inFlightUrl, entry] of this.inFlightUrls.entries()) {
+      for (const el of entry.elements) {
+        if (
+          !el.isConnected ||
+          el.getAttribute("data-artwork-url") !== inFlightUrl
+        ) {
+          this.cleanupElementListeners(el);
+          entry.elements.delete(el);
+          if (this.elementTaskUrl.get(el) === inFlightUrl) {
+            this.elementTaskUrl.delete(el);
+          }
         }
       }
-      if (set.size === 0) {
+      if (entry.elements.size === 0) {
+        entry.settled = true;
         this.inFlightUrls.delete(inFlightUrl);
       }
     }
@@ -556,42 +899,57 @@ export class YgoProDeckRateLimiter {
     this.pruneDisconnectedElements();
 
     // Immediately drain any queued items that are already cached (0ms wait, 0 rate-limiter slots consumed)
-    let i = 0;
-    while (i < this.queue.length) {
-      const task = this.queue[i];
-      if (this.isCached(task.url)) {
-        this.queue.splice(i, 1);
+    for (const [url, task] of this.queuedTasks.entries()) {
+      if (this.isCached(url)) {
+        this.queuedTasks.delete(url);
         this.cacheHits += 1;
         this.memoryCacheHits += 1;
-        const resolvedUrl = this.memoryCache.get(task.url) ?? task.url;
+        const resolvedUrl = this.memoryCache.get(url) ?? url;
         for (const el of task.elements) {
+          if (this.elementTaskUrl.get(el) === url) {
+            this.elementTaskUrl.delete(el);
+          }
           if (
             el.isConnected &&
-            el.getAttribute("data-artwork-url") === task.url
+            el.getAttribute("data-artwork-url") === url
           ) {
-            this.applyResolvedArtworkToElement(el, task.url, resolvedUrl);
+            this.applyResolvedArtworkToElement(el, url, resolvedUrl);
           }
         }
-      } else {
-        i += 1;
       }
     }
 
-    const readyIdx = this.queue.findIndex((item) => item.cacheCheckSettled);
-    if (readyIdx === -1) {
+    // Select highest-priority settled task (priority 0 Hero Card before priority 1 thumbnails)
+    let nextTask: QueuedArtworkTask | undefined;
+    let hasOtherSettled = false;
+    for (const task of this.queuedTasks.values()) {
+      if (!task.cacheCheckSettled) {
+        continue;
+      }
+      if (!nextTask) {
+        nextTask = task;
+      } else if (task.priority < nextTask.priority) {
+        hasOtherSettled = true;
+        nextTask = task;
+      } else {
+        hasOtherSettled = true;
+      }
+    }
+
+    if (!nextTask) {
       return;
     }
 
     const now = performance.now();
     const waitMs = this.getNextWaitMs(now);
     if (waitMs <= 0) {
-      const [nextTask] = this.queue.splice(readyIdx, 1);
-      if (nextTask && nextTask.elements.size > 0) {
+      this.queuedTasks.delete(nextTask.url);
+      if (nextTask.elements.size > 0) {
         this.dispatchTimestamps.push(now);
         this.dispatchedCount += 1;
         this.startSingleNetworkFetch(nextTask.url, nextTask.elements);
       }
-      if (this.queue.some((item) => item.cacheCheckSettled)) {
+      if (hasOtherSettled) {
         const nextWait = Math.max(1, this.getNextWaitMs(performance.now()));
         this.timerId = window.setTimeout(() => {
           this.timerId = null;
@@ -607,10 +965,8 @@ export class YgoProDeckRateLimiter {
   }
 
   public scanRoot(root: ParentNode = document): void {
-    const elements = root.querySelectorAll(
-      '[data-artwork-url]:not([data-artwork-url=""])',
-    );
-    elements.forEach((el) => this.scheduleElement(el));
+    const elements = root.querySelectorAll("[data-artwork-url]");
+    this.scheduleElements(elements);
   }
 
   public getTelemetry(): RateLimiterTelemetry {
@@ -628,7 +984,7 @@ export class YgoProDeckRateLimiter {
       memoryCacheSize: this.memoryCache.size,
       fallbackCount: this.fallbackCount,
       inWindowCount: this.dispatchTimestamps.length,
-      pendingQueueLength: this.queue.length,
+      pendingQueueLength: this.queuedTasks.size,
       recentDispatchTimestamps: [...this.dispatchTimestamps],
     };
   }

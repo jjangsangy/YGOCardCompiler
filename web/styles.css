@@ -384,10 +384,77 @@ a.primary-btn {
 }
 
 .svg-card-container {
+  position: relative;
   width: 100%;
   max-width: 390px;
+  aspect-ratio: 813 / 1185;
   margin: 0 auto;
   filter: drop-shadow(0 16px 32px rgba(0, 0, 0, 0.75));
+}
+
+.ygo-svg-card {
+  display: block;
+  width: 100%;
+  height: auto;
+  aspect-ratio: 813 / 1185;
+}
+
+.ygo-card-artwork-image {
+  transition: opacity 0.24s cubic-bezier(0.22, 1, 0.36, 1),
+    filter 0.24s cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.ygo-card-artwork-image[data-artwork-state="loading"],
+.ygo-card-artwork-image[data-artwork-url]:not([data-artwork-url=""]):not([data-artwork-state="loaded"]):not([data-artwork-state="fallback"]):not([data-artwork-state="placeholder"]) {
+  filter: saturate(0.75) brightness(0.78);
+}
+
+.ygo-card-artwork-loading-overlay {
+  opacity: 0;
+  visibility: hidden;
+  pointer-events: none;
+  transition: opacity 0.24s cubic-bezier(0.22, 1, 0.36, 1),
+    visibility 0.24s cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.ygo-card-artwork-image[data-artwork-state="loading"] + .ygo-card-artwork-loading-overlay,
+.ygo-card-artwork-image[data-artwork-url]:not([data-artwork-url=""]):not([data-artwork-state="loaded"]):not([data-artwork-state="fallback"]):not([data-artwork-state="placeholder"]) + .ygo-card-artwork-loading-overlay {
+  opacity: 1;
+  visibility: visible;
+  transition: none;
+}
+
+.ygo-art-skeleton-shimmer {
+  transform-box: fill-box;
+  transform-origin: center;
+  animation: none;
+}
+
+.ygo-art-skeleton-pulse-ring {
+  transform-box: fill-box;
+  transform-origin: center;
+  animation: none;
+}
+
+.ygo-art-skeleton-pulse-core {
+  transform-box: fill-box;
+  transform-origin: center;
+  animation: none;
+}
+
+.ygo-card-artwork-image[data-artwork-state="loading"] + .ygo-card-artwork-loading-overlay .ygo-art-skeleton-shimmer,
+.ygo-card-artwork-image[data-artwork-url]:not([data-artwork-url=""]):not([data-artwork-state="loaded"]):not([data-artwork-state="fallback"]):not([data-artwork-state="placeholder"]) + .ygo-card-artwork-loading-overlay .ygo-art-skeleton-shimmer {
+  animation: ygo-svg-art-shimmer 1.45s cubic-bezier(0.4, 0, 0.2, 1) infinite;
+}
+
+.ygo-card-artwork-image[data-artwork-state="loading"] + .ygo-card-artwork-loading-overlay .ygo-art-skeleton-pulse-ring,
+.ygo-card-artwork-image[data-artwork-url]:not([data-artwork-url=""]):not([data-artwork-state="loaded"]):not([data-artwork-state="fallback"]):not([data-artwork-state="placeholder"]) + .ygo-card-artwork-loading-overlay .ygo-art-skeleton-pulse-ring {
+  animation: ygo-art-ring-spin 1.6s linear infinite;
+}
+
+.ygo-card-artwork-image[data-artwork-state="loading"] + .ygo-card-artwork-loading-overlay .ygo-art-skeleton-pulse-core,
+.ygo-card-artwork-image[data-artwork-url]:not([data-artwork-url=""]):not([data-artwork-state="loaded"]):not([data-artwork-state="fallback"]):not([data-artwork-state="placeholder"]) + .ygo-card-artwork-loading-overlay .ygo-art-skeleton-pulse-core {
+  animation: ygo-art-ring-spin-reverse 2.1s linear infinite;
 }
 
 /* Quick Showcase Dock under Hero Card */
@@ -454,12 +521,27 @@ a.primary-btn {
   overflow: hidden;
 }
 
+.quick-dock-art-wrap {
+  position: relative;
+  width: 100%;
+  aspect-ratio: 1 / 1;
+  border-radius: 5px;
+  background: #090d16;
+  overflow: hidden;
+  display: block;
+  flex-shrink: 0;
+}
+
 .quick-dock-tile img {
   width: 100%;
+  height: 100%;
   aspect-ratio: 1 / 1;
   object-fit: cover;
   border-radius: 5px;
   display: block;
+  transition: opacity 0.22s cubic-bezier(0.22, 1, 0.36, 1),
+    filter 0.22s cubic-bezier(0.22, 1, 0.36, 1),
+    transform 0.22s ease;
 }
 
 .quick-dock-name {
@@ -890,7 +972,159 @@ a.primary-btn {
   border: none;
   border-radius: 0;
   background: #0f172a;
-  transition: transform 0.22s ease;
+  transition: opacity 0.24s cubic-bezier(0.22, 1, 0.36, 1),
+    filter 0.24s cubic-bezier(0.22, 1, 0.36, 1),
+    transform 0.22s ease;
+}
+
+.card-list-thumb[data-artwork-state="loading"],
+.req-pill-thumb[data-artwork-state="loading"],
+.quick-dock-thumb[data-artwork-state="loading"],
+.card-list-thumb[data-artwork-url]:not([data-artwork-url=""]):not([data-artwork-state="loaded"]):not([data-artwork-state="fallback"]):not([data-artwork-state="placeholder"]),
+.req-pill-thumb[data-artwork-url]:not([data-artwork-url=""]):not([data-artwork-state="loaded"]):not([data-artwork-state="fallback"]):not([data-artwork-state="placeholder"]),
+.quick-dock-thumb[data-artwork-url]:not([data-artwork-url=""]):not([data-artwork-state="loaded"]):not([data-artwork-state="fallback"]):not([data-artwork-state="placeholder"]) {
+  opacity: 0.72;
+  filter: saturate(0.72) brightness(0.76);
+}
+
+.mdm-tile-art-wrap::before,
+.quick-dock-art-wrap::before {
+  content: "";
+  position: absolute;
+  inset: 0;
+  z-index: 1;
+  pointer-events: none;
+  background: linear-gradient(
+    112deg,
+    rgba(15, 23, 42, 0) 18%,
+    rgba(148, 163, 184, 0.16) 40%,
+    rgba(241, 245, 249, 0.36) 50%,
+    rgba(148, 163, 184, 0.16) 60%,
+    rgba(15, 23, 42, 0) 82%
+  );
+  transform: translateX(-120%);
+  opacity: 0;
+  visibility: hidden;
+  transition: opacity 0.22s cubic-bezier(0.22, 1, 0.36, 1),
+    visibility 0.22s cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.mdm-tile-art-wrap::after,
+.quick-dock-art-wrap::after {
+  content: "";
+  position: absolute;
+  top: 50%;
+  left: 50%;
+  width: 28px;
+  height: 28px;
+  margin-top: -14px;
+  margin-left: -14px;
+  z-index: 2;
+  pointer-events: none;
+  border-radius: 999px;
+  border: 2.2px solid rgba(148, 163, 184, 0.24);
+  border-top-color: rgba(147, 197, 253, 0.92);
+  border-right-color: rgba(253, 230, 138, 0.72);
+  box-shadow: 0 0 12px rgba(59, 130, 246, 0.28);
+  opacity: 0;
+  visibility: hidden;
+  transition: opacity 0.22s cubic-bezier(0.22, 1, 0.36, 1),
+    visibility 0.22s cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.quick-dock-art-wrap::after {
+  width: 16px;
+  height: 16px;
+  margin-top: -8px;
+  margin-left: -8px;
+  border-width: 1.8px;
+}
+
+.mdm-tile-art-wrap[data-artwork-state="loading"]::before,
+.mdm-tile-art-wrap:not([data-artwork-state="loaded"]):not([data-artwork-state="fallback"]):not([data-artwork-state="placeholder"]):has(> img[data-artwork-url]:not([data-artwork-url=""]))::before,
+.quick-dock-art-wrap[data-artwork-state="loading"]::before,
+.quick-dock-art-wrap:not([data-artwork-state="loaded"]):not([data-artwork-state="fallback"]):not([data-artwork-state="placeholder"]):has(> img[data-artwork-url]:not([data-artwork-url=""]))::before {
+  opacity: 1;
+  visibility: visible;
+  transition: none;
+  animation: ygo-art-shimmer-sweep 1.35s cubic-bezier(0.4, 0, 0.2, 1) infinite;
+}
+
+.mdm-tile-art-wrap[data-artwork-state="loading"]::after,
+.mdm-tile-art-wrap:not([data-artwork-state="loaded"]):not([data-artwork-state="fallback"]):not([data-artwork-state="placeholder"]):has(> img[data-artwork-url]:not([data-artwork-url=""]))::after,
+.quick-dock-art-wrap[data-artwork-state="loading"]::after,
+.quick-dock-art-wrap:not([data-artwork-state="loaded"]):not([data-artwork-state="fallback"]):not([data-artwork-state="placeholder"]):has(> img[data-artwork-url]:not([data-artwork-url=""]))::after {
+  opacity: 1;
+  visibility: visible;
+  transition: none;
+  animation: ygo-art-ring-spin 1.15s linear infinite;
+}
+
+@keyframes ygo-art-shimmer-sweep {
+  0% {
+    transform: translateX(-120%);
+  }
+  100% {
+    transform: translateX(120%);
+  }
+}
+
+@keyframes ygo-svg-art-shimmer {
+  0% {
+    transform: translateX(-105%);
+  }
+  100% {
+    transform: translateX(105%);
+  }
+}
+
+@keyframes ygo-art-ring-spin {
+  0% {
+    transform: rotate(0deg) scale(0.96);
+  }
+  50% {
+    transform: rotate(180deg) scale(1.04);
+  }
+  100% {
+    transform: rotate(360deg) scale(0.96);
+  }
+}
+
+@keyframes ygo-art-ring-spin-reverse {
+  0% {
+    transform: rotate(360deg) scale(1.03);
+  }
+  50% {
+    transform: rotate(180deg) scale(0.95);
+  }
+  100% {
+    transform: rotate(0deg) scale(1.03);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .mdm-tile-art-wrap::before,
+  .mdm-tile-art-wrap::after,
+  .quick-dock-art-wrap::before,
+  .quick-dock-art-wrap::after,
+  .ygo-art-skeleton-shimmer,
+  .ygo-art-skeleton-pulse-ring,
+  .ygo-art-skeleton-pulse-core {
+    animation: none !important;
+    transform: none !important;
+  }
+
+  .card-list-thumb,
+  .req-pill-thumb,
+  .quick-dock-tile img,
+  .ygo-card-artwork-image,
+  .ygo-card-artwork-loading-overlay,
+  .mdm-tile-art-wrap::before,
+  .mdm-tile-art-wrap::after,
+  .quick-dock-art-wrap::before,
+  .quick-dock-art-wrap::after {
+    transition-duration: 0.01ms !important;
+  }
 }
 
 .frame-border-pendulum .card-list-thumb,
@@ -909,6 +1143,7 @@ a.primary-btn {
   position: absolute;
   top: 0.45rem;
   right: 0.45rem;
+  z-index: 3;
   box-shadow: 0 2px 8px rgba(0, 0, 0, 0.75);
 }
 

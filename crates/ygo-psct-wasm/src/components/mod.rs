@@ -5,6 +5,8 @@ pub mod filter_panel;
 pub mod psct_inspector;
 pub mod requirement_drawer;
 
+use std::cell::RefCell;
+use std::collections::HashMap;
 use ygo_psct_core::query::CardQuery;
 use ygo_psct_core::rate_limiter::ygoprodeck_cropped_art_url;
 use ygo_psct_core::svg_card::{
@@ -13,6 +15,11 @@ use ygo_psct_core::svg_card::{
 use ygo_psct_core::types::{ArtPointer, Attribute, CardType, Race};
 use ygo_psct_core::visualizer::{is_simultaneous_conjunction, StepTiming, VisualStep};
 use ygo_psct_core::yugilife::build_yugilife_placeholder_artwork_data_uri;
+
+thread_local! {
+    static PLACEHOLDER_URL_CACHE: RefCell<HashMap<(u32, u32), String>> =
+        RefCell::new(HashMap::with_capacity(256));
+}
 
 /// Returns the authentic 3D Attribute / Spell / Trap orb asset URL for UI headers and tiles.
 pub fn resolve_ui_orb_asset_url(card_type_bits: u32, attribute_bits: u32) -> &'static str {
@@ -39,9 +46,25 @@ pub fn resolve_card_art_url_from_ptr(card_id: u32, _art: Option<ArtPointer>) -> 
 
 /// Generates a non-copyrighted procedural `yugilife` SVG placeholder Data URI for a card
 /// while queued in the 15 cards/second rate limiter or when a custom/unavailable passcode is used.
+/// Memoized in a thread-local cache keyed by `(card_id, card_type_bits)` for $O(1)$ repeat renders.
 pub fn resolve_card_placeholder_url(card_id: u32, card_type_bits: u32) -> String {
-    let style = resolve_frame_style(CardType::from_bits_truncate(card_type_bits));
-    build_yugilife_placeholder_artwork_data_uri(card_id, style.primary_hex, style.secondary_hex)
+    PLACEHOLDER_URL_CACHE.with(|cache| {
+        let mut map = cache.borrow_mut();
+        if let Some(cached) = map.get(&(card_id, card_type_bits)) {
+            return cached.clone();
+        }
+        if map.len() >= 2048 {
+            map.clear();
+        }
+        let style = resolve_frame_style(CardType::from_bits_truncate(card_type_bits));
+        let uri = build_yugilife_placeholder_artwork_data_uri(
+            card_id,
+            style.primary_hex,
+            style.secondary_hex,
+        );
+        map.insert((card_id, card_type_bits), uri.clone());
+        uri
+    })
 }
 
 /// Formats a clean, player-friendly card subtitle for browser lists and related card grids.
@@ -97,31 +120,37 @@ pub struct ActiveRequirementQuery {
     pub query: CardQuery,
 }
 
-pub fn describe_frame_tag(bits: u32) -> &'static str {
+/// Returns both the uppercase display tag (`"SPELL"`, `"TRAP"`, ...) and lowercase CSS slug
+/// (`"spell"`, `"trap"`, ...) without heap-allocating via `.to_ascii_lowercase()`.
+pub fn describe_frame_tag_and_slug(bits: u32) -> (&'static str, &'static str) {
     let ct = CardType::from_bits_truncate(bits);
     if ct.is_spell() {
-        "SPELL"
+        ("SPELL", "spell")
     } else if ct.is_trap() {
-        "TRAP"
+        ("TRAP", "trap")
     } else if ct.is_pendulum() {
-        "PENDULUM"
+        ("PENDULUM", "pendulum")
     } else if ct.contains(CardType::LINK) {
-        "LINK"
+        ("LINK", "link")
     } else if ct.contains(CardType::XYZ) {
-        "XYZ"
+        ("XYZ", "xyz")
     } else if ct.contains(CardType::SYNCHRO) {
-        "SYNCHRO"
+        ("SYNCHRO", "synchro")
     } else if ct.contains(CardType::FUSION) {
-        "FUSION"
+        ("FUSION", "fusion")
     } else if ct.contains(CardType::RITUAL) {
-        "RITUAL"
+        ("RITUAL", "ritual")
     } else if ct.contains(CardType::TOKEN) {
-        "TOKEN"
+        ("TOKEN", "token")
     } else if ct.contains(CardType::EFFECT) {
-        "EFFECT"
+        ("EFFECT", "effect")
     } else {
-        "NORMAL"
+        ("NORMAL", "normal")
     }
+}
+
+pub fn describe_frame_tag(bits: u32) -> &'static str {
+    describe_frame_tag_and_slug(bits).0
 }
 
 /// Computes the highlighted step range `(start_idx, count)` when a clause or step is selected,

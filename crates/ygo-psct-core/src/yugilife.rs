@@ -559,27 +559,30 @@ pub fn build_yugilife_placeholder_artwork_data_uri(
 ) -> String {
     let hue_offset = (card_id % 360) as i32;
     let r_inner = 70 + (card_id % 45);
-    let svg = format!(
+    let pri_clean = primary_hex.strip_prefix('#').unwrap_or(primary_hex);
+    let sec_clean = secondary_hex.strip_prefix('#').unwrap_or(secondary_hex);
+    format!(
         concat!(
-            r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 320 320" width="320" height="320" data-yugilife-placeholder="true">"##,
-            r##"<defs>"##,
-            r##"<radialGradient id="ph-g" cx="50%" cy="50%" r="65%">"##,
-            r##"<stop offset="0%" stop-color="{pri}"/><stop offset="60%" stop-color="{sec}"/><stop offset="100%" stop-color="#0B0F19"/>"##,
-            r##"</radialGradient>"##,
-            r##"</defs>"##,
-            r##"<rect width="320" height="320" fill="url(#ph-g)"/>"##,
-            r##"<circle cx="160" cy="160" r="118" fill="none" stroke="#F8FAFC" stroke-opacity="0.22" stroke-width="2.5"/>"##,
-            r##"<circle cx="160" cy="160" r="{r_in}" fill="none" stroke="#FDE68A" stroke-opacity="0.32" stroke-width="2" stroke-dasharray="10 6" transform="rotate({rot} 160 160)"/>"##,
-            r##"<polygon points="160,56 250,212 70,212" fill="none" stroke="#E2E8F0" stroke-opacity="0.24" stroke-width="2"/>"##,
-            r##"<polygon points="160,264 250,108 70,108" fill="none" stroke="#E2E8F0" stroke-opacity="0.24" stroke-width="2"/>"##,
-            r##"</svg>"##,
+            "data:image/svg+xml;utf8,",
+            "%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 320 320' width='320' height='320' data-yugilife-placeholder='true' data-card-id='{cid}'%3E",
+            "%3Cdefs%3E",
+            "%3CradialGradient id='ph-g' cx='50%25' cy='50%25' r='65%25'%3E",
+            "%3Cstop offset='0%25' stop-color='%23{pri}'/%3E%3Cstop offset='60%25' stop-color='%23{sec}'/%3E%3Cstop offset='100%25' stop-color='%230B0F19'/%3E",
+            "%3C/radialGradient%3E",
+            "%3C/defs%3E",
+            "%3Crect width='320' height='320' fill='url(%23ph-g)'/%3E",
+            "%3Ccircle cx='160' cy='160' r='118' fill='none' stroke='%23F8FAFC' stroke-opacity='0.22' stroke-width='2.5'/%3E",
+            "%3Ccircle cx='160' cy='160' r='{r_in}' fill='none' stroke='%23FDE68A' stroke-opacity='0.32' stroke-width='2' stroke-dasharray='10 6' transform='rotate({rot} 160 160)'/%3E",
+            "%3Cpolygon points='160,56 250,212 70,212' fill='none' stroke='%23E2E8F0' stroke-opacity='0.24' stroke-width='2'/%3E",
+            "%3Cpolygon points='160,264 250,108 70,108' fill='none' stroke='%23E2E8F0' stroke-opacity='0.24' stroke-width='2'/%3E",
+            "%3C/svg%3E",
         ),
-        pri = primary_hex,
-        sec = secondary_hex,
+        cid = card_id,
+        pri = pri_clean,
+        sec = sec_clean,
         r_in = r_inner,
         rot = hue_offset,
-    );
-    encode_svg_data_uri(&svg)
+    )
 }
 
 /// Precomputed static procedural SVG Data-URIs for all Series-10 frames, orbs, brackets, icons, stars, and link arrows.

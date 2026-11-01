@@ -87,6 +87,8 @@ pub fn CardSvgView(
     let clip_url = format!("url(#art-clip-{})", card.id);
     let title_clip_id = format!("title-clip-{}", card.id);
     let title_clip_url = format!("url(#title-clip-{})", card.id);
+    let shimmer_grad_id = format!("art-shimmer-grad-{}", card.id);
+    let shimmer_grad_url = format!("url(#art-shimmer-grad-{})", card.id);
 
     let mut step_cursor = 0usize;
     let pend_indexed = index_blocks_with_offset(&document.pendulum_blocks, &mut step_cursor);
@@ -96,7 +98,14 @@ pub fn CardSvgView(
     let compress_title = layout.title_target_width >= 605.0 || card.name.chars().count() >= 19;
 
     let resolved_art_url = art_url.filter(|_| card.id > 0 && card.id != 99999999);
+    let data_art_url = resolved_art_url.as_deref().unwrap_or("");
     let placeholder_url = resolve_card_placeholder_url(card.id, card.card_type.bits());
+    let art_loading_cx = art.x + art.width / 2;
+    let art_loading_cy = if style.is_pendulum {
+        art.y + 262
+    } else {
+        art.center_y
+    };
     // In alixsep/yugilife Series-10 color-presets.json, only non-pendulum Xyz has a black bottom frame
     // requiring white footer text; all other frames have light/medium bottom borders with dark ink.
     let footer_text_hex = if style.is_xyz && !style.is_pendulum {
@@ -206,6 +215,38 @@ pub fn CardSvgView(
                         height: "86",
                     }
                 }
+                linearGradient {
+                    id: "{shimmer_grad_id}",
+                    x1: "0%",
+                    y1: "0%",
+                    x2: "100%",
+                    y2: "22%",
+                    stop {
+                        offset: "0%",
+                        "stop-color": "#0F172A",
+                        "stop-opacity": "0.0",
+                    }
+                    stop {
+                        offset: "36%",
+                        "stop-color": "#94A3B8",
+                        "stop-opacity": "0.16",
+                    }
+                    stop {
+                        offset: "50%",
+                        "stop-color": "#F8FAFC",
+                        "stop-opacity": "0.38",
+                    }
+                    stop {
+                        offset: "64%",
+                        "stop-color": "#94A3B8",
+                        "stop-opacity": "0.16",
+                    }
+                    stop {
+                        offset: "100%",
+                        "stop-color": "#0F172A",
+                        "stop-opacity": "0.0",
+                    }
+                }
             }
 
             // 1. Authentic alixsep/yugilife Series-10 Card Frame Template (`813x1185`)
@@ -313,34 +354,64 @@ pub fn CardSvgView(
             }
 
             // 5. Cropped Card Artwork from images.ygoprodeck.com inside 3D Metallic Bevel Frame
-            if let Some(url) = resolved_art_url {
-                image {
-                    class: "ygo-card-artwork-image",
-                    href: "{placeholder_url}",
-                    "data-artwork-url": "{url}",
-                    "data-fallback-src": "{placeholder_url}",
-                    "data-card-id": "{card.id}",
-                    "data-priority": "hero",
+            image {
+                class: "ygo-card-artwork-image",
+                href: "{placeholder_url}",
+                "data-artwork-url": "{data_art_url}",
+                "data-fallback-src": "{placeholder_url}",
+                "data-card-id": "{card.id}",
+                "data-priority": "hero",
+                x: "{art.x}",
+                y: "{art.y}",
+                width: "{art.width}",
+                height: "{art.height}",
+                opacity: "1.0",
+                "preserveAspectRatio": "{art_preserve_aspect_ratio}",
+                "clip-path": "{clip_url}",
+            }
+            g {
+                class: "ygo-card-artwork-loading-overlay",
+                "clip-path": "{clip_url}",
+                "pointer-events": "none",
+                "aria-hidden": "true",
+                rect {
+                    class: "ygo-art-skeleton-backdrop",
                     x: "{art.x}",
                     y: "{art.y}",
                     width: "{art.width}",
                     height: "{art.height}",
-                    opacity: "1.0",
-                    "preserveAspectRatio": "{art_preserve_aspect_ratio}",
-                    "clip-path": "{clip_url}",
+                    fill: "#090D16",
+                    "fill-opacity": "0.32",
                 }
-            } else {
-                image {
-                    class: "ygo-card-artwork-image",
-                    href: "{placeholder_url}",
-                    "data-card-id": "{card.id}",
+                rect {
+                    class: "ygo-art-skeleton-shimmer",
                     x: "{art.x}",
                     y: "{art.y}",
                     width: "{art.width}",
                     height: "{art.height}",
-                    opacity: "1.0",
-                    "preserveAspectRatio": "{art_preserve_aspect_ratio}",
-                    "clip-path": "{clip_url}",
+                    fill: "{shimmer_grad_url}",
+                }
+                circle {
+                    class: "ygo-art-skeleton-pulse-ring",
+                    cx: "{art_loading_cx}",
+                    cy: "{art_loading_cy}",
+                    r: "68",
+                    fill: "none",
+                    stroke: "#93C5FD",
+                    "stroke-opacity": "0.58",
+                    "stroke-width": "5",
+                    "stroke-dasharray": "96 48",
+                }
+                circle {
+                    class: "ygo-art-skeleton-pulse-core",
+                    cx: "{art_loading_cx}",
+                    cy: "{art_loading_cy}",
+                    r: "42",
+                    fill: "none",
+                    stroke: "#FDE68A",
+                    "stroke-opacity": "0.48",
+                    "stroke-width": "3",
+                    "stroke-dasharray": "44 28",
                 }
             }
             if style.is_pendulum {
@@ -593,5 +664,75 @@ mod tests {
             pend_px >= 24.5,
             "Pendulum lore box must clamp at readable >= 24.5px floor, got {pend_px}"
         );
+    }
+
+    #[test]
+    fn frame_tag_and_slug_and_placeholder_urls_preserve_distinct_card_identities() {
+        use crate::components::{describe_frame_tag_and_slug, resolve_card_placeholder_url};
+        use ygo_psct_core::types::CardType;
+
+        assert_eq!(
+            describe_frame_tag_and_slug(CardType::SPELL.bits()),
+            ("SPELL", "spell")
+        );
+        assert_eq!(
+            describe_frame_tag_and_slug(CardType::TRAP.bits()),
+            ("TRAP", "trap")
+        );
+        assert_eq!(
+            describe_frame_tag_and_slug(
+                (CardType::MONSTER | CardType::PENDULUM | CardType::EFFECT).bits()
+            ),
+            ("PENDULUM", "pendulum")
+        );
+        assert_eq!(
+            describe_frame_tag_and_slug(
+                (CardType::MONSTER | CardType::LINK | CardType::EFFECT).bits()
+            ),
+            ("LINK", "link")
+        );
+        assert_eq!(
+            describe_frame_tag_and_slug(
+                (CardType::MONSTER | CardType::XYZ | CardType::EFFECT).bits()
+            ),
+            ("XYZ", "xyz")
+        );
+        assert_eq!(
+            describe_frame_tag_and_slug(
+                (CardType::MONSTER | CardType::SYNCHRO | CardType::EFFECT).bits()
+            ),
+            ("SYNCHRO", "synchro")
+        );
+        assert_eq!(
+            describe_frame_tag_and_slug(
+                (CardType::MONSTER | CardType::FUSION | CardType::EFFECT).bits()
+            ),
+            ("FUSION", "fusion")
+        );
+        assert_eq!(
+            describe_frame_tag_and_slug(
+                (CardType::MONSTER | CardType::RITUAL | CardType::EFFECT).bits()
+            ),
+            ("RITUAL", "ritual")
+        );
+        assert_eq!(
+            describe_frame_tag_and_slug((CardType::MONSTER | CardType::TOKEN).bits()),
+            ("TOKEN", "token")
+        );
+        assert_eq!(
+            describe_frame_tag_and_slug((CardType::MONSTER | CardType::EFFECT).bits()),
+            ("EFFECT", "effect")
+        );
+        assert_eq!(
+            describe_frame_tag_and_slug((CardType::MONSTER | CardType::NORMAL).bits()),
+            ("NORMAL", "normal")
+        );
+
+        // Two cards whose IDs share the same `id % 360` and frame type must still produce distinct placeholder URLs
+        let p1 = resolve_card_placeholder_url(1000, CardType::SPELL.bits());
+        let p2 = resolve_card_placeholder_url(1360, CardType::SPELL.bits());
+        assert_ne!(p1, p2);
+        assert!(p1.contains("data-card-id='1000'"));
+        assert!(p2.contains("data-card-id='1360'"));
     }
 }

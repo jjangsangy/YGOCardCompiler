@@ -1,5 +1,5 @@
 use crate::components::{
-    describe_frame_tag, format_card_subtitle, resolve_card_art_url_from_ptr,
+    describe_frame_tag_and_slug, format_card_subtitle, resolve_card_art_url_from_ptr,
     resolve_card_placeholder_url, resolve_ui_orb_asset_url, resolve_ui_property_badge,
 };
 use crate::CardSummary;
@@ -20,8 +20,7 @@ pub fn CardTileView(
     #[props(default)] on_select: Option<EventHandler<u32>>,
 ) -> Element {
     let cid = card.id;
-    let frame_tag = describe_frame_tag(card.card_type_bits);
-    let frame_lower = frame_tag.to_ascii_lowercase();
+    let (frame_tag, frame_lower) = describe_frame_tag_and_slug(card.card_type_bits);
     let subtitle = format_card_subtitle(
         card.card_type_bits,
         card.attribute_bits,
@@ -35,7 +34,7 @@ pub fn CardTileView(
     } else {
         None
     };
-    let data_art_url = thumb_url.unwrap_or_default();
+    let data_art_url = thumb_url.as_deref().unwrap_or("");
     let placeholder_url = resolve_card_placeholder_url(cid, card.card_type_bits);
 
     let (
@@ -87,7 +86,9 @@ pub fn CardTileView(
                     handler.call(cid);
                 }
             },
-            div { class: "{art_wrap_cls}",
+            div {
+                class: "{art_wrap_cls}",
+                "data-card-id": "{cid}",
                 img {
                     class: "{thumb_cls}",
                     src: "{placeholder_url}",

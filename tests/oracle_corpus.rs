@@ -386,6 +386,33 @@ fn ygoprodeck_artwork_rate_limiter_and_yugilife_frames_configured_across_codebas
         art_pointer_ts.contains("cacheCheckSettled"),
         "art-pointer.ts must settle persistent CacheStorage checks before consuming rate-limiter slots"
     );
+    for required_token in [
+        "data-artwork-state",
+        "data-loaded-card-id",
+        "data-artwork-error",
+        "naturalWidth > 0",
+        "elementCleanup",
+    ] {
+        assert!(
+            art_pointer_ts.contains(required_token),
+            "art-pointer.ts must implement lifecycle token '{required_token}'"
+        );
+    }
+
+    let styles_css =
+        std::fs::read_to_string(root.join("web/styles.css")).expect("web/styles.css must exist");
+    for required_css in [
+        ".ygo-card-artwork-loading-overlay",
+        ".quick-dock-art-wrap",
+        "@keyframes ygo-art-shimmer-sweep",
+        "@keyframes ygo-art-ring-spin",
+        "prefers-reduced-motion: reduce",
+    ] {
+        assert!(
+            styles_css.contains(required_css),
+            "web/styles.css must define '{required_css}' for card artwork loading animations"
+        );
+    }
 }
 
 #[test]

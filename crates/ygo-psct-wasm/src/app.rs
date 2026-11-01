@@ -6,7 +6,7 @@ use crate::components::filter_panel::CardFilterPanelView;
 use crate::components::psct_inspector::{AnnotatedTextSliceView, PsctInspectorView};
 use crate::components::requirement_drawer::RequirementDrawerView;
 use crate::components::{
-    describe_frame_tag, format_card_subtitle, resolve_card_art_url_from_ptr,
+    describe_frame_tag_and_slug, format_card_subtitle, resolve_card_art_url_from_ptr,
     resolve_card_placeholder_url, resolve_highlighted_step_range, resolve_ui_orb_asset_url,
     resolve_ui_property_badge, ActiveRequirementQuery,
 };
@@ -1216,8 +1216,8 @@ fn WorkspaceRouteContent(
     let is_link_monster = current_card.card_type.contains(CardType::LINK);
     let is_pendulum_monster = current_card.card_type.is_pendulum();
 
-    let active_frame_tag = describe_frame_tag(current_card.card_type.bits());
-    let active_frame_lower = active_frame_tag.to_ascii_lowercase();
+    let (active_frame_tag, active_frame_lower) =
+        describe_frame_tag_and_slug(current_card.card_type.bits());
     let active_orb_url =
         resolve_ui_orb_asset_url(current_card.card_type.bits(), current_card.attribute.bits());
     let active_prop_badge = resolve_ui_property_badge(current_card.card_type.bits());
@@ -1293,13 +1293,13 @@ fn WorkspaceRouteContent(
                             {
                                 let dcid = dock_card.id;
                                 let d_selected = mode == ActiveMode::Corpus && current_card.id == dcid;
-                                let d_frame = describe_frame_tag(dock_card.card_type_bits).to_ascii_lowercase();
+                                let (_, d_frame) = describe_frame_tag_and_slug(dock_card.card_type_bits);
                                 let d_url = if !overlay_is_open {
                                     resolve_card_art_url_from_ptr(dcid, dock_card.art)
                                 } else {
                                     None
                                 };
-                                let d_data_art_url = d_url.unwrap_or_default();
+                                let d_data_art_url = d_url.as_deref().unwrap_or("");
                                 let d_placeholder = resolve_card_placeholder_url(dcid, dock_card.card_type_bits);
                                 let d_cls = if d_selected {
                                     format!("quick-dock-tile frame-border-{d_frame} active")
@@ -1319,15 +1319,20 @@ fn WorkspaceRouteContent(
                                         "data-dock-card-id": "{dcid}",
                                         "data-card-id": "{dcid}",
                                         title: "{dock_card.name}",
-                                        img {
-                                            src: "{d_placeholder}",
-                                            "data-artwork-url": "{d_data_art_url}",
-                                            "data-fallback-src": "{d_placeholder}",
+                                        div {
+                                            class: "quick-dock-art-wrap",
                                             "data-card-id": "{dcid}",
-                                            alt: "{dock_card.name}",
-                                            decoding: "async",
-                                            width: "56",
-                                            height: "56",
+                                            img {
+                                                class: "quick-dock-thumb",
+                                                src: "{d_placeholder}",
+                                                "data-artwork-url": "{d_data_art_url}",
+                                                "data-fallback-src": "{d_placeholder}",
+                                                "data-card-id": "{dcid}",
+                                                alt: "{dock_card.name}",
+                                                decoding: "async",
+                                                width: "56",
+                                                height: "56",
+                                            }
                                         }
                                         span { class: "quick-dock-name", "{dock_card.name}" }
                                     }

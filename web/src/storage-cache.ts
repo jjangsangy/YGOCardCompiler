@@ -120,36 +120,71 @@ function installArtworkDomObserver(): void {
     });
   };
 
-  const scanNode = (node: Node) => {
-    if (node instanceof Element) {
-      if (node.getAttribute("data-artwork-url")) {
-        globalRateLimiter.scheduleElement(node);
-      }
-      const children = node.querySelectorAll(
-        '[data-artwork-url]:not([data-artwork-url=""])',
-      );
-      children.forEach((child) => globalRateLimiter.scheduleElement(child));
-      resetLoreBoxScroll(node);
-    }
-  };
+  const isHeroOrLoreElement = (el: Element): boolean =>
+    el.classList.contains("ygo-svg-card") ||
+    el.classList.contains("ygo-lore-box") ||
+    el.classList.contains("ygo-card-artwork-image");
 
   const observer = new MutationObserver((mutations) => {
+    const toSchedule = new Set<Element>();
+    let shouldResetLoreScroll = false;
+
     for (const m of mutations) {
       if (
         m.type === "attributes" &&
         m.attributeName === "data-artwork-url" &&
         m.target instanceof Element
       ) {
-        globalRateLimiter.scheduleElement(m.target);
+        toSchedule.add(m.target);
       } else if (
         m.type === "attributes" &&
         m.attributeName === "data-card-id" &&
         m.target instanceof Element
       ) {
-        resetLoreBoxScroll(document);
+        if (m.target.hasAttribute("data-artwork-url")) {
+          toSchedule.add(m.target);
+        }
+        if (isHeroOrLoreElement(m.target)) {
+          shouldResetLoreScroll = true;
+        }
       } else if (m.type === "childList") {
-        m.addedNodes.forEach(scanNode);
+        for (let i = 0; i < m.addedNodes.length; i += 1) {
+          const node = m.addedNodes[i];
+          if (node instanceof Element) {
+            if (node.hasAttribute("data-artwork-url")) {
+              toSchedule.add(node);
+            }
+            const children = node.querySelectorAll("[data-artwork-url]");
+            for (let j = 0; j < children.length; j += 1) {
+              toSchedule.add(children[j]);
+            }
+            if (
+              !shouldResetLoreScroll &&
+              (isHeroOrLoreElement(node) ||
+                node.querySelector(
+                  ".ygo-svg-card, .ygo-lore-box, .ygo-card-artwork-image",
+                ) !== null)
+            ) {
+              shouldResetLoreScroll = true;
+            }
+          }
+        }
       }
+    }
+
+    if (toSchedule.size > 0) {
+      globalRateLimiter.beginBatch();
+      try {
+        for (const el of toSchedule) {
+          globalRateLimiter.scheduleElement(el);
+        }
+      } finally {
+        globalRateLimiter.endBatch();
+      }
+    }
+
+    if (shouldResetLoreScroll) {
+      resetLoreBoxScroll(document);
     }
   });
 

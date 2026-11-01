@@ -66,15 +66,22 @@ Use this payload structure:
        * Verify that context-specific filter panels only expose relevant options (no dead filter pills guaranteed to return 0 results or hidden flags remaining invisibly active after switching categories).
      - Take screenshots (`agent-browser screenshot ...`) and inspect the actual PNG files using `read_file` to verify visual layout, alignment, image loading (`naturalWidth > 0`), above-the-fold usability, and visual polish.
      - Check `agent-browser errors` and network activity for console errors, failed fetches, CORS issues, or broken assets.
-  4. Rust Best Practices, Performance & Memory Efficiency Audit:
+  4. Live-Browser Runtime Performance Verification (`agent-browser eval` — Mandatory):
+     - Never approve a UI/frontend change on visual screenshots alone; actively profile runtime performance in the live browser using `agent-browser eval`:
+       * Idle Animation Audit (`document.getAnimations()` at rest): After initial load and after modal/drawer/tab transitions settle, evaluate `document.getAnimations()` and verify that `running` infinite animations drop to `0` at rest (no hidden overlays, offscreen skeletons, or completed cards ticking infinite `@keyframes` at 60fps).
+       * Frame-Time Budgets (`requestAnimationFrame`): Sample multi-frame deltas via `requestAnimationFrame` both at rest and during active interactions (modal open, pagination, filter toggles, rapid card switching) to verify smooth frame pacing within the `16.7ms` (60fps) frame budget without jank spikes.
+       * Main-Thread Interaction Blocking Time: Measure synchronous main-thread execution time across interactions using `performance.now()` / `PerformanceObserver` (`longtask` / event timing) and verify there are no synchronous `localStorage` serialization storms, redundant $O(N \times Q)$ queue scans/sorts, uncached DOM traversals, or layout thrashing blocking the event loop.
+       * DOM Observer & Scheduler Batching: Inspect and instrument `MutationObserver` callbacks and rate-limiter/scheduler queues during batch DOM updates (e.g., paginating 30+ tiles) to confirm mutations are deduplicated per batch ($O(1)$ lookups, coalesced queue pumps, and no redundant per-mutation full-document `querySelectorAll` or scroll/layout resets).
+       * GPU Layer Promotion & Compositor Memory: Audit computed styles (`will-change`, `transform`, `filter`) across tile grids, pseudo-elements (`::before`, `::after`), and overlays at rest to ensure resting/hidden elements do not unconditionally promote dozens of idle compositor layers into GPU memory (`will-change` must not remain active on resting elements).
+  5. Rust Best Practices, Performance & Memory Efficiency Audit:
      - Actively inspect the implementation for performance and memory anti-patterns:
-       * Is the implementation slow? Check for accidental O(N²) scans, repeated linear lookups that should be indexed/cached, redundant full-corpus passes on every render/keystroke, or expensive string/regex operations before cheap bitwise/integer pre-filters.
+       * Is the implementation slow? Check for accidental O(N²) scans, repeated linear lookups that should be indexed/cached, redundant full-corpus passes on every render/keystroke, unmemoized per-render string/SVG encoding, or expensive string/regex operations before cheap bitwise/integer pre-filters.
        * Is the implementation using memory carelessly? Flag unnecessary heap allocations in hot paths or render loops (e.g., `.to_ascii_lowercase()`, `.to_string()`, `.clone()`, or `Vec` allocations per item when `&str` slices, byte-window comparisons, iterators, or paginating before allocating `CardSummary`/view structs can be used), as well as bloated duplicate tables or dead/unreachable code.
        * Does the code follow idiomatic Rust best practices (clean ownership/borrowing, exhaustive pattern matching without fragile index panics, zero `clippy` warnings)?
-  5. Verify UX & Domain Clarity:
+  6. Verify UX & Domain Clarity:
      - Ensure complexity is hidden through progressive disclosure rather than dumping cluttered panels onto one screen.
      - Ensure zero internal compiler/developer/network jargon (e.g., raw AST dumps, Rust enum names, HTTP status/range telemetry, cache internals) leaks into a user-facing UI unless explicitly requested.
-  6. Verify all constraints, negative constraints, calculations, and edge cases from the original prompt.
+  7. Verify all constraints, negative constraints, calculations, and edge cases from the original prompt.
 
   Output Schema (Strict JSON only):
   {
@@ -117,7 +124,7 @@ Inspect the Critic's JSON response:
 ## Guardrails
 
 1. **Context Isolation**: Never pass the Critic's narrative commentary or your own intermediate thoughts into the Actor—pass only the raw `"defects"` list. Never pass previous Critic sessions into a new Critic check; each Critic audit must start in a fresh context so it cannot anchor on a prior pass.
-2. **Evidence-Based Adversarial Approval**: A Critic verdict is valid only if backed by actual command execution (test runner, build check, fast dataset queries for unseen edge-case records, and live server + `agent-browser` interaction and screenshot inspection). Verifying only the happy path or the Actor's listed examples is never sufficient.
+2. **Evidence-Based Adversarial Approval**: A Critic verdict is valid only if backed by actual command execution (test runner, build check, fast dataset queries for unseen edge-case records, and live server + `agent-browser` interaction, screenshot inspection, and live-browser runtime performance profiling of `document.getAnimations()` at rest, `requestAnimationFrame` frame-time budgets, main-thread interaction blocking time, DOM observer batching, and GPU layer promotion). Verifying only the happy path or the Actor's listed examples is never sufficient.
 3. **Isolated Temporary Probes & Fast Execution**: The Critic must never modify tracked repository files (`crates/**`, `web/**`), though it may write temporary hypothesis-verification tests/scripts in a gitignored directory (such as `target/critic-probes/`) and clean them up afterward. It must avoid multi-minute O(N²) full-corpus debug loops and instead use fast index/SQLite queries or targeted probes.
 4. **Hard Stop**: Never execute more than **3** revision rounds.
 5. **Self-Discipline**: Do not edit, summarize, or alter the artifact between subagent handoffs.

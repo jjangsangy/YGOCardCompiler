@@ -1,7 +1,674 @@
 use crate::CardSummary;
 use dioxus::prelude::*;
-use ygo_psct_core::query::{CardCategoryFilter, CardSearchFilter, CorpusCategoryFilter};
+use std::cmp::Reverse;
+use std::rc::Rc;
+use ygo_psct_core::archetype::{
+    contains_word_bounded_ignore_ascii_case, starts_with_ignore_ascii_case, ArchetypeRegistry,
+};
+use ygo_psct_core::db::CardIndex;
+use ygo_psct_core::query::{
+    contains_ignore_ascii_case, CardCategoryFilter, CardSearchFilter, CorpusCategoryFilter,
+};
 use ygo_psct_core::types::{Attribute, CardType, Race};
+
+const MAX_ARCHETYPE_DROPDOWN_OPTIONS: usize = usize::MAX;
+
+fn focus_element_by_id(id: &str) {
+    #[cfg(target_arch = "wasm32")]
+    {
+        use wasm_bindgen::JsCast;
+        if let Some(el) = web_sys::window()
+            .and_then(|w| w.document())
+            .and_then(|d| d.get_element_by_id(id))
+            .and_then(|el| el.dyn_into::<web_sys::HtmlElement>().ok())
+        {
+            let _ = el.focus();
+        }
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    let _ = id;
+}
+
+fn scroll_archetype_option_into_view(dropdown_id: &str, opt_idx: usize) {
+    #[cfg(target_arch = "wasm32")]
+    {
+        use wasm_bindgen::JsCast;
+        let Some(doc) = web_sys::window().and_then(|w| w.document()) else {
+            return;
+        };
+        let Some(dropdown_el) = doc.get_element_by_id(dropdown_id) else {
+            return;
+        };
+        let Ok(Some(list_el)) = dropdown_el.query_selector(".mdm-archetype-options-list") else {
+            return;
+        };
+        let selector = format!("[data-archetype-opt-idx=\"{opt_idx}\"]");
+        let Ok(Some(opt_el)) = list_el.query_selector(&selector) else {
+            return;
+        };
+        let Ok(opt_html) = opt_el.dyn_into::<web_sys::HtmlElement>() else {
+            return;
+        };
+        let opt_top = opt_html.offset_top();
+        let opt_height = opt_html.offset_height();
+        let opt_bottom = opt_top + opt_height;
+        let list_scroll_top = list_el.scroll_top();
+        let list_client_height = list_el.client_height();
+        if opt_idx == 0 || opt_top < list_scroll_top {
+            list_el.set_scroll_top(opt_top.max(0));
+        } else if opt_bottom > list_scroll_top + list_client_height {
+            list_el.set_scroll_top((opt_bottom - list_client_height).max(0));
+        }
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let _ = (dropdown_id, opt_idx);
+    }
+}
+
+/// Ranks and filters `ResolvedArchetype` entries against a combobox search query,
+/// excluding already-selected archetypes and returning `(total_matching, top_candidates)`
+/// where each candidate is `(archetype_name, member_card_count)`.
+pub fn match_archetype_options<'a>(
+    registry: &'a ArchetypeRegistry,
+    query: &str,
+    filter: &CardSearchFilter,
+    limit: usize,
+) -> (usize, Vec<(&'a str, usize)>) {
+    match_archetype_options_with_counter(registry, query, filter, limit, |arch| {
+        arch.member_card_ids.len()
+    })
+}
+
+#[inline]
+fn count_sorted_intersection(a: &[u32], b: &[u32]) -> usize {
+    if a.is_empty() || b.is_empty() {
+        return 0;
+    }
+    let (smaller, larger) = if a.len() <= b.len() { (a, b) } else { (b, a) };
+    smaller
+        .iter()
+        .filter(|id| larger.binary_search(id).is_ok())
+        .count()
+}
+
+/// Context-aware archetype option matcher that scopes candidate archetypes and their card counts
+/// to `pool_cards` (when inside a Requirement Drawer section) and any active non-archetype facets
+/// on `filter` (excluding archetypes with 0 matching cards in the current context).
+pub fn match_archetype_options_in_context<'a>(
+    index: &'a CardIndex,
+    pool_cards: Option<&[CardSummary]>,
+    query: &str,
+    filter: &CardSearchFilter,
+    limit: usize,
+) -> (usize, Vec<(&'a str, usize)>) {
+    let mut non_arch_filter = filter.clone();
+    non_arch_filter.clear_archetypes();
+    let has_non_arch_facets = !non_arch_filter.is_empty();
+
+    if let Some(pool) = pool_cards {
+        let mut has_custom_ids = false;
+        let matching_pool: Vec<&CardSummary> = if has_non_arch_facets {
+            pool.iter()
+                .filter(|c| {
+                    non_arch_filter.matches_full(
+                        c.card_type_bits,
+                        c.race_bits,
+                        c.attribute_bits,
+                        c.level,
+                        c.scale,
+                        c.atk,
+                        c.def,
+                    )
+                })
+                .inspect(|c| {
+                    if c.id == 0 || c.id == 99999999 {
+                        has_custom_ids = true;
+                    }
+                })
+                .collect()
+        } else {
+            pool.iter()
+                .inspect(|c| {
+                    if c.id == 0 || c.id == 99999999 {
+                        has_custom_ids = true;
+                    }
+                })
+                .collect()
+        };
+
+        if !has_custom_ids {
+            let mut matching_pool_ids: Vec<u32> = matching_pool.iter().map(|c| c.id).collect();
+            matching_pool_ids.sort_unstable();
+            matching_pool_ids.dedup();
+            return match_archetype_options_with_counter(
+                index.archetype_registry(),
+                query,
+                filter,
+                limit,
+                |arch| count_sorted_intersection(&arch.member_card_ids, &matching_pool_ids),
+            );
+        }
+
+        return match_archetype_options_with_counter(
+            index.archetype_registry(),
+            query,
+            filter,
+            limit,
+            |arch| {
+                matching_pool
+                    .iter()
+                    .filter(|c| arch.matches_card_raw(c.id, &c.name, c.setcode))
+                    .count()
+            },
+        );
+    }
+
+    if !has_non_arch_facets {
+        return match_archetype_options(index.archetype_registry(), query, filter, limit);
+    }
+
+    match_archetype_options_with_counter(index.archetype_registry(), query, filter, limit, |arch| {
+        arch.member_card_ids
+            .iter()
+            .filter(|&&cid| {
+                index.get_card(cid).is_some_and(|card| {
+                    non_arch_filter.matches_card_with_prepared_archetype(
+                        card,
+                        &ygo_psct_core::archetype::PreparedArchetypeFilter::None,
+                    )
+                })
+            })
+            .count()
+    })
+}
+
+fn match_archetype_options_with_counter<'a, F>(
+    registry: &'a ArchetypeRegistry,
+    query: &str,
+    filter: &CardSearchFilter,
+    limit: usize,
+    mut count_fn: F,
+) -> (usize, Vec<(&'a str, usize)>)
+where
+    F: FnMut(&'a ygo_psct_core::archetype::ResolvedArchetype) -> usize,
+{
+    let trimmed = query.trim();
+    let resolved = registry.resolved_archetypes();
+
+    if trimmed.is_empty() {
+        let mut total = 0usize;
+        let mut out = Vec::with_capacity(limit.min(resolved.len()));
+        for arch in resolved {
+            if arch.member_card_ids.is_empty() || filter.has_archetype(&arch.name) {
+                continue;
+            }
+            let count = count_fn(arch);
+            if count == 0 {
+                continue;
+            }
+            total += 1;
+            if out.len() < limit {
+                out.push((arch.name.as_str(), count));
+            }
+        }
+        return (total, out);
+    }
+
+    let mut ranked: Vec<(u8, Reverse<usize>, usize, &'a str, usize)> = Vec::new();
+    for arch in resolved {
+        if arch.member_card_ids.is_empty() || filter.has_archetype(&arch.name) {
+            continue;
+        }
+        let tier = if arch.name.eq_ignore_ascii_case(trimmed) {
+            0
+        } else if starts_with_ignore_ascii_case(&arch.name, trimmed) {
+            1
+        } else if contains_word_bounded_ignore_ascii_case(&arch.name, trimmed) {
+            2
+        } else if contains_ignore_ascii_case(&arch.name, trimmed) {
+            3
+        } else {
+            continue;
+        };
+        let count = count_fn(arch);
+        if count == 0 {
+            continue;
+        }
+        ranked.push((
+            tier,
+            Reverse(count),
+            arch.name.len(),
+            arch.name.as_str(),
+            count,
+        ));
+    }
+
+    let total = ranked.len();
+    ranked.sort_unstable_by(|a, b| {
+        a.0.cmp(&b.0)
+            .then_with(|| a.1.cmp(&b.1))
+            .then_with(|| a.2.cmp(&b.2))
+            .then_with(|| a.3.cmp(b.3))
+    });
+    let out = ranked
+        .into_iter()
+        .take(limit)
+        .map(|(_, _, _, name, count)| (name, count))
+        .collect();
+    (total, out)
+}
+
+#[component]
+fn ArchetypeComboboxView(
+    scope_key: String,
+    section_idx: Option<usize>,
+    filter: CardSearchFilter,
+    base_capabilities: PoolCapabilities,
+    card_index: Option<Signal<Rc<CardIndex>>>,
+    pool_cards: Option<Rc<[CardSummary]>>,
+    reset_epoch: usize,
+    on_change: EventHandler<CardSearchFilter>,
+) -> Element {
+    let mut query_text = use_signal(String::new);
+    let mut is_open = use_signal(|| false);
+    let mut highlighted_idx = use_signal(|| 0usize);
+    let mut last_filter = use_signal(|| filter.clone());
+    let mut last_reset_epoch = use_signal(|| reset_epoch);
+
+    if *last_reset_epoch.peek() != reset_epoch || *last_filter.peek() != filter {
+        let epoch_changed = *last_reset_epoch.peek() != reset_epoch;
+        last_reset_epoch.set(reset_epoch);
+        last_filter.set(filter.clone());
+        if epoch_changed || filter.is_empty() || !filter.has_archetypes() {
+            query_text.set(String::new());
+            highlighted_idx.set(0);
+            is_open.set(false);
+        }
+    }
+
+    let sec_attr = section_idx.map(|idx| idx.to_string()).unwrap_or_default();
+    let arch_input_id = match section_idx {
+        None => "explorer-archetype-input".to_string(),
+        Some(0) => "req-archetype-input".to_string(),
+        Some(idx) => format!("req-archetype-input-{idx}"),
+    };
+    let dropdown_id = match section_idx {
+        None => "explorer-archetype-dropdown".to_string(),
+        Some(0) => "req-archetype-dropdown".to_string(),
+        Some(idx) => format!("req-archetype-dropdown-{idx}"),
+    };
+
+    let selected_archetypes = filter.selected_archetypes();
+    let has_selections = !selected_archetypes.is_empty();
+    let query_val = query_text();
+
+    let (total_matching, options_owned): (usize, Rc<[(String, usize)]>) =
+        if !is_open() && query_val.trim().is_empty() {
+            (0, Rc::from(&[][..]))
+        } else if let Some(sig) = card_index {
+            let idx = sig();
+            let (tot, opts) = match_archetype_options_in_context(
+                &idx,
+                pool_cards.as_deref(),
+                &query_val,
+                &filter,
+                MAX_ARCHETYPE_DROPDOWN_OPTIONS,
+            );
+            let owned: Vec<(String, usize)> = opts
+                .into_iter()
+                .map(|(name, cnt)| (name.to_string(), cnt))
+                .collect();
+            (tot, Rc::from(owned))
+        } else {
+            (0, Rc::from(&[][..]))
+        };
+    let active_hi = if options_owned.is_empty() {
+        0
+    } else {
+        highlighted_idx().min(options_owned.len() - 1)
+    };
+
+    let field_cls = match (is_open(), has_selections) {
+        (true, true) => "mdm-archetype-combobox-field is-open has-selections",
+        (true, false) => "mdm-archetype-combobox-field is-open",
+        (false, true) => "mdm-archetype-combobox-field has-selections",
+        (false, false) => "mdm-archetype-combobox-field",
+    };
+    let arch_input_cls = if has_selections {
+        "similar-search-input mdm-archetype-input active-control"
+    } else {
+        "similar-search-input mdm-archetype-input"
+    };
+    let placeholder_text = if has_selections {
+        "Add another archetype (OR)..."
+    } else {
+        "Search & select archetype(s)..."
+    };
+
+    let arch_input_id_for_field = arch_input_id.clone();
+    let dropdown_id_for_key = dropdown_id.clone();
+    let filter_for_key = filter.clone();
+    let pool_for_key = pool_cards.clone();
+    let options_for_key = options_owned.clone();
+    let selected_for_key = selected_archetypes.clone();
+    let filter_for_clear = filter.clone();
+    let pool_for_clear = pool_cards.clone();
+
+    rsx! {
+        div {
+            class: "mdm-facet-select-wrap mdm-archetype-wrap",
+            span { class: "mdm-facet-label", "Archetype:" }
+            div {
+                class: "mdm-archetype-combobox",
+                "data-archetype-combobox": "{scope_key}",
+                div {
+                    class: "{field_cls}",
+                    onclick: move |_| {
+                        is_open.set(true);
+                        focus_element_by_id(&arch_input_id_for_field);
+                    },
+                    for (chip_idx, arch_name) in selected_archetypes.iter().enumerate() {
+                        if chip_idx > 0 {
+                            span {
+                                key: "{scope_key}-arch-or-{chip_idx}",
+                                class: "mdm-archetype-or-badge",
+                                "OR"
+                            }
+                        }
+                        {
+                            let chip_name = arch_name.clone();
+                            let filter_for_chip = filter.clone();
+                            let pool_for_chip = pool_cards.clone();
+                            rsx! {
+                                span {
+                                    key: "{scope_key}-arch-chip-{chip_name}",
+                                    class: "mdm-archetype-chip",
+                                    "data-archetype-chip": "{chip_name}",
+                                    span { class: "mdm-archetype-chip-label", "{chip_name}" }
+                                    button {
+                                        r#type: "button",
+                                        class: "mdm-archetype-chip-remove",
+                                        "data-remove-archetype": "{chip_name}",
+                                        aria_label: "Remove {chip_name}",
+                                        title: "Remove {chip_name}",
+                                        onmousedown: move |evt| evt.prevent_default(),
+                                        onclick: move |evt| {
+                                            evt.stop_propagation();
+                                            let mut next = filter_for_chip.clone();
+                                            next.remove_archetype(&chip_name);
+                                            let idx_rc = card_index.map(|sig| sig());
+                                            let next_caps = PoolCapabilities::for_filter_context(
+                                                idx_rc.as_deref(),
+                                                pool_for_chip.as_deref(),
+                                                &next,
+                                                base_capabilities,
+                                            );
+                                            next_caps.sanitize_filter(
+                                                &mut next,
+                                                idx_rc.as_deref(),
+                                                pool_for_chip.as_deref(),
+                                            );
+                                            on_change.call(next);
+                                        },
+                                        "×"
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    input {
+                        r#type: "text",
+                        id: "{arch_input_id}",
+                        class: "{arch_input_cls}",
+                        "data-filter-archetype": "true",
+                        "data-drawer-archetype": "{sec_attr}",
+                        "data-section-idx": "{sec_attr}",
+                        autocomplete: "off",
+                        spellcheck: "false",
+                        role: "combobox",
+                        "aria-expanded": "{is_open()}",
+                        "aria-autocomplete": "list",
+                        placeholder: "{placeholder_text}",
+                        value: "{query_val}",
+                        onfocus: move |_| {
+                            is_open.set(true);
+                        },
+                        onclick: move |evt| {
+                            evt.stop_propagation();
+                            is_open.set(true);
+                        },
+                        onblur: move |_| {
+                            query_text.set(String::new());
+                            highlighted_idx.set(0);
+                            is_open.set(false);
+                        },
+                        oninput: move |evt| {
+                            query_text.set(evt.value());
+                            is_open.set(true);
+                            highlighted_idx.set(0);
+                        },
+                        onkeydown: move |evt| {
+                            match evt.key() {
+                                Key::ArrowDown => {
+                                    evt.prevent_default();
+                                    if !is_open() {
+                                        is_open.set(true);
+                                        highlighted_idx.set(0);
+                                        scroll_archetype_option_into_view(&dropdown_id_for_key, 0);
+                                    } else if !options_for_key.is_empty() {
+                                        let next_idx = (highlighted_idx() + 1) % options_for_key.len();
+                                        highlighted_idx.set(next_idx);
+                                        scroll_archetype_option_into_view(&dropdown_id_for_key, next_idx);
+                                    }
+                                }
+                                Key::ArrowUp => {
+                                    evt.prevent_default();
+                                    if !is_open() {
+                                        is_open.set(true);
+                                        highlighted_idx.set(0);
+                                        scroll_archetype_option_into_view(&dropdown_id_for_key, 0);
+                                    } else if !options_for_key.is_empty() {
+                                        let cur = highlighted_idx().min(options_for_key.len() - 1);
+                                        let next_idx = if cur == 0 {
+                                            options_for_key.len() - 1
+                                        } else {
+                                            cur - 1
+                                        };
+                                        highlighted_idx.set(next_idx);
+                                        scroll_archetype_option_into_view(&dropdown_id_for_key, next_idx);
+                                    }
+                                }
+                                Key::Enter => {
+                                    evt.prevent_default();
+                                    if !options_for_key.is_empty() && (is_open() || !query_text().trim().is_empty()) {
+                                        let idx = highlighted_idx().min(options_for_key.len() - 1);
+                                        let (chosen_name, _) = &options_for_key[idx];
+                                        let mut next = filter_for_key.clone();
+                                        next.add_archetype(chosen_name.clone());
+                                        let idx_rc = card_index.map(|sig| sig());
+                                        let next_caps = PoolCapabilities::for_filter_context(
+                                            idx_rc.as_deref(),
+                                            pool_for_key.as_deref(),
+                                            &next,
+                                            base_capabilities,
+                                        );
+                                        next_caps.sanitize_filter(
+                                            &mut next,
+                                            idx_rc.as_deref(),
+                                            pool_for_key.as_deref(),
+                                        );
+                                        query_text.set(String::new());
+                                        highlighted_idx.set(0);
+                                        is_open.set(false);
+                                        on_change.call(next);
+                                    }
+                                }
+                                Key::Escape => {
+                                    if is_open() || !query_text().is_empty() {
+                                        evt.prevent_default();
+                                        evt.stop_propagation();
+                                        query_text.set(String::new());
+                                        highlighted_idx.set(0);
+                                        is_open.set(false);
+                                    }
+                                }
+                                Key::Backspace
+                                    if query_text().is_empty() && !selected_for_key.is_empty() =>
+                                {
+                                    if let Some(last_arch) = selected_for_key.last() {
+                                        let mut next = filter_for_key.clone();
+                                        next.remove_archetype(last_arch);
+                                        let idx_rc = card_index.map(|sig| sig());
+                                        let next_caps = PoolCapabilities::for_filter_context(
+                                            idx_rc.as_deref(),
+                                            pool_for_key.as_deref(),
+                                            &next,
+                                            base_capabilities,
+                                        );
+                                        next_caps.sanitize_filter(
+                                            &mut next,
+                                            idx_rc.as_deref(),
+                                            pool_for_key.as_deref(),
+                                        );
+                                        on_change.call(next);
+                                    }
+                                }
+                                _ => {}
+                            }
+                        },
+                    }
+
+                    if has_selections || !query_val.is_empty() {
+                        button {
+                            r#type: "button",
+                            class: "mdm-archetype-clear-btn",
+                            "data-clear-archetypes": "true",
+                            title: "Clear archetypes",
+                            aria_label: "Clear archetypes",
+                            onmousedown: move |evt| evt.prevent_default(),
+                            onclick: move |evt| {
+                                evt.stop_propagation();
+                                query_text.set(String::new());
+                                highlighted_idx.set(0);
+                                is_open.set(false);
+                                if filter_for_clear.has_archetypes() {
+                                    let mut next = filter_for_clear.clone();
+                                    next.clear_archetypes();
+                                    let idx_rc = card_index.map(|sig| sig());
+                                    let next_caps = PoolCapabilities::for_filter_context(
+                                        idx_rc.as_deref(),
+                                        pool_for_clear.as_deref(),
+                                        &next,
+                                        base_capabilities,
+                                    );
+                                    next_caps.sanitize_filter(
+                                        &mut next,
+                                        idx_rc.as_deref(),
+                                        pool_for_clear.as_deref(),
+                                    );
+                                    on_change.call(next);
+                                }
+                            },
+                            "✕"
+                        }
+                    }
+                }
+
+                if is_open() {
+                    div {
+                        id: "{dropdown_id}",
+                        class: "mdm-archetype-dropdown",
+                        "data-archetype-dropdown": "{scope_key}",
+                        role: "listbox",
+                        onmousedown: move |evt| evt.prevent_default(),
+                        div {
+                            class: "mdm-archetype-dropdown-header",
+                            span {
+                                class: "mdm-archetype-dropdown-hint",
+                                if has_selections {
+                                    "Select to combine with OR"
+                                } else {
+                                    "Select archetype to filter"
+                                }
+                            }
+                            span {
+                                class: "mdm-archetype-dropdown-total",
+                                "{total_matching} matching"
+                            }
+                        }
+                        div {
+                            class: "mdm-archetype-options-list",
+                            if options_owned.is_empty() {
+                                div {
+                                    class: "mdm-archetype-empty",
+                                    "No matching archetypes found"
+                                }
+                            } else {
+                                for (opt_idx, (opt_name, opt_count)) in options_owned.iter().enumerate() {
+                                    {
+                                        let is_hi = opt_idx == active_hi;
+                                        let opt_cls = if is_hi {
+                                            "mdm-archetype-option highlighted"
+                                        } else {
+                                            "mdm-archetype-option"
+                                        };
+                                        let opt_name_for_click = opt_name.clone();
+                                        let filter_for_opt = filter.clone();
+                                        let pool_for_opt = pool_cards.clone();
+                                        let count_label = if *opt_count == 1 {
+                                            "1 card".to_string()
+                                        } else {
+                                            format!("{opt_count} cards")
+                                        };
+                                        rsx! {
+                                            button {
+                                                key: "{scope_key}-arch-opt-{opt_name}",
+                                                r#type: "button",
+                                                role: "option",
+                                                "aria-selected": "{is_hi}",
+                                                class: "{opt_cls}",
+                                                "data-archetype-opt-idx": "{opt_idx}",
+                                                "data-archetype-option": "{opt_name}",
+                                                "data-archetype-count": "{opt_count}",
+                                                onmousedown: move |evt| evt.prevent_default(),
+                                                onmouseenter: move |_| highlighted_idx.set(opt_idx),
+                                                onclick: move |evt| {
+                                                    evt.stop_propagation();
+                                                    let mut next = filter_for_opt.clone();
+                                                    next.add_archetype(opt_name_for_click.clone());
+                                                    let idx_rc = card_index.map(|sig| sig());
+                                                    let next_caps = PoolCapabilities::for_filter_context(
+                                                        idx_rc.as_deref(),
+                                                        pool_for_opt.as_deref(),
+                                                        &next,
+                                                        base_capabilities,
+                                                    );
+                                                    next_caps.sanitize_filter(
+                                                        &mut next,
+                                                        idx_rc.as_deref(),
+                                                        pool_for_opt.as_deref(),
+                                                    );
+                                                    query_text.set(String::new());
+                                                    highlighted_idx.set(0);
+                                                    is_open.set(false);
+                                                    on_change.call(next);
+                                                },
+                                                span { class: "mdm-archetype-option-name", "{opt_name}" }
+                                                span { class: "mdm-archetype-option-count", "{count_label}" }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
 
 /// Bitwise summary of card types, frames, abilities, attributes, races, and subtypes
 /// present in a target card pool so dead categories and impossible facets are hidden.
@@ -48,11 +715,9 @@ impl PoolCapabilities {
         }
     }
 
-    pub fn from_summaries(cards: &[CardSummary]) -> Self {
-        if cards.is_empty() {
-            return Self::all();
-        }
-        let mut caps = Self {
+    #[inline]
+    pub const fn empty() -> Self {
+        Self {
             has_monsters: false,
             has_extra_deck: false,
             has_main_deck_monsters: false,
@@ -66,69 +731,272 @@ impl PoolCapabilities {
             trap_sub_mask: 0,
             has_pendulum: false,
             has_non_link_monster: false,
-        };
+        }
+    }
 
-        for c in cards {
-            let ct = CardType::from_bits_truncate(c.card_type_bits);
-            if ct.is_monster() {
-                caps.has_monsters = true;
-                if ct.is_extra_deck() {
-                    caps.has_extra_deck = true;
-                } else {
-                    caps.has_main_deck_monsters = true;
-                }
-                caps.attribute_mask |= Attribute::from_bits_truncate(c.attribute_bits);
-                caps.race_mask |= Race::from_bits_truncate(c.race_bits);
-                caps.frame_mask |= ct & CardSearchFilter::ALL_MONSTER_FRAMES;
-                caps.ability_mask |= ct & CardSearchFilter::ALL_MONSTER_ABILITIES;
-                if ct.is_pendulum() {
-                    caps.has_pendulum = true;
-                }
-                if !ct.contains(CardType::LINK) {
-                    caps.has_non_link_monster = true;
-                }
+    #[inline]
+    pub fn record_card_bits(&mut self, card_type_bits: u32, attribute_bits: u32, race_bits: u64) {
+        let ct = CardType::from_bits_truncate(card_type_bits);
+        if ct.is_monster() {
+            self.has_monsters = true;
+            if ct.is_extra_deck() {
+                self.has_extra_deck = true;
+            } else {
+                self.has_main_deck_monsters = true;
             }
-            if ct.is_spell() {
-                caps.has_spells = true;
-                if !ct.intersects(
-                    CardType::QUICKPLAY
-                        | CardType::CONTINUOUS
-                        | CardType::EQUIP
-                        | CardType::FIELD
-                        | CardType::RITUAL,
-                ) {
-                    caps.spell_sub_mask |= 1 << 0;
-                }
-                if ct.contains(CardType::QUICKPLAY) {
-                    caps.spell_sub_mask |= 1 << 1;
-                }
-                if ct.contains(CardType::CONTINUOUS) {
-                    caps.spell_sub_mask |= 1 << 2;
-                }
-                if ct.contains(CardType::EQUIP) {
-                    caps.spell_sub_mask |= 1 << 3;
-                }
-                if ct.contains(CardType::FIELD) {
-                    caps.spell_sub_mask |= 1 << 4;
-                }
-                if ct.contains(CardType::RITUAL) {
-                    caps.spell_sub_mask |= 1 << 5;
-                }
+            self.attribute_mask |= Attribute::from_bits_truncate(attribute_bits);
+            self.race_mask |= Race::from_bits_truncate(race_bits);
+            self.frame_mask |= ct & CardSearchFilter::ALL_MONSTER_FRAMES;
+            self.ability_mask |= ct & CardSearchFilter::ALL_MONSTER_ABILITIES;
+            if ct.is_pendulum() {
+                self.has_pendulum = true;
             }
-            if ct.is_trap() {
-                caps.has_traps = true;
-                if !ct.intersects(CardType::CONTINUOUS | CardType::COUNTER) {
-                    caps.trap_sub_mask |= 1 << 0;
-                }
-                if ct.contains(CardType::CONTINUOUS) {
-                    caps.trap_sub_mask |= 1 << 1;
-                }
-                if ct.contains(CardType::COUNTER) {
-                    caps.trap_sub_mask |= 1 << 2;
-                }
+            if !ct.contains(CardType::LINK) {
+                self.has_non_link_monster = true;
             }
         }
+        if ct.is_spell() {
+            self.has_spells = true;
+            if !ct.intersects(
+                CardType::QUICKPLAY
+                    | CardType::CONTINUOUS
+                    | CardType::EQUIP
+                    | CardType::FIELD
+                    | CardType::RITUAL,
+            ) {
+                self.spell_sub_mask |= 1 << 0;
+            }
+            if ct.contains(CardType::QUICKPLAY) {
+                self.spell_sub_mask |= 1 << 1;
+            }
+            if ct.contains(CardType::CONTINUOUS) {
+                self.spell_sub_mask |= 1 << 2;
+            }
+            if ct.contains(CardType::EQUIP) {
+                self.spell_sub_mask |= 1 << 3;
+            }
+            if ct.contains(CardType::FIELD) {
+                self.spell_sub_mask |= 1 << 4;
+            }
+            if ct.contains(CardType::RITUAL) {
+                self.spell_sub_mask |= 1 << 5;
+            }
+        }
+        if ct.is_trap() {
+            self.has_traps = true;
+            if !ct.intersects(CardType::CONTINUOUS | CardType::COUNTER) {
+                self.trap_sub_mask |= 1 << 0;
+            }
+            if ct.contains(CardType::CONTINUOUS) {
+                self.trap_sub_mask |= 1 << 1;
+            }
+            if ct.contains(CardType::COUNTER) {
+                self.trap_sub_mask |= 1 << 2;
+            }
+        }
+    }
+
+    pub fn from_summaries(cards: &[CardSummary]) -> Self {
+        if cards.is_empty() {
+            return Self::all();
+        }
+        let mut caps = Self::empty();
+        for c in cards {
+            caps.record_card_bits(c.card_type_bits, c.attribute_bits, c.race_bits);
+        }
         caps
+    }
+
+    /// Computes effective `PoolCapabilities` scoped to `pool_cards` (when `Some`) and any
+    /// archetypes currently selected on `filter`.
+    pub fn for_filter_context(
+        index: Option<&CardIndex>,
+        pool_cards: Option<&[CardSummary]>,
+        filter: &CardSearchFilter,
+        base_caps: Self,
+    ) -> Self {
+        if !filter.has_archetypes() {
+            return match pool_cards {
+                Some(pool) if !pool.is_empty() => Self::from_summaries(pool),
+                _ => base_caps,
+            };
+        }
+
+        let prepared = index.map(|idx| filter.prepare_archetype_filter(idx.archetype_registry()));
+        let mut caps = Self::empty();
+        let mut matched_any = false;
+
+        if let Some(pool) = pool_cards {
+            for c in pool {
+                let matches_arch = if let Some(ref prep) = prepared {
+                    prep.matches_raw(c.id, &c.name, c.setcode)
+                } else {
+                    filter
+                        .archetypes
+                        .iter()
+                        .map(String::as_str)
+                        .chain(filter.archetype.as_deref())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .any(|arch| contains_ignore_ascii_case(&c.name, arch))
+                };
+                if matches_arch {
+                    matched_any = true;
+                    caps.record_card_bits(c.card_type_bits, c.attribute_bits, c.race_bits);
+                }
+            }
+            return if matched_any { caps } else { base_caps };
+        }
+
+        if let (Some(idx), Some(prep)) = (index, prepared) {
+            match prep {
+                ygo_psct_core::archetype::PreparedArchetypeFilter::None => return base_caps,
+                ygo_psct_core::archetype::PreparedArchetypeFilter::Single(arch) => {
+                    for &cid in &arch.member_card_ids {
+                        if let Some(c) = idx.get_card(cid) {
+                            matched_any = true;
+                            caps.record_card_bits(
+                                c.card_type.bits(),
+                                c.attribute.bits(),
+                                c.race.bits(),
+                            );
+                        }
+                    }
+                }
+                ygo_psct_core::archetype::PreparedArchetypeFilter::Multi(archs) => {
+                    for arch in archs {
+                        for &cid in &arch.member_card_ids {
+                            if let Some(c) = idx.get_card(cid) {
+                                matched_any = true;
+                                caps.record_card_bits(
+                                    c.card_type.bits(),
+                                    c.attribute.bits(),
+                                    c.race.bits(),
+                                );
+                            }
+                        }
+                    }
+                }
+                ygo_psct_core::archetype::PreparedArchetypeFilter::Fallback(_)
+                | ygo_psct_core::archetype::PreparedArchetypeFilter::Mixed { .. } => {
+                    for c in idx.cards() {
+                        if !c.card_type.contains(CardType::TOKEN) && prep.matches_card(c) {
+                            matched_any = true;
+                            caps.record_card_bits(
+                                c.card_type.bits(),
+                                c.attribute.bits(),
+                                c.race.bits(),
+                            );
+                        }
+                    }
+                }
+            }
+            return if matched_any { caps } else { base_caps };
+        }
+
+        base_caps
+    }
+
+    /// Sanitizes `filter`'s non-archetype facets against `self` (`PoolCapabilities`) and verifies
+    /// that at least one card in the target archetype pool satisfies the remaining facets,
+    /// resetting incompatible facets so the user is never stranded on a 0-card view.
+    pub fn sanitize_filter(
+        &self,
+        filter: &mut CardSearchFilter,
+        index: Option<&CardIndex>,
+        pool_cards: Option<&[CardSummary]>,
+    ) {
+        if !self.supports_category(filter.category) {
+            filter.category = CorpusCategoryFilter::All;
+        }
+        filter.sub_categories.retain(|&sub_cat| {
+            if CardSearchFilter::is_spell_sub_category(sub_cat) {
+                self.has_spells && self.supports_spell_subtype(sub_cat)
+            } else if CardSearchFilter::is_trap_sub_category(sub_cat) {
+                self.has_traps && self.supports_trap_subtype(sub_cat)
+            } else {
+                false
+            }
+        });
+        if !self.has_monsters {
+            filter.clear_monster_facets();
+        } else {
+            filter
+                .card_type_mask
+                .remove(CardSearchFilter::ALL_MONSTER_FRAMES - self.frame_mask);
+            filter
+                .card_type_mask
+                .remove(CardSearchFilter::ALL_MONSTER_ABILITIES - self.ability_mask);
+            filter.attribute_mask &= self.attribute_mask;
+            filter.race_mask &= self.race_mask;
+            if !self.has_pendulum {
+                filter.scale = None;
+            }
+            if !self.has_non_link_monster {
+                filter.min_def = None;
+                filter.max_def = None;
+            }
+            if matches!(
+                filter.category,
+                CorpusCategoryFilter::Spell | CorpusCategoryFilter::Trap
+            ) {
+                filter.clear_monster_facets();
+            }
+        }
+
+        if filter.category == CorpusCategoryFilter::All {
+            if filter.has_monster_facets() && self.supports_category(CorpusCategoryFilter::Monster)
+            {
+                filter.category = CorpusCategoryFilter::Monster;
+            } else if filter
+                .sub_categories
+                .iter()
+                .any(|&c| CardSearchFilter::is_spell_sub_category(c))
+                && self.supports_category(CorpusCategoryFilter::Spell)
+            {
+                filter.category = CorpusCategoryFilter::Spell;
+            } else if filter
+                .sub_categories
+                .iter()
+                .any(|&c| CardSearchFilter::is_trap_sub_category(c))
+                && self.supports_category(CorpusCategoryFilter::Trap)
+            {
+                filter.category = CorpusCategoryFilter::Trap;
+            }
+        }
+
+        let has_non_arch = filter.category != CorpusCategoryFilter::All
+            || filter.has_monster_facets()
+            || !filter.sub_categories.is_empty();
+        if !has_non_arch {
+            return;
+        }
+
+        let any_match = if let Some(pool) = pool_cards {
+            let prep = index.map(|idx| filter.prepare_archetype_filter(idx.archetype_registry()));
+            pool.iter().any(|c| {
+                filter.matches_full(
+                    c.card_type_bits,
+                    c.race_bits,
+                    c.attribute_bits,
+                    c.level,
+                    c.scale,
+                    c.atk,
+                    c.def,
+                ) && prep
+                    .as_ref()
+                    .is_none_or(|p| p.matches_raw(c.id, &c.name, c.setcode))
+            })
+        } else if let Some(idx) = index {
+            let (cnt, _) = idx.filter_cards("", filter, 1);
+            cnt > 0
+        } else {
+            true
+        };
+
+        if !any_match {
+            filter.sanitize_for_category(CorpusCategoryFilter::All);
+        }
     }
 
     #[inline]
@@ -215,6 +1083,9 @@ pub fn CardFilterPanelView(
     on_change: EventHandler<CardSearchFilter>,
     #[props(default)] section_idx: Option<usize>,
     #[props(default)] capabilities: PoolCapabilities,
+    #[props(default)] card_index: Option<Signal<Rc<CardIndex>>>,
+    #[props(default)] pool_cards: Option<Rc<[CardSummary]>>,
+    #[props(default)] reset_epoch: usize,
 ) -> Element {
     let scope_key = match section_idx {
         Some(idx) => format!("drawer-{idx}"),
@@ -232,23 +1103,30 @@ pub fn CardFilterPanelView(
         "mdm-facet-panel"
     };
 
-    let show_category_group = capabilities.has_multiple_categories();
-    let show_monster_facets = capabilities.has_monsters
-        && (filter.shows_monster_facets() || capabilities.is_monster_only_pool());
-    let show_spell_subtypes = capabilities.has_spells
-        && (filter.shows_spell_subtypes() || capabilities.is_spell_only_pool());
-    let show_trap_subtypes = capabilities.has_traps
-        && (filter.shows_trap_subtypes() || capabilities.is_trap_only_pool());
-    let show_primary_row =
-        show_category_group || show_spell_subtypes || show_trap_subtypes || !show_monster_facets;
+    let idx_rc_opt = card_index.map(|sig| sig());
+    let effective_caps = PoolCapabilities::for_filter_context(
+        idx_rc_opt.as_deref(),
+        pool_cards.as_deref(),
+        &filter,
+        capabilities,
+    );
+
+    let show_category_group = effective_caps.has_multiple_categories();
+    let show_monster_facets = effective_caps.has_monsters
+        && (filter.shows_monster_facets() || effective_caps.is_monster_only_pool());
+    let show_spell_subtypes = effective_caps.has_spells
+        && (filter.shows_spell_subtypes() || effective_caps.is_spell_only_pool());
+    let show_trap_subtypes = effective_caps.has_traps
+        && (filter.shows_trap_subtypes() || effective_caps.is_trap_only_pool());
+    let show_secondary_facets = show_monster_facets || show_spell_subtypes || show_trap_subtypes;
 
     let frame_options = filter.visible_monster_frame_options();
     let ability_options = filter.visible_monster_ability_options();
     let has_visible_abilities = ability_options.iter().any(|&(flag, _)| {
-        capabilities.ability_mask.contains(flag) || filter.card_type_mask.contains(flag)
+        effective_caps.ability_mask.contains(flag) || filter.card_type_mask.contains(flag)
     });
-    let show_scale = capabilities.has_pendulum && filter.shows_scale_input();
-    let show_def = capabilities.has_non_link_monster && filter.shows_def_inputs();
+    let show_scale = effective_caps.has_pendulum && filter.shows_scale_input();
+    let show_def = effective_caps.has_non_link_monster && filter.shows_def_inputs();
     let (lv_min, lv_max) = filter.level_rank_link_bounds();
     let lv_label = filter.level_rank_link_label();
     let lv_placeholder = if lv_min == 1 && lv_max == 6 {
@@ -285,7 +1163,6 @@ pub fn CardFilterPanelView(
     let max_atk_val = filter.max_atk.map(|v| v.to_string()).unwrap_or_default();
     let min_def_val = filter.min_def.map(|v| v.to_string()).unwrap_or_default();
     let max_def_val = filter.max_def.map(|v| v.to_string()).unwrap_or_default();
-    let arch_val = filter.archetype.as_deref().unwrap_or_default();
 
     let attr_select_cls = if !filter.attribute_mask.is_empty() {
         "similar-search-input mdm-facet-select active-control"
@@ -343,11 +1220,6 @@ pub fn CardFilterPanelView(
     } else {
         "similar-search-input mdm-stat-input"
     };
-    let arch_input_cls = if !arch_val.trim().is_empty() {
-        "similar-search-input mdm-archetype-input active-control"
-    } else {
-        "similar-search-input mdm-archetype-input"
-    };
 
     let filter_for_attr = filter.clone();
     let filter_for_frame = filter.clone();
@@ -360,7 +1232,7 @@ pub fn CardFilterPanelView(
     let filter_for_def_min = filter.clone();
     let filter_for_def_max = filter.clone();
     let filter_for_arch = filter.clone();
-    let filter_for_arch_inline = filter.clone();
+    let pool_for_arch = pool_cards;
 
     rsx! {
         div {
@@ -370,44 +1242,42 @@ pub fn CardFilterPanelView(
             "data-section-facet-panel": "{sec_attr}",
             "data-active-category": "{filter.category.code()}",
 
-            // Row 1: Primary Category pills + Spell/Trap subtypes (when Spells/Traps active) + Archetype
-            if show_primary_row {
-                div {
-                    key: "{scope_key}-row-primary",
-                    class: "mdm-facet-row mdm-facet-primary-row",
-                    if show_category_group {
-                        div {
-                            key: "{scope_key}-group-category",
-                            class: "mdm-facet-select-wrap",
-                            span { class: "mdm-facet-label", "Category:" }
-                            div { class: "mdm-facet-chips",
-                                for &(cat_val, cat_label) in CardSearchFilter::CATEGORY_OPTIONS {
-                                    if capabilities.supports_category(cat_val) || filter.category == cat_val {
-                                        {
-                                            let cat_code = cat_val.code();
-                                            let is_on = filter.category == cat_val;
-                                            let cls = if is_on { "filter-chip active" } else { "filter-chip" };
-                                            let f_cat = filter.clone();
-                                            rsx! {
-                                                button {
-                                                    key: "{scope_key}-cat-{cat_code}",
-                                                    r#type: "button",
-                                                    class: "{cls}",
-                                                    "data-filter-category": "{cat_code}",
-                                                    "data-drawer-category": "{cat_code}",
-                                                    "data-section-idx": "{sec_attr}",
-                                                    onclick: move |_| {
-                                                        let mut next = f_cat.clone();
-                                                        let next_cat = if next.category == cat_val && cat_val != CorpusCategoryFilter::All {
-                                                            CorpusCategoryFilter::All
-                                                        } else {
-                                                            cat_val
-                                                        };
-                                                        next.sanitize_for_category(next_cat);
-                                                        on_change.call(next);
-                                                    },
-                                                    "{cat_label}"
-                                                }
+            // Row 1: Primary Category pills + dedicated Archetype combobox slot
+            div {
+                key: "{scope_key}-row-primary",
+                class: "mdm-facet-row mdm-facet-primary-row",
+                if show_category_group {
+                    div {
+                        key: "{scope_key}-group-category",
+                        class: "mdm-facet-select-wrap",
+                        span { class: "mdm-facet-label", "Category:" }
+                        div { class: "mdm-facet-chips",
+                            for &(cat_val, cat_label) in CardSearchFilter::CATEGORY_OPTIONS {
+                                if effective_caps.supports_category(cat_val) || filter.category == cat_val {
+                                    {
+                                        let cat_code = cat_val.code();
+                                        let is_on = filter.category == cat_val;
+                                        let cls = if is_on { "filter-chip active" } else { "filter-chip" };
+                                        let f_cat = filter.clone();
+                                        rsx! {
+                                            button {
+                                                key: "{scope_key}-cat-{cat_code}",
+                                                r#type: "button",
+                                                class: "{cls}",
+                                                "data-filter-category": "{cat_code}",
+                                                "data-drawer-category": "{cat_code}",
+                                                "data-section-idx": "{sec_attr}",
+                                                onclick: move |_| {
+                                                    let mut next = f_cat.clone();
+                                                    let next_cat = if next.category == cat_val && cat_val != CorpusCategoryFilter::All {
+                                                        CorpusCategoryFilter::All
+                                                    } else {
+                                                        cat_val
+                                                    };
+                                                    next.sanitize_for_category(next_cat);
+                                                    on_change.call(next);
+                                                },
+                                                "{cat_label}"
                                             }
                                         }
                                     }
@@ -415,6 +1285,26 @@ pub fn CardFilterPanelView(
                             }
                         }
                     }
+                }
+
+                ArchetypeComboboxView {
+                    key: "{scope_key}-group-archetype",
+                    scope_key: scope_key.clone(),
+                    section_idx,
+                    filter: filter_for_arch,
+                    base_capabilities: capabilities,
+                    card_index,
+                    pool_cards: pool_for_arch,
+                    reset_epoch,
+                    on_change: move |next| on_change.call(next),
+                }
+            }
+
+            // Row 2: Expanded Category-Specific Facets (Spell subtypes, Trap subtypes, or Monster selectors & stats)
+            if show_secondary_facets {
+                div {
+                    key: "{scope_key}-row-controls",
+                    class: "mdm-facet-row mdm-facet-controls-row",
 
                     if show_spell_subtypes {
                         div {
@@ -423,7 +1313,7 @@ pub fn CardFilterPanelView(
                             span { class: "mdm-facet-label", "Spell Subtype:" }
                             div { class: "mdm-facet-chips",
                                 for &(sub_cat, label) in CardSearchFilter::SPELL_SUBTYPE_OPTIONS {
-                                    if capabilities.supports_spell_subtype(sub_cat) || filter.has_sub_category(sub_cat) {
+                                    if effective_caps.supports_spell_subtype(sub_cat) || filter.has_sub_category(sub_cat) {
                                         {
                                             let is_on = filter.has_sub_category(sub_cat);
                                             let cls = if is_on { "filter-chip active" } else { "filter-chip" };
@@ -440,6 +1330,9 @@ pub fn CardFilterPanelView(
                                                     onclick: move |_| {
                                                         let mut next = f_spell.clone();
                                                         next.toggle_sub_category(sub_cat);
+                                                        if !effective_caps.supports_category(next.category) {
+                                                            next.category = CorpusCategoryFilter::All;
+                                                        }
                                                         on_change.call(next);
                                                     },
                                                     "{label}"
@@ -459,7 +1352,7 @@ pub fn CardFilterPanelView(
                             span { class: "mdm-facet-label", "Trap Subtype:" }
                             div { class: "mdm-facet-chips",
                                 for &(sub_cat, label) in CardSearchFilter::TRAP_SUBTYPE_OPTIONS {
-                                    if capabilities.supports_trap_subtype(sub_cat) || filter.has_sub_category(sub_cat) {
+                                    if effective_caps.supports_trap_subtype(sub_cat) || filter.has_sub_category(sub_cat) {
                                         {
                                             let is_on = filter.has_sub_category(sub_cat);
                                             let cls = if is_on { "filter-chip active" } else { "filter-chip" };
@@ -476,6 +1369,9 @@ pub fn CardFilterPanelView(
                                                     onclick: move |_| {
                                                         let mut next = f_trap.clone();
                                                         next.toggle_sub_category(sub_cat);
+                                                        if !effective_caps.supports_category(next.category) {
+                                                            next.category = CorpusCategoryFilter::All;
+                                                        }
                                                         on_change.call(next);
                                                     },
                                                     "{label}"
@@ -488,43 +1384,9 @@ pub fn CardFilterPanelView(
                         }
                     }
 
-                    div {
-                        key: "{scope_key}-group-archetype",
-                        class: "mdm-facet-select-wrap mdm-archetype-wrap",
-                        span { class: "mdm-facet-label", "Archetype:" }
-                        input {
-                            r#type: "search",
-                            id: if section_idx.is_none() { "explorer-archetype-input" } else { "" },
-                            class: "{arch_input_cls}",
-                            "data-filter-archetype": "true",
-                            "data-drawer-archetype": "{sec_attr}",
-                            "data-section-idx": "{sec_attr}",
-                            list: "archetype-datalist",
-                            placeholder: "e.g. Labrynth, Branded...",
-                            value: "{arch_val}",
-                            oninput: move |evt| {
-                                let mut next = filter_for_arch.clone();
-                                let val = evt.value();
-                                next.archetype = if val.trim().is_empty() {
-                                    None
-                                } else {
-                                    Some(val)
-                                };
-                                on_change.call(next);
-                            },
-                        }
-                    }
-                }
-            }
-
-            // Row 2: Consolidated Monster Selectors & Numeric Stats (disclosed when Monsters / Extra Deck is active)
-            if show_monster_facets {
-                div {
-                    key: "{scope_key}-row-controls",
-                    class: "mdm-facet-row mdm-facet-controls-row",
-
-                    div { class: "mdm-facet-select-wrap",
-                        span { class: "mdm-facet-label", "Attr:" }
+                    if show_monster_facets {
+                        div { class: "mdm-facet-select-wrap",
+                            span { class: "mdm-facet-label", "Attr:" }
                         select {
                             class: "{attr_select_cls}",
                             "data-filter-attribute": "true",
@@ -538,11 +1400,14 @@ pub fn CardFilterPanelView(
                                     .iter()
                                     .find_map(|&(a, label)| (label == val).then_some(a));
                                 next.set_attribute(matched);
+                                if !effective_caps.supports_category(next.category) {
+                                    next.category = CorpusCategoryFilter::All;
+                                }
                                 on_change.call(next);
                             },
                             option { value: "", "All" }
                             for &(attr, label) in Attribute::ALL_ATTRIBUTES {
-                                if capabilities.attribute_mask.contains(attr) || selected_attr_label == label {
+                                if effective_caps.attribute_mask.contains(attr) || selected_attr_label == label {
                                     option {
                                         key: "{scope_key}-attr-opt-{label}",
                                         value: "{label}",
@@ -570,11 +1435,14 @@ pub fn CardFilterPanelView(
                                     .iter()
                                     .find_map(|&(f, label)| (label == val).then_some(f));
                                 next.set_frame(matched);
+                                if !effective_caps.supports_category(next.category) {
+                                    next.category = CorpusCategoryFilter::All;
+                                }
                                 on_change.call(next);
                             },
                             option { value: "", "All Frames" }
                             for &(flag, label) in frame_options {
-                                if capabilities.frame_mask.contains(flag) || selected_frame_label == label {
+                                if effective_caps.frame_mask.contains(flag) || selected_frame_label == label {
                                     option {
                                         key: "{scope_key}-frame-opt-{label}",
                                         value: "{label}",
@@ -601,11 +1469,14 @@ pub fn CardFilterPanelView(
                                         .iter()
                                         .find_map(|&(a, label)| (label == val).then_some(a));
                                     next.set_ability(matched);
+                                    if !effective_caps.supports_category(next.category) {
+                                        next.category = CorpusCategoryFilter::All;
+                                    }
                                     on_change.call(next);
                                 },
                                 option { value: "", "All Abilities" }
                                 for &(flag, label) in ability_options {
-                                    if capabilities.ability_mask.contains(flag) || selected_ability_label == label {
+                                    if effective_caps.ability_mask.contains(flag) || selected_ability_label == label {
                                         option {
                                             key: "{scope_key}-ability-opt-{label}",
                                             value: "{label}",
@@ -633,11 +1504,14 @@ pub fn CardFilterPanelView(
                                     .iter()
                                     .find_map(|&(r, label)| (label == val).then_some(r));
                                 next.set_race(matched);
+                                if !effective_caps.supports_category(next.category) {
+                                    next.category = CorpusCategoryFilter::All;
+                                }
                                 on_change.call(next);
                             },
                             option { value: "", "All Types" }
                             for &(race, label) in Race::ALL_RACES {
-                                if capabilities.race_mask.contains(race) || selected_race_label == label {
+                                if effective_caps.race_mask.contains(race) || selected_race_label == label {
                                     option {
                                         key: "{scope_key}-race-opt-{label}",
                                         value: "{label}",
@@ -664,6 +1538,9 @@ pub fn CardFilterPanelView(
                             oninput: move |evt| {
                                 let mut next = filter_for_lv.clone();
                                 next.set_level_rank_link(evt.value().trim().parse::<u8>().ok());
+                                if !effective_caps.supports_category(next.category) {
+                                    next.category = CorpusCategoryFilter::All;
+                                }
                                 on_change.call(next);
                             },
                         }
@@ -684,6 +1561,9 @@ pub fn CardFilterPanelView(
                                 oninput: move |evt| {
                                     let mut next = filter_for_scale.clone();
                                     next.set_scale(evt.value().trim().parse::<u8>().ok());
+                                    if !effective_caps.supports_category(next.category) {
+                                        next.category = CorpusCategoryFilter::All;
+                                    }
                                     on_change.call(next);
                                 },
                             }
@@ -704,6 +1584,9 @@ pub fn CardFilterPanelView(
                             oninput: move |evt| {
                                 let mut next = filter_for_atk_min.clone();
                                 next.set_min_atk(evt.value().trim().parse::<i32>().ok());
+                                if !effective_caps.supports_category(next.category) {
+                                    next.category = CorpusCategoryFilter::All;
+                                }
                                 on_change.call(next);
                             },
                         }
@@ -720,6 +1603,9 @@ pub fn CardFilterPanelView(
                             oninput: move |evt| {
                                 let mut next = filter_for_atk_max.clone();
                                 next.set_max_atk(evt.value().trim().parse::<i32>().ok());
+                                if !effective_caps.supports_category(next.category) {
+                                    next.category = CorpusCategoryFilter::All;
+                                }
                                 on_change.call(next);
                             },
                         }
@@ -740,6 +1626,9 @@ pub fn CardFilterPanelView(
                                 oninput: move |evt| {
                                     let mut next = filter_for_def_min.clone();
                                     next.set_min_def(evt.value().trim().parse::<i32>().ok());
+                                    if !effective_caps.supports_category(next.category) {
+                                        next.category = CorpusCategoryFilter::All;
+                                    }
                                     on_change.call(next);
                                 },
                             }
@@ -756,38 +1645,14 @@ pub fn CardFilterPanelView(
                                 oninput: move |evt| {
                                     let mut next = filter_for_def_max.clone();
                                     next.set_max_def(evt.value().trim().parse::<i32>().ok());
+                                    if !effective_caps.supports_category(next.category) {
+                                        next.category = CorpusCategoryFilter::All;
+                                    }
                                     on_change.call(next);
                                 },
                             }
                         }
                     }
-
-                    if !show_primary_row {
-                        div {
-                            key: "{scope_key}-group-archetype-inline",
-                            class: "mdm-facet-select-wrap mdm-archetype-wrap",
-                            span { class: "mdm-facet-label", "Archetype:" }
-                            input {
-                                r#type: "search",
-                                class: "{arch_input_cls}",
-                                "data-filter-archetype": "true",
-                                "data-drawer-archetype": "{sec_attr}",
-                                "data-section-idx": "{sec_attr}",
-                                list: "archetype-datalist",
-                                placeholder: "e.g. Labrynth, Branded...",
-                                value: "{arch_val}",
-                                oninput: move |evt| {
-                                    let mut next = filter_for_arch_inline.clone();
-                                    let val = evt.value();
-                                    next.archetype = if val.trim().is_empty() {
-                                        None
-                                    } else {
-                                        Some(val)
-                                    };
-                                    on_change.call(next);
-                                },
-                            }
-                        }
                     }
                 }
             }

@@ -97,14 +97,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let demo = CardIndex::builtin_demo_index();
     let archetypes: Vec<ArchetypeEntry> = if let Some(conf_path) = strings_conf_path {
-        let mut raw = fs::read_to_string(conf_path)?;
-        if let Some(delta_path) = strings_delta_path {
-            if let Ok(delta_raw) = fs::read_to_string(delta_path) {
-                raw.push('\n');
-                raw.push_str(&delta_raw);
-            }
-        }
-        let mut parsed = CardIndex::parse_strings_conf(&raw);
+        let base_raw = fs::read_to_string(conf_path)?;
+        let delta_raw = strings_delta_path
+            .as_ref()
+            .and_then(|p| fs::read_to_string(p).ok());
+        let mut parsed =
+            ygo_psct_core::archetype::parse_strings_conf_layered(&base_raw, delta_raw.as_deref());
         let existing_names: HashSet<String> =
             parsed.iter().map(|a| a.name.to_ascii_lowercase()).collect();
         for d_arch in demo.archetypes() {

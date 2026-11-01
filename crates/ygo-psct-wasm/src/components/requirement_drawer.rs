@@ -194,20 +194,52 @@ pub fn filter_similar_cards_with_facets(
         filter
     };
     let has_facets = !active_filter.is_empty();
+    let prepared_arch =
+        index.map(|idx| active_filter.prepare_archetype_filter(idx.archetype_registry()));
+    let matches_card_summary = |c: &CardSummary| -> bool {
+        if !has_facets {
+            return true;
+        }
+        if !active_filter.matches_full(
+            c.card_type_bits,
+            c.race_bits,
+            c.attribute_bits,
+            c.level,
+            c.scale,
+            c.atk,
+            c.def,
+        ) {
+            return false;
+        }
+        if let Some(ref prep) = prepared_arch {
+            return prep.matches_raw(c.id, &c.name, c.setcode);
+        }
+        if active_filter.has_archetypes() {
+            return active_filter
+                .archetypes
+                .iter()
+                .map(String::as_str)
+                .chain(active_filter.archetype.as_deref())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .any(|arch| ygo_psct_core::query::contains_ignore_ascii_case(&c.name, arch));
+        }
+        true
+    };
     if raw_query.trim().is_empty() {
         if !has_facets {
             return cards.to_vec();
         }
         return cards
             .iter()
-            .filter(|c| c.matches_filter(active_filter, index))
+            .filter(|c| matches_card_summary(c))
             .cloned()
             .collect();
     }
     let prepared = PreparedQuery::new(raw_query);
     let mut scored: Vec<(i32, &CardSummary)> = cards
         .iter()
-        .filter(|c| !has_facets || c.matches_filter(active_filter, index))
+        .filter(|c| matches_card_summary(c))
         .filter_map(|c| score_name(&c.name, &prepared).map(|s| (s, c)))
         .collect();
     scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.name.cmp(&b.1.name)));
@@ -406,6 +438,7 @@ pub fn RequirementDrawerView(
     let mut section_searches = use_signal(HashMap::<usize, String>::new);
     let mut section_filters = use_signal(HashMap::<usize, CardSearchFilter>::new);
     let mut section_filter_open = use_signal(HashMap::<usize, bool>::new);
+    let mut section_reset_epochs = use_signal(HashMap::<usize, usize>::new);
     let mut last_card_id = use_signal(|| current_card_id);
     let mut last_active_label = use_signal(|| None::<String>);
 
@@ -419,6 +452,7 @@ pub fn RequirementDrawerView(
         section_searches.set(HashMap::new());
         section_filters.set(HashMap::new());
         section_filter_open.set(HashMap::new());
+        section_reset_epochs.set(HashMap::new());
     }
 
     let idx_rc = card_index();
@@ -588,6 +622,8 @@ pub fn RequirementDrawerView(
                                                     "data-section-filter-reset": "{set_idx}",
                                                     onclick: move |_| {
                                                         section_filters.write().remove(&set_idx);
+                                                        let next_ep = section_reset_epochs().get(&set_idx).copied().unwrap_or(0) + 1;
+                                                        section_reset_epochs.write().insert(set_idx, next_ep);
                                                         section_pages.write().insert(set_idx, 0);
                                                     },
                                                     "✕ Reset"
@@ -634,11 +670,16 @@ pub fn RequirementDrawerView(
                                     if is_filter_open {
                                         {
                                             let pool_caps = PoolCapabilities::from_summaries(&set.cards);
+                                            let sec_reset_ep = section_reset_epochs().get(&set_idx).copied().unwrap_or(0);
+                                            let section_pool_cards: Rc<[CardSummary]> = Rc::from(set.cards.as_slice());
                                             rsx! {
                                                 CardFilterPanelView {
                                                     filter: entry_filter.clone(),
                                                     section_idx: Some(set_idx),
                                                     capabilities: pool_caps,
+                                                    card_index: Some(card_index),
+                                                    pool_cards: Some(section_pool_cards),
+                                                    reset_epoch: sec_reset_ep,
                                                     on_change: move |next_filter: CardSearchFilter| {
                                                         if next_filter.is_empty() {
                                                             section_filters.write().remove(&set_idx);
@@ -958,5 +999,39 @@ mod tests {
         assert!(stat_cnt > 0);
         assert_eq!(stat_cnt, drawer_stat.len());
         assert!(stat_cards.iter().any(|c| c.name == "Dark Magician"));
+
+        // 5. Multi-archetype OR union and combobox option ranking work in both Explorer and Drawer
+        let mut multi_arch_filter = CardSearchFilter::default();
+        multi_arch_filter.add_archetype("Dark Magician");
+        let (dm_cnt, _) = index.filter_cards("", &multi_arch_filter, 100);
+        let drawer_dm =
+            filter_similar_cards_with_facets(&all_summaries, "", &multi_arch_filter, Some(&index));
+        assert!(dm_cnt > 0);
+        assert_eq!(dm_cnt, drawer_dm.len());
+
+        multi_arch_filter.add_archetype("Blue-Eyes");
+        let (dm_be_cnt, dm_be_cards) = index.filter_cards("", &multi_arch_filter, 100);
+        let drawer_dm_be =
+            filter_similar_cards_with_facets(&all_summaries, "", &multi_arch_filter, Some(&index));
+        assert!(dm_be_cnt > dm_cnt);
+        assert_eq!(dm_be_cnt, drawer_dm_be.len());
+        assert!(dm_be_cards.iter().any(|c| c.name == "Dark Magician"));
+        assert!(dm_be_cards
+            .iter()
+            .any(|c| c.name == "Blue-Eyes White Dragon"));
+
+        // Combobox option matching excludes already-selected archetypes and ranks matches cleanly
+        let (_, opts_after_select) = crate::components::filter_panel::match_archetype_options(
+            index.archetype_registry(),
+            "Dark Magician",
+            &multi_arch_filter,
+            20,
+        );
+        assert!(
+            !opts_after_select
+                .iter()
+                .any(|(name, _)| name.eq_ignore_ascii_case("Dark Magician")),
+            "Already-selected archetype 'Dark Magician' should be excluded from dropdown options"
+        );
     }
 }

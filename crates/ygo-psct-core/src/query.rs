@@ -104,6 +104,8 @@ pub struct CardSearchFilter {
     #[serde(default)]
     pub max_def: Option<i32>,
     pub archetype: Option<String>,
+    #[serde(default)]
+    pub archetypes: Vec<String>,
 }
 
 impl CardSearchFilter {
@@ -310,11 +312,19 @@ impl CardSearchFilter {
     #[inline]
     pub fn shows_spell_subtypes(&self) -> bool {
         self.category == CorpusCategoryFilter::Spell
+            || self
+                .sub_categories
+                .iter()
+                .any(|&c| Self::is_spell_sub_category(c))
     }
 
     #[inline]
     pub fn shows_trap_subtypes(&self) -> bool {
         self.category == CorpusCategoryFilter::Trap
+            || self
+                .sub_categories
+                .iter()
+                .any(|&c| Self::is_trap_sub_category(c))
     }
 
     #[inline]
@@ -395,6 +405,139 @@ impl CardSearchFilter {
     }
 
     #[inline]
+    pub fn has_archetypes(&self) -> bool {
+        self.archetypes.iter().any(|s| !s.trim().is_empty())
+            || self
+                .archetype
+                .as_deref()
+                .is_some_and(|s| !s.trim().is_empty())
+    }
+
+    #[inline]
+    pub fn active_archetype_count(&self) -> usize {
+        let multi_cnt = self
+            .archetypes
+            .iter()
+            .filter(|s| !s.trim().is_empty())
+            .count();
+        let single_extra = self.archetype.as_deref().is_some_and(|s| {
+            let trimmed = s.trim();
+            !trimmed.is_empty()
+                && !self
+                    .archetypes
+                    .iter()
+                    .any(|a| a.trim().eq_ignore_ascii_case(trimmed))
+        });
+        multi_cnt + usize::from(single_extra)
+    }
+
+    #[inline]
+    pub fn has_archetype(&self, name: &str) -> bool {
+        let trimmed = name.trim();
+        if trimmed.is_empty() {
+            return false;
+        }
+        self.archetypes
+            .iter()
+            .any(|a| a.trim().eq_ignore_ascii_case(trimmed))
+            || self
+                .archetype
+                .as_deref()
+                .is_some_and(|a| a.trim().eq_ignore_ascii_case(trimmed))
+    }
+
+    pub fn add_archetype(&mut self, name: impl Into<String>) -> bool {
+        let raw = name.into();
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return false;
+        }
+        if let Some(prev) = self.archetype.take() {
+            let prev_trimmed = prev.trim();
+            if !prev_trimmed.is_empty()
+                && !self
+                    .archetypes
+                    .iter()
+                    .any(|a| a.trim().eq_ignore_ascii_case(prev_trimmed))
+            {
+                self.archetypes.push(prev_trimmed.to_string());
+            }
+        }
+        if self
+            .archetypes
+            .iter()
+            .any(|a| a.trim().eq_ignore_ascii_case(trimmed))
+        {
+            return false;
+        }
+        self.archetypes.push(trimmed.to_string());
+        true
+    }
+
+    pub fn remove_archetype(&mut self, name: &str) -> bool {
+        let trimmed = name.trim();
+        if trimmed.is_empty() {
+            return false;
+        }
+        let before_len = self.archetypes.len();
+        self.archetypes
+            .retain(|a| !a.trim().eq_ignore_ascii_case(trimmed));
+        let mut removed = self.archetypes.len() != before_len;
+        if self
+            .archetype
+            .as_deref()
+            .is_some_and(|a| a.trim().eq_ignore_ascii_case(trimmed))
+        {
+            self.archetype = None;
+            removed = true;
+        }
+        removed
+    }
+
+    pub fn clear_archetypes(&mut self) {
+        self.archetypes.clear();
+        self.archetype = None;
+    }
+
+    pub fn selected_archetypes(&self) -> Vec<String> {
+        let mut out: Vec<String> = self
+            .archetypes
+            .iter()
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string)
+            .collect();
+        if let Some(ref single) = self.archetype {
+            let trimmed = single.trim();
+            if !trimmed.is_empty() && !out.iter().any(|a| a.eq_ignore_ascii_case(trimmed)) {
+                out.push(trimmed.to_string());
+            }
+        }
+        out
+    }
+
+    pub fn prepare_archetype_filter<'a>(
+        &'a self,
+        registry: &'a crate::archetype::ArchetypeRegistry,
+    ) -> crate::archetype::PreparedArchetypeFilter<'a> {
+        if self.archetypes.is_empty() {
+            match self.archetype.as_deref() {
+                Some(arch) => registry.prepare_filter(arch),
+                None => crate::archetype::PreparedArchetypeFilter::None,
+            }
+        } else if let Some(ref single) = self.archetype {
+            registry.prepare_filter_iter(
+                self.archetypes
+                    .iter()
+                    .map(String::as_str)
+                    .chain(std::iter::once(single.as_str())),
+            )
+        } else {
+            registry.prepare_multi_filter(&self.archetypes)
+        }
+    }
+
+    #[inline]
     pub fn active_facet_count(&self) -> usize {
         (self.card_type_mask.bits().count_ones() as usize)
             + self.sub_categories.len()
@@ -406,11 +549,7 @@ impl CardSearchFilter {
             + usize::from(self.max_atk.is_some())
             + usize::from(self.min_def.is_some())
             + usize::from(self.max_def.is_some())
-            + usize::from(
-                self.archetype
-                    .as_deref()
-                    .is_some_and(|s| !s.trim().is_empty()),
-            )
+            + self.active_archetype_count()
     }
 
     #[inline]
@@ -464,7 +603,7 @@ impl CardSearchFilter {
         self.category = CorpusCategoryFilter::All;
         self.clear_monster_facets();
         self.sub_categories.clear();
-        self.archetype = None;
+        self.clear_archetypes();
     }
 
     pub fn has_sub_category(&self, cat: CardCategoryFilter) -> bool {
@@ -911,6 +1050,34 @@ impl CardSearchFilter {
         }
     }
 
+    #[inline]
+    pub fn matches_card_with_prepared_archetype(
+        &self,
+        card: &CardData,
+        prepared_arch: &crate::archetype::PreparedArchetypeFilter<'_>,
+    ) -> bool {
+        if card.card_type.contains(CardType::TOKEN) {
+            return false;
+        }
+        let scale = if card.card_type.is_pendulum() {
+            Some(card.left_scale())
+        } else {
+            None
+        };
+        if !self.matches_full(
+            card.card_type.bits(),
+            card.race.bits(),
+            card.attribute.bits(),
+            card.level_or_rank(),
+            scale,
+            card.atk,
+            card.def,
+        ) {
+            return false;
+        }
+        prepared_arch.matches_card(card)
+    }
+
     pub fn matches_card(&self, card: &CardData, index: &CardIndex) -> bool {
         if card.card_type.contains(CardType::TOKEN) {
             return false;
@@ -931,20 +1098,17 @@ impl CardSearchFilter {
         ) {
             return false;
         }
-        if let Some(ref arch_raw) = self.archetype {
-            let arch = arch_raw.trim();
-            if !arch.is_empty() {
-                let alt_codes = index.lookup_all_archetype_setcodes(arch);
-                if alt_codes.iter().any(|&c| c != 0) {
-                    return alt_codes.iter().any(|&c| c != 0 && card.has_setcode(c));
-                }
-                if let Some(code) = index.lookup_archetype_setcode(arch) {
-                    if code != 0 {
-                        return card.has_setcode(code);
-                    }
-                }
-                return contains_ignore_ascii_case(&card.name, arch);
-            }
+        if self.has_archetypes() {
+            return self
+                .archetypes
+                .iter()
+                .map(String::as_str)
+                .chain(self.archetype.as_deref())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .any(|arch| {
+                    index.card_matches_archetype_filter(card.id, &card.name, card.setcode, arch)
+                });
         }
         true
     }
@@ -1081,12 +1245,19 @@ impl CardQuery {
                                 return true;
                             }
                         }
-                        return false;
+                        return index.is_extra_mechanical_archetype_member(card.id, name, *setcode);
                     }
                 }
                 let alt_codes = index.lookup_all_archetype_setcodes(name);
                 if alt_codes.iter().any(|&c| c != 0) {
-                    return alt_codes.iter().any(|&c| c != 0 && card.has_setcode(c));
+                    if alt_codes.iter().any(|&c| c != 0 && card.has_setcode(c)) {
+                        return true;
+                    }
+                    return index.is_extra_mechanical_archetype_member(
+                        card.id,
+                        name,
+                        alt_codes.first().copied(),
+                    );
                 }
                 // Support name-substring matching for archetypes without a setcode
                 contains_ignore_ascii_case(&card.name, name)

@@ -1328,7 +1328,12 @@ mod tests {
                 };
                 let (arch_xyz_dragon_count, _) =
                     full_index.filter_cards("", &arch_xyz_dragon_filter, 50);
-                assert_eq!(arch_xyz_dragon_count, 6);
+                assert_eq!(arch_xyz_dragon_count, 16);
+                let mech_xyz_dragons = full_index.evaluate_query(&CardQuery::Archetype {
+                    name: "Xyz Dragon".to_string(),
+                    setcode: Some(0x2073),
+                });
+                assert_eq!(mech_xyz_dragons.len(), 6);
 
                 for &(race, label) in Race::ALL_RACES {
                     let f = CardSearchFilter {
@@ -3719,6 +3724,92 @@ mod tests {
                     ct_dark_cnt > 1000,
                     "Selecting DARK attribute after Counter Trap must transition to DARK Monsters and clear Counter Trap"
                 );
+
+                // Context-aware archetype option counts, pool scoping, and capability sanitization
+                let (all_arch_tot, all_arch_opts) =
+                    crate::components::filter_panel::match_archetype_options_in_context(
+                        full_index,
+                        None,
+                        "",
+                        &CardSearchFilter::default(),
+                        usize::MAX,
+                    );
+                assert_eq!(
+                    all_arch_tot,
+                    all_arch_opts.len(),
+                    "Empty query with usize::MAX must return all {all_arch_tot} archetypes without truncation"
+                );
+                assert!(all_arch_opts.len() >= 700);
+                assert!(all_arch_opts
+                    .iter()
+                    .any(|&(name, _)| name == "Dark Magician"));
+                assert!(all_arch_opts.iter().any(|&(name, _)| name == "Zoodiac"));
+
+                // When Category: Monsters is active, Abyss Script count reflects only Monster matches (7, not 17)
+                let mut monster_only_filter = CardSearchFilter::default();
+                monster_only_filter.sanitize_for_category(CorpusCategoryFilter::Monster);
+                let (_, monster_arch_opts) =
+                    crate::components::filter_panel::match_archetype_options_in_context(
+                        full_index,
+                        None,
+                        "Abyss Script",
+                        &monster_only_filter,
+                        50,
+                    );
+                let abyss_script_monster_cnt = monster_arch_opts
+                    .iter()
+                    .find_map(|&(name, cnt)| (name == "Abyss Script").then_some(cnt));
+                assert_eq!(abyss_script_monster_cnt, Some(7));
+
+                // When Category: Traps is active, monster-only Superheavy Samurai has 0 matches and is excluded
+                let mut trap_only_filter = CardSearchFilter::default();
+                trap_only_filter.sanitize_for_category(CorpusCategoryFilter::Trap);
+                let (_, trap_arch_opts) =
+                    crate::components::filter_panel::match_archetype_options_in_context(
+                        full_index,
+                        None,
+                        "Superheavy Samurai",
+                        &trap_only_filter,
+                        50,
+                    );
+                assert!(
+                    !trap_arch_opts
+                        .iter()
+                        .any(|&(name, _)| name == "Superheavy Samurai"),
+                    "Monster-only Superheavy Samurai must be excluded when Category: Traps is active"
+                );
+
+                // Scoped PoolCapabilities hides Traps for Superheavy Samurai and Abyss Script,
+                // and sanitizes incompatible Category: Traps when Dark Magician Girl is removed
+                let mut dmg_shs = CardSearchFilter::default();
+                dmg_shs.add_archetype("Dark Magician Girl");
+                dmg_shs.add_archetype("Superheavy Samurai");
+                dmg_shs.sanitize_for_category(CorpusCategoryFilter::Trap);
+                let union_caps =
+                    crate::components::filter_panel::PoolCapabilities::for_filter_context(
+                        Some(full_index),
+                        None,
+                        &dmg_shs,
+                        crate::components::filter_panel::PoolCapabilities::all(),
+                    );
+                assert!(union_caps.has_traps);
+
+                // Removing Dark Magician Girl leaves only Superheavy Samurai (which has 0 traps),
+                // so sanitize_filter resets Category: Traps to All and yields 43 cards instead of 0
+                dmg_shs.remove_archetype("Dark Magician Girl");
+                let shs_caps =
+                    crate::components::filter_panel::PoolCapabilities::for_filter_context(
+                        Some(full_index),
+                        None,
+                        &dmg_shs,
+                        crate::components::filter_panel::PoolCapabilities::all(),
+                    );
+                assert!(!shs_caps.has_traps);
+                assert!(!shs_caps.supports_category(CorpusCategoryFilter::Trap));
+                shs_caps.sanitize_filter(&mut dmg_shs, Some(full_index), None);
+                assert_eq!(dmg_shs.category, CorpusCategoryFilter::All);
+                let (shs_cnt, _) = full_index.filter_cards("", &dmg_shs, 100);
+                assert_eq!(shs_cnt, 47);
             }
         }
     }

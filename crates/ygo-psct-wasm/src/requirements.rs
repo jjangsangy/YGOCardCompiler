@@ -58,25 +58,8 @@ impl From<&CardData> for CardSummary {
 
 impl CardSummary {
     #[inline]
-    pub fn has_setcode(&self, target: u16) -> bool {
-        if target == 0 {
-            return false;
-        }
-        let target_base = target & 0x0FFF;
-        let target_sub = target & 0xF000;
-        let mut raw = self.setcode;
-        for _ in 0..4 {
-            let part = (raw & 0xFFFF) as u16;
-            if part != 0 {
-                let part_base = part & 0x0FFF;
-                let part_sub = part & 0xF000;
-                if part_base == target_base && (part_sub & target_sub) == target_sub {
-                    return true;
-                }
-            }
-            raw >>= 16;
-        }
-        false
+    pub const fn has_setcode(&self, target: u16) -> bool {
+        ygo_psct_core::archetype::packed_setcode_matches(self.setcode, target)
     }
 
     #[inline]
@@ -92,22 +75,21 @@ impl CardSummary {
         ) {
             return false;
         }
-        if let Some(ref arch_raw) = filter.archetype {
-            let arch = arch_raw.trim();
-            if !arch.is_empty() {
-                if let Some(idx) = index {
-                    let alt_codes = idx.lookup_all_archetype_setcodes(arch);
-                    if alt_codes.iter().any(|&c| c != 0) {
-                        return alt_codes.iter().any(|&c| c != 0 && self.has_setcode(c));
+        if filter.has_archetypes() {
+            return filter
+                .archetypes
+                .iter()
+                .map(String::as_str)
+                .chain(filter.archetype.as_deref())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .any(|arch| {
+                    if let Some(idx) = index {
+                        idx.card_matches_archetype_filter(self.id, &self.name, self.setcode, arch)
+                    } else {
+                        contains_ignore_ascii_case(&self.name, arch)
                     }
-                    if let Some(code) = idx.lookup_archetype_setcode(arch) {
-                        if code != 0 {
-                            return self.has_setcode(code);
-                        }
-                    }
-                }
-                return contains_ignore_ascii_case(&self.name, arch);
-            }
+                });
         }
         true
     }

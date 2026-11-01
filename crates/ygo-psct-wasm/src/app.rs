@@ -512,6 +512,7 @@ pub fn AppShell() -> Element {
     let is_playing = use_signal(|| false);
     let mut explorer_filter = use_signal(CardSearchFilter::default);
     let mut show_explorer_filters = use_signal(|| false);
+    let mut explorer_reset_epoch = use_signal(|| 0usize);
 
     let ctx = use_context_provider(|| AppContext {
         card_index,
@@ -576,11 +577,15 @@ pub fn AppShell() -> Element {
     let explorer_facet_count = active_explorer_filter.total_active_filter_count();
     let has_active_explorer_facets = explorer_facet_count > 0;
 
-    let (total_filtered_count, matched_refs) = idx_for_memo.search_cards_by_name_with_filter(
-        &q_for_memo,
-        idx_for_memo.cards().len(),
-        |c| active_explorer_filter.matches_card(c, &idx_for_memo),
-    );
+    let (total_filtered_count, matched_refs) = if overlay_is_open {
+        idx_for_memo.filter_cards(
+            &q_for_memo,
+            &active_explorer_filter,
+            idx_for_memo.cards().len(),
+        )
+    } else {
+        (0, Vec::new())
+    };
     let explorer_page_slice =
         paginate_items(&matched_refs, requested_page, EXPLORER_MODAL_PAGE_SIZE);
     let filtered_cards: Vec<CardSummary> = explorer_page_slice
@@ -636,16 +641,6 @@ pub fn AppShell() -> Element {
 
     rsx! {
         div { class: "dioxus-app-shell",
-            datalist {
-                id: "archetype-datalist",
-                for arch_entry in idx_rc.archetypes() {
-                    option {
-                        key: "arch-opt-{arch_entry.setcode}-{arch_entry.name}",
-                        value: "{arch_entry.name}",
-                    }
-                }
-            }
-
             // Clean Header Bar with Master Duel Meta–Inspired Search Overlay Trigger
             header { class: "topbar",
                 div { class: "brand",
@@ -797,6 +792,7 @@ pub fn AppShell() -> Element {
                                     class: "filter-chip mdm-reset-chip",
                                     onclick: move |_| {
                                         explorer_filter.set(CardSearchFilter::default());
+                                        explorer_reset_epoch.set(explorer_reset_epoch() + 1);
                                     },
                                     "✕ Reset"
                                 }
@@ -852,6 +848,8 @@ pub fn AppShell() -> Element {
                         CardFilterPanelView {
                             filter: active_explorer_filter.clone(),
                             section_idx: None,
+                            card_index: Some(card_index),
+                            reset_epoch: explorer_reset_epoch(),
                             on_change: move |next_filter: CardSearchFilter| {
                                 explorer_filter.set(next_filter);
                                 reset_browse_page();

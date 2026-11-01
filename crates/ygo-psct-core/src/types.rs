@@ -292,25 +292,9 @@ impl CardData {
     /// Checks whether the 64-bit packed setcode matches a 16-bit target setcode
     /// using YGOPro/EDOPro's 12-bit base archetype + 4-bit sub-archetype bitmask rule
     /// (`(part & 0x0fff) == (target & 0x0fff) && (part & target) == target`).
-    pub fn has_setcode(&self, target: u16) -> bool {
-        if target == 0 {
-            return false;
-        }
-        let target_base = target & 0x0FFF;
-        let target_sub = target & 0xF000;
-        let mut raw = self.setcode;
-        for _ in 0..4 {
-            let part = (raw & 0xFFFF) as u16;
-            if part != 0 {
-                let part_base = part & 0x0FFF;
-                let part_sub = part & 0xF000;
-                if part_base == target_base && (part_sub & target_sub) == target_sub {
-                    return true;
-                }
-            }
-            raw >>= 16;
-        }
-        false
+    #[inline]
+    pub const fn has_setcode(&self, target: u16) -> bool {
+        crate::archetype::packed_setcode_matches(self.setcode, target)
     }
 }
 

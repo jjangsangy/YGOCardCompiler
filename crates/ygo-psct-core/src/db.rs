@@ -1,3 +1,7 @@
+use crate::archetype::with_ascii_lowercase;
+pub use crate::archetype::{
+    ArchetypeEntry, ArchetypeRegistry, PreparedArchetypeFilter, ResolvedArchetype,
+};
 use crate::fuzzy::{PreparedQuery, SearchEntry};
 use crate::ner::{annotate_document, GazetteerEntry, NerEngine};
 use crate::query::{contains_ignore_ascii_case, CardQuery, CardSearchFilter};
@@ -8,13 +12,6 @@ use crate::types::{
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 
-/// Archetype definition parsed from `!setname 0x... <name>` in `strings.conf`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ArchetypeEntry {
-    pub setcode: u16,
-    pub name: String,
-}
-
 /// Serializable wire format for `cards-index.bin`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CardIndexSnapshot {
@@ -23,6 +20,9 @@ pub struct CardIndexSnapshot {
     pub archetypes: Vec<ArchetypeEntry>,
     /// Precomputed map from `mentioned_card_id` -> sorted list of `source_card_id`s that mention it as `EntitySpan::Card`.
     pub mentions_map: Vec<(u32, Vec<u32>)>,
+    /// Precomputed `ResolvedArchetype` list so `CardIndex::from_snapshot` loads in O(A) without re-tokenizing all cards.
+    #[serde(default)]
+    pub resolved_archetypes: Vec<ResolvedArchetype>,
 }
 
 /// In-memory card & archetype database with O(1) lookups and inverted `"mentions X"` index.
@@ -30,6 +30,7 @@ pub struct CardIndexSnapshot {
 pub struct CardIndex {
     cards: Vec<CardData>,
     archetypes: Vec<ArchetypeEntry>,
+    archetype_registry: ArchetypeRegistry,
     by_id: HashMap<u32, usize>,
     name_to_id: HashMap<String, u32>,
     archetype_by_name: HashMap<String, u16>,
@@ -72,6 +73,7 @@ impl CardIndex {
         let mut index = Self {
             cards,
             archetypes,
+            archetype_registry: ArchetypeRegistry::default(),
             by_id,
             name_to_id,
             archetype_by_name,
@@ -82,6 +84,14 @@ impl CardIndex {
         };
 
         index.rebuild_mentions_index();
+        let (archetypes, archetype_registry) = ArchetypeRegistry::build(
+            &index.cards,
+            index.archetypes,
+            &index.name_to_id,
+            &index.mentions_index,
+        );
+        index.archetypes = archetypes;
+        index.archetype_registry = archetype_registry;
         index.build_fuzzy_entries();
         index
     }
@@ -102,6 +112,7 @@ impl CardIndex {
         let mut idx = Self {
             cards: snapshot.cards,
             archetypes: snapshot.archetypes,
+            archetype_registry: ArchetypeRegistry::default(),
             by_id,
             name_to_id,
             archetype_by_name,
@@ -120,7 +131,7 @@ impl CardIndex {
                 if !idx.mentions_index.contains_key(&token_id) {
                     let mut tok_mentions = HashSet::new();
                     for c in &idx.cards {
-                        if c.id != token_id && c.desc.to_ascii_lowercase().contains(token_needle) {
+                        if c.id != token_id && contains_ignore_ascii_case(&c.desc, token_needle) {
                             tok_mentions.insert(c.id);
                         }
                     }
@@ -129,6 +140,18 @@ impl CardIndex {
                     }
                 }
             }
+        }
+        if !snapshot.resolved_archetypes.is_empty() {
+            idx.archetype_registry = ArchetypeRegistry::from_resolved(snapshot.resolved_archetypes);
+        } else {
+            let (archetypes, archetype_registry) = ArchetypeRegistry::build(
+                &idx.cards,
+                idx.archetypes,
+                &idx.name_to_id,
+                &idx.mentions_index,
+            );
+            idx.archetypes = archetypes;
+            idx.archetype_registry = archetype_registry;
         }
         idx.build_fuzzy_entries();
         idx
@@ -152,6 +175,7 @@ impl CardIndex {
             cards: self.cards.clone(),
             archetypes: self.archetypes.clone(),
             mentions_map,
+            resolved_archetypes: self.archetype_registry.resolved_archetypes().to_vec(),
         }
     }
 
@@ -243,30 +267,11 @@ impl CardIndex {
         archetype: Option<&str>,
         limit: usize,
     ) -> (usize, Vec<&CardData>) {
-        let arch_filter = archetype
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(|arch| {
-                let setcode = self.lookup_archetype_setcode(arch);
-                let all_setcodes = self.lookup_all_archetype_setcodes(arch);
-                (setcode, all_setcodes, arch)
-            });
+        let prepared_arch = archetype
+            .map(|arch| self.archetype_registry.prepare_filter(arch))
+            .unwrap_or(PreparedArchetypeFilter::None);
 
-        self.search_cards_by_name_with_filter(query, limit, |c| {
-            if let Some((setcode, all_setcodes, arch)) = arch_filter {
-                if let Some(code) = setcode {
-                    if code != 0 {
-                        return c.has_setcode(code)
-                            || all_setcodes
-                                .iter()
-                                .any(|&alt| alt != 0 && c.has_setcode(alt));
-                    }
-                }
-                contains_ignore_ascii_case(&c.name, arch)
-            } else {
-                true
-            }
-        })
+        self.search_cards_by_name_with_filter(query, limit, |c| prepared_arch.matches_card(c))
     }
 
     /// Searches non-Token cards matching a multi-faceted `CardSearchFilter` and optional fuzzy name query.
@@ -276,7 +281,11 @@ impl CardIndex {
         filter: &CardSearchFilter,
         limit: usize,
     ) -> (usize, Vec<&CardData>) {
-        self.search_cards_by_name_with_filter(query, limit, |c| filter.matches_card(c, self))
+        let prepared_arch = filter.prepare_archetype_filter(&self.archetype_registry);
+
+        self.search_cards_by_name_with_filter(query, limit, |c| {
+            filter.matches_card_with_prepared_archetype(c, &prepared_arch)
+        })
     }
 
     /// Searches non-Token cards matching `filter` by fuzzy name scoring, returning `(total_matches, top_limit_matches)`.
@@ -332,6 +341,45 @@ impl CardIndex {
     }
 
     #[inline]
+    pub fn archetype_registry(&self) -> &ArchetypeRegistry {
+        &self.archetype_registry
+    }
+
+    /// Returns all non-Token cards belonging to `query_arch` (including setcode members,
+    /// word-bounded name members, and direct PSCT central-card support).
+    pub fn cards_in_archetype(&self, query_arch: &str) -> Vec<&CardData> {
+        self.archetype_registry
+            .cards_in_archetype(&self.cards, &self.by_id, query_arch)
+    }
+
+    /// Evaluates whether a card (`card_id`, `card_name`, `card_setcode`) matches `query_arch`
+    /// using the centralized `ArchetypeRegistry`.
+    #[inline]
+    pub fn card_matches_archetype_filter(
+        &self,
+        card_id: u32,
+        card_name: &str,
+        card_setcode: u64,
+        query_arch: &str,
+    ) -> bool {
+        self.archetype_registry
+            .card_matches_filter(card_id, card_name, card_setcode, query_arch)
+    }
+
+    /// Checks whether `card_id` is an extra mechanical member of `name` / `setcode`
+    /// (e.g., 4-slot `setcode` overflow or unpopulated sub-setcode in `cards.cdb`).
+    #[inline]
+    pub fn is_extra_mechanical_archetype_member(
+        &self,
+        card_id: u32,
+        name: &str,
+        setcode: Option<u16>,
+    ) -> bool {
+        self.archetype_registry
+            .is_extra_mechanical_member(card_id, name, setcode)
+    }
+
+    #[inline]
     pub fn ner(&self) -> &NerEngine {
         &self.ner
     }
@@ -373,19 +421,21 @@ impl CardIndex {
     }
 
     pub fn lookup_archetype_setcode(&self, name: &str) -> Option<u16> {
-        self.archetype_by_name
-            .get(&name.to_ascii_lowercase())
-            .copied()
-            .or_else(|| self.ner.lookup_exact(name).and_then(|e| e.setcode))
+        with_ascii_lowercase(name.trim(), |lower| {
+            self.archetype_by_name.get(lower).copied()
+        })
+        .or_else(|| self.ner.lookup_exact(name).and_then(|e| e.setcode))
     }
 
     /// Returns all YGOPro 16-bit setcodes associated with `name` (handling duplicate setname entries
     /// like `"Magician"` `0x0098`/`0x00a2` or `"Number"` `0x0048`/`0x016c`).
     pub fn lookup_all_archetype_setcodes(&self, name: &str) -> &[u16] {
-        self.archetype_setcodes_by_name
-            .get(&name.to_ascii_lowercase())
-            .map(Vec::as_slice)
-            .unwrap_or(&[])
+        with_ascii_lowercase(name.trim(), |lower| {
+            self.archetype_setcodes_by_name
+                .get(lower)
+                .map(Vec::as_slice)
+                .unwrap_or(&[])
+        })
     }
 
     /// Finds all non-Token cards (excluding `exclude_card_id`) whose effect description
@@ -429,317 +479,20 @@ impl CardIndex {
     /// and applying EDOPro `DataManager::LoadStrings` (`LocaleStringHelper::SetMain`) override semantics
     /// so later `!setname` declarations for the same 16-bit setcode (e.g. from `DeltaBagooska`) replace earlier ones.
     pub fn parse_strings_conf(conf_text: &str) -> Vec<ArchetypeEntry> {
-        let mut entries: Vec<ArchetypeEntry> = Vec::new();
-        for line in conf_text.lines() {
-            let trimmed = line.trim();
-            if let Some(rest) = trimmed.strip_prefix("!setname ") {
-                let rest = rest.trim_start();
-                let mut parts = rest.splitn(2, char::is_whitespace);
-                let (Some(hex_part), Some(name_part)) = (parts.next(), parts.next()) else {
-                    continue;
-                };
-                let hex_clean = hex_part
-                    .strip_prefix("0x")
-                    .or_else(|| hex_part.strip_prefix("0X"))
-                    .unwrap_or(hex_part);
-                let Ok(setcode) = u16::from_str_radix(hex_clean, 16) else {
-                    continue;
-                };
-                // Strip optional trailing tab/comment in strings.conf (e.g. `0x10a2 Dark Magician\t...`)
-                let clean_name = name_part.split('\t').next().unwrap_or(name_part).trim();
-                if clean_name.is_empty() {
-                    continue;
-                }
-                // EDOPro `SetMain` semantics: a later `!setname 0xXXXX <name>` overrides any previous mapping for `0xXXXX`
-                entries.retain(|e| e.setcode != setcode);
-                for alias in clean_name.split('|') {
-                    let alias_trimmed = alias.trim();
-                    if !alias_trimmed.is_empty() {
-                        entries.push(ArchetypeEntry {
-                            setcode,
-                            name: alias_trimmed.to_string(),
-                        });
-                    }
-                }
-            }
-        }
-        entries
+        crate::archetype::parse_strings_conf(conf_text)
     }
 
-    /// Empirically verifies and reconciles `!setname` archetype setcodes against `cards` (`datas.setcode`):
-    /// 1. Reassigns stale sub-archetype setcodes whose exact 16-bit slot in `cards` belongs to a different archetype
-    ///    (e.g. `0x1066 Symphonic Warrior -> 0x6066`, `0x2066 Magnet Warrior -> 0x3066` when an un-layered `Distribution`
-    ///    `strings.conf` is used against `BabelCDB`).
-    /// 2. Upgrades split base setcodes (`(sc & 0xF000) == 0`, e.g. `0x0066 Warrior -> 0x2066`) when the base family
-    ///    contains a non-matching sub-archetype (`0x1066 Magnet`) alongside a dedicated single-bit sub-archetype (`0x2066`),
-    ///    and normalizes any legacy card still carrying the un-subtyped base slot (e.g. *Assault Sonic Warrior*).
-    /// 3. Recovers unmapped official 16-bit setcode slots for 0-card anime/unofficial entries (e.g. `0x0534 Magnet -> 0x1066`).
-    /// 4. Deduplicates `(setcode, name)` pairs and prunes shadowed anime/0-card duplicate setcodes when an active official
-    ///    setcode exists for the same archetype name.
+    /// Empirically verifies and reconciles `!setname` archetype setcodes against `cards` (`datas.setcode`).
     pub fn reconcile_archetypes_with_cards(
         cards: &mut [CardData],
         archetypes: Vec<ArchetypeEntry>,
     ) -> Vec<ArchetypeEntry> {
-        if cards.is_empty() || archetypes.is_empty() {
-            return archetypes;
-        }
-
-        let mut slot_to_cards: HashMap<u16, Vec<usize>> = HashMap::new();
-        for (idx, card) in cards.iter().enumerate() {
-            let mut raw = card.setcode;
-            for _ in 0..4 {
-                let part = (raw & 0xFFFF) as u16;
-                if part != 0 {
-                    slot_to_cards.entry(part).or_default().push(idx);
-                }
-                raw >>= 16;
-            }
-        }
-
-        let mut sc_aliases: HashMap<u16, Vec<String>> = HashMap::new();
-        for arch in &archetypes {
-            let list = sc_aliases.entry(arch.setcode).or_default();
-            let lower = arch.name.to_ascii_lowercase();
-            if !list.contains(&lower) {
-                list.push(lower);
-            }
-        }
-
-        let mut step1: Vec<ArchetypeEntry> = Vec::with_capacity(archetypes.len());
-        let mut legacy_base_upgrades: Vec<(u16, u16, String)> = Vec::new();
-
-        for arch in archetypes {
-            let sc = arch.setcode;
-            let nl = arch.name.to_ascii_lowercase();
-            let exact_indices = slot_to_cards.get(&sc).map(Vec::as_slice).unwrap_or(&[]);
-            let aliases = sc_aliases.get(&sc).map(Vec::as_slice).unwrap_or(&[]);
-            let exact_matching_count = exact_indices
-                .iter()
-                .filter(|&&idx| {
-                    let cname = cards[idx].name.to_ascii_lowercase();
-                    let cdesc = cards[idx].desc.to_ascii_lowercase();
-                    aliases
-                        .iter()
-                        .any(|a| cname.contains(a) || cdesc.contains(a))
-                })
-                .count();
-
-            let mut new_sc = sc;
-            if exact_indices.len() >= 2 && exact_matching_count == 0 {
-                // Rule 1A: Stale/reassigned sub-archetype setcode
-                let name_cards: Vec<usize> = cards
-                    .iter()
-                    .enumerate()
-                    .filter_map(|(i, c)| c.name.to_ascii_lowercase().contains(&nl).then_some(i))
-                    .collect();
-                if name_cards.len() >= 2 {
-                    let mut slot_counts: HashMap<u16, usize> = HashMap::new();
-                    for &idx in &name_cards {
-                        let mut raw = cards[idx].setcode;
-                        for _ in 0..4 {
-                            let p = (raw & 0xFFFF) as u16;
-                            if p != 0 && (p & 0x0FFF) == (sc & 0x0FFF) {
-                                *slot_counts.entry(p).or_insert(0) += 1;
-                            }
-                            raw >>= 16;
-                        }
-                    }
-                    if slot_counts.is_empty() {
-                        for &idx in &name_cards {
-                            let mut raw = cards[idx].setcode;
-                            for _ in 0..4 {
-                                let p = (raw & 0xFFFF) as u16;
-                                if p != 0 {
-                                    *slot_counts.entry(p).or_insert(0) += 1;
-                                }
-                                raw >>= 16;
-                            }
-                        }
-                    }
-                    if let Some((&best_slot, &best_cnt)) = slot_counts
-                        .iter()
-                        .max_by(|a, b| a.1.cmp(b.1).then_with(|| b.0.cmp(a.0)))
-                    {
-                        if best_cnt * 2 >= name_cards.len() {
-                            new_sc = best_slot;
-                        }
-                    }
-                }
-            } else if (sc & 0xF000) == 0 && exact_indices.len() <= 1 {
-                // Rule 1B: Split base setcode (e.g. `0x0066 Warrior -> 0x2066`)
-                let base = sc & 0x0FFF;
-                let mut non_matching_sub = false;
-                let mut best_sub: Option<(u16, usize)> = None;
-                let mut sub_slots: Vec<u16> = slot_to_cards
-                    .keys()
-                    .copied()
-                    .filter(|&p| (p & 0x0FFF) == base && (p & 0xF000) != 0)
-                    .collect();
-                sub_slots.sort_unstable();
-                for p in sub_slots {
-                    let p_indices = &slot_to_cards[&p];
-                    let p_match = p_indices
-                        .iter()
-                        .filter(|&&idx| cards[idx].name.to_ascii_lowercase().contains(&nl))
-                        .count();
-                    if p_indices.len() >= 3 && (p_indices.len() - p_match) > p_match {
-                        non_matching_sub = true;
-                    }
-                    if ((p >> 12) & 0xF).count_ones() == 1
-                        && p_match >= 10
-                        && p_match * 5 >= p_indices.len() * 4
-                        && best_sub.is_none_or(|(_, best_cnt)| p_match > best_cnt)
-                    {
-                        best_sub = Some((p, p_match));
-                    }
-                }
-                if non_matching_sub {
-                    if let Some((sub_sc, _)) = best_sub {
-                        new_sc = sub_sc;
-                        legacy_base_upgrades.push((sc, sub_sc, nl));
-                    }
-                }
-            }
-
-            step1.push(ArchetypeEntry {
-                setcode: new_sc,
-                name: arch.name,
-            });
-        }
-
-        for (old_base_sc, new_sub_sc, nl) in legacy_base_upgrades {
-            if let Some(indices) = slot_to_cards.get(&old_base_sc) {
-                for &idx in indices {
-                    if cards[idx].name.to_ascii_lowercase().contains(&nl) {
-                        let mut raw = cards[idx].setcode;
-                        let mut updated = 0u64;
-                        for shift in 0..4 {
-                            let part = ((raw >> (shift * 16)) & 0xFFFF) as u16;
-                            let repl = if part == old_base_sc {
-                                new_sub_sc
-                            } else {
-                                part
-                            };
-                            updated |= (repl as u64) << (shift * 16);
-                            raw &= !(0xFFFFu64 << (shift * 16));
-                        }
-                        cards[idx].setcode = updated;
-                    }
-                }
-            }
-        }
-
-        // Rule 1C: Recover unmapped official 16-bit slots for 0-card anime/unofficial entries
-        let mut mapped_scs: HashSet<u16> = step1.iter().map(|e| e.setcode).collect();
-        let mut official_slots: Vec<u16> = slot_to_cards
-            .keys()
-            .copied()
-            .filter(|&p| (p & 0x0FFF) < 0x0500 && p != 0x0316)
-            .collect();
-        official_slots.sort_unstable();
-
-        for entry in &mut step1 {
-            let sc = entry.setcode;
-            let nl = entry.name.to_ascii_lowercase();
-            if ((sc & 0x0FFF) >= 0x0500 || sc == 0x0600)
-                && !slot_to_cards.contains_key(&sc)
-                && nl.len() >= 4
-            {
-                let mut best_unmapped: Option<(u16, usize)> = None;
-                for &p in &official_slots {
-                    if mapped_scs.contains(&p) {
-                        continue;
-                    }
-                    let p_indices = &slot_to_cards[&p];
-                    if p_indices.len() >= 2 {
-                        let m = p_indices
-                            .iter()
-                            .filter(|&&idx| {
-                                cards[idx].name.to_ascii_lowercase().contains(&nl)
-                                    || cards[idx].desc.to_ascii_lowercase().contains(&nl)
-                            })
-                            .count();
-                        if m * 10 >= p_indices.len() * 7
-                            && best_unmapped.is_none_or(|(_, best_m)| m > best_m)
-                        {
-                            best_unmapped = Some((p, m));
-                        }
-                    }
-                }
-                if let Some((best_p, _)) = best_unmapped {
-                    entry.setcode = best_p;
-                    mapped_scs.insert(best_p);
-                }
-            }
-        }
-
-        // Step 2: Deduplicate (setcode, name_lower) pairs preserving order
-        let mut deduped: Vec<ArchetypeEntry> = Vec::with_capacity(step1.len());
-        let mut seen_pairs: HashSet<(u16, String)> = HashSet::with_capacity(step1.len());
-        for entry in step1 {
-            let key = (entry.setcode, entry.name.to_ascii_lowercase());
-            if seen_pairs.insert(key) {
-                deduped.push(entry);
-            }
-        }
-
-        // Step 3: Drop shadowed anime/0-card duplicate setcodes when an active official setcode exists
-        let mut by_name: HashMap<String, Vec<u16>> = HashMap::new();
-        for entry in &deduped {
-            by_name
-                .entry(entry.name.to_ascii_lowercase())
-                .or_default()
-                .push(entry.setcode);
-        }
-
-        deduped
-            .into_iter()
-            .filter(|entry| {
-                let nl = entry.name.to_ascii_lowercase();
-                let scs = &by_name[&nl];
-                if scs.len() <= 1 {
-                    return true;
-                }
-                let has_active_official = scs.iter().any(|&other| {
-                    other != entry.setcode
-                        && (other & 0x0FFF) < 0x0500
-                        && other != 0x0600
-                        && (slot_to_cards.contains_key(&other)
-                            || cards.iter().any(|c| c.has_setcode(other)))
-                });
-                if has_active_official {
-                    let sc = entry.setcode;
-                    let is_unofficial = (sc & 0x0FFF) >= 0x0500 || sc == 0x0600;
-                    let is_empty = !cards.iter().any(|c| c.has_setcode(sc));
-                    let is_unsubtyped_unused_base =
-                        (sc & 0xF000) == 0 && !slot_to_cards.contains_key(&sc);
-                    if is_unofficial || is_empty || is_unsubtyped_unused_base {
-                        return false;
-                    }
-                }
-                true
-            })
-            .collect()
+        crate::archetype::reconcile_archetypes_with_cards(cards, archetypes)
     }
 
     /// Parses `!counter 0x... <name>` lines from ProjectIgnis `strings.conf`.
     pub fn parse_strings_conf_counters(conf_text: &str) -> Vec<String> {
-        let mut counters = Vec::new();
-        for line in conf_text.lines() {
-            let trimmed = line.trim();
-            if let Some(rest) = trimmed.strip_prefix("!counter ") {
-                let rest = rest.trim_start();
-                let mut parts = rest.splitn(2, char::is_whitespace);
-                let (Some(_hex_part), Some(name_part)) = (parts.next(), parts.next()) else {
-                    continue;
-                };
-                let clean_name = name_part.split('\t').next().unwrap_or(name_part).trim();
-                if !clean_name.is_empty() && !clean_name.starts_with("Counter (") {
-                    counters.push(clean_name.to_string());
-                }
-            }
-        }
-        counters
+        crate::archetype::parse_strings_conf_counters(conf_text)
     }
 
     /// Built-in curated card & archetype index covering all card frames (Normal, Effect, Ritual,
@@ -2004,6 +1757,9 @@ fn build_lookup_tables(
     let mut archetype_setcodes_by_name: HashMap<String, Vec<u16>> =
         HashMap::with_capacity(archetypes.len());
     for arch in archetypes {
+        if arch.setcode == 0 {
+            continue;
+        }
         // Split any pipe-separated names that may already be stored in a snapshot
         for alias in arch.name.split('|') {
             let trimmed = alias.trim();
@@ -2043,7 +1799,7 @@ fn build_ner_engine(
 
     for card in cards {
         let key = card.name.to_ascii_lowercase();
-        let setcode = archetype_by_name.get(&key).copied();
+        let setcode = archetype_by_name.get(&key).copied().filter(|&sc| sc != 0);
         if let Some(&existing_idx) = seen.get(&key) {
             if entries[existing_idx].card_id.is_none() {
                 entries[existing_idx].card_id = Some(card.id);
@@ -2061,6 +1817,9 @@ fn build_ner_engine(
     }
 
     for arch in archetypes {
+        if arch.setcode == 0 {
+            continue;
+        }
         for alias in arch.name.split('|') {
             let trimmed = alias.trim();
             if trimmed.is_empty() {

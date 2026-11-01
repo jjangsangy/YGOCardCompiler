@@ -1,3 +1,4 @@
+pub mod archetype;
 pub mod db;
 pub mod fuzzy;
 pub mod lexer;

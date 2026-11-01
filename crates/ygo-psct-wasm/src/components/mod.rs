@@ -1,6 +1,7 @@
 pub mod card_svg;
 pub mod card_tile;
 pub mod duel_board;
+pub mod filter_panel;
 pub mod psct_inspector;
 pub mod requirement_drawer;
 

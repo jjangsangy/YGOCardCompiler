@@ -93,11 +93,29 @@ pub struct CardSearchFilter {
     pub race_mask: Race,
     pub attribute_mask: Attribute,
     pub level_rank_link: Option<u8>,
+    #[serde(default)]
+    pub scale: Option<u8>,
+    #[serde(default)]
+    pub min_atk: Option<i32>,
+    #[serde(default)]
+    pub max_atk: Option<i32>,
+    #[serde(default)]
+    pub min_def: Option<i32>,
+    #[serde(default)]
+    pub max_def: Option<i32>,
     pub archetype: Option<String>,
 }
 
 impl CardSearchFilter {
-    pub const MONSTER_SUBTYPE_OPTIONS: &[(CardType, &'static str)] = &[
+    pub const CATEGORY_OPTIONS: &[(CorpusCategoryFilter, &'static str)] = &[
+        (CorpusCategoryFilter::All, "All"),
+        (CorpusCategoryFilter::Monster, "Monsters"),
+        (CorpusCategoryFilter::Spell, "Spells"),
+        (CorpusCategoryFilter::Trap, "Traps"),
+        (CorpusCategoryFilter::ExtraDeck, "Extra Deck"),
+    ];
+
+    pub const MONSTER_FRAME_OPTIONS: &[(CardType, &'static str)] = &[
         (CardType::NORMAL, "Normal"),
         (CardType::EFFECT, "Effect"),
         (CardType::RITUAL, "Ritual"),
@@ -106,40 +124,265 @@ impl CardSearchFilter {
         (CardType::XYZ, "Xyz"),
         (CardType::PENDULUM, "Pendulum"),
         (CardType::LINK, "Link"),
+    ];
+
+    pub const EXTRA_DECK_FRAME_OPTIONS: &[(CardType, &'static str)] = &[
+        (CardType::FUSION, "Fusion"),
+        (CardType::SYNCHRO, "Synchro"),
+        (CardType::XYZ, "Xyz"),
+        (CardType::PENDULUM, "Pendulum"),
+        (CardType::LINK, "Link"),
+    ];
+
+    pub const MONSTER_ABILITY_OPTIONS: &[(CardType, &'static str)] = &[
         (CardType::TUNER, "Tuner"),
         (CardType::FLIP, "Flip"),
         (CardType::SPIRIT, "Spirit"),
         (CardType::UNION, "Union"),
         (CardType::GEMINI, "Gemini"),
         (CardType::TOON, "Toon"),
+        (CardType::SPSUMMON, "Special Summon"),
     ];
 
+    pub const TUNER_ONLY_ABILITY_OPTIONS: &[(CardType, &'static str)] =
+        &[(CardType::TUNER, "Tuner")];
+
+    pub const RITUAL_ABILITY_OPTIONS: &[(CardType, &'static str)] = &[
+        (CardType::TUNER, "Tuner"),
+        (CardType::FLIP, "Flip"),
+        (CardType::SPIRIT, "Spirit"),
+    ];
+
+    pub const PENDULUM_ABILITY_OPTIONS: &[(CardType, &'static str)] = &[
+        (CardType::TUNER, "Tuner"),
+        (CardType::FLIP, "Flip"),
+        (CardType::SPIRIT, "Spirit"),
+        (CardType::SPSUMMON, "Special Summon"),
+    ];
+
+    pub const ALL_MONSTER_FRAMES: CardType = CardType::from_bits_retain(
+        CardType::NORMAL.bits()
+            | CardType::EFFECT.bits()
+            | CardType::RITUAL.bits()
+            | CardType::FUSION.bits()
+            | CardType::SYNCHRO.bits()
+            | CardType::XYZ.bits()
+            | CardType::PENDULUM.bits()
+            | CardType::LINK.bits(),
+    );
+
+    pub const ALL_MONSTER_ABILITIES: CardType = CardType::from_bits_retain(
+        CardType::TUNER.bits()
+            | CardType::FLIP.bits()
+            | CardType::SPIRIT.bits()
+            | CardType::UNION.bits()
+            | CardType::GEMINI.bits()
+            | CardType::TOON.bits()
+            | CardType::SPSUMMON.bits(),
+    );
+
     pub const SPELL_SUBTYPE_OPTIONS: &[(CardCategoryFilter, &'static str)] = &[
-        (CardCategoryFilter::NormalSpell, "Normal Spell"),
-        (CardCategoryFilter::QuickPlaySpell, "Quick-Play Spell"),
-        (CardCategoryFilter::ContinuousSpell, "Continuous Spell"),
-        (CardCategoryFilter::EquipSpell, "Equip Spell"),
-        (CardCategoryFilter::FieldSpell, "Field Spell"),
-        (CardCategoryFilter::RitualSpell, "Ritual Spell"),
+        (CardCategoryFilter::NormalSpell, "Normal"),
+        (CardCategoryFilter::QuickPlaySpell, "Quick-Play"),
+        (CardCategoryFilter::ContinuousSpell, "Continuous"),
+        (CardCategoryFilter::EquipSpell, "Equip"),
+        (CardCategoryFilter::FieldSpell, "Field"),
+        (CardCategoryFilter::RitualSpell, "Ritual"),
     ];
 
     pub const TRAP_SUBTYPE_OPTIONS: &[(CardCategoryFilter, &'static str)] = &[
-        (CardCategoryFilter::NormalTrap, "Normal Trap"),
-        (CardCategoryFilter::ContinuousTrap, "Continuous Trap"),
-        (CardCategoryFilter::CounterTrap, "Counter Trap"),
+        (CardCategoryFilter::NormalTrap, "Normal"),
+        (CardCategoryFilter::ContinuousTrap, "Continuous"),
+        (CardCategoryFilter::CounterTrap, "Counter"),
     ];
 
-    pub const SPELL_TRAP_SUBTYPE_OPTIONS: &[(CardCategoryFilter, &'static str)] = &[
-        (CardCategoryFilter::NormalSpell, "Normal Spell"),
-        (CardCategoryFilter::QuickPlaySpell, "Quick-Play Spell"),
-        (CardCategoryFilter::ContinuousSpell, "Continuous Spell"),
-        (CardCategoryFilter::EquipSpell, "Equip Spell"),
-        (CardCategoryFilter::FieldSpell, "Field Spell"),
-        (CardCategoryFilter::RitualSpell, "Ritual Spell"),
-        (CardCategoryFilter::NormalTrap, "Normal Trap"),
-        (CardCategoryFilter::ContinuousTrap, "Continuous Trap"),
-        (CardCategoryFilter::CounterTrap, "Counter Trap"),
-    ];
+    #[inline]
+    pub const fn is_spell_sub_category(cat: CardCategoryFilter) -> bool {
+        matches!(
+            cat,
+            CardCategoryFilter::NormalSpell
+                | CardCategoryFilter::QuickPlaySpell
+                | CardCategoryFilter::ContinuousSpell
+                | CardCategoryFilter::EquipSpell
+                | CardCategoryFilter::FieldSpell
+                | CardCategoryFilter::RitualSpell
+        )
+    }
+
+    #[inline]
+    pub const fn is_trap_sub_category(cat: CardCategoryFilter) -> bool {
+        matches!(
+            cat,
+            CardCategoryFilter::NormalTrap
+                | CardCategoryFilter::ContinuousTrap
+                | CardCategoryFilter::CounterTrap
+        )
+    }
+
+    #[inline]
+    pub const fn visible_monster_frame_options(&self) -> &'static [(CardType, &'static str)] {
+        match self.category {
+            CorpusCategoryFilter::ExtraDeck => Self::EXTRA_DECK_FRAME_OPTIONS,
+            _ => Self::MONSTER_FRAME_OPTIONS,
+        }
+    }
+
+    #[inline]
+    pub const fn allowed_abilities_for_frame(frame: CardType) -> CardType {
+        match frame {
+            CardType::LINK | CardType::XYZ => CardType::empty(),
+            CardType::NORMAL | CardType::SYNCHRO | CardType::FUSION => CardType::TUNER,
+            CardType::RITUAL => CardType::from_bits_retain(
+                CardType::TUNER.bits() | CardType::FLIP.bits() | CardType::SPIRIT.bits(),
+            ),
+            CardType::PENDULUM => CardType::from_bits_retain(
+                CardType::TUNER.bits()
+                    | CardType::FLIP.bits()
+                    | CardType::SPIRIT.bits()
+                    | CardType::SPSUMMON.bits(),
+            ),
+            CardType::EFFECT => Self::ALL_MONSTER_ABILITIES,
+            _ => CardType::empty(),
+        }
+    }
+
+    #[inline]
+    pub fn allowed_ability_mask(&self) -> CardType {
+        let selected_frames = self.card_type_mask & Self::ALL_MONSTER_FRAMES;
+        let frame_allowed = if selected_frames.is_empty() {
+            Self::ALL_MONSTER_ABILITIES
+        } else {
+            let mut mask = CardType::empty();
+            for &(frame_flag, _) in Self::MONSTER_FRAME_OPTIONS {
+                if selected_frames.contains(frame_flag) {
+                    mask |= Self::allowed_abilities_for_frame(frame_flag);
+                }
+            }
+            mask
+        };
+        if self.category == CorpusCategoryFilter::ExtraDeck {
+            frame_allowed & CardType::TUNER
+        } else {
+            frame_allowed
+        }
+    }
+
+    #[inline]
+    pub fn visible_monster_ability_options(&self) -> &'static [(CardType, &'static str)] {
+        let mask = self.allowed_ability_mask();
+        if mask.is_empty() {
+            &[]
+        } else if mask == CardType::TUNER {
+            Self::TUNER_ONLY_ABILITY_OPTIONS
+        } else if mask == (CardType::TUNER | CardType::FLIP | CardType::SPIRIT) {
+            Self::RITUAL_ABILITY_OPTIONS
+        } else if mask == (CardType::TUNER | CardType::FLIP | CardType::SPIRIT | CardType::SPSUMMON)
+        {
+            Self::PENDULUM_ABILITY_OPTIONS
+        } else {
+            Self::MONSTER_ABILITY_OPTIONS
+        }
+    }
+
+    #[inline]
+    pub fn has_monster_facets(&self) -> bool {
+        !self.card_type_mask.is_empty()
+            || !self.race_mask.is_empty()
+            || !self.attribute_mask.is_empty()
+            || self.level_rank_link.is_some()
+            || self.scale.is_some()
+            || self.min_atk.is_some()
+            || self.max_atk.is_some()
+            || self.min_def.is_some()
+            || self.max_def.is_some()
+    }
+
+    #[inline]
+    pub fn shows_monster_facets(&self) -> bool {
+        matches!(
+            self.category,
+            CorpusCategoryFilter::Monster
+                | CorpusCategoryFilter::ExtraDeck
+                | CorpusCategoryFilter::Pendulum
+        ) || self.has_monster_facets()
+    }
+
+    #[inline]
+    pub fn shows_spell_subtypes(&self) -> bool {
+        self.category == CorpusCategoryFilter::Spell
+    }
+
+    #[inline]
+    pub fn shows_trap_subtypes(&self) -> bool {
+        self.category == CorpusCategoryFilter::Trap
+    }
+
+    #[inline]
+    pub fn shows_scale_input(&self) -> bool {
+        if !matches!(
+            self.category,
+            CorpusCategoryFilter::All
+                | CorpusCategoryFilter::Monster
+                | CorpusCategoryFilter::ExtraDeck
+                | CorpusCategoryFilter::Pendulum
+        ) {
+            return false;
+        }
+        let selected_frames = self.card_type_mask & Self::ALL_MONSTER_FRAMES;
+        if !selected_frames.is_empty() && !selected_frames.contains(CardType::PENDULUM) {
+            return false;
+        }
+        let selected_abilities = self.card_type_mask & Self::ALL_MONSTER_ABILITIES;
+        if selected_abilities.intersects(CardType::UNION | CardType::GEMINI | CardType::TOON)
+            && !selected_frames.contains(CardType::PENDULUM)
+        {
+            return false;
+        }
+        true
+    }
+
+    #[inline]
+    pub fn shows_def_inputs(&self) -> bool {
+        if !matches!(
+            self.category,
+            CorpusCategoryFilter::All
+                | CorpusCategoryFilter::Monster
+                | CorpusCategoryFilter::ExtraDeck
+                | CorpusCategoryFilter::Pendulum
+        ) {
+            return false;
+        }
+        let selected_frames = self.card_type_mask & Self::ALL_MONSTER_FRAMES;
+        selected_frames != CardType::LINK
+    }
+
+    #[inline]
+    pub fn level_rank_link_bounds(&self) -> (u8, u8) {
+        let selected_frames = self.card_type_mask & Self::ALL_MONSTER_FRAMES;
+        if selected_frames == CardType::LINK {
+            (1, 6)
+        } else if !selected_frames.is_empty() && !selected_frames.contains(CardType::XYZ) {
+            (1, 12)
+        } else {
+            (0, 13)
+        }
+    }
+
+    #[inline]
+    pub fn level_rank_link_label(&self) -> &'static str {
+        let selected_frames = self.card_type_mask & Self::ALL_MONSTER_FRAMES;
+        if selected_frames == CardType::LINK {
+            "Link:"
+        } else if selected_frames == CardType::XYZ {
+            "Rank:"
+        } else if !selected_frames.is_empty()
+            && !selected_frames.intersects(CardType::XYZ | CardType::LINK)
+        {
+            "Level:"
+        } else {
+            "Lv/Rk/Link:"
+        }
+    }
 
     #[inline]
     pub fn is_empty(&self) -> bool {
@@ -158,6 +401,11 @@ impl CardSearchFilter {
             + (self.race_mask.bits().count_ones() as usize)
             + (self.attribute_mask.bits().count_ones() as usize)
             + usize::from(self.level_rank_link.is_some())
+            + usize::from(self.scale.is_some())
+            + usize::from(self.min_atk.is_some())
+            + usize::from(self.max_atk.is_some())
+            + usize::from(self.min_def.is_some())
+            + usize::from(self.max_def.is_some())
             + usize::from(
                 self.archetype
                     .as_deref()
@@ -165,12 +413,57 @@ impl CardSearchFilter {
             )
     }
 
-    pub fn reset_facets(&mut self) {
+    #[inline]
+    pub fn total_active_filter_count(&self) -> usize {
+        self.active_facet_count() + usize::from(self.category != CorpusCategoryFilter::All)
+    }
+
+    pub fn clear_monster_facets(&mut self) {
         self.card_type_mask = CardType::empty();
-        self.sub_categories.clear();
         self.race_mask = Race::empty();
         self.attribute_mask = Attribute::empty();
         self.level_rank_link = None;
+        self.scale = None;
+        self.min_atk = None;
+        self.max_atk = None;
+        self.min_def = None;
+        self.max_def = None;
+    }
+
+    fn enter_monster_context(&mut self) {
+        self.sub_categories.clear();
+        if matches!(
+            self.category,
+            CorpusCategoryFilter::All | CorpusCategoryFilter::Spell | CorpusCategoryFilter::Trap
+        ) {
+            self.category = CorpusCategoryFilter::Monster;
+        }
+    }
+
+    fn sanitize_intra_monster_facets(&mut self) {
+        let allowed_ab = self.allowed_ability_mask();
+        let disallowed_ab = Self::ALL_MONSTER_ABILITIES - allowed_ab;
+        self.card_type_mask.remove(disallowed_ab);
+
+        if !self.shows_scale_input() {
+            self.scale = None;
+        }
+        if !self.shows_def_inputs() {
+            self.min_def = None;
+            self.max_def = None;
+        }
+        let (min_lv, max_lv) = self.level_rank_link_bounds();
+        if let Some(lv) = self.level_rank_link {
+            if lv < min_lv || lv > max_lv {
+                self.level_rank_link = None;
+            }
+        }
+    }
+
+    pub fn reset_facets(&mut self) {
+        self.category = CorpusCategoryFilter::All;
+        self.clear_monster_facets();
+        self.sub_categories.clear();
         self.archetype = None;
     }
 
@@ -181,14 +474,63 @@ impl CardSearchFilter {
     pub fn toggle_card_type(&mut self, flag: CardType) {
         if self.card_type_mask.contains(flag) {
             self.card_type_mask.remove(flag);
+            self.sanitize_intra_monster_facets();
         } else {
             self.card_type_mask.insert(flag);
+            self.enter_monster_context();
+            if self.category == CorpusCategoryFilter::ExtraDeck
+                && flag.intersects(CardType::NORMAL | CardType::EFFECT | CardType::RITUAL)
+            {
+                self.category = CorpusCategoryFilter::Monster;
+            }
+            self.sanitize_intra_monster_facets();
         }
+    }
+
+    pub fn set_frame(&mut self, frame: Option<CardType>) {
+        self.card_type_mask.remove(Self::ALL_MONSTER_FRAMES);
+        if let Some(f) = frame {
+            let valid_f = f & Self::ALL_MONSTER_FRAMES;
+            if !valid_f.is_empty() {
+                self.card_type_mask.insert(valid_f);
+                self.enter_monster_context();
+                if self.category == CorpusCategoryFilter::ExtraDeck
+                    && valid_f.intersects(CardType::NORMAL | CardType::EFFECT | CardType::RITUAL)
+                {
+                    self.category = CorpusCategoryFilter::Monster;
+                }
+            }
+        }
+        self.sanitize_intra_monster_facets();
+    }
+
+    pub fn set_ability(&mut self, ability: Option<CardType>) {
+        self.card_type_mask.remove(Self::ALL_MONSTER_ABILITIES);
+        if let Some(a) = ability {
+            let valid_a = a & Self::ALL_MONSTER_ABILITIES;
+            if !valid_a.is_empty() {
+                self.card_type_mask.insert(valid_a);
+                self.enter_monster_context();
+            }
+        }
+        self.sanitize_intra_monster_facets();
     }
 
     pub fn toggle_sub_category(&mut self, cat: CardCategoryFilter) {
         if let Some(pos) = self.sub_categories.iter().position(|&c| c == cat) {
             self.sub_categories.remove(pos);
+        } else if Self::is_spell_sub_category(cat) {
+            self.category = CorpusCategoryFilter::Spell;
+            self.clear_monster_facets();
+            self.sub_categories
+                .retain(|&c| Self::is_spell_sub_category(c));
+            self.sub_categories.push(cat);
+        } else if Self::is_trap_sub_category(cat) {
+            self.category = CorpusCategoryFilter::Trap;
+            self.clear_monster_facets();
+            self.sub_categories
+                .retain(|&c| Self::is_trap_sub_category(c));
+            self.sub_categories.push(cat);
         } else {
             self.sub_categories.push(cat);
         }
@@ -199,6 +541,19 @@ impl CardSearchFilter {
             self.race_mask.remove(race);
         } else {
             self.race_mask.insert(race);
+            self.enter_monster_context();
+        }
+    }
+
+    pub fn set_race(&mut self, race: Option<Race>) {
+        match race {
+            Some(r) if !r.is_empty() => {
+                self.race_mask = r;
+                self.enter_monster_context();
+            }
+            _ => {
+                self.race_mask = Race::empty();
+            }
         }
     }
 
@@ -207,6 +562,70 @@ impl CardSearchFilter {
             self.attribute_mask.remove(attr);
         } else {
             self.attribute_mask.insert(attr);
+            self.enter_monster_context();
+        }
+    }
+
+    pub fn set_attribute(&mut self, attr: Option<Attribute>) {
+        match attr {
+            Some(a) if !a.is_empty() => {
+                self.attribute_mask = a;
+                self.enter_monster_context();
+            }
+            _ => {
+                self.attribute_mask = Attribute::empty();
+            }
+        }
+    }
+
+    pub fn set_level_rank_link(&mut self, lv: Option<u8>) {
+        let (min_lv, max_lv) = self.level_rank_link_bounds();
+        self.level_rank_link = lv.filter(|&v| v >= min_lv && v <= max_lv);
+        if self.level_rank_link.is_some() {
+            self.enter_monster_context();
+        }
+    }
+
+    pub fn set_scale(&mut self, scale: Option<u8>) {
+        self.scale = scale.filter(|&v| v <= 13);
+        if self.scale.is_some() {
+            self.enter_monster_context();
+            let selected_frames = self.card_type_mask & Self::ALL_MONSTER_FRAMES;
+            if !selected_frames.is_empty() && !selected_frames.contains(CardType::PENDULUM) {
+                self.card_type_mask.remove(Self::ALL_MONSTER_FRAMES);
+            }
+            self.card_type_mask
+                .remove(CardType::UNION | CardType::GEMINI | CardType::TOON);
+        }
+    }
+
+    pub fn set_min_atk(&mut self, atk: Option<i32>) {
+        self.min_atk = atk.filter(|&v| v >= 0);
+        if self.min_atk.is_some() {
+            self.enter_monster_context();
+        }
+    }
+
+    pub fn set_max_atk(&mut self, atk: Option<i32>) {
+        self.max_atk = atk.filter(|&v| v >= 0);
+        if self.max_atk.is_some() {
+            self.enter_monster_context();
+        }
+    }
+
+    pub fn set_min_def(&mut self, def: Option<i32>) {
+        self.min_def = def.filter(|&v| v >= 0);
+        if self.min_def.is_some() {
+            self.enter_monster_context();
+            self.card_type_mask.remove(CardType::LINK);
+        }
+    }
+
+    pub fn set_max_def(&mut self, def: Option<i32>) {
+        self.max_def = def.filter(|&v| v >= 0);
+        if self.max_def.is_some() {
+            self.enter_monster_context();
+            self.card_type_mask.remove(CardType::LINK);
         }
     }
 
@@ -214,42 +633,34 @@ impl CardSearchFilter {
     pub fn sanitize_for_category(&mut self, cat: CorpusCategoryFilter) {
         self.category = cat;
         match cat {
-            CorpusCategoryFilter::All => {}
+            CorpusCategoryFilter::All => {
+                self.clear_monster_facets();
+                self.sub_categories.clear();
+            }
             CorpusCategoryFilter::Spell => {
-                self.race_mask = Race::empty();
-                self.attribute_mask = Attribute::empty();
-                self.level_rank_link = None;
-                self.card_type_mask = CardType::empty();
-                self.sub_categories.retain(|c| {
-                    matches!(
-                        c,
-                        CardCategoryFilter::NormalSpell
-                            | CardCategoryFilter::QuickPlaySpell
-                            | CardCategoryFilter::ContinuousSpell
-                            | CardCategoryFilter::EquipSpell
-                            | CardCategoryFilter::FieldSpell
-                            | CardCategoryFilter::RitualSpell
-                    )
-                });
+                self.clear_monster_facets();
+                self.sub_categories
+                    .retain(|&c| Self::is_spell_sub_category(c));
             }
             CorpusCategoryFilter::Trap => {
-                self.race_mask = Race::empty();
-                self.attribute_mask = Attribute::empty();
-                self.level_rank_link = None;
-                self.card_type_mask = CardType::empty();
-                self.sub_categories.retain(|c| {
-                    matches!(
-                        c,
-                        CardCategoryFilter::NormalTrap
-                            | CardCategoryFilter::ContinuousTrap
-                            | CardCategoryFilter::CounterTrap
-                    )
-                });
+                self.clear_monster_facets();
+                self.sub_categories
+                    .retain(|&c| Self::is_trap_sub_category(c));
             }
-            CorpusCategoryFilter::Monster
-            | CorpusCategoryFilter::ExtraDeck
-            | CorpusCategoryFilter::Pendulum => {
+            CorpusCategoryFilter::Monster => {
                 self.sub_categories.clear();
+                self.sanitize_intra_monster_facets();
+            }
+            CorpusCategoryFilter::ExtraDeck => {
+                self.sub_categories.clear();
+                self.card_type_mask
+                    .remove(CardType::NORMAL | CardType::EFFECT | CardType::RITUAL);
+                self.sanitize_intra_monster_facets();
+            }
+            CorpusCategoryFilter::Pendulum => {
+                self.sub_categories.clear();
+                self.card_type_mask.remove(CardType::LINK);
+                self.sanitize_intra_monster_facets();
             }
         }
     }
@@ -324,47 +735,15 @@ impl CardSearchFilter {
             return !checked_any || matched_any;
         }
 
-        let ability_pool =
-            CardType::FLIP | CardType::SPIRIT | CardType::UNION | CardType::GEMINI | CardType::TOON;
-        let non_normal_frames_and_abilities = CardType::RITUAL
-            | CardType::FUSION
-            | CardType::SYNCHRO
-            | CardType::XYZ
-            | CardType::LINK
-            | ability_pool;
-        let effect_is_frame = !self
-            .card_type_mask
-            .intersects(non_normal_frames_and_abilities)
-            || self.card_type_mask.contains(CardType::NORMAL);
-        let frame_pool = CardType::NORMAL
-            | CardType::RITUAL
-            | CardType::FUSION
-            | CardType::SYNCHRO
-            | CardType::XYZ
-            | CardType::LINK
-            | if effect_is_frame {
-                CardType::EFFECT
-            } else {
-                CardType::empty()
-            };
-        let modifier_pool = CardType::PENDULUM
-            | CardType::TUNER
-            | if effect_is_frame {
-                CardType::empty()
-            } else {
-                CardType::EFFECT
-            };
-
-        let selected_frames = self.card_type_mask & frame_pool;
-        let selected_abilities = self.card_type_mask & ability_pool;
-        let selected_modifiers = self.card_type_mask & modifier_pool;
-        let other_flags = self.card_type_mask - (frame_pool | ability_pool | modifier_pool);
+        let selected_frames = self.card_type_mask & Self::ALL_MONSTER_FRAMES;
+        let selected_abilities = self.card_type_mask & Self::ALL_MONSTER_ABILITIES;
+        let other_flags =
+            self.card_type_mask - (Self::ALL_MONSTER_FRAMES | Self::ALL_MONSTER_ABILITIES);
 
         if !ct.is_monster() {
             if !other_flags.is_empty()
                 && selected_frames.is_empty()
                 && selected_abilities.is_empty()
-                && selected_modifiers.is_empty()
             {
                 return ct.contains(other_flags);
             }
@@ -380,9 +759,6 @@ impl CardSearchFilter {
         if !selected_abilities.is_empty() && !ct.intersects(selected_abilities) {
             return false;
         }
-        if !selected_modifiers.is_empty() && !ct.contains(selected_modifiers) {
-            return false;
-        }
         true
     }
 
@@ -394,13 +770,33 @@ impl CardSearchFilter {
         attribute_bits: u32,
         level: u8,
     ) -> bool {
+        self.matches_full(card_type_bits, race_bits, attribute_bits, level, None, 0, 0)
+    }
+
+    #[inline]
+    #[allow(clippy::too_many_arguments)]
+    pub fn matches_full(
+        &self,
+        card_type_bits: u32,
+        race_bits: u64,
+        attribute_bits: u32,
+        level: u8,
+        scale: Option<u8>,
+        atk: i32,
+        def: i32,
+    ) -> bool {
         if !self.category.matches(card_type_bits) {
             return false;
         }
         let ct = CardType::from_bits_truncate(card_type_bits);
         let has_monster_only_stat_facets = !self.race_mask.is_empty()
             || !self.attribute_mask.is_empty()
-            || self.level_rank_link.is_some();
+            || self.level_rank_link.is_some()
+            || self.scale.is_some()
+            || self.min_atk.is_some()
+            || self.max_atk.is_some()
+            || self.min_def.is_some()
+            || self.max_def.is_some();
         let has_type_or_stat_facets =
             !self.card_type_mask.is_empty() || has_monster_only_stat_facets;
         let has_st_sub_facets = !self.sub_categories.is_empty();
@@ -434,6 +830,61 @@ impl CardSearchFilter {
                     }
                 }
             }
+            if ok {
+                if let Some(sc) = self.scale {
+                    if !ct.is_pendulum() || scale != Some(sc) {
+                        ok = false;
+                    }
+                }
+            }
+            if ok && (self.min_atk.is_some() || self.max_atk.is_some()) {
+                if !ct.is_monster() || atk < 0 {
+                    ok = false;
+                } else {
+                    match (self.min_atk, self.max_atk) {
+                        (Some(min_a), Some(max_a)) if max_a >= min_a => {
+                            if atk < min_a || atk > max_a {
+                                ok = false;
+                            }
+                        }
+                        (Some(min_a), _) => {
+                            if atk < min_a {
+                                ok = false;
+                            }
+                        }
+                        (None, Some(max_a)) => {
+                            if atk > max_a {
+                                ok = false;
+                            }
+                        }
+                        (None, None) => {}
+                    }
+                }
+            }
+            if ok && (self.min_def.is_some() || self.max_def.is_some()) {
+                if !ct.is_monster() || ct.contains(CardType::LINK) || def < 0 {
+                    ok = false;
+                } else {
+                    match (self.min_def, self.max_def) {
+                        (Some(min_d), Some(max_d)) if max_d >= min_d => {
+                            if def < min_d || def > max_d {
+                                ok = false;
+                            }
+                        }
+                        (Some(min_d), _) => {
+                            if def < min_d {
+                                ok = false;
+                            }
+                        }
+                        (None, Some(max_d)) => {
+                            if def > max_d {
+                                ok = false;
+                            }
+                        }
+                        (None, None) => {}
+                    }
+                }
+            }
             if ok && !self.card_type_mask.is_empty() {
                 ok = self.matches_card_type_mask(ct);
             }
@@ -444,12 +895,16 @@ impl CardSearchFilter {
             (true, false) => matches_type_and_stat_facets,
             (false, true) => matches_st_sub_facets,
             (true, true) => {
-                if ct.is_monster() {
-                    matches_type_and_stat_facets
-                } else if ct.is_spell() || ct.is_trap() {
-                    matches_st_sub_facets
+                if !self.card_type_mask.is_empty() {
+                    if ct.is_monster() {
+                        matches_type_and_stat_facets
+                    } else if (ct.is_spell() || ct.is_trap()) && !has_monster_only_stat_facets {
+                        matches_st_sub_facets
+                    } else {
+                        false
+                    }
                 } else {
-                    false
+                    matches_type_and_stat_facets && matches_st_sub_facets
                 }
             }
             (false, false) => true,
@@ -460,11 +915,19 @@ impl CardSearchFilter {
         if card.card_type.contains(CardType::TOKEN) {
             return false;
         }
-        if !self.matches_bits(
+        let scale = if card.card_type.is_pendulum() {
+            Some(card.left_scale())
+        } else {
+            None
+        };
+        if !self.matches_full(
             card.card_type.bits(),
             card.race.bits(),
             card.attribute.bits(),
             card.level_or_rank(),
+            scale,
+            card.atk,
+            card.def,
         ) {
             return false;
         }
@@ -4732,5 +5195,161 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn card_search_filter_state_transitions_prevent_invalid_combinations() {
+        let index = CardIndex::builtin_demo_index();
+
+        // 0. Default `All` state keeps category-specific facet rows collapsed
+        let default_filter = CardSearchFilter::default();
+        assert!(!default_filter.shows_monster_facets());
+        assert!(!default_filter.shows_spell_subtypes());
+        assert!(!default_filter.shows_trap_subtypes());
+
+        // 1. Selecting Spells clears Trap subtypes and all Monster-only facets
+        let mut f = CardSearchFilter::default();
+        f.toggle_attribute(Attribute::DARK);
+        f.toggle_race(Race::DRAGON);
+        f.toggle_card_type(CardType::SYNCHRO);
+        f.set_level_rank_link(Some(8));
+        f.set_scale(Some(4));
+        f.set_min_atk(Some(2500));
+        f.set_max_atk(Some(3000));
+        f.set_min_def(Some(2000));
+        f.set_max_def(Some(2500));
+        f.sub_categories.push(CardCategoryFilter::ContinuousTrap);
+        f.sub_categories.push(CardCategoryFilter::QuickPlaySpell);
+        f.sanitize_for_category(CorpusCategoryFilter::Spell);
+        assert_eq!(f.category, CorpusCategoryFilter::Spell);
+        assert!(!f.has_monster_facets());
+        assert!(!f.shows_monster_facets());
+        assert!(f.shows_spell_subtypes());
+        assert!(!f.shows_trap_subtypes());
+        assert_eq!(f.sub_categories, vec![CardCategoryFilter::QuickPlaySpell]);
+
+        // 2. Selecting Traps clears Spell subtypes and all Monster-only facets
+        f.toggle_attribute(Attribute::LIGHT);
+        f.sub_categories.push(CardCategoryFilter::NormalSpell);
+        f.sub_categories.push(CardCategoryFilter::CounterTrap);
+        f.sanitize_for_category(CorpusCategoryFilter::Trap);
+        assert_eq!(f.category, CorpusCategoryFilter::Trap);
+        assert!(!f.has_monster_facets());
+        assert!(!f.shows_monster_facets());
+        assert!(!f.shows_spell_subtypes());
+        assert!(f.shows_trap_subtypes());
+        assert_eq!(f.sub_categories, vec![CardCategoryFilter::CounterTrap]);
+
+        // 3. Selecting a Spell subtype automatically transitions category to Spells and clears Trap/Monster facets
+        let mut f_spell_sub = CardSearchFilter::default();
+        f_spell_sub.toggle_attribute(Attribute::DARK);
+        f_spell_sub.toggle_race(Race::SPELLCASTER);
+        f_spell_sub.set_level_rank_link(Some(7));
+        assert_eq!(f_spell_sub.category, CorpusCategoryFilter::Monster);
+        f_spell_sub.toggle_sub_category(CardCategoryFilter::QuickPlaySpell);
+        assert_eq!(f_spell_sub.category, CorpusCategoryFilter::Spell);
+        assert!(!f_spell_sub.has_monster_facets());
+        assert_eq!(
+            f_spell_sub.sub_categories,
+            vec![CardCategoryFilter::QuickPlaySpell]
+        );
+        let (qp_cnt, _) = index.filter_cards("", &f_spell_sub, 50);
+        assert!(qp_cnt > 0);
+
+        // 4. Selecting a Trap subtype automatically transitions category to Traps and clears Spell/Monster facets
+        f_spell_sub.toggle_sub_category(CardCategoryFilter::ContinuousTrap);
+        assert_eq!(f_spell_sub.category, CorpusCategoryFilter::Trap);
+        assert!(!f_spell_sub.has_monster_facets());
+        assert_eq!(
+            f_spell_sub.sub_categories,
+            vec![CardCategoryFilter::ContinuousTrap]
+        );
+
+        // 5. Selecting any Monster-only facet (Attribute, Race, Frame, Ability, Lv/Rk/Link, Scale, ATK, DEF)
+        // clears Spell/Trap subtypes and transitions category to Monsters
+        for action in 0..8 {
+            let mut m = CardSearchFilter::default();
+            m.toggle_sub_category(CardCategoryFilter::ContinuousTrap);
+            assert_eq!(m.category, CorpusCategoryFilter::Trap);
+            assert!(!m.sub_categories.is_empty());
+
+            match action {
+                0 => m.toggle_attribute(Attribute::DARK),
+                1 => m.set_race(Some(Race::DRAGON)),
+                2 => m.toggle_card_type(CardType::SYNCHRO),
+                3 => m.toggle_card_type(CardType::TUNER),
+                4 => m.set_level_rank_link(Some(4)),
+                5 => m.set_scale(Some(4)),
+                6 => m.set_min_atk(Some(1500)),
+                _ => m.set_min_def(Some(1000)),
+            }
+            assert_eq!(
+                m.category,
+                CorpusCategoryFilter::Monster,
+                "Monster facet action {action} must transition category to Monster"
+            );
+            assert!(
+                m.sub_categories.is_empty(),
+                "Monster facet action {action} must clear Spell/Trap sub_categories"
+            );
+            assert!(m.shows_monster_facets());
+            assert!(!m.shows_spell_subtypes());
+            assert!(!m.shows_trap_subtypes());
+        }
+
+        // 6. Intra-monster rules: ExtraDeck scopes visible frames and strips incompatible frames/abilities;
+        // LINK/XYZ strip all abilities; NORMAL/SYNCHRO only allow TUNER;
+        // LINK hides DEF & Scale and bounds Link Rating to 1..=6
+        let mut ed = CardSearchFilter::default();
+        ed.toggle_card_type(CardType::RITUAL);
+        ed.toggle_card_type(CardType::FUSION);
+        ed.toggle_card_type(CardType::FLIP);
+        ed.sanitize_for_category(CorpusCategoryFilter::ExtraDeck);
+        assert_eq!(ed.card_type_mask, CardType::FUSION);
+        assert_eq!(
+            ed.visible_monster_frame_options(),
+            CardSearchFilter::EXTRA_DECK_FRAME_OPTIONS
+        );
+        assert_eq!(
+            ed.visible_monster_ability_options(),
+            CardSearchFilter::TUNER_ONLY_ABILITY_OPTIONS
+        );
+
+        let mut link_filter = CardSearchFilter::default();
+        link_filter.set_scale(Some(4));
+        link_filter.set_min_def(Some(2000));
+        link_filter.set_ability(Some(CardType::TUNER));
+        link_filter.set_level_rank_link(Some(8));
+        link_filter.set_frame(Some(CardType::LINK));
+        assert_eq!(link_filter.card_type_mask, CardType::LINK);
+        assert!(link_filter.visible_monster_ability_options().is_empty());
+        assert!(!link_filter.shows_scale_input());
+        assert!(!link_filter.shows_def_inputs());
+        assert_eq!(link_filter.scale, None);
+        assert_eq!(link_filter.min_def, None);
+        assert_eq!(link_filter.level_rank_link, None);
+        assert_eq!(link_filter.level_rank_link_bounds(), (1, 6));
+        link_filter.set_level_rank_link(Some(0));
+        assert_eq!(link_filter.level_rank_link, None);
+        link_filter.set_level_rank_link(Some(2));
+        assert_eq!(link_filter.level_rank_link, Some(2));
+
+        // 7. Effect + Fusion in Monster Frame unions both frames
+        let mut effect_or_fusion = CardSearchFilter::default();
+        effect_or_fusion.toggle_card_type(CardType::EFFECT);
+        effect_or_fusion.toggle_card_type(CardType::FUSION);
+        let (ef_cnt, ef_cards) = index.filter_cards("", &effect_or_fusion, 100);
+        assert!(ef_cnt > 10);
+        assert!(ef_cards
+            .iter()
+            .any(|c| c.card_type.contains(CardType::EFFECT)
+                && !c.card_type.contains(CardType::FUSION)));
+
+        // 8. Transient min_atk > max_atk while typing does not yield 0 results
+        let mut typing_atk = CardSearchFilter::default();
+        typing_atk.set_min_atk(Some(2500));
+        typing_atk.set_max_atk(Some(3));
+        let (atk_cnt, _) = index.filter_cards("", &typing_atk, 50);
+        assert!(atk_cnt > 0);
     }
 }

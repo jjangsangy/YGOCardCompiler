@@ -2,6 +2,7 @@ use crate::bridge::{fetch_index_from_browser_cache, sleep_ms};
 use crate::components::card_svg::CardSvgView;
 use crate::components::card_tile::{CardTileVariant, CardTileView};
 use crate::components::duel_board::{format_friendly_step_title, DuelBoardView};
+use crate::components::filter_panel::CardFilterPanelView;
 use crate::components::psct_inspector::{AnnotatedTextSliceView, PsctInspectorView};
 use crate::components::requirement_drawer::RequirementDrawerView;
 use crate::components::{
@@ -511,7 +512,6 @@ pub fn AppShell() -> Element {
     let is_playing = use_signal(|| false);
     let mut explorer_filter = use_signal(CardSearchFilter::default);
     let mut show_explorer_filters = use_signal(|| false);
-    let mut show_more_explorer_facets = use_signal(|| false);
 
     let ctx = use_context_provider(|| AppContext {
         card_index,
@@ -573,14 +573,8 @@ pub fn AppShell() -> Element {
     let q_for_memo = q.clone();
     let idx_for_memo = idx_rc.clone();
     let active_explorer_filter = explorer_filter();
-    let explorer_facet_count = active_explorer_filter.active_facet_count();
+    let explorer_facet_count = active_explorer_filter.total_active_filter_count();
     let has_active_explorer_facets = explorer_facet_count > 0;
-    let explorer_arch_val = active_explorer_filter.archetype.clone().unwrap_or_default();
-    let explorer_level_val = active_explorer_filter
-        .level_rank_link
-        .map(|v| v.to_string())
-        .unwrap_or_default();
-    let selected_explorer_race_bits = active_explorer_filter.race_mask.bits();
 
     let (total_filtered_count, matched_refs) = idx_for_memo.search_cards_by_name_with_filter(
         &q_for_memo,
@@ -743,20 +737,6 @@ pub fn AppShell() -> Element {
                             }
                         }
                         div { class: "overlay-header-controls",
-                            if !q.is_empty() || has_active_explorer_facets {
-                                Link {
-                                    to: Route::Browse {
-                                        q: String::new(),
-                                        page: 0,
-                                    },
-                                    class: "filter-chip mdm-reset-chip",
-                                    id: "clear-search-btn",
-                                    onclick: move |_| {
-                                        explorer_filter.set(CardSearchFilter::default());
-                                    },
-                                    "✕ Reset All Filters"
-                                }
-                            }
                             Link {
                                 to: close_overlay_route,
                                 id: "close-search-overlay-btn",
@@ -807,14 +787,16 @@ pub fn AppShell() -> Element {
                                     "Filters ▾"
                                 }
                             }
-                            if has_active_explorer_facets {
-                                button {
-                                    r#type: "button",
+                            if !q.is_empty() || has_active_explorer_facets {
+                                Link {
+                                    to: Route::Browse {
+                                        q: String::new(),
+                                        page: 0,
+                                    },
                                     id: "explorer-reset-facets-btn",
                                     class: "filter-chip mdm-reset-chip",
                                     onclick: move |_| {
                                         explorer_filter.set(CardSearchFilter::default());
-                                        reset_browse_page();
                                     },
                                     "✕ Reset"
                                 }
@@ -865,256 +847,15 @@ pub fn AppShell() -> Element {
                         }
                     }
 
-                    // Master Duel Meta–Style Multi-Faceted Filter Panel (hidden by default until toggled)
+                    // Unified Single-Click Multi-Faceted Filter Panel
                     if show_explorer_filters() {
-                        div {
-                            id: "explorer-facet-panel",
-                            class: "mdm-facet-panel",
-                            div { class: "mdm-facet-top-row",
-                                div { class: "mdm-facet-group",
-                                    span { class: "preset-label", "Monster / Extra Deck:" }
-                                    for &(flag, label) in &[
-                                        (CardType::NORMAL, "Normal"),
-                                        (CardType::EFFECT, "Effect"),
-                                        (CardType::RITUAL, "Ritual"),
-                                        (CardType::FUSION, "Fusion"),
-                                        (CardType::SYNCHRO, "Synchro"),
-                                        (CardType::XYZ, "Xyz"),
-                                        (CardType::PENDULUM, "Pendulum"),
-                                        (CardType::LINK, "Link"),
-                                        (CardType::TUNER, "Tuner"),
-                                    ] {
-                                        {
-                                            let is_on = active_explorer_filter.card_type_mask.contains(flag);
-                                            let cls = if is_on { "filter-chip active" } else { "filter-chip" };
-                                            rsx! {
-                                                button {
-                                                    key: "exp-ct-{label}",
-                                                    r#type: "button",
-                                                    class: "{cls}",
-                                                    "data-filter-subtype": "{label}",
-                                                    onclick: move |_| {
-                                                        explorer_filter.write().toggle_card_type(flag);
-                                                        reset_browse_page();
-                                                    },
-                                                    "{label}"
-                                                }
-                                            }
-                                        }
-                                    }
-                                }
-
-                                div { class: "mdm-facet-group",
-                                    span { class: "preset-label", "Attribute:" }
-                                    for &(attr, label) in Attribute::ALL_ATTRIBUTES {
-                                        {
-                                            let is_on = active_explorer_filter.attribute_mask.contains(attr);
-                                            let cls = if is_on { "filter-chip active" } else { "filter-chip" };
-                                            rsx! {
-                                                button {
-                                                    key: "exp-attr-{label}",
-                                                    r#type: "button",
-                                                    class: "{cls}",
-                                                    "data-filter-attribute": "{label}",
-                                                    onclick: move |_| {
-                                                        explorer_filter.write().toggle_attribute(attr);
-                                                        reset_browse_page();
-                                                    },
-                                                    "{label}"
-                                                }
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-
-                            div { class: "mdm-facet-controls-row",
-                                div { class: "mdm-facet-select-wrap",
-                                    span { class: "preset-label", "Monster Type:" }
-                                    select {
-                                        id: "explorer-race-select",
-                                        class: "mdm-facet-select",
-                                        "data-filter-race-select": "true",
-                                        value: "{selected_explorer_race_bits}",
-                                        onchange: move |evt| {
-                                            let val = evt.value().parse::<u64>().unwrap_or(0);
-                                            explorer_filter.write().race_mask = Race::from_bits_truncate(val);
-                                            reset_browse_page();
-                                        },
-                                        option { value: "0", "All 26 Monster Types" }
-                                        for &(race, label) in Race::ALL_RACES {
-                                            option {
-                                                key: "exp-race-opt-{label}",
-                                                value: "{race.bits()}",
-                                                selected: selected_explorer_race_bits == race.bits(),
-                                                "{label}"
-                                            }
-                                        }
-                                    }
-                                }
-
-                                div { class: "mdm-facet-select-wrap",
-                                    span { class: "preset-label", "Lv / Rk / Link:" }
-                                    select {
-                                        id: "explorer-level-select",
-                                        class: "mdm-facet-select",
-                                        "data-filter-level-select": "true",
-                                        value: "{explorer_level_val}",
-                                        onchange: move |evt| {
-                                            let lv_opt = evt.value().parse::<u8>().ok();
-                                            explorer_filter.write().level_rank_link = lv_opt;
-                                            reset_browse_page();
-                                        },
-                                        option { value: "", "Any" }
-                                        for lv in 1u8..=13u8 {
-                                            option {
-                                                key: "exp-lv-opt-{lv}",
-                                                value: "{lv}",
-                                                selected: active_explorer_filter.level_rank_link == Some(lv),
-                                                "Lv/Rk/Link {lv}"
-                                            }
-                                        }
-                                    }
-                                    div { class: "mdm-quick-level-pills",
-                                        for lv in [1u8, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12] {
-                                            {
-                                                let is_on = active_explorer_filter.level_rank_link == Some(lv);
-                                                let cls = if is_on { "filter-chip mdm-lv-chip active" } else { "filter-chip mdm-lv-chip" };
-                                                rsx! {
-                                                    button {
-                                                        key: "exp-lv-btn-{lv}",
-                                                        r#type: "button",
-                                                        class: "{cls}",
-                                                        "data-filter-level": "{lv}",
-                                                        onclick: move |_| {
-                                                            let mut f = explorer_filter.write();
-                                                            if f.level_rank_link == Some(lv) {
-                                                                f.level_rank_link = None;
-                                                            } else {
-                                                                f.level_rank_link = Some(lv);
-                                                            }
-                                                            drop(f);
-                                                            reset_browse_page();
-                                                        },
-                                                        "{lv}"
-                                                    }
-                                                }
-                                            }
-                                        }
-                                    }
-                                }
-
-                                div { class: "mdm-facet-select-wrap mdm-archetype-wrap",
-                                    span { class: "preset-label", "Archetype:" }
-                                    input {
-                                        r#type: "search",
-                                        id: "explorer-archetype-input",
-                                        class: "similar-search-input mdm-archetype-input",
-                                        "data-filter-archetype": "true",
-                                        list: "archetype-datalist",
-                                        placeholder: "Archetype (e.g. Xyz Dragon, Rokket)...",
-                                        value: "{explorer_arch_val}",
-                                        oninput: move |evt| {
-                                            let val = evt.value();
-                                            explorer_filter.write().archetype = if val.trim().is_empty() {
-                                                None
-                                            } else {
-                                                Some(val)
-                                            };
-                                            reset_browse_page();
-                                        },
-                                    }
-                                }
-
-                                button {
-                                    r#type: "button",
-                                    id: "explorer-more-facets-btn",
-                                    class: if show_more_explorer_facets() { "filter-chip active" } else { "filter-chip" },
-                                    onclick: move |_| show_more_explorer_facets.set(!show_more_explorer_facets()),
-                                    if show_more_explorer_facets() {
-                                        "Fewer Subtypes ▴"
-                                    } else {
-                                        "Spell/Trap & Ability Subtypes ▾"
-                                    }
-                                }
-                            }
-
-                            if show_more_explorer_facets() {
-                                div { class: "mdm-facet-expanded-box",
-                                    div { class: "mdm-facet-group mdm-race-pills-row",
-                                        span { class: "preset-label", "Monster Types:" }
-                                        for &(race, label) in Race::ALL_RACES {
-                                            {
-                                                let is_on = active_explorer_filter.race_mask.contains(race);
-                                                let cls = if is_on { "filter-chip active" } else { "filter-chip" };
-                                                rsx! {
-                                                    button {
-                                                        key: "exp-race-pill-{label}",
-                                                        r#type: "button",
-                                                        class: "{cls}",
-                                                        "data-filter-race": "{label}",
-                                                        onclick: move |_| {
-                                                            explorer_filter.write().toggle_race(race);
-                                                            reset_browse_page();
-                                                        },
-                                                        "{label}"
-                                                    }
-                                                }
-                                            }
-                                        }
-                                    }
-                                    div { class: "mdm-facet-group",
-                                        span { class: "preset-label", "Monster Abilities:" }
-                                        for &(flag, label) in &[
-                                            (CardType::FLIP, "Flip"),
-                                            (CardType::SPIRIT, "Spirit"),
-                                            (CardType::UNION, "Union"),
-                                            (CardType::GEMINI, "Gemini"),
-                                            (CardType::TOON, "Toon"),
-                                        ] {
-                                            {
-                                                let is_on = active_explorer_filter.card_type_mask.contains(flag);
-                                                let cls = if is_on { "filter-chip active" } else { "filter-chip" };
-                                                rsx! {
-                                                    button {
-                                                        key: "exp-ab-{label}",
-                                                        r#type: "button",
-                                                        class: "{cls}",
-                                                        "data-filter-subtype": "{label}",
-                                                        onclick: move |_| {
-                                                            explorer_filter.write().toggle_card_type(flag);
-                                                            reset_browse_page();
-                                                        },
-                                                        "{label}"
-                                                    }
-                                                }
-                                            }
-                                        }
-                                    }
-                                    div { class: "mdm-facet-group",
-                                        span { class: "preset-label", "Spell / Trap Subtypes:" }
-                                        for &(sub_cat, label) in CardSearchFilter::SPELL_TRAP_SUBTYPE_OPTIONS {
-                                            {
-                                                let is_on = active_explorer_filter.has_sub_category(sub_cat);
-                                                let cls = if is_on { "filter-chip active" } else { "filter-chip" };
-                                                rsx! {
-                                                    button {
-                                                        key: "exp-st-{label}",
-                                                        r#type: "button",
-                                                        class: "{cls}",
-                                                        "data-filter-spelltrap": "{label}",
-                                                        onclick: move |_| {
-                                                            explorer_filter.write().toggle_sub_category(sub_cat);
-                                                            reset_browse_page();
-                                                        },
-                                                        "{label}"
-                                                    }
-                                                }
-                                            }
-                                        }
-                                    }
-                                }
-                            }
+                        CardFilterPanelView {
+                            filter: active_explorer_filter.clone(),
+                            section_idx: None,
+                            on_change: move |next_filter: CardSearchFilter| {
+                                explorer_filter.set(next_filter);
+                                reset_browse_page();
+                            },
                         }
                     }
 
@@ -1125,7 +866,11 @@ pub fn AppShell() -> Element {
                         "aria-label": "Yu-Gi-Oh! Card List",
                         if filtered_cards.is_empty() {
                             div { class: "card-list-empty",
-                                "No cards match \"{q}\"."
+                                if q.trim().is_empty() {
+                                    "No matching cards found for this filter."
+                                } else {
+                                    "No cards match \"{q}\"."
+                                }
                             }
                         } else {
                             for card_item in filtered_cards {

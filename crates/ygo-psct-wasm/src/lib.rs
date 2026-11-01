@@ -2724,16 +2724,16 @@ mod tests {
 
                 let mut xyz_and_qp = CardSearchFilter::default();
                 xyz_and_qp.toggle_card_type(ygo_psct_core::types::CardType::XYZ);
+                assert_eq!(xyz_and_qp.category, CorpusCategoryFilter::Monster);
                 xyz_and_qp
                     .toggle_sub_category(ygo_psct_core::query::CardCategoryFilter::QuickPlaySpell);
+                assert_eq!(xyz_and_qp.category, CorpusCategoryFilter::Spell);
+                assert!(xyz_and_qp.card_type_mask.is_empty());
                 let (xq_count, _) = full_index.filter_cards("", &xyz_and_qp, 2000);
                 assert!(
-                    xq_count > 1000,
-                    "Xyz + Quick-Play Spell in All category should union both, got {xq_count}"
+                    xq_count > 300,
+                    "Selecting Quick-Play Spell after Xyz transitions cleanly to Spells + Quick-Play, got {xq_count}"
                 );
-
-                xyz_and_qp.sanitize_for_category(CorpusCategoryFilter::Spell);
-                assert!(xyz_and_qp.card_type_mask.is_empty());
             }
 
             // Round 6 Defect 3: Self-treatment (`as a Normal Monster`, `treated as a Tuner`),
@@ -3622,6 +3622,103 @@ mod tests {
                 ritual_filter.sanitize_for_category(CorpusCategoryFilter::Spell);
                 assert!(ritual_filter.card_type_mask.is_empty());
                 assert_eq!(ritual_filter.active_facet_count(), 0);
+                assert_eq!(ritual_filter.total_active_filter_count(), 1);
+            }
+
+            // Comprehensive 14k corpus verification for all primary categories, Spell/Trap subtypes,
+            // Monster Frames, Monster Abilities, Scale, and ATK/DEF filters
+            {
+                assert!(
+                    !CardSearchFilter::CATEGORY_OPTIONS
+                        .iter()
+                        .any(|&(c, _)| c == CorpusCategoryFilter::Pendulum),
+                    "CATEGORY_OPTIONS must not duplicate Pendulum alongside MONSTER_FRAME_OPTIONS"
+                );
+                for &(cat, label) in CardSearchFilter::CATEGORY_OPTIONS {
+                    let mut f = CardSearchFilter::default();
+                    f.sanitize_for_category(cat);
+                    let (cnt, _) = full_index.filter_cards("", &f, 50);
+                    assert!(
+                        cnt > 0,
+                        "Category '{}' ({:?}) must match cards in 14k corpus",
+                        label,
+                        cat
+                    );
+                }
+                for &(sub_cat, label) in CardSearchFilter::SPELL_SUBTYPE_OPTIONS
+                    .iter()
+                    .chain(CardSearchFilter::TRAP_SUBTYPE_OPTIONS.iter())
+                {
+                    let mut f = CardSearchFilter::default();
+                    f.toggle_sub_category(sub_cat);
+                    let (cnt, _) = full_index.filter_cards("", &f, 50);
+                    assert!(
+                        cnt > 0,
+                        "Spell/Trap subtype '{}' ({:?}) must match cards in 14k corpus",
+                        label,
+                        sub_cat
+                    );
+                }
+                for &(flag, label) in CardSearchFilter::MONSTER_FRAME_OPTIONS
+                    .iter()
+                    .chain(CardSearchFilter::MONSTER_ABILITY_OPTIONS.iter())
+                {
+                    let mut f = CardSearchFilter::default();
+                    f.toggle_card_type(flag);
+                    let (cnt, _) = full_index.filter_cards("", &f, 50);
+                    assert!(
+                        cnt > 0,
+                        "Monster frame/ability '{}' ({:?}) must match cards in 14k corpus",
+                        label,
+                        flag
+                    );
+                }
+
+                // Pendulum + Link in Monster Frame must union both frames
+                let mut pend_or_link = CardSearchFilter::default();
+                pend_or_link.toggle_card_type(ygo_psct_core::types::CardType::PENDULUM);
+                pend_or_link.toggle_card_type(ygo_psct_core::types::CardType::LINK);
+                let (pl_cnt, pl_cards) = full_index.filter_cards("", &pend_or_link, 1000);
+                assert!(
+                    pl_cnt > 500,
+                    "Pendulum + Link should union both frames, got {pl_cnt}"
+                );
+                assert!(pl_cards.iter().any(|c| c
+                    .card_type
+                    .contains(ygo_psct_core::types::CardType::PENDULUM)));
+                assert!(pl_cards
+                    .iter()
+                    .any(|c| c.card_type.contains(ygo_psct_core::types::CardType::LINK)));
+
+                // Tuner + Toon in Monster Ability must union both abilities
+                let mut tuner_or_toon = CardSearchFilter::default();
+                tuner_or_toon.toggle_card_type(ygo_psct_core::types::CardType::TUNER);
+                tuner_or_toon.toggle_card_type(ygo_psct_core::types::CardType::TOON);
+                let (tt_cnt, tt_cards) = full_index.filter_cards("", &tuner_or_toon, 1000);
+                assert!(
+                    tt_cnt > 500,
+                    "Tuner + Toon should union both abilities, got {tt_cnt}"
+                );
+                assert!(tt_cards
+                    .iter()
+                    .any(|c| c.card_type.contains(ygo_psct_core::types::CardType::TUNER)));
+                assert!(tt_cards
+                    .iter()
+                    .any(|c| c.card_type.contains(ygo_psct_core::types::CardType::TOON)));
+
+                // Counter Trap followed by Attribute::DARK transitions to Monsters + DARK and clears CounterTrap
+                let mut counter_trap_dark = CardSearchFilter::default();
+                counter_trap_dark
+                    .toggle_sub_category(ygo_psct_core::query::CardCategoryFilter::CounterTrap);
+                assert_eq!(counter_trap_dark.category, CorpusCategoryFilter::Trap);
+                counter_trap_dark.toggle_attribute(ygo_psct_core::types::Attribute::DARK);
+                assert_eq!(counter_trap_dark.category, CorpusCategoryFilter::Monster);
+                assert!(counter_trap_dark.sub_categories.is_empty());
+                let (ct_dark_cnt, _) = full_index.filter_cards("", &counter_trap_dark, 100);
+                assert!(
+                    ct_dark_cnt > 1000,
+                    "Selecting DARK attribute after Counter Trap must transition to DARK Monsters and clear Counter Trap"
+                );
             }
         }
     }

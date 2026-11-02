@@ -1,4 +1,6 @@
-use js_sys::{Reflect, Uint8Array};
+#[cfg(target_arch = "wasm32")]
+use js_sys::Float64Array;
+use js_sys::{Function, Reflect, Uint8Array};
 use wasm_bindgen::prelude::*;
 use wasm_bindgen::JsCast;
 use wasm_bindgen_futures::JsFuture;
@@ -10,7 +12,109 @@ extern "C" {
 
     #[wasm_bindgen(js_namespace = ["window", "__YGO_STORAGE__"], js_name = sleepMs, catch)]
     fn sleep_ms_js(ms: u32) -> Result<js_sys::Promise, JsValue>;
+
+    #[wasm_bindgen(js_namespace = ["window", "__YGO_STORAGE__"], js_name = getCachedArtworkUrl, catch)]
+    fn get_cached_artwork_url_js(url: &str) -> Result<JsValue, JsValue>;
+
+    #[wasm_bindgen(js_namespace = ["window", "__YGO_STORAGE__"], js_name = computeHoverPlacement, catch)]
+    fn compute_hover_placement_js(
+        card_id: u32,
+        client_x: f64,
+        client_y: f64,
+    ) -> Result<JsValue, JsValue>;
+
+    #[wasm_bindgen(js_namespace = ["window", "__YGO_STORAGE__"], js_name = registerHoverCallbacks, catch)]
+    fn register_hover_callbacks_js(
+        on_show: &Function,
+        on_dismiss: &Function,
+    ) -> Result<(), JsValue>;
+
+    #[wasm_bindgen(js_namespace = ["window", "__YGO_STORAGE__"], js_name = clearHoverTargetTracking, catch)]
+    fn clear_hover_target_tracking_js() -> Result<(), JsValue>;
 }
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct HoverPlacement {
+    pub left: f64,
+    pub top: f64,
+    pub width: f64,
+    pub height: f64,
+    pub placement: &'static str,
+    pub vertical_align: &'static str,
+}
+
+#[cfg(target_arch = "wasm32")]
+pub fn resolve_cached_artwork_url(url: &str) -> Option<String> {
+    if url.is_empty() {
+        return None;
+    }
+    let val = get_cached_artwork_url_js(url).ok()?;
+    val.as_string()
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub fn resolve_cached_artwork_url(_url: &str) -> Option<String> {
+    None
+}
+
+#[cfg(target_arch = "wasm32")]
+pub fn compute_hover_placement_from_dom(
+    card_id: u32,
+    client_x: f64,
+    client_y: f64,
+) -> Option<HoverPlacement> {
+    let val = compute_hover_placement_js(card_id, client_x, client_y).ok()?;
+    if val.is_null() || val.is_undefined() {
+        return None;
+    }
+    let arr = val.dyn_into::<Float64Array>().ok()?;
+    if arr.length() < 6 {
+        return None;
+    }
+    let mut buf = [0.0f64; 6];
+    arr.copy_to(&mut buf);
+    let placement = if buf[4] >= 0.5 { "left" } else { "right" };
+    let vertical_align = if buf[5] >= 1.5 {
+        "bottom"
+    } else if buf[5] >= 0.5 {
+        "top"
+    } else {
+        "center"
+    };
+    Some(HoverPlacement {
+        left: buf[0],
+        top: buf[1],
+        width: buf[2],
+        height: buf[3],
+        placement,
+        vertical_align,
+    })
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub fn compute_hover_placement_from_dom(
+    _card_id: u32,
+    _client_x: f64,
+    _client_y: f64,
+) -> Option<HoverPlacement> {
+    None
+}
+
+#[cfg(target_arch = "wasm32")]
+pub fn register_hover_callbacks(on_show: &Function, on_dismiss: &Function) {
+    let _ = register_hover_callbacks_js(on_show, on_dismiss);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub fn register_hover_callbacks(_on_show: &Function, _on_dismiss: &Function) {}
+
+#[cfg(target_arch = "wasm32")]
+pub fn clear_hover_target_tracking() {
+    let _ = clear_hover_target_tracking_js();
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub fn clear_hover_target_tracking() {}
 
 #[derive(Debug, Clone)]
 pub struct IndexCachePayload {

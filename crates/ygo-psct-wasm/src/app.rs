@@ -1,4 +1,7 @@
-use crate::bridge::{fetch_index_from_browser_cache, sleep_ms};
+use crate::bridge::{fetch_index_from_browser_cache, register_hover_callbacks, sleep_ms};
+use crate::components::card_hover_preview::{
+    clear_hover_card_signal, show_hover_card_signal, CardHoverPreviewView, HoveredCardState,
+};
 use crate::components::card_svg::CardSvgView;
 use crate::components::card_tile::{CardTileVariant, CardTileView};
 use crate::components::duel_board::DuelBoardView;
@@ -15,6 +18,7 @@ use dioxus::prelude::*;
 use std::fmt;
 use std::rc::Rc;
 use std::str::FromStr;
+use wasm_bindgen::JsCast;
 use ygo_psct_core::compile_card;
 use ygo_psct_core::db::CardIndex;
 pub use ygo_psct_core::query::{
@@ -495,6 +499,7 @@ struct AppContext {
     active_conjunction: Signal<Option<ConjunctionKind>>,
     active_query: Signal<Option<ActiveRequirementQuery>>,
     is_playing: Signal<bool>,
+    hovered_card: Signal<Option<HoveredCardState>>,
 }
 
 /// Root Dioxus application mounting the declarative `Router::<Route>`.
@@ -533,10 +538,12 @@ pub fn AppShell() -> Element {
     let active_conjunction = use_signal(|| None::<ConjunctionKind>);
     let active_query = use_signal(|| None::<ActiveRequirementQuery>);
     let is_playing = use_signal(|| false);
+    let hovered_card = use_signal(|| None::<HoveredCardState>);
     let mut explorer_filter = use_signal(CardSearchFilter::default);
     let mut show_explorer_filters = use_signal(|| false);
     let mut explorer_reset_epoch = use_signal(|| 0usize);
 
+    use_context_provider(|| hovered_card);
     let ctx = use_context_provider(|| AppContext {
         card_index,
         last_corpus_card_id,
@@ -550,6 +557,26 @@ pub fn AppShell() -> Element {
         active_conjunction,
         active_query,
         is_playing,
+        hovered_card,
+    });
+
+    // Register global hover preview show/dismiss bridge callbacks once on mount
+    use_effect(move || {
+        let show_cb = wasm_bindgen::closure::Closure::wrap(Box::new(
+            move |card_id: u32, client_x: f64, client_y: f64| {
+                show_hover_card_signal(hovered_card, card_id, client_x, client_y);
+            },
+        )
+            as Box<dyn FnMut(u32, f64, f64)>);
+        let dismiss_cb = wasm_bindgen::closure::Closure::wrap(Box::new(move || {
+            clear_hover_card_signal(hovered_card);
+        }) as Box<dyn FnMut()>);
+        register_hover_callbacks(
+            show_cb.as_ref().unchecked_ref(),
+            dismiss_cb.as_ref().unchecked_ref(),
+        );
+        show_cb.forget();
+        dismiss_cb.forget();
     });
 
     // Load `cards-index.bin` from IndexedDB / network on mount
@@ -599,6 +626,32 @@ pub fn AppShell() -> Element {
     let active_explorer_filter = explorer_filter();
     let explorer_facet_count = active_explorer_filter.total_active_filter_count();
     let has_active_explorer_facets = explorer_facet_count > 0;
+
+    // Immediately dismiss any active hover preview when route, modal, page, tab, or filter state changes
+    let mut last_hover_route_state = use_signal(|| {
+        (
+            overlay_is_open,
+            requested_page,
+            current_card_id,
+            current_tab,
+            q.clone(),
+            explorer_facet_count,
+            show_explorer_filters(),
+        )
+    });
+    let cur_hover_route_state = (
+        overlay_is_open,
+        requested_page,
+        current_card_id,
+        current_tab,
+        q.clone(),
+        explorer_facet_count,
+        show_explorer_filters(),
+    );
+    if *last_hover_route_state.peek() != cur_hover_route_state {
+        last_hover_route_state.set(cur_hover_route_state);
+        clear_hover_card_signal(hovered_card);
+    }
 
     let (total_filtered_count, matched_refs) = if overlay_is_open {
         idx_for_memo.filter_cards(
@@ -920,6 +973,11 @@ pub fn AppShell() -> Element {
             }
 
             Outlet::<Route> {}
+
+            CardHoverPreviewView {
+                card_index,
+                hovered_card,
+            }
         }
     }
 }
@@ -1313,7 +1371,8 @@ fn WorkspaceRouteContent(
                             "All {idx_rc.cards().len()} Cards ↗"
                         }
                     }
-                    div { class: "quick-dock-grid",
+                    div {
+                        class: "quick-dock-grid",
                         for dock_card in quick_dock_cards {
                             {
                                 let dcid = dock_card.id;
@@ -1332,6 +1391,7 @@ fn WorkspaceRouteContent(
                                     format!("quick-dock-tile frame-border-{d_frame}")
                                 };
                                 let q_for_dock = q.clone();
+                                let hover_sig = ctx.hovered_card;
                                 rsx! {
                                     Link {
                                         key: "dock-{dcid}",
@@ -1343,10 +1403,16 @@ fn WorkspaceRouteContent(
                                         class: "{d_cls}",
                                         "data-dock-card-id": "{dcid}",
                                         "data-card-id": "{dcid}",
-                                        title: "{dock_card.name}",
+                                        onclick: move |_| {
+                                            clear_hover_card_signal(hover_sig);
+                                        },
                                         div {
                                             class: "quick-dock-art-wrap",
                                             "data-card-id": "{dcid}",
+                                            onmouseenter: move |evt| {
+                                                let coords = evt.client_coordinates();
+                                                show_hover_card_signal(hover_sig, dcid, coords.x, coords.y);
+                                            },
                                             img {
                                                 class: "quick-dock-thumb",
                                                 src: "{d_placeholder}",
@@ -1359,7 +1425,14 @@ fn WorkspaceRouteContent(
                                                 height: "56",
                                             }
                                         }
-                                        span { class: "quick-dock-name", "{dock_card.name}" }
+                                        span {
+                                            class: "quick-dock-name",
+                                            onmouseenter: move |evt| {
+                                                let coords = evt.client_coordinates();
+                                                show_hover_card_signal(hover_sig, dcid, coords.x, coords.y);
+                                            },
+                                            "{dock_card.name}"
+                                        }
                                     }
                                 }
                             }

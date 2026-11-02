@@ -244,6 +244,13 @@ export class YgoProDeckRateLimiter {
     return this.memoryCache.has(url) || this.completedUrls.has(url);
   }
 
+  public getCachedUrl(url: string): string | null {
+    if (!url || !this.isCached(url)) {
+      return null;
+    }
+    return this.memoryCache.get(url) ?? url;
+  }
+
   public markCached(url: string, resolvedUrl = url): void {
     if (!url) return;
     this.sessionMarkedUrls.add(url);
@@ -319,7 +326,7 @@ export class YgoProDeckRateLimiter {
     ) {
       wrappers = {
         wrap: el.closest(
-          ".mdm-tile-art-wrap, .quick-dock-art-wrap, .svg-card-container",
+          ".mdm-tile-art-wrap, .quick-dock-art-wrap, .svg-card-container, .card-hover-svg-container",
         ),
         svg: el.closest(".ygo-svg-card"),
       };
@@ -425,11 +432,10 @@ export class YgoProDeckRateLimiter {
         onSettled?.(false);
         return;
       }
-    } else if (
-      el.getAttribute("href") === resolvedUrl &&
-      el.getAttribute("data-loaded-artwork-url") === originalUrl &&
-      this.isCached(originalUrl)
-    ) {
+    } else if (this.isCached(originalUrl)) {
+      if (el.getAttribute("href") !== resolvedUrl) {
+        el.setAttribute("href", resolvedUrl);
+      }
       markLoaded();
       onSettled?.(true);
       return;

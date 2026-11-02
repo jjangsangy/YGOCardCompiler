@@ -1,3 +1,4 @@
+use crate::bridge::resolve_cached_artwork_url;
 use crate::components::psct_inspector::{index_blocks_with_offset, PsctBlocksView};
 use crate::components::{resolve_card_placeholder_url, ActiveRequirementQuery};
 use dioxus::prelude::*;
@@ -8,7 +9,7 @@ use ygo_psct_core::visualizer::VisualStep;
 /// Computes `(font_size_px, line_height)` so short and medium PSCT/flavor blocks fit cleanly
 /// inside `box_w × box_h` without clipping, while dense multi-effect cards clamp to a readable
 /// floor (`min_px`) and scroll vertically via `.ygo-lore-box` (`overflow-y: auto`).
-fn fit_lore_box_typography(
+pub(crate) fn fit_lore_box_typography(
     blocks: &[Block],
     raw_text: &str,
     box_w: f32,
@@ -20,6 +21,9 @@ fn fit_lore_box_typography(
     let usable_h = (box_h - 8.0).max(40.0);
     let mut px = initial_px.max(min_px);
 
+    let is_hover_fit = min_px < 24.0;
+    let glyph_factor = if is_hover_fit { 0.53 } else { 0.45 };
+
     loop {
         let lh = if px >= 31.0 {
             1.26
@@ -27,13 +31,25 @@ fn fit_lore_box_typography(
             1.24
         } else if px >= 26.0 {
             1.22
-        } else {
+        } else if px >= 25.0 {
             1.20
+        } else if px >= 21.0 {
+            1.15
+        } else if px >= 17.5 {
+            1.12
+        } else if px >= 15.0 {
+            1.09
+        } else {
+            1.06
         };
         // Proportional book-serif glyph advance (`MatrixBook` / `ITCStoneSerifMediumItalic`)
-        let chars_per_line = (usable_w / (px * 0.45)).floor().max(20.0);
+        let chars_per_line = (usable_w / (px * glyph_factor)).floor().max(20.0);
+        let bullet_chars_per_line = ((usable_w - 22.0).max(100.0) / (px * glyph_factor))
+            .floor()
+            .max(18.0);
         let mut total_lines = 0.0f32;
         let mut total_margins = 0.0f32;
+        let (mat_margin, blk_margin) = if is_hover_fit { (3.0, 2.5) } else { (3.5, 2.0) };
 
         for block in blocks {
             match block {
@@ -44,7 +60,28 @@ fn fit_lore_box_typography(
                         let c = line.trim().chars().count().max(1) as f32;
                         total_lines += (c / chars_per_line).ceil().max(1.0);
                     }
-                    total_margins += 3.5;
+                    total_margins += mat_margin;
+                }
+                Block::NumberedEffect {
+                    sentences, bullets, ..
+                } if is_hover_fit && !bullets.is_empty() => {
+                    if !sentences.is_empty() {
+                        let mut lead_chars = 3usize;
+                        for sent in sentences {
+                            lead_chars += sent.span.slice(raw_text).trim().chars().count() + 1;
+                        }
+                        total_lines += (lead_chars as f32 / chars_per_line).ceil().max(1.0);
+                    }
+                    total_margins += 2.0;
+                    for bullet in bullets {
+                        let b_text = bullet.span.slice(raw_text).trim();
+                        for line in b_text.lines() {
+                            let c = line.trim().chars().count().max(1) as f32 + 3.0;
+                            total_lines += (c / bullet_chars_per_line).ceil().max(1.0);
+                        }
+                        total_margins += 1.8;
+                    }
+                    total_margins += blk_margin;
                 }
                 _ => {
                     let text = block.span().slice(raw_text).trim();
@@ -52,7 +89,7 @@ fn fit_lore_box_typography(
                         let c = line.trim().chars().count().max(1) as f32;
                         total_lines += (c / chars_per_line).ceil().max(1.0);
                     }
-                    total_margins += 2.0;
+                    total_margins += blk_margin;
                 }
             }
         }
@@ -77,18 +114,20 @@ pub fn CardSvgView(
     active_query: Signal<Option<ActiveRequirementQuery>>,
     is_playing: Signal<bool>,
     on_toggle_link_marker: EventHandler<LinkMarkers>,
+    #[props(default = "")] svg_id_prefix: &'static str,
+    #[props(default = false)] is_hover_preview: bool,
 ) -> Element {
     let layout = compute_card_svg_layout(&card);
     let style = layout.frame;
     let art = layout.artwork;
     let lb = layout.lore_box;
 
-    let clip_id = format!("art-clip-{}", card.id);
-    let clip_url = format!("url(#art-clip-{})", card.id);
-    let title_clip_id = format!("title-clip-{}", card.id);
-    let title_clip_url = format!("url(#title-clip-{})", card.id);
-    let shimmer_grad_id = format!("art-shimmer-grad-{}", card.id);
-    let shimmer_grad_url = format!("url(#art-shimmer-grad-{})", card.id);
+    let clip_id = format!("{svg_id_prefix}art-clip-{}", card.id);
+    let clip_url = format!("url(#{svg_id_prefix}art-clip-{})", card.id);
+    let title_clip_id = format!("{svg_id_prefix}title-clip-{}", card.id);
+    let title_clip_url = format!("url(#{svg_id_prefix}title-clip-{})", card.id);
+    let shimmer_grad_id = format!("{svg_id_prefix}art-shimmer-grad-{}", card.id);
+    let shimmer_grad_url = format!("url(#{svg_id_prefix}art-shimmer-grad-{})", card.id);
 
     let mut step_cursor = 0usize;
     let pend_indexed = index_blocks_with_offset(&document.pendulum_blocks, &mut step_cursor);
@@ -100,6 +139,16 @@ pub fn CardSvgView(
     let resolved_art_url = art_url.filter(|_| card.id > 0 && card.id != 99999999);
     let data_art_url = resolved_art_url.as_deref().unwrap_or("");
     let placeholder_url = resolve_card_placeholder_url(card.id, card.card_type.bits());
+    let cached_art_url = resolve_cached_artwork_url(data_art_url);
+    let (initial_art_href, loaded_art_url, loaded_card_id, initial_art_state) =
+        if let Some(cached) = cached_art_url {
+            (cached, data_art_url, format!("{}", card.id), "loaded")
+        } else if data_art_url.is_empty() {
+            (placeholder_url.clone(), "", String::new(), "placeholder")
+        } else {
+            (placeholder_url.clone(), "", String::new(), "loading")
+        };
+
     let art_loading_cx = art.x + art.width / 2;
     let art_loading_cy = if style.is_pendulum {
         art.y + 262
@@ -135,37 +184,46 @@ pub fn CardSvgView(
     };
     // Screen-readable multi-block typography inside the 689px SVG lore box viewport:
     // short/medium texts fit at 28px–32.5px (~12.7px–14.8px on screen), while dense effects
-    // clamp at a 26.5px floor (~12.1px on screen) and scroll smoothly via `overflow-y: auto`.
+    // clamp at a 26.5px floor (~12.1px on screen) on the hero stage and scroll smoothly via `overflow-y: auto`.
+    // In floating hover preview mode (`is_hover_preview`), the floor lowers to 16.5px so dense effects fit
+    // completely inside the non-scrolling card preview without clipping.
     let initial_lore_px = if style.is_normal_monster {
         lb.font_size_px.clamp(28.0, 32.5)
     } else {
         lb.font_size_px.clamp(26.5, 32.0)
     };
+    let lore_min_px = if is_hover_preview { 12.5 } else { 26.5 };
     let (formatted_px, formatted_lh) = fit_lore_box_typography(
         &document.monster_blocks,
         &document.raw_text,
         689.0,
         lore_fo_h as f32,
         initial_lore_px,
-        26.5,
+        lore_min_px,
     );
     let lore_inline_style = format!(
         "font-size: {:.1}px; line-height: {:.2};",
         formatted_px, formatted_lh
     );
+    let pend_min_px = if is_hover_preview { 12.5 } else { 24.5 };
     let (pend_px, pend_lh) = fit_lore_box_typography(
         &document.pendulum_blocks,
         &document.raw_text,
         561.0,
         114.0,
         26.5,
-        24.5,
+        pend_min_px,
     );
     let pend_inline_style = format!("font-size: {:.1}px; line-height: {:.2};", pend_px, pend_lh);
     let art_preserve_aspect_ratio = if style.is_pendulum {
         "xMidYMin slice"
     } else {
         "xMidYMid slice"
+    };
+    let svg_cls = if is_hover_preview {
+        "ygo-svg-card ygo-hover-svg-card"
+    } else {
+        "ygo-svg-card"
     };
 
     rsx! {
@@ -174,12 +232,13 @@ pub fn CardSvgView(
             view_box: "0 0 813 1185",
             width: "100%",
             height: "100%",
-            class: "ygo-svg-card",
+            class: "{svg_cls}",
             "data-card-id": "{card.id}",
             "data-passcode": "{layout.passcode_str}",
             "data-frame-generator": "yugilife-series-10",
             "data-frame-variant": "{style.frame_variant}",
             "data-yugilife-preset": "{style.yugilife_frame_preset}",
+            "data-artwork-state": "{initial_art_state}",
 
             defs {
                 clipPath {
@@ -215,36 +274,38 @@ pub fn CardSvgView(
                         height: "86",
                     }
                 }
-                linearGradient {
-                    id: "{shimmer_grad_id}",
-                    x1: "0%",
-                    y1: "0%",
-                    x2: "100%",
-                    y2: "22%",
-                    stop {
-                        offset: "0%",
-                        "stop-color": "#0F172A",
-                        "stop-opacity": "0.0",
-                    }
-                    stop {
-                        offset: "36%",
-                        "stop-color": "#94A3B8",
-                        "stop-opacity": "0.16",
-                    }
-                    stop {
-                        offset: "50%",
-                        "stop-color": "#F8FAFC",
-                        "stop-opacity": "0.38",
-                    }
-                    stop {
-                        offset: "64%",
-                        "stop-color": "#94A3B8",
-                        "stop-opacity": "0.16",
-                    }
-                    stop {
-                        offset: "100%",
-                        "stop-color": "#0F172A",
-                        "stop-opacity": "0.0",
+                if !is_hover_preview {
+                    linearGradient {
+                        id: "{shimmer_grad_id}",
+                        x1: "0%",
+                        y1: "0%",
+                        x2: "100%",
+                        y2: "22%",
+                        stop {
+                            offset: "0%",
+                            "stop-color": "#0F172A",
+                            "stop-opacity": "0.0",
+                        }
+                        stop {
+                            offset: "36%",
+                            "stop-color": "#94A3B8",
+                            "stop-opacity": "0.16",
+                        }
+                        stop {
+                            offset: "50%",
+                            "stop-color": "#F8FAFC",
+                            "stop-opacity": "0.38",
+                        }
+                        stop {
+                            offset: "64%",
+                            "stop-color": "#94A3B8",
+                            "stop-opacity": "0.16",
+                        }
+                        stop {
+                            offset: "100%",
+                            "stop-color": "#0F172A",
+                            "stop-opacity": "0.0",
+                        }
                     }
                 }
             }
@@ -356,10 +417,13 @@ pub fn CardSvgView(
             // 5. Cropped Card Artwork from images.ygoprodeck.com inside 3D Metallic Bevel Frame
             image {
                 class: "ygo-card-artwork-image",
-                href: "{placeholder_url}",
+                href: "{initial_art_href}",
                 "data-artwork-url": "{data_art_url}",
                 "data-fallback-src": "{placeholder_url}",
                 "data-card-id": "{card.id}",
+                "data-loaded-artwork-url": "{loaded_art_url}",
+                "data-loaded-card-id": "{loaded_card_id}",
+                "data-artwork-state": "{initial_art_state}",
                 "data-priority": "hero",
                 x: "{art.x}",
                 y: "{art.y}",
@@ -369,49 +433,51 @@ pub fn CardSvgView(
                 "preserveAspectRatio": "{art_preserve_aspect_ratio}",
                 "clip-path": "{clip_url}",
             }
-            g {
-                class: "ygo-card-artwork-loading-overlay",
-                "clip-path": "{clip_url}",
-                "pointer-events": "none",
-                "aria-hidden": "true",
-                rect {
-                    class: "ygo-art-skeleton-backdrop",
-                    x: "{art.x}",
-                    y: "{art.y}",
-                    width: "{art.width}",
-                    height: "{art.height}",
-                    fill: "#090D16",
-                    "fill-opacity": "0.32",
-                }
-                rect {
-                    class: "ygo-art-skeleton-shimmer",
-                    x: "{art.x}",
-                    y: "{art.y}",
-                    width: "{art.width}",
-                    height: "{art.height}",
-                    fill: "{shimmer_grad_url}",
-                }
-                circle {
-                    class: "ygo-art-skeleton-pulse-ring",
-                    cx: "{art_loading_cx}",
-                    cy: "{art_loading_cy}",
-                    r: "68",
-                    fill: "none",
-                    stroke: "#93C5FD",
-                    "stroke-opacity": "0.58",
-                    "stroke-width": "5",
-                    "stroke-dasharray": "96 48",
-                }
-                circle {
-                    class: "ygo-art-skeleton-pulse-core",
-                    cx: "{art_loading_cx}",
-                    cy: "{art_loading_cy}",
-                    r: "42",
-                    fill: "none",
-                    stroke: "#FDE68A",
-                    "stroke-opacity": "0.48",
-                    "stroke-width": "3",
-                    "stroke-dasharray": "44 28",
+            if !is_hover_preview {
+                g {
+                    class: "ygo-card-artwork-loading-overlay",
+                    "clip-path": "{clip_url}",
+                    "pointer-events": "none",
+                    "aria-hidden": "true",
+                    rect {
+                        class: "ygo-art-skeleton-backdrop",
+                        x: "{art.x}",
+                        y: "{art.y}",
+                        width: "{art.width}",
+                        height: "{art.height}",
+                        fill: "#090D16",
+                        "fill-opacity": "0.32",
+                    }
+                    rect {
+                        class: "ygo-art-skeleton-shimmer",
+                        x: "{art.x}",
+                        y: "{art.y}",
+                        width: "{art.width}",
+                        height: "{art.height}",
+                        fill: "{shimmer_grad_url}",
+                    }
+                    circle {
+                        class: "ygo-art-skeleton-pulse-ring",
+                        cx: "{art_loading_cx}",
+                        cy: "{art_loading_cy}",
+                        r: "68",
+                        fill: "none",
+                        stroke: "#93C5FD",
+                        "stroke-opacity": "0.58",
+                        "stroke-width": "5",
+                        "stroke-dasharray": "96 48",
+                    }
+                    circle {
+                        class: "ygo-art-skeleton-pulse-core",
+                        cx: "{art_loading_cx}",
+                        cy: "{art_loading_cy}",
+                        r: "42",
+                        fill: "none",
+                        stroke: "#FDE68A",
+                        "stroke-opacity": "0.48",
+                        "stroke-width": "3",
+                        "stroke-dasharray": "44 28",
+                    }
                 }
             }
             if style.is_pendulum {
@@ -734,5 +800,20 @@ mod tests {
         assert_ne!(p1, p2);
         assert!(p1.contains("data-card-id='1000'"));
         assert!(p2.contains("data-card-id='1360'"));
+
+        // Hover preview mode (`min_px = 12.5`) scales dense effects down so they fit without scrollbars
+        let index = CardIndex::builtin_demo_index();
+        let dragoon = index.get_card(37818794).expect("Red-Eyes Dark Dragoon");
+        let dragoon_doc = compile_card(dragoon, Some(&index));
+        let (hover_px, hover_lh) = fit_lore_box_typography(
+            &dragoon_doc.monster_blocks,
+            &dragoon_doc.raw_text,
+            689.0,
+            150.0,
+            26.5,
+            12.5,
+        );
+        assert!((12.5..26.5).contains(&hover_px));
+        assert!((1.06..=1.22).contains(&hover_lh));
     }
 }

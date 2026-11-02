@@ -1,4 +1,5 @@
 use crate::app::{Route, WorkspaceTab};
+use crate::components::card_hover_preview::{clear_hover_card_signal, HoveredCardState};
 use crate::components::card_tile::{CardTileVariant, CardTileView};
 use crate::components::filter_panel::{CardFilterPanelView, PoolCapabilities};
 use crate::components::ActiveRequirementQuery;
@@ -442,12 +443,16 @@ pub fn RequirementDrawerView(
     let mut last_card_id = use_signal(|| current_card_id);
     let mut last_active_label = use_signal(|| None::<String>);
 
+    let hovered_card = try_use_context::<Signal<Option<HoveredCardState>>>();
     let active_req = active_query();
     let active_label = active_req.as_ref().map(|r| r.label.clone());
 
     if last_card_id() != current_card_id || last_active_label() != active_label {
         last_card_id.set(current_card_id);
         last_active_label.set(active_label);
+        if let Some(sig) = hovered_card {
+            clear_hover_card_signal(sig);
+        }
         section_pages.set(HashMap::new());
         section_searches.set(HashMap::new());
         section_filters.set(HashMap::new());
@@ -699,7 +704,8 @@ pub fn RequirementDrawerView(
                                         }
                                     }
 
-                                    div { class: "requirement-pills",
+                                    div {
+                                        class: "requirement-pills",
                                         if visible_cards.is_empty() {
                                             span { class: "req-empty-note", "No matching cards found for this filter." }
                                         } else {

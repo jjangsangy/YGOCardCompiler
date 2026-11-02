@@ -1,3 +1,6 @@
+use crate::components::card_hover_preview::{
+    clear_hover_card_signal, show_hover_card_signal, HoveredCardState,
+};
 use crate::components::{
     describe_frame_tag_and_slug, format_card_subtitle, resolve_card_art_url_from_ptr,
     resolve_card_placeholder_url, resolve_ui_orb_asset_url, resolve_ui_property_badge,
@@ -76,12 +79,17 @@ pub fn CardTileView(
         ),
     };
 
+    let hovered_card = try_use_context::<Signal<Option<HoveredCardState>>>();
+
     rsx! {
         Link {
             to,
             class: "{btn_cls}",
             "data-card-id": "{cid}",
             onclick: move |_| {
+                if let Some(sig) = hovered_card {
+                    clear_hover_card_signal(sig);
+                }
                 if let Some(handler) = &on_select {
                     handler.call(cid);
                 }
@@ -89,6 +97,12 @@ pub fn CardTileView(
             div {
                 class: "{art_wrap_cls}",
                 "data-card-id": "{cid}",
+                onmouseenter: move |evt| {
+                    if let Some(sig) = hovered_card {
+                        let coords = evt.client_coordinates();
+                        show_hover_card_signal(sig, cid, coords.x, coords.y);
+                    }
+                },
                 img {
                     class: "{thumb_cls}",
                     src: "{placeholder_url}",
@@ -102,7 +116,14 @@ pub fn CardTileView(
                 }
                 span { class: "{tag_cls}", "{frame_tag}" }
             }
-            div { class: "{meta_cls}",
+            div {
+                class: "{meta_cls}",
+                onmouseenter: move |evt| {
+                    if let Some(sig) = hovered_card {
+                        let coords = evt.client_coordinates();
+                        show_hover_card_signal(sig, cid, coords.x, coords.y);
+                    }
+                },
                 span { class: "{name_cls}", "{card.name}" }
                 span { class: "{sub_cls}",
                     img {

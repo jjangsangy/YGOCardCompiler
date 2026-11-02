@@ -1,3 +1,6 @@
+use crate::components::card_hover_preview::{
+    clear_hover_card_signal, show_hover_card_signal, HoveredCardState,
+};
 use crate::components::{resolve_highlighted_step_range, ActiveRequirementQuery};
 use dioxus::prelude::*;
 use std::rc::Rc;
@@ -1053,6 +1056,7 @@ pub fn PsctLeavesView(
     #[props(default)] card_id: u32,
     #[props(default)] card_name: String,
 ) -> Element {
+    let hovered_card = try_use_context::<Signal<Option<HoveredCardState>>>();
     rsx! {
         for (leaf_idx , leaf) in leaves.into_iter().enumerate() {
             {
@@ -1095,9 +1099,19 @@ pub fn PsctLeavesView(
                                 "data-entity-type": "card",
                                 "data-card-id": "{id}",
                                 "data-card-name": "{name}",
-                                title: "Click to view \"{name}\" in Related Cards",
+                                onmouseenter: move |evt| {
+                                    if id > 0 {
+                                        if let Some(sig) = hovered_card {
+                                            let coords = evt.client_coordinates();
+                                            show_hover_card_signal(sig, id, coords.x, coords.y);
+                                        }
+                                    }
+                                },
                                 onclick: move |evt| {
                                     evt.stop_propagation();
+                                    if let Some(sig) = hovered_card {
+                                        clear_hover_card_signal(sig);
+                                    }
                                     if let Some(q) = active_query_for_entity(&entity_for_click) {
                                         active_query.set(Some(q));
                                     }

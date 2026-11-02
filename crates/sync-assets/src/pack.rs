@@ -3,10 +3,18 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
-use ygo_psct_core::types::{ArtPointer, Attribute, CardData, CardType};
+use std::process::Command;
+use std::time::SystemTime;
+use ygo_psct_core::db::{decode_popularity_sidecar, encode_popularity_sidecar};
+use ygo_psct_core::types::{
+    min_nonzero_release_days, ArtPointer, Attribute, CardData, CardType, PRERELEASE_DATE_DAYS,
+};
 
 /// Maximum size of a single `art-{n}.pack` file (64 MB) to stay safely under GitHub Pages' 100 MB limit.
 pub const MAX_PACK_CHUNK_BYTES: u32 = 64 * 1024 * 1024;
+
+/// 24-hour TTL in seconds for local Master Duel Meta cache files in `data/`.
+pub const MDM_CACHE_TTL_SECS: u64 = 86_400;
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct AssetManifest {
@@ -20,6 +28,9 @@ pub struct AssetManifest {
     pub art_pointers: BTreeMap<u32, ArtPointer>,
     /// Maps normalized lowercase card name -> `(old_prerelease_id, ArtPointer)` for 9-digit -> 8-digit migration.
     pub prerelease_name_art: BTreeMap<String, (u32, ArtPointer)>,
+    /// Maps `card_id` -> earliest official release date as `u16` days since `1999-01-01`.
+    #[serde(default)]
+    pub release_dates: BTreeMap<u32, u16>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -75,6 +86,7 @@ pub fn diff_and_migrate_cards(
                         card.art = Some(old_art);
                         manifest.art_pointers.remove(&old_pre_id);
                         manifest.content_hashes.remove(&old_pre_id);
+                        manifest.release_dates.remove(&old_pre_id);
                         manifest.art_pointers.insert(card.id, old_art);
                         migrated_prerelease.push((old_pre_id, card.id, card.name.clone()));
                     }
@@ -323,4 +335,233 @@ fn append_webp_blob_to_pack(
         offset,
         length: blob_len,
     })
+}
+
+#[derive(Debug, Deserialize)]
+struct MdmReleaseRow {
+    #[serde(rename = "konamiID")]
+    konami_id: Option<serde_json::Value>,
+    release: Option<String>,
+    #[serde(rename = "tcgRelease")]
+    tcg_release: Option<String>,
+    #[serde(rename = "ocgRelease")]
+    ocg_release: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct MdmPopRow {
+    #[serde(rename = "konamiID")]
+    konami_id: Option<serde_json::Value>,
+    #[serde(rename = "popRank")]
+    pop_rank: Option<u32>,
+}
+
+fn parse_konami_id(val: &serde_json::Value) -> Option<u32> {
+    match val {
+        serde_json::Value::String(s) => s.trim().parse::<u32>().ok().filter(|&id| id > 0),
+        serde_json::Value::Number(n) => n
+            .as_u64()
+            .and_then(|v| u32::try_from(v).ok())
+            .filter(|&id| id > 0),
+        _ => None,
+    }
+}
+
+fn is_cache_file_fresh(path: &Path, ttl_secs: u64) -> bool {
+    let Ok(meta) = fs::metadata(path) else {
+        return false;
+    };
+    if meta.len() < 16 {
+        return false;
+    }
+    let Ok(modified) = meta.modified() else {
+        return true;
+    };
+    let Ok(elapsed) = SystemTime::now().duration_since(modified) else {
+        return true;
+    };
+    elapsed.as_secs() < ttl_secs
+}
+
+fn fetch_url_via_curl(url: &str) -> Option<Vec<u8>> {
+    let output = Command::new("curl")
+        .args(["-fsSL", "-g", "--max-time", "20", url])
+        .output()
+        .ok()?;
+    if output.status.success() && !output.stdout.is_empty() {
+        Some(output.stdout)
+    } else {
+        None
+    }
+}
+
+fn merge_mdm_release_rows(rows: &[MdmReleaseRow], out: &mut BTreeMap<u32, u16>) {
+    for row in rows {
+        let Some(id) = row.konami_id.as_ref().and_then(parse_konami_id) else {
+            continue;
+        };
+        if let Some(days) = min_nonzero_release_days(
+            row.tcg_release.as_deref(),
+            row.ocg_release.as_deref(),
+            row.release.as_deref(),
+        ) {
+            out.entry(id)
+                .and_modify(|cur| {
+                    if *cur == 0 || days < *cur {
+                        *cur = days;
+                    }
+                })
+                .or_insert(days);
+        }
+    }
+}
+
+/// Seeds `manifest.release_dates` (one-time 5-page projected MDM query cached locally in
+/// `data/mdm-release-cache.json`), fetches incremental release dates for `diff.added_ids` via
+/// `konamiID[%24in]=...`, and populates `card.release_date` on `cards`.
+pub fn sync_release_dates(
+    cards: &mut [CardData],
+    manifest: &mut AssetManifest,
+    diff: &SyncDiffReport,
+    cache_path: &Path,
+    allow_network: bool,
+) {
+    if manifest.release_dates.is_empty() && cache_path.exists() {
+        if let Ok(raw) = fs::read_to_string(cache_path) {
+            if let Ok(cached_map) = serde_json::from_str::<BTreeMap<u32, u16>>(&raw) {
+                manifest.release_dates = cached_map;
+            } else if let Ok(rows) = serde_json::from_str::<Vec<MdmReleaseRow>>(&raw) {
+                merge_mdm_release_rows(&rows, &mut manifest.release_dates);
+            }
+        }
+    }
+
+    if manifest.release_dates.is_empty() && allow_network {
+        for page in 1..=6 {
+            let url = format!(
+                "https://www.masterduelmeta.com/api/v1/cards?limit=3000&page={page}&fields=konamiID,release,tcgRelease,ocgRelease"
+            );
+            let Some(bytes) = fetch_url_via_curl(&url) else {
+                break;
+            };
+            let Ok(rows) = serde_json::from_slice::<Vec<MdmReleaseRow>>(&bytes) else {
+                break;
+            };
+            if rows.is_empty() {
+                break;
+            }
+            merge_mdm_release_rows(&rows, &mut manifest.release_dates);
+            if rows.len() < 3000 {
+                break;
+            }
+        }
+        if !manifest.release_dates.is_empty() {
+            if let Some(parent) = cache_path.parent() {
+                let _ = fs::create_dir_all(parent);
+            }
+            if let Ok(serialized) = serde_json::to_string(&manifest.release_dates) {
+                let _ = fs::write(cache_path, serialized);
+            }
+        }
+    } else if !diff.added_ids.is_empty() && allow_network {
+        let missing_ids: Vec<u32> = diff
+            .added_ids
+            .iter()
+            .copied()
+            .filter(|&id| id > 0 && id <= 99_999_999 && !manifest.release_dates.contains_key(&id))
+            .collect();
+        for chunk in missing_ids.chunks(100) {
+            let csv = chunk
+                .iter()
+                .map(u32::to_string)
+                .collect::<Vec<_>>()
+                .join(",");
+            let url = format!(
+                "https://www.masterduelmeta.com/api/v1/cards?konamiID%5B%24in%5D={csv}&fields=konamiID,release,tcgRelease,ocgRelease"
+            );
+            if let Some(bytes) = fetch_url_via_curl(&url) {
+                if let Ok(rows) = serde_json::from_slice::<Vec<MdmReleaseRow>>(&bytes) {
+                    merge_mdm_release_rows(&rows, &mut manifest.release_dates);
+                }
+            }
+        }
+    }
+
+    for card in cards.iter_mut() {
+        if card.id > 100_000_000 {
+            card.release_date = PRERELEASE_DATE_DAYS;
+        } else if let Some(&days) = manifest.release_dates.get(&card.id).filter(|&&d| d > 0) {
+            card.release_date = days;
+        } else if card.alias != 0 {
+            if let Some(&days) = manifest.release_dates.get(&card.alias).filter(|&&d| d > 0) {
+                card.release_date = days;
+            }
+        }
+    }
+}
+
+/// Parses MDM `popRank` JSON (`[{"konamiID":"...","popRank":1}, ...]`) into sorted `(card_id, pop_rank)` pairs.
+pub fn parse_mdm_pop_ranks_json(json_bytes: &[u8]) -> Result<Vec<(u32, u16)>, serde_json::Error> {
+    let rows: Vec<MdmPopRow> = serde_json::from_slice(json_bytes)?;
+    let mut best_by_id: BTreeMap<u32, u16> = BTreeMap::new();
+    for row in rows {
+        let Some(id) = row.konami_id.as_ref().and_then(parse_konami_id) else {
+            continue;
+        };
+        let Some(raw_rank) = row.pop_rank.filter(|&r| r > 0) else {
+            continue;
+        };
+        let rank = raw_rank.min(u16::MAX as u32) as u16;
+        best_by_id
+            .entry(id)
+            .and_modify(|cur| {
+                if rank < *cur {
+                    *cur = rank;
+                }
+            })
+            .or_insert(rank);
+    }
+    Ok(best_by_id.into_iter().collect())
+}
+
+/// Fetches or reads cached MDM `popRank` data (`data/mdm-pop-cache.json` with 24h TTL)
+/// and writes the compact binary sidecar `web/public/data/popularity.bin`.
+pub fn sync_popularity_sidecar(
+    output_dir: &Path,
+    cache_path: &Path,
+    allow_network: bool,
+) -> std::io::Result<usize> {
+    fs::create_dir_all(output_dir)?;
+
+    if allow_network && !is_cache_file_fresh(cache_path, MDM_CACHE_TTL_SECS) {
+        let url = "https://www.masterduelmeta.com/api/v1/cards?popRank%5B%24lt%5D=100000&limit=3000&fields=konamiID,popRank";
+        if let Some(bytes) = fetch_url_via_curl(url) {
+            if serde_json::from_slice::<Vec<MdmPopRow>>(&bytes).is_ok() {
+                if let Some(parent) = cache_path.parent() {
+                    let _ = fs::create_dir_all(parent);
+                }
+                let _ = fs::write(cache_path, &bytes);
+            }
+        }
+    }
+
+    let entries = if cache_path.exists() {
+        let raw = fs::read(cache_path)?;
+        parse_mdm_pop_ranks_json(&raw).unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+
+    let sidecar_path = output_dir.join("popularity.bin");
+    if entries.is_empty() && sidecar_path.exists() {
+        if let Ok(existing_bytes) = fs::read(&sidecar_path) {
+            if let Ok(existing_entries) = decode_popularity_sidecar(&existing_bytes) {
+                return Ok(existing_entries.len());
+            }
+        }
+    }
+
+    let sidecar_bytes = encode_popularity_sidecar(&entries);
+    fs::write(sidecar_path, sidecar_bytes)?;
+    Ok(entries.len())
 }

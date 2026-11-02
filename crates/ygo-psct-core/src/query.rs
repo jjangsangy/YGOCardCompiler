@@ -83,7 +83,371 @@ impl CorpusCategoryFilter {
     }
 }
 
-/// Multi-faceted bitwise card filter over `CardData` and `CardSummary`.
+/// Supported card sort fields across the Card Database Explorer (`/browse`) and `RequirementDrawerView`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+pub enum CardSortField {
+    #[default]
+    Popularity,
+    ReleaseDate,
+    Name,
+    Atk,
+    Def,
+    LevelRankLink,
+    Scale,
+    Centrality,
+}
+
+impl CardSortField {
+    pub const ALL: &'static [CardSortField] = &[
+        CardSortField::Popularity,
+        CardSortField::ReleaseDate,
+        CardSortField::Name,
+        CardSortField::Atk,
+        CardSortField::Def,
+        CardSortField::LevelRankLink,
+        CardSortField::Scale,
+        CardSortField::Centrality,
+    ];
+
+    #[inline]
+    pub const fn code(self) -> &'static str {
+        match self {
+            CardSortField::Popularity => "popularity",
+            CardSortField::ReleaseDate => "release_date",
+            CardSortField::Name => "name",
+            CardSortField::Atk => "atk",
+            CardSortField::Def => "def",
+            CardSortField::LevelRankLink => "level",
+            CardSortField::Scale => "scale",
+            CardSortField::Centrality => "centrality",
+        }
+    }
+
+    #[inline]
+    pub const fn label(self) -> &'static str {
+        match self {
+            CardSortField::Popularity => "Popularity",
+            CardSortField::ReleaseDate => "Release Date",
+            CardSortField::Name => "Name",
+            CardSortField::Atk => "ATK",
+            CardSortField::Def => "DEF",
+            CardSortField::LevelRankLink => "Level / Rank / Link",
+            CardSortField::Scale => "Pendulum Scale",
+            CardSortField::Centrality => "PSCT Centrality",
+        }
+    }
+
+    /// Returns the natural default sort direction when a user switches to `self`.
+    #[inline]
+    pub const fn default_direction(self) -> SortDirection {
+        match self {
+            CardSortField::Name => SortDirection::Asc,
+            CardSortField::Popularity
+            | CardSortField::ReleaseDate
+            | CardSortField::Atk
+            | CardSortField::Def
+            | CardSortField::LevelRankLink
+            | CardSortField::Scale
+            | CardSortField::Centrality => SortDirection::Desc,
+        }
+    }
+
+    pub fn from_code(raw: &str) -> Option<Self> {
+        match raw.trim() {
+            "popularity" | "pop" => Some(CardSortField::Popularity),
+            "release_date" | "release" | "date" => Some(CardSortField::ReleaseDate),
+            "name" => Some(CardSortField::Name),
+            "atk" => Some(CardSortField::Atk),
+            "def" => Some(CardSortField::Def),
+            "level" | "level_rank_link" | "lv" => Some(CardSortField::LevelRankLink),
+            "scale" => Some(CardSortField::Scale),
+            "centrality" | "support" => Some(CardSortField::Centrality),
+            _ => None,
+        }
+    }
+}
+
+/// Ascending or Descending sort direction.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+pub enum SortDirection {
+    Asc,
+    #[default]
+    Desc,
+}
+
+impl SortDirection {
+    #[inline]
+    pub const fn toggle(self) -> Self {
+        match self {
+            SortDirection::Asc => SortDirection::Desc,
+            SortDirection::Desc => SortDirection::Asc,
+        }
+    }
+
+    #[inline]
+    pub const fn code(self) -> &'static str {
+        match self {
+            SortDirection::Asc => "asc",
+            SortDirection::Desc => "desc",
+        }
+    }
+
+    #[inline]
+    pub const fn button_label(self) -> &'static str {
+        match self {
+            SortDirection::Asc => "↑ Asc",
+            SortDirection::Desc => "↓ Desc",
+        }
+    }
+
+    pub fn from_code(raw: &str) -> Option<Self> {
+        match raw.trim() {
+            "asc" | "ascending" => Some(SortDirection::Asc),
+            "desc" | "descending" => Some(SortDirection::Desc),
+            _ => None,
+        }
+    }
+}
+
+/// Zero-allocation borrowed card view for unified sorting across `CardData` and `CardSummary`.
+#[derive(Debug, Clone, Copy)]
+pub struct SortableCard<'a> {
+    pub id: u32,
+    pub name: &'a str,
+    pub name_rank: u32,
+    pub card_type: CardType,
+    pub atk: i32,
+    pub def: i32,
+    pub level: u8,
+    pub scale: Option<u8>,
+    pub release_date: u16,
+    pub popularity_score: u64,
+    pub centrality_score: u32,
+}
+
+impl<'a> SortableCard<'a> {
+    #[inline]
+    pub const fn effective_release_date(&self) -> Option<u16> {
+        if self.id > 100_000_000 && self.id != 99_999_999 {
+            Some(crate::types::PRERELEASE_DATE_DAYS)
+        } else if self.release_date > 0 {
+            Some(self.release_date)
+        } else {
+            None
+        }
+    }
+}
+
+/// Zero-allocation case-insensitive ASCII name comparison with exact string and ID tie-breaking.
+#[inline]
+pub fn cmp_card_names_ascii_insensitive(
+    a_name: &str,
+    a_id: u32,
+    b_name: &str,
+    b_id: u32,
+) -> std::cmp::Ordering {
+    a_name
+        .bytes()
+        .map(|c| c.to_ascii_lowercase())
+        .cmp(b_name.bytes().map(|c| c.to_ascii_lowercase()))
+        .then_with(|| a_name.cmp(b_name))
+        .then_with(|| a_id.cmp(&b_id))
+}
+
+#[inline]
+pub fn cmp_sortable_names(a: &SortableCard<'_>, b: &SortableCard<'_>) -> std::cmp::Ordering {
+    if a.name_rank > 0 && b.name_rank > 0 {
+        a.name_rank.cmp(&b.name_rank)
+    } else {
+        cmp_card_names_ascii_insensitive(a.name, a.id, b.name, b.id)
+    }
+}
+
+/// Compares two `SortableCard` entries according to `field` and `dir`.
+/// Non-applicable cards (e.g., Spells/Traps during ATK/DEF/Level/Scale sorts, Link monsters during DEF sort,
+/// or non-Pendulum monsters during Scale sort) always sort after applicable cards regardless of `Asc`/`Desc`.
+#[inline]
+pub fn compare_sortable_cards(
+    a: &SortableCard<'_>,
+    b: &SortableCard<'_>,
+    field: CardSortField,
+    dir: SortDirection,
+) -> std::cmp::Ordering {
+    use std::cmp::Ordering;
+    match field {
+        CardSortField::Popularity => {
+            let ord = a
+                .popularity_score
+                .cmp(&b.popularity_score)
+                .then_with(|| a.centrality_score.cmp(&b.centrality_score))
+                .then_with(|| {
+                    a.effective_release_date()
+                        .unwrap_or(0)
+                        .cmp(&b.effective_release_date().unwrap_or(0))
+                });
+            let dir_ord = match dir {
+                SortDirection::Desc => ord.reverse(),
+                SortDirection::Asc => ord,
+            };
+            dir_ord.then_with(|| cmp_sortable_names(a, b))
+        }
+        CardSortField::ReleaseDate => {
+            match (a.effective_release_date(), b.effective_release_date()) {
+                (Some(da), Some(db)) => {
+                    let ord = da.cmp(&db).then_with(|| {
+                        if da == crate::types::PRERELEASE_DATE_DAYS
+                            && db == crate::types::PRERELEASE_DATE_DAYS
+                        {
+                            a.id.cmp(&b.id)
+                        } else {
+                            Ordering::Equal
+                        }
+                    });
+                    let dir_ord = match dir {
+                        SortDirection::Desc => ord.reverse(),
+                        SortDirection::Asc => ord,
+                    };
+                    dir_ord
+                        .then_with(|| b.popularity_score.cmp(&a.popularity_score))
+                        .then_with(|| cmp_sortable_names(a, b))
+                }
+                (Some(_), None) => Ordering::Less,
+                (None, Some(_)) => Ordering::Greater,
+                (None, None) => b
+                    .popularity_score
+                    .cmp(&a.popularity_score)
+                    .then_with(|| cmp_sortable_names(a, b)),
+            }
+        }
+        CardSortField::Name => {
+            let ord = cmp_sortable_names(a, b);
+            match dir {
+                SortDirection::Asc => ord,
+                SortDirection::Desc => ord.reverse(),
+            }
+        }
+        CardSortField::Atk => {
+            let tier = |c: &SortableCard<'_>| -> u8 {
+                if !c.card_type.is_monster() {
+                    2
+                } else if c.atk < 0 {
+                    1
+                } else {
+                    0
+                }
+            };
+            let ta = tier(a);
+            let tb = tier(b);
+            if ta != tb {
+                return ta.cmp(&tb);
+            }
+            if ta == 0 {
+                let ord = a.atk.cmp(&b.atk);
+                let dir_ord = match dir {
+                    SortDirection::Desc => ord.reverse(),
+                    SortDirection::Asc => ord,
+                };
+                return dir_ord
+                    .then_with(|| b.popularity_score.cmp(&a.popularity_score))
+                    .then_with(|| cmp_sortable_names(a, b));
+            }
+            b.popularity_score
+                .cmp(&a.popularity_score)
+                .then_with(|| cmp_sortable_names(a, b))
+        }
+        CardSortField::Def => {
+            let tier = |c: &SortableCard<'_>| -> u8 {
+                if !c.card_type.is_monster() {
+                    3
+                } else if c.card_type.contains(CardType::LINK) {
+                    2
+                } else if c.def < 0 {
+                    1
+                } else {
+                    0
+                }
+            };
+            let ta = tier(a);
+            let tb = tier(b);
+            if ta != tb {
+                return ta.cmp(&tb);
+            }
+            if ta == 0 {
+                let ord = a.def.cmp(&b.def);
+                let dir_ord = match dir {
+                    SortDirection::Desc => ord.reverse(),
+                    SortDirection::Asc => ord,
+                };
+                return dir_ord
+                    .then_with(|| b.popularity_score.cmp(&a.popularity_score))
+                    .then_with(|| cmp_sortable_names(a, b));
+            }
+            b.popularity_score
+                .cmp(&a.popularity_score)
+                .then_with(|| cmp_sortable_names(a, b))
+        }
+        CardSortField::LevelRankLink => {
+            let ta = u8::from(!a.card_type.is_monster());
+            let tb = u8::from(!b.card_type.is_monster());
+            if ta != tb {
+                return ta.cmp(&tb);
+            }
+            if ta == 0 {
+                let ord = a.level.cmp(&b.level);
+                let dir_ord = match dir {
+                    SortDirection::Desc => ord.reverse(),
+                    SortDirection::Asc => ord,
+                };
+                return dir_ord
+                    .then_with(|| b.popularity_score.cmp(&a.popularity_score))
+                    .then_with(|| cmp_sortable_names(a, b));
+            }
+            b.popularity_score
+                .cmp(&a.popularity_score)
+                .then_with(|| cmp_sortable_names(a, b))
+        }
+        CardSortField::Scale => {
+            let scale_opt = |c: &SortableCard<'_>| -> Option<u8> {
+                if c.card_type.is_pendulum() {
+                    c.scale
+                } else {
+                    None
+                }
+            };
+            match (scale_opt(a), scale_opt(b)) {
+                (Some(sa), Some(sb)) => {
+                    let ord = sa.cmp(&sb);
+                    let dir_ord = match dir {
+                        SortDirection::Desc => ord.reverse(),
+                        SortDirection::Asc => ord,
+                    };
+                    dir_ord
+                        .then_with(|| b.popularity_score.cmp(&a.popularity_score))
+                        .then_with(|| cmp_sortable_names(a, b))
+                }
+                (Some(_), None) => Ordering::Less,
+                (None, Some(_)) => Ordering::Greater,
+                (None, None) => b
+                    .popularity_score
+                    .cmp(&a.popularity_score)
+                    .then_with(|| cmp_sortable_names(a, b)),
+            }
+        }
+        CardSortField::Centrality => {
+            let ord = a
+                .centrality_score
+                .cmp(&b.centrality_score)
+                .then_with(|| a.popularity_score.cmp(&b.popularity_score));
+            let dir_ord = match dir {
+                SortDirection::Desc => ord.reverse(),
+                SortDirection::Asc => ord,
+            };
+            dir_ord.then_with(|| cmp_sortable_names(a, b))
+        }
+    }
+}
+
+/// Multi-faceted bitwise card filter and sort configuration over `CardData` and `CardSummary`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CardSearchFilter {
     pub category: CorpusCategoryFilter,
@@ -106,6 +470,10 @@ pub struct CardSearchFilter {
     pub archetype: Option<String>,
     #[serde(default)]
     pub archetypes: Vec<String>,
+    #[serde(default)]
+    pub sort_by: Option<CardSortField>,
+    #[serde(default)]
+    pub sort_dir: Option<SortDirection>,
 }
 
 impl CardSearchFilter {
@@ -604,6 +972,37 @@ impl CardSearchFilter {
         self.clear_monster_facets();
         self.sub_categories.clear();
         self.clear_archetypes();
+        self.sort_by = None;
+        self.sort_dir = None;
+    }
+
+    /// Returns `(active_sort_field, active_sort_direction)`, defaulting to `(Popularity, Desc)`.
+    #[inline]
+    pub fn effective_sort(&self) -> (CardSortField, SortDirection) {
+        let field = self.sort_by.unwrap_or(CardSortField::Popularity);
+        let dir = self.sort_dir.unwrap_or_else(|| field.default_direction());
+        (field, dir)
+    }
+
+    /// Returns `true` if the user has explicitly selected a sort field or direction.
+    #[inline]
+    pub const fn has_explicit_sort(&self) -> bool {
+        self.sort_by.is_some() || self.sort_dir.is_some()
+    }
+
+    /// Sets `sort_by = Some(field)` and automatically sets `sort_dir` to `field.default_direction()`.
+    #[inline]
+    pub fn set_sort_field(&mut self, field: CardSortField) {
+        self.sort_by = Some(field);
+        self.sort_dir = Some(field.default_direction());
+    }
+
+    /// Toggles the active sort direction between `Asc` and `Desc`, locking in the active `sort_by`.
+    #[inline]
+    pub fn toggle_sort_direction(&mut self) {
+        let (field, cur_dir) = self.effective_sort();
+        self.sort_by = Some(field);
+        self.sort_dir = Some(cur_dir.toggle());
     }
 
     pub fn has_sub_category(&self, cat: CardCategoryFilter) -> bool {
@@ -5522,5 +5921,407 @@ mod tests {
         typing_atk.set_max_atk(Some(3));
         let (atk_cnt, _) = index.filter_cards("", &typing_atk, 50);
         assert!(atk_cnt > 0);
+    }
+
+    #[test]
+    fn all_eight_sort_fields_and_boundary_conditions_work_in_both_directions() {
+        use crate::db::{
+            decode_popularity_sidecar, encode_popularity_sidecar, ArchetypeEntry, CardIndex,
+        };
+        use crate::types::{
+            min_nonzero_release_days, parse_iso_date_days_since_1999, LinkMarkers,
+            PRERELEASE_DATE_DAYS,
+        };
+
+        // Verify ISO date parsing and min_nonzero_release_days
+        let d_1999 = parse_iso_date_days_since_1999("1999-02-04T00:00:00.000Z").unwrap();
+        let d_2002 = parse_iso_date_days_since_1999("2002-03-08T00:00:00.000Z").unwrap();
+        let d_2022 = parse_iso_date_days_since_1999("2022-01-19T06:00:00.000Z").unwrap();
+        assert!(d_1999 < d_2002 && d_2002 < d_2022);
+        assert_eq!(
+            min_nonzero_release_days(
+                Some("2002-03-08T00:00:00.000Z"),
+                Some("1999-02-04T00:00:00.000Z"),
+                Some("2022-01-19T06:00:00.000Z"),
+            ),
+            Some(d_1999)
+        );
+
+        // Verify default direction per sort field and toggle behavior
+        assert_eq!(
+            CardSortField::Popularity.default_direction(),
+            SortDirection::Desc
+        );
+        assert_eq!(
+            CardSortField::ReleaseDate.default_direction(),
+            SortDirection::Desc
+        );
+        assert_eq!(CardSortField::Name.default_direction(), SortDirection::Asc);
+        assert_eq!(CardSortField::Atk.default_direction(), SortDirection::Desc);
+        assert_eq!(CardSortField::Def.default_direction(), SortDirection::Desc);
+        assert_eq!(
+            CardSortField::LevelRankLink.default_direction(),
+            SortDirection::Desc
+        );
+        assert_eq!(
+            CardSortField::Scale.default_direction(),
+            SortDirection::Desc
+        );
+        assert_eq!(
+            CardSortField::Centrality.default_direction(),
+            SortDirection::Desc
+        );
+
+        let mut f_sort = CardSearchFilter::default();
+        assert!(!f_sort.has_explicit_sort());
+        assert_eq!(
+            f_sort.effective_sort(),
+            (CardSortField::Popularity, SortDirection::Desc)
+        );
+        f_sort.set_sort_field(CardSortField::Name);
+        assert!(f_sort.has_explicit_sort());
+        assert_eq!(
+            f_sort.effective_sort(),
+            (CardSortField::Name, SortDirection::Asc)
+        );
+        f_sort.toggle_sort_direction();
+        assert_eq!(
+            f_sort.effective_sort(),
+            (CardSortField::Name, SortDirection::Desc)
+        );
+
+        // Build a synthetic corpus covering all boundary conditions:
+        // - High-ATK / High-DEF monster ("Alpha Boss Dragon", 3000 ATK / 2500 DEF, Lv 8, 2002)
+        // - Zero-ATK / Zero-DEF monster mentioning Alpha ("Beta Support Mage", 0 ATK / 0 DEF, Lv 1, 2020)
+        // - Question-mark `?` ATK/DEF monster ("Gamma Mystery Avatar", -2 ATK / -2 DEF, Lv 10, 2010)
+        // - Link Monster with Link Marker bitmask in `def` ("Delta Link Knight", 1600 ATK, def=bitmask, Link-2, 2023)
+        // - Pendulum Scale 0 monster ("Epsilon Gate Zero", 0 ATK / 0 DEF, Lv 7, Scale 0, 2017)
+        // - Pendulum Scale 8 monster ("Zeta Pendulum Magician", 1500 ATK / 1200 DEF, Lv 4, Scale 8, 2016)
+        // - 9-digit pre-release Spell mentioning Alpha ("Eta Spoiler Spell", id=101305001, release_date=0)
+        // - Classic Trap ("Theta Counter Trap", 1999)
+        let cards = vec![
+            CardData {
+                id: 10001,
+                alias: 0,
+                conditional_alias: None,
+                name: "Alpha Boss Dragon".to_string(),
+                card_type: CardType::MONSTER | CardType::NORMAL,
+                atk: 3000,
+                def: 2500,
+                level: 8,
+                race: Race::DRAGON,
+                attribute: Attribute::LIGHT,
+                setcode: 0,
+                desc: "A legendary boss dragon.".to_string(),
+                art: None,
+                release_date: d_2002,
+            },
+            CardData {
+                id: 10002,
+                alias: 0,
+                conditional_alias: None,
+                name: "Beta Support Mage".to_string(),
+                card_type: CardType::MONSTER | CardType::EFFECT,
+                atk: 0,
+                def: 0,
+                level: 1,
+                race: Race::SPELLCASTER,
+                attribute: Attribute::DARK,
+                setcode: 0,
+                desc: "Special Summon 1 \"Alpha Boss Dragon\" from your hand or GY.".to_string(),
+                art: None,
+                release_date: 7500,
+            },
+            CardData {
+                id: 10003,
+                alias: 0,
+                conditional_alias: None,
+                name: "Gamma Mystery Avatar".to_string(),
+                card_type: CardType::MONSTER | CardType::EFFECT,
+                atk: -2,
+                def: -2,
+                level: 10,
+                race: Race::FIEND,
+                attribute: Attribute::DARK,
+                setcode: 0,
+                desc: "This card's ATK/DEF become the highest ATK on the field + 100.".to_string(),
+                art: None,
+                release_date: 4000,
+            },
+            CardData {
+                id: 10004,
+                alias: 0,
+                conditional_alias: None,
+                name: "Delta Link Knight".to_string(),
+                card_type: CardType::MONSTER | CardType::LINK | CardType::EFFECT,
+                atk: 1600,
+                def: (LinkMarkers::TOP | LinkMarkers::BOTTOM_LEFT | LinkMarkers::BOTTOM_RIGHT)
+                    .bits() as i32,
+                level: 2,
+                race: Race::WARRIOR,
+                attribute: Attribute::DARK,
+                setcode: 0,
+                desc: "2 Effect Monsters".to_string(),
+                art: None,
+                release_date: 8900,
+            },
+            CardData {
+                id: 10005,
+                alias: 0,
+                conditional_alias: None,
+                name: "Epsilon Gate Zero".to_string(),
+                card_type: CardType::MONSTER | CardType::PENDULUM | CardType::EFFECT,
+                atk: 0,
+                def: 0,
+                level: 7, // Scale 0 in bits 16..32
+                race: Race::FIEND,
+                attribute: Attribute::DARK,
+                setcode: 0,
+                desc: "Pendulum Scale 0 monster.".to_string(),
+                art: None,
+                release_date: 6600,
+            },
+            CardData {
+                id: 10006,
+                alias: 0,
+                conditional_alias: None,
+                name: "Zeta Pendulum Magician".to_string(),
+                card_type: CardType::MONSTER | CardType::PENDULUM | CardType::EFFECT,
+                atk: 1500,
+                def: 1200,
+                level: 4 | (8 << 24) | (8 << 16),
+                race: Race::SPELLCASTER,
+                attribute: Attribute::LIGHT,
+                setcode: 0,
+                desc: "Pendulum Scale 8 monster.".to_string(),
+                art: None,
+                release_date: 6200,
+            },
+            CardData {
+                id: 101305001,
+                alias: 0,
+                conditional_alias: None,
+                name: "Eta Spoiler Spell".to_string(),
+                card_type: CardType::SPELL | CardType::QUICKPLAY,
+                atk: 0,
+                def: 0,
+                level: 0,
+                race: Race::empty(),
+                attribute: Attribute::empty(),
+                setcode: 0,
+                desc: "Add 1 \"Alpha Boss Dragon\" from your Deck to your hand.".to_string(),
+                art: None,
+                release_date: 0, // 9-digit pre-release ID -> treated as PRERELEASE_DATE_DAYS
+            },
+            CardData {
+                id: 10008,
+                alias: 0,
+                conditional_alias: None,
+                name: "Theta Counter Trap".to_string(),
+                card_type: CardType::TRAP | CardType::COUNTER,
+                atk: 0,
+                def: 0,
+                level: 0,
+                race: Race::empty(),
+                attribute: Attribute::empty(),
+                setcode: 0,
+                desc: "When a Spell/Trap is activated: Negate the activation.".to_string(),
+                art: None,
+                release_date: d_1999,
+            },
+        ];
+
+        let mut idx = CardIndex::from_cards_and_archetypes(cards, Vec::<ArchetypeEntry>::new());
+
+        // 1. Centrality sort (Desc & Asc):
+        // Alpha Boss Dragon (10001) is mentioned by 2 cards (Beta & Eta) -> centrality = 200
+        // Beta (10002) and Eta (101305001) each mention 1 card -> centrality = 1
+        // All other cards have 0 mentions -> centrality = 0
+        assert_eq!(idx.card_centrality_score(10001), 200);
+        assert_eq!(idx.card_centrality_score(10002), 1);
+        assert_eq!(idx.card_centrality_score(101305001), 1);
+        assert_eq!(idx.card_centrality_score(10004), 0);
+
+        let mut filter = CardSearchFilter::default();
+        filter.set_sort_field(CardSortField::Centrality);
+        let (_, cent_desc) = idx.filter_cards("", &filter, 20);
+        assert_eq!(cent_desc[0].id, 10001);
+        assert!(cent_desc[1].id == 10002 || cent_desc[1].id == 101305001);
+
+        filter.toggle_sort_direction();
+        let (_, cent_asc) = idx.filter_cards("", &filter, 20);
+        assert_eq!(cent_asc.last().unwrap().id, 10001);
+
+        // 2. Composite Popularity (Layer A popularity.bin + Layer B overlay + Layer C centrality fallback):
+        // Before Layer A/B are loaded, Popularity falls back to PSCT centrality, so 10001 is #1
+        let default_filter = CardSearchFilter::default();
+        let (_, pop_fallback) = idx.filter_cards("", &default_filter, 20);
+        assert_eq!(pop_fallback[0].id, 10001);
+
+        // Layer A: encode and decode popularity.bin sidecar with Delta Link Knight (#1) and Theta Counter Trap (#2)
+        let sidecar_bytes = encode_popularity_sidecar(&[(10004, 1), (10008, 2)]);
+        let decoded_pairs = decode_popularity_sidecar(&sidecar_bytes).expect("decode sidecar");
+        assert_eq!(decoded_pairs, vec![(10004, 1), (10008, 2)]);
+        idx.apply_popularity_sidecar_bytes(&sidecar_bytes)
+            .expect("apply sidecar");
+        assert_eq!(idx.card_pop_rank(10004), Some(1));
+        assert_eq!(idx.card_pop_rank(10008), Some(2));
+        assert_eq!(idx.card_pop_rank(10001), None);
+
+        // Layer B: apply live YGOPRODeck overlay giving Eta Spoiler Spell (101305001, unranked in MDM) high weekly views
+        idx.apply_popularity_overlay_triplets(&[101305001, 25_000, 500_000]);
+
+        let (_, pop_desc) = idx.filter_cards("", &default_filter, 20);
+        // Order: #1 Delta (Layer A rank 1) -> #2 Theta (Layer A rank 2) -> #3 Eta (Layer B recent release boost) -> #4 Alpha (Layer C centrality hub)
+        assert_eq!(pop_desc[0].id, 10004);
+        assert_eq!(pop_desc[1].id, 10008);
+        assert_eq!(pop_desc[2].id, 101305001);
+        assert_eq!(pop_desc[3].id, 10001);
+
+        let mut pop_asc_filter = CardSearchFilter::default();
+        pop_asc_filter.set_sort_field(CardSortField::Popularity);
+        pop_asc_filter.toggle_sort_direction();
+        let (_, pop_asc) = idx.filter_cards("", &pop_asc_filter, 20);
+        assert_eq!(pop_asc.last().unwrap().id, 10004);
+
+        // 3. ReleaseDate sort (Desc & Asc) including 9-digit pre-release ID (101305001):
+        let mut rel_filter = CardSearchFilter::default();
+        rel_filter.set_sort_field(CardSortField::ReleaseDate);
+        let (_, rel_desc) = idx.filter_cards("", &rel_filter, 20);
+        assert_eq!(
+            rel_desc[0].id, 101305001,
+            "9-digit pre-release card must sort as newest in ReleaseDate Desc"
+        );
+        assert_eq!(
+            rel_desc[0].effective_release_date(),
+            Some(PRERELEASE_DATE_DAYS)
+        );
+        assert_eq!(rel_desc[1].id, 10004); // 8900
+        assert_eq!(rel_desc.last().unwrap().id, 10008); // d_1999
+
+        rel_filter.toggle_sort_direction();
+        let (_, rel_asc) = idx.filter_cards("", &rel_filter, 20);
+        assert_eq!(
+            rel_asc[0].id, 10008,
+            "1999 card must sort as oldest in ReleaseDate Asc"
+        );
+        assert_eq!(rel_asc[1].id, 10001); // d_2002
+        assert_eq!(rel_asc.last().unwrap().id, 101305001);
+
+        // 4. Name sort (Asc A-Z & Desc Z-A):
+        let mut name_filter = CardSearchFilter::default();
+        name_filter.set_sort_field(CardSortField::Name);
+        let (_, name_asc) = idx.filter_cards("", &name_filter, 20);
+        assert_eq!(name_asc[0].name, "Alpha Boss Dragon");
+        assert_eq!(name_asc.last().unwrap().name, "Zeta Pendulum Magician");
+
+        name_filter.toggle_sort_direction();
+        let (_, name_desc) = idx.filter_cards("", &name_filter, 20);
+        assert_eq!(name_desc[0].name, "Zeta Pendulum Magician");
+        assert_eq!(name_desc.last().unwrap().name, "Alpha Boss Dragon");
+
+        // 5. ATK sort (Desc & Asc):
+        // Monsters with numeric ATK >= 0 first, then `?` ATK (-2), then Spells/Traps last in BOTH directions!
+        let mut atk_filter = CardSearchFilter::default();
+        atk_filter.set_sort_field(CardSortField::Atk);
+        let (_, atk_desc) = idx.filter_cards("", &atk_filter, 20);
+        assert_eq!(atk_desc[0].id, 10001); // 3000 ATK
+        assert_eq!(atk_desc[1].id, 10004); // 1600 ATK
+        assert_eq!(atk_desc[2].id, 10006); // 1500 ATK
+                                           // Next two are 0 ATK monsters (10002, 10005), then `?` ATK monster (10003), then Spells/Traps (10008, 101305001)
+        assert_eq!(atk_desc[5].id, 10003); // ? ATK (-2)
+        assert!(!atk_desc[6].card_type.is_monster());
+        assert!(!atk_desc[7].card_type.is_monster());
+
+        atk_filter.toggle_sort_direction();
+        let (_, atk_asc) = idx.filter_cards("", &atk_filter, 20);
+        // In Asc (Low-High), 0 ATK monsters come first (NOT Spells/Traps or -2 `?` ATK!), then 1500, 1600, 3000, then `?` ATK, then Spells/Traps last
+        assert_eq!(atk_asc[0].atk, 0);
+        assert!(atk_asc[0].card_type.is_monster());
+        assert_eq!(atk_asc[1].atk, 0);
+        assert!(atk_asc[1].card_type.is_monster());
+        assert_eq!(atk_asc[4].id, 10001); // 3000 ATK
+        assert_eq!(atk_asc[5].id, 10003); // ? ATK (-2)
+        assert!(!atk_asc[6].card_type.is_monster());
+        assert!(!atk_asc[7].card_type.is_monster());
+
+        // 6. DEF sort (Desc & Asc):
+        // Non-Link monsters with numeric DEF >= 0 first, then `?` DEF (-2), then Link monsters (no DEF) and Spells/Traps last!
+        let mut def_filter = CardSearchFilter::default();
+        def_filter.set_sort_field(CardSortField::Def);
+        let (_, def_desc) = idx.filter_cards("", &def_filter, 20);
+        assert_eq!(def_desc[0].id, 10001); // 2500 DEF
+        assert_eq!(def_desc[1].id, 10006); // 1200 DEF
+        assert_eq!(def_desc[4].id, 10003); // ? DEF (-2)
+        assert_eq!(
+            def_desc[5].id, 10004,
+            "Link monster must sort after non-Link monsters in DEF sort"
+        );
+        assert!(!def_desc[6].card_type.is_monster());
+        assert!(!def_desc[7].card_type.is_monster());
+
+        def_filter.toggle_sort_direction();
+        let (_, def_asc) = idx.filter_cards("", &def_filter, 20);
+        assert_eq!(def_asc[0].def, 0);
+        assert!(
+            def_asc[0].card_type.is_monster() && !def_asc[0].card_type.contains(CardType::LINK)
+        );
+        assert_eq!(def_asc[3].id, 10001); // 2500 DEF
+        assert_eq!(def_asc[4].id, 10003); // ? DEF (-2)
+        assert_eq!(def_asc[5].id, 10004); // Link monster
+        assert!(!def_asc[6].card_type.is_monster());
+        assert!(!def_asc[7].card_type.is_monster());
+
+        // 7. LevelRankLink sort (Desc & Asc):
+        // Monsters sorted by Level/Rank/Link rating first; Spells/Traps always sort last!
+        let mut lv_filter = CardSearchFilter::default();
+        lv_filter.set_sort_field(CardSortField::LevelRankLink);
+        let (_, lv_desc) = idx.filter_cards("", &lv_filter, 20);
+        assert_eq!(lv_desc[0].id, 10003); // Lv 10
+        assert_eq!(lv_desc[1].id, 10001); // Lv 8
+        assert_eq!(lv_desc[5].id, 10002); // Lv 1
+        assert!(!lv_desc[6].card_type.is_monster());
+        assert!(!lv_desc[7].card_type.is_monster());
+
+        lv_filter.toggle_sort_direction();
+        let (_, lv_asc) = idx.filter_cards("", &lv_filter, 20);
+        assert_eq!(lv_asc[0].id, 10002); // Lv 1
+        assert_eq!(lv_asc[1].id, 10004); // Link-2
+        assert_eq!(lv_asc[5].id, 10003); // Lv 10
+        assert!(!lv_asc[6].card_type.is_monster());
+        assert!(!lv_asc[7].card_type.is_monster());
+
+        // 8. Scale sort (Desc & Asc):
+        // Pendulum monsters (including Scale 0!) always sort before non-Pendulum monsters and Spells/Traps!
+        let mut scale_filter = CardSearchFilter::default();
+        scale_filter.set_sort_field(CardSortField::Scale);
+        let (_, scale_desc) = idx.filter_cards("", &scale_filter, 20);
+        assert_eq!(scale_desc[0].id, 10006); // Scale 8 Pendulum
+        assert_eq!(scale_desc[1].id, 10005); // Scale 0 Pendulum
+        assert!(scale_desc[2..].iter().all(|c| !c.card_type.is_pendulum()));
+
+        scale_filter.toggle_sort_direction();
+        let (_, scale_asc) = idx.filter_cards("", &scale_filter, 20);
+        assert_eq!(
+            scale_asc[0].id, 10005,
+            "Scale 0 Pendulum monster must be #1 in Scale Asc sort"
+        );
+        assert_eq!(scale_asc[1].id, 10006); // Scale 8 Pendulum
+        assert!(scale_asc[2..].iter().all(|c| !c.card_type.is_pendulum()));
+
+        // 9. Search + Sort interaction:
+        // When query is non-empty and user has NOT explicitly set sort, fuzzy relevance wins
+        // (with composite popularity tie-breaking for equal fuzzy scores).
+        // When user explicitly sets sort (e.g. Atk Asc), matching fuzzy results are ordered by Atk Asc!
+        let mut explicit_atk_asc = CardSearchFilter::default();
+        explicit_atk_asc.set_sort_field(CardSortField::Atk);
+        explicit_atk_asc.toggle_sort_direction(); // Asc
+        let (q_cnt, q_explicit) = idx.filter_cards("a", &explicit_atk_asc, 20);
+        assert!(q_cnt >= 2);
+        // Among monsters matching "a" ("Alpha Boss Dragon" 3000 ATK, "Gamma Mystery Avatar" ? ATK),
+        // Alpha (numeric 3000 ATK) comes before Gamma (? ATK)
+        let alpha_pos = q_explicit.iter().position(|c| c.id == 10001).unwrap();
+        let gamma_pos = q_explicit.iter().position(|c| c.id == 10003).unwrap();
+        assert!(alpha_pos < gamma_pos);
     }
 }

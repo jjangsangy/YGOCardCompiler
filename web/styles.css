@@ -145,8 +145,6 @@ body {
 a.tab-btn,
 a.seg-tab-btn,
 a.filter-chip,
-a.quick-dock-browse-btn,
-a.quick-dock-tile,
 a.card-list-item,
 a.req-card-pill,
 a.overlay-close-btn,
@@ -480,111 +478,6 @@ a.primary-btn {
 .ygo-card-artwork-image[data-artwork-state="loading"] + .ygo-card-artwork-loading-overlay .ygo-art-skeleton-pulse-core,
 .ygo-card-artwork-image[data-artwork-url]:not([data-artwork-url=""]):not([data-artwork-state="loaded"]):not([data-artwork-state="fallback"]):not([data-artwork-state="placeholder"]) + .ygo-card-artwork-loading-overlay .ygo-art-skeleton-pulse-core {
   animation: ygo-art-ring-spin-reverse 2.1s linear infinite;
-}
-
-/* Quick Showcase Dock under Hero Card */
-.hero-quick-dock {
-  display: flex;
-  flex-direction: column;
-  gap: 0.5rem;
-  background: rgba(9, 13, 22, 0.72);
-  border: 1px solid rgba(51, 65, 85, 0.65);
-  border-radius: 11px;
-  padding: 0.65rem 0.75rem;
-}
-
-.quick-dock-header {
-  display: flex;
-  justify-content: space-between;
-  align-items: center;
-  gap: 0.5rem;
-}
-
-.quick-dock-title {
-  font-size: 0.74rem;
-  font-weight: 700;
-  text-transform: uppercase;
-  letter-spacing: 0.05em;
-  color: var(--text-muted);
-}
-
-.quick-dock-browse-btn {
-  background: rgba(37, 99, 235, 0.22);
-  color: #93c5fd;
-  border: 1px solid rgba(59, 130, 246, 0.5);
-  border-radius: 999px;
-  padding: 0.22rem 0.68rem;
-  font-size: 0.74rem;
-  font-weight: 700;
-  cursor: pointer;
-  transition: all 0.15s ease;
-}
-
-.quick-dock-browse-btn:hover {
-  background: #2563eb;
-  color: #ffffff;
-}
-
-.quick-dock-grid {
-  display: grid;
-  grid-template-columns: repeat(6, minmax(0, 1fr));
-  gap: 0.42rem;
-}
-
-.quick-dock-tile {
-  display: flex;
-  flex-direction: column;
-  align-items: center;
-  gap: 0.22rem;
-  padding: 0.22rem;
-  background: rgba(15, 23, 42, 0.9);
-  border: 1px solid rgba(51, 65, 85, 0.8);
-  border-top-width: 2.5px;
-  border-radius: 8px;
-  cursor: pointer;
-  transition: all 0.15s ease;
-  overflow: hidden;
-}
-
-.quick-dock-art-wrap {
-  position: relative;
-  width: 100%;
-  aspect-ratio: 1 / 1;
-  border-radius: 5px;
-  background: #090d16;
-  overflow: hidden;
-  display: block;
-  flex-shrink: 0;
-}
-
-.quick-dock-tile img {
-  width: 100%;
-  height: 100%;
-  aspect-ratio: 1 / 1;
-  object-fit: cover;
-  border-radius: 5px;
-  display: block;
-  transition: opacity 0.22s cubic-bezier(0.22, 1, 0.36, 1),
-    filter 0.22s cubic-bezier(0.22, 1, 0.36, 1),
-    transform 0.22s ease;
-}
-
-.quick-dock-name {
-  font-size: 0.62rem;
-  font-weight: 600;
-  color: #cbd5e1;
-  width: 100%;
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  text-align: center;
-}
-
-.quick-dock-tile:hover,
-.quick-dock-tile.active {
-  border-color: #60a5fa;
-  background: rgba(30, 58, 138, 0.55);
-  transform: translateY(-2px);
 }
 
 /* Right Stage Top Banner: Hero Card Overview & Center-Stage Effect Breakdown */
@@ -1000,16 +893,13 @@ a.primary-btn {
 
 .card-list-thumb[data-artwork-state="loading"],
 .req-pill-thumb[data-artwork-state="loading"],
-.quick-dock-thumb[data-artwork-state="loading"],
 .card-list-thumb[data-artwork-url]:not([data-artwork-url=""]):not([data-artwork-state="loaded"]):not([data-artwork-state="fallback"]):not([data-artwork-state="placeholder"]),
-.req-pill-thumb[data-artwork-url]:not([data-artwork-url=""]):not([data-artwork-state="loaded"]):not([data-artwork-state="fallback"]):not([data-artwork-state="placeholder"]),
-.quick-dock-thumb[data-artwork-url]:not([data-artwork-url=""]):not([data-artwork-state="loaded"]):not([data-artwork-state="fallback"]):not([data-artwork-state="placeholder"]) {
+.req-pill-thumb[data-artwork-url]:not([data-artwork-url=""]):not([data-artwork-state="loaded"]):not([data-artwork-state="fallback"]):not([data-artwork-state="placeholder"]) {
   opacity: 0.72;
   filter: saturate(0.72) brightness(0.76);
 }
 
-.mdm-tile-art-wrap::before,
-.quick-dock-art-wrap::before {
+.mdm-tile-art-wrap::before {
   content: "";
   position: absolute;
   inset: 0;
@@ -1030,8 +920,7 @@ a.primary-btn {
     visibility 0.22s cubic-bezier(0.22, 1, 0.36, 1);
 }
 
-.mdm-tile-art-wrap::after,
-.quick-dock-art-wrap::after {
+.mdm-tile-art-wrap::after {
   content: "";
   position: absolute;
   top: 50%;
@@ -1053,18 +942,8 @@ a.primary-btn {
     visibility 0.22s cubic-bezier(0.22, 1, 0.36, 1);
 }
 
-.quick-dock-art-wrap::after {
-  width: 16px;
-  height: 16px;
-  margin-top: -8px;
-  margin-left: -8px;
-  border-width: 1.8px;
-}
-
 .mdm-tile-art-wrap[data-artwork-state="loading"]::before,
-.mdm-tile-art-wrap:not([data-artwork-state="loaded"]):not([data-artwork-state="fallback"]):not([data-artwork-state="placeholder"]):has(> img[data-artwork-url]:not([data-artwork-url=""]))::before,
-.quick-dock-art-wrap[data-artwork-state="loading"]::before,
-.quick-dock-art-wrap:not([data-artwork-state="loaded"]):not([data-artwork-state="fallback"]):not([data-artwork-state="placeholder"]):has(> img[data-artwork-url]:not([data-artwork-url=""]))::before {
+.mdm-tile-art-wrap:not([data-artwork-state="loaded"]):not([data-artwork-state="fallback"]):not([data-artwork-state="placeholder"]):has(> img[data-artwork-url]:not([data-artwork-url=""]))::before {
   opacity: 1;
   visibility: visible;
   transition: none;
@@ -1072,9 +951,7 @@ a.primary-btn {
 }
 
 .mdm-tile-art-wrap[data-artwork-state="loading"]::after,
-.mdm-tile-art-wrap:not([data-artwork-state="loaded"]):not([data-artwork-state="fallback"]):not([data-artwork-state="placeholder"]):has(> img[data-artwork-url]:not([data-artwork-url=""]))::after,
-.quick-dock-art-wrap[data-artwork-state="loading"]::after,
-.quick-dock-art-wrap:not([data-artwork-state="loaded"]):not([data-artwork-state="fallback"]):not([data-artwork-state="placeholder"]):has(> img[data-artwork-url]:not([data-artwork-url=""]))::after {
+.mdm-tile-art-wrap:not([data-artwork-state="loaded"]):not([data-artwork-state="fallback"]):not([data-artwork-state="placeholder"]):has(> img[data-artwork-url]:not([data-artwork-url=""]))::after {
   opacity: 1;
   visibility: visible;
   transition: none;
@@ -1126,8 +1003,6 @@ a.primary-btn {
 @media (prefers-reduced-motion: reduce) {
   .mdm-tile-art-wrap::before,
   .mdm-tile-art-wrap::after,
-  .quick-dock-art-wrap::before,
-  .quick-dock-art-wrap::after,
   .ygo-art-skeleton-shimmer,
   .ygo-art-skeleton-pulse-ring,
   .ygo-art-skeleton-pulse-core {
@@ -1137,20 +1012,16 @@ a.primary-btn {
 
   .card-list-thumb,
   .req-pill-thumb,
-  .quick-dock-tile img,
   .ygo-card-artwork-image,
   .ygo-card-artwork-loading-overlay,
   .mdm-tile-art-wrap::before,
-  .mdm-tile-art-wrap::after,
-  .quick-dock-art-wrap::before,
-  .quick-dock-art-wrap::after {
+  .mdm-tile-art-wrap::after {
     transition-duration: 0.01ms !important;
   }
 }
 
 .frame-border-pendulum .card-list-thumb,
-.frame-border-pendulum .req-pill-thumb,
-.quick-dock-tile.frame-border-pendulum img {
+.frame-border-pendulum .req-pill-thumb {
   object-position: center top;
 }
 
@@ -2212,7 +2083,8 @@ a.primary-btn {
   display: flex;
   align-items: center;
   gap: 0.4rem;
-  flex: 1 1 210px;
+  flex: 1 1 460px;
+  flex-wrap: wrap;
 }
 
 .similar-search-input {
@@ -2227,8 +2099,51 @@ a.primary-btn {
   transition: border-color 0.15s ease;
 }
 
+.similar-search-wrap > .similar-search-input {
+  flex: 1 1 180px;
+  min-width: 150px;
+  width: auto;
+}
+
 .similar-search-input:focus {
   border-color: #38bdf8;
+}
+
+.mdm-sort-controls-wrap {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.28rem;
+  flex-shrink: 0;
+}
+
+.mdm-facet-select.mdm-sort-select,
+.mdm-sort-select {
+  width: auto;
+  min-width: 156px;
+  max-width: 220px;
+  background: rgba(15, 23, 42, 0.92);
+  border: 1px solid rgba(71, 85, 105, 0.85);
+  border-radius: 6px;
+  padding: 0.28rem 0.5rem;
+  font-size: 0.75rem;
+  font-weight: 600;
+  color: #f8fafc;
+  outline: none;
+  cursor: pointer;
+  transition: border-color 0.14s ease, background 0.14s ease;
+}
+
+.mdm-facet-select.mdm-sort-select:hover,
+.mdm-facet-select.mdm-sort-select:focus,
+.mdm-sort-select:hover,
+.mdm-sort-select:focus {
+  border-color: #38bdf8;
+  background: rgba(30, 41, 59, 0.95);
+}
+
+.mdm-sort-dir-btn {
+  white-space: nowrap;
+  flex-shrink: 0;
 }
 
 .similar-pagination-controls {

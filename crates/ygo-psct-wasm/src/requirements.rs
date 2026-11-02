@@ -1,15 +1,32 @@
 use crate::components::requirement_drawer::format_friendly_group_title;
 use serde::Serialize;
 use std::collections::HashSet;
+pub use ygo_psct_core::db::CardSummary;
 use ygo_psct_core::db::{
     is_negative_or_excluded_card_reference, is_restriction_self_reference, CardIndex,
 };
 use ygo_psct_core::query::{
-    build_archetype_query, contains_ignore_ascii_case, decompose_composite_subtype_race_archetype,
+    build_archetype_query, compare_sortable_cards, decompose_composite_subtype_race_archetype,
     extract_queries_from_clause_with_anchor_info, format_archetype_label,
-    is_archetype_span_constrained_or_disjunctive, CardCategoryFilter, CardQuery, CardSearchFilter,
+    is_archetype_span_constrained_or_disjunctive, CardCategoryFilter, CardQuery, CardSortField,
+    SortDirection,
 };
-use ygo_psct_core::types::{ArtPointer, Block, CardData, CardDocument, EntitySpan};
+use ygo_psct_core::types::{Block, CardData, CardDocument, EntitySpan};
+
+/// Sorts a slice of `CardSummary` items in-place by the default `(CardSortField::Popularity, SortDirection::Desc)` order.
+pub fn sort_card_summaries_default(cards: &mut [CardSummary], index: Option<&CardIndex>) {
+    if cards.len() <= 1 {
+        return;
+    }
+    cards.sort_unstable_by(|a, b| {
+        compare_sortable_cards(
+            &a.to_sortable(index),
+            &b.to_sortable(index),
+            CardSortField::Popularity,
+            SortDirection::Desc,
+        )
+    });
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct ResolvedRequirementSet {
@@ -17,82 +34,6 @@ pub struct ResolvedRequirementSet {
     pub rule_note: String,
     pub query: CardQuery,
     pub cards: Vec<CardSummary>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub struct CardSummary {
-    pub id: u32,
-    pub name: String,
-    pub card_type_bits: u32,
-    pub attribute_bits: u32,
-    pub race_bits: u64,
-    pub level: u8,
-    pub scale: Option<u8>,
-    pub atk: i32,
-    pub def: i32,
-    pub setcode: u64,
-    pub art: Option<ArtPointer>,
-}
-
-impl From<&CardData> for CardSummary {
-    fn from(c: &CardData) -> Self {
-        Self {
-            id: c.id,
-            name: c.name.clone(),
-            card_type_bits: c.card_type.bits(),
-            attribute_bits: c.attribute.bits(),
-            race_bits: c.race.bits(),
-            level: c.level_or_rank(),
-            scale: if c.card_type.is_pendulum() {
-                Some(c.left_scale())
-            } else {
-                None
-            },
-            atk: c.atk,
-            def: c.def,
-            setcode: c.setcode,
-            art: c.art,
-        }
-    }
-}
-
-impl CardSummary {
-    #[inline]
-    pub const fn has_setcode(&self, target: u16) -> bool {
-        ygo_psct_core::archetype::packed_setcode_matches(self.setcode, target)
-    }
-
-    #[inline]
-    pub fn matches_filter(&self, filter: &CardSearchFilter, index: Option<&CardIndex>) -> bool {
-        if !filter.matches_full(
-            self.card_type_bits,
-            self.race_bits,
-            self.attribute_bits,
-            self.level,
-            self.scale,
-            self.atk,
-            self.def,
-        ) {
-            return false;
-        }
-        if filter.has_archetypes() {
-            return filter
-                .archetypes
-                .iter()
-                .map(String::as_str)
-                .chain(filter.archetype.as_deref())
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .any(|arch| {
-                    if let Some(idx) = index {
-                        idx.card_matches_archetype_filter(self.id, &self.name, self.setcode, arch)
-                    } else {
-                        contains_ignore_ascii_case(&self.name, arch)
-                    }
-                });
-        }
-        true
-    }
 }
 
 fn extract_text_fallback_name(query: &CardQuery) -> Option<&str> {
@@ -774,6 +715,12 @@ pub fn build_resolved_requirements(
         }
     }
 
+    for set in &mut out {
+        if set.label != "Specifically Named Cards" {
+            sort_card_summaries_default(&mut set.cards, Some(index));
+        }
+    }
+
     out
 }
 
@@ -781,7 +728,7 @@ pub fn build_resolved_requirements(
 mod tests {
     use super::*;
     use ygo_psct_core::db::CardIndex;
-    use ygo_psct_core::query::CorpusCategoryFilter;
+    use ygo_psct_core::query::{CardSearchFilter, CorpusCategoryFilter};
     use ygo_psct_core::types::{Attribute, CardType, Race};
 
     #[test]

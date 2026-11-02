@@ -1,4 +1,8 @@
-use crate::bridge::{fetch_index_from_browser_cache, register_hover_callbacks, sleep_ms};
+use crate::bridge::{
+    await_popularity_fetch, fetch_index_from_browser_cache, fetch_index_from_network_bypass_cache,
+    fetch_popularity_overlay_from_network, register_hover_callbacks, sleep_ms,
+    start_local_popularity_fetch,
+};
 use crate::components::card_hover_preview::{
     clear_hover_card_signal, show_hover_card_signal, CardHoverPreviewView, HoveredCardState,
 };
@@ -12,8 +16,8 @@ use crate::components::requirement_drawer::{
 };
 use crate::components::{
     describe_frame_tag_and_slug, format_card_subtitle, resolve_card_art_url_from_ptr,
-    resolve_card_placeholder_url, resolve_highlighted_step_range, resolve_ui_orb_asset_url,
-    resolve_ui_property_badge, ActiveRequirementQuery,
+    resolve_highlighted_step_range, resolve_ui_orb_asset_url, resolve_ui_property_badge,
+    ActiveRequirementQuery,
 };
 use crate::{build_resolved_requirements, CardSummary};
 use dioxus::prelude::*;
@@ -24,7 +28,8 @@ use wasm_bindgen::JsCast;
 use ygo_psct_core::compile_card;
 use ygo_psct_core::db::CardIndex;
 pub use ygo_psct_core::query::{
-    CardCategoryFilter, CardQuery, CardSearchFilter, CmpOp, RouteParamParseError,
+    CardCategoryFilter, CardQuery, CardSearchFilter, CardSortField, CmpOp, RouteParamParseError,
+    SortDirection,
 };
 use ygo_psct_core::rate_limiter::{paginate_items, EXPLORER_MODAL_PAGE_SIZE};
 use ygo_psct_core::types::{Attribute, CardData, CardType, ConjunctionKind, LinkMarkers, Race};
@@ -479,21 +484,6 @@ const LINK_MARKER_BUTTONS: &[(LinkMarkers, &str, &str)] = &[
     (LinkMarkers::BOTTOM_RIGHT, "↘", "Bottom-Right"),
 ];
 
-pub const QUICK_DOCK_IDS: &[u32] = &[
-    92714517, // Big Welcome Labrynth (Normal Trap)
-    24224830, // Called by the Grave (Quick-Play Spell ⚡)
-    41420027, // Solemn Judgment (Counter Trap ↩)
-    32909498, // Kashtira Fenrir (EARTH Effect Monster)
-    84815190, // Baronne de Fleur (WIND Synchro Monster)
-    29301450, // S:P Little Knight (DARK Link-2 Monster)
-    46986414, // Dark Magician (Normal Monster)
-    38033121, // Dark Magician Girl (Effect Monster)
-    37818794, // Red-Eyes Dark Dragoon (Fusion Monster)
-    84013237, // Number 39: Utopia (Xyz Monster)
-    76794549, // Astrograph Sorcerer (Pendulum Monster)
-    55410871, // Blue-Eyes Chaos MAX Dragon (Ritual Monster)
-];
-
 #[derive(Clone, Copy)]
 struct AppContext {
     card_index: Signal<Rc<CardIndex>>,
@@ -508,7 +498,6 @@ struct AppContext {
     active_conjunction: Signal<Option<ConjunctionKind>>,
     active_query: Signal<Option<ActiveRequirementQuery>>,
     is_playing: Signal<bool>,
-    hovered_card: Signal<Option<HoveredCardState>>,
 }
 
 /// Root Dioxus application mounting the declarative `Router::<Route>`.
@@ -566,7 +555,6 @@ pub fn AppShell() -> Element {
         active_conjunction,
         active_query,
         is_playing,
-        hovered_card,
     });
 
     // Register global hover preview show/dismiss bridge callbacks once on mount
@@ -588,28 +576,80 @@ pub fn AppShell() -> Element {
         dismiss_cb.forget();
     });
 
-    // Load `cards-index.bin` from IndexedDB / network on mount
+    // Load `cards-index.bin` and local `popularity.bin` (+ cached IDB overlay) immediately without blocking
+    // on external `db.ygoprodeck.com` requests, then apply any fresh network overlay asynchronously.
     use_effect(move || {
         spawn(async move {
+            let local_pop_promise = start_local_popularity_fetch();
+            let mut loaded_opt = None;
             if let Some(payload) = fetch_index_from_browser_cache().await {
                 if let Some(bytes) = payload.bytes {
                     if let Ok(loaded) = CardIndex::from_bincode_bytes(&bytes) {
-                        let (mode, target_id, _) = *last_synced_target.peek();
-                        if mode == ActiveMode::Corpus {
-                            if let Some(updated_card) = loaded.get_card(target_id).cloned() {
-                                if *editor_card.peek() != updated_card {
-                                    sync_step_signals_for_card(
-                                        &updated_card,
-                                        &loaded,
-                                        0,
-                                        &mut active_step_idx,
-                                        &mut active_step_range,
-                                    );
-                                    editor_card.set(updated_card);
-                                }
-                            }
+                        loaded_opt = Some(loaded);
+                    }
+                }
+            }
+            if loaded_opt.is_none() {
+                if let Some(fresh_payload) = fetch_index_from_network_bypass_cache().await {
+                    if let Some(fresh_bytes) = fresh_payload.bytes {
+                        if let Ok(fresh_loaded) = CardIndex::from_bincode_bytes(&fresh_bytes) {
+                            loaded_opt = Some(fresh_loaded);
                         }
-                        card_index.set(Rc::new(loaded));
+                    }
+                }
+            }
+
+            let pop_payload = await_popularity_fetch(local_pop_promise).await;
+            let needs_overlay_network_refresh = pop_payload
+                .as_ref()
+                .is_none_or(|p| p.overlay_source != "idb-hit");
+
+            if let Some(mut loaded) = loaded_opt {
+                if let Some(ref pop) = pop_payload {
+                    if let Some(ref sidecar) = pop.sidecar_bytes {
+                        let _ = loaded.apply_popularity_sidecar_bytes(sidecar);
+                    }
+                    if let Some(ref triplets) = pop.overlay_triplets {
+                        loaded.apply_popularity_overlay_triplets(triplets);
+                    }
+                }
+                let (mode, target_id, _) = *last_synced_target.peek();
+                if mode == ActiveMode::Corpus {
+                    if let Some(updated_card) = loaded.get_card(target_id).cloned() {
+                        sync_step_signals_for_card(
+                            &updated_card,
+                            &loaded,
+                            0,
+                            &mut active_step_idx,
+                            &mut active_step_range,
+                        );
+                        if *editor_card.peek() != updated_card {
+                            editor_card.set(updated_card);
+                        }
+                    }
+                }
+                card_index.set(Rc::new(loaded));
+            } else if let Some(ref pop) = pop_payload {
+                let has_sidecar = pop.sidecar_bytes.as_ref().is_some_and(|b| !b.is_empty());
+                let has_overlay = pop.overlay_triplets.as_ref().is_some_and(|t| !t.is_empty());
+                if has_sidecar || has_overlay {
+                    let mut idx_rc = card_index.write();
+                    let idx_mut = Rc::make_mut(&mut *idx_rc);
+                    if let Some(ref sidecar) = pop.sidecar_bytes {
+                        let _ = idx_mut.apply_popularity_sidecar_bytes(sidecar);
+                    }
+                    if let Some(ref triplets) = pop.overlay_triplets {
+                        idx_mut.apply_popularity_overlay_triplets(triplets);
+                    }
+                }
+            }
+
+            if needs_overlay_network_refresh {
+                if let Some(fresh_triplets) = fetch_popularity_overlay_from_network().await {
+                    if !fresh_triplets.is_empty() {
+                        let mut idx_rc = card_index.write();
+                        Rc::make_mut(&mut *idx_rc)
+                            .apply_popularity_overlay_triplets(&fresh_triplets);
                     }
                 }
             }
@@ -630,13 +670,14 @@ pub fn AppShell() -> Element {
 
     // Filtered card list for the Card Database Explorer modal
     // Paginates `&CardData` references BEFORE converting the <=30 visible page items to `CardSummary`
-    let q_for_memo = q.clone();
     let idx_for_memo = idx_rc.clone();
     let active_explorer_filter = explorer_filter();
     let explorer_facet_count = active_explorer_filter.total_active_filter_count();
     let has_active_explorer_facets = explorer_facet_count > 0;
+    let has_explorer_sort = active_explorer_filter.has_explicit_sort();
+    let (explorer_sort_field, explorer_sort_dir) = active_explorer_filter.effective_sort();
 
-    // Immediately dismiss any active hover preview when route, modal, page, tab, or filter state changes
+    // Immediately dismiss any active hover preview when route, modal, page, tab, filter, or sort state changes
     let mut last_hover_route_state = use_signal(|| {
         (
             overlay_is_open,
@@ -645,6 +686,8 @@ pub fn AppShell() -> Element {
             current_tab,
             q.clone(),
             explorer_facet_count,
+            explorer_sort_field,
+            explorer_sort_dir,
             show_explorer_filters(),
         )
     });
@@ -655,6 +698,8 @@ pub fn AppShell() -> Element {
         current_tab,
         q.clone(),
         explorer_facet_count,
+        explorer_sort_field,
+        explorer_sort_dir,
         show_explorer_filters(),
     );
     if *last_hover_route_state.peek() != cur_hover_route_state {
@@ -662,22 +707,29 @@ pub fn AppShell() -> Element {
         clear_hover_card_signal(hovered_card);
     }
 
-    let (total_filtered_count, matched_refs) = if overlay_is_open {
-        idx_for_memo.filter_cards(
-            &q_for_memo,
-            &active_explorer_filter,
-            idx_for_memo.cards().len(),
-        )
-    } else {
-        (0, Vec::new())
-    };
+    let mut explorer_query_state = use_signal(|| (overlay_is_open, q.clone()));
+    if explorer_query_state.peek().0 != overlay_is_open || explorer_query_state.peek().1 != q {
+        explorer_query_state.set((overlay_is_open, q.clone()));
+    }
+    let explorer_filtered_ids = use_memo(move || {
+        let (is_open, ref query_str) = *explorer_query_state.read();
+        if !is_open {
+            return Rc::<[u32]>::from(&[][..]);
+        }
+        let idx = card_index();
+        let filter = explorer_filter();
+        let (_, matched) = idx.filter_cards(query_str, &filter, idx.cards().len());
+        let ids: Vec<u32> = matched.into_iter().map(|c| c.id).collect();
+        Rc::<[u32]>::from(ids)
+    });
+    let matched_ids = explorer_filtered_ids();
+    let total_filtered_count = matched_ids.len();
     let explorer_page_slice =
-        paginate_items(&matched_refs, requested_page, EXPLORER_MODAL_PAGE_SIZE);
+        paginate_items(&matched_ids, requested_page, EXPLORER_MODAL_PAGE_SIZE);
     let filtered_cards: Vec<CardSummary> = explorer_page_slice
         .items
         .iter()
-        .copied()
-        .map(CardSummary::from)
+        .filter_map(|&cid| idx_for_memo.get_card(cid).map(CardSummary::from))
         .collect();
     let explorer_cur_page = explorer_page_slice.page;
     let explorer_total_pages = explorer_page_slice.total_pages;
@@ -844,6 +896,45 @@ pub fn AppShell() -> Element {
                                     });
                                 },
                             }
+                            div { class: "mdm-sort-controls-wrap",
+                                select {
+                                    id: "explorer-sort-select",
+                                    class: "mdm-facet-select mdm-sort-select",
+                                    "data-sort-select": "explorer",
+                                    "aria-label": "Sort cards by",
+                                    value: "{explorer_sort_field.code()}",
+                                    onchange: move |evt| {
+                                        if let Some(next_field) = CardSortField::from_code(&evt.value()) {
+                                            let mut next_f = explorer_filter();
+                                            next_f.set_sort_field(next_field);
+                                            explorer_filter.set(next_f);
+                                            reset_browse_page();
+                                        }
+                                    },
+                                    for &field_opt in CardSortField::ALL {
+                                        option {
+                                            value: "{field_opt.code()}",
+                                            selected: explorer_sort_field == field_opt,
+                                            "Sort: {field_opt.label()}"
+                                        }
+                                    }
+                                }
+                                button {
+                                    r#type: "button",
+                                    id: "explorer-sort-dir-btn",
+                                    class: "pagination-btn mdm-sort-dir-btn",
+                                    "data-sort-dir-toggle": "explorer",
+                                    "data-sort-dir": "{explorer_sort_dir.code()}",
+                                    title: "Toggle ascending / descending sort order",
+                                    onclick: move |_| {
+                                        let mut next_f = explorer_filter();
+                                        next_f.toggle_sort_direction();
+                                        explorer_filter.set(next_f);
+                                        reset_browse_page();
+                                    },
+                                    "{explorer_sort_dir.button_label()}"
+                                }
+                            }
                             button {
                                 r#type: "button",
                                 id: "explorer-toggle-filters-btn",
@@ -867,7 +958,7 @@ pub fn AppShell() -> Element {
                                     "Filters ▾"
                                 }
                             }
-                            if !q.is_empty() || has_active_explorer_facets {
+                            if !q.is_empty() || has_active_explorer_facets || has_explorer_sort {
                                 Link {
                                     to: Route::Browse {
                                         q: String::new(),
@@ -1019,6 +1110,7 @@ fn Browse(q: String, page: usize) -> Element {
             sandbox_preset: None,
             req_preset: None,
             q,
+            overlay_is_open: true,
         }
     }
 }
@@ -1140,11 +1232,10 @@ fn WorkspaceRouteContent(
     sandbox_preset: Option<SandboxPresetKey>,
     req_preset: Option<RequirementPresetKey>,
     q: String,
+    #[props(default = false)] overlay_is_open: bool,
 ) -> Element {
     let mut ctx = use_context::<AppContext>();
     let nav = use_navigator();
-    let current_route = use_route::<Route>();
-    let overlay_is_open = current_route.is_browse_open();
 
     // Keep last corpus card ID and tab updated for `/browse` and `/studio` return links
     if mode == ActiveMode::Corpus && card_id != 99999999 && (ctx.last_corpus_card_id)() != card_id {
@@ -1330,23 +1421,11 @@ fn WorkspaceRouteContent(
         current_card.def,
     );
 
-    // Quick Showcase Dock (Featured Cards)
-    let quick_dock_cards: Vec<CardSummary> = QUICK_DOCK_IDS
-        .iter()
-        .filter_map(|&cid| idx_rc.get_card(cid).map(CardSummary::from))
-        .collect();
-
-    let nav_target_tab = if current_tab == WorkspaceTab::Studio {
-        WorkspaceTab::Matches
-    } else {
-        current_tab
-    };
-
     let mut editor_card_sig = ctx.editor_card;
 
     rsx! {
         main { class: "workspace-grid",
-            // Left Stage: Organic Hero Card Showcase + Quick Showcase Dock
+            // Left Stage: Organic Hero Card Showcase
             aside { class: "panel panel-left hero-card-stage",
                 div {
                     class: "svg-card-stage",
@@ -1366,89 +1445,6 @@ fn WorkspaceRouteContent(
                                 let mut card = editor_card_sig.write();
                                 toggle_card_link_marker(&mut card, marker, false);
                             },
-                        }
-                    }
-                }
-
-                // Organic Quick Showcase Dock (Featured Cards)
-                div { class: "hero-quick-dock",
-                    div { class: "quick-dock-header",
-                        span { class: "quick-dock-title", "Featured Cards" }
-                        Link {
-                            to: Route::Browse {
-                                q: q.clone(),
-                                page: 0,
-                            },
-                            id: "hero-browse-btn",
-                            class: "quick-dock-browse-btn",
-                            "All {idx_rc.cards().len()} Cards ↗"
-                        }
-                    }
-                    div {
-                        class: "quick-dock-grid",
-                        for dock_card in quick_dock_cards {
-                            {
-                                let dcid = dock_card.id;
-                                let d_selected = mode == ActiveMode::Corpus && current_card.id == dcid;
-                                let (_, d_frame) = describe_frame_tag_and_slug(dock_card.card_type_bits);
-                                let d_url = if !overlay_is_open {
-                                    resolve_card_art_url_from_ptr(dcid, dock_card.art)
-                                } else {
-                                    None
-                                };
-                                let d_data_art_url = d_url.as_deref().unwrap_or("");
-                                let d_placeholder = resolve_card_placeholder_url(dcid, dock_card.card_type_bits);
-                                let d_cls = if d_selected {
-                                    format!("quick-dock-tile frame-border-{d_frame} active")
-                                } else {
-                                    format!("quick-dock-tile frame-border-{d_frame}")
-                                };
-                                let q_for_dock = q.clone();
-                                let hover_sig = ctx.hovered_card;
-                                rsx! {
-                                    Link {
-                                        key: "dock-{dcid}",
-                                        to: Route::CardTab {
-                                            card_id: dcid,
-                                            tab: nav_target_tab,
-                                            q: q_for_dock,
-                                        },
-                                        class: "{d_cls}",
-                                        "data-dock-card-id": "{dcid}",
-                                        "data-card-id": "{dcid}",
-                                        onclick: move |_| {
-                                            clear_hover_card_signal(hover_sig);
-                                        },
-                                        div {
-                                            class: "quick-dock-art-wrap",
-                                            "data-card-id": "{dcid}",
-                                            onmouseenter: move |evt| {
-                                                let coords = evt.client_coordinates();
-                                                show_hover_card_signal(hover_sig, dcid, coords.x, coords.y);
-                                            },
-                                            img {
-                                                class: "quick-dock-thumb",
-                                                src: "{d_placeholder}",
-                                                "data-artwork-url": "{d_data_art_url}",
-                                                "data-fallback-src": "{d_placeholder}",
-                                                "data-card-id": "{dcid}",
-                                                alt: "{dock_card.name}",
-                                                decoding: "async",
-                                                width: "56",
-                                                height: "56",
-                                            }
-                                        }
-                                        span {
-                                            class: "quick-dock-name",
-                                            onmouseenter: move |evt| {
-                                                let coords = evt.client_coordinates();
-                                                show_hover_card_signal(hover_sig, dcid, coords.x, coords.y);
-                                            },
-                                            "{dock_card.name}"
-                                        }
-                                    }
-                                }
-                            }
                         }
                     }
                 }
@@ -2015,6 +2011,7 @@ fn apply_sandbox_preset(
         setcode: 0,
         desc: preset.desc.to_string(),
         art: None,
+        release_date: 0,
     };
     sync_step_signals_for_card(&synthetic, index, 0, active_step_idx, active_step_range);
     active_query.set(None);

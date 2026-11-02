@@ -3,14 +3,17 @@ use crate::components::card_hover_preview::{clear_hover_card_signal, HoveredCard
 use crate::components::card_tile::{CardTileVariant, CardTileView};
 use crate::components::filter_panel::{CardFilterPanelView, PoolCapabilities};
 use crate::components::ActiveRequirementQuery;
-use crate::requirements::matches_non_archetype_constraints;
+use crate::requirements::{matches_non_archetype_constraints, sort_card_summaries_default};
 use crate::{CardSummary, ResolvedRequirementSet};
 use dioxus::prelude::*;
 use std::collections::HashMap;
 use std::rc::Rc;
 use ygo_psct_core::db::CardIndex;
 use ygo_psct_core::fuzzy::{score_name, PreparedQuery};
-use ygo_psct_core::query::{CardQuery, CardSearchFilter, CorpusCategoryFilter};
+use ygo_psct_core::query::{
+    cmp_card_names_ascii_insensitive, compare_sortable_cards, CardQuery, CardSearchFilter,
+    CardSortField, CorpusCategoryFilter, SortableCard,
+};
 use ygo_psct_core::rate_limiter::{
     compute_section_page_size, paginate_items, MAX_DRAWER_TOTAL_CARDS,
 };
@@ -228,17 +231,46 @@ pub fn filter_similar_cards_refs<'a>(
         }
         true
     };
+    let (sort_field, sort_dir) = filter.effective_sort();
     if raw_query.trim().is_empty() {
+        if filter.has_explicit_sort() || index.is_some() {
+            let mut sortable_matched: Vec<(SortableCard<'a>, &'a CardSummary)> = cards
+                .iter()
+                .filter(|c| matches_card_summary(c))
+                .map(|c| (c.to_sortable(index), c))
+                .collect();
+            sortable_matched
+                .sort_unstable_by(|a, b| compare_sortable_cards(&a.0, &b.0, sort_field, sort_dir));
+            return sortable_matched.into_iter().map(|(_, c)| c).collect();
+        }
         return cards.iter().filter(|c| matches_card_summary(c)).collect();
     }
     let prepared = PreparedQuery::new(raw_query);
-    let mut scored: Vec<(i32, &'a CardSummary)> = cards
+    let mut scored: Vec<(i32, SortableCard<'a>, &'a CardSummary)> = cards
         .iter()
         .filter(|c| matches_card_summary(c))
-        .filter_map(|c| score_name(&c.name, &prepared).map(|s| (s, c)))
+        .filter_map(|c| {
+            let score = if let Some(idx) = index {
+                idx.score_card_fuzzy(c.id, &c.name, &prepared)
+            } else {
+                score_name(&c.name, &prepared)
+            };
+            score.map(|s| (s, c.to_sortable(index), c))
+        })
         .collect();
-    scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.name.cmp(&b.1.name)));
-    scored.into_iter().map(|(_, c)| c).collect()
+    if filter.has_explicit_sort() {
+        scored.sort_unstable_by(|a, b| {
+            compare_sortable_cards(&a.1, &b.1, sort_field, sort_dir).then_with(|| b.0.cmp(&a.0))
+        });
+    } else {
+        scored.sort_unstable_by(|a, b| {
+            b.0.cmp(&a.0)
+                .then_with(|| b.1.popularity_score.cmp(&a.1.popularity_score))
+                .then_with(|| b.1.centrality_score.cmp(&a.1.centrality_score))
+                .then_with(|| cmp_card_names_ascii_insensitive(a.1.name, a.1.id, b.1.name, b.1.id))
+        });
+    }
+    scored.into_iter().map(|(_, _, c)| c).collect()
 }
 
 /// Pre-filters `CardSummary` items by bitwise `CardSearchFilter` facets before running fuzzy name scoring.
@@ -248,7 +280,11 @@ pub fn filter_similar_cards_with_facets(
     filter: &CardSearchFilter,
     index: Option<&CardIndex>,
 ) -> Vec<CardSummary> {
-    if raw_query.trim().is_empty() && filter.is_empty() {
+    if raw_query.trim().is_empty()
+        && filter.is_empty()
+        && !filter.has_explicit_sort()
+        && index.is_none()
+    {
         return cards.to_vec();
     }
     filter_similar_cards_refs(cards, raw_query, filter, index)
@@ -390,6 +426,8 @@ pub fn expand_requirements_for_drawer(
                 }
             }
 
+            sort_card_summaries_default(&mut matches, Some(idx_rc));
+
             if extract_primary_archetype_name(&req.query).is_some() && !matches.is_empty() {
                 if let Some(existing_same_cards) = card_requirements.iter().find(|existing| {
                     extract_primary_archetype_name(&existing.query).is_some()
@@ -471,12 +509,16 @@ pub fn RequirementDrawerView(
     }
 
     let idx_rc = card_index();
-    let expanded_requirements = expand_requirements_for_drawer(
-        current_card_id,
-        &card_requirements,
-        active_req.as_ref(),
-        &idx_rc,
-    );
+    let expanded_requirements = if active_req.is_some() {
+        expand_requirements_for_drawer(
+            current_card_id,
+            &card_requirements,
+            active_req.as_ref(),
+            &idx_rc,
+        )
+    } else {
+        card_requirements
+    };
 
     let group_count = expanded_requirements.len().max(1);
     let section_page_size = compute_section_page_size(group_count, MAX_DRAWER_TOTAL_CARDS).max(6);
@@ -535,6 +577,8 @@ pub fn RequirementDrawerView(
                                 .unwrap_or_default();
                             let entry_facet_count = entry_filter.total_active_filter_count();
                             let has_entry_facets = entry_facet_count > 0;
+                            let has_entry_sort = entry_filter.has_explicit_sort();
+                            let (sec_sort_field, sec_sort_dir) = entry_filter.effective_sort();
                             let is_filter_open = section_filter_open()
                                 .get(&set_idx)
                                 .copied()
@@ -550,21 +594,21 @@ pub fn RequirementDrawerView(
                                 range_start,
                                 range_end,
                                 visible_cards,
-                            ) = if search_val.trim().is_empty() && !has_entry_facets {
-                                let page_slice = paginate_items(
-                                    &set.cards,
-                                    requested_page,
-                                    section_page_size,
-                                );
+                            ) = if search_val.trim().is_empty()
+                                && !has_entry_facets
+                                && !has_entry_sort
+                            {
+                                let page_slice =
+                                    paginate_items(&set.cards, requested_page, section_page_size);
                                 (
-                                    total_unfiltered,
+                                    set.cards.len(),
                                     page_slice.page,
                                     page_slice.total_pages,
                                     page_slice.has_prev,
                                     page_slice.has_next,
                                     page_slice.display_start,
                                     page_slice.display_end,
-                                    page_slice.items,
+                                    page_slice.items.to_vec(),
                                 )
                             } else {
                                 let filtered_refs = filter_similar_cards_refs(
@@ -611,7 +655,7 @@ pub fn RequirementDrawerView(
                                         }
                                     }
 
-                                    // Per-section search, filter toggle & pagination toolbar
+                                    // Per-section search, sort, filter toggle & pagination toolbar
                                     div {
                                         class: "similar-cards-toolbar",
                                         "data-section-toolbar": "{set_idx}",
@@ -639,6 +683,45 @@ pub fn RequirementDrawerView(
                                                     "Clear"
                                                 }
                                             }
+                                            div { class: "mdm-sort-controls-wrap",
+                                                select {
+                                                    class: "mdm-facet-select mdm-sort-select",
+                                                    "data-similar-sort": "{set_idx}",
+                                                    "data-sort-select": "section-{set_idx}",
+                                                    "aria-label": "Sort {friendly_title} cards by",
+                                                    value: "{sec_sort_field.code()}",
+                                                    onchange: move |evt| {
+                                                        if let Some(next_field) = CardSortField::from_code(&evt.value()) {
+                                                            let mut next_f = section_filters().get(&set_idx).cloned().unwrap_or_default();
+                                                            next_f.set_sort_field(next_field);
+                                                            section_filters.write().insert(set_idx, next_f);
+                                                            section_pages.write().insert(set_idx, 0);
+                                                        }
+                                                    },
+                                                    for &field_opt in CardSortField::ALL {
+                                                        option {
+                                                            value: "{field_opt.code()}",
+                                                            selected: sec_sort_field == field_opt,
+                                                            "Sort: {field_opt.label()}"
+                                                        }
+                                                    }
+                                                }
+                                                button {
+                                                    r#type: "button",
+                                                    class: "pagination-btn mdm-sort-dir-btn",
+                                                    "data-similar-sort-dir": "{set_idx}",
+                                                    "data-sort-dir-toggle": "section-{set_idx}",
+                                                    "data-sort-dir": "{sec_sort_dir.code()}",
+                                                    title: "Toggle ascending / descending sort order",
+                                                    onclick: move |_| {
+                                                        let mut next_f = section_filters().get(&set_idx).cloned().unwrap_or_default();
+                                                        next_f.toggle_sort_direction();
+                                                        section_filters.write().insert(set_idx, next_f);
+                                                        section_pages.write().insert(set_idx, 0);
+                                                    },
+                                                    "{sec_sort_dir.button_label()}"
+                                                }
+                                            }
                                             button {
                                                 r#type: "button",
                                                 class: if is_filter_open || has_entry_facets {
@@ -663,7 +746,7 @@ pub fn RequirementDrawerView(
                                                     "Filters ▾"
                                                 }
                                             }
-                                            if has_entry_facets {
+                                            if has_entry_facets || has_entry_sort {
                                                 button {
                                                     r#type: "button",
                                                     class: "filter-chip mdm-reset-chip",
@@ -729,7 +812,7 @@ pub fn RequirementDrawerView(
                                                     pool_cards: Some(section_pool_cards),
                                                     reset_epoch: sec_reset_ep,
                                                     on_change: move |next_filter: CardSearchFilter| {
-                                                        if next_filter.is_empty() {
+                                                        if next_filter.is_empty() && !next_filter.has_explicit_sort() {
                                                             section_filters.write().remove(&set_idx);
                                                         } else {
                                                             section_filters.write().insert(set_idx, next_filter);
@@ -809,7 +892,7 @@ pub fn build_resolved_archetype_sections(
     let resolved_archs = idx.archetypes_for_card(card);
     let mut sections = Vec::with_capacity(resolved_archs.len());
     for arch in resolved_archs {
-        let member_cards: Vec<CardSummary> = idx
+        let mut member_cards: Vec<CardSummary> = idx
             .cards_for_resolved_archetype(arch)
             .into_iter()
             .map(CardSummary::from)
@@ -817,6 +900,7 @@ pub fn build_resolved_archetype_sections(
         if member_cards.is_empty() {
             continue;
         }
+        sort_card_summaries_default(&mut member_cards, Some(idx));
         let capabilities = PoolCapabilities::from_summaries(&member_cards);
         let is_direct_member = arch.setcodes.iter().any(|&sc| {
             sc != 0 && ygo_psct_core::archetype::packed_setcode_matches(card.setcode, sc)
@@ -1052,6 +1136,8 @@ pub fn ArchetypeMembershipView(
                                 .unwrap_or_default();
                             let entry_facet_count = entry_filter.total_active_filter_count();
                             let has_entry_facets = entry_facet_count > 0;
+                            let has_entry_sort = entry_filter.has_explicit_sort();
+                            let (sec_sort_field, sec_sort_dir) = entry_filter.effective_sort();
                             let is_filter_open = section_filter_open()
                                 .get(&sec_idx)
                                 .copied()
@@ -1067,21 +1153,24 @@ pub fn ArchetypeMembershipView(
                                 range_start,
                                 range_end,
                                 visible_cards,
-                            ) = if search_val.trim().is_empty() && !has_entry_facets {
+                            ) = if search_val.trim().is_empty()
+                                && !has_entry_facets
+                                && !has_entry_sort
+                            {
                                 let page_slice = paginate_items(
                                     &arch_sec.cards,
                                     requested_page,
                                     section_page_size,
                                 );
                                 (
-                                    total_unfiltered,
+                                    arch_sec.cards.len(),
                                     page_slice.page,
                                     page_slice.total_pages,
                                     page_slice.has_prev,
                                     page_slice.has_next,
                                     page_slice.display_start,
                                     page_slice.display_end,
-                                    page_slice.items,
+                                    page_slice.items.to_vec(),
                                 )
                             } else {
                                 let filtered_refs = filter_similar_cards_refs(
@@ -1135,7 +1224,7 @@ pub fn ArchetypeMembershipView(
                                         }
                                     }
 
-                                    // Per-section search, filter toggle & pagination toolbar
+                                    // Per-section search, sort, filter toggle & pagination toolbar
                                     div {
                                         class: "similar-cards-toolbar",
                                         "data-archetype-toolbar": "{sec_idx}",
@@ -1163,6 +1252,45 @@ pub fn ArchetypeMembershipView(
                                                     "Clear"
                                                 }
                                             }
+                                            div { class: "mdm-sort-controls-wrap",
+                                                select {
+                                                    class: "mdm-facet-select mdm-sort-select",
+                                                    "data-archetype-sort": "{sec_idx}",
+                                                    "data-sort-select": "archetype-{sec_idx}",
+                                                    "aria-label": "Sort {arch_raw_name} cards by",
+                                                    value: "{sec_sort_field.code()}",
+                                                    onchange: move |evt| {
+                                                        if let Some(next_field) = CardSortField::from_code(&evt.value()) {
+                                                            let mut next_f = section_filters().get(&sec_idx).cloned().unwrap_or_default();
+                                                            next_f.set_sort_field(next_field);
+                                                            section_filters.write().insert(sec_idx, next_f);
+                                                            section_pages.write().insert(sec_idx, 0);
+                                                        }
+                                                    },
+                                                    for &field_opt in CardSortField::ALL {
+                                                        option {
+                                                            value: "{field_opt.code()}",
+                                                            selected: sec_sort_field == field_opt,
+                                                            "Sort: {field_opt.label()}"
+                                                        }
+                                                    }
+                                                }
+                                                button {
+                                                    r#type: "button",
+                                                    class: "pagination-btn mdm-sort-dir-btn",
+                                                    "data-archetype-sort-dir": "{sec_idx}",
+                                                    "data-sort-dir-toggle": "archetype-{sec_idx}",
+                                                    "data-sort-dir": "{sec_sort_dir.code()}",
+                                                    title: "Toggle ascending / descending sort order",
+                                                    onclick: move |_| {
+                                                        let mut next_f = section_filters().get(&sec_idx).cloned().unwrap_or_default();
+                                                        next_f.toggle_sort_direction();
+                                                        section_filters.write().insert(sec_idx, next_f);
+                                                        section_pages.write().insert(sec_idx, 0);
+                                                    },
+                                                    "{sec_sort_dir.button_label()}"
+                                                }
+                                            }
                                             button {
                                                 r#type: "button",
                                                 class: if is_filter_open || has_entry_facets {
@@ -1187,7 +1315,7 @@ pub fn ArchetypeMembershipView(
                                                     "Filters ▾"
                                                 }
                                             }
-                                            if has_entry_facets {
+                                            if has_entry_facets || has_entry_sort {
                                                 button {
                                                     r#type: "button",
                                                     class: "filter-chip mdm-reset-chip",
@@ -1252,7 +1380,7 @@ pub fn ArchetypeMembershipView(
                                                     pool_cards: Some(arch_sec.cards.clone()),
                                                     reset_epoch: sec_reset_ep,
                                                     on_change: move |next_filter: CardSearchFilter| {
-                                                        if next_filter.is_empty() {
+                                                        if next_filter.is_empty() && !next_filter.has_explicit_sort() {
                                                             section_filters.write().remove(&sec_idx);
                                                         } else {
                                                             section_filters.write().insert(sec_idx, next_filter);
@@ -1626,5 +1754,284 @@ mod tests {
         let twin = index.get_card(43898403).expect("Twin Twisters");
         let twin_sections = build_resolved_archetype_sections(twin, &index);
         assert!(twin_sections.is_empty());
+    }
+
+    #[test]
+    fn requirement_drawer_supports_all_eight_sort_fields_and_popularity_tie_breaking() {
+        use ygo_psct_core::query::SortDirection;
+        let mut index = CardIndex::builtin_demo_index();
+        index.set_popularity_ranks(&[(29301450, 1), (14558127, 2), (92714517, 3)]);
+        let all_summaries: Vec<CardSummary> = index.cards().iter().map(CardSummary::from).collect();
+
+        // 1. Default empty query with Some(&index) sorts by Popularity Desc (S:P Little Knight #1, Ash Blossom #2, Big Welcome #3)
+        let default_sorted = filter_similar_cards_refs(
+            &all_summaries,
+            "",
+            &CardSearchFilter::default(),
+            Some(&index),
+        );
+        assert_eq!(default_sorted[0].id, 29301450);
+        assert_eq!(default_sorted[1].id, 14558127);
+        assert_eq!(default_sorted[2].id, 92714517);
+
+        // 2. Verify all 8 sort fields in both Desc and Asc on CardSummary slices
+        for &field in CardSortField::ALL {
+            let mut f = CardSearchFilter::default();
+            f.set_sort_field(field);
+            assert_eq!(f.effective_sort(), (field, field.default_direction()));
+            let default_dir_res =
+                filter_similar_cards_with_facets(&all_summaries, "", &f, Some(&index));
+            assert_eq!(default_dir_res.len(), all_summaries.len());
+
+            f.toggle_sort_direction();
+            assert_eq!(
+                f.effective_sort(),
+                (field, field.default_direction().toggle())
+            );
+            let toggled_dir_res =
+                filter_similar_cards_with_facets(&all_summaries, "", &f, Some(&index));
+            assert_eq!(toggled_dir_res.len(), all_summaries.len());
+            assert_ne!(
+                default_dir_res[0].id, toggled_dir_res[0].id,
+                "Toggling sort direction for {field:?} must change top card"
+            );
+
+            // Verify Spells/Traps never appear at the top of ATK, DEF, LevelRankLink, or Scale sorts in either direction
+            if matches!(
+                field,
+                CardSortField::Atk
+                    | CardSortField::Def
+                    | CardSortField::LevelRankLink
+                    | CardSortField::Scale
+            ) {
+                for res in [&default_dir_res, &toggled_dir_res] {
+                    let top_ct = CardType::from_bits_truncate(res[0].card_type_bits);
+                    assert!(
+                        top_ct.is_monster(),
+                        "Top card for {field:?} must be a monster, got {}",
+                        res[0].name
+                    );
+                    if field == CardSortField::Def {
+                        assert!(
+                            !top_ct.contains(CardType::LINK),
+                            "Top card for DEF sort must not be a Link monster"
+                        );
+                    }
+                    if field == CardSortField::Scale {
+                        assert!(
+                            top_ct.is_pendulum(),
+                            "Top card for Scale sort must be a Pendulum monster"
+                        );
+                    }
+                }
+            }
+        }
+
+        // 3. Explicit Release Date sort (Newest vs Oldest)
+        let mut rel_f = CardSearchFilter::default();
+        rel_f.set_sort_field(CardSortField::ReleaseDate);
+        let newest = filter_similar_cards_with_facets(&all_summaries, "", &rel_f, Some(&index));
+        rel_f.sort_dir = Some(SortDirection::Asc);
+        let oldest = filter_similar_cards_with_facets(&all_summaries, "", &rel_f, Some(&index));
+        assert!(newest[0].release_date > oldest[0].release_date);
+        assert_eq!(oldest[0].name, "Dark Magician");
+    }
+
+    #[test]
+    fn full_corpus_related_cards_and_archetype_submenus_populate_and_sort_across_all_fields() {
+        use crate::build_resolved_requirements;
+        use std::path::PathBuf;
+        use ygo_psct_core::compile_card;
+        use ygo_psct_core::query::SortDirection;
+
+        let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        let root = manifest_dir
+            .parent()
+            .and_then(|p| p.parent())
+            .expect("workspace root");
+        let index_path = root.join("web/public/data/cards-index.bin");
+        let bytes = std::fs::read(&index_path).expect("read web/public/data/cards-index.bin");
+        let mut index =
+            CardIndex::from_bincode_bytes(&bytes).expect("deserialize full cards-index.bin");
+        assert!(
+            index.cards().len() >= 14000,
+            "Expected >= 14000 cards in cards-index.bin, got {}",
+            index.cards().len()
+        );
+
+        let pop_path = root.join("web/public/data/popularity.bin");
+        if pop_path.exists() {
+            let pop_bytes = std::fs::read(&pop_path).expect("read popularity.bin");
+            let ranked = index
+                .apply_popularity_sidecar_bytes(&pop_bytes)
+                .expect("apply popularity.bin");
+            assert!(ranked > 2000);
+        }
+
+        // Verify Related Cards (RequirementDrawerView) and Archetype Membership (ArchetypeMembershipView)
+        // for representative staple/archetype cards across the full 14,139-card corpus
+        type CorpusDrawerCase<'a> = (u32, usize, &'a [(&'a str, usize)]);
+        let cases: &[CorpusDrawerCase<'_>] = &[
+            // Big Welcome Labrynth: 3 requirement groups, "Welcome Labrynth" (>=4) & "Labrynth" (>=14) archetypes
+            (92714517, 3, &[("Welcome Labrynth", 4), ("Labrynth", 14)]),
+            // Toon Dark Magician Girl: 2 requirement groups, 4 archetypes
+            (
+                90960358,
+                2,
+                &[
+                    ("Dark Magician Girl", 20),
+                    ("Dark Magician", 60),
+                    ("Magician Girl", 25),
+                    ("Toon", 35),
+                ],
+            ),
+            // Dark Magician: "Dark Magician" archetype (>=60 cards)
+            (46986414, 0, &[("Dark Magician", 60)]),
+            // Blue-Eyes White Dragon: "Blue-Eyes" archetype (>=50 cards)
+            (89631139, 0, &[("Blue-Eyes", 50)]),
+            // Branded Fusion: >= 2 requirement groups, "Branded" (>=45) & "Fallen of Albaz" (>=45)
+            (
+                44362883,
+                2,
+                &[("Branded", 45), ("Fusion", 150), ("Fallen of Albaz", 45)],
+            ),
+            // Elemental HERO Stratos: >= 1 requirement group (150+ HERO monsters), "Elemental HERO" (>=140) & "HERO" (>=250)
+            (40044918, 1, &[("Elemental HERO", 140), ("HERO", 250)]),
+            // Cyber Dragon: "Cyber Dragon" (>=30) & "Cyber" (>=110) archetypes
+            (70095154, 0, &[("Cyber Dragon", 30), ("Cyber", 110)]),
+            // Soul Servant: >= 4 requirement groups, 3 archetypes
+            (
+                23020408,
+                4,
+                &[
+                    ("Dark Magician", 60),
+                    ("Dark Magician Girl", 20),
+                    ("Palladium", 3),
+                ],
+            ),
+            // Magician's Rod: >= 3 requirement groups, "Dark Magician" archetype (>=60)
+            (7084129, 3, &[("Dark Magician", 60)]),
+        ];
+
+        for &(card_id, min_req_groups, expected_archs) in cases {
+            let card = index.get_card(card_id).expect("card exists in full corpus");
+            let doc = compile_card(card, Some(&index));
+            let reqs = build_resolved_requirements(card, &doc, &index);
+            let expanded = expand_requirements_for_drawer(card.id, &reqs, None, &index);
+            assert!(
+                expanded.len() >= min_req_groups,
+                "Card {} ({}) expected >= {min_req_groups} requirement groups, got {}",
+                card.id,
+                card.name,
+                expanded.len()
+            );
+
+            for group in &expanded {
+                assert!(
+                    !group.cards.is_empty(),
+                    "Requirement group '{}' on {} must not be empty",
+                    group.label,
+                    card.name
+                );
+                if group.label != "Specifically Named Cards" {
+                    let default_sorted_ids: Vec<u32> = filter_similar_cards_refs(
+                        &group.cards,
+                        "",
+                        &CardSearchFilter::default(),
+                        Some(&index),
+                    )
+                    .into_iter()
+                    .map(|c| c.id)
+                    .collect();
+                    let raw_ids: Vec<u32> = group.cards.iter().map(|c| c.id).collect();
+                    assert_eq!(
+                        raw_ids, default_sorted_ids,
+                        "Requirement group '{}' on {} must be pre-sorted by default Popularity Desc for O(1) pagination",
+                        group.label, card.name
+                    );
+                }
+                for &field in CardSortField::ALL {
+                    for dir in [SortDirection::Desc, SortDirection::Asc] {
+                        let filter = CardSearchFilter {
+                            sort_by: Some(field),
+                            sort_dir: Some(dir),
+                            ..Default::default()
+                        };
+                        let sorted_refs =
+                            filter_similar_cards_refs(&group.cards, "", &filter, Some(&index));
+                        assert_eq!(
+                            sorted_refs.len(),
+                            group.cards.len(),
+                            "Sorting group '{}' on {} by ({field:?}, {dir:?}) dropped cards",
+                            group.label,
+                            card.name
+                        );
+                    }
+                }
+            }
+
+            let arch_sections = build_resolved_archetype_sections(card, &index);
+            assert!(
+                arch_sections.len() >= expected_archs.len(),
+                "Card {} ({}) expected >= {} archetype sections, got {}",
+                card.id,
+                card.name,
+                expected_archs.len(),
+                arch_sections.len()
+            );
+
+            for &(exp_name, min_cards) in expected_archs {
+                let sec = arch_sections
+                    .iter()
+                    .find(|s| s.name.eq_ignore_ascii_case(exp_name))
+                    .unwrap_or_else(|| {
+                        panic!(
+                            "Card {} ({}) missing expected archetype section '{}'",
+                            card.id, card.name, exp_name
+                        )
+                    });
+                assert!(
+                    sec.cards.len() >= min_cards,
+                    "Archetype section '{}' on {} expected >= {min_cards} cards, got {}",
+                    sec.name,
+                    card.name,
+                    sec.cards.len()
+                );
+                let default_arch_sorted_ids: Vec<u32> = filter_similar_cards_refs(
+                    &sec.cards,
+                    "",
+                    &CardSearchFilter::default(),
+                    Some(&index),
+                )
+                .into_iter()
+                .map(|c| c.id)
+                .collect();
+                let raw_arch_ids: Vec<u32> = sec.cards.iter().map(|c| c.id).collect();
+                assert_eq!(
+                    raw_arch_ids, default_arch_sorted_ids,
+                    "Archetype section '{}' on {} must be pre-sorted by default Popularity Desc for O(1) pagination",
+                    sec.name, card.name
+                );
+
+                for &field in CardSortField::ALL {
+                    for dir in [SortDirection::Desc, SortDirection::Asc] {
+                        let filter = CardSearchFilter {
+                            sort_by: Some(field),
+                            sort_dir: Some(dir),
+                            ..Default::default()
+                        };
+                        let sorted_refs =
+                            filter_similar_cards_refs(&sec.cards, "", &filter, Some(&index));
+                        assert_eq!(
+                            sorted_refs.len(),
+                            sec.cards.len(),
+                            "Sorting archetype '{}' on {} by ({field:?}, {dir:?}) dropped cards",
+                            sec.name,
+                            card.name
+                        );
+                    }
+                }
+            }
+        }
     }
 }

@@ -15,6 +15,7 @@
 /data/*.bin
 /data/*.cdb
 /data/*.conf
+/data/*.json
 /data/art/
 /web/node_modules/
 /web/dist/

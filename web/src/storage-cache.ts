@@ -12,8 +12,16 @@ import {
   YgoProDeckRateLimiter,
 } from "./art-pointer";
 import {
+  EXPECTED_INDEX_SNAPSHOT_VERSION,
+  extractYgoProDeckOverlayTriplets,
+  formatStartDate60DaysAgo,
   type IndexLoadTelemetry,
   loadIndexBinWithCache,
+  loadLocalPopularityWithCache,
+  loadPopularityDataWithCache,
+  loadPopularityOverlayFromNetwork,
+  POPULARITY_TTL_MS,
+  type PopularityLoadTelemetry,
 } from "./index-idb-cache";
 import {
   ensureArtServiceWorkerReady,
@@ -25,11 +33,18 @@ export const ART_CACHE_NAME = ARTWORK_CACHE_STORAGE_NAME;
 
 export {
   ensureArtServiceWorkerReady,
+  EXPECTED_INDEX_SNAPSHOT_VERSION,
+  extractYgoProDeckOverlayTriplets,
+  formatStartDate60DaysAgo,
   getSwArtTelemetry,
   loadIndexBinWithCache,
+  loadLocalPopularityWithCache,
+  loadPopularityDataWithCache,
+  loadPopularityOverlayFromNetwork,
   MAX_CARDS_PER_SECOND,
   MAX_PAGE_DOWNLOAD_CARDS,
   MIN_REQUEST_SPACING_MS,
+  POPULARITY_TTL_MS,
   resolveCardArtSliceUrl,
   resolveYgoProDeckCroppedUrl,
   resolveYgoProDeckFullUrl,
@@ -37,6 +52,7 @@ export {
   type AssetManifest,
   type IndexLoadTelemetry,
   type ManifestArtPointer,
+  type PopularityLoadTelemetry,
   type RateLimiterTelemetry,
   type SwArtTelemetry,
 };
@@ -58,7 +74,7 @@ let wheelHandlerInstalled = false;
 let hoverControllerInstalled = false;
 
 const HOVER_TARGET_SELECTOR =
-  ".mdm-card-tile[data-card-id], .quick-dock-tile[data-card-id], .psct-inspector-center .psct-entity-card[data-card-id], .visual-steps-list .psct-entity-card[data-card-id], #svg-card-container .psct-entity-card[data-card-id]";
+  ".mdm-card-tile[data-card-id], .psct-inspector-center .psct-entity-card[data-card-id], .visual-steps-list .psct-entity-card[data-card-id], #svg-card-container .psct-entity-card[data-card-id]";
 
 let lastPointerType = "mouse";
 let lastHoverTargetEl: Element | null = null;
@@ -228,12 +244,10 @@ export function computeHoverPlacement(
     return null;
   }
 
-  // When hovering a tile inside `.hero-quick-dock` or an inline card entity inside `#svg-card-container`,
+  // When hovering an inline card entity inside `#svg-card-container`,
   // use the outer stage container's horizontal bounds so the floating card preview appears cleanly
-  // alongside the left stage without obscuring sibling dock tiles or the Hero Card lore box.
-  const stageContainer = anchor.classList.contains("quick-dock-tile")
-    ? anchor.closest(".hero-quick-dock")
-    : anchor.closest("#svg-card-container");
+  // alongside the left stage without obscuring the Hero Card lore box.
+  const stageContainer = anchor.closest("#svg-card-container");
   const horizRect = stageContainer
     ? stageContainer.getBoundingClientRect()
     : rect;
@@ -699,6 +713,10 @@ declare global {
   interface Window {
     __YGO_STORAGE__: {
       loadIndexBinWithCache: typeof loadIndexBinWithCache;
+      loadLocalPopularityWithCache: typeof loadLocalPopularityWithCache;
+      loadPopularityDataWithCache: typeof loadPopularityDataWithCache;
+      loadPopularityOverlayFromNetwork: typeof loadPopularityOverlayFromNetwork;
+      extractYgoProDeckOverlayTriplets: typeof extractYgoProDeckOverlayTriplets;
       loadCardArtRange: typeof loadCardArtRange;
       loadCardArtwork: typeof loadCardArtwork;
       resolveCardArtSliceUrl: typeof resolveCardArtSliceUrl;
@@ -723,6 +741,10 @@ export function registerYgoStorageBridge(): void {
   installCardHoverController();
   window.__YGO_STORAGE__ = {
     loadIndexBinWithCache,
+    loadLocalPopularityWithCache,
+    loadPopularityDataWithCache,
+    loadPopularityOverlayFromNetwork,
+    extractYgoProDeckOverlayTriplets,
     loadCardArtRange,
     loadCardArtwork,
     resolveCardArtSliceUrl,

@@ -2,15 +2,192 @@ use crate::archetype::with_ascii_lowercase;
 pub use crate::archetype::{
     ArchetypeEntry, ArchetypeRegistry, PreparedArchetypeFilter, ResolvedArchetype,
 };
-use crate::fuzzy::{PreparedQuery, SearchEntry};
+use crate::fuzzy::{score_name, PreparedQuery, SearchEntry};
 use crate::ner::{annotate_document, GazetteerEntry, NerEngine};
-use crate::query::{contains_ignore_ascii_case, CardQuery, CardSearchFilter};
+use crate::query::{
+    cmp_card_names_ascii_insensitive, compare_sortable_cards, contains_ignore_ascii_case,
+    CardQuery, CardSearchFilter, CardSortField, SortDirection, SortableCard,
+};
 use crate::splitter::split_card_text;
 use crate::types::{
-    Attribute, Block, CardData, CardDocument, CardType, EntitySpan, LinkMarkers, Race,
+    ArtPointer, Attribute, Block, CardData, CardDocument, CardType, EntitySpan, LinkMarkers, Race,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
+
+/// Magic 4-byte header for `/data/popularity.bin` sidecar files.
+pub const POPULARITY_SIDECAR_MAGIC: &[u8; 4] = b"YPOP";
+
+/// Format version for `/data/popularity.bin`.
+pub const POPULARITY_SIDECAR_VERSION: u16 = 1;
+
+/// Current binary format version for `CardIndexSnapshot` (`cards-index.bin`).
+/// Bump whenever `CardIndexSnapshot`, `CardData`, `ArchetypeEntry`, or `ResolvedArchetype` fields change.
+pub const CARD_INDEX_SNAPSHOT_VERSION: u32 = 2;
+
+/// Encodes `(card_id, pop_rank)` pairs into a compact 6-bytes-per-entry binary sidecar (`popularity.bin`).
+pub fn encode_popularity_sidecar(entries: &[(u32, u16)]) -> Vec<u8> {
+    let mut sorted: Vec<(u32, u16)> = entries
+        .iter()
+        .copied()
+        .filter(|&(id, rank)| id > 0 && rank > 0)
+        .collect();
+    sorted.sort_unstable_by_key(|&(id, rank)| (id, rank));
+    sorted.dedup_by_key(|&mut (id, _)| id);
+
+    let count = sorted.len().min(u16::MAX as usize);
+    let mut buf = Vec::with_capacity(8 + count * 6);
+    buf.extend_from_slice(POPULARITY_SIDECAR_MAGIC);
+    buf.extend_from_slice(&POPULARITY_SIDECAR_VERSION.to_le_bytes());
+    buf.extend_from_slice(&(count as u16).to_le_bytes());
+    for &(card_id, pop_rank) in &sorted[..count] {
+        buf.extend_from_slice(&card_id.to_le_bytes());
+        buf.extend_from_slice(&pop_rank.to_le_bytes());
+    }
+    buf
+}
+
+/// Decodes `/data/popularity.bin` bytes into `(card_id, pop_rank)` pairs.
+pub fn decode_popularity_sidecar(bytes: &[u8]) -> Result<Vec<(u32, u16)>, String> {
+    if bytes.len() >= 8 && &bytes[0..4] == POPULARITY_SIDECAR_MAGIC {
+        let version = u16::from_le_bytes([bytes[4], bytes[5]]);
+        if version != POPULARITY_SIDECAR_VERSION {
+            return Err(format!("Unsupported popularity.bin version: {version}"));
+        }
+        let count = u16::from_le_bytes([bytes[6], bytes[7]]) as usize;
+        let expected_len = 8 + count * 6;
+        if bytes.len() < expected_len {
+            return Err(format!(
+                "Truncated popularity.bin: expected at least {expected_len} bytes, got {}",
+                bytes.len()
+            ));
+        }
+        let mut out = Vec::with_capacity(count);
+        for chunk in bytes[8..expected_len].as_chunks::<6>().0 {
+            let id = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+            let rank = u16::from_le_bytes([chunk[4], chunk[5]]);
+            if id > 0 && rank > 0 {
+                out.push((id, rank));
+            }
+        }
+        return Ok(out);
+    }
+    bincode::deserialize::<Vec<(u32, u16)>>(bytes)
+        .map_err(|e| format!("Invalid popularity sidecar bytes: {e}"))
+}
+
+/// Lightweight card summary used by UI grids, explorer pagination, and `RequirementDrawerView`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CardSummary {
+    pub id: u32,
+    pub name: String,
+    pub card_type_bits: u32,
+    pub attribute_bits: u32,
+    pub race_bits: u64,
+    pub level: u8,
+    pub scale: Option<u8>,
+    pub atk: i32,
+    pub def: i32,
+    pub setcode: u64,
+    pub art: Option<ArtPointer>,
+    #[serde(default)]
+    pub release_date: u16,
+}
+
+impl From<&CardData> for CardSummary {
+    fn from(c: &CardData) -> Self {
+        Self {
+            id: c.id,
+            name: c.name.clone(),
+            card_type_bits: c.card_type.bits(),
+            attribute_bits: c.attribute.bits(),
+            race_bits: c.race.bits(),
+            level: c.level_or_rank(),
+            scale: if c.card_type.is_pendulum() {
+                Some(c.left_scale())
+            } else {
+                None
+            },
+            atk: c.atk,
+            def: c.def,
+            setcode: c.setcode,
+            art: c.art,
+            release_date: c.release_date,
+        }
+    }
+}
+
+impl CardSummary {
+    #[inline]
+    pub const fn has_setcode(&self, target: u16) -> bool {
+        crate::archetype::packed_setcode_matches(self.setcode, target)
+    }
+
+    #[inline]
+    pub fn matches_filter(&self, filter: &CardSearchFilter, index: Option<&CardIndex>) -> bool {
+        if !filter.matches_full(
+            self.card_type_bits,
+            self.race_bits,
+            self.attribute_bits,
+            self.level,
+            self.scale,
+            self.atk,
+            self.def,
+        ) {
+            return false;
+        }
+        if filter.has_archetypes() {
+            return filter
+                .archetypes
+                .iter()
+                .map(String::as_str)
+                .chain(filter.archetype.as_deref())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .any(|arch| {
+                    if let Some(idx) = index {
+                        idx.card_matches_archetype_filter(self.id, &self.name, self.setcode, arch)
+                    } else {
+                        contains_ignore_ascii_case(&self.name, arch)
+                    }
+                });
+        }
+        true
+    }
+
+    #[inline]
+    pub fn to_sortable(&self, index: Option<&CardIndex>) -> SortableCard<'_> {
+        let (popularity_score, centrality_score, resolved_rel, name_rank) = if let Some(idx) = index
+        {
+            let (pop, cent, idx_rel, rank) = idx.card_sort_metrics_with_rank(self.id);
+            (
+                pop,
+                cent,
+                if self.release_date > 0 {
+                    self.release_date
+                } else {
+                    idx_rel
+                },
+                rank,
+            )
+        } else {
+            (0, 0, self.release_date, 0)
+        };
+        SortableCard {
+            id: self.id,
+            name: &self.name,
+            name_rank,
+            card_type: CardType::from_bits_truncate(self.card_type_bits),
+            atk: self.atk,
+            def: self.def,
+            level: self.level,
+            scale: self.scale,
+            release_date: resolved_rel,
+            popularity_score,
+            centrality_score,
+        }
+    }
+}
 
 /// Serializable wire format for `cards-index.bin`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -38,6 +215,16 @@ pub struct CardIndex {
     /// `mentioned_card_id` -> set of `source_card_id`s whose parsed AST contains `EntitySpan::Card { id: mentioned_card_id }`.
     mentions_index: HashMap<u32, HashSet<u32>>,
     fuzzy_entries: Vec<SearchEntry>,
+    /// Precomputed 1-based alphabetical name rank per card index (`1..=N`) for O(1) tie-breaking.
+    name_ranks: Vec<u32>,
+    /// Precomputed PSCT support centrality per card index (`incoming_mentions * 100 + outgoing_mentions`).
+    centrality_scores: Vec<u32>,
+    /// Layer A MDM `popRank` per card index (`0` = unranked, `1..=65535` = rank where 1 is most popular).
+    pop_ranks: Vec<u16>,
+    /// Layer B YGOPRODeck live overlay `(viewsweek, views)` per card index.
+    overlay_views: Vec<(u32, u32)>,
+    /// Precomputed composite popularity score (`Layer A + Layer B + Centrality`) per card index.
+    popularity_scores: Vec<u64>,
     ner: NerEngine,
 }
 
@@ -81,6 +268,11 @@ impl CardIndex {
             archetype_setcodes_by_name,
             mentions_index: HashMap::new(),
             fuzzy_entries: Vec::new(),
+            name_ranks: Vec::new(),
+            centrality_scores: Vec::new(),
+            pop_ranks: Vec::new(),
+            overlay_views: Vec::new(),
+            popularity_scores: Vec::new(),
             ner,
         };
 
@@ -102,6 +294,7 @@ impl CardIndex {
                 ArchetypeRegistry::build_minimal(&index.cards, &index.archetypes);
         }
         index.build_fuzzy_entries();
+        index.build_centrality_and_popularity();
         index
     }
 
@@ -132,6 +325,11 @@ impl CardIndex {
             archetype_setcodes_by_name,
             mentions_index,
             fuzzy_entries: Vec::new(),
+            name_ranks: Vec::new(),
+            centrality_scores: Vec::new(),
+            pop_ranks: Vec::new(),
+            overlay_views: Vec::new(),
+            popularity_scores: Vec::new(),
             ner,
         };
         if idx.mentions_index.is_empty() && !idx.cards.is_empty() {
@@ -176,6 +374,7 @@ impl CardIndex {
             };
         }
         idx.build_fuzzy_entries();
+        idx.build_centrality_and_popularity();
         idx
     }
 
@@ -193,7 +392,7 @@ impl CardIndex {
         mentions_map.sort_by_key(|(id, _)| *id);
 
         CardIndexSnapshot {
-            version: 1,
+            version: CARD_INDEX_SNAPSHOT_VERSION,
             cards: self.cards.clone(),
             archetypes: self.archetypes.clone(),
             mentions_map,
@@ -206,7 +405,24 @@ impl CardIndex {
     }
 
     pub fn from_bincode_bytes(bytes: &[u8]) -> Result<Self, bincode::Error> {
+        if bytes.len() < 4 {
+            return Err(Box::new(bincode::ErrorKind::Custom(
+                "Truncated CardIndexSnapshot header".to_string(),
+            )));
+        }
+        let header_version = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+        if header_version != CARD_INDEX_SNAPSHOT_VERSION {
+            return Err(Box::new(bincode::ErrorKind::Custom(format!(
+                "Unsupported CardIndexSnapshot version {header_version} (expected {CARD_INDEX_SNAPSHOT_VERSION})"
+            ))));
+        }
         let snapshot: CardIndexSnapshot = bincode::deserialize(bytes)?;
+        if snapshot.version != CARD_INDEX_SNAPSHOT_VERSION {
+            return Err(Box::new(bincode::ErrorKind::Custom(format!(
+                "Mismatched CardIndexSnapshot version {} (expected {CARD_INDEX_SNAPSHOT_VERSION})",
+                snapshot.version
+            ))));
+        }
         Ok(Self::from_snapshot(snapshot))
     }
 
@@ -282,6 +498,250 @@ impl CardIndex {
             .collect();
     }
 
+    fn build_centrality_and_popularity(&mut self) {
+        let n = self.cards.len();
+        let mut order: Vec<usize> = (0..n).collect();
+        order.sort_by(|&a_idx, &b_idx| {
+            cmp_card_names_ascii_insensitive(
+                &self.cards[a_idx].name,
+                self.cards[a_idx].id,
+                &self.cards[b_idx].name,
+                self.cards[b_idx].id,
+            )
+        });
+        let mut name_ranks = vec![0u32; n];
+        for (rank_zero, &card_idx) in order.iter().enumerate() {
+            name_ranks[card_idx] = (rank_zero + 1) as u32;
+        }
+        self.name_ranks = name_ranks;
+
+        let mut incoming = vec![0u32; n];
+        let mut outgoing = vec![0u32; n];
+
+        for (&target_id, sources) in &self.mentions_index {
+            let count = sources.len() as u32;
+            if let Some(&t_idx) = self.by_id.get(&target_id) {
+                incoming[t_idx] = incoming[t_idx].saturating_add(count);
+            }
+            for &src_id in sources {
+                if let Some(&s_idx) = self.by_id.get(&src_id) {
+                    outgoing[s_idx] = outgoing[s_idx].saturating_add(1);
+                }
+            }
+        }
+
+        // Propagate canonical incoming mentions to alias cards
+        for (idx, card) in self.cards.iter().enumerate() {
+            let canon = card.canonical_id();
+            if canon != card.id {
+                if let Some(&c_idx) = self.by_id.get(&canon) {
+                    incoming[idx] = incoming[idx].max(incoming[c_idx]);
+                }
+            }
+        }
+
+        self.centrality_scores = (0..n)
+            .map(|idx| {
+                incoming[idx]
+                    .saturating_mul(100)
+                    .saturating_add(outgoing[idx])
+            })
+            .collect();
+        self.pop_ranks = vec![0u16; n];
+        self.overlay_views = vec![(0u32, 0u32); n];
+        self.popularity_scores = vec![0u64; n];
+        self.recompute_all_popularity_scores();
+    }
+
+    #[inline]
+    fn compute_composite_popularity_at(&self, idx: usize) -> u64 {
+        let rank = self.pop_ranks[idx];
+        let (views_week, views_total) = self.overlay_views[idx];
+        let cent = self.centrality_scores[idx] as u64;
+        let layer_b_raw = (views_week as u64) * 1_000 + (views_total as u64 / 100);
+        if rank > 0 {
+            let layer_a = (100_000u64.saturating_sub(rank as u64)) * 100_000_000;
+            let tie_breaker = (layer_b_raw + cent).min(99_999_999);
+            layer_a + tie_breaker
+        } else if views_week > 0 || views_total > 0 {
+            1_000_000_000 + layer_b_raw + cent
+        } else {
+            cent
+        }
+    }
+
+    fn recompute_all_popularity_scores(&mut self) {
+        for idx in 0..self.cards.len() {
+            self.popularity_scores[idx] = self.compute_composite_popularity_at(idx);
+        }
+    }
+
+    /// Applies Layer A weekly MDM `popRank` entries (`1` = most popular) and updates composite popularity scores.
+    pub fn set_popularity_ranks(&mut self, ranks: &[(u32, u16)]) {
+        self.pop_ranks.fill(0);
+        for &(card_id, pop_rank) in ranks {
+            if pop_rank == 0 {
+                continue;
+            }
+            if let Some(&idx) = self.by_id.get(&card_id) {
+                let cur = self.pop_ranks[idx];
+                if cur == 0 || pop_rank < cur {
+                    self.pop_ranks[idx] = pop_rank;
+                }
+            }
+        }
+        for idx in 0..self.cards.len() {
+            let canon = self.cards[idx].canonical_id();
+            if canon != self.cards[idx].id && self.pop_ranks[idx] == 0 {
+                if let Some(&c_idx) = self.by_id.get(&canon) {
+                    self.pop_ranks[idx] = self.pop_ranks[c_idx];
+                }
+            }
+        }
+        self.recompute_all_popularity_scores();
+    }
+
+    /// Decodes `/data/popularity.bin` bytes and applies Layer A `popRank` data to `self`.
+    pub fn apply_popularity_sidecar_bytes(&mut self, bytes: &[u8]) -> Result<usize, String> {
+        let entries = decode_popularity_sidecar(bytes)?;
+        let count = entries.len();
+        self.set_popularity_ranks(&entries);
+        Ok(count)
+    }
+
+    /// Merges Layer B YGOPRODeck live overlay `(card_id, viewsweek, views)` into `self`.
+    pub fn apply_popularity_overlay(&mut self, entries: &[(u32, u32, u32)]) {
+        for &(card_id, views_week, views_total) in entries {
+            if let Some(&idx) = self.by_id.get(&card_id) {
+                let (cur_w, cur_t) = self.overlay_views[idx];
+                self.overlay_views[idx] = (cur_w.max(views_week), cur_t.max(views_total));
+            }
+        }
+        for idx in 0..self.cards.len() {
+            let canon = self.cards[idx].canonical_id();
+            if canon != self.cards[idx].id && self.overlay_views[idx] == (0, 0) {
+                if let Some(&c_idx) = self.by_id.get(&canon) {
+                    self.overlay_views[idx] = self.overlay_views[c_idx];
+                }
+            }
+        }
+        self.recompute_all_popularity_scores();
+    }
+
+    /// Merges packed `[card_id, viewsweek, views, ...]` `u32` triplets from the browser IndexedDB cache.
+    pub fn apply_popularity_overlay_triplets(&mut self, triplets: &[u32]) -> usize {
+        let mut applied = 0usize;
+        for &[card_id, views_week, views_total] in triplets.as_chunks::<3>().0 {
+            if let Some(&idx) = self.by_id.get(&card_id) {
+                let (cur_w, cur_t) = self.overlay_views[idx];
+                self.overlay_views[idx] = (cur_w.max(views_week), cur_t.max(views_total));
+                applied += 1;
+            }
+        }
+        for idx in 0..self.cards.len() {
+            let canon = self.cards[idx].canonical_id();
+            if canon != self.cards[idx].id && self.overlay_views[idx] == (0, 0) {
+                if let Some(&c_idx) = self.by_id.get(&canon) {
+                    self.overlay_views[idx] = self.overlay_views[c_idx];
+                }
+            }
+        }
+        self.recompute_all_popularity_scores();
+        applied
+    }
+
+    /// Returns the composite popularity score (`Layer A + Layer B + Centrality`) for `card_id`.
+    #[inline]
+    pub fn card_popularity_score(&self, card_id: u32) -> u64 {
+        self.by_id
+            .get(&card_id)
+            .map(|&idx| self.popularity_scores[idx])
+            .unwrap_or(0)
+    }
+
+    /// Returns the precomputed PSCT support centrality score for `card_id`.
+    #[inline]
+    pub fn card_centrality_score(&self, card_id: u32) -> u32 {
+        self.by_id
+            .get(&card_id)
+            .map(|&idx| self.centrality_scores[idx])
+            .unwrap_or(0)
+    }
+
+    /// Returns `(popularity_score, centrality_score, release_date)` for `card_id` in a single `by_id` lookup.
+    #[inline]
+    pub fn card_sort_metrics(&self, card_id: u32) -> (u64, u32, u16) {
+        let (pop, cent, rel, _) = self.card_sort_metrics_with_rank(card_id);
+        (pop, cent, rel)
+    }
+
+    /// Returns `(popularity_score, centrality_score, release_date, name_rank)` for `card_id` in a single `by_id` lookup.
+    #[inline]
+    pub fn card_sort_metrics_with_rank(&self, card_id: u32) -> (u64, u32, u16, u32) {
+        self.by_id
+            .get(&card_id)
+            .map(|&idx| {
+                (
+                    self.popularity_scores[idx],
+                    self.centrality_scores[idx],
+                    self.cards[idx].release_date,
+                    self.name_ranks[idx],
+                )
+            })
+            .unwrap_or((0, 0, 0, 0))
+    }
+
+    /// Scores `card_id` against `query` using the precomputed `SearchEntry` in `self.fuzzy_entries`
+    /// with zero heap allocations, falling back to `score_name(fallback_name, query)` for unindexed custom cards.
+    #[inline]
+    pub fn score_card_fuzzy(
+        &self,
+        card_id: u32,
+        fallback_name: &str,
+        query: &PreparedQuery,
+    ) -> Option<i32> {
+        if let Some(&idx) = self.by_id.get(&card_id) {
+            self.fuzzy_entries[idx].score(query)
+        } else {
+            score_name(fallback_name, query)
+        }
+    }
+
+    /// Returns the Layer A MDM `popRank` (`1..=65535`) for `card_id`, or `None` if unranked.
+    #[inline]
+    pub fn card_pop_rank(&self, card_id: u32) -> Option<u16> {
+        self.by_id.get(&card_id).and_then(|&idx| {
+            let r = self.pop_ranks[idx];
+            if r > 0 {
+                Some(r)
+            } else {
+                None
+            }
+        })
+    }
+
+    #[inline]
+    fn sortable_at(&self, idx: usize) -> SortableCard<'_> {
+        let c = &self.cards[idx];
+        SortableCard {
+            id: c.id,
+            name: &c.name,
+            name_rank: self.name_ranks[idx],
+            card_type: c.card_type,
+            atk: c.atk,
+            def: c.def,
+            level: c.level_or_rank(),
+            scale: if c.card_type.is_pendulum() {
+                Some(c.left_scale())
+            } else {
+                None
+            },
+            release_date: c.release_date,
+            popularity_score: self.popularity_scores[idx],
+            centrality_score: self.centrality_scores[idx],
+        }
+    }
+
     /// Searches non-Token cards by name (with optional archetype filter), returning `(total_matches, top_limit_matches)`.
     pub fn search_cards_by_name(
         &self,
@@ -296,7 +756,8 @@ impl CardIndex {
         self.search_cards_by_name_with_filter(query, limit, |c| prepared_arch.matches_card(c))
     }
 
-    /// Searches non-Token cards matching a multi-faceted `CardSearchFilter` and optional fuzzy name query.
+    /// Searches non-Token cards matching a multi-faceted `CardSearchFilter` and optional fuzzy name query,
+    /// applying the active `CardSortField` and `SortDirection` (or fuzzy relevance with popularity tie-breaking).
     pub fn filter_cards(
         &self,
         query: &str,
@@ -304,10 +765,79 @@ impl CardIndex {
         limit: usize,
     ) -> (usize, Vec<&CardData>) {
         let prepared_arch = filter.prepare_archetype_filter(&self.archetype_registry);
+        let (sort_field, sort_dir) = filter.effective_sort();
 
-        self.search_cards_by_name_with_filter(query, limit, |c| {
-            filter.matches_card_with_prepared_archetype(c, &prepared_arch)
-        })
+        if query.trim().is_empty() {
+            let mut matched_indices: Vec<usize> = self
+                .cards
+                .iter()
+                .enumerate()
+                .filter_map(|(idx, card)| {
+                    if !card.card_type.contains(CardType::TOKEN)
+                        && filter.matches_card_with_prepared_archetype(card, &prepared_arch)
+                    {
+                        Some(idx)
+                    } else {
+                        None
+                    }
+                })
+                .collect();
+            let total = matched_indices.len();
+            matched_indices.sort_unstable_by(|&a_idx, &b_idx| {
+                compare_sortable_cards(
+                    &self.sortable_at(a_idx),
+                    &self.sortable_at(b_idx),
+                    sort_field,
+                    sort_dir,
+                )
+            });
+            let top = matched_indices
+                .into_iter()
+                .take(limit)
+                .map(|idx| &self.cards[idx])
+                .collect();
+            return (total, top);
+        }
+
+        let prepared = PreparedQuery::new(query);
+        let mut scored: Vec<(i32, usize)> = Vec::new();
+        for (idx, (card, entry)) in self.cards.iter().zip(self.fuzzy_entries.iter()).enumerate() {
+            if card.card_type.contains(CardType::TOKEN)
+                || !filter.matches_card_with_prepared_archetype(card, &prepared_arch)
+            {
+                continue;
+            }
+            if let Some(s) = entry.score(&prepared) {
+                scored.push((s, idx));
+            }
+        }
+
+        let total = scored.len();
+        if filter.has_explicit_sort() {
+            scored.sort_unstable_by(|&(sa, a_idx), &(sb, b_idx)| {
+                compare_sortable_cards(
+                    &self.sortable_at(a_idx),
+                    &self.sortable_at(b_idx),
+                    sort_field,
+                    sort_dir,
+                )
+                .then_with(|| sb.cmp(&sa))
+            });
+        } else {
+            scored.sort_unstable_by(|&(sa, a_idx), &(sb, b_idx)| {
+                sb.cmp(&sa)
+                    .then_with(|| self.popularity_scores[b_idx].cmp(&self.popularity_scores[a_idx]))
+                    .then_with(|| self.centrality_scores[b_idx].cmp(&self.centrality_scores[a_idx]))
+                    .then_with(|| self.name_ranks[a_idx].cmp(&self.name_ranks[b_idx]))
+            });
+        }
+
+        let top = scored
+            .into_iter()
+            .take(limit)
+            .map(|(_, idx)| &self.cards[idx])
+            .collect();
+        (total, top)
     }
 
     /// Searches non-Token cards matching `filter` by fuzzy name scoring, returning `(total_matches, top_limit_matches)`.
@@ -321,34 +851,58 @@ impl CardIndex {
         F: Fn(&CardData) -> bool,
     {
         if query.trim().is_empty() {
-            let mut total = 0usize;
-            let mut top = Vec::with_capacity(limit.min(self.cards.len()));
-            for card in &self.cards {
-                if card.card_type.contains(CardType::TOKEN) || !filter(card) {
-                    continue;
-                }
-                total += 1;
-                if top.len() < limit {
-                    top.push(card);
-                }
-            }
+            let mut matched_indices: Vec<usize> = self
+                .cards
+                .iter()
+                .enumerate()
+                .filter_map(|(idx, card)| {
+                    if !card.card_type.contains(CardType::TOKEN) && filter(card) {
+                        Some(idx)
+                    } else {
+                        None
+                    }
+                })
+                .collect();
+            let total = matched_indices.len();
+            matched_indices.sort_unstable_by(|&a_idx, &b_idx| {
+                compare_sortable_cards(
+                    &self.sortable_at(a_idx),
+                    &self.sortable_at(b_idx),
+                    CardSortField::Popularity,
+                    SortDirection::Desc,
+                )
+            });
+            let top = matched_indices
+                .into_iter()
+                .take(limit)
+                .map(|idx| &self.cards[idx])
+                .collect();
             return (total, top);
         }
 
         let prepared = PreparedQuery::new(query);
-        let mut scored: Vec<(i32, &CardData)> = Vec::new();
-        for (card, entry) in self.cards.iter().zip(self.fuzzy_entries.iter()) {
+        let mut scored: Vec<(i32, usize)> = Vec::new();
+        for (idx, (card, entry)) in self.cards.iter().zip(self.fuzzy_entries.iter()).enumerate() {
             if card.card_type.contains(CardType::TOKEN) || !filter(card) {
                 continue;
             }
             if let Some(s) = entry.score(&prepared) {
-                scored.push((s, card));
+                scored.push((s, idx));
             }
         }
 
         let total = scored.len();
-        scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.name.cmp(&b.1.name)));
-        let top = scored.into_iter().take(limit).map(|(_, c)| c).collect();
+        scored.sort_unstable_by(|&(sa, a_idx), &(sb, b_idx)| {
+            sb.cmp(&sa)
+                .then_with(|| self.popularity_scores[b_idx].cmp(&self.popularity_scores[a_idx]))
+                .then_with(|| self.centrality_scores[b_idx].cmp(&self.centrality_scores[a_idx]))
+                .then_with(|| self.name_ranks[a_idx].cmp(&self.name_ranks[b_idx]))
+        });
+        let top = scored
+            .into_iter()
+            .take(limit)
+            .map(|(_, idx)| &self.cards[idx])
+            .collect();
         (total, top)
     }
 
@@ -655,9 +1209,33 @@ impl CardIndex {
                 setcode: 0x102,
                 name: "Rokket".to_string(),
             },
+            ArchetypeEntry {
+                setcode: 0xdd,
+                name: "Blue-Eyes".to_string(),
+            },
+            ArchetypeEntry {
+                setcode: 0x3b,
+                name: "Red-Eyes".to_string(),
+            },
+            ArchetypeEntry {
+                setcode: 0x117f,
+                name: "Welcome Labrynth".to_string(),
+            },
+            ArchetypeEntry {
+                setcode: 0x46,
+                name: "Fusion".to_string(),
+            },
+            ArchetypeEntry {
+                setcode: 0x9,
+                name: "Neos".to_string(),
+            },
+            ArchetypeEntry {
+                setcode: 0xf8,
+                name: "Supreme King".to_string(),
+            },
         ];
 
-        let cards = vec![
+        let mut cards = vec![
             CardData {
                 id: 46986414,
                 alias: 0,
@@ -672,6 +1250,7 @@ impl CardIndex {
                 setcode: 0x10a2,
                 desc: "The ultimate wizard in terms of attack and defense.".to_string(),
                 art: None,
+                release_date: 34,
             },
             CardData {
                 id: 38033121,
@@ -687,6 +1266,7 @@ impl CardIndex {
                 setcode: 0x30a2_20a2,
                 desc: "Gains 300 ATK for every \"Dark Magician\" or \"Magician of Black Chaos\" in the GYs.".to_string(),
                 art: None,
+                release_date: 604,
             },
             CardData {
                 id: 90960358,
@@ -702,6 +1282,7 @@ impl CardIndex {
                 setcode: 0x30a2_0062,
                 desc: "Cannot be Normal Summoned/Set. Must first be Special Summoned (from your hand) by Tributing 1 monster, while you control \"Toon World\". Gains 300 ATK for every \"Dark Magician\" or \"Magician of Black Chaos\" in the GYs.".to_string(),
                 art: None,
+                release_date: 1765,
             },
             CardData {
                 id: 1784686,
@@ -717,6 +1298,7 @@ impl CardIndex {
                 setcode: 0,
                 desc: "(This card is also always treated as \"Legendary Dragon Timaeus\".)\nTarget 1 \"Dark Magician\" monster you control; Fusion Summon 1 Fusion Monster from your Extra Deck that mentions that monster on the field as Fusion Material, using it as the Fusion Material. You can only activate 1 \"The Eye of Timaeus\" per turn.".to_string(),
                 art: None,
+                release_date: 5615,
             },
             CardData {
                 id: 23020408,
@@ -732,6 +1314,7 @@ impl CardIndex {
                 setcode: 0,
                 desc: "Place 1 card on top of the Deck from your hand, Deck, or GY, that is \"Dark Magician\" or mentions \"Dark Magician\" or \"Dark Magician Girl\", except \"Soul Servant\". During your Main Phase: You can banish this card from your GY; draw cards equal to the number of \"Palladium\" monsters, \"Dark Magician\", and/or \"Dark Magician Girl\", with different names, on the field and in the GYs. You can only use this effect of \"Soul Servant\" once per turn.".to_string(),
                 art: None,
+                release_date: 7617,
             },
             CardData {
                 id: 47222536,
@@ -747,6 +1330,7 @@ impl CardIndex {
                 setcode: 0,
                 desc: "When this card is activated: Look at the top 3 cards of your Deck, then you can reveal 1 of them that is \"Dark Magician\" or a Spell/Trap that mentions \"Dark Magician\", and add it to your hand, also place the remaining cards on top of your Deck in any order. If \"Dark Magician\" is Normal or Special Summoned to your field (except during the Damage Step): You can target 1 card your opponent controls; banish it. You can only use each effect of \"Dark Magical Circle\" once per turn.".to_string(),
                 art: None,
+                release_date: 6308,
             },
             CardData {
                 id: 48680970,
@@ -762,6 +1346,7 @@ impl CardIndex {
                 setcode: 0,
                 desc: "Every \"Dark Magician\" in your Monster Zone is unaffected by your opponent's card effects. If this face-up card leaves the field: Destroy all monsters you control. You can only use the following effect of \"Eternal Soul\" once per turn. You can activate 1 of these effects;\n● Special Summon 1 \"Dark Magician\" from your hand or GY.\n● Add 1 \"Dark Magic Attack\" or \"Thousand Knives\" from your Deck to your hand.".to_string(),
                 art: None,
+                release_date: 5720,
             },
             CardData {
                 id: 7084129,
@@ -777,6 +1362,7 @@ impl CardIndex {
                 setcode: 0,
                 desc: "When this card is Normal Summoned: You can add 1 Spell/Trap from your Deck to your hand, that mentions \"Dark Magician\". During your opponent's turn, if you activate a Spell/Trap Card or effect while this card is in your GY (except during the Damage Step): You can Tribute 1 Spellcaster monster; add this card to your hand. You can only use each effect of \"Magician's Rod\" once per turn.".to_string(),
                 art: None,
+                release_date: 6308,
             },
             CardData {
                 id: 97631303,
@@ -792,6 +1378,7 @@ impl CardIndex {
                 setcode: 0,
                 desc: "You can send up to 2 Spells/Traps from your hand and/or field to the GY; draw that many cards. If this card is in your hand: You can send 1 Level 6 or higher Spellcaster monster from your Deck to the GY; activate 1 of these effects;\n● Special Summon this card.\n● Send this card to the GY, then, you can Special Summon 1 \"Dark Magician\" or 1 \"Dark Magician Girl\" from your GY.\nYou can only use each effect of \"Magicians' Souls\" once per turn.".to_string(),
                 art: None,
+                release_date: 7617,
             },
             CardData {
                 id: 37818794,
@@ -807,6 +1394,7 @@ impl CardIndex {
                 setcode: 0,
                 desc: "\"Dark Magician\" + \"Red-Eyes Black Dragon\" or 1 Dragon Effect Monster\nCannot be destroyed by card effects. Neither player can target this card with card effects. During your Main Phase: You can destroy 1 monster your opponent controls, and if you do, inflict damage to your opponent equal to that monster's original ATK. You can use this effect a number of times per turn up to the number of Normal Monsters used as Fusion Material for this card. Once per turn, when a card or effect is activated (Quick Effect): You can discard 1 card; negate the activation, and if you do, destroy that card, and if you do that, this card gains 1000 ATK.".to_string(),
                 art: None,
+                release_date: 7660,
             },
             CardData {
                 id: 43898403,
@@ -822,6 +1410,7 @@ impl CardIndex {
                 setcode: 0,
                 desc: "Discard 1 card, then target up to 2 Spells/Traps on the field; destroy them.".to_string(),
                 art: None,
+                release_date: 6133,
             },
             CardData {
                 id: 74117290,
@@ -837,6 +1426,7 @@ impl CardIndex {
                 setcode: 0x6,
                 desc: "Each player draws 1 card, then each player discards 1 card.".to_string(),
                 art: None,
+                release_date: 2876,
             },
             CardData {
                 id: 70095154,
@@ -852,6 +1442,7 @@ impl CardIndex {
                 setcode: 0x1093,
                 desc: "If only your opponent controls a monster, you can Special Summon this card (from your hand).".to_string(),
                 art: None,
+                release_date: 2337,
             },
             CardData {
                 id: 23893227,
@@ -867,6 +1458,7 @@ impl CardIndex {
                 setcode: 0x1093,
                 desc: "When this card is Normal Summoned: Add 1 \"Cyber\" Spell/Trap from your Deck to your hand. If only your opponent controls a monster: You can banish this card from your GY; Special Summon 1 \"Cyber Dragon\" monster from your Deck. You can only use 1 \"Cyber Dragon Core\" effect per turn, and only once that turn. This card's name becomes \"Cyber Dragon\" while on the field or in the GY.".to_string(),
                 art: None,
+                release_date: 5454,
             },
             CardData {
                 id: 84013237,
@@ -882,6 +1474,7 @@ impl CardIndex {
                 setcode: 0x107f_0048,
                 desc: "2 Level 4 monsters\nWhen a monster declares an attack: You can detach 1 material from this card; negate the attack. If this card is targeted for an attack, while it has no material: Destroy this card.".to_string(),
                 art: None,
+                release_date: 4461,
             },
             CardData {
                 id: 76794549,
@@ -898,6 +1491,7 @@ impl CardIndex {
                 setcode: 0,
                 desc: "[ Pendulum Effect ]\nDuring your Main Phase: You can destroy this card, and if you do, take 1 \"Stargazer Magician\" from your hand or Deck, and either place it in your Pendulum Zone or Special Summon it. You can only use this effect of \"Astrograph Sorcerer\" once per turn.\n----------------------------------------\n[ Monster Effect ]\nIf a card(s) you control is destroyed by battle or card effect: You can Special Summon this card from your hand, then you can choose 1 monster in the GY, Extra Deck, or that is banished, and that was destroyed this turn, and add 1 monster with the same name from your Deck to your hand. You can banish this card you control, plus 4 monsters from your hand, field, and/or GY (1 each with \"Pendulum Dragon\", \"Xyz Dragon\", \"Synchro Dragon\", and \"Fusion Dragon\" in their names); Special Summon 1 \"Supreme King Z-ARC\" from your Extra Deck. (This is treated as a Fusion Summon.)".to_string(),
                 art: None,
+                release_date: 6566,
             },
             CardData {
                 id: 94415058,
@@ -913,6 +1507,7 @@ impl CardIndex {
                 setcode: 0x98,
                 desc: "[ Pendulum Effect ]\nIf a Pendulum Monster you control battles, your opponent cannot activate Spell Cards until the end of the Damage Step. Unless you have a \"Magician\" card or \"Odd-Eyes\" card in your other Pendulum Zone, this card's Pendulum Scale becomes 4.\n----------------------------------------\n[ Monster Effect ]\nOnce per turn, when exactly 1 other Pendulum Monster you control (and no other cards) is returned to your hand by an opponent's card effect (except during the Damage Step): You can Special Summon 1 monster from your hand with the same name as that returned to the hand.".to_string(),
                 art: None,
+                release_date: 5558,
             },
             CardData {
                 id: 13331639,
@@ -928,6 +1523,7 @@ impl CardIndex {
                 setcode: 0xf8,
                 desc: "[ Pendulum Effect ]\nFusion, Synchro, and Xyz Monsters your opponent controls cannot activate their effects. Once per turn, when a card(s) is added from the Main Deck to your opponent's hand (except during the Draw Phase or the Damage Step): You can destroy that card(s).\n----------------------------------------\n[ Monster Effect ]\n4 Dragon monsters (1 Fusion, 1 Synchro, 1 Xyz, and 1 Pendulum)\nMust be Fusion Summoned. If this card is Special Summoned: Destroy all cards your opponent controls. Cannot be destroyed by your opponent's card effects. Your opponent cannot target this card with card effects. When this card destroys an opponent's monster by battle: You can Special Summon 1 \"Supreme King Dragon\" monster from your Deck or Extra Deck. If this card in the Monster Zone is destroyed by battle or card effect: You can place this card in your Pendulum Zone.".to_string(),
                 art: None,
+                release_date: 6588,
             },
             CardData {
                 id: 16178681,
@@ -943,6 +1539,7 @@ impl CardIndex {
                 setcode: 0x10f2_0099,
                 desc: "[ Pendulum Effect ]\nYou can reduce the battle damage you take from an attack involving a Pendulum Monster you control to 0. During your End Phase: You can destroy this card, and if you do, add 1 Pendulum Monster with 1500 or less ATK from your Deck to your hand. You can only use each Pendulum Effect of \"Odd-Eyes Pendulum Dragon\" once per turn.\n----------------------------------------\n[ Monster Effect ]\nIf this card battles an opponent's monster, any battle damage this card inflicts to your opponent is doubled.".to_string(),
                 art: None,
+                release_date: 5587,
             },
             CardData {
                 id: 16195942,
@@ -958,6 +1555,7 @@ impl CardIndex {
                 setcode: 0x2073,
                 desc: "2 Level 4 monsters\nYou can detach 2 materials from this card, then target 1 face-up monster your opponent controls; its ATK becomes half its current ATK, and if it does, this card gains that lost ATK.".to_string(),
                 art: None,
+                release_date: 5678,
             },
             CardData {
                 id: 82044279,
@@ -973,6 +1571,7 @@ impl CardIndex {
                 setcode: 0x2017,
                 desc: "1 Tuner + 1+ non-Tuner monsters\nOnce per turn, when another Level 5 or higher monster activates its effect on the field (Quick Effect): You can negate the activation, and if you do, destroy it. Once per turn, when a monster effect is activated that targets 1 Level 5 or higher monster on the field (and no other cards) (Quick Effect): You can negate the activation, and if you do, destroy it. If this card's effect destroys a monster, this card gains ATK equal to the destroyed monster's original ATK until the end of this turn.".to_string(),
                 art: None,
+                release_date: 5888,
             },
             CardData {
                 id: 41209827,
@@ -988,6 +1587,7 @@ impl CardIndex {
                 setcode: 0x1046,
                 desc: "2 DARK monsters on the field, except Tokens\nIf this card is Fusion Summoned: You can make this card gain ATK equal to 1 opponent's Special Summoned monster, until the end of this turn. Once per turn: You can target 1 Level 5 or higher monster your opponent controls; until the End Phase, this card's name becomes that monster's original name, and replace this effect with that monster's original effects. If this Fusion Summoned card is destroyed: You can destroy all your opponent's Special Summoned monsters.".to_string(),
                 art: None,
+                release_date: 6399,
             },
             CardData {
                 id: 86066372,
@@ -1003,6 +1603,7 @@ impl CardIndex {
                 setcode: 0x101,
                 desc: "2+ Effect Monsters\nYour opponent cannot activate cards or effects in response to this card's effect activations. If this card is Link Summoned: You can target 1 Link Monster that was used as material for its Link Summon; this card gains ATK equal to that monster's Link Rating x 1000. You can banish 1 Link Monster from your field or GY; destroy 1 card your opponent controls, also for the rest of this turn, you cannot banish monsters with that same Attribute to activate this effect of \"Accesscode Talker\".".to_string(),
                 art: None,
+                release_date: 7680,
             },
             CardData {
                 id: 44508094,
@@ -1018,6 +1619,7 @@ impl CardIndex {
                 setcode: 0,
                 desc: "1 Tuner + 1+ non-Tuner monsters\nWhen a card or effect is activated that would destroy a card(s) on the field (Quick Effect): You can Tribute this card; negate the activation, and if you do, destroy it. During the End Phase, if this effect was activated this turn (and was not negated): You can Special Summon this card from your GY.".to_string(),
                 art: None,
+                release_date: 3395,
             },
             CardData {
                 id: 55410871,
@@ -1033,6 +1635,7 @@ impl CardIndex {
                 setcode: 0,
                 desc: "You can Ritual Summon this card with \"Chaos Form\". Must be Ritual Summoned. Your opponent cannot target this card with card effects, also it cannot be destroyed by your opponent's card effects. If this card attacks a Defense Position monster, inflict double piercing battle damage to your opponent.".to_string(),
                 art: None,
+                release_date: 6320,
             },
             CardData {
                 id: 92714517,
@@ -1048,6 +1651,7 @@ impl CardIndex {
                 setcode: 0x117f,
                 desc: "Special Summon 1 \"Labrynth\" monster from your hand, Deck, or GY, then return 1 monster you control to the hand. You can banish this card from your GY, then target 1 Fiend monster you control, or, if you control a Level 8 or higher Fiend monster, you can target 1 card your opponent controls instead; return that card to the hand. You can only use 1 \"Big Welcome Labrynth\" effect per turn, and only once that turn.".to_string(),
                 art: None,
+                release_date: 8688,
             },
             CardData {
                 id: 81497285,
@@ -1063,6 +1667,7 @@ impl CardIndex {
                 setcode: 0x17f,
                 desc: "While you control a Set card, your opponent cannot target this card with card effects, also it cannot be destroyed by your opponent's card effects. You can only use each of the following effects of \"Lady Labrynth of the Silver Castle\" once per turn. If a \"Labrynth\" card or effect or a Normal Trap Card was activated this turn, except \"Lady Labrynth of the Silver Castle\" (Quick Effect): You can Special Summon this card from your hand in Defense Position. When a Normal Trap Card is activated (Quick Effect): You can Set 1 Normal Trap with a different name directly from your Deck.".to_string(),
                 art: None,
+                release_date: 8597,
             },
             CardData {
                 id: 41420027,
@@ -1078,6 +1683,7 @@ impl CardIndex {
                 setcode: 0,
                 desc: "When a monster(s) would be Summoned, OR a Spell/Trap Card is activated: Pay half your LP; negate the Summon or activation, and if you do, destroy that card.".to_string(),
                 art: None,
+                release_date: 265,
             },
             CardData {
                 id: 24224830,
@@ -1093,6 +1699,7 @@ impl CardIndex {
                 setcode: 0,
                 desc: "Target 1 monster in your opponent's GY; banish it, and if you do, until the end of the next turn, its effects are negated, as well as the activated effects and effects on the field of monsters with the same original name.".to_string(),
                 art: None,
+                release_date: 6951,
             },
             CardData {
                 id: 47355498,
@@ -1108,6 +1715,7 @@ impl CardIndex {
                 setcode: 0x91,
                 desc: "All \"Gravekeeper's\" monsters gain 500 ATK/DEF. Cards in the GY cannot be banished. Negate any card effect that would move a card in the GY to a different place. Negate any card effect that changes Types or Attributes in the GY.".to_string(),
                 art: None,
+                release_date: 1295,
             },
             CardData {
                 id: 82732705,
@@ -1123,6 +1731,7 @@ impl CardIndex {
                 setcode: 0,
                 desc: "Activate this card by paying 1000 LP. Negate the effects of all face-up monsters while they are face-up on the field (but their effects can still be activated).".to_string(),
                 art: None,
+                release_date: 1660,
             },
             CardData {
                 id: 32909498,
@@ -1138,6 +1747,7 @@ impl CardIndex {
                 setcode: 0x18a,
                 desc: "If you control no monsters, you can Special Summon this card (from your hand). You can only use each of the following effects of \"Kashtira Fenrir\" once per turn. During your Main Phase: You can add 1 \"Kashtira\" monster from your Deck to your hand. When this card declares an attack, or if your opponent activates a monster effect (except during the Damage Step): You can target 1 face-up card your opponent controls; banish it, face-down.".to_string(),
                 art: None,
+                release_date: 8597,
             },
             CardData {
                 id: 14558127,
@@ -1153,6 +1763,7 @@ impl CardIndex {
                 setcode: 0,
                 desc: "When a card or effect is activated that includes any of these effects (Quick Effect): You can discard this card; negate that effect.\n● Add a card(s) from the Deck to the hand.\n● Special Summon a Monster Card(s) from the Deck.\n● Send a card(s) from the Deck to the GY.\nYou can only use this effect of \"Ash Blossom & Joyous Spring\" once per turn.".to_string(),
                 art: None,
+                release_date: 6588,
             },
             CardData {
                 id: 92731385,
@@ -1168,6 +1779,7 @@ impl CardIndex {
                 setcode: 0x182,
                 desc: "1 \"Tearlaments\" monster + 1 Aqua monster\nIf this card is Special Summoned: You can take 1 \"Tearlaments\" card from your Deck, and either add it to your hand or send it to the GY. You can target 1 monster you control; Special Summon 1 \"Tearlaments\" monster from your hand or GY, and if you do, send the targeted monster to the GY. If this card is sent to the GY by card effect: You can send the top 5 cards of your Deck to the GY. You can only use each effect of \"Tearlaments Kitkallos\" once per turn.".to_string(),
                 art: None,
+                release_date: 8513,
             },
             CardData {
                 id: 84815190,
@@ -1183,6 +1795,7 @@ impl CardIndex {
                 setcode: 0,
                 desc: "1 Tuner + 1+ non-Tuner monsters\nOnce per turn: You can target 1 card on the field; destroy it. Once while face-up on the field, when a card or effect is activated (Quick Effect): You can negate the activation, and if you do, destroy that card. You can only use the previous effect of \"Baronne de Fleur\" once per turn. Once per turn, during the Standby Phase: You can target 1 Level 9 or lower monster in your GY; return this card to the Extra Deck, and if you do, Special Summon that monster.".to_string(),
                 art: None,
+                release_date: 8178,
             },
             CardData {
                 id: 90448279,
@@ -1198,6 +1811,7 @@ impl CardIndex {
                 setcode: 0,
                 desc: "2 Level 12 monsters\nOnce per turn, if an Xyz Monster battled this turn, you can also Xyz Summon \"Divine Arsenal AA-ZEUS - Sky Thunder\" by using 1 Xyz Monster you control as material. (Transfer its materials to this card.) (Quick Effect): You can detach 2 materials from this card; send all other cards from the field to the GY. Once per turn, if another card(s) you control is destroyed by battle or an opponent's card effect: You can attach 1 card from your hand, Deck, or Extra Deck to this card as material.".to_string(),
                 art: None,
+                release_date: 7890,
             },
             CardData {
                 id: 29301450,
@@ -1213,6 +1827,7 @@ impl CardIndex {
                 setcode: 0,
                 desc: "2 Effect Monsters\nIf this card is Link Summoned using a Fusion, Synchro, Xyz, or Link Monster as material: You can target 1 card on the field or in either GY; banish it, also your monsters cannot attack directly for the rest of this turn. When your opponent activates a card or effect (Quick Effect): You can target 2 face-up monsters on the field, including a monster you control; banish both until the End Phase. You can only use each effect of \"S:P Little Knight\" once per turn.".to_string(),
                 art: None,
+                release_date: 8968,
             },
             CardData {
                 id: 84211599,
@@ -1228,6 +1843,7 @@ impl CardIndex {
                 setcode: 0,
                 desc: "Banish 3 or 6 cards of your choice from your Extra Deck, face-down; for the rest of this turn after this card resolves, any damage your opponent takes is halved, also excavate cards from the top of your Deck equal to the number of cards banished, add 1 excavated card to your hand, place the rest on the bottom of your Deck in any order. You can only activate 1 \"Pot of Prosperity\" per turn. You cannot draw cards by card effects the turn you activate this card.".to_string(),
                 art: None,
+                release_date: 7974,
             },
             CardData {
                 id: 3285552,
@@ -1243,6 +1859,7 @@ impl CardIndex {
                 setcode: 0,
                 desc: "This card can be used as an \"Adventurer Token\".".to_string(),
                 art: None,
+                release_date: 8276,
             },
             CardData {
                 id: 30208479,
@@ -1258,6 +1875,7 @@ impl CardIndex {
                 setcode: 0xcf,
                 desc: "You can Ritual Summon this card with \"Black Magic Ritual\".".to_string(),
                 art: None,
+                release_date: 230,
             },
             CardData {
                 id: 76792184,
@@ -1273,6 +1891,7 @@ impl CardIndex {
                 setcode: 0xcf,
                 desc: "This card is used to Ritual Summon \"Magician of Black Chaos\". You must also Tribute monsters from your hand or field whose total Levels equal 8 or more.".to_string(),
                 art: None,
+                release_date: 230,
             },
             CardData {
                 id: 41735184,
@@ -1288,6 +1907,7 @@ impl CardIndex {
                 setcode: 0,
                 desc: "Banish 2 Spells from your GY; add 1 Spell/Trap from your Deck to your hand, that specifically lists the card \"Dark Magician\" or \"Dark Magician Girl\" in its text, except \"Dark Magic Inheritance\". You can only activate 1 \"Dark Magic Inheritance\" per turn.".to_string(),
                 art: None,
+                release_date: 6412,
             },
             CardData {
                 id: 64655485,
@@ -1303,6 +1923,7 @@ impl CardIndex {
                 setcode: 0x9008_3008,
                 desc: "\"Elemental HERO Neos\" + 1 Level 4 or lower Effect Monster\nMust be Fusion Summoned. Gains 100 ATK for each \"Neo-Spacian\" and \"HERO\" monster in your GY. When this card destroys an opponent's monster by battle: You can add 1 Spell/Trap from your Deck to your hand that specifically lists the card \"Elemental HERO Neos\" in its text.".to_string(),
                 art: None,
+                release_date: 7225,
             },
             CardData {
                 id: 89943723,
@@ -1318,6 +1939,7 @@ impl CardIndex {
                 setcode: 0x9008_3008,
                 desc: "A new Elemental HERO has arrived from Neo-Space! When he initiates a Contact Fusion with a Neo-Spacian his unknown powers are unleashed.".to_string(),
                 art: None,
+                release_date: 2690,
             },
             CardData {
                 id: 80344569,
@@ -1333,6 +1955,7 @@ impl CardIndex {
                 setcode: 0x1f,
                 desc: "At the start of the Damage Step, if this card battles an opponent's monster: You can return both the opponent's monster and this card to the hand.".to_string(),
                 art: None,
+                release_date: 2876,
             },
             CardData {
                 id: 14088859,
@@ -1348,6 +1971,7 @@ impl CardIndex {
                 setcode: 0x46_0009,
                 desc: "Special Summon 1 Fusion Monster from your Extra Deck that lists exactly 2 monsters as material, including \"Elemental HERO Neos\", by sending those monsters from your hand, Deck, or field, ignoring its Summoning conditions. For the rest of this turn after this card resolves, you cannot Special Summon monsters. If a Fusion Monster(s) you control that lists \"Elemental HERO Neos\" as material would be destroyed by battle or card effect, or shuffled into the Extra Deck by its own effect, you can banish this card from your GY instead.".to_string(),
                 art: None,
+                release_date: 7225,
             },
             CardData {
                 id: 15259703,
@@ -1363,6 +1987,7 @@ impl CardIndex {
                 setcode: 0x62,
                 desc: "Activate this card by paying 1000 LP.".to_string(),
                 art: None,
+                release_date: 475,
             },
             CardData {
                 id: 2314238,
@@ -1378,6 +2003,7 @@ impl CardIndex {
                 setcode: 0,
                 desc: "If you control \"Dark Magician\": Destroy all Spells and Traps your opponent controls.".to_string(),
                 art: None,
+                release_date: 1900,
             },
             CardData {
                 id: 63391643,
@@ -1393,6 +2019,7 @@ impl CardIndex {
                 setcode: 0,
                 desc: "If you control \"Dark Magician\": Target 1 monster your opponent controls; destroy that target.".to_string(),
                 art: None,
+                release_date: 980,
             },
             CardData {
                 id: 74677422,
@@ -1408,6 +2035,7 @@ impl CardIndex {
                 setcode: 0x3b,
                 desc: "A ferocious dragon with a deadly attack.".to_string(),
                 art: None,
+                release_date: 160,
             },
             CardData {
                 id: 89631139,
@@ -1423,6 +2051,7 @@ impl CardIndex {
                 setcode: 0xdd,
                 desc: "This legendary dragon is a powerful engine of destruction. Virtually invincible, very few have faced this awesome creature and lived to tell the tale.".to_string(),
                 art: None,
+                release_date: 64,
             },
             CardData {
                 id: 21082832,
@@ -1438,6 +2067,7 @@ impl CardIndex {
                 setcode: 0xcf,
                 desc: "This card can be used to Ritual Summon any \"Chaos\" or \"Black Luster Soldier\" Ritual Monster. You must also Tribute monsters from your hand or field and/or banish \"Blue-Eyes White Dragon\" or \"Dark Magician\" from your GY, whose total Levels exactly equal the Level of the \"Chaos\" or \"Black Luster Soldier\" Ritual Monster you Ritual Summon.".to_string(),
                 art: None,
+                release_date: 6320,
             },
             CardData {
                 id: 60600126,
@@ -1453,6 +2083,7 @@ impl CardIndex {
                 setcode: 0x93,
                 desc: "Add 1 LIGHT Machine monster that cannot be Normal Summoned/Set, or 1 \"Cyber Dragon\" monster, from your Deck to your hand. If the activation of this card in its owner's possession was negated by your opponent's card effect and sent to your GY: You can discard 1 card; add this card to your hand. You can only activate 1 \"Cyber Emergency\" per turn.".to_string(),
                 art: None,
+                release_date: 7070,
             },
             CardData {
                 id: 25554552,
@@ -1468,8 +2099,14 @@ impl CardIndex {
                 setcode: 0x102,
                 desc: "If this card is Normal or Special Summoned: You can add 1 Level 7 DARK Dragon monster from your Deck to your hand, also you cannot Special Summon from the Extra Deck for the rest of this turn, except DARK monsters. You can target 1 face-up monster on the field and declare 1 Attribute; that monster becomes that Attribute until the end of this turn. You can only use each effect of \"Rokket Loader\" once per turn.".to_string(),
                 art: None,
+                release_date: 9400,
             },
         ];
+        for c in &mut cards {
+            if c.release_date == 0 && c.id > 100_000_000 {
+                c.release_date = crate::types::PRERELEASE_DATE_DAYS;
+            }
+        }
 
         Self::from_cards_and_archetypes(cards, archetypes)
     }
@@ -1901,4 +2538,104 @@ fn detect_conditional_alias(desc: &str, name_to_id: &HashMap<String, u32>) -> Op
         }
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bincode_snapshot_enforces_version_header_and_rejects_stale_v1_bytes() {
+        let index = CardIndex::builtin_demo_index();
+        let mut bytes = index.to_bincode_bytes().expect("serialize v2 snapshot");
+        assert!(bytes.len() > 64);
+        assert_eq!(
+            u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]),
+            CARD_INDEX_SNAPSHOT_VERSION
+        );
+
+        let restored = CardIndex::from_bincode_bytes(&bytes).expect("deserialize v2 snapshot");
+        assert_eq!(restored.cards().len(), index.cards().len());
+
+        // Simulating a stale v1 cached IndexedDB blob must immediately fail
+        bytes[0..4].copy_from_slice(&1u32.to_le_bytes());
+        assert!(
+            CardIndex::from_bincode_bytes(&bytes).is_err(),
+            "from_bincode_bytes must reject stale v1 snapshot header"
+        );
+
+        // Truncated bytes must also fail cleanly
+        assert!(CardIndex::from_bincode_bytes(&[2, 0]).is_err());
+    }
+
+    #[test]
+    fn card_sort_metrics_and_score_card_fuzzy_use_precomputed_index_tables() {
+        let mut index = CardIndex::builtin_demo_index();
+        index.set_popularity_ranks(&[(46986414, 5), (89631139, 12)]);
+
+        let (dm_pop, dm_cent, dm_rel) = index.card_sort_metrics(46986414);
+        assert_eq!(dm_pop, index.card_popularity_score(46986414));
+        assert_eq!(dm_cent, index.card_centrality_score(46986414));
+        assert_eq!(dm_rel, 34);
+
+        let q = PreparedQuery::new("dark magician");
+        let dm_score = index
+            .score_card_fuzzy(46986414, "Dark Magician", &q)
+            .expect("Dark Magician matches fuzzy query");
+        let dmg_score = index
+            .score_card_fuzzy(38033121, "Dark Magician Girl", &q)
+            .expect("Dark Magician Girl matches fuzzy query");
+        assert!(dm_score > dmg_score);
+    }
+
+    #[test]
+    fn composite_popularity_preserves_layer_a_pop_rank_order_under_high_layer_b_views() {
+        let mut index = CardIndex::builtin_demo_index();
+        // Simulate rank 1 (Dark Magician), rank 2 (Blue-Eyes White Dragon), rank 5 (Twin Twisters), rank 8 (Accesscode Talker)
+        index.set_popularity_ranks(&[(46986414, 1), (89631139, 2), (43898403, 5), (86066372, 8)]);
+        // Give rank 5 and rank 8 massive YGOPRODeck weekly/total views (e.g. 50,000 viewsweek, 8,000,000 views)
+        index.apply_popularity_overlay_triplets(&[
+            43898403, 50_000, 8_000_000, 86066372, 45_000, 7_500_000,
+        ]);
+
+        let s_r1 = index.card_popularity_score(46986414);
+        let s_r2 = index.card_popularity_score(89631139);
+        let s_r5 = index.card_popularity_score(43898403);
+        let s_r8 = index.card_popularity_score(86066372);
+        assert!(
+            s_r1 > s_r2 && s_r2 > s_r5 && s_r5 > s_r8,
+            "Layer A MDM popRank order (1 > 2 > 5 > 8) must be strictly preserved even when lower-ranked cards have massive Layer B views: {s_r1}, {s_r2}, {s_r5}, {s_r8}"
+        );
+    }
+
+    #[test]
+    fn rc_make_mut_popularity_overlay_mutates_in_place_without_deep_cloning() {
+        use std::rc::Rc;
+
+        let mut idx_rc = Rc::new(CardIndex::builtin_demo_index());
+        assert_eq!(Rc::strong_count(&idx_rc), 1);
+        let rc_ptr_before = Rc::as_ptr(&idx_rc);
+        let cards_ptr_before = idx_rc.cards().as_ptr();
+
+        let sidecar = encode_popularity_sidecar(&[(46986414, 1), (89631139, 2)]);
+        let updated_sidecar = Rc::make_mut(&mut idx_rc)
+            .apply_popularity_sidecar_bytes(&sidecar)
+            .expect("apply sidecar in place");
+        assert_eq!(updated_sidecar, 2);
+
+        let updated_overlay = Rc::make_mut(&mut idx_rc)
+            .apply_popularity_overlay_triplets(&[46986414, 12_000, 900_000]);
+        assert_eq!(updated_overlay, 1);
+
+        assert_eq!(
+            Rc::as_ptr(&idx_rc),
+            rc_ptr_before,
+            "Rc::make_mut with strong_count == 1 must mutate CardIndex in place without reallocating Rc"
+        );
+        assert_eq!(
+            idx_rc.cards().as_ptr(),
+            cards_ptr_before,
+            "Rc::make_mut with strong_count == 1 must not deep-clone cards vector"
+        );
+    }
 }

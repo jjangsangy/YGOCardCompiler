@@ -336,7 +336,6 @@ fn ygoprodeck_artwork_rate_limiter_and_yugilife_frames_configured_across_codebas
         ygo_psct_core::rate_limiter::DEFAULT_SIMILAR_CARDS_PAGE_SIZE,
         24
     );
-    assert_eq!(ygo_psct_core::rate_limiter::QUICK_DOCK_PAGE_SIZE, 12);
     assert_eq!(ygo_psct_core::rate_limiter::MAX_DRAWER_TOTAL_CARDS, 144);
     for sections in 1..=6 {
         assert_eq!(
@@ -403,14 +402,130 @@ fn ygoprodeck_artwork_rate_limiter_and_yugilife_frames_configured_across_codebas
         std::fs::read_to_string(root.join("web/styles.css")).expect("web/styles.css must exist");
     for required_css in [
         ".ygo-card-artwork-loading-overlay",
-        ".quick-dock-art-wrap",
+        ".mdm-facet-select.mdm-sort-select",
+        "min-width: 156px;",
+        "max-width: 220px;",
+        ".similar-search-wrap > .similar-search-input",
+        "flex: 1 1 460px;",
+        "min-width: 150px;",
+        ".mdm-sort-select",
+        ".mdm-sort-dir-btn",
         "@keyframes ygo-art-shimmer-sweep",
         "@keyframes ygo-art-ring-spin",
         "prefers-reduced-motion: reduce",
     ] {
         assert!(
             styles_css.contains(required_css),
-            "web/styles.css must define '{required_css}' for card artwork loading animations"
+            "web/styles.css must define '{required_css}'"
+        );
+    }
+
+    // 4. Verify Featured Cards / Quick Showcase Dock dead code and selectors are completely removed
+    let cdb_rs = std::fs::read_to_string(root.join("crates/sync-assets/src/cdb.rs"))
+        .expect("crates/sync-assets/src/cdb.rs must exist");
+    assert!(
+        !cdb_rs.contains("FEATURED_SHOWCASE_ORDER") && !cdb_rs.contains("featured_set"),
+        "cdb.rs must not contain FEATURED_SHOWCASE_ORDER or featured_set"
+    );
+
+    let app_rs = std::fs::read_to_string(root.join("crates/ygo-psct-wasm/src/app.rs"))
+        .expect("crates/ygo-psct-wasm/src/app.rs must exist");
+    for forbidden_app_token in [
+        "QUICK_DOCK_IDS",
+        "quick_dock_cards",
+        "hero-quick-dock",
+        "Featured Cards",
+    ] {
+        assert!(
+            !app_rs.contains(forbidden_app_token),
+            "app.rs must not contain removed Quick Dock token '{forbidden_app_token}'"
+        );
+    }
+    assert!(
+        app_rs.contains("explorer-sort-select") && app_rs.contains("explorer-sort-dir-btn"),
+        "app.rs must render sort dropdown and direction toggle in /browse"
+    );
+
+    let rate_limiter_rs =
+        std::fs::read_to_string(root.join("crates/ygo-psct-core/src/rate_limiter.rs"))
+            .expect("crates/ygo-psct-core/src/rate_limiter.rs must exist");
+    assert!(
+        !rate_limiter_rs.contains("QUICK_DOCK_PAGE_SIZE"),
+        "rate_limiter.rs must not contain QUICK_DOCK_PAGE_SIZE"
+    );
+
+    assert!(
+        !art_pointer_ts.contains("quick-dock-art-wrap"),
+        "art-pointer.ts must not reference .quick-dock-art-wrap"
+    );
+
+    let storage_cache_ts = std::fs::read_to_string(root.join("web/src/storage-cache.ts"))
+        .expect("web/src/storage-cache.ts must exist");
+    assert!(
+        !storage_cache_ts.contains("quick-dock-tile")
+            && !storage_cache_ts.contains("hero-quick-dock"),
+        "storage-cache.ts must not reference .quick-dock-tile or .hero-quick-dock"
+    );
+
+    for forbidden_css in [
+        ".hero-quick-dock",
+        ".quick-dock-header",
+        ".quick-dock-title",
+        ".quick-dock-browse-btn",
+        ".quick-dock-grid",
+        ".quick-dock-tile",
+        ".quick-dock-art-wrap",
+        ".quick-dock-name",
+        ".quick-dock-thumb",
+    ] {
+        assert!(
+            !styles_css.contains(forbidden_css),
+            "web/styles.css must not contain removed selector '{forbidden_css}'"
+        );
+    }
+
+    // 5. Verify 24h client cache, binary version header validation, self-healing network retry, and popularity sidecar
+    let idb_cache_ts = std::fs::read_to_string(root.join("web/src/index-idb-cache.ts"))
+        .expect("web/src/index-idb-cache.ts must exist");
+    for required_idb_token in [
+        "cards-index-r12-v18",
+        "EXPECTED_INDEX_SNAPSHOT_VERSION = 2",
+        "isValidIndexBuffer",
+        "pruneStaleIndexKeys",
+        "forceRefresh",
+        "loadLocalPopularityWithCache",
+        "loadPopularityOverlayFromNetwork",
+        "extractYgoProDeckOverlayTriplets",
+        "card_images",
+        "86_400_000",
+        "/data/popularity.bin",
+        "staple=yes&misc=yes",
+        "banlist=tcg&misc=yes",
+        "startdate=",
+    ] {
+        assert!(
+            idb_cache_ts.contains(required_idb_token),
+            "index-idb-cache.ts must contain '{required_idb_token}'"
+        );
+    }
+    assert!(
+        app_rs.contains("fetch_index_from_network_bypass_cache")
+            && app_rs.contains("start_local_popularity_fetch")
+            && app_rs.contains("explorer_filtered_ids")
+            && app_rs.contains("card_index.write()")
+            && !app_rs.contains("card_index.peek().clone()"),
+        "app.rs must self-heal via fetch_index_from_network_bypass_cache, load local popularity non-blockingly, mutate card_index in place via card_index.write(), and memoize explorer_filtered_ids"
+    );
+
+    let pop_bin_path = root.join("web/public/data/popularity.bin");
+    if pop_bin_path.exists() {
+        let pop_bytes = std::fs::read(&pop_bin_path).expect("read popularity.bin");
+        let entries = ygo_psct_core::db::decode_popularity_sidecar(&pop_bytes)
+            .expect("decode popularity.bin");
+        assert!(
+            entries.len() > 2000,
+            "popularity.bin must contain >2000 ranked cards, got {}",
+            entries.len()
         );
     }
 }
@@ -715,4 +830,48 @@ fn full_14k_corpus_quote_integrity_mentions_and_move_reason_invariants() {
     assert_eq!(rec_map.get("magnet warrior"), Some(&0x3066));
     assert_eq!(rec_map.get("magnet"), Some(&0x1066));
     assert_eq!(rec_map.get("dark tuner"), Some(&0x01d5));
+
+    // 5. Snapshot Version Header & Archetype / Related Cards Population Invariants:
+    assert_eq!(
+        u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]),
+        ygo_psct_core::db::CARD_INDEX_SNAPSHOT_VERSION,
+        "cards-index.bin header must match CARD_INDEX_SNAPSHOT_VERSION"
+    );
+    let mut stale_v1_header = bytes[..64].to_vec();
+    stale_v1_header[0..4].copy_from_slice(&1u32.to_le_bytes());
+    assert!(
+        CardIndex::from_bincode_bytes(&stale_v1_header).is_err(),
+        "CardIndex::from_bincode_bytes must reject stale v1 snapshot header"
+    );
+
+    for (card_id, expected_arch, min_members) in [
+        (46986414u32, "Dark Magician", 60usize),
+        (89631139, "Blue-Eyes", 50),
+        (44362883, "Branded", 45),
+        (40044918, "Elemental HERO", 140),
+        (70095154, "Cyber Dragon", 30),
+        (90960358, "Toon", 35),
+        (92714517, "Labrynth", 14),
+        (32909498, "Kashtira", 14),
+        (92731385, "Tearlaments", 15),
+    ] {
+        let card = index.get_card(card_id).expect("staple card in corpus");
+        let archs = index.archetypes_for_card(card);
+        let resolved = archs
+            .iter()
+            .find(|a| a.name.eq_ignore_ascii_case(expected_arch))
+            .unwrap_or_else(|| {
+                panic!(
+                    "Card {} ({}) must belong to archetype '{expected_arch}'",
+                    card.id, card.name
+                )
+            });
+        let members = index.cards_for_resolved_archetype(resolved);
+        assert!(
+            members.len() >= min_members,
+            "Archetype '{expected_arch}' on {} expected >= {min_members} cards, got {}",
+            card.name,
+            members.len()
+        );
+    }
 }

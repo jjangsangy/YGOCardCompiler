@@ -326,7 +326,7 @@ export class YgoProDeckRateLimiter {
     ) {
       wrappers = {
         wrap: el.closest(
-          ".mdm-tile-art-wrap, .quick-dock-art-wrap, .svg-card-container, .card-hover-svg-container",
+          ".mdm-tile-art-wrap, .svg-card-container, .card-hover-svg-container",
         ),
         svg: el.closest(".ygo-svg-card"),
       };

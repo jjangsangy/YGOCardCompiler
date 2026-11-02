@@ -262,6 +262,60 @@ pub struct CardData {
     pub setcode: u64,
     pub desc: String,
     pub art: Option<ArtPointer>,
+    /// Earliest official release date represented as days since `1999-01-01`
+    /// (`0` = unknown, `u16::MAX` = 9-digit pre-release card).
+    #[serde(default)]
+    pub release_date: u16,
+}
+
+/// Sentinel `release_date` value (`u16::MAX`) assigned to 9-digit pre-release cards (`id > 100_000_000`).
+pub const PRERELEASE_DATE_DAYS: u16 = u16::MAX;
+
+/// Converts a proleptic Gregorian calendar date `(y, m, d)` into days since `1970-01-01`.
+#[inline]
+pub const fn days_from_civil(y: i32, m: u32, d: u32) -> i32 {
+    let y = if m <= 2 { y - 1 } else { y };
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = (y - era * 400) as u32;
+    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146097 + doe as i32 - 719468
+}
+
+/// Parses an ISO-8601 date prefix (`YYYY-MM-DD...`) into `u16` days since `1999-01-01`.
+/// Dates on or before `1999-01-01` clamp to `1` so `0` remains reserved for unknown dates.
+pub fn parse_iso_date_days_since_1999(iso_str: &str) -> Option<u16> {
+    let s = iso_str.trim();
+    if s.len() < 10 {
+        return None;
+    }
+    let bytes = s.as_bytes();
+    if bytes[4] != b'-' || bytes[7] != b'-' {
+        return None;
+    }
+    let year: i32 = s.get(0..4)?.parse().ok()?;
+    let month: u32 = s.get(5..7)?.parse().ok()?;
+    let day: u32 = s.get(8..10)?.parse().ok()?;
+    if year < 1990 || !(1..=12).contains(&month) || !(1..=31).contains(&day) {
+        return None;
+    }
+    let epoch_1999 = days_from_civil(1999, 1, 1);
+    let diff = (days_from_civil(year, month, day) - epoch_1999).max(1);
+    Some(diff.min((PRERELEASE_DATE_DAYS - 1) as i32) as u16)
+}
+
+/// Computes `min_nonzero(tcg_release, ocg_release, md_release)` as days since `1999-01-01`.
+pub fn min_nonzero_release_days(
+    tcg_release: Option<&str>,
+    ocg_release: Option<&str>,
+    md_release: Option<&str>,
+) -> Option<u16> {
+    [tcg_release, ocg_release, md_release]
+        .into_iter()
+        .flatten()
+        .filter_map(parse_iso_date_days_since_1999)
+        .filter(|&d| d > 0)
+        .min()
 }
 
 impl CardData {
@@ -271,6 +325,19 @@ impl CardData {
             self.alias
         } else {
             self.id
+        }
+    }
+
+    /// Returns the effective release date in days since `1999-01-01`, treating 9-digit
+    /// pre-release IDs (`> 100_000_000`) as `PRERELEASE_DATE_DAYS` (`u16::MAX`, newest).
+    #[inline]
+    pub const fn effective_release_date(&self) -> Option<u16> {
+        if self.id > 100_000_000 {
+            Some(PRERELEASE_DATE_DAYS)
+        } else if self.release_date > 0 {
+            Some(self.release_date)
+        } else {
+            None
         }
     }
 

@@ -2232,6 +2232,7 @@ mod tests {
                 setcode: 0x10a2,
                 desc: "The ultimate wizard in terms of attack and defense.".to_string(),
                 art: None,
+                release_date: 0,
             },
             CardData {
                 id: 7084129,
@@ -2247,6 +2248,7 @@ mod tests {
                 setcode: 0,
                 desc: "When this card is Normal Summoned: You can add 1 Spell/Trap from your Deck to your hand, that mentions \"Dark Magician\".".to_string(),
                 art: None,
+                release_date: 0,
             },
             CardData {
                 id: 1784686,
@@ -2262,6 +2264,7 @@ mod tests {
                 setcode: 0xa1,
                 desc: "Target 1 \"Dark Magician\" monster you control; Fusion Summon 1 Fusion Monster from your Extra Deck that lists that monster on the field as Fusion Material.".to_string(),
                 art: None,
+                release_date: 0,
             },
             CardData {
                 id: 79791878,
@@ -2277,6 +2280,7 @@ mod tests {
                 setcode: 0,
                 desc: "During your Main Phase: You can add 1 card that mentions \"Shining Sarcophagus\" from your Deck to your hand, except \"Shining Sarcophagus\".".to_string(),
                 art: None,
+                release_date: 0,
             },
             CardData {
                 id: 92110878,
@@ -2292,6 +2296,7 @@ mod tests {
                 setcode: 0x51,
                 desc: "If this card is Normal or Special Summoned: You can add 1 \"Shining Sarcophagus\" or 1 Spell/Trap that mentions it from your Deck to your hand.".to_string(),
                 art: None,
+                release_date: 0,
             },
             CardData {
                 id: 2333466,
@@ -2307,6 +2312,7 @@ mod tests {
                 setcode: 0xf5,
                 desc: "If you control \"Shining Sarcophagus\": You can Special Summon this card from your hand. You can pay half your LP; Special Summon 1 Level 7 or lower monster that mentions \"Shining Sarcophagus\" from your Deck.".to_string(),
                 art: None,
+                release_date: 0,
             },
         ];
         let archetypes = vec![ArchetypeEntry {
@@ -3051,6 +3057,7 @@ mod tests {
             setcode: 0,
             desc: "If only your opponent controls a monster, you can Special Summon this card (from your hand).".to_string(),
             art: None,
+            release_date: 0,
         };
         let custom_archs: Vec<&str> = demo
             .archetypes_for_card(&custom_cydra)

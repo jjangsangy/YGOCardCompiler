@@ -15,7 +15,7 @@ pub const RATE_LIMIT_WINDOW_MS: u64 = 1000;
 pub const MIN_REQUEST_SPACING_MS: u64 = 67;
 
 /// Hard page-wide cap: the UI queues at most 256 card artwork downloads at a time (`1` Hero +
-/// `12` Featured Cards Dock + `144` across up to 6 Related Cards sections = `157 <= 256`).
+/// `144` across up to 6 Related Cards sections = `145 <= 256`).
 pub const MAX_PAGE_DOWNLOAD_CARDS: usize = 256;
 
 /// Default page size for the Card Database Explorer overlay modal (`30` cards per page:
@@ -26,12 +26,8 @@ pub const EXPLORER_MODAL_PAGE_SIZE: usize = 30;
 /// 6 full rows of 4 or 4 full rows of 6).
 pub const DEFAULT_SIMILAR_CARDS_PAGE_SIZE: usize = 24;
 
-/// Number of featured showcase cards displayed in the Quick Showcase Dock (`12` cards:
-/// 2 full rows of 6).
-pub const QUICK_DOCK_PAGE_SIZE: usize = 12;
-
 /// Maximum total card budget across all sections in the Related Cards drawer (`144`),
-/// allowing up to 6 sections of 24 cards each (`1 Hero + 12 Dock + 144 Drawer = 157 <= 256`).
+/// allowing up to 6 sections of 24 cards each (`1 Hero + 144 Drawer = 145 <= 256`).
 pub const MAX_DRAWER_TOTAL_CARDS: usize = 144;
 
 /// Returns the `images.ygoprodeck.com` cropped artwork URL for a valid card Passcode.
@@ -521,11 +517,11 @@ mod tests {
             assert_eq!(per_sec, 24);
         }
 
-        // Multi-section budget calculation keeps total drawer cards <= 144 (so 1 hero + 18 dock + 144 drawer = 163 <= 256)
+        // Multi-section budget calculation keeps total drawer cards <= 144 (so 1 hero + 144 drawer = 145 <= 256)
         for num_sections in 1..=8 {
             let per_sec = compute_section_page_size(num_sections, MAX_DRAWER_TOTAL_CARDS);
             assert!(per_sec * num_sections <= MAX_DRAWER_TOTAL_CARDS);
-            assert!(1 + QUICK_DOCK_PAGE_SIZE + per_sec * num_sections <= MAX_PAGE_DOWNLOAD_CARDS);
+            assert!(per_sec * num_sections < MAX_PAGE_DOWNLOAD_CARDS);
         }
     }
 

@@ -84,6 +84,18 @@ impl WasmPsctEngine {
         Ok(count)
     }
 
+    /// Applies Layer A `/data/popularity.bin` bytes to the in-memory `CardIndex`.
+    pub fn load_popularity_sidecar_bytes(&mut self, bytes: &[u8]) -> Result<usize, JsValue> {
+        self.index
+            .apply_popularity_sidecar_bytes(bytes)
+            .map_err(|e| JsValue::from_str(&e))
+    }
+
+    /// Merges Layer B YGOPRODeck live popularity overlay `[card_id, viewsweek, views, ...]` triplets.
+    pub fn apply_popularity_overlay_triplets(&mut self, triplets: &[u32]) -> usize {
+        self.index.apply_popularity_overlay_triplets(triplets)
+    }
+
     pub fn card_count(&self) -> usize {
         self.index.cards().len()
     }
@@ -151,6 +163,7 @@ impl WasmPsctEngine {
             setcode: 0,
             desc: raw_text.to_string(),
             art: None,
+            release_date: 0,
         };
         let doc = compile_card_text(raw_text, Some(card_type), Some(&self.index));
         let bundle = build_compiled_bundle(&synthetic_card, doc, None, &self.index);
@@ -333,6 +346,7 @@ mod tests {
             setcode: 0,
             desc: "1 \"Tearlaments\" monster + 1 Aqua monster\nIf this card is Special Summoned: You can take 1 \"Tearlaments\" card from your Deck, and either add it to your hand or send it to the GY. You can target 1 monster you control; Special Summon 1 \"Tearlaments\" monster from your hand or GY, and if you do, send the targeted monster to the GY. If this card is sent to the GY by card effect: You can send the top 5 cards of your Deck to the GY. You can only use each effect of \"Tearlaments Kitkallos\" once per turn.".to_string(),
             art: None,
+            release_date: 0,
         };
         let kit_doc = compile_card(&kit_card, Some(&index));
         let kit_reqs = build_resolved_requirements(&kit_card, &kit_doc, &index);

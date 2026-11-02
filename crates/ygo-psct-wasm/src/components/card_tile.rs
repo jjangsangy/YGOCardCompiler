@@ -12,6 +12,7 @@ use dioxus::prelude::*;
 pub enum CardTileVariant {
     CorpusList { is_selected: bool },
     RequirementPill,
+    Drawer,
 }
 
 #[component]
@@ -66,7 +67,7 @@ pub fn CardTileView(
             "card-list-sub",
             "16",
         ),
-        CardTileVariant::RequirementPill => (
+        CardTileVariant::RequirementPill | CardTileVariant::Drawer => (
             format!("req-card-pill mdm-card-tile frame-border-{frame_lower}"),
             "mdm-tile-art-wrap",
             "req-pill-thumb",

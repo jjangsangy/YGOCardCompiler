@@ -2034,6 +2034,65 @@ a.primary-btn {
   padding: 0.55rem 0.78rem;
 }
 
+.archetype-summary-chips {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.45rem;
+  margin-top: 0.5rem;
+}
+
+.archetype-summary-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.38rem;
+}
+
+.archetype-chip-code,
+.archetype-code-badge {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-size: 0.68rem;
+  font-weight: 600;
+  padding: 0.08rem 0.38rem;
+  border-radius: 5px;
+  background: rgba(15, 23, 42, 0.85);
+  color: #94a3b8;
+  border: 1px solid rgba(71, 85, 105, 0.55);
+}
+
+.archetype-chip-count {
+  font-size: 0.7rem;
+  font-weight: 700;
+  padding: 0.06rem 0.42rem;
+  border-radius: 999px;
+  background: rgba(30, 41, 59, 0.92);
+  color: #38bdf8;
+  border: 1px solid rgba(56, 189, 248, 0.32);
+}
+
+.archetype-summary-chip.active .archetype-chip-count {
+  background: rgba(37, 99, 235, 0.38);
+  color: #f8fafc;
+  border-color: rgba(147, 197, 253, 0.55);
+}
+
+.archetype-section-badges {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.38rem;
+  flex-wrap: wrap;
+}
+
+.archetype-role-badge {
+  font-size: 0.68rem;
+  font-weight: 600;
+  padding: 0.1rem 0.44rem;
+  border-radius: 5px;
+  background: rgba(30, 58, 138, 0.35);
+  color: #bfdbfe;
+  border: 1px solid rgba(96, 165, 250, 0.35);
+}
+
 /* Custom Card Studio Editor */
 .custom-form {
   display: flex;

@@ -7,7 +7,9 @@ use crate::components::card_tile::{CardTileVariant, CardTileView};
 use crate::components::duel_board::DuelBoardView;
 use crate::components::filter_panel::CardFilterPanelView;
 use crate::components::psct_inspector::PsctInspectorView;
-use crate::components::requirement_drawer::RequirementDrawerView;
+use crate::components::requirement_drawer::{
+    build_resolved_archetype_sections, ArchetypeMembershipView, RequirementDrawerView,
+};
 use crate::components::{
     describe_frame_tag_and_slug, format_card_subtitle, resolve_card_art_url_from_ptr,
     resolve_card_placeholder_url, resolve_highlighted_step_range, resolve_ui_orb_asset_url,
@@ -40,6 +42,7 @@ pub enum ActiveMode {
 pub enum WorkspaceTab {
     #[default]
     Matches,
+    Archetype,
     Board,
     Studio,
 }
@@ -48,6 +51,7 @@ impl fmt::Display for WorkspaceTab {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let slug = match self {
             WorkspaceTab::Matches => "matches",
+            WorkspaceTab::Archetype => "archetype",
             WorkspaceTab::Board => "board",
             WorkspaceTab::Studio => "studio",
         };
@@ -68,6 +72,11 @@ impl FromStr for WorkspaceTab {
             || trimmed.eq_ignore_ascii_case("breakdown")
         {
             Ok(WorkspaceTab::Matches)
+        } else if trimmed.eq_ignore_ascii_case("archetype")
+            || trimmed.eq_ignore_ascii_case("archetypes")
+            || trimmed.eq_ignore_ascii_case("series")
+        {
+            Ok(WorkspaceTab::Archetype)
         } else if trimmed.eq_ignore_ascii_case("board")
             || trimmed.eq_ignore_ascii_case("playthrough")
             || trimmed.eq_ignore_ascii_case("visualizer")
@@ -1227,18 +1236,19 @@ fn WorkspaceRouteContent(
         }
     }
 
-    // Memoize card compilation & 14,139-card requirement resolution
+    // Memoize card compilation, 14,139-card requirement resolution, and archetype membership
     let compiled_state = use_memo(move || {
         let current = (ctx.editor_card)();
         let idx = (ctx.card_index)();
         let doc = compile_card(&current, Some(&idx));
         let steps: Vec<VisualStep> = doc.all_visual_steps().into_iter().cloned().collect();
         let reqs = build_resolved_requirements(&current, &doc, &idx);
-        (doc, steps, reqs)
+        let arch_sections = build_resolved_archetype_sections(&current, &idx);
+        (doc, steps, reqs, arch_sections)
     });
 
     let current_card = (ctx.editor_card)();
-    let (compiled_doc, visual_steps, resolved_requirements) = compiled_state();
+    let (compiled_doc, visual_steps, resolved_requirements, archetype_sections) = compiled_state();
 
     // Automated step-by-step playback loop
     let steps_for_playback = visual_steps.clone();
@@ -1290,9 +1300,12 @@ fn WorkspaceRouteContent(
     });
 
     let total_req_matches: usize = resolved_requirements.iter().map(|r| r.cards.len()).sum();
+    let archetype_count = archetype_sections.len();
+    let total_archetype_cards: usize = archetype_sections.iter().map(|a| a.cards.len()).sum();
     let current_tab = tab;
     let show_board_pane = current_tab == WorkspaceTab::Board;
     let show_matches_pane = current_tab == WorkspaceTab::Matches;
+    let show_archetype_pane = current_tab == WorkspaceTab::Archetype;
     let show_studio_pane = current_tab == WorkspaceTab::Studio;
 
     let active_art_url = resolve_card_art_url_from_ptr(current_card.id, current_card.art);
@@ -1516,6 +1529,28 @@ fn WorkspaceRouteContent(
                         Link {
                             to: Route::CardTab {
                                 card_id: current_card.id,
+                                tab: WorkspaceTab::Archetype,
+                                q: q.clone(),
+                            },
+                            id: "tab-archetype",
+                            role: "tab",
+                            class: if current_tab == WorkspaceTab::Archetype { "seg-tab-btn active" } else { "seg-tab-btn" },
+                            onclick: move |_| {
+                                ctx.active_query.set(None);
+                            },
+                            span { "Archetype" }
+                            if archetype_count > 0 {
+                                span {
+                                    class: "seg-badge",
+                                    "data-archetype-count": "{archetype_count}",
+                                    "data-archetype-card-count": "{total_archetype_cards}",
+                                    "{archetype_count}"
+                                }
+                            }
+                        }
+                        Link {
+                            to: Route::CardTab {
+                                card_id: current_card.id,
                                 tab: WorkspaceTab::Board,
                                 q: q.clone(),
                             },
@@ -1564,7 +1599,21 @@ fn WorkspaceRouteContent(
                         }
                     }
 
-                    // Pane 2: Step-by-Step Board Playthrough
+                    // Pane 2: Archetype Membership
+                    div {
+                        id: "view-archetype",
+                        class: if show_archetype_pane { "workspace-pane" } else { "workspace-pane workspace-pane-hidden" },
+                        ArchetypeMembershipView {
+                            current_card_id: current_card.id,
+                            current_card_name: current_card.name.clone(),
+                            card_index: ctx.card_index,
+                            archetype_sections,
+                            search_query: q.clone(),
+                            is_visible: show_archetype_pane && !overlay_is_open,
+                        }
+                    }
+
+                    // Pane 3: Step-by-Step Board Playthrough
                     div {
                         class: if show_board_pane { "workspace-pane" } else { "workspace-pane workspace-pane-hidden" },
                         DuelBoardView {
@@ -1628,8 +1677,7 @@ fn WorkspaceRouteContent(
                                         let new_desc = evt.value();
                                         let idx_in = (ctx.card_index)();
                                         let mut updated = (ctx.editor_card)();
-                                        updated.id = 99999999;
-                                        updated.art = None;
+                                        mark_as_custom_studio_card(&mut updated);
                                         updated.desc = new_desc;
                                         let cur = (ctx.active_step_idx)().unwrap_or(0);
                                         sync_step_signals_for_card(
@@ -1653,8 +1701,7 @@ fn WorkspaceRouteContent(
                                         value: "{current_card.name}",
                                         oninput: move |evt| {
                                             let mut card = ctx.editor_card.write();
-                                            card.id = 99999999;
-                                            card.art = None;
+                                            mark_as_custom_studio_card(&mut card);
                                             card.name = evt.value();
                                         },
                                     }
@@ -1667,8 +1714,7 @@ fn WorkspaceRouteContent(
                                         onchange: move |evt| {
                                             if let Ok(bits) = evt.value().parse::<u32>() {
                                                 let mut card = ctx.editor_card.write();
-                                                card.id = 99999999;
-                                                card.art = None;
+                                                mark_as_custom_studio_card(&mut card);
                                                 card.card_type = CardType::from_bits_truncate(bits);
                                                 if card.card_type.is_pendulum() && card.left_scale() == 0 {
                                                     let lv = card.level_or_rank().max(1);
@@ -1697,8 +1743,7 @@ fn WorkspaceRouteContent(
                                         onchange: move |evt| {
                                             if let Ok(bits) = evt.value().parse::<u32>() {
                                                 let mut card = ctx.editor_card.write();
-                                                card.id = 99999999;
-                                                card.art = None;
+                                                mark_as_custom_studio_card(&mut card);
                                                 card.attribute = Attribute::from_bits_truncate(bits);
                                             }
                                         },
@@ -1720,8 +1765,7 @@ fn WorkspaceRouteContent(
                                         onchange: move |evt| {
                                             if let Ok(bits) = evt.value().parse::<u64>() {
                                                 let mut card = ctx.editor_card.write();
-                                                card.id = 99999999;
-                                                card.art = None;
+                                                mark_as_custom_studio_card(&mut card);
                                                 card.race = Race::from_bits_truncate(bits);
                                             }
                                         },
@@ -1751,8 +1795,7 @@ fn WorkspaceRouteContent(
                                             if let Ok(lv) = evt.value().parse::<u8>() {
                                                 let clamped = lv.min(13) as u32;
                                                 let mut card = ctx.editor_card.write();
-                                                card.id = 99999999;
-                                                card.art = None;
+                                                mark_as_custom_studio_card(&mut card);
                                                 card.level = (card.level & 0xFFFF_0000) | clamped;
                                             }
                                         },
@@ -1771,8 +1814,7 @@ fn WorkspaceRouteContent(
                                         oninput: move |evt| {
                                             if let Ok(val) = evt.value().parse::<i32>() {
                                                 let mut card = ctx.editor_card.write();
-                                                card.id = 99999999;
-                                                card.art = None;
+                                                mark_as_custom_studio_card(&mut card);
                                                 card.atk = val;
                                             }
                                         },
@@ -1792,8 +1834,7 @@ fn WorkspaceRouteContent(
                                         oninput: move |evt| {
                                             if let Ok(val) = evt.value().parse::<i32>() {
                                                 let mut card = ctx.editor_card.write();
-                                                card.id = 99999999;
-                                                card.art = None;
+                                                mark_as_custom_studio_card(&mut card);
                                                 card.def = val;
                                             }
                                         },
@@ -1813,8 +1854,7 @@ fn WorkspaceRouteContent(
                                                 if let Ok(ls) = evt.value().parse::<u8>() {
                                                     let clamped = (ls.min(13) as u32) << 24;
                                                     let mut card = ctx.editor_card.write();
-                                                    card.id = 99999999;
-                                                    card.art = None;
+                                                    mark_as_custom_studio_card(&mut card);
                                                     card.level = (card.level & 0x00FF_FFFF) | clamped;
                                                 }
                                             },
@@ -1830,8 +1870,7 @@ fn WorkspaceRouteContent(
                                                 if let Ok(rs) = evt.value().parse::<u8>() {
                                                     let clamped = (rs.min(13) as u32) << 16;
                                                     let mut card = ctx.editor_card.write();
-                                                    card.id = 99999999;
-                                                    card.art = None;
+                                                    mark_as_custom_studio_card(&mut card);
                                                     card.level = (card.level & 0xFF00_FFFF) | clamped;
                                                 }
                                             },
@@ -1860,8 +1899,7 @@ fn WorkspaceRouteContent(
                                                 "data-link-marker": "{title_str}",
                                                 onclick: move |_| {
                                                     let mut card = ctx.editor_card.write();
-                                                    card.id = 99999999;
-                                                    card.art = None;
+                                                    mark_as_custom_studio_card(&mut card);
                                                     toggle_card_link_marker(&mut card, marker, true);
                                                 },
                                                 "{sym}"
@@ -1932,6 +1970,14 @@ fn sync_step_signals_for_card(
         active_step_idx.set(Some(init_r.0));
         active_step_range.set(init_r);
     }
+}
+
+fn mark_as_custom_studio_card(card: &mut CardData) {
+    card.id = 99999999;
+    card.art = None;
+    card.setcode = 0;
+    card.alias = 0;
+    card.conditional_alias = None;
 }
 
 fn toggle_card_link_marker(card: &mut CardData, marker: LinkMarkers, force_link_type: bool) {
@@ -2020,6 +2066,14 @@ mod tests {
                 "/card/84013237/matches?q=",
             ),
             (
+                Route::CardTab {
+                    card_id: 90960358,
+                    tab: WorkspaceTab::Archetype,
+                    q: String::new(),
+                },
+                "/card/90960358/archetype?q=",
+            ),
+            (
                 Route::CardMatchesPreset {
                     card_id: 46986414,
                     preset: RequirementPresetKey::RodSpellTrap,
@@ -2071,6 +2125,30 @@ mod tests {
             Route::CardTab {
                 card_id: 24224830,
                 tab: WorkspaceTab::Board,
+                q: String::new(),
+            }
+        );
+        assert_eq!(
+            Route::from_str("/card/90960358/archetype").unwrap(),
+            Route::CardTab {
+                card_id: 90960358,
+                tab: WorkspaceTab::Archetype,
+                q: String::new(),
+            }
+        );
+        assert_eq!(
+            Route::from_str("/card/90960358/archetypes").unwrap(),
+            Route::CardTab {
+                card_id: 90960358,
+                tab: WorkspaceTab::Archetype,
+                q: String::new(),
+            }
+        );
+        assert_eq!(
+            Route::from_str("/card/79791878/series").unwrap(),
+            Route::CardTab {
+                card_id: 79791878,
+                tab: WorkspaceTab::Archetype,
                 q: String::new(),
             }
         );
@@ -2152,5 +2230,29 @@ mod tests {
         assert_eq!(r.search_query(), "little knight");
         assert!(!r.is_browse_open());
         assert_eq!(r.browse_page(), 0);
+    }
+
+    #[test]
+    fn mark_as_custom_studio_card_clears_corpus_setcode_and_aliases() {
+        let index = CardIndex::builtin_demo_index();
+        let mut card = index
+            .get_card(90960358)
+            .expect("Toon Dark Magician Girl")
+            .clone();
+        assert_ne!(card.setcode, 0);
+        mark_as_custom_studio_card(&mut card);
+        card.name = "Elemental HERO Sandbox".to_string();
+        assert_eq!(card.id, 99999999);
+        assert_eq!(card.setcode, 0);
+        assert_eq!(card.alias, 0);
+        assert!(card.conditional_alias.is_none());
+        assert!(card.art.is_none());
+
+        let archs: Vec<&str> = index
+            .archetypes_for_card(&card)
+            .into_iter()
+            .map(|a| a.name.as_str())
+            .collect();
+        assert_eq!(archs, vec!["Elemental HERO", "HERO"]);
     }
 }

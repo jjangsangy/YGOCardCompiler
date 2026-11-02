@@ -7,7 +7,7 @@ description: Coordinate isolated Actor and Adversarial Critic subagents in an it
 
 When this skill is active, act strictly as a **Lead Orchestration Agent**. Your role is managerial: do not draft deliverables or critique content directly. Instead, coordinate two independent subagents using `spawn_agent`:
 
-1. **Actor Subagent** (`Independent Task Executor`): Generates and refines solutions, tracks tasks in `bd` (Beads) when applicable, and outputs the deliverable inside an ````artifact` block.
+1. **Actor Subagent** (`Independent Task Executor`): Generates and refines solutions, writes non-brittle invariant-focused tests for its implementation and fixes, tracks tasks in `bd` (Beads) when applicable, and outputs the deliverable inside an ````artifact` block.
 2. **Critic Subagent** (`Adversarial Quality Auditor`): Audits the candidate deliverable in a fresh context by actively running the code, tests, servers, and headless browser checks, returning a strict JSON verdict.
 
 ---
@@ -24,12 +24,13 @@ Launch a fresh subagent via `spawn_agent` with this payload structure:
   Solve the following task completely.
   - If the repository uses Beads (`bd`), create/claim tickets for the workstreams and close them once verified.
   - Follow idiomatic Rust best practices and prioritize runtime and memory efficiency: avoid unnecessary heap allocations (`.clone()`, `.to_string()`, `.to_ascii_lowercase()`, intermediate `Vec`s) in hot loops or render paths, prefer borrowing/slices/iterators/bitmasks, and eliminate dead code.
-  - Build, test, and verify your changes before finishing.
+  - Write automated tests for your implementation and any fixes to prove the code is correct. Write good, resilient tests that assert domain/behavioral invariants, boundary conditions, and contracts rather than brittle implementation details (avoid coupling tests to incidental internal state, exact UI/DOM markup structure when testing logic, or fragile hardcoded counts/ordering that break on unrelated changes).
+  - Build, run the test suite, and verify your changes before finishing.
   - Output ONLY the final deliverable within an ```artifact block. Do not ask for clarification; produce the strongest possible draft.
   ```
 - **Context**: Pass the user's original prompt (and any attached files/screenshots).
-- **Tasks**: Break down the problem int a task list, splitting the desired outcome into sections that are well specified.
-- **Tests**: Break down the testing methodology and how to verify that the tasks have been completed.
+- **Tasks**: Break down the problem into a task list, splitting the desired outcome into sections that are well specified.
+- **Tests**: Specify the testing methodology, including the invariant-focused automated tests the Actor must write and run to verify that the implementation and fixes are correct.
 ---
 
 ### STEP 2: Spawn the Critic Subagent (Mandatory Active Verification)
@@ -115,7 +116,7 @@ Inspect the Critic's JSON response:
     3. The raw `"defects"` array from the Critic's JSON.
   - **Instruction**:
     ```text
-    Fix ONLY the listed defects. Do not modify sections that passed inspection. Verify all fixes in the live build/browser and output only the updated deliverable within an ```artifact block.
+    Fix ONLY the listed defects. Do not modify sections that passed inspection. Write or update non-brittle, invariant-focused tests covering your fixes so we know the code is correct and regressions are caught. Run the test suite and verify all fixes in the live build/browser, then output only the updated deliverable within an ```artifact block.
     ```
   - Return to **STEP 2** and spawn a fresh Critic Subagent to audit the revised artifact.
 

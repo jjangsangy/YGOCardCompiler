@@ -14,7 +14,7 @@ use ygo_psct_core::query::{CardQuery, CardSearchFilter, CorpusCategoryFilter};
 use ygo_psct_core::rate_limiter::{
     compute_section_page_size, paginate_items, MAX_DRAWER_TOTAL_CARDS,
 };
-use ygo_psct_core::types::CardType;
+use ygo_psct_core::types::{CardData, CardType};
 
 /// Strips compiler/filter prefixes and converts requirement labels into natural Yu-Gi-Oh! player headings.
 pub fn format_friendly_group_title(raw_label: &str) -> String {
@@ -139,13 +139,14 @@ pub fn filter_similar_cards(cards: &[CardSummary], raw_query: &str) -> Vec<CardS
     filter_similar_cards_with_facets(cards, raw_query, &CardSearchFilter::default(), None)
 }
 
-/// Pre-filters `CardSummary` items by bitwise `CardSearchFilter` facets before running fuzzy name scoring.
-pub fn filter_similar_cards_with_facets(
-    cards: &[CardSummary],
+/// Pre-filters `CardSummary` items by bitwise `CardSearchFilter` facets before running fuzzy name scoring,
+/// returning borrowed `&CardSummary` references to avoid cloning full card lists prior to pagination.
+pub fn filter_similar_cards_refs<'a>(
+    cards: &'a [CardSummary],
     raw_query: &str,
     filter: &CardSearchFilter,
     index: Option<&CardIndex>,
-) -> Vec<CardSummary> {
+) -> Vec<&'a CardSummary> {
     let is_spell_trap_only = !cards.is_empty()
         && cards
             .iter()
@@ -228,23 +229,32 @@ pub fn filter_similar_cards_with_facets(
         true
     };
     if raw_query.trim().is_empty() {
-        if !has_facets {
-            return cards.to_vec();
-        }
-        return cards
-            .iter()
-            .filter(|c| matches_card_summary(c))
-            .cloned()
-            .collect();
+        return cards.iter().filter(|c| matches_card_summary(c)).collect();
     }
     let prepared = PreparedQuery::new(raw_query);
-    let mut scored: Vec<(i32, &CardSummary)> = cards
+    let mut scored: Vec<(i32, &'a CardSummary)> = cards
         .iter()
         .filter(|c| matches_card_summary(c))
         .filter_map(|c| score_name(&c.name, &prepared).map(|s| (s, c)))
         .collect();
     scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.name.cmp(&b.1.name)));
-    scored.into_iter().map(|(_, c)| c.clone()).collect()
+    scored.into_iter().map(|(_, c)| c).collect()
+}
+
+/// Pre-filters `CardSummary` items by bitwise `CardSearchFilter` facets before running fuzzy name scoring.
+pub fn filter_similar_cards_with_facets(
+    cards: &[CardSummary],
+    raw_query: &str,
+    filter: &CardSearchFilter,
+    index: Option<&CardIndex>,
+) -> Vec<CardSummary> {
+    if raw_query.trim().is_empty() && filter.is_empty() {
+        return cards.to_vec();
+    }
+    filter_similar_cards_refs(cards, raw_query, filter, index)
+        .into_iter()
+        .cloned()
+        .collect()
 }
 
 fn extract_primary_archetype_name(q: &CardQuery) -> Option<&str> {
@@ -530,25 +540,58 @@ pub fn RequirementDrawerView(
                                 .copied()
                                 .unwrap_or(false);
 
-                            let filtered_cards = filter_similar_cards_with_facets(
-                                &set.cards,
-                                &search_val,
-                                &entry_filter,
-                                Some(&idx_rc),
-                            );
-                            let match_count = filtered_cards.len();
+                            let requested_page = section_pages().get(&set_idx).copied().unwrap_or(0);
+                            let (
+                                match_count,
+                                current_page,
+                                total_pages,
+                                has_prev,
+                                has_next,
+                                range_start,
+                                range_end,
+                                visible_cards,
+                            ) = if search_val.trim().is_empty() && !has_entry_facets {
+                                let page_slice = paginate_items(
+                                    &set.cards,
+                                    requested_page,
+                                    section_page_size,
+                                );
+                                (
+                                    total_unfiltered,
+                                    page_slice.page,
+                                    page_slice.total_pages,
+                                    page_slice.has_prev,
+                                    page_slice.has_next,
+                                    page_slice.display_start,
+                                    page_slice.display_end,
+                                    page_slice.items,
+                                )
+                            } else {
+                                let filtered_refs = filter_similar_cards_refs(
+                                    &set.cards,
+                                    &search_val,
+                                    &entry_filter,
+                                    Some(&idx_rc),
+                                );
+                                let count = filtered_refs.len();
+                                let page_slice = paginate_items(
+                                    &filtered_refs,
+                                    requested_page,
+                                    section_page_size,
+                                );
+                                (
+                                    count,
+                                    page_slice.page,
+                                    page_slice.total_pages,
+                                    page_slice.has_prev,
+                                    page_slice.has_next,
+                                    page_slice.display_start,
+                                    page_slice.display_end,
+                                    page_slice.items.into_iter().cloned().collect(),
+                                )
+                            };
                             let count_word = if match_count == 1 { "card" } else { "cards" };
                             let total_count_word = if total_unfiltered == 1 { "card" } else { "cards" };
-
-                            let requested_page = section_pages().get(&set_idx).copied().unwrap_or(0);
-                            let page_slice = paginate_items(&filtered_cards, requested_page, section_page_size);
-                            let current_page = page_slice.page;
-                            let total_pages = page_slice.total_pages;
-                            let has_prev = page_slice.has_prev;
-                            let has_next = page_slice.has_next;
-                            let range_start = page_slice.display_start;
-                            let range_end = page_slice.display_end;
-                            let visible_cards = page_slice.items;
 
                             rsx! {
                                 div {
@@ -722,6 +765,523 @@ pub fn RequirementDrawerView(
                                                             to: Route::CardTab {
                                                                 card_id: cid,
                                                                 tab: WorkspaceTab::Matches,
+                                                                q: q_for_pill,
+                                                            },
+                                                            on_select: move |id| {
+                                                                if let Some(handler) = &on_select_card {
+                                                                    handler.call(id);
+                                                                }
+                                                            },
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Precomputed archetype membership section with cached `Rc<[CardSummary]>` and `PoolCapabilities`
+/// so rendering, filtering, and paginating archetype members require zero full-slice clones.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedArchetypeSection {
+    pub name: String,
+    pub primary_setcode: u16,
+    pub setcodes: Vec<u16>,
+    pub is_direct_member: bool,
+    pub cards: Rc<[CardSummary]>,
+    pub capabilities: PoolCapabilities,
+}
+
+/// Resolves all archetypes that `card` belongs to and precomputes their `CardSummary` pools and
+/// `PoolCapabilities` for the `WorkspaceTab::Archetype` view.
+pub fn build_resolved_archetype_sections(
+    card: &CardData,
+    idx: &CardIndex,
+) -> Vec<ResolvedArchetypeSection> {
+    let resolved_archs = idx.archetypes_for_card(card);
+    let mut sections = Vec::with_capacity(resolved_archs.len());
+    for arch in resolved_archs {
+        let member_cards: Vec<CardSummary> = idx
+            .cards_for_resolved_archetype(arch)
+            .into_iter()
+            .map(CardSummary::from)
+            .collect();
+        if member_cards.is_empty() {
+            continue;
+        }
+        let capabilities = PoolCapabilities::from_summaries(&member_cards);
+        let is_direct_member = arch.setcodes.iter().any(|&sc| {
+            sc != 0 && ygo_psct_core::archetype::packed_setcode_matches(card.setcode, sc)
+        }) || arch.anchor_card_ids.binary_search(&card.id).is_ok()
+            || arch.extra_mechanical_ids.binary_search(&card.id).is_ok()
+            || ygo_psct_core::archetype::contains_word_bounded_ignore_ascii_case(
+                &card.name, &arch.name,
+            );
+        sections.push(ResolvedArchetypeSection {
+            name: arch.name.clone(),
+            primary_setcode: arch.primary_setcode,
+            setcodes: arch.setcodes.clone(),
+            is_direct_member,
+            cards: Rc::from(member_cards),
+            capabilities,
+        });
+    }
+    sections
+}
+
+#[component]
+pub fn ArchetypeMembershipView(
+    current_card_id: u32,
+    current_card_name: String,
+    card_index: Signal<Rc<CardIndex>>,
+    archetype_sections: Vec<ResolvedArchetypeSection>,
+    search_query: String,
+    is_visible: bool,
+    #[props(default)] on_select_card: Option<EventHandler<u32>>,
+) -> Element {
+    let mut section_pages = use_signal(HashMap::<usize, usize>::new);
+    let mut section_searches = use_signal(HashMap::<usize, String>::new);
+    let mut section_filters = use_signal(HashMap::<usize, CardSearchFilter>::new);
+    let mut section_filter_open = use_signal(HashMap::<usize, bool>::new);
+    let mut section_reset_epochs = use_signal(HashMap::<usize, usize>::new);
+    let mut focused_archetype = use_signal(|| None::<usize>);
+    let mut last_card_id = use_signal(|| current_card_id);
+    let mut last_card_name = use_signal(|| current_card_name.clone());
+
+    let hovered_card = try_use_context::<Signal<Option<HoveredCardState>>>();
+
+    if last_card_id() != current_card_id || last_card_name() != current_card_name {
+        last_card_id.set(current_card_id);
+        last_card_name.set(current_card_name.clone());
+        if let Some(sig) = hovered_card {
+            clear_hover_card_signal(sig);
+        }
+        focused_archetype.set(None);
+        section_pages.set(HashMap::new());
+        section_searches.set(HashMap::new());
+        section_filters.set(HashMap::new());
+        section_filter_open.set(HashMap::new());
+        section_reset_epochs.set(HashMap::new());
+    }
+
+    let idx_rc = card_index();
+    let total_archetypes = archetype_sections.len();
+    let active_focus = focused_archetype().filter(|&idx| idx < total_archetypes);
+    let visible_group_count = if active_focus.is_some() {
+        1
+    } else {
+        total_archetypes.max(1)
+    };
+    let section_page_size = compute_section_page_size(visible_group_count, MAX_DRAWER_TOTAL_CARDS);
+
+    let subtitle_text = if total_archetypes == 0 {
+        "Generic card — does not belong to a specific archetype or series.".to_string()
+    } else if total_archetypes == 1 {
+        let first = &archetype_sections[0];
+        let c_word = if first.cards.len() == 1 {
+            "card"
+        } else {
+            "cards"
+        };
+        format!(
+            "Belongs to the \"{}\" archetype ({} {}, {} per page).",
+            first.name,
+            first.cards.len(),
+            c_word,
+            section_page_size
+        )
+    } else if let Some(f_idx) = active_focus {
+        let focused = &archetype_sections[f_idx];
+        format!(
+            "Viewing \"{}\" ({} of {} archetypes, {} per page).",
+            focused.name,
+            f_idx + 1,
+            total_archetypes,
+            section_page_size
+        )
+    } else {
+        format!("Belongs to {total_archetypes} archetypes ({section_page_size} per page).")
+    };
+
+    rsx! {
+        div {
+            id: "archetype-membership-drawer",
+            class: "requirement-drawer archetype-membership-drawer",
+            div { class: "drawer-header",
+                div { class: "drawer-title-row",
+                    div {
+                        h3 { "Archetype Membership" }
+                        span {
+                            class: "drawer-subtitle",
+                            id: "archetype-drawer-subtitle",
+                            "{subtitle_text}"
+                        }
+                    }
+                    if active_focus.is_some() && total_archetypes > 1 {
+                        button {
+                            r#type: "button",
+                            class: "filter-chip",
+                            id: "show-all-archetypes-btn",
+                            onclick: move |_| {
+                                focused_archetype.set(None);
+                            },
+                            "Show all {total_archetypes} archetypes"
+                        }
+                    }
+                }
+
+                if !archetype_sections.is_empty() {
+                    div {
+                        class: "archetype-summary-chips",
+                        id: "archetype-summary-chips",
+                        role: "toolbar",
+                        "aria-label": "Matched Archetypes",
+                        if total_archetypes > 1 {
+                            button {
+                                r#type: "button",
+                                class: if active_focus.is_none() {
+                                    "filter-chip archetype-summary-chip active"
+                                } else {
+                                    "filter-chip archetype-summary-chip"
+                                },
+                                "data-archetype-chip": "all",
+                                onclick: move |_| {
+                                    focused_archetype.set(None);
+                                },
+                                span { class: "archetype-chip-name", "All Archetypes" }
+                                span { class: "archetype-chip-count", "{total_archetypes}" }
+                            }
+                        }
+                        for (chip_idx , arch_sec) in archetype_sections.iter().enumerate() {
+                            {
+                                let is_chip_active = if total_archetypes == 1 {
+                                    true
+                                } else {
+                                    active_focus == Some(chip_idx)
+                                };
+                                let chip_cls = if is_chip_active {
+                                    "filter-chip archetype-summary-chip active"
+                                } else {
+                                    "filter-chip archetype-summary-chip"
+                                };
+                                let arch_name = arch_sec.name.clone();
+                                let setcode_attr = if arch_sec.primary_setcode != 0 {
+                                    format!("0x{:04x}", arch_sec.primary_setcode)
+                                } else {
+                                    String::new()
+                                };
+                                let card_cnt = arch_sec.cards.len();
+                                rsx! {
+                                    button {
+                                        key: "arch-chip-{chip_idx}-{arch_name}",
+                                        r#type: "button",
+                                        class: "{chip_cls}",
+                                        "data-archetype-chip": "{chip_idx}",
+                                        "data-archetype-name": "{arch_name}",
+                                        "data-setcode": "{setcode_attr}",
+                                        onclick: move |_| {
+                                            if total_archetypes > 1 {
+                                                if focused_archetype() == Some(chip_idx) {
+                                                    focused_archetype.set(None);
+                                                } else {
+                                                    focused_archetype.set(Some(chip_idx));
+                                                }
+                                            }
+                                        },
+                                        span { class: "archetype-chip-name", "{arch_name}" }
+                                        span { class: "archetype-chip-count", "{card_cnt}" }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            div {
+                id: "archetype-sections-container",
+                class: "requirement-sets-container archetype-sections-container",
+                if archetype_sections.is_empty() {
+                    div {
+                        id: "archetype-empty-state",
+                        class: "requirement-set-box archetype-empty-state",
+                        div { class: "requirement-rule-note",
+                            "This card is generic and does not belong to a specific archetype or series."
+                        }
+                    }
+                } else {
+                    for (sec_idx , arch_sec) in archetype_sections
+                        .into_iter()
+                        .enumerate()
+                        .filter(|(idx, _)| active_focus.is_none_or(|f| f == *idx))
+                    {
+                        {
+                            let arch_title = format!("\"{}\" Archetype", arch_sec.name);
+                            let arch_raw_name = arch_sec.name.clone();
+                            let setcode_attr = if arch_sec.primary_setcode != 0 {
+                                format!("0x{:04x}", arch_sec.primary_setcode)
+                            } else {
+                                String::new()
+                            };
+                            let kind_badge = if arch_sec.primary_setcode != 0 {
+                                "Official Archetype"
+                            } else {
+                                "Card Series"
+                            };
+                            let role_badge = if arch_sec.is_direct_member {
+                                "Direct Member"
+                            } else {
+                                "Support Card"
+                            };
+                            let total_unfiltered = arch_sec.cards.len();
+                            let search_val = section_searches()
+                                .get(&sec_idx)
+                                .cloned()
+                                .unwrap_or_default();
+                            let entry_filter = section_filters()
+                                .get(&sec_idx)
+                                .cloned()
+                                .unwrap_or_default();
+                            let entry_facet_count = entry_filter.total_active_filter_count();
+                            let has_entry_facets = entry_facet_count > 0;
+                            let is_filter_open = section_filter_open()
+                                .get(&sec_idx)
+                                .copied()
+                                .unwrap_or(false);
+
+                            let requested_page = section_pages().get(&sec_idx).copied().unwrap_or(0);
+                            let (
+                                match_count,
+                                current_page,
+                                total_pages,
+                                has_prev,
+                                has_next,
+                                range_start,
+                                range_end,
+                                visible_cards,
+                            ) = if search_val.trim().is_empty() && !has_entry_facets {
+                                let page_slice = paginate_items(
+                                    &arch_sec.cards,
+                                    requested_page,
+                                    section_page_size,
+                                );
+                                (
+                                    total_unfiltered,
+                                    page_slice.page,
+                                    page_slice.total_pages,
+                                    page_slice.has_prev,
+                                    page_slice.has_next,
+                                    page_slice.display_start,
+                                    page_slice.display_end,
+                                    page_slice.items,
+                                )
+                            } else {
+                                let filtered_refs = filter_similar_cards_refs(
+                                    &arch_sec.cards,
+                                    &search_val,
+                                    &entry_filter,
+                                    Some(&idx_rc),
+                                );
+                                let count = filtered_refs.len();
+                                let page_slice = paginate_items(
+                                    &filtered_refs,
+                                    requested_page,
+                                    section_page_size,
+                                );
+                                (
+                                    count,
+                                    page_slice.page,
+                                    page_slice.total_pages,
+                                    page_slice.has_prev,
+                                    page_slice.has_next,
+                                    page_slice.display_start,
+                                    page_slice.display_end,
+                                    page_slice.items.into_iter().cloned().collect(),
+                                )
+                            };
+                            let count_word = if match_count == 1 { "card" } else { "cards" };
+                            let total_count_word = if total_unfiltered == 1 { "card" } else { "cards" };
+
+                            rsx! {
+                                div {
+                                    key: "arch-sec-{sec_idx}-{arch_raw_name}",
+                                    id: "archetype-section-{sec_idx}",
+                                    class: "requirement-set-box archetype-section-box",
+                                    "data-archetype-section": "{sec_idx}",
+                                    "data-archetype-name": "{arch_raw_name}",
+                                    "data-setcode": "{setcode_attr}",
+                                    div { class: "requirement-set-header",
+                                        div { class: "requirement-set-title",
+                                            "{arch_title} "
+                                            span { class: "req-match-count",
+                                                if search_val.trim().is_empty() && !has_entry_facets {
+                                                    "({match_count} {count_word})"
+                                                } else {
+                                                    "({match_count} of {total_unfiltered} {total_count_word})"
+                                                }
+                                            }
+                                        }
+                                        div { class: "archetype-section-badges",
+                                            span { class: "archetype-role-badge", "{role_badge}" }
+                                            span { class: "archetype-code-badge", "{kind_badge}" }
+                                        }
+                                    }
+
+                                    // Per-section search, filter toggle & pagination toolbar
+                                    div {
+                                        class: "similar-cards-toolbar",
+                                        "data-archetype-toolbar": "{sec_idx}",
+                                        div { class: "similar-search-wrap",
+                                            input {
+                                                r#type: "search",
+                                                class: "similar-search-input",
+                                                "data-archetype-search": "{sec_idx}",
+                                                placeholder: "Filter {arch_raw_name} cards by name...",
+                                                value: "{search_val}",
+                                                oninput: move |evt| {
+                                                    let val = evt.value();
+                                                    section_searches.write().insert(sec_idx, val);
+                                                    section_pages.write().insert(sec_idx, 0);
+                                                },
+                                            }
+                                            if !search_val.is_empty() {
+                                                button {
+                                                    r#type: "button",
+                                                    class: "pagination-btn similar-search-clear",
+                                                    onclick: move |_| {
+                                                        section_searches.write().remove(&sec_idx);
+                                                        section_pages.write().insert(sec_idx, 0);
+                                                    },
+                                                    "Clear"
+                                                }
+                                            }
+                                            button {
+                                                r#type: "button",
+                                                class: if is_filter_open || has_entry_facets {
+                                                    "filter-chip mdm-filter-toggle-btn active"
+                                                } else {
+                                                    "filter-chip mdm-filter-toggle-btn"
+                                                },
+                                                "data-archetype-filter-toggle": "{sec_idx}",
+                                                "aria-expanded": "{is_filter_open}",
+                                                onclick: move |_| {
+                                                    section_filter_open.write().insert(sec_idx, !is_filter_open);
+                                                },
+                                                if is_filter_open {
+                                                    if entry_facet_count > 0 {
+                                                        "Hide Filters ({entry_facet_count}) ▴"
+                                                    } else {
+                                                        "Hide Filters ▴"
+                                                    }
+                                                } else if entry_facet_count > 0 {
+                                                    "Filters ({entry_facet_count}) ▾"
+                                                } else {
+                                                    "Filters ▾"
+                                                }
+                                            }
+                                            if has_entry_facets {
+                                                button {
+                                                    r#type: "button",
+                                                    class: "filter-chip mdm-reset-chip",
+                                                    "data-archetype-filter-reset": "{sec_idx}",
+                                                    onclick: move |_| {
+                                                        section_filters.write().remove(&sec_idx);
+                                                        let next_ep = section_reset_epochs().get(&sec_idx).copied().unwrap_or(0) + 1;
+                                                        section_reset_epochs.write().insert(sec_idx, next_ep);
+                                                        section_pages.write().insert(sec_idx, 0);
+                                                    },
+                                                "✕ Reset"
+                                                }
+                                            }
+                                        }
+                                        div {
+                                            class: "similar-pagination-controls",
+                                            "data-archetype-pagination": "{sec_idx}",
+                                            button {
+                                                r#type: "button",
+                                                class: "pagination-btn pagination-prev",
+                                                "data-page-action": "prev",
+                                                disabled: !has_prev,
+                                                onclick: move |_| {
+                                                    if current_page > 0 {
+                                                        section_pages.write().insert(sec_idx, current_page - 1);
+                                                    }
+                                                },
+                                                "‹ Prev"
+                                            }
+                                            span {
+                                                class: "pagination-info",
+                                                "data-page-current": "{current_page + 1}",
+                                                "data-page-total": "{total_pages}",
+                                                "Page {current_page + 1} / {total_pages} ({range_start}–{range_end} of {match_count})"
+                                            }
+                                            button {
+                                                r#type: "button",
+                                                class: "pagination-btn pagination-next",
+                                                "data-page-action": "next",
+                                                disabled: !has_next,
+                                                onclick: move |_| {
+                                                    if has_next {
+                                                        section_pages.write().insert(sec_idx, current_page + 1);
+                                                    }
+                                                },
+                                                "Next ›"
+                                            }
+                                        }
+                                    }
+
+                                    // Unified Single-Click Multi-Faceted Filter Panel
+                                    if is_filter_open {
+                                        {
+                                            let sec_reset_ep = section_reset_epochs().get(&sec_idx).copied().unwrap_or(0);
+                                            rsx! {
+                                                CardFilterPanelView {
+                                                    filter: entry_filter.clone(),
+                                                    section_idx: Some(sec_idx),
+                                                    scope_prefix: Some("archetype"),
+                                                    capabilities: arch_sec.capabilities,
+                                                    card_index: Some(card_index),
+                                                    pool_cards: Some(arch_sec.cards.clone()),
+                                                    reset_epoch: sec_reset_ep,
+                                                    on_change: move |next_filter: CardSearchFilter| {
+                                                        if next_filter.is_empty() {
+                                                            section_filters.write().remove(&sec_idx);
+                                                        } else {
+                                                            section_filters.write().insert(sec_idx, next_filter);
+                                                        }
+                                                        section_pages.write().insert(sec_idx, 0);
+                                                    },
+                                                }
+                                            }
+                                        }
+                                    }
+
+                                    div {
+                                        class: "requirement-pills",
+                                        if visible_cards.is_empty() {
+                                            span { class: "req-empty-note", "No matching cards found for this filter." }
+                                        } else {
+                                            for c in visible_cards {
+                                                {
+                                                    let cid = c.id;
+                                                    let q_for_pill = search_query.clone();
+                                                    rsx! {
+                                                        CardTileView {
+                                                            key: "arch-pill-{sec_idx}-{cid}",
+                                                            card: c,
+                                                            variant: CardTileVariant::Drawer,
+                                                            load_artwork: is_visible,
+                                                            to: Route::CardTab {
+                                                                card_id: cid,
+                                                                tab: WorkspaceTab::Archetype,
                                                                 q: q_for_pill,
                                                             },
                                                             on_select: move |id| {
@@ -1039,5 +1599,32 @@ mod tests {
                 .any(|(name, _)| name.eq_ignore_ascii_case("Dark Magician")),
             "Already-selected archetype 'Dark Magician' should be excluded from dropdown options"
         );
+    }
+
+    #[test]
+    fn build_resolved_archetype_sections_and_pagination_budget_work_for_single_multi_and_generic_cards(
+    ) {
+        let index = CardIndex::builtin_demo_index();
+
+        // Single-archetype card: Dark Magician
+        let dm = index.get_card(46986414).expect("Dark Magician");
+        let dm_sections = build_resolved_archetype_sections(dm, &index);
+        assert_eq!(dm_sections.len(), 1);
+        assert_eq!(dm_sections[0].name, "Dark Magician");
+        assert!(dm_sections[0].is_direct_member);
+        assert!(!dm_sections[0].cards.is_empty());
+
+        // Multi-archetype card: Toon Dark Magician Girl
+        let tdmg = index.get_card(90960358).expect("Toon Dark Magician Girl");
+        let tdmg_sections = build_resolved_archetype_sections(tdmg, &index);
+        assert!(tdmg_sections.len() >= 4);
+        assert_eq!(tdmg_sections[0].name, "Dark Magician Girl");
+        let page_size = compute_section_page_size(tdmg_sections.len(), MAX_DRAWER_TOTAL_CARDS);
+        assert!(tdmg_sections.len() * page_size <= MAX_DRAWER_TOTAL_CARDS);
+
+        // Generic card: Twin Twisters
+        let twin = index.get_card(43898403).expect("Twin Twisters");
+        let twin_sections = build_resolved_archetype_sections(twin, &index);
+        assert!(twin_sections.is_empty());
     }
 }

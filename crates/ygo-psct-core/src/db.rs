@@ -367,6 +367,21 @@ impl CardIndex {
         &self.archetype_registry
     }
 
+    /// Returns all canonical `ResolvedArchetype` entries that `card` belongs to,
+    /// ordered from most specific/direct to broadest/support, with pipe-separated
+    /// setcode aliases deduplicated.
+    #[inline]
+    pub fn archetypes_for_card(&self, card: &CardData) -> Vec<&ResolvedArchetype> {
+        self.archetype_registry.archetypes_for_card(card)
+    }
+
+    /// Returns all non-Token cards belonging to a resolved `arch` in `O(M)` via `by_id`.
+    #[inline]
+    pub fn cards_for_resolved_archetype(&self, arch: &ResolvedArchetype) -> Vec<&CardData> {
+        self.archetype_registry
+            .cards_for_resolved_archetype(&self.cards, &self.by_id, arch)
+    }
+
     /// Returns all non-Token cards belonging to `query_arch` (including setcode members,
     /// word-bounded name members, and direct PSCT central-card support).
     pub fn cards_in_archetype(&self, query_arch: &str) -> Vec<&CardData> {

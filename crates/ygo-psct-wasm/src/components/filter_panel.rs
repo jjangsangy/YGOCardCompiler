@@ -288,15 +288,23 @@ fn ArchetypeComboboxView(
     }
 
     let sec_attr = section_idx.map(|idx| idx.to_string()).unwrap_or_default();
-    let arch_input_id = match section_idx {
-        None => "explorer-archetype-input".to_string(),
-        Some(0) => "req-archetype-input".to_string(),
-        Some(idx) => format!("req-archetype-input-{idx}"),
-    };
-    let dropdown_id = match section_idx {
-        None => "explorer-archetype-dropdown".to_string(),
-        Some(0) => "req-archetype-dropdown".to_string(),
-        Some(idx) => format!("req-archetype-dropdown-{idx}"),
+    let (arch_input_id, dropdown_id) = if scope_key.starts_with("archetype-") {
+        (
+            format!("{scope_key}-archetype-input"),
+            format!("{scope_key}-archetype-dropdown"),
+        )
+    } else {
+        let input_id = match section_idx {
+            None => "explorer-archetype-input".to_string(),
+            Some(0) => "req-archetype-input".to_string(),
+            Some(idx) => format!("req-archetype-input-{idx}"),
+        };
+        let drop_id = match section_idx {
+            None => "explorer-archetype-dropdown".to_string(),
+            Some(0) => "req-archetype-dropdown".to_string(),
+            Some(idx) => format!("req-archetype-dropdown-{idx}"),
+        };
+        (input_id, drop_id)
     };
 
     let selected_archetypes = filter.selected_archetypes();
@@ -1082,13 +1090,15 @@ pub fn CardFilterPanelView(
     filter: CardSearchFilter,
     on_change: EventHandler<CardSearchFilter>,
     #[props(default)] section_idx: Option<usize>,
+    #[props(default)] scope_prefix: Option<&'static str>,
     #[props(default)] capabilities: PoolCapabilities,
     #[props(default)] card_index: Option<Signal<Rc<CardIndex>>>,
     #[props(default)] pool_cards: Option<Rc<[CardSummary]>>,
     #[props(default)] reset_epoch: usize,
 ) -> Element {
+    let prefix = scope_prefix.unwrap_or("drawer");
     let scope_key = match section_idx {
-        Some(idx) => format!("drawer-{idx}"),
+        Some(idx) => format!("{prefix}-{idx}"),
         None => "explorer".to_string(),
     };
     let sec_attr = section_idx.map(|idx| idx.to_string()).unwrap_or_default();

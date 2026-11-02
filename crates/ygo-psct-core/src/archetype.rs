@@ -226,7 +226,13 @@ impl ResolvedArchetype {
         {
             return false;
         }
-        if self.setcodes.is_empty() || card_id == 99999999 {
+        if self.setcodes.is_empty() || card_id == 99999999 || card_id == 0 {
+            if self.name_lower == "\"c\"" {
+                return card_name.contains("\"C\"");
+            }
+            if self.name.len() < 3 {
+                return card_name.eq_ignore_ascii_case(&self.name);
+            }
             return contains_word_bounded_ignore_ascii_case(card_name, &self.name);
         }
         false
@@ -616,16 +622,6 @@ impl ArchetypeRegistry {
                     &mut by_lower_name,
                     &mut archetypes,
                 );
-            } else if tid == 33599853 {
-                if let Some(&ladd_id) = name_to_id.get("light and darkness dragon") {
-                    register_series(
-                        "Light and Darkness Dragon",
-                        &[ladd_id, 33599853],
-                        &mut resolved,
-                        &mut by_lower_name,
-                        &mut archetypes,
-                    );
-                }
             }
         }
 
@@ -1312,6 +1308,361 @@ impl ArchetypeRegistry {
         contains_ignore_ascii_case(card_name, trimmed)
     }
 
+    /// Returns all canonical `ResolvedArchetype` entries that `card` belongs to,
+    /// ordered by specificity/relevance to `card`:
+    /// 1. Direct sub-archetype setcode match (`(sc & 0xF000) != 0`), exact `anchor_card_ids` match,
+    ///    exact 16-bit setcode slot match, or custom/series card name match.
+    /// 2. Parent base-setcode match (`(sc & 0xF000) == 0`) or `extra_mechanical_ids` match.
+    /// 3. Direct PSCT support membership, with alphabetical `name_lower` tie-breaking.
+    ///
+    /// Deduplicates pipe-separated setcode aliases (such as `0x0046` `Polymerization|Fusion` or
+    /// `0x00f9` `True Draco|True King`) after ranking so the most relevant alias for `card` is retained.
+    pub fn archetypes_for_card(&self, card: &CardData) -> Vec<&ResolvedArchetype> {
+        if self.resolved.is_empty() || card.card_type.contains(CardType::TOKEN) {
+            return Vec::new();
+        }
+
+        let is_custom = card.id == 0 || card.id == 99999999;
+        let has_populated_members = self.resolved.iter().any(|a| !a.member_card_ids.is_empty());
+        let mut candidates: Vec<&ResolvedArchetype> = Vec::new();
+
+        if !is_custom {
+            for arch in &self.resolved {
+                if arch.member_card_ids.binary_search(&card.id).is_ok() {
+                    candidates.push(arch);
+                }
+            }
+            // Fallback for synthetic `CardData` in unit tests whose `card.id` was not indexed during build
+            if candidates.is_empty() && card.setcode != 0 && card.id != 91420202 {
+                for arch in &self.resolved {
+                    if (!has_populated_members || !arch.member_card_ids.is_empty())
+                        && arch
+                            .setcodes
+                            .iter()
+                            .any(|&sc| sc != 0 && packed_setcode_matches(card.setcode, sc))
+                    {
+                        candidates.push(arch);
+                    }
+                }
+            }
+        } else {
+            for arch in &self.resolved {
+                if has_populated_members && arch.member_card_ids.is_empty() {
+                    continue;
+                }
+                if arch.matches_card_raw(card.id, &card.name, card.setcode) {
+                    candidates.push(arch);
+                }
+            }
+            if candidates.is_empty() && !card.desc.is_empty() {
+                for arch in &self.resolved {
+                    if has_populated_members && arch.member_card_ids.is_empty() {
+                        continue;
+                    }
+                    if arch.name.len() >= 3
+                        && desc_positively_quotes_ignore_ascii_case(&card.desc, &arch.name)
+                    {
+                        candidates.push(arch);
+                    }
+                }
+            }
+        }
+
+        if candidates.len() <= 1 {
+            return candidates;
+        }
+
+        let (slots, slot_len) = unpack_setcodes(card.setcode);
+        let active_slots = &slots[..slot_len];
+        let mut candidate_sub_bases: Vec<u16> = Vec::new();
+        for cand in &candidates {
+            for &sc in &cand.setcodes {
+                if sc != 0 && (sc & SETCODE_SUB_MASK) != 0 {
+                    let base = sc & SETCODE_BASE_MASK;
+                    if !candidate_sub_bases.contains(&base) {
+                        candidate_sub_bases.push(base);
+                    }
+                }
+            }
+        }
+
+        let rank_key = |arch: &ResolvedArchetype| {
+            let is_exact_name = card.name.eq_ignore_ascii_case(&arch.name);
+            let is_anchor = !is_custom && arch.anchor_card_ids.binary_search(&card.id).is_ok();
+            let is_extra_mech =
+                !is_custom && arch.extra_mechanical_ids.binary_search(&card.id).is_ok();
+
+            let mut has_exact_slot = false;
+            let mut has_sub_setcode = false;
+            let mut has_base_setcode = false;
+            let mut max_sub_bits = 0u32;
+
+            if !(card.id == 91420202 && arch.primary_setcode == 0x003f) {
+                for &sc in &arch.setcodes {
+                    if sc == 0 {
+                        continue;
+                    }
+                    if active_slots.contains(&sc) {
+                        has_exact_slot = true;
+                    }
+                    if packed_setcode_matches(card.setcode, sc) {
+                        let sub_bits = ((sc & SETCODE_SUB_MASK) >> 12).count_ones();
+                        if sub_bits > 0 {
+                            has_sub_setcode = true;
+                            if sub_bits > max_sub_bits {
+                                max_sub_bits = sub_bits;
+                            }
+                        } else {
+                            has_base_setcode = true;
+                        }
+                    }
+                }
+            }
+
+            let has_name_word = if arch.name_lower == "\"c\"" {
+                card.name.contains("\"C\"")
+            } else if arch.name.len() >= 2 {
+                contains_word_bounded_ignore_ascii_case(&card.name, &arch.name)
+            } else {
+                is_exact_name
+            };
+            let has_name_prefix =
+                has_name_word && starts_with_ignore_ascii_case(&card.name, &arch.name);
+
+            let has_any_mech =
+                has_sub_setcode || has_exact_slot || has_base_setcode || is_extra_mech;
+            let has_desc_quote = arch.name.len() >= 2
+                && desc_positively_quotes_ignore_ascii_case(&card.desc, &arch.name);
+
+            let is_parent_base_umbrella = !has_sub_setcode
+                && !has_exact_slot
+                && arch.setcodes.iter().any(|&base_sc| {
+                    base_sc != 0
+                        && (base_sc & SETCODE_SUB_MASK) == 0
+                        && (active_slots.iter().any(|&slot| {
+                            (slot & SETCODE_SUB_MASK) != 0
+                                && (slot & SETCODE_BASE_MASK) == (base_sc & SETCODE_BASE_MASK)
+                        }) || (!is_custom
+                            && !has_any_mech
+                            && !has_desc_quote
+                            && candidate_sub_bases.contains(&(base_sc & SETCODE_BASE_MASK))))
+                });
+
+            let is_direct_anchor = is_anchor && !is_parent_base_umbrella;
+            let has_direct_name = has_name_word && !is_parent_base_umbrella;
+
+            // Tier:
+            // 3 = Direct sub-archetype setcode, exact setcode slot, direct anchor card, or non-umbrella card name match
+            // 2 = Base setcode match, extra_mechanical_ids match, or mechanical word-bounded card name match
+            // 1 = PSCT support membership
+            let tier: u8 =
+                if has_sub_setcode || is_direct_anchor || has_exact_slot || has_direct_name {
+                    3
+                } else if has_base_setcode || is_extra_mech || (has_name_word && has_any_mech) {
+                    2
+                } else {
+                    1
+                };
+
+            let effective_name_len = if has_name_word {
+                arch.name.trim_start_matches('/').len()
+            } else {
+                0
+            };
+            let has_desc_mention = has_desc_quote
+                || (arch.name.len() >= 3 && contains_ignore_ascii_case(&card.desc, &arch.name));
+            let clean_display_name =
+                !arch.name.starts_with('/') && !arch.name_lower.ends_with(" token");
+
+            (
+                (
+                    tier,
+                    is_exact_name,
+                    has_direct_name,
+                    effective_name_len,
+                    is_direct_anchor,
+                    has_sub_setcode,
+                    max_sub_bits,
+                ),
+                (
+                    has_exact_slot,
+                    has_name_prefix,
+                    is_extra_mech,
+                    has_base_setcode,
+                    clean_display_name,
+                    has_desc_quote,
+                    has_desc_mention,
+                ),
+            )
+        };
+
+        candidates.sort_by_cached_key(|&arch| {
+            (std::cmp::Reverse(rank_key(arch)), arch.name_lower.as_str())
+        });
+
+        // Pass 1: Deduplicate pipe-separated setcode aliases (`0x0046` Polymerization|Fusion, `0x00f9` True Draco|True King)
+        // and identical-member aliases (`Adventurer` vs `Adventurer Token`).
+        let mut unique_candidates: Vec<&ResolvedArchetype> = Vec::with_capacity(candidates.len());
+        for arch in candidates {
+            let is_alias_dup = unique_candidates.iter().any(|seen| {
+                (!arch.setcodes.is_empty() && seen.setcodes == arch.setcodes)
+                    || (seen.setcodes == arch.setcodes
+                        && !arch.member_card_ids.is_empty()
+                        && seen.member_card_ids == arch.member_card_ids)
+            });
+            if !is_alias_dup {
+                unique_candidates.push(arch);
+            }
+        }
+
+        // Pass 2: Exclude pure `tier == 1` PSCT support bleed and unquoted Step 5g parent base-setcode inheritance
+        // BEFORE running `setcode == 0` subset subsumption so suppressed parent archetypes (e.g. `"Supreme King"` `0x00f8`
+        // on `Wings of Light` `82190203`) cannot first eliminate valid quoted `setcode == 0` series (`"Supreme King Z-ARC"`).
+        let mut non_bled: Vec<&ResolvedArchetype> = Vec::with_capacity(unique_candidates.len());
+        for &arch in &unique_candidates {
+            let (arch_tier, ..) = rank_key(arch).0;
+            if !is_custom
+                && arch.name_lower == "light and darkness dragon"
+                && card.id != 47297616
+                && !desc_positively_quotes_ignore_ascii_case(&card.desc, &arch.name)
+                && unique_candidates
+                    .iter()
+                    .any(|a| a.name_lower == "light and darkness ritual")
+            {
+                continue;
+            }
+            if arch_tier == 1 && !desc_positively_quotes_ignore_ascii_case(&card.desc, &arch.name) {
+                let shadowed_by_quoted_superstring = unique_candidates.iter().any(|&other| {
+                    if std::ptr::eq(arch, other)
+                        || other.name.len() <= arch.name.len()
+                        || !contains_word_bounded_ignore_ascii_case(&other.name, &arch.name)
+                        || !desc_positively_quotes_ignore_ascii_case(&card.desc, &other.name)
+                    {
+                        return false;
+                    }
+                    // Do not let a smaller `setcode == 0` subset series (e.g. `"Chimera the Flying Mythical Beast"`
+                    // vs `"Chimera"`, or compound `"Elemental HERO Neos"` vs `"Neos"`) shadow its parent archetype.
+                    let other_is_subset_of_arch = other.setcodes.is_empty()
+                        && !other.member_card_ids.is_empty()
+                        && other
+                            .member_card_ids
+                            .iter()
+                            .all(|id| arch.member_card_ids.binary_search(id).is_ok());
+                    if other_is_subset_of_arch {
+                        let arch_has_child_subarchetypes = arch.setcodes.iter().any(|&base_sc| {
+                            base_sc != 0
+                                && (base_sc & SETCODE_SUB_MASK) == 0
+                                && self.resolved.iter().any(|child| {
+                                    child.setcodes.iter().any(|&sub_sc| {
+                                        sub_sc != 0
+                                            && (sub_sc & SETCODE_SUB_MASK) != 0
+                                            && (sub_sc & SETCODE_BASE_MASK)
+                                                == (base_sc & SETCODE_BASE_MASK)
+                                    })
+                                })
+                        });
+                        if !arch_has_child_subarchetypes
+                            || !starts_with_ignore_ascii_case(&other.name, &arch.name)
+                        {
+                            return false;
+                        }
+                    }
+                    true
+                });
+                if shadowed_by_quoted_superstring {
+                    continue;
+                }
+
+                let inherited_from_child_subarchetype = arch
+                    .setcodes
+                    .iter()
+                    .any(|&sc| sc != 0 && (sc & SETCODE_SUB_MASK) == 0)
+                    && unique_candidates.iter().any(|&other| {
+                        !std::ptr::eq(arch, other)
+                            && other.setcodes.iter().any(|&sub_sc| {
+                                sub_sc != 0
+                                    && (sub_sc & SETCODE_SUB_MASK) != 0
+                                    && arch.setcodes.iter().any(|&base_sc| {
+                                        base_sc != 0
+                                            && (base_sc & SETCODE_SUB_MASK) == 0
+                                            && (sub_sc & SETCODE_BASE_MASK)
+                                                == (base_sc & SETCODE_BASE_MASK)
+                                    })
+                            })
+                    });
+                if inherited_from_child_subarchetype {
+                    continue;
+                }
+            }
+            non_bled.push(arch);
+        }
+
+        // Pass 3: Exclude synthetic `setcode == 0` central-card series when another surviving archetype
+        // is setcode-backed or strictly larger and contains 100% of its member cards
+        // (e.g. `"Blue-Eyes White Dragon"` under `"Blue-Eyes"`, `"Elemental HERO Neos"` under `"Neos"`,
+        // `"Chimera the Flying Mythical Beast"` under `"Chimera"`, or `"Toon World"` under `"Toon"`).
+        let mut result: Vec<&ResolvedArchetype> = Vec::with_capacity(non_bled.len());
+        for &arch in &non_bled {
+            if arch.setcodes.is_empty() && !is_custom && !arch.member_card_ids.is_empty() {
+                let arch_exact_name = card.name.eq_ignore_ascii_case(&arch.name);
+                let arch_quoted = desc_positively_quotes_ignore_ascii_case(&card.desc, &arch.name);
+                let is_subsumed = non_bled.iter().any(|&other| {
+                    if std::ptr::eq(arch, other) {
+                        return false;
+                    }
+                    if other.setcodes.is_empty() {
+                        if other.member_card_ids.len() <= arch.member_card_ids.len() {
+                            return false;
+                        }
+                        if arch_exact_name
+                            || (arch_quoted
+                                && !desc_positively_quotes_ignore_ascii_case(
+                                    &card.desc,
+                                    &other.name,
+                                ))
+                        {
+                            return false;
+                        }
+                    }
+                    arch.member_card_ids
+                        .iter()
+                        .all(|id| other.member_card_ids.binary_search(id).is_ok())
+                });
+                if is_subsumed {
+                    continue;
+                }
+            }
+            result.push(arch);
+        }
+        result
+    }
+
+    /// Returns all non-Token `CardData` entries belonging to a resolved `arch` in `O(M)` via `by_id`,
+    /// sorted alphabetically by card name.
+    pub fn cards_for_resolved_archetype<'a>(
+        &self,
+        cards: &'a [CardData],
+        by_id: &HashMap<u32, usize>,
+        arch: &ResolvedArchetype,
+    ) -> Vec<&'a CardData> {
+        let mut matched: Vec<&'a CardData> = if !arch.member_card_ids.is_empty() {
+            arch.member_card_ids
+                .iter()
+                .filter_map(|id| by_id.get(id).and_then(|&idx| cards.get(idx)))
+                .collect()
+        } else {
+            cards
+                .iter()
+                .filter(|c| {
+                    !c.card_type.contains(CardType::TOKEN)
+                        && arch.matches_card_raw(c.id, &c.name, c.setcode)
+                })
+                .collect()
+        };
+        matched.sort_by(|a, b| a.name.cmp(&b.name));
+        matched
+    }
+
     /// Returns all non-Token `CardData` entries belonging to `query_arch`.
     pub fn cards_in_archetype<'a>(
         &self,
@@ -1322,19 +1673,47 @@ impl ArchetypeRegistry {
         let prepared = self.prepare_filter(query_arch);
         match prepared {
             PreparedArchetypeFilter::None => Vec::new(),
-            PreparedArchetypeFilter::Single(arch) => arch
-                .member_card_ids
-                .iter()
-                .filter_map(|id| by_id.get(id).and_then(|&idx| cards.get(idx)))
-                .collect(),
+            PreparedArchetypeFilter::Single(arch) => {
+                self.cards_for_resolved_archetype(cards, by_id, arch)
+            }
             PreparedArchetypeFilter::Multi(_)
             | PreparedArchetypeFilter::Fallback(_)
-            | PreparedArchetypeFilter::Mixed { .. } => cards
-                .iter()
-                .filter(|c| !c.card_type.contains(CardType::TOKEN) && prepared.matches_card(c))
-                .collect(),
+            | PreparedArchetypeFilter::Mixed { .. } => {
+                let mut matched: Vec<&'a CardData> = cards
+                    .iter()
+                    .filter(|c| !c.card_type.contains(CardType::TOKEN) && prepared.matches_card(c))
+                    .collect();
+                matched.sort_by(|a, b| a.name.cmp(&b.name));
+                matched
+            }
         }
     }
+}
+
+/// Zero-allocation check for whether `desc` positively quotes `"<name>"` (case-insensitive,
+/// ignoring `"except \"<name>\""` exclusions).
+fn desc_positively_quotes_ignore_ascii_case(desc: &str, name: &str) -> bool {
+    let d = desc.as_bytes();
+    let n = name.as_bytes();
+    let needed = n.len() + 2;
+    if n.is_empty() || d.len() < needed {
+        return false;
+    }
+    let end = d.len() - needed;
+    for i in 0..=end {
+        if d[i] == b'"'
+            && d[i + 1 + n.len()] == b'"'
+            && d[i + 1..i + 1 + n.len()].eq_ignore_ascii_case(n)
+        {
+            let before = &d[..i];
+            let is_except =
+                before.len() >= 7 && before[before.len() - 7..].eq_ignore_ascii_case(b"except ");
+            if !is_except {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 /// Checks whether a quote with `(before_window, after)` is inside a `(This card is [also] always treated as a "<Arch>" card)` clause.
@@ -2616,5 +2995,378 @@ mod tests {
         );
         assert!(lab_cnt >= 14 && branded_cnt >= 45);
         assert_eq!(lab_branded_cnt, lab_cnt + branded_cnt);
+    }
+
+    #[test]
+    fn archetypes_for_card_resolves_single_multi_hierarchy_overflow_support_and_aliases() {
+        use std::path::Path;
+
+        // 1. Built-in demo index unit verification
+        let demo = CardIndex::builtin_demo_index();
+        let dm = demo.get_card(46986414).expect("Dark Magician");
+        let dm_archs: Vec<&str> = demo
+            .archetypes_for_card(dm)
+            .into_iter()
+            .map(|a| a.name.as_str())
+            .collect();
+        assert_eq!(dm_archs, vec!["Dark Magician"]);
+
+        let tdmg = demo.get_card(90960358).expect("Toon Dark Magician Girl");
+        let tdmg_archs: Vec<&str> = demo
+            .archetypes_for_card(tdmg)
+            .into_iter()
+            .map(|a| a.name.as_str())
+            .collect();
+        assert_eq!(tdmg_archs[0], "Dark Magician Girl");
+        assert!(tdmg_archs.contains(&"Dark Magician"));
+        assert!(tdmg_archs.contains(&"Magician Girl"));
+        assert!(tdmg_archs.contains(&"Toon"));
+
+        let soul_servant = demo.get_card(23020408).expect("Soul Servant");
+        let ss_archs: Vec<&str> = demo
+            .archetypes_for_card(soul_servant)
+            .into_iter()
+            .map(|a| a.name.as_str())
+            .collect();
+        assert_eq!(
+            ss_archs,
+            vec!["Dark Magician", "Dark Magician Girl", "Palladium"]
+        );
+
+        let twin_twisters = demo.get_card(43898403).expect("Twin Twisters");
+        assert!(demo.archetypes_for_card(twin_twisters).is_empty());
+
+        // Custom studio card (`id == 99999999`)
+        let custom_cydra = CardData {
+            id: 99999999,
+            alias: 0,
+            conditional_alias: None,
+            name: "Cyber Dragon Sandbox".to_string(),
+            card_type: CardType::MONSTER | CardType::EFFECT,
+            atk: 2100,
+            def: 1600,
+            level: 5,
+            race: Race::MACHINE,
+            attribute: Attribute::LIGHT,
+            setcode: 0,
+            desc: "If only your opponent controls a monster, you can Special Summon this card (from your hand).".to_string(),
+            art: None,
+        };
+        let custom_archs: Vec<&str> = demo
+            .archetypes_for_card(&custom_cydra)
+            .into_iter()
+            .map(|a| a.name.as_str())
+            .collect();
+        assert_eq!(custom_archs, vec!["Cyber Dragon", "Cyber"]);
+
+        // 2. Full corpus verification against `cards-index.bin`
+        let bin_path = Path::new("../../web/public/data/cards-index.bin");
+        if !bin_path.exists() {
+            return;
+        }
+        let bytes = std::fs::read(bin_path).expect("read cards-index.bin");
+        let index = CardIndex::from_bincode_bytes(&bytes).expect("decode CardIndex");
+
+        let arch_names = |card_name: &str| -> Vec<String> {
+            let cid = index
+                .lookup_card_id_by_name(card_name)
+                .unwrap_or_else(|| panic!("missing card '{card_name}'"));
+            let card = index.get_card(cid).expect("card by id");
+            index
+                .archetypes_for_card(card)
+                .into_iter()
+                .map(|a| a.name.clone())
+                .collect()
+        };
+
+        // Single-archetype cards
+        assert_eq!(arch_names("Dark Magician"), vec!["Dark Magician"]);
+        assert_eq!(
+            arch_names("Shining Sarcophagus"),
+            vec!["Shining Sarcophagus"]
+        );
+
+        // Multi-slot 64-bit setcode cards
+        let kt_archs = arch_names("Tearlaments Kashtira");
+        assert!(kt_archs.contains(&"Kashtira".to_string()));
+        assert!(kt_archs.contains(&"Tearlaments".to_string()));
+
+        let tdmg_full = arch_names("Toon Dark Magician Girl");
+        assert_eq!(
+            tdmg_full,
+            vec![
+                "Dark Magician Girl",
+                "Dark Magician",
+                "Magician Girl",
+                "Toon"
+            ]
+        );
+
+        let poes = arch_names("Performapal Odd-Eyes Synchron");
+        assert!(poes.contains(&"Performapal".to_string()));
+        assert!(poes.contains(&"Odd-Eyes".to_string()));
+        assert!(poes.contains(&"Synchron".to_string()));
+
+        // Base + sub-archetype bitmask hierarchy (specific sub-archetype precedes parent base archetype)
+        let stratos = arch_names("Elemental HERO Stratos");
+        let ehero_pos = stratos
+            .iter()
+            .position(|n| n == "Elemental HERO")
+            .expect("Elemental HERO present");
+        let hero_pos = stratos
+            .iter()
+            .position(|n| n == "HERO")
+            .expect("HERO present");
+        assert!(
+            ehero_pos < hero_pos,
+            "Elemental HERO must precede HERO for Stratos, got {stratos:?}"
+        );
+
+        let cydra = arch_names("Cyber Dragon");
+        let cydra_pos = cydra
+            .iter()
+            .position(|n| n == "Cyber Dragon")
+            .expect("Cyber Dragon present");
+        let cyber_pos = cydra
+            .iter()
+            .position(|n| n == "Cyber")
+            .expect("Cyber present");
+        assert!(
+            cydra_pos < cyber_pos,
+            "Cyber Dragon must precede Cyber, got {cydra:?}"
+        );
+
+        // 4-slot setcode overflow (`extra_mechanical_ids`)
+        let onomat = arch_names("Utopic Onomatopoeia");
+        for expected in ["Utopic", "Zubaba", "Gagaga", "Gogogo", "Dododo"] {
+            assert!(
+                onomat.iter().any(|n| n == expected),
+                "Utopic Onomatopoeia missing '{expected}', got {onomat:?}"
+            );
+        }
+
+        // PSCT central-card series & direct support
+        let soul_serv_full = arch_names("Soul Servant");
+        assert_eq!(
+            soul_serv_full,
+            vec!["Dark Magician", "Dark Magician Girl", "Palladium"]
+        );
+
+        let albaz = arch_names("Fallen of Albaz");
+        assert_eq!(albaz[0], "Fallen of Albaz");
+        assert!(albaz.contains(&"Branded".to_string()));
+
+        // Pipe-separated alias deduplication (`0x0046` Polymerization|Fusion, `0x00f9` True Draco|True King)
+        let poly = arch_names("Polymerization");
+        assert!(poly.contains(&"Polymerization".to_string()));
+        assert!(
+            !poly.contains(&"Fusion".to_string()),
+            "Pipe alias 'Fusion' must be deduplicated for Polymerization: {poly:?}"
+        );
+
+        let branded_fusion = arch_names("Branded Fusion");
+        assert!(branded_fusion.contains(&"Branded".to_string()));
+        assert!(branded_fusion.contains(&"Fusion".to_string()));
+        assert!(
+            !branded_fusion.contains(&"Polymerization".to_string()),
+            "Pipe alias 'Polymerization' must be deduplicated when 'Fusion' matches Branded Fusion: {branded_fusion:?}"
+        );
+
+        let master_peace = arch_names("Master Peace, the True Dracoslaying King");
+        let td_count = master_peace
+            .iter()
+            .filter(|n| *n == "True Draco" || *n == "True King")
+            .count();
+        assert_eq!(
+            td_count, 1,
+            "0x00f9 True Draco|True King must be deduplicated to a single section: {master_peace:?}"
+        );
+        assert!(master_peace.contains(&"True Draco".to_string()));
+
+        let lithosagym = arch_names("True King Lithosagym, the Disaster");
+        let tk_count = lithosagym
+            .iter()
+            .filter(|n| *n == "True Draco" || *n == "True King")
+            .count();
+        assert_eq!(
+            tk_count, 1,
+            "0x00f9 True Draco|True King must be deduplicated to a single section: {lithosagym:?}"
+        );
+        assert!(lithosagym.contains(&"True King".to_string()));
+
+        // Generic non-archetype card
+        assert!(arch_names("Twin Twisters").is_empty());
+
+        // 3. Regression coverage for central-card subset subsumption, superstring shadowing,
+        //    pipe-alias ordering, Step 5g base-setcode inheritance, and clean display aliases:
+        assert_eq!(arch_names("Blue-Eyes White Dragon"), vec!["Blue-Eyes"]);
+        assert_eq!(arch_names("Red-Eyes Black Dragon"), vec!["Red-Eyes"]);
+        assert_eq!(arch_names("Stardust Dragon"), vec!["Stardust"]);
+        assert_eq!(
+            arch_names("Elemental HERO Neos"),
+            vec!["Elemental HERO", "Neos", "HERO"]
+        );
+        assert_eq!(
+            arch_names("Gate Guardian"),
+            vec!["Gate Guardian", "Guardian"]
+        );
+        assert_eq!(
+            arch_names("Opening of the Spirit Gates"),
+            vec!["Sacred Beast"]
+        );
+        assert_eq!(
+            arch_names("Astrograph Sorcerer"),
+            vec![
+                "Fusion Dragon",
+                "Pendulum Dragon",
+                "Supreme King Z-ARC",
+                "Synchro Dragon",
+                "Xyz Dragon"
+            ]
+        );
+        assert_eq!(
+            arch_names("Wings of Light"),
+            vec![
+                "Supreme King Dragon",
+                "Supreme King Gate",
+                "Supreme King Z-ARC"
+            ]
+        );
+        let ladr = arch_names("Light and Darkness Ritual");
+        assert_eq!(ladr[0], "Light and Darkness Ritual");
+        assert!(
+            !ladr.contains(&"Light and Darkness Dragon".to_string()),
+            "Light and Darkness Ritual must not leak Light and Darkness Dragon: {ladr:?}"
+        );
+        for support_card in [
+            "Magician of Dark Chaos - Black Chaos",
+            "Black Luster Soldier - Soldier of Light and Darkness",
+            "Celtic Mystic",
+            "Chaos Magical Hats",
+            "Chaos Mystic Box",
+            "Griffoh",
+            "Mind Shuffle",
+            "Black Chaos",
+            "Skull Archfiend of Chaos",
+        ] {
+            let support_archs = arch_names(support_card);
+            assert!(
+                support_archs.contains(&"Light and Darkness Ritual".to_string()),
+                "{support_card} must include 'Light and Darkness Ritual': {support_archs:?}"
+            );
+            assert!(
+                !support_archs.contains(&"Light and Darkness Dragon".to_string()),
+                "{support_card} must not leak 'Light and Darkness Dragon': {support_archs:?}"
+            );
+        }
+        assert_eq!(arch_names("True Light"), vec!["Blue-Eyes"]);
+        assert_eq!(
+            arch_names("Miracle Contact"),
+            vec!["Elemental HERO", "Neos"]
+        );
+        let coatl = arch_names("Cornfield Coatl");
+        assert!(
+            coatl.contains(&"Chimera".to_string()),
+            "Cornfield Coatl must include 'Chimera', got {coatl:?}"
+        );
+        assert_eq!(arch_names("Rite of Aramesir"), vec!["Adventurer"]);
+        assert_eq!(
+            arch_names("Stardust Dragon/Assault Mode"),
+            vec!["Assault Mode", "Stardust"]
+        );
+        assert_eq!(arch_names("A Hero Lives"), vec!["Elemental HERO"]);
+        assert_eq!(
+            arch_names("Clear Wing Fast Dragon"),
+            vec!["Clear Wing", "Speedroid"]
+        );
+        assert_eq!(arch_names("Beginning Knight"), vec!["Black Luster Soldier"]);
+        assert_eq!(arch_names("Clock Tower Prison"), vec!["Destiny HERO"]);
+        assert_eq!(
+            arch_names("Noble Knights of the Round Table"),
+            vec!["Noble Knight", "Noble", "Noble Arms"]
+        );
+        assert_eq!(
+            arch_names("Superheavy Samurai Soulbreaker Armor"),
+            vec!["Superheavy Samurai Soul", "Superheavy Samurai"]
+        );
+        let dmod = arch_names("Dark Magician of Destruction");
+        assert_eq!(dmod[0], "Dark Magician");
+        assert!(
+            dmod.iter().position(|n| n == "Dark Magician")
+                < dmod.iter().position(|n| n == "Magician"),
+            "Dark Magician must precede Magician on Dark Magician of Destruction: {dmod:?}"
+        );
+        let ucm = arch_names("Ultimate Crystal Magic");
+        assert_eq!(ucm[0], "Ultimate Crystal");
+        assert!(
+            ucm.iter().position(|n| n == "Ultimate Crystal")
+                < ucm.iter().position(|n| n == "Crystal"),
+            "Ultimate Crystal must precede Crystal on Ultimate Crystal Magic: {ucm:?}"
+        );
+
+        // Corpus-wide invariant: for every card in the 14,139-card corpus, a pure parent base-setcode
+        // umbrella (`(base_sc & 0xF000) == 0`) must never precede its direct child sub-archetype (`(sub_sc & 0xF000) != 0`).
+        for card in index.cards() {
+            let resolved = index.archetypes_for_card(card);
+            if resolved.len() <= 1 {
+                continue;
+            }
+            let (slots, slot_len) = unpack_setcodes(card.setcode);
+            let active_slots = &slots[..slot_len];
+            for (i, arch_i) in resolved.iter().enumerate() {
+                let i_has_sub = arch_i.setcodes.iter().any(|&sc| {
+                    sc != 0
+                        && (sc & SETCODE_SUB_MASK) != 0
+                        && packed_setcode_matches(card.setcode, sc)
+                });
+                let i_has_exact = arch_i
+                    .setcodes
+                    .iter()
+                    .any(|&sc| sc != 0 && active_slots.contains(&sc));
+                for arch_j in &resolved[i + 1..] {
+                    if !i_has_sub && !i_has_exact {
+                        let j_is_child_sub = arch_j.setcodes.iter().any(|&sub_sc| {
+                            sub_sc != 0
+                                && (sub_sc & SETCODE_SUB_MASK) != 0
+                                && packed_setcode_matches(card.setcode, sub_sc)
+                                && arch_i.setcodes.iter().any(|&base_sc| {
+                                    base_sc != 0
+                                        && (base_sc & SETCODE_SUB_MASK) == 0
+                                        && (sub_sc & SETCODE_BASE_MASK)
+                                            == (base_sc & SETCODE_BASE_MASK)
+                                })
+                        });
+                        assert!(
+                            !j_is_child_sub,
+                            "Card '{}' ({}) ranked parent base archetype '{}' ahead of child sub-archetype '{}': {:?}",
+                            card.name,
+                            card.id,
+                            arch_i.name,
+                            arch_j.name,
+                            resolved.iter().map(|a| &a.name).collect::<Vec<_>>()
+                        );
+                    }
+                    let i_in_card_name = arch_i.name.len() >= 2
+                        && contains_word_bounded_ignore_ascii_case(&card.name, &arch_i.name);
+                    let j_in_card_name = arch_j.name.len() >= 2
+                        && contains_word_bounded_ignore_ascii_case(&card.name, &arch_j.name);
+                    if i_in_card_name
+                        && j_in_card_name
+                        && arch_j.name.trim_start_matches('/').len()
+                            > arch_i.name.trim_start_matches('/').len()
+                        && contains_word_bounded_ignore_ascii_case(&arch_j.name, &arch_i.name)
+                    {
+                        panic!(
+                            "Card '{}' ({}) ranked shorter card-name match '{}' ahead of longer card-name match '{}': {:?}",
+                            card.name,
+                            card.id,
+                            arch_i.name,
+                            arch_j.name,
+                            resolved.iter().map(|a| &a.name).collect::<Vec<_>>()
+                        );
+                    }
+                }
+            }
+        }
     }
 }

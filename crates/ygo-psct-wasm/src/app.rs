@@ -1,9 +1,9 @@
 use crate::bridge::{fetch_index_from_browser_cache, sleep_ms};
 use crate::components::card_svg::CardSvgView;
 use crate::components::card_tile::{CardTileVariant, CardTileView};
-use crate::components::duel_board::{format_friendly_step_title, DuelBoardView};
+use crate::components::duel_board::DuelBoardView;
 use crate::components::filter_panel::CardFilterPanelView;
-use crate::components::psct_inspector::{AnnotatedTextSliceView, PsctInspectorView};
+use crate::components::psct_inspector::PsctInspectorView;
 use crate::components::requirement_drawer::RequirementDrawerView;
 use crate::components::{
     describe_frame_tag_and_slug, format_card_subtitle, resolve_card_art_url_from_ptr,
@@ -21,9 +21,7 @@ pub use ygo_psct_core::query::{
     CardCategoryFilter, CardQuery, CardSearchFilter, CmpOp, RouteParamParseError,
 };
 use ygo_psct_core::rate_limiter::{paginate_items, EXPLORER_MODAL_PAGE_SIZE};
-use ygo_psct_core::types::{
-    Attribute, Block, CardData, CardType, ConjunctionKind, LinkMarkers, Race,
-};
+use ygo_psct_core::types::{Attribute, CardData, CardType, ConjunctionKind, LinkMarkers, Race};
 use ygo_psct_core::visualizer::{build_conjunction_playback_frames, VisualStep};
 
 pub const DEFAULT_CARD_ID: u32 = 92714517;
@@ -37,18 +35,16 @@ pub enum ActiveMode {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum WorkspaceTab {
     #[default]
-    Psct,
-    Board,
     Matches,
+    Board,
     Studio,
 }
 
 impl fmt::Display for WorkspaceTab {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let slug = match self {
-            WorkspaceTab::Psct => "psct",
-            WorkspaceTab::Board => "board",
             WorkspaceTab::Matches => "matches",
+            WorkspaceTab::Board => "board",
             WorkspaceTab::Studio => "studio",
         };
         f.write_str(slug)
@@ -59,12 +55,27 @@ impl FromStr for WorkspaceTab {
     type Err = RouteParamParseError;
 
     fn from_str(s: &str) -> Result<Self, Self::Err> {
-        match s.trim().to_ascii_lowercase().as_str() {
-            "psct" | "effects" | "breakdown" => Ok(WorkspaceTab::Psct),
-            "board" | "playthrough" | "visualizer" => Ok(WorkspaceTab::Board),
-            "matches" | "related" | "requirements" => Ok(WorkspaceTab::Matches),
-            "studio" | "custom" | "sandbox" => Ok(WorkspaceTab::Studio),
-            _ => Err(RouteParamParseError("Invalid workspace tab")),
+        let trimmed = s.trim();
+        if trimmed.eq_ignore_ascii_case("matches")
+            || trimmed.eq_ignore_ascii_case("related")
+            || trimmed.eq_ignore_ascii_case("requirements")
+            || trimmed.eq_ignore_ascii_case("psct")
+            || trimmed.eq_ignore_ascii_case("effects")
+            || trimmed.eq_ignore_ascii_case("breakdown")
+        {
+            Ok(WorkspaceTab::Matches)
+        } else if trimmed.eq_ignore_ascii_case("board")
+            || trimmed.eq_ignore_ascii_case("playthrough")
+            || trimmed.eq_ignore_ascii_case("visualizer")
+        {
+            Ok(WorkspaceTab::Board)
+        } else if trimmed.eq_ignore_ascii_case("studio")
+            || trimmed.eq_ignore_ascii_case("custom")
+            || trimmed.eq_ignore_ascii_case("sandbox")
+        {
+            Ok(WorkspaceTab::Studio)
+        } else {
+            Err(RouteParamParseError("Invalid workspace tab"))
         }
     }
 }
@@ -96,13 +107,19 @@ impl FromStr for SandboxPresetKey {
     type Err = RouteParamParseError;
 
     fn from_str(s: &str) -> Result<Self, Self::Err> {
-        match s.trim().to_ascii_lowercase().as_str() {
-            "punctuation" => Ok(SandboxPresetKey::Punctuation),
-            "conjunctions" => Ok(SandboxPresetKey::Conjunctions),
-            "pendulum" => Ok(SandboxPresetKey::Pendulum),
-            "modals" => Ok(SandboxPresetKey::Modals),
-            "link" => Ok(SandboxPresetKey::Link),
-            _ => Err(RouteParamParseError("Invalid sandbox preset key")),
+        let trimmed = s.trim();
+        if trimmed.eq_ignore_ascii_case("punctuation") {
+            Ok(SandboxPresetKey::Punctuation)
+        } else if trimmed.eq_ignore_ascii_case("conjunctions") {
+            Ok(SandboxPresetKey::Conjunctions)
+        } else if trimmed.eq_ignore_ascii_case("pendulum") {
+            Ok(SandboxPresetKey::Pendulum)
+        } else if trimmed.eq_ignore_ascii_case("modals") {
+            Ok(SandboxPresetKey::Modals)
+        } else if trimmed.eq_ignore_ascii_case("link") {
+            Ok(SandboxPresetKey::Link)
+        } else {
+            Err(RouteParamParseError("Invalid sandbox preset key"))
         }
     }
 }
@@ -183,12 +200,17 @@ impl FromStr for RequirementPresetKey {
     type Err = RouteParamParseError;
 
     fn from_str(s: &str) -> Result<Self, Self::Err> {
-        match s.trim().to_ascii_lowercase().as_str() {
-            "mentions-dm" => Ok(RequirementPresetKey::MentionsDm),
-            "archetype-dm" => Ok(RequirementPresetKey::ArchetypeDm),
-            "rod-spell-trap" => Ok(RequirementPresetKey::RodSpellTrap),
-            "lv4-dark-spellcaster" => Ok(RequirementPresetKey::Lv4DarkSpellcaster),
-            _ => Err(RouteParamParseError("Invalid requirement preset key")),
+        let trimmed = s.trim();
+        if trimmed.eq_ignore_ascii_case("mentions-dm") {
+            Ok(RequirementPresetKey::MentionsDm)
+        } else if trimmed.eq_ignore_ascii_case("archetype-dm") {
+            Ok(RequirementPresetKey::ArchetypeDm)
+        } else if trimmed.eq_ignore_ascii_case("rod-spell-trap") {
+            Ok(RequirementPresetKey::RodSpellTrap)
+        } else if trimmed.eq_ignore_ascii_case("lv4-dark-spellcaster") {
+            Ok(RequirementPresetKey::Lv4DarkSpellcaster)
+        } else {
+            Err(RouteParamParseError("Invalid requirement preset key"))
         }
     }
 }
@@ -278,12 +300,13 @@ impl Route {
 
     pub fn active_tab(&self, fallback_corpus_tab: WorkspaceTab) -> WorkspaceTab {
         match self {
-            Route::Home { .. } | Route::Card { .. } => WorkspaceTab::Psct,
+            Route::Home { .. }
+            | Route::Card { .. }
+            | Route::CardMatchesPreset { .. }
+            | Route::NotFound { .. } => WorkspaceTab::Matches,
             Route::Browse { .. } => fallback_corpus_tab,
-            Route::CardMatchesPreset { .. } => WorkspaceTab::Matches,
             Route::CardTab { tab, .. } => *tab,
             Route::Studio { .. } | Route::StudioPreset { .. } => WorkspaceTab::Studio,
-            Route::NotFound { .. } => WorkspaceTab::Psct,
         }
     }
 }
@@ -493,7 +516,7 @@ pub fn AppShell() -> Element {
 
     let mut card_index = use_signal(|| initial_index);
     let last_corpus_card_id = use_signal(|| default_card.id);
-    let last_corpus_tab = use_signal(|| WorkspaceTab::Psct);
+    let last_corpus_tab = use_signal(WorkspaceTab::default);
     let mut editor_card = use_signal(|| default_card);
     let last_synced_target = use_signal(|| {
         (
@@ -503,7 +526,7 @@ pub fn AppShell() -> Element {
         )
     });
     let last_synced_req_preset = use_signal(|| None::<RequirementPresetKey>);
-    let last_synced_tab = use_signal(|| WorkspaceTab::Psct);
+    let last_synced_tab = use_signal(WorkspaceTab::default);
 
     let mut active_step_idx = use_signal(|| Some(0usize));
     let mut active_step_range = use_signal(|| (0usize, 1usize));
@@ -617,7 +640,7 @@ pub fn AppShell() -> Element {
     let toggle_studio_route = if current_tab == WorkspaceTab::Studio {
         Route::CardTab {
             card_id: fallback_card_id,
-            tab: WorkspaceTab::Psct,
+            tab: WorkspaceTab::Matches,
             q: q.clone(),
         }
     } else {
@@ -907,7 +930,7 @@ fn Home(q: String) -> Element {
         WorkspaceRouteContent {
             mode: ActiveMode::Corpus,
             card_id: DEFAULT_CARD_ID,
-            tab: WorkspaceTab::Psct,
+            tab: WorkspaceTab::Matches,
             sandbox_preset: None,
             req_preset: None,
             q,
@@ -939,7 +962,7 @@ fn Card(card_id: u32, q: String) -> Element {
         WorkspaceRouteContent {
             mode: ActiveMode::Corpus,
             card_id,
-            tab: WorkspaceTab::Psct,
+            tab: WorkspaceTab::Matches,
             sandbox_preset: None,
             req_preset: None,
             q,
@@ -983,7 +1006,12 @@ fn CardTab(card_id: u32, tab: WorkspaceTab, q: String) -> Element {
 #[component]
 fn Studio(q: String) -> Element {
     let ctx = use_context::<AppContext>();
-    let cid = (ctx.last_corpus_card_id)();
+    let editor_id = (ctx.editor_card)().id;
+    let cid = if editor_id == 99999999 {
+        99999999
+    } else {
+        (ctx.last_corpus_card_id)()
+    };
     rsx! {
         WorkspaceRouteContent {
             mode: ActiveMode::Sandbox,
@@ -1063,6 +1091,12 @@ fn WorkspaceRouteContent(
     let target_key = (mode, card_id, sandbox_preset);
 
     if (ctx.last_synced_target)() != target_key {
+        let preserve_inline_query = sandbox_preset.is_none()
+            && req_preset.is_none()
+            && (ctx.editor_card)().id == card_id
+            && (ctx.last_synced_tab)() == tab
+            && (ctx.active_query)().is_some();
+
         ctx.last_synced_target.set(target_key);
         ctx.is_playing.set(false);
 
@@ -1101,8 +1135,10 @@ fn WorkspaceRouteContent(
         }
 
         ctx.last_synced_req_preset.set(req_preset);
-        ctx.active_query
-            .set(req_preset.map(|p| p.to_active_query()));
+        if !preserve_inline_query {
+            ctx.active_query
+                .set(req_preset.map(|p| p.to_active_query()));
+        }
         ctx.last_synced_tab.set(tab);
     } else {
         // If `cards-index.bin` just finished loading for a deep-linked card ID outside the 18 starter cards
@@ -1138,19 +1174,13 @@ fn WorkspaceRouteContent(
         let current = (ctx.editor_card)();
         let idx = (ctx.card_index)();
         let doc = compile_card(&current, Some(&idx));
-        let eff_count = doc
-            .pendulum_blocks
-            .iter()
-            .chain(doc.monster_blocks.iter())
-            .filter(|b| matches!(b, Block::NumberedEffect { .. }))
-            .count();
         let steps: Vec<VisualStep> = doc.all_visual_steps().into_iter().cloned().collect();
         let reqs = build_resolved_requirements(&current, &doc, &idx);
-        (doc, eff_count, steps, reqs)
+        (doc, steps, reqs)
     });
 
     let current_card = (ctx.editor_card)();
-    let (compiled_doc, effect_count, visual_steps, resolved_requirements) = compiled_state();
+    let (compiled_doc, visual_steps, resolved_requirements) = compiled_state();
 
     // Automated step-by-step playback loop
     let steps_for_playback = visual_steps.clone();
@@ -1203,7 +1233,6 @@ fn WorkspaceRouteContent(
 
     let total_req_matches: usize = resolved_requirements.iter().map(|r| r.cards.len()).sum();
     let current_tab = tab;
-    let show_psct_pane = current_tab == WorkspaceTab::Psct;
     let show_board_pane = current_tab == WorkspaceTab::Board;
     let show_matches_pane = current_tab == WorkspaceTab::Matches;
     let show_studio_pane = current_tab == WorkspaceTab::Studio;
@@ -1237,14 +1266,10 @@ fn WorkspaceRouteContent(
         .collect();
 
     let nav_target_tab = if current_tab == WorkspaceTab::Studio {
-        WorkspaceTab::Psct
+        WorkspaceTab::Matches
     } else {
         current_tab
     };
-
-    let active_step_preview = (ctx.active_step_idx)()
-        .and_then(|idx| visual_steps.get(idx))
-        .map(|st| ((ctx.active_step_idx)().unwrap_or(0) + 1, st.clone()));
 
     let mut editor_card_sig = ctx.editor_card;
 
@@ -1384,16 +1409,15 @@ fn WorkspaceRouteContent(
                             "Switch Card (⊞)"
                         }
                     }
-                    div {
-                        class: "hero-readable-lore-box",
-                        id: "hero-readable-lore-box",
-                        AnnotatedTextSliceView {
-                            text: current_card.desc.clone(),
-                            card_index: ctx.card_index,
-                            active_query: ctx.active_query,
-                            card_id: current_card.id,
-                            card_name: current_card.name.clone(),
-                        }
+                    PsctInspectorView {
+                        card: current_card.clone(),
+                        document: compiled_doc,
+                        visual_steps: visual_steps.clone(),
+                        active_step_idx: ctx.active_step_idx,
+                        active_step_range: ctx.active_step_range,
+                        active_conjunction: ctx.active_conjunction,
+                        active_query: ctx.active_query,
+                        is_playing: ctx.is_playing,
                     }
                 }
 
@@ -1405,18 +1429,15 @@ fn WorkspaceRouteContent(
                         Link {
                             to: Route::CardTab {
                                 card_id: current_card.id,
-                                tab: WorkspaceTab::Psct,
+                                tab: WorkspaceTab::Matches,
                                 q: q.clone(),
                             },
-                            id: "tab-psct",
+                            id: "tab-matches",
                             role: "tab",
-                            class: if current_tab == WorkspaceTab::Psct { "seg-tab-btn active" } else { "seg-tab-btn" },
-                            onclick: move |_| {
-                                ctx.active_query.set(None);
-                            },
-                            span { "Effect Breakdown" }
-                            if effect_count > 0 {
-                                span { class: "seg-badge", "{effect_count}" }
+                            class: if current_tab == WorkspaceTab::Matches { "seg-tab-btn active" } else { "seg-tab-btn" },
+                            span { "Related Cards" }
+                            if total_req_matches > 0 {
+                                span { class: "seg-badge", "{total_req_matches}" }
                             }
                         }
                         Link {
@@ -1434,20 +1455,6 @@ fn WorkspaceRouteContent(
                             span { "Board Playthrough" }
                             if !visual_steps.is_empty() {
                                 span { class: "seg-badge", "{visual_steps.len()}" }
-                            }
-                        }
-                        Link {
-                            to: Route::CardTab {
-                                card_id: current_card.id,
-                                tab: WorkspaceTab::Matches,
-                                q: q.clone(),
-                            },
-                            id: "tab-matches",
-                            role: "tab",
-                            class: if current_tab == WorkspaceTab::Matches { "seg-tab-btn active" } else { "seg-tab-btn" },
-                            span { "Related Cards" }
-                            if total_req_matches > 0 {
-                                span { class: "seg-badge", "{total_req_matches}" }
                             }
                         }
                         if current_tab == WorkspaceTab::Studio || current_card.id == 99999999 {
@@ -1471,60 +1478,16 @@ fn WorkspaceRouteContent(
                         "right-panes-stack"
                     },
 
-                    // Pane 1: Effect Breakdown
+                    // Pane 1: Related & Searchable Cards
                     div {
-                        class: if show_psct_pane { "workspace-pane" } else { "workspace-pane workspace-pane-hidden" },
-                        PsctInspectorView {
-                            card: current_card.clone(),
-                            document: compiled_doc,
-                            visual_steps: visual_steps.clone(),
-                            active_step_idx: ctx.active_step_idx,
-                            active_step_range: ctx.active_step_range,
-                            active_conjunction: ctx.active_conjunction,
+                        class: if show_matches_pane { "workspace-pane" } else { "workspace-pane workspace-pane-hidden" },
+                        RequirementDrawerView {
+                            current_card_id: current_card.id,
+                            card_index: ctx.card_index,
+                            card_requirements: resolved_requirements,
                             active_query: ctx.active_query,
-                            is_playing: ctx.is_playing,
-                        }
-
-                        // Step-by-Step Quick Bar inside Effect Breakdown
-                        if current_tab == WorkspaceTab::Psct && !visual_steps.is_empty() {
-                            div { class: "compact-step-strip",
-                                div { class: "compact-step-info",
-                                    if let Some((num, st)) = &active_step_preview {
-                                        span { class: "compact-step-pill",
-                                            "{format_friendly_step_title(*num, st)}"
-                                        }
-                                        span { class: "compact-step-desc",
-                                            AnnotatedTextSliceView {
-                                                text: st.subject_label.clone(),
-                                                card_index: ctx.card_index,
-                                                active_query: ctx.active_query,
-                                            }
-                                        }
-                                    }
-                                }
-                                div { class: "compact-step-actions",
-                                    Link {
-                                        to: Route::CardTab {
-                                            card_id: current_card.id,
-                                            tab: WorkspaceTab::Board,
-                                            q: q.clone(),
-                                        },
-                                        class: "filter-chip",
-                                        "Board Playthrough ↗"
-                                    }
-                                    if total_req_matches > 0 {
-                                        Link {
-                                            to: Route::CardTab {
-                                                card_id: current_card.id,
-                                                tab: WorkspaceTab::Matches,
-                                                q: q.clone(),
-                                            },
-                                            class: "filter-chip",
-                                            "Related Cards ↗"
-                                        }
-                                    }
-                                }
-                            }
+                            search_query: q.clone(),
+                            is_visible: show_matches_pane && !overlay_is_open,
                         }
                     }
 
@@ -1542,20 +1505,7 @@ fn WorkspaceRouteContent(
                         }
                     }
 
-                    // Pane 3: Related & Searchable Cards
-                    div {
-                        class: if show_matches_pane { "workspace-pane" } else { "workspace-pane workspace-pane-hidden" },
-                        RequirementDrawerView {
-                            current_card_id: current_card.id,
-                            card_index: ctx.card_index,
-                            card_requirements: resolved_requirements,
-                            active_query: ctx.active_query,
-                            search_query: q.clone(),
-                            is_visible: show_matches_pane && !overlay_is_open,
-                        }
-                    }
-
-                    // Pane 4: Custom Card Builder
+                    // Pane 3: Custom Card Builder
                     div {
                         id: "view-custom",
                         class: if show_studio_pane { "workspace-pane panel live-editor-panel" } else { "workspace-pane panel live-editor-panel workspace-pane-hidden" },
@@ -1852,7 +1802,7 @@ fn WorkspaceRouteContent(
                                 Link {
                                     to: Route::CardTab {
                                         card_id: current_card.id,
-                                        tab: WorkspaceTab::Psct,
+                                        tab: WorkspaceTab::Matches,
                                         q: q.clone(),
                                     },
                                     class: "primary-btn",
@@ -1869,7 +1819,7 @@ fn WorkspaceRouteContent(
                                             &mut ctx.active_step_range,
                                         );
                                     },
-                                    "View Effect Breakdown →"
+                                    "View Related Cards →"
                                 }
                             }
                         }
@@ -2052,6 +2002,30 @@ mod tests {
             }
         );
         assert_eq!(
+            Route::from_str("/card/92714517/psct").unwrap(),
+            Route::CardTab {
+                card_id: 92714517,
+                tab: WorkspaceTab::Matches,
+                q: String::new(),
+            }
+        );
+        assert_eq!(
+            Route::from_str("/card/92714517/effects").unwrap(),
+            Route::CardTab {
+                card_id: 92714517,
+                tab: WorkspaceTab::Matches,
+                q: String::new(),
+            }
+        );
+        assert_eq!(
+            Route::from_str("/card/92714517/breakdown").unwrap(),
+            Route::CardTab {
+                card_id: 92714517,
+                tab: WorkspaceTab::Matches,
+                q: String::new(),
+            }
+        );
+        assert_eq!(
             Route::from_str("/card/46986414/matches/mentions-dm").unwrap(),
             Route::CardMatchesPreset {
                 card_id: 46986414,
@@ -2084,13 +2058,24 @@ mod tests {
 
     #[test]
     fn route_helper_methods_resolve_active_context() {
+        assert_eq!(WorkspaceTab::default(), WorkspaceTab::Matches);
+
+        let home = Route::Home { q: String::new() };
+        assert_eq!(home.active_tab(WorkspaceTab::Board), WorkspaceTab::Matches);
+
+        let card = Route::Card {
+            card_id: 92714517,
+            q: String::new(),
+        };
+        assert_eq!(card.active_tab(WorkspaceTab::Board), WorkspaceTab::Matches);
+
         let r = Route::CardTab {
             card_id: 29301450,
-            tab: WorkspaceTab::Psct,
+            tab: WorkspaceTab::Matches,
             q: "little knight".to_string(),
         };
         assert_eq!(r.active_card_id(DEFAULT_CARD_ID), 29301450);
-        assert_eq!(r.active_tab(WorkspaceTab::Board), WorkspaceTab::Psct);
+        assert_eq!(r.active_tab(WorkspaceTab::Board), WorkspaceTab::Matches);
         assert_eq!(r.search_query(), "little knight");
         assert!(!r.is_browse_open());
         assert_eq!(r.browse_page(), 0);

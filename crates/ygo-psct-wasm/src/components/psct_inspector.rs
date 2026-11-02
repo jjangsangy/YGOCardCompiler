@@ -286,7 +286,9 @@ pub fn PsctInspectorView(
     let highlighted_conj = active_conjunction().or(step_conj);
 
     rsx! {
-        section { class: "panel panel-center",
+        div {
+            class: "psct-inspector-center panel-center",
+            id: "psct-inspector-center",
             div { class: "panel-header",
                 div {
                     h2 { "Effect Breakdown" }

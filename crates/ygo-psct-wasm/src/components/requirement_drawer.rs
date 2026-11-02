@@ -715,7 +715,7 @@ pub fn RequirementDrawerView(
                                                             load_artwork: is_visible,
                                                             to: Route::CardTab {
                                                                 card_id: cid,
-                                                                tab: WorkspaceTab::Psct,
+                                                                tab: WorkspaceTab::Matches,
                                                                 q: q_for_pill,
                                                             },
                                                             on_select: move |id| {

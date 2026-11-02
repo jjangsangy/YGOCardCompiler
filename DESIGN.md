@@ -261,13 +261,13 @@ Instead of shipping static raster scans or imperative `innerHTML` string concate
    - **Link Monster**: Cyber dark-blue (`#1E4C8A`) with 8 interactive directional Link Arrow SVG `<polygon>` elements toggled directly by the `card.def` Link Marker bitmask (`LINK_MARKER_BOTTOM_LEFT` through `LINK_MARKER_TOP_RIGHT`), and `LINK-N` rendered in place of `DEF`.
    - **Spell Card**: Spell teal (`#1D8274`) with Property emblem (`Normal`, `Quick-Play ⚡`, `Continuous ∞`, `Equip +`, `Field ✦`, `Ritual 🔥`).
    - **Trap Card**: Trap magenta (`#9E336E`) with Property emblem (`Normal`, `Continuous ∞`, `Counter ↩`).
-3. **`<foreignObject>` Interactive PSCT Lore Box & `PsctInspectorView`**:
+3. **`<foreignObject>` Interactive PSCT Lore Box & Center-Stage `PsctInspectorView`**:
    - Both `CardSvgView` and `PsctInspectorView` render `PsctBlocksView`, `PsctSentenceView`, and `PsctLeavesView` via Dioxus `rsx!`.
-   - Renders hanging indents for `①`, `②`, `③` and modal `●` bullets.
-   - Renders reactive Dioxus spans for Condition (`:`), Cost/Target (`;`), Conjunctions, and interactive entity chips (`"Dark Magician"`, `"Dark Magician" monster`, Tokens, Counters).
-4. **2D SVG Duel Board (`DuelBoardView`) & Requirement Drawer (`RequirementDrawerView`)**:
-   - `DuelBoardView` renders the 9 duel zones with live reactive card counters, animated quadratic Bezier `<path>` movement arcs (`<animateMotion>`), and step scrubber controls (`◀ Prev`, `▶ Animate Steps / ⏸ Pause`, `Next ▶`, and conjunction-grouped frame pills).
+   - `PsctInspectorView` (Effect Breakdown) is rendered permanently at center stage inside `.hero-card-overview-card`, eliminating redundant plain-text lore boxes while keeping structured OCG `①`/`②`/`③` effects, modal `●` bullets, Condition (`:`), Cost/Target (`;`), Conjunctions, interactive entity chips (`"Dark Magician"`, `"Dark Magician" monster`, Tokens, Counters), and the Timing Words Guide visible across all workspace tabs.
+4. **Segmented Workspace Tabs: Related Cards (`RequirementDrawerView`) & Board Playthrough (`DuelBoardView`)**:
+   - The segmented tab bar (`.seg-tabs-group`) orders **Related Cards** (`WorkspaceTab::Matches`, default active tab) first and **Board Playthrough** (`WorkspaceTab::Board`) second (with **Custom Card** `WorkspaceTab::Studio` appearing third when in custom card studio mode).
    - `RequirementDrawerView` evaluates `CardQuery` directly against `CardIndex` in Rust/WASM, renders the recursive `CardQueryTreeView` AST, explains *The Eye of Timaeus* ruling, and displays matching cards with byte-range WebP artwork thumbnails.
+   - `DuelBoardView` renders the 9 duel zones with live reactive card counters, animated quadratic Bezier `<path>` movement arcs (`<animateMotion>`), and step scrubber controls (`◀ Prev`, `▶ Animate Steps / ⏸ Pause`, `Next ▶`, and conjunction-grouped frame pills).
 
 ---
 

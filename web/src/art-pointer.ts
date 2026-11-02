@@ -355,7 +355,7 @@ export class YgoProDeckRateLimiter {
     this.elementTaskUrl.delete(el);
 
     const queuedTask = this.queuedTasks.get(registeredUrl);
-    if (queuedTask && queuedTask.elements.delete(el)) {
+    if (queuedTask?.elements.delete(el)) {
       if (queuedTask.elements.size === 0) {
         this.queuedTasks.delete(registeredUrl);
         this.cancelledCount += 1;
@@ -363,7 +363,7 @@ export class YgoProDeckRateLimiter {
     }
 
     const inFlightEntry = this.inFlightUrls.get(registeredUrl);
-    if (inFlightEntry && inFlightEntry.elements.delete(el)) {
+    if (inFlightEntry?.elements.delete(el)) {
       if (inFlightEntry.elements.size === 0) {
         inFlightEntry.settled = true;
         this.inFlightUrls.delete(registeredUrl);

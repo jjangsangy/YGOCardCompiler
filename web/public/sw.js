@@ -148,7 +148,7 @@ self.addEventListener("message", (event) => {
       cachedRegionsCount: 0,
       cachedRegionTotalBytes: 0,
     };
-    if (event.ports && event.ports[0]) {
+    if (event.ports?.[0]) {
       event.ports[0].postMessage(payload);
     } else if (event.source && "postMessage" in event.source) {
       event.source.postMessage({ type: "SW_TELEMETRY", payload });

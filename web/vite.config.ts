@@ -1,7 +1,7 @@
 import fs from "node:fs";
+import type { IncomingMessage, ServerResponse } from "node:http";
 import path from "node:path";
 import zlib from "node:zlib";
-import type { IncomingMessage, ServerResponse } from "node:http";
 import { defineConfig, type Plugin } from "vite";
 
 const CANONICAL_DATA_DIR = path.resolve(__dirname, "public/data");
@@ -210,7 +210,7 @@ function handleSpaFallbackMiddleware(
     next();
     return;
   }
-  const queryPart = req.url && req.url.includes("?") ? req.url.slice(req.url.indexOf("?")) : "";
+  const queryPart = req.url?.includes("?") ? req.url.slice(req.url.indexOf("?")) : "";
   req.url = `/index.html${queryPart}`;
   next();
 }

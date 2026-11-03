@@ -72,6 +72,7 @@ const globalRateLimiter = new YgoProDeckRateLimiter();
 let observerInstalled = false;
 let wheelHandlerInstalled = false;
 let hoverControllerInstalled = false;
+let scrollPreservationInstalled = false;
 
 const HOVER_TARGET_SELECTOR =
   ".mdm-card-tile[data-card-id], .psct-inspector-center .psct-entity-card[data-card-id], .visual-steps-list .psct-entity-card[data-card-id], #svg-card-container .psct-entity-card[data-card-id]";
@@ -101,7 +102,52 @@ const cachedDrawerWidthByViewport = new Map<string, number>();
 
 const CARD_GRID_MIN_TILE_WIDTH_PX = 156.0;
 const CARD_GRID_GAP_PX = 14.4;
-const CARD_GRID_ROW_HEIGHT_PX = 192.0;
+const CARD_GRID_ROW_HEIGHT_PX = 186.0;
+const COMPACT_GRID_MAX_WIDTH_PX = 860;
+const COMPACT_GRID_MAX_HEIGHT_PX = 520;
+const COMPACT_CARD_GRID_MIN_TILE_WIDTH_PX = 112.0;
+const COMPACT_CARD_GRID_GAP_PX = 8.0;
+const COMPACT_CARD_GRID_ROW_HEIGHT_PX = 130.0;
+const LANDSCAPE_CARD_GRID_GAP_PX = 6.4;
+const LANDSCAPE_CARD_GRID_ROW_HEIGHT_PX = 86.0;
+const SMALL_MOBILE_GRID_MAX_WIDTH_PX = 480;
+const SMALL_MOBILE_CARD_GRID_MIN_TILE_WIDTH_PX = 98.0;
+const SMALL_MOBILE_CARD_GRID_GAP_PX = 6.4;
+const SMALL_MOBILE_CARD_GRID_ROW_HEIGHT_PX = 118.0;
+
+function getResponsiveGridMetrics(
+  vw: number,
+  vh: number,
+): [number, number, number] {
+  if (vh <= COMPACT_GRID_MAX_HEIGHT_PX) {
+    return [
+      vw <= SMALL_MOBILE_GRID_MAX_WIDTH_PX
+        ? SMALL_MOBILE_CARD_GRID_MIN_TILE_WIDTH_PX
+        : COMPACT_CARD_GRID_MIN_TILE_WIDTH_PX,
+      LANDSCAPE_CARD_GRID_ROW_HEIGHT_PX,
+      LANDSCAPE_CARD_GRID_GAP_PX,
+    ];
+  }
+  if (vw <= SMALL_MOBILE_GRID_MAX_WIDTH_PX) {
+    return [
+      SMALL_MOBILE_CARD_GRID_MIN_TILE_WIDTH_PX,
+      SMALL_MOBILE_CARD_GRID_ROW_HEIGHT_PX,
+      SMALL_MOBILE_CARD_GRID_GAP_PX,
+    ];
+  }
+  if (vw <= COMPACT_GRID_MAX_WIDTH_PX) {
+    return [
+      COMPACT_CARD_GRID_MIN_TILE_WIDTH_PX,
+      COMPACT_CARD_GRID_ROW_HEIGHT_PX,
+      COMPACT_CARD_GRID_GAP_PX,
+    ];
+  }
+  return [
+    CARD_GRID_MIN_TILE_WIDTH_PX,
+    CARD_GRID_ROW_HEIGHT_PX,
+    CARD_GRID_GAP_PX,
+  ];
+}
 
 function computeGridCols(widthPx: number): number {
   if (!Number.isFinite(widthPx) || widthPx <= 0) {
@@ -135,6 +181,46 @@ function computeGridRows(heightPx: number): number {
   );
 }
 
+export function resolveGridElementWidth(
+  rawWidthPx: number,
+  vw: number,
+  vh = 800,
+): number {
+  const safeW =
+    Number.isFinite(rawWidthPx) && rawWidthPx > 0
+      ? rawWidthPx
+      : CARD_GRID_MIN_TILE_WIDTH_PX;
+  if (vw > COMPACT_GRID_MAX_WIDTH_PX && vh > COMPACT_GRID_MAX_HEIGHT_PX) {
+    return Math.max(CARD_GRID_MIN_TILE_WIDTH_PX, safeW);
+  }
+  const [minW, , gap] = getResponsiveGridMetrics(vw, vh);
+  const cols = Math.max(
+    1,
+    Math.min(256, Math.floor((safeW + gap + 1e-6) / (minW + gap))),
+  );
+  return cols * CARD_GRID_MIN_TILE_WIDTH_PX + (cols - 1) * CARD_GRID_GAP_PX;
+}
+
+function resolveGridElementHeight(
+  rawHeightPx: number,
+  vw: number,
+  vh = 800,
+): number {
+  const safeH =
+    Number.isFinite(rawHeightPx) && rawHeightPx > 0
+      ? rawHeightPx
+      : CARD_GRID_ROW_HEIGHT_PX;
+  if (vw > COMPACT_GRID_MAX_WIDTH_PX && vh > COMPACT_GRID_MAX_HEIGHT_PX) {
+    return Math.max(CARD_GRID_ROW_HEIGHT_PX, safeH);
+  }
+  const [, rowH, gap] = getResponsiveGridMetrics(vw, vh);
+  const rows = Math.max(
+    1,
+    Math.min(256, Math.floor((safeH + gap + 1e-6) / (rowH + gap))),
+  );
+  return rows * CARD_GRID_ROW_HEIGHT_PX + (rows - 1) * CARD_GRID_GAP_PX;
+}
+
 export function clearGridMetricsCache(): void {
   cachedExplorerWidthByViewport.clear();
   cachedExplorerHeightByViewport.clear();
@@ -152,8 +238,20 @@ export function measureGridLayoutMetrics(): Float64Array {
   const vh = window.innerHeight || 800;
   const clientW = document.documentElement?.clientWidth || vw;
   const viewportKey = `${vw}x${vh}`;
-  const isCompactOverlay = vh <= 720 || vw <= 768;
-  const maxDialogHeight = vh - (isCompactOverlay ? 24.0 : 94.4);
+  const isShortOverlay = vh <= 520;
+  const isNarrowMobileOverlay = vw <= 400;
+  const isMobileOverlay = vw <= 680;
+  const isCompactOverlay =
+    isShortOverlay || isMobileOverlay || vh <= 720 || vw <= 860;
+  const maxDialogHeight =
+    vh -
+    (isShortOverlay || isNarrowMobileOverlay
+      ? 11.2
+      : isMobileOverlay
+        ? 16.0
+        : isCompactOverlay
+          ? 24.0
+          : 94.4);
 
   let explorerW = 1246.0;
   let explorerH = 575.0;
@@ -167,50 +265,72 @@ export function measureGridLayoutMetrics(): Float64Array {
   ) {
     const dlgRect = dialog.getBoundingClientRect();
     const listRect = cardList.getBoundingClientRect();
-    explorerW = Math.max(
-      CARD_GRID_MIN_TILE_WIDTH_PX,
-      listRect.width || cardList.clientWidth,
+    explorerW = resolveGridElementWidth(
+      cardList.clientWidth || listRect.width,
+      vw,
+      vh,
     );
-    const minBottomChrome = isCompactOverlay ? 11.4 : 14.6;
+    const minBottomChrome = isShortOverlay
+      ? 7.2
+      : isNarrowMobileOverlay
+        ? 9.0
+        : isMobileOverlay
+          ? 10.6
+          : isCompactOverlay
+            ? 11.4
+            : 14.6;
     const nonGridChromeHeight = Math.max(
       dlgRect.height - listRect.height,
       listRect.top - dlgRect.top + minBottomChrome,
     );
-    explorerH = Math.max(
-      CARD_GRID_ROW_HEIGHT_PX,
+    explorerH = resolveGridElementHeight(
       maxDialogHeight - nonGridChromeHeight,
+      vw,
+      vh,
     );
     cachedExplorerWidthByViewport.set(viewportKey, explorerW);
-    if (document.getElementById("explorer-facet-panel") === null) {
-      cachedExplorerHeightByViewport.set(viewportKey, explorerH);
-    }
+    const heightCacheKey =
+      document.getElementById("explorer-facet-panel") !== null
+        ? `${viewportKey}:expanded`
+        : viewportKey;
+    cachedExplorerHeightByViewport.set(heightCacheKey, explorerH);
+    cachedExplorerHeightByViewport.set(`${viewportKey}:last`, explorerH);
   } else {
     const cachedExpW = cachedExplorerWidthByViewport.get(viewportKey);
     if (cachedExpW !== undefined) {
       explorerW = cachedExpW;
+    } else if (isShortOverlay) {
+      explorerW = resolveGridElementWidth(clientW - 42.0, vw, vh);
+    } else if (isNarrowMobileOverlay) {
+      explorerW = resolveGridElementWidth(clientW - 30.8, vw, vh);
+    } else if (isMobileOverlay) {
+      explorerW = resolveGridElementWidth(clientW - 38.8, vw, vh);
     } else {
       const dialogOuterW = Math.min(
         1280,
         vw * 0.96,
         Math.max(200, clientW - 48),
       );
-      explorerW = Math.max(
-        CARD_GRID_MIN_TILE_WIDTH_PX,
-        dialogOuterW - 2.0 - 32.0,
-      );
+      explorerW = resolveGridElementWidth(dialogOuterW - 34.0, vw, vh);
     }
-    const cachedExpH = cachedExplorerHeightByViewport.get(viewportKey);
+    const cachedExpH =
+      cachedExplorerHeightByViewport.get(`${viewportKey}:last`) ??
+      cachedExplorerHeightByViewport.get(viewportKey);
     if (cachedExpH !== undefined) {
       explorerH = cachedExpH;
     } else {
-      const chromeH = isCompactOverlay
-        ? vw >= 720
-          ? 162.0
-          : vw >= 480
-            ? 190.0
-            : 278.0
-        : 225.0;
-      explorerH = Math.max(CARD_GRID_ROW_HEIGHT_PX, vh - chromeH);
+      const chromeH = isShortOverlay
+        ? vw <= 640
+          ? 114.0
+          : 93.0
+        : vw <= 480
+          ? 130.4
+          : isMobileOverlay
+            ? 135.2
+            : isCompactOverlay
+              ? 126.0
+              : 225.0;
+      explorerH = resolveGridElementHeight(vh - chromeH, vw, vh);
     }
   }
 
@@ -220,7 +340,7 @@ export function measureGridLayoutMetrics(): Float64Array {
   for (let i = 0; i < pillsNodes.length; i += 1) {
     const node = pillsNodes[i];
     if (node instanceof HTMLElement && node.clientWidth > 0) {
-      drawerW = Math.max(CARD_GRID_MIN_TILE_WIDTH_PX, node.clientWidth);
+      drawerW = resolveGridElementWidth(node.clientWidth, vw, vh);
       cachedDrawerWidthByViewport.set(viewportKey, drawerW);
       measuredPills = true;
       break;
@@ -233,20 +353,32 @@ export function measureGridLayoutMetrics(): Float64Array {
       measuredPills = true;
     }
   }
+  const drawerInnerPad =
+    vh <= 520 ? 40.8 : vw <= 480 ? 34.4 : vw <= 680 ? 44.0 : 68.0;
   if (!measuredPills) {
     const rightStage = document.querySelector(".right-stage-container");
     if (rightStage instanceof HTMLElement && rightStage.clientWidth > 0) {
-      drawerW = Math.max(
-        CARD_GRID_MIN_TILE_WIDTH_PX,
-        rightStage.clientWidth - 68.0,
+      drawerW = resolveGridElementWidth(
+        rightStage.clientWidth - drawerInnerPad,
+        vw,
+        vh,
       );
       measuredPills = true;
     }
   }
   if (!measuredPills) {
-    const workspaceW = Math.min(clientW, 1780) - 48;
-    const rightStageW = vw > 1120 ? workspaceW - 425 - 21.6 : workspaceW;
-    drawerW = Math.max(CARD_GRID_MIN_TILE_WIDTH_PX, rightStageW - 68.0);
+    const workspacePad =
+      vh <= 520 ? 20.8 : vw <= 480 ? 14.4 : vw <= 680 ? 24.0 : 48.0;
+    const workspaceW = Math.min(clientW, 1780) - workspacePad;
+    const rightStageW =
+      vw > 1120
+        ? workspaceW - 425 - 21.6
+        : vw >= 481 && vh <= 520
+          ? vw <= 640
+            ? workspaceW - 156 - 8.8
+            : workspaceW - 196 - 10.4
+          : workspaceW;
+    drawerW = resolveGridElementWidth(rightStageW - drawerInnerPad, vw, vh);
   }
 
   return Float64Array.of(explorerW, explorerH, drawerW);
@@ -260,6 +392,8 @@ function observeGridContainers(): void {
     document.documentElement,
     document.getElementById("card-list"),
     document.getElementById("view-corpus"),
+    document.getElementById("explorer-facet-panel"),
+    document.querySelector(".overlay-pagination-toolbar"),
     document.querySelector(".right-stage-container"),
   ];
   for (const el of candidates) {
@@ -347,7 +481,9 @@ export function registerGridResizeCallback(
   notifyGridResizeIfChanged(true);
 }
 
-function isCoarseTouchEnvironment(): boolean {
+const BROWSE_SESSION_STORAGE_KEY = "ygo_explorer_browse_state_v1";
+
+export function isCoarseTouchEnvironment(): boolean {
   if (lastPointerType === "touch") {
     return true;
   }
@@ -358,6 +494,60 @@ function isCoarseTouchEnvironment(): boolean {
     return window.matchMedia("(hover: none) and (pointer: coarse)").matches;
   }
   return false;
+}
+
+export function saveBrowseSessionState(
+  q: string,
+  page: number,
+  perPage: number,
+  anchorIdx: number,
+): void {
+  try {
+    if (typeof sessionStorage !== "undefined") {
+      sessionStorage.setItem(
+        BROWSE_SESSION_STORAGE_KEY,
+        JSON.stringify({ q, page, perPage, anchorIdx }),
+      );
+    }
+  } catch {
+    // Ignore storage quota / privacy mode errors
+  }
+}
+
+export function loadBrowseSessionState(
+  expectedQ: string,
+): Uint32Array | null {
+  try {
+    if (typeof sessionStorage === "undefined") {
+      return null;
+    }
+    const raw = sessionStorage.getItem(BROWSE_SESSION_STORAGE_KEY);
+    if (!raw) {
+      return null;
+    }
+    const parsed = JSON.parse(raw) as {
+      q?: unknown;
+      page?: unknown;
+      perPage?: unknown;
+      anchorIdx?: unknown;
+    };
+    if (
+      typeof parsed.q !== "string" ||
+      parsed.q !== expectedQ ||
+      typeof parsed.page !== "number" ||
+      typeof parsed.perPage !== "number" ||
+      typeof parsed.anchorIdx !== "number"
+    ) {
+      return null;
+    }
+    return Uint32Array.of(
+      Math.max(0, parsed.page | 0),
+      Math.max(1, parsed.perPage | 0),
+      Math.max(0, parsed.anchorIdx | 0),
+    );
+  } catch {
+    return null;
+  }
 }
 
 function hideHoverPreviewDomImmediate(): void {
@@ -761,6 +951,254 @@ function installCardHoverController(): void {
   }
 }
 
+function extractRouteDescriptor(urlOrPath: string): {
+  isBrowse: boolean;
+  isStudio: boolean;
+  cardId: string | null;
+} {
+  let pathname = urlOrPath;
+  try {
+    if (typeof window !== "undefined") {
+      pathname = new URL(urlOrPath, window.location.origin).pathname;
+    }
+  } catch {
+    // Keep raw path
+  }
+  if (pathname === "/browse") {
+    return { isBrowse: true, isStudio: false, cardId: null };
+  }
+  if (pathname === "/") {
+    return { isBrowse: false, isStudio: false, cardId: "92714517" };
+  }
+  if (pathname.startsWith("/studio")) {
+    return { isBrowse: false, isStudio: true, cardId: null };
+  }
+  if (pathname.startsWith("/card/")) {
+    const parts = pathname.split("/");
+    return {
+      isBrowse: false,
+      isStudio: parts[3] === "studio",
+      cardId: parts[2] || null,
+    };
+  }
+  return { isBrowse: false, isStudio: false, cardId: null };
+}
+
+function installScrollPreservationController(): void {
+  if (
+    scrollPreservationInstalled ||
+    typeof window === "undefined" ||
+    typeof document === "undefined"
+  ) {
+    return;
+  }
+  scrollPreservationInstalled = true;
+
+  const rawScroll = window.scroll.bind(window);
+  const rawScrollTo = window.scrollTo.bind(window);
+  let preservedScrollX = 0;
+  let preservedScrollY = 0;
+  let preserveScrollUntil = 0;
+  let lastKnownCardId =
+    extractRouteDescriptor(window.location.pathname).cardId ?? "92714517";
+
+  const restorePreservedScroll = (): void => {
+    if (performance.now() > preserveScrollUntil) {
+      return;
+    }
+    const maxScrollY = Math.max(
+      0,
+      document.documentElement.scrollHeight - window.innerHeight,
+    );
+    const clampedY = Math.max(0, Math.min(preservedScrollY, maxScrollY));
+    if (
+      Math.abs(window.scrollY - clampedY) > 1 ||
+      Math.abs(window.scrollX - preservedScrollX) > 1
+    ) {
+      rawScrollTo(preservedScrollX, clampedY);
+    }
+  };
+
+  const lockCurrentScrollPosition = (durationMs = 300): void => {
+    preservedScrollX = window.scrollX;
+    preservedScrollY = window.scrollY;
+    preserveScrollUntil = Math.max(
+      preserveScrollUntil,
+      performance.now() + durationMs,
+    );
+    queueMicrotask(restorePreservedScroll);
+    if (typeof window.requestAnimationFrame === "function") {
+      window.requestAnimationFrame(() => {
+        restorePreservedScroll();
+      });
+    }
+  };
+
+  const handleTabOrInlineTrigger = (evt: Event): void => {
+    const target = evt.target;
+    if (!(target instanceof Element) || !target.closest(".mdm-archetype-combobox")) {
+      const openComboboxes = document.querySelectorAll(
+        ".mdm-archetype-combobox:has(.mdm-archetype-combobox-field.is-open)",
+      );
+      openComboboxes.forEach((box) => {
+        const input = box.querySelector(
+          ".mdm-archetype-input",
+        ) as HTMLElement | null;
+        if (input) {
+          input.blur();
+          input.dispatchEvent(new FocusEvent("blur", { bubbles: false }));
+        }
+        if (box instanceof HTMLElement) {
+          box.blur();
+        }
+      });
+    }
+    if (!(target instanceof Element)) {
+      return;
+    }
+    if (
+      target.closest(
+        ".seg-tabs-group, .seg-tab-btn, .psct-entity-card, .psct-inline-chip, .studio-toggle-btn, .browse-overlay-btn, #close-search-overlay-btn",
+      )
+    ) {
+      lockCurrentScrollPosition(350);
+    }
+  };
+
+  document.addEventListener("pointerdown", handleTabOrInlineTrigger, {
+    capture: true,
+    passive: true,
+  });
+  document.addEventListener("click", handleTabOrInlineTrigger, {
+    capture: true,
+    passive: true,
+  });
+
+  if (typeof window.history !== "undefined") {
+    const origPushState = window.history.pushState.bind(window.history);
+    const origReplaceState = window.history.replaceState.bind(window.history);
+
+    window.history.pushState = (
+      data: unknown,
+      unused: string,
+      url?: string | URL | null,
+    ): void => {
+      const prevDesc = extractRouteDescriptor(window.location.pathname);
+      const nextDesc = extractRouteDescriptor(
+        url != null ? String(url) : window.location.pathname,
+      );
+      const effectivePrevCardId = prevDesc.cardId ?? lastKnownCardId;
+      const effectiveNextCardId = nextDesc.cardId ?? effectivePrevCardId;
+      const isDifferentCard =
+        nextDesc.cardId !== null &&
+        effectivePrevCardId !== null &&
+        nextDesc.cardId !== effectivePrevCardId;
+
+      const isSameCardOrOverlay =
+        !isDifferentCard &&
+        (performance.now() < preserveScrollUntil ||
+          nextDesc.isBrowse ||
+          nextDesc.isStudio ||
+          ((prevDesc.isBrowse || prevDesc.isStudio) &&
+            effectiveNextCardId === lastKnownCardId) ||
+          (effectivePrevCardId !== null &&
+            effectivePrevCardId === effectiveNextCardId));
+
+      if (isSameCardOrOverlay) {
+        lockCurrentScrollPosition(300);
+      } else {
+        preserveScrollUntil = 0;
+        preservedScrollX = 0;
+        preservedScrollY = 0;
+      }
+      if (nextDesc.cardId) {
+        lastKnownCardId = nextDesc.cardId;
+      }
+      origPushState(data, unused, url);
+      if (isSameCardOrOverlay) {
+        restorePreservedScroll();
+      } else {
+        rawScrollTo(0, 0);
+      }
+    };
+
+    window.history.replaceState = (
+      data: unknown,
+      unused: string,
+      url?: string | URL | null,
+    ): void => {
+      const shouldPreserve = window.scrollY > 0;
+      if (shouldPreserve) {
+        lockCurrentScrollPosition(250);
+      }
+      origReplaceState(data, unused, url);
+      if (shouldPreserve) {
+        restorePreservedScroll();
+      }
+    };
+  }
+
+  window.scroll = ((
+    arg0?: ScrollToOptions | number,
+    arg1?: number,
+  ): void => {
+    const isScrollToZeroObj =
+      typeof arg0 === "object" &&
+      arg0 !== null &&
+      (arg0.top === undefined || arg0.top === 0) &&
+      (arg0.left === undefined || arg0.left === 0);
+    const isScrollToZeroCoords = arg0 === 0 && (arg1 === undefined || arg1 === 0);
+
+    if (isScrollToZeroObj || isScrollToZeroCoords) {
+      if (performance.now() < preserveScrollUntil) {
+        restorePreservedScroll();
+        return;
+      }
+      rawScrollTo(0, 0);
+      return;
+    }
+    if (typeof arg0 === "object") {
+      rawScroll(arg0);
+    } else if (typeof arg0 === "number") {
+      rawScroll(arg0, arg1 ?? 0);
+    }
+  }) as typeof window.scroll;
+
+  window.scrollTo = ((
+    arg0?: ScrollToOptions | number,
+    arg1?: number,
+  ): void => {
+    const isScrollToZeroObj =
+      typeof arg0 === "object" &&
+      arg0 !== null &&
+      (arg0.top === undefined || arg0.top === 0) &&
+      (arg0.left === undefined || arg0.left === 0);
+    const isScrollToZeroCoords = arg0 === 0 && (arg1 === undefined || arg1 === 0);
+
+    if (
+      (isScrollToZeroObj || isScrollToZeroCoords) &&
+      performance.now() < preserveScrollUntil
+    ) {
+      restorePreservedScroll();
+      return;
+    }
+    if (typeof arg0 === "object" && arg0 !== null) {
+      if (typeof arg0.top === "number" && arg0.top > 0) {
+        preservedScrollX = arg0.left ?? window.scrollX;
+        preservedScrollY = arg0.top;
+      }
+      rawScrollTo(arg0);
+    } else if (typeof arg0 === "number") {
+      const y = arg1 ?? 0;
+      if (y > 0) {
+        preservedScrollX = arg0;
+        preservedScrollY = y;
+      }
+      rawScrollTo(arg0, y);
+    }
+  }) as typeof window.scrollTo;
+}
+
 function installLoreBoxWheelHandler(): void {
   if (wheelHandlerInstalled || typeof document === "undefined") {
     return;
@@ -835,6 +1273,7 @@ function installArtworkDomObserver(): void {
   const observer = new MutationObserver((mutations) => {
     const toSchedule = new Set<Element>();
     let shouldResetLoreScroll = false;
+    let shouldMeasureGrid = false;
 
     for (const m of mutations) {
       if (
@@ -855,6 +1294,16 @@ function installArtworkDomObserver(): void {
           shouldResetLoreScroll = true;
         }
       } else if (m.type === "childList") {
+        if (
+          !shouldMeasureGrid &&
+          m.target instanceof Element &&
+          (m.target.id === "view-corpus" ||
+            m.target.id === "explorer-facet-panel" ||
+            m.target.closest("#view-corpus") !== null ||
+            m.target.closest(".right-stage-container") !== null)
+        ) {
+          shouldMeasureGrid = true;
+        }
         for (let i = 0; i < m.addedNodes.length; i += 1) {
           const node = m.addedNodes[i];
           if (node instanceof Element) {
@@ -879,6 +1328,11 @@ function installArtworkDomObserver(): void {
           }
         }
       }
+    }
+
+    if (shouldMeasureGrid) {
+      observeGridContainers();
+      scheduleGridResizeMeasurement();
     }
 
     if (toSchedule.size > 0) {
@@ -992,6 +1446,9 @@ declare global {
       clearHoverTargetTracking: typeof clearHoverTargetTracking;
       measureGridLayoutMetrics: typeof measureGridLayoutMetrics;
       registerGridResizeCallback: typeof registerGridResizeCallback;
+      isCoarseTouchEnvironment: typeof isCoarseTouchEnvironment;
+      saveBrowseSessionState: typeof saveBrowseSessionState;
+      loadBrowseSessionState: typeof loadBrowseSessionState;
       rateLimiter: YgoProDeckRateLimiter;
       sleepMs: typeof sleepMs;
     };
@@ -999,6 +1456,7 @@ declare global {
 }
 
 export function registerYgoStorageBridge(): void {
+  installScrollPreservationController();
   installArtworkDomObserver();
   installLoreBoxWheelHandler();
   installCardHoverController();
@@ -1023,6 +1481,9 @@ export function registerYgoStorageBridge(): void {
     clearHoverTargetTracking,
     measureGridLayoutMetrics,
     registerGridResizeCallback,
+    isCoarseTouchEnvironment,
+    saveBrowseSessionState,
+    loadBrowseSessionState,
     rateLimiter: globalRateLimiter,
     sleepMs,
   };

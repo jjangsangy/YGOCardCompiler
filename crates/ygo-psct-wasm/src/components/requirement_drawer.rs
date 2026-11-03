@@ -740,6 +740,10 @@ pub fn RequirementDrawerView(
                                                 r#type: "search",
                                                 class: "similar-search-input",
                                                 "data-similar-search": "{set_idx}",
+                                                autocomplete: "off",
+                                                autocorrect: "off",
+                                                autocapitalize: "off",
+                                                spellcheck: "false",
                                                 placeholder: "Filter {friendly_title} by name...",
                                                 value: "{search_val}",
                                                 oninput: move |evt| {
@@ -883,7 +887,11 @@ pub fn RequirementDrawerView(
                                                 "data-page-total": "{total_pages}",
                                                 "data-page-size": "{section_page_size}",
                                                 "data-anchor-index": "{anchor_idx}",
-                                                "Page {current_page + 1} / {total_pages} ({range_start}–{range_end} of {match_count})"
+                                                "Page {current_page + 1} / {total_pages}"
+                                                span {
+                                                    class: "pagination-range-detail",
+                                                    " ({range_start}–{range_end} of {match_count})"
+                                                }
                                             }
                                             button {
                                                 r#type: "button",
@@ -1398,6 +1406,10 @@ pub fn ArchetypeMembershipView(
                                                 r#type: "search",
                                                 class: "similar-search-input",
                                                 "data-archetype-search": "{sec_idx}",
+                                                autocomplete: "off",
+                                                autocorrect: "off",
+                                                autocapitalize: "off",
+                                                spellcheck: "false",
                                                 placeholder: "Filter {arch_raw_name} cards by name...",
                                                 value: "{search_val}",
                                                 oninput: move |evt| {
@@ -1541,7 +1553,11 @@ pub fn ArchetypeMembershipView(
                                                 "data-page-total": "{total_pages}",
                                                 "data-page-size": "{section_page_size}",
                                                 "data-anchor-index": "{anchor_idx}",
-                                                "Page {current_page + 1} / {total_pages} ({range_start}–{range_end} of {match_count})"
+                                                "Page {current_page + 1} / {total_pages}"
+                                                span {
+                                                    class: "pagination-range-detail",
+                                                    " ({range_start}–{range_end} of {match_count})"
+                                                }
                                             }
                                             button {
                                                 r#type: "button",
@@ -2268,7 +2284,9 @@ mod tests {
     fn dynamic_grid_tiling_and_place_preserving_retiling_invariants_across_filtered_queries() {
         use ygo_psct_core::query::CorpusCategoryFilter;
         use ygo_psct_core::rate_limiter::{
-            compute_drawer_section_tiling, compute_explorer_grid_tiling, TiledPaginationState,
+            compute_drawer_section_tiling, compute_explorer_grid_tiling,
+            resolve_responsive_grid_height, resolve_responsive_grid_width, TiledPaginationState,
+            MIN_EXPLORER_GRID_ROWS,
         };
 
         let index = CardIndex::builtin_demo_index();
@@ -2282,14 +2300,17 @@ mod tests {
             .collect();
 
         // 1. Verify Explorer & Drawer tiling across screen sizes fill every row on non-final pages
-        for &(explorer_w, explorer_h, drawer_w) in &[
-            (1225.0, 800.0, 874.0), // Desktop (7 cols explorer, 5 cols drawer)
-            (1020.0, 768.0, 700.0), // Laptop (6 cols explorer, 4 cols drawer)
-            (680.0, 640.0, 510.0),  // Tablet (4 cols explorer, 3 cols drawer)
-            (350.0, 667.0, 340.0),  // Mobile (2 cols explorer, 2 cols drawer)
+        for &(vw, vh, raw_explorer_w, raw_explorer_h, raw_drawer_w) in &[
+            (1440.0, 900.0, 1225.0, 675.0, 874.0), // Desktop (7 cols explorer, 5 cols drawer)
+            (1024.0, 768.0, 940.0, 540.0, 700.0),  // Laptop (5 cols explorer, 4 cols drawer)
+            (844.0, 390.0, 802.0, 290.0, 780.0), // Landscape Mobile (6 cols explorer, 6 cols drawer)
+            (390.0, 844.0, 359.2, 713.6, 341.2), // Portrait Mobile (3 cols explorer, 3 cols drawer)
         ] {
+            let explorer_w = resolve_responsive_grid_width(raw_explorer_w, vw, vh);
+            let explorer_h = resolve_responsive_grid_height(raw_explorer_h, vw, vh);
+            let drawer_w = resolve_responsive_grid_width(raw_drawer_w, vw, vh);
             let exp_tiling = compute_explorer_grid_tiling(explorer_w, explorer_h);
-            assert!(exp_tiling.cols >= 1 && exp_tiling.rows >= 1);
+            assert!(exp_tiling.cols >= 1 && exp_tiling.rows >= MIN_EXPLORER_GRID_ROWS);
             assert_eq!(exp_tiling.per_page, exp_tiling.cols * exp_tiling.rows);
 
             let drw_tiling = compute_drawer_section_tiling(drawer_w, 2, MAX_DRAWER_TOTAL_CARDS);
@@ -2316,16 +2337,20 @@ mod tests {
         pag.navigate_to_page(1, all_cards.len()); // Page 2 (cards 21..=40, anchor_idx = 20)
         let anchor_card_id = all_cards[pag.anchor_idx].id;
 
-        // Resize to 3-col tablet (`drawer_w = 510.0` -> 3 cols * 8 rows = 24)
+        // Resize to 3-col tablet (`drawer_w = 510.0` -> 3 cols * 4 rows = 12)
         let tablet_tiling = compute_drawer_section_tiling(510.0, 1, MAX_DRAWER_TOTAL_CARDS);
         assert_eq!(tablet_tiling.cols, 3);
+        assert_eq!(tablet_tiling.rows, 4);
+        assert_eq!(tablet_tiling.per_page, 12);
         let tablet_page = pag.retile(tablet_tiling.per_page, all_cards.len());
         let tablet_slice = paginate_items(&all_cards, tablet_page, tablet_tiling.per_page);
         assert!(tablet_slice.items.iter().any(|c| c.id == anchor_card_id));
 
-        // Resize to 2-col mobile with 4 sections (`drawer_w = 340.0`)
+        // Resize to 2-col mobile with 4 sections (`drawer_w = 340.0` -> 2 cols * 4 rows = 8)
         let mobile_tiling = compute_drawer_section_tiling(340.0, 4, MAX_DRAWER_TOTAL_CARDS);
         assert_eq!(mobile_tiling.cols, 2);
+        assert_eq!(mobile_tiling.rows, 4);
+        assert_eq!(mobile_tiling.per_page, 8);
         let mobile_page = pag.retile(mobile_tiling.per_page, all_cards.len());
         let mobile_slice = paginate_items(&all_cards, mobile_page, mobile_tiling.per_page);
         assert!(mobile_slice.items.iter().any(|c| c.id == anchor_card_id));
@@ -2347,5 +2372,116 @@ mod tests {
         let filtered_page0 = paginate_items(&filtered_spells, pag.page, wide_tiling.per_page);
         assert_eq!(filtered_page0.page, 0);
         assert_eq!(filtered_page0.display_start, 1);
+    }
+
+    #[test]
+    fn responsive_toolbar_and_facet_panel_css_invariants() {
+        let drawer_src = include_str!("requirement_drawer.rs");
+        let css = include_str!("../../../../web/styles.css");
+
+        // 1. Both RequirementDrawerView and ArchetypeMembershipView wrap the verbose range detail
+        // in `.pagination-range-detail` so compact toolbars render `Page X / Y` without wrapping to 3 rows.
+        let range_detail_occurrences = drawer_src
+            .matches("class: \"pagination-range-detail\"")
+            .count();
+        assert!(
+            range_detail_occurrences >= 2,
+            "Both RequirementDrawerView and ArchetypeMembershipView must render .pagination-range-detail (found {range_detail_occurrences})"
+        );
+        assert!(
+            css.contains(".pagination-range-detail") && css.contains("display: none;"),
+            "styles.css must hide .pagination-range-detail on compact/mobile viewports"
+        );
+
+        // 2. `.card-list.mdm-card-grid` must remain `height: auto; flex: 0 0 auto; overflow: visible;`
+        // so the Explorer modal never clips card rows or develops internal scrollbars.
+        assert!(
+            css.contains(".card-list.mdm-card-grid {\n  height: auto;\n  flex: 0 0 auto;\n  min-height: 0;\n  overflow: visible;"),
+            "styles.css must keep .card-list.mdm-card-grid non-scrolling and unclipped (flex: 0 0 auto; overflow: visible)"
+        );
+
+        // 3. Dedicated landscape mobile card tile tier (`height: 48px;` art, `-webkit-line-clamp: 1`)
+        // and single-row toolbar on `(min-width: 641px) and (max-height: 520px)` with 2-row wrap on `<= 640px`.
+        assert!(
+            css.contains("height: 48px;") && css.contains("-webkit-line-clamp: 1;"),
+            "styles.css must define the landscape mobile card tile tier (48px art wrap, 1-line clamp)"
+        );
+        assert!(
+            css.contains("(min-width: 641px) and (max-height: 520px)")
+                && css.contains("(max-width: 720px) and (min-height: 521px), (max-width: 640px)")
+                && css.contains("#view-corpus .overlay-pagination-toolbar"),
+            "styles.css must keep #view-corpus .overlay-pagination-toolbar single-row on >= 641px landscape and 2-row on <= 640px"
+        );
+        assert!(
+            css.contains("max-height: min(38dvh, 120px);"),
+            "styles.css must cap #explorer-facet-panel at min(38dvh, 120px) on <= 640px landscape viewports"
+        );
+        assert!(
+            css.contains("width: 42px;") && css.contains("appearance: textfield;"),
+            "styles.css must size .mdm-stat-input to 42px with spin buttons removed so placeholders are never truncated"
+        );
+        assert!(
+            !css.contains(".workspace-seg-bar {\n  position: sticky;"),
+            "styles.css must not make .workspace-seg-bar position: sticky where it can collide with .topbar"
+        );
+
+        let idx_680 = css
+            .rfind("@media (max-width: 680px)")
+            .expect("@media (max-width: 680px) must exist");
+        let idx_520 = css
+            .rfind("@media (max-height: 520px)")
+            .expect("@media (max-height: 520px) must exist");
+        let idx_640_520 = css
+            .rfind("@media (max-width: 640px) and (max-height: 520px)")
+            .expect("@media (max-width: 640px) and (max-height: 520px) must exist");
+        assert!(
+            idx_520 > idx_680 && idx_640_520 > idx_680,
+            "@media (max-height: 520px) and @media (max-width: 640px) and (max-height: 520px) must appear after @media (max-width: 680px)"
+        );
+
+        let index_html = include_str!("../../../../web/index.html");
+        assert!(
+            index_html.contains("maximum-scale=1.0, user-scalable=no"),
+            "index.html viewport meta must prevent double-tap and input focus auto-zoom"
+        );
+        assert!(
+            css.contains("touch-action: manipulation;"),
+            "styles.css must apply touch-action: manipulation to interactive controls"
+        );
+
+        // 4. `.mdm-facet-controls-row` and `.mdm-facet-chips` must wrap (`flex-wrap: wrap; overflow-x: visible;`)
+        // with compact Monster sub-facet controls (`min-width: 48px; max-width: 76px;`) so controls never clip horizontally.
+        assert!(
+            !css.contains(".mdm-facet-row {\n    flex-wrap: nowrap;\n    overflow-x: auto;"),
+            "styles.css must not set .mdm-facet-row to flex-wrap: nowrap; overflow-x: auto"
+        );
+        assert!(
+            css.contains("min-width: 48px;\n    max-width: 76px;")
+                && css.contains(".mdm-facet-primary-row:has(.mdm-archetype-chip)"),
+            "styles.css must compact Monster sub-facet selects and wrap .mdm-facet-primary-row when archetype chips are selected"
+        );
+
+        // 5. `.mdm-sort-select` must use `max-width: 136px` / `124px` / `118px` (never `86px` or `64px`)
+        // so \"Sort: Popularity\" is never truncated.
+        assert!(
+            !css.contains("max-width: 86px") && !css.contains("max-width: 64px"),
+            "styles.css must not truncate .mdm-sort-select with max-width: 86px or 64px"
+        );
+        assert!(
+            css.contains("max-width: 136px;") && css.contains("max-width: 124px;") && css.contains("max-width: 118px;"),
+            "styles.css must size .mdm-sort-select to fit 'Sort: Popularity' across all compact breakpoints"
+        );
+
+        // 6. `#duel-board-svg` must not have `min-width: 460px`, and `.workspace-grid` 2-col landscape
+        // must start at `min-width: 481px` while hiding `.card-hover-preview` on mobile/compact screens.
+        assert!(
+            !css.contains("min-width: 460px"),
+            "#duel-board-svg must scale fluidly without min-width: 460px"
+        );
+        assert!(
+            css.contains("@media (min-width: 481px) and (max-width: 1120px) and (max-height: 520px)")
+                && css.contains(".card-hover-preview.visible {\n    display: none !important;"),
+            "styles.css must enable 2-column landscape layout from min-width: 481px and hide .card-hover-preview on mobile/compact viewports"
+        );
     }
 }

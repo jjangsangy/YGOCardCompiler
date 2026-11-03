@@ -13,20 +13,44 @@ use ygo_psct_core::types::{Attribute, CardType, Race};
 
 const MAX_ARCHETYPE_DROPDOWN_OPTIONS: usize = usize::MAX;
 
-fn focus_element_by_id(id: &str) {
+fn focus_archetype_combobox(input_id: &str, combobox_id: &str) {
     #[cfg(target_arch = "wasm32")]
     {
         use wasm_bindgen::JsCast;
+        let target_id = if crate::bridge::is_coarse_touch_environment() {
+            combobox_id
+        } else {
+            input_id
+        };
         if let Some(el) = web_sys::window()
             .and_then(|w| w.document())
-            .and_then(|d| d.get_element_by_id(id))
+            .and_then(|d| d.get_element_by_id(target_id))
             .and_then(|el| el.dyn_into::<web_sys::HtmlElement>().ok())
         {
             let _ = el.focus();
         }
     }
     #[cfg(not(target_arch = "wasm32"))]
-    let _ = id;
+    let _ = (input_id, combobox_id);
+}
+
+fn is_focus_inside_element(id: &str) -> bool {
+    #[cfg(target_arch = "wasm32")]
+    {
+        if let Some(doc) = web_sys::window().and_then(|w| w.document()) {
+            if let (Some(container), Some(active)) =
+                (doc.get_element_by_id(id), doc.active_element())
+            {
+                return container.contains(Some(&active));
+            }
+        }
+        false
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let _ = id;
+        false
+    }
 }
 
 fn scroll_archetype_option_into_view(dropdown_id: &str, opt_idx: usize) {
@@ -288,12 +312,18 @@ fn ArchetypeComboboxView(
     }
 
     let sec_attr = section_idx.map(|idx| idx.to_string()).unwrap_or_default();
-    let (arch_input_id, dropdown_id) = if scope_key.starts_with("archetype-") {
+    let (combobox_id, arch_input_id, dropdown_id) = if scope_key.starts_with("archetype-") {
         (
+            format!("{scope_key}-archetype-combobox"),
             format!("{scope_key}-archetype-input"),
             format!("{scope_key}-archetype-dropdown"),
         )
     } else {
+        let box_id = match section_idx {
+            None => "explorer-archetype-combobox".to_string(),
+            Some(0) => "req-archetype-combobox".to_string(),
+            Some(idx) => format!("req-archetype-combobox-{idx}"),
+        };
         let input_id = match section_idx {
             None => "explorer-archetype-input".to_string(),
             Some(0) => "req-archetype-input".to_string(),
@@ -304,7 +334,7 @@ fn ArchetypeComboboxView(
             Some(0) => "req-archetype-dropdown".to_string(),
             Some(idx) => format!("req-archetype-dropdown-{idx}"),
         };
-        (input_id, drop_id)
+        (box_id, input_id, drop_id)
     };
 
     let selected_archetypes = filter.selected_archetypes();
@@ -354,6 +384,8 @@ fn ArchetypeComboboxView(
         "Search & select archetype(s)..."
     };
 
+    let combobox_id_for_field = combobox_id.clone();
+    let combobox_id_for_blur = combobox_id.clone();
     let arch_input_id_for_field = arch_input_id.clone();
     let dropdown_id_for_key = dropdown_id.clone();
     let filter_for_key = filter.clone();
@@ -368,13 +400,22 @@ fn ArchetypeComboboxView(
             class: "mdm-facet-select-wrap mdm-archetype-wrap",
             span { class: "mdm-facet-label", "Archetype:" }
             div {
+                id: "{combobox_id}",
                 class: "mdm-archetype-combobox",
                 "data-archetype-combobox": "{scope_key}",
+                tabindex: "-1",
+                onblur: move |_| {
+                    if !is_focus_inside_element(&combobox_id_for_blur) {
+                        query_text.set(String::new());
+                        highlighted_idx.set(0);
+                        is_open.set(false);
+                    }
+                },
                 div {
                     class: "{field_cls}",
                     onclick: move |_| {
                         is_open.set(true);
-                        focus_element_by_id(&arch_input_id_for_field);
+                        focus_archetype_combobox(&arch_input_id_for_field, &combobox_id_for_field);
                     },
                     for (chip_idx, arch_name) in selected_archetypes.iter().enumerate() {
                         if chip_idx > 0 {
@@ -434,6 +475,8 @@ fn ArchetypeComboboxView(
                         "data-drawer-archetype": "{sec_attr}",
                         "data-section-idx": "{sec_attr}",
                         autocomplete: "off",
+                        autocorrect: "off",
+                        autocapitalize: "off",
                         spellcheck: "false",
                         role: "combobox",
                         "aria-expanded": "{is_open()}",
@@ -1537,6 +1580,7 @@ pub fn CardFilterPanelView(
                         span { class: "mdm-facet-label", "{lv_label}" }
                         input {
                             r#type: "number",
+                            inputmode: "numeric",
                             min: "{lv_min}",
                             max: "{lv_max}",
                             class: "{lv_input_cls}",
@@ -1561,6 +1605,7 @@ pub fn CardFilterPanelView(
                             span { class: "mdm-facet-label", "Scale:" }
                             input {
                                 r#type: "number",
+                                inputmode: "numeric",
                                 min: "0",
                                 max: "13",
                                 class: "{scale_input_cls}",
@@ -1584,6 +1629,7 @@ pub fn CardFilterPanelView(
                         span { class: "mdm-facet-label", "ATK:" }
                         input {
                             r#type: "number",
+                            inputmode: "numeric",
                             min: "0",
                             step: "100",
                             class: "{min_atk_cls}",
@@ -1603,6 +1649,7 @@ pub fn CardFilterPanelView(
                         span { class: "stat-range-sep", "–" }
                         input {
                             r#type: "number",
+                            inputmode: "numeric",
                             min: "0",
                             step: "100",
                             class: "{max_atk_cls}",
@@ -1626,6 +1673,7 @@ pub fn CardFilterPanelView(
                             span { class: "mdm-facet-label", "DEF:" }
                             input {
                                 r#type: "number",
+                                inputmode: "numeric",
                                 min: "0",
                                 step: "100",
                                 class: "{min_def_cls}",
@@ -1645,6 +1693,7 @@ pub fn CardFilterPanelView(
                             span { class: "stat-range-sep", "–" }
                             input {
                                 r#type: "number",
+                                inputmode: "numeric",
                                 min: "0",
                                 step: "100",
                                 class: "{max_def_cls}",

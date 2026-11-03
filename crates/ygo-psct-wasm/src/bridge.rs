@@ -46,6 +46,20 @@ extern "C" {
 
     #[wasm_bindgen(js_namespace = ["window", "__YGO_STORAGE__"], js_name = registerGridResizeCallback, catch)]
     fn register_grid_resize_callback_js(on_resize: &Function) -> Result<(), JsValue>;
+
+    #[wasm_bindgen(js_namespace = ["window", "__YGO_STORAGE__"], js_name = isCoarseTouchEnvironment, catch)]
+    fn is_coarse_touch_environment_js() -> Result<bool, JsValue>;
+
+    #[wasm_bindgen(js_namespace = ["window", "__YGO_STORAGE__"], js_name = saveBrowseSessionState, catch)]
+    fn save_browse_session_state_js(
+        q: &str,
+        page: u32,
+        per_page: u32,
+        anchor_idx: u32,
+    ) -> Result<(), JsValue>;
+
+    #[wasm_bindgen(js_namespace = ["window", "__YGO_STORAGE__"], js_name = loadBrowseSessionState, catch)]
+    fn load_browse_session_state_js(expected_q: &str) -> Result<JsValue, JsValue>;
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -100,6 +114,44 @@ pub fn register_grid_resize_callback(on_resize: &Function) {
 
 #[cfg(not(target_arch = "wasm32"))]
 pub fn register_grid_resize_callback(_on_resize: &Function) {}
+
+#[cfg(target_arch = "wasm32")]
+pub fn is_coarse_touch_environment() -> bool {
+    is_coarse_touch_environment_js().unwrap_or(false)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub fn is_coarse_touch_environment() -> bool {
+    false
+}
+
+#[cfg(target_arch = "wasm32")]
+pub fn save_browse_session_state(q: &str, page: usize, per_page: usize, anchor_idx: usize) {
+    let _ = save_browse_session_state_js(q, page as u32, per_page as u32, anchor_idx as u32);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub fn save_browse_session_state(_q: &str, _page: usize, _per_page: usize, _anchor_idx: usize) {}
+
+#[cfg(target_arch = "wasm32")]
+pub fn load_browse_session_state(expected_q: &str) -> Option<(usize, usize, usize)> {
+    let val = load_browse_session_state_js(expected_q).ok()?;
+    if val.is_null() || val.is_undefined() {
+        return None;
+    }
+    let arr = val.dyn_into::<Uint32Array>().ok()?;
+    if arr.length() < 3 {
+        return None;
+    }
+    let mut buf = [0u32; 3];
+    arr.copy_to(&mut buf);
+    Some((buf[0] as usize, buf[1] as usize, buf[2] as usize))
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub fn load_browse_session_state(_expected_q: &str) -> Option<(usize, usize, usize)> {
+    None
+}
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct HoverPlacement {

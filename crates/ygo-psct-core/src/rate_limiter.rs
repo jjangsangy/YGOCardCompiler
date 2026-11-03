@@ -37,8 +37,57 @@ pub const CARD_GRID_MIN_TILE_WIDTH_PX: f64 = 156.0;
 /// Grid gap in CSS pixels between card tiles (`0.9rem` at `16px` root font size = `14.4px`).
 pub const CARD_GRID_GAP_PX: f64 = 14.4;
 
-/// Vertical height in CSS pixels of a single card tile row (art + 2-line name + subtitle + borders).
-pub const CARD_GRID_ROW_HEIGHT_PX: f64 = 192.0;
+/// Vertical height in CSS pixels of a single desktop card tile row (`112px` art + meta + borders).
+pub const CARD_GRID_ROW_HEIGHT_PX: f64 = 186.0;
+
+/// Maximum viewport width in CSS pixels for the compact tablet / mobile landscape grid breakpoint (`<= 860px`).
+pub const COMPACT_GRID_MAX_WIDTH_PX: f64 = 860.0;
+
+/// Maximum viewport height in CSS pixels for the compact mobile landscape grid breakpoint (`<= 520px`).
+pub const COMPACT_GRID_MAX_HEIGHT_PX: f64 = 520.0;
+
+/// Compact tablet (`<= 860px` width and `> 520px` height) CSS Grid minimum card tile width (`minmax(112px, 1fr)`).
+pub const COMPACT_CARD_GRID_MIN_TILE_WIDTH_PX: f64 = 112.0;
+
+/// Compact tablet (`<= 860px` width and `> 520px` height) CSS Grid gap (`0.5rem` = `8.0px`).
+pub const COMPACT_CARD_GRID_GAP_PX: f64 = 8.0;
+
+/// Compact tablet (`<= 860px` width and `> 520px` height) CSS Grid row height (`76px` art + compact meta + borders).
+pub const COMPACT_CARD_GRID_ROW_HEIGHT_PX: f64 = 130.0;
+
+/// Landscape mobile (`<= 520px` height) CSS Grid gap (`0.4rem` = `6.4px`).
+pub const LANDSCAPE_CARD_GRID_GAP_PX: f64 = 6.4;
+
+/// Landscape mobile (`<= 520px` height) CSS Grid row height (`48px` art + 1-line compact meta + borders = `~84px`).
+pub const LANDSCAPE_CARD_GRID_ROW_HEIGHT_PX: f64 = 86.0;
+
+/// Maximum viewport width in CSS pixels for the small mobile portrait grid breakpoint (`<= 480px`).
+pub const SMALL_MOBILE_GRID_MAX_WIDTH_PX: f64 = 480.0;
+
+/// Ultra-compact mobile portrait (`<= 480px`) CSS Grid minimum card tile width (`minmax(98px, 1fr)`).
+pub const SMALL_MOBILE_CARD_GRID_MIN_TILE_WIDTH_PX: f64 = 98.0;
+
+/// Ultra-compact mobile portrait (`<= 480px`) CSS Grid gap (`0.4rem` = `6.4px`).
+pub const SMALL_MOBILE_CARD_GRID_GAP_PX: f64 = 6.4;
+
+/// Ultra-compact mobile portrait (`<= 480px`) CSS Grid row height (`68px` art + compact meta + borders).
+pub const SMALL_MOBILE_CARD_GRID_ROW_HEIGHT_PX: f64 = 118.0;
+
+/// Alias for compact mobile grid minimum tile width (`112.0px`).
+pub const MOBILE_CARD_GRID_MIN_TILE_WIDTH_PX: f64 = COMPACT_CARD_GRID_MIN_TILE_WIDTH_PX;
+
+/// Alias for compact mobile grid gap (`8.0px`).
+pub const MOBILE_CARD_GRID_GAP_PX: f64 = COMPACT_CARD_GRID_GAP_PX;
+
+/// Alias for compact mobile grid row height (`130.0px`).
+pub const MOBILE_CARD_GRID_ROW_HEIGHT_PX: f64 = COMPACT_CARD_GRID_ROW_HEIGHT_PX;
+
+/// Minimum number of rows per page in the Card Database Explorer modal (`#card-list`) (`1`).
+pub const MIN_EXPLORER_GRID_ROWS: usize = 1;
+
+/// Maximum rows per section in the Related Cards and Archetype drawers so narrow column counts
+/// (`1..=4` cols) never explode to 8..24 vertical rows per section.
+pub const MAX_SECTION_GRID_ROWS: usize = 4;
 
 /// Default desktop inner width in CSS pixels for the Explorer modal grid (`#card-list`).
 pub const DEFAULT_EXPLORER_GRID_WIDTH_PX: f64 = 1246.0;
@@ -526,6 +575,93 @@ pub fn compute_grid_tiling(
     GridTiling::new(cols, rows)
 }
 
+/// Returns `(min_tile_width_px, row_height_px, gap_px)` for the active CSS Grid breakpoint
+/// given `(viewport_width_px, viewport_height_px)`:
+/// - Mobile landscape (`<= 520px` height): `(98.0 or 112.0, 86.0, 6.4)`
+/// - Mobile portrait (`<= 480px` width and `> 520px` height): `(98.0, 118.0, 6.4)`
+/// - Compact tablet (`<= 860px` width and `> 520px` height): `(112.0, 130.0, 8.0)`
+/// - Desktop (`> 860px` width and `> 520px` height): `(156.0, 186.0, 14.4)`
+pub fn responsive_grid_tile_metrics(
+    viewport_width_px: f64,
+    viewport_height_px: f64,
+) -> (f64, f64, f64) {
+    if viewport_height_px <= COMPACT_GRID_MAX_HEIGHT_PX {
+        let min_w = if viewport_width_px <= SMALL_MOBILE_GRID_MAX_WIDTH_PX {
+            SMALL_MOBILE_CARD_GRID_MIN_TILE_WIDTH_PX
+        } else {
+            COMPACT_CARD_GRID_MIN_TILE_WIDTH_PX
+        };
+        (
+            min_w,
+            LANDSCAPE_CARD_GRID_ROW_HEIGHT_PX,
+            LANDSCAPE_CARD_GRID_GAP_PX,
+        )
+    } else if viewport_width_px <= SMALL_MOBILE_GRID_MAX_WIDTH_PX {
+        (
+            SMALL_MOBILE_CARD_GRID_MIN_TILE_WIDTH_PX,
+            SMALL_MOBILE_CARD_GRID_ROW_HEIGHT_PX,
+            SMALL_MOBILE_CARD_GRID_GAP_PX,
+        )
+    } else if viewport_width_px <= COMPACT_GRID_MAX_WIDTH_PX {
+        (
+            COMPACT_CARD_GRID_MIN_TILE_WIDTH_PX,
+            COMPACT_CARD_GRID_ROW_HEIGHT_PX,
+            COMPACT_CARD_GRID_GAP_PX,
+        )
+    } else {
+        (
+            CARD_GRID_MIN_TILE_WIDTH_PX,
+            CARD_GRID_ROW_HEIGHT_PX,
+            CARD_GRID_GAP_PX,
+        )
+    }
+}
+
+/// Converts a raw container width (`raw_width_px`) at viewport `(viewport_width_px, viewport_height_px)`
+/// into the canonical width consumed by `compute_explorer_grid_tiling` / `compute_drawer_section_tiling`.
+pub fn resolve_responsive_grid_width(
+    raw_width_px: f64,
+    viewport_width_px: f64,
+    viewport_height_px: f64,
+) -> f64 {
+    let safe_w = if raw_width_px.is_finite() && raw_width_px > 0.0 {
+        raw_width_px
+    } else {
+        CARD_GRID_MIN_TILE_WIDTH_PX
+    };
+    if viewport_width_px > COMPACT_GRID_MAX_WIDTH_PX
+        && viewport_height_px > COMPACT_GRID_MAX_HEIGHT_PX
+    {
+        return safe_w.max(CARD_GRID_MIN_TILE_WIDTH_PX);
+    }
+    let (min_w, _row_h, gap) = responsive_grid_tile_metrics(viewport_width_px, viewport_height_px);
+    let cols = compute_grid_columns(safe_w, min_w, gap);
+    (cols as f64) * CARD_GRID_MIN_TILE_WIDTH_PX
+        + ((cols.saturating_sub(1)) as f64) * CARD_GRID_GAP_PX
+}
+
+/// Converts a raw available grid height (`raw_height_px`) at viewport `(viewport_width_px, viewport_height_px)`
+/// into the canonical height consumed by `compute_explorer_grid_tiling` without forcing rows that exceed `raw_height_px`.
+pub fn resolve_responsive_grid_height(
+    raw_height_px: f64,
+    viewport_width_px: f64,
+    viewport_height_px: f64,
+) -> f64 {
+    let safe_h = if raw_height_px.is_finite() && raw_height_px > 0.0 {
+        raw_height_px
+    } else {
+        CARD_GRID_ROW_HEIGHT_PX
+    };
+    if viewport_width_px > COMPACT_GRID_MAX_WIDTH_PX
+        && viewport_height_px > COMPACT_GRID_MAX_HEIGHT_PX
+    {
+        return safe_h.max(CARD_GRID_ROW_HEIGHT_PX);
+    }
+    let (_min_w, row_h, gap) = responsive_grid_tile_metrics(viewport_width_px, viewport_height_px);
+    let rows = compute_grid_rows(safe_h, row_h, gap);
+    (rows as f64) * CARD_GRID_ROW_HEIGHT_PX + ((rows.saturating_sub(1)) as f64) * CARD_GRID_GAP_PX
+}
+
 /// Computes the screen-size-aware `GridTiling` for the Card Database Explorer modal (`#card-list`)
 /// given the grid's inner width (`grid_width_px`) and inner available height (`grid_height_px`).
 /// Guarantees `cols >= 1`, `rows >= 1`, `per_page == cols * rows`, and when `rows > 1`,
@@ -543,7 +679,7 @@ pub fn compute_explorer_grid_tiling(grid_width_px: f64, grid_height_px: f64) -> 
 
 /// Computes the screen-size-aware `GridTiling` for each section in the Related Cards or Archetype drawer
 /// given `cols` (cards per row), `active_sections`, and `max_total_budget`.
-/// Guarantees `cols >= 1`, `rows >= 1`, and `per_page == cols * rows`.
+/// Guarantees `cols >= 1`, `rows in 1..=MAX_SECTION_GRID_ROWS`, and `per_page == cols * rows`.
 pub fn compute_tiled_section_page_size(
     cols: usize,
     active_sections: usize,
@@ -552,12 +688,14 @@ pub fn compute_tiled_section_page_size(
     let cols = cols.clamp(1, MAX_PAGE_DOWNLOAD_CARDS);
     let sections = active_sections.max(1);
     let budget = max_total_budget.clamp(cols, MAX_PAGE_DOWNLOAD_CARDS);
+    let max_section_cards =
+        (cols * MAX_SECTION_GRID_ROWS).min(DEFAULT_SIMILAR_CARDS_PAGE_SIZE.max(cols));
     let per_sec_target = if sections <= 1 {
-        budget.min(DEFAULT_SIMILAR_CARDS_PAGE_SIZE.max(cols))
+        budget.min(max_section_cards)
     } else {
-        (budget / sections).clamp(cols, DEFAULT_SIMILAR_CARDS_PAGE_SIZE.max(cols))
+        (budget / sections).clamp(cols, max_section_cards)
     };
-    let rows = (per_sec_target / cols).max(1);
+    let rows = (per_sec_target / cols).clamp(1, MAX_SECTION_GRID_ROWS);
     GridTiling::new(cols, rows)
 }
 
@@ -1032,54 +1170,182 @@ mod tests {
     }
 
     #[test]
+    fn section_tiling_caps_rows_on_narrow_screens_and_prevents_row_explosion() {
+        // 1. Verify exact CSS Grid column math across both responsive mobile breakpoints:
+        //    - Compact tablet & mobile landscape (`<= 860px` or `max-height: 520px`): `minmax(112px, 1fr)` with `gap: 8.0px`
+        //    - Small mobile portrait (`<= 480px`): `minmax(98px, 1fr)` with `gap: 6.4px`
+        for &(min_w, gap) in &[
+            (
+                COMPACT_CARD_GRID_MIN_TILE_WIDTH_PX,
+                COMPACT_CARD_GRID_GAP_PX,
+            ),
+            (
+                SMALL_MOBILE_CARD_GRID_MIN_TILE_WIDTH_PX,
+                SMALL_MOBILE_CARD_GRID_GAP_PX,
+            ),
+        ] {
+            for expected_cols in 1..=8usize {
+                let exact_min_w =
+                    (expected_cols as f64) * min_w + ((expected_cols - 1) as f64) * gap;
+                assert_eq!(compute_grid_columns(exact_min_w, min_w, gap), expected_cols);
+                if expected_cols > 1 {
+                    assert_eq!(
+                        compute_grid_columns(exact_min_w - 0.5, min_w, gap),
+                        expected_cols - 1
+                    );
+                }
+            }
+        }
+
+        // Standard 360px..430px portrait phone drawer widths (311.2px..381.2px) must fit 3 card columns per row
+        for phone_drawer_w in [311.2, 326.2, 341.2, 365.2, 381.2] {
+            let cols = compute_grid_columns(
+                phone_drawer_w,
+                SMALL_MOBILE_CARD_GRID_MIN_TILE_WIDTH_PX,
+                SMALL_MOBILE_CARD_GRID_GAP_PX,
+            );
+            assert_eq!(
+                cols, 3,
+                "Portrait phone drawer width {phone_drawer_w}px must fit 3 columns under small-mobile grid rules"
+            );
+        }
+
+        // Landscape mobile widths (`667px..844px` -> `600px..780px` inner width) must fit 5..6 card columns per row
+        for (landscape_w, expected_cols) in [(600.0, 5usize), (625.0, 5), (712.0, 6), (802.0, 6)] {
+            let cols = compute_grid_columns(
+                landscape_w,
+                COMPACT_CARD_GRID_MIN_TILE_WIDTH_PX,
+                COMPACT_CARD_GRID_GAP_PX,
+            );
+            assert_eq!(
+                cols, expected_cols,
+                "Landscape mobile width {landscape_w}px must fit {expected_cols} columns under compact grid rules"
+            );
+        }
+
+        // 2. Across 1..=6 columns and 1..=6 active sections, rows per section is capped at 4
+        let expected_for_cols = [
+            (1usize, 4usize, 4usize),
+            (2, 4, 8),
+            (3, 4, 12),
+            (4, 4, 16),
+            (5, 4, 20),
+            (6, 4, 24),
+        ];
+        for &(cols, exp_rows, exp_per_page) in &expected_for_cols {
+            for active_sections in 1..=6usize {
+                let tiling =
+                    compute_tiled_section_page_size(cols, active_sections, MAX_DRAWER_TOTAL_CARDS);
+                assert_eq!(tiling.cols, cols);
+                assert_eq!(tiling.rows, exp_rows);
+                assert_eq!(tiling.per_page, exp_per_page);
+                assert!(tiling.rows <= MAX_SECTION_GRID_ROWS);
+                assert_eq!(tiling.per_page % tiling.cols, 0);
+                assert!(active_sections * tiling.per_page <= MAX_DRAWER_TOTAL_CARDS);
+            }
+        }
+
+        // 3. Across all column counts (1..=12) and section counts (1..=20), invariants hold
+        for cols in 1..=12usize {
+            for active_sections in 1..=20usize {
+                let tiling =
+                    compute_tiled_section_page_size(cols, active_sections, MAX_DRAWER_TOTAL_CARDS);
+                assert_eq!(tiling.cols, cols);
+                assert!((1..=MAX_SECTION_GRID_ROWS).contains(&tiling.rows));
+                assert_eq!(tiling.per_page, tiling.cols * tiling.rows);
+                assert_eq!(tiling.per_page % tiling.cols, 0);
+                if active_sections * cols <= MAX_DRAWER_TOTAL_CARDS {
+                    assert!(
+                        active_sections * tiling.per_page <= MAX_DRAWER_TOTAL_CARDS,
+                        "cols={cols}, sections={active_sections}: total cards {} exceeded budget {}",
+                        active_sections * tiling.per_page,
+                        MAX_DRAWER_TOTAL_CARDS
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
     fn unmounted_explorer_width_fallback_matches_mounted_dom_column_counts_across_viewports() {
         // Verifies that the pre-mount / hidden `#card-list` fallback formula in `measureGridLayoutMetrics()`
-        // (`dialogOuterW - 2.0 - 32.0` and `vh - chromeH`)
         // resolves to the exact same `cols` and `GridTiling` as the mounted `#card-list` DOM element,
-        // and that `rows` card tiles plus gaps always fit inside `fallback_explorer_h`.
+        // and that all `rows` card tiles plus gaps always fit inside the available height without clipping.
         let cases = [
             (1920.0, 1080.0, 7usize, 4usize),
             (1440.0, 900.0, 7, 3),
             (1280.0, 800.0, 7, 2),
             (940.0, 800.0, 5, 2),
-            (768.0, 600.0, 4, 2),
-            (600.0, 550.0, 3, 1),
-            (375.0, 667.0, 1, 1),
+            (844.0, 390.0, 6, 3),
+            (667.0, 375.0, 5, 3),
+            (568.0, 320.0, 4, 2),
+            (768.0, 1024.0, 5, 6),
+            (768.0, 600.0, 5, 3),
+            (600.0, 550.0, 4, 3),
+            (390.0, 844.0, 3, 5),
+            (375.0, 667.0, 3, 4),
+            (320.0, 568.0, 2, 3),
         ];
 
         for &(vw, vh, expected_cols, expected_rows) in &cases {
             for &scrollbar_w in &[0.0f64, 15.0f64] {
-                let client_w = vw - scrollbar_w;
-                let dialog_outer_w = 1280.0f64.min(vw * 0.96).min((client_w - 48.0).max(200.0));
-                let fallback_explorer_w =
-                    (dialog_outer_w - 2.0 - 32.0).max(CARD_GRID_MIN_TILE_WIDTH_PX);
-                let chrome_h: f64 = if vh <= 720.0 || vw <= 768.0 {
-                    if vw >= 720.0 {
-                        162.0
-                    } else if vw >= 480.0 {
-                        190.0
-                    } else {
-                        278.0
-                    }
+                let client_w = if vw <= 860.0 || vh <= 520.0 {
+                    vw
+                } else {
+                    vw - scrollbar_w
+                };
+                let is_short_overlay = vh <= 520.0;
+                let is_narrow_mobile = vw <= 400.0;
+                let is_mobile_overlay = vw <= 680.0;
+                let is_compact_overlay =
+                    is_short_overlay || is_mobile_overlay || vh <= 720.0 || vw <= 860.0;
+                let raw_explorer_w = if is_short_overlay {
+                    client_w - 42.0
+                } else if is_narrow_mobile {
+                    client_w - 30.8
+                } else if is_mobile_overlay {
+                    client_w - 38.8
+                } else {
+                    let dialog_outer_w = 1280.0f64.min(vw * 0.96).min((client_w - 48.0).max(200.0));
+                    dialog_outer_w - 34.0
+                };
+                let fallback_explorer_w = resolve_responsive_grid_width(raw_explorer_w, vw, vh);
+                let chrome_h: f64 = if is_short_overlay {
+                    93.0
+                } else if vw <= 480.0 {
+                    130.4
+                } else if is_mobile_overlay {
+                    135.2
+                } else if is_compact_overlay {
+                    126.0
                 } else {
                     225.0
                 };
-                let fallback_explorer_h = (vh - chrome_h).max(CARD_GRID_ROW_HEIGHT_PX);
+                let raw_avail_h = vh - chrome_h;
+                let fallback_explorer_h = resolve_responsive_grid_height(raw_avail_h, vw, vh);
                 let tiling = compute_explorer_grid_tiling(fallback_explorer_w, fallback_explorer_h);
                 assert_eq!(
                     tiling.cols, expected_cols,
-                    "Viewport {vw}x{vh} (scrollbar {scrollbar_w}px, fallback width {fallback_explorer_w:.1}px) must resolve to {expected_cols} cols"
+                    "Viewport {vw}x{vh} (scrollbar {scrollbar_w}px, raw width {raw_explorer_w:.1}px) must resolve to {expected_cols} cols"
                 );
                 assert_eq!(
                     tiling.rows, expected_rows,
-                    "Viewport {vw}x{vh} (fallback height {fallback_explorer_h:.1}px) must resolve to {expected_rows} rows"
+                    "Viewport {vw}x{vh} (raw height {raw_avail_h:.1}px) must resolve to {expected_rows} rows"
                 );
                 assert_eq!(tiling.per_page, expected_cols * expected_rows);
-                let required_h = (tiling.rows as f64) * CARD_GRID_ROW_HEIGHT_PX
-                    + ((tiling.rows - 1) as f64) * CARD_GRID_GAP_PX;
                 assert!(
-                    required_h <= fallback_explorer_h + 1e-6,
-                    "Viewport {vw}x{vh}: {expected_rows} rows require {required_h:.1}px > available {fallback_explorer_h:.1}px"
+                    tiling.per_page >= 6,
+                    "Viewport {vw}x{vh} must never degrade to 3 cards per page (got {})",
+                    tiling.per_page
+                );
+
+                // Verify that `tiling.rows` actually fits inside `raw_avail_h` under responsive tile metrics
+                let (_min_w, row_h, gap) = responsive_grid_tile_metrics(vw, vh);
+                let actual_grid_h = (tiling.rows as f64) * row_h + ((tiling.rows - 1) as f64) * gap;
+                assert!(
+                    actual_grid_h <= raw_avail_h + 1e-6,
+                    "Viewport {vw}x{vh}: {} rows ({actual_grid_h:.1}px) must fit inside available height ({raw_avail_h:.1}px)",
+                    tiling.rows
                 );
             }
         }
@@ -1087,56 +1353,86 @@ mod tests {
 
     #[test]
     fn auto_height_dialog_budget_fits_viewport_across_collapsed_and_expanded_filter_states() {
-        // Verifies that computing `available_grid_h = max_dialog_h - non_grid_chrome_h`
-        // guarantees the auto-height `.search-overlay-dialog` (`non_grid_chrome_h + grid_h`)
-        // never exceeds `max_dialog_h` (`<= vh`) whether filters are collapsed or expanded,
-        // and that expanding/collapsing filters preserves `anchor_idx` without losing place.
-        let actual_tile_h = 190.15625f64;
-        let viewports: [(f64, f64, f64, f64, usize, usize); 7] = [
-            // (vw, vh, collapsed_non_grid_chrome, expanded_non_grid_chrome, expected_collapsed_rows, expected_expanded_rows)
-            (1920.0, 1080.0, 130.6, 185.4, 4usize, 3usize),
-            (1440.0, 900.0, 130.6, 185.4, 3, 3),
-            (1280.0, 800.0, 130.6, 185.4, 2, 2),
-            (940.0, 800.0, 130.6, 185.4, 2, 2),
-            (768.0, 600.0, 139.8, 201.1, 2, 1),
-            (600.0, 550.0, 174.1, 246.0, 1, 1),
-            (375.0, 667.0, 254.1, 431.7, 1, 1),
+        // Verifies that across desktop, tablet, mobile landscape, and mobile portrait viewports:
+        // 1. `compute_explorer_grid_tiling` fits complete unclipped rows inside `max_dialog_h - chrome`
+        //    both when filters are collapsed and when `Monsters` sub-facets are expanded.
+        // 2. Landscape mobile (`844x390`, `667x375`) fits 3 rows (`18` and `15` cards) when collapsed
+        //    and 2 rows (`12` and `10` cards) when expanded; `568x320` fits 2 rows (`8` cards) collapsed
+        //    and 1 row (`4` cards) expanded; `320x568` fits 3 rows (`6` cards) collapsed and 2 rows (`4` cards) expanded.
+        // 3. Toggling filters open -> closed preserves `anchor_idx` without losing the user's place.
+        let viewports: [(f64, f64, f64, f64, usize, usize, usize); 9] = [
+            // (vw, vh, collapsed_chrome, expanded_chrome, expected_cols, expected_collapsed_rows, expected_expanded_rows)
+            (1920.0, 1080.0, 130.6, 185.4, 7usize, 4usize, 4usize),
+            (1440.0, 900.0, 130.6, 185.4, 7, 3, 3),
+            (1280.0, 800.0, 130.6, 214.6, 7, 2, 2),
+            (844.0, 390.0, 81.8, 152.0, 6, 3, 2),
+            (667.0, 375.0, 81.8, 172.0, 5, 3, 2),
+            (568.0, 320.0, 81.8, 172.0, 4, 2, 1),
+            (390.0, 844.0, 119.2, 248.0, 3, 5, 4),
+            (375.0, 667.0, 119.2, 248.0, 3, 4, 3),
+            (320.0, 568.0, 119.2, 241.0, 2, 3, 2),
         ];
 
-        for &(vw, vh, collapsed_chrome, expanded_chrome, exp_collapsed_rows, exp_expanded_rows) in
-            &viewports
+        for &(
+            vw,
+            vh,
+            collapsed_chrome,
+            expanded_chrome,
+            exp_cols,
+            exp_collapsed_rows,
+            exp_expanded_rows,
+        ) in &viewports
         {
-            let is_compact = vh <= 720.0 || vw <= 768.0;
-            let overlay_top_pad = if is_compact { 12.0 } else { 70.4 };
-            let max_dialog_h = vh - if is_compact { 24.0 } else { 94.4 };
-            let dialog_outer_w = 1280.0f64.min(vw * 0.96).min((vw - 48.0).max(200.0));
-            let explorer_w = (dialog_outer_w - 34.0).max(CARD_GRID_MIN_TILE_WIDTH_PX);
+            let is_short = vh <= 520.0;
+            let is_narrow = vw <= 400.0;
+            let is_mobile = vw <= 680.0;
+            let is_compact = is_short || is_mobile || vh <= 720.0 || vw <= 860.0;
+            let max_dialog_h = vh
+                - if is_short || is_narrow {
+                    11.2
+                } else if is_mobile {
+                    16.0
+                } else if is_compact {
+                    24.0
+                } else {
+                    94.4
+                };
+            let raw_explorer_w = if is_short {
+                vw - 42.0
+            } else if is_narrow {
+                vw - 30.8
+            } else if is_mobile {
+                vw - 38.8
+            } else {
+                let dialog_outer_w = 1280.0f64.min(vw * 0.96).min((vw - 48.0).max(200.0));
+                dialog_outer_w - 34.0
+            };
+            let explorer_w = resolve_responsive_grid_width(raw_explorer_w, vw, vh);
+            let (_min_w, row_h, gap) = responsive_grid_tile_metrics(vw, vh);
 
-            let avail_collapsed_h = (max_dialog_h - collapsed_chrome).max(CARD_GRID_ROW_HEIGHT_PX);
+            let raw_collapsed_h = max_dialog_h - collapsed_chrome;
+            let avail_collapsed_h = resolve_responsive_grid_height(raw_collapsed_h, vw, vh);
             let collapsed_tiling = compute_explorer_grid_tiling(explorer_w, avail_collapsed_h);
+            assert_eq!(collapsed_tiling.cols, exp_cols);
             assert_eq!(collapsed_tiling.rows, exp_collapsed_rows);
-
-            let rendered_collapsed_grid_h = (collapsed_tiling.rows as f64) * actual_tile_h
-                + ((collapsed_tiling.rows - 1) as f64) * CARD_GRID_GAP_PX;
-            let rendered_collapsed_dialog_h = collapsed_chrome + rendered_collapsed_grid_h;
+            let collapsed_req_h =
+                (collapsed_tiling.rows as f64) * row_h + ((collapsed_tiling.rows - 1) as f64) * gap;
             assert!(
-                rendered_collapsed_dialog_h <= max_dialog_h + 1e-6,
-                "Viewport {vw}x{vh} collapsed dialog height {rendered_collapsed_dialog_h:.1}px must fit within maxDialogHeight {max_dialog_h:.1}px"
+                collapsed_req_h <= raw_collapsed_h + 1e-6,
+                "{vw}x{vh} collapsed: {collapsed_req_h:.1}px > {raw_collapsed_h:.1}px"
             );
-            assert!(overlay_top_pad + rendered_collapsed_dialog_h <= vh + 1e-6);
 
-            let avail_expanded_h = (max_dialog_h - expanded_chrome).max(CARD_GRID_ROW_HEIGHT_PX);
+            let raw_expanded_h = max_dialog_h - expanded_chrome;
+            let avail_expanded_h = resolve_responsive_grid_height(raw_expanded_h, vw, vh);
             let expanded_tiling = compute_explorer_grid_tiling(explorer_w, avail_expanded_h);
+            assert_eq!(expanded_tiling.cols, exp_cols);
             assert_eq!(expanded_tiling.rows, exp_expanded_rows);
-
-            let rendered_expanded_grid_h = (expanded_tiling.rows as f64) * actual_tile_h
-                + ((expanded_tiling.rows - 1) as f64) * CARD_GRID_GAP_PX;
-            let rendered_expanded_dialog_h = expanded_chrome + rendered_expanded_grid_h;
+            let expanded_req_h =
+                (expanded_tiling.rows as f64) * row_h + ((expanded_tiling.rows - 1) as f64) * gap;
             assert!(
-                rendered_expanded_dialog_h <= max_dialog_h + 1e-6,
-                "Viewport {vw}x{vh} expanded dialog height {rendered_expanded_dialog_h:.1}px must fit within maxDialogHeight {max_dialog_h:.1}px"
+                expanded_req_h <= raw_expanded_h + 1e-6,
+                "{vw}x{vh} expanded: {expanded_req_h:.1}px > {raw_expanded_h:.1}px"
             );
-            assert!(overlay_top_pad + rendered_expanded_dialog_h <= vh + 1e-6);
 
             // Verify toggling filters open -> closed preserves anchor_idx
             let total_items = 14139usize;

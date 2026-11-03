@@ -75,10 +75,10 @@ pub fn CardTileView(
             "card-list-left mdm-tile-art-wrap",
             "card-list-thumb",
             "144",
-            format!("card-frame-tag frame-tag-{frame_lower}"),
-            "card-list-meta",
-            "card-list-name",
-            "card-list-sub",
+            format!("card-frame-tag mdm-tile-badge frame-tag-{frame_lower}"),
+            "card-list-meta mdm-tile-meta",
+            "card-list-name mdm-tile-name",
+            "card-list-sub mdm-tile-sub",
             "16",
         ),
         CardTileVariant::RequirementPill | CardTileVariant::Drawer => (
@@ -86,10 +86,10 @@ pub fn CardTileView(
             "mdm-tile-art-wrap",
             "req-pill-thumb",
             "136",
-            format!("req-pill-tag frame-tag-{frame_lower}"),
-            "req-pill-meta",
-            "req-pill-name",
-            "req-pill-sub",
+            format!("req-pill-tag mdm-tile-badge frame-tag-{frame_lower}"),
+            "req-pill-meta mdm-tile-meta",
+            "req-pill-name mdm-tile-name",
+            "req-pill-sub mdm-tile-sub",
             "15",
         ),
     };
@@ -146,7 +146,7 @@ pub fn CardTileView(
                 span { class: "{name_cls}", "{card.name}" }
                 span { class: "{sub_cls}",
                     img {
-                        class: "ui-attribute-orb-badge",
+                        class: "ui-attribute-orb-badge mdm-tile-stat-icon",
                         src: "{resolve_ui_orb_asset_url(card.card_type_bits, card.attribute_bits)}",
                         alt: "",
                         width: "{badge_size}",
@@ -154,7 +154,7 @@ pub fn CardTileView(
                     }
                     if let Some((p_name, _p_sym, p_icon)) = resolve_ui_property_badge(card.card_type_bits) {
                         img {
-                            class: "ui-property-icon-badge",
+                            class: "ui-property-icon-badge mdm-tile-stat-icon",
                             "data-property-icon": "{p_name}",
                             src: "{p_icon}",
                             alt: "{p_name}",

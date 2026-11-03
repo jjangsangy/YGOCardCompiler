@@ -6,7 +6,6 @@ use crate::components::ActiveRequirementQuery;
 use crate::requirements::{matches_non_archetype_constraints, sort_card_summaries_default};
 use crate::{CardSummary, ResolvedRequirementSet};
 use dioxus::prelude::*;
-use std::collections::HashMap;
 use std::rc::Rc;
 use ygo_psct_core::db::CardIndex;
 use ygo_psct_core::fuzzy::{score_name, PreparedQuery};
@@ -15,7 +14,9 @@ use ygo_psct_core::query::{
     CardSortField, CorpusCategoryFilter, SortableCard,
 };
 use ygo_psct_core::rate_limiter::{
-    compute_section_page_size, paginate_items, MAX_DRAWER_TOTAL_CARDS,
+    compute_grid_columns, compute_retiled_page, compute_tiled_section_page_size, paginate_items,
+    CARD_GRID_GAP_PX, CARD_GRID_MIN_TILE_WIDTH_PX, DEFAULT_DRAWER_GRID_WIDTH_PX,
+    MAX_DRAWER_TOTAL_CARDS,
 };
 use ygo_psct_core::types::{CardData, CardType};
 
@@ -473,55 +474,122 @@ pub fn expand_requirements_for_drawer(
     }
 }
 
+#[inline]
+fn vec_set<T: Default>(vec: &mut Vec<T>, idx: usize, val: T) {
+    if idx >= vec.len() {
+        vec.resize_with(idx + 1, T::default);
+    }
+    vec[idx] = val;
+}
+
+struct CachedExpandedRequirements {
+    card_id: u32,
+    reqs_ptr: *const [ResolvedRequirementSet],
+    index_ptr: *const CardIndex,
+    active_query: Option<ActiveRequirementQuery>,
+    expanded: Rc<[ResolvedRequirementSet]>,
+}
+
 #[component]
 pub fn RequirementDrawerView(
     current_card_id: u32,
     card_index: Signal<Rc<CardIndex>>,
-    card_requirements: Vec<ResolvedRequirementSet>,
+    card_requirements: Rc<[ResolvedRequirementSet]>,
     active_query: Signal<Option<ActiveRequirementQuery>>,
     search_query: String,
     is_visible: bool,
+    #[props(default)] drawer_cols: Option<usize>,
     #[props(default)] on_select_card: Option<EventHandler<u32>>,
 ) -> Element {
-    let mut section_pages = use_signal(HashMap::<usize, usize>::new);
-    let mut section_searches = use_signal(HashMap::<usize, String>::new);
-    let mut section_filters = use_signal(HashMap::<usize, CardSearchFilter>::new);
-    let mut section_filter_open = use_signal(HashMap::<usize, bool>::new);
-    let mut section_reset_epochs = use_signal(HashMap::<usize, usize>::new);
-    let mut last_card_id = use_signal(|| current_card_id);
-    let mut last_active_label = use_signal(|| None::<String>);
+    let mut section_anchors = use_signal(Vec::<usize>::new);
+    let mut section_searches = use_signal(Vec::<String>::new);
+    let mut section_filters = use_signal(Vec::<CardSearchFilter>::new);
+    let mut section_filter_open = use_signal(Vec::<bool>::new);
+    let mut section_reset_epochs = use_signal(Vec::<usize>::new);
+    let last_context =
+        use_hook(|| Rc::new(std::cell::RefCell::new((current_card_id, None::<String>))));
+    let expanded_cache =
+        use_hook(|| Rc::new(std::cell::RefCell::new(None::<CachedExpandedRequirements>)));
 
     let hovered_card = try_use_context::<Signal<Option<HoveredCardState>>>();
     let active_req = active_query();
     let active_label = active_req.as_ref().map(|r| r.label.clone());
 
-    if last_card_id() != current_card_id || last_active_label() != active_label {
-        last_card_id.set(current_card_id);
-        last_active_label.set(active_label);
+    let context_changed = {
+        let prev = last_context.borrow();
+        prev.0 != current_card_id || prev.1 != active_label
+    };
+    if context_changed {
+        *last_context.borrow_mut() = (current_card_id, active_label);
         if let Some(sig) = hovered_card {
             clear_hover_card_signal(sig);
         }
-        section_pages.set(HashMap::new());
-        section_searches.set(HashMap::new());
-        section_filters.set(HashMap::new());
-        section_filter_open.set(HashMap::new());
-        section_reset_epochs.set(HashMap::new());
+        if !section_anchors.peek().is_empty() {
+            section_anchors.write().clear();
+        }
+        if !section_searches.peek().is_empty() {
+            section_searches.write().clear();
+        }
+        if !section_filters.peek().is_empty() {
+            section_filters.write().clear();
+        }
+        if !section_filter_open.peek().is_empty() {
+            section_filter_open.write().clear();
+        }
+        if !section_reset_epochs.peek().is_empty() {
+            section_reset_epochs.write().clear();
+        }
     }
 
     let idx_rc = card_index();
-    let expanded_requirements = if active_req.is_some() {
-        expand_requirements_for_drawer(
-            current_card_id,
-            &card_requirements,
-            active_req.as_ref(),
-            &idx_rc,
-        )
+    let expanded_requirements: Rc<[ResolvedRequirementSet]> = if active_req.is_some() {
+        let reqs_ptr = Rc::as_ptr(&card_requirements);
+        let index_ptr = Rc::as_ptr(&idx_rc);
+        let mut cache_borrow = expanded_cache.borrow_mut();
+        let hit = cache_borrow.as_ref().and_then(|c| {
+            if c.card_id == current_card_id
+                && std::ptr::eq(c.reqs_ptr, reqs_ptr)
+                && std::ptr::eq(c.index_ptr, index_ptr)
+                && c.active_query == active_req
+            {
+                Some(c.expanded.clone())
+            } else {
+                None
+            }
+        });
+        if let Some(cached) = hit {
+            cached
+        } else {
+            let computed: Rc<[ResolvedRequirementSet]> = Rc::from(expand_requirements_for_drawer(
+                current_card_id,
+                &card_requirements,
+                active_req.as_ref(),
+                &idx_rc,
+            ));
+            *cache_borrow = Some(CachedExpandedRequirements {
+                card_id: current_card_id,
+                reqs_ptr,
+                index_ptr,
+                active_query: active_req.clone(),
+                expanded: computed.clone(),
+            });
+            computed
+        }
     } else {
         card_requirements
     };
 
     let group_count = expanded_requirements.len().max(1);
-    let section_page_size = compute_section_page_size(group_count, MAX_DRAWER_TOTAL_CARDS).max(6);
+    let resolved_cols = drawer_cols.unwrap_or_else(|| {
+        compute_grid_columns(
+            DEFAULT_DRAWER_GRID_WIDTH_PX,
+            CARD_GRID_MIN_TILE_WIDTH_PX,
+            CARD_GRID_GAP_PX,
+        )
+    });
+    let section_tiling =
+        compute_tiled_section_page_size(resolved_cols, group_count, MAX_DRAWER_TOTAL_CARDS);
+    let section_page_size = section_tiling.per_page;
 
     rsx! {
         div { class: "requirement-drawer",
@@ -544,7 +612,7 @@ pub fn RequirementDrawerView(
                             id: "show-all-effect-cards-link",
                             onclick: move |_| {
                                 active_query.set(None);
-                                section_pages.set(HashMap::new());
+                                section_anchors.write().clear();
                             },
                             "Show all cards for this effect"
                         }
@@ -562,29 +630,32 @@ pub fn RequirementDrawerView(
                         }
                     }
                 } else {
-                    for (set_idx , set) in expanded_requirements.into_iter().enumerate() {
+                    for (set_idx , set) in expanded_requirements.iter().enumerate() {
                         {
                             let friendly_title = format_friendly_group_title(&set.label);
                             let tip_opt = friendly_ruling_tip(&set.query, &set.rule_note);
                             let total_unfiltered = set.cards.len();
-                            let search_val = section_searches()
-                                .get(&set_idx)
+                            let search_val = section_searches
+                                .read()
+                                .get(set_idx)
                                 .cloned()
                                 .unwrap_or_default();
-                            let entry_filter = section_filters()
-                                .get(&set_idx)
+                            let entry_filter = section_filters
+                                .read()
+                                .get(set_idx)
                                 .cloned()
                                 .unwrap_or_default();
                             let entry_facet_count = entry_filter.total_active_filter_count();
                             let has_entry_facets = entry_facet_count > 0;
                             let has_entry_sort = entry_filter.has_explicit_sort();
                             let (sec_sort_field, sec_sort_dir) = entry_filter.effective_sort();
-                            let is_filter_open = section_filter_open()
-                                .get(&set_idx)
+                            let is_filter_open = section_filter_open
+                                .read()
+                                .get(set_idx)
                                 .copied()
                                 .unwrap_or(false);
 
-                            let requested_page = section_pages().get(&set_idx).copied().unwrap_or(0);
+                            let anchor_idx = section_anchors.read().get(set_idx).copied().unwrap_or(0);
                             let (
                                 match_count,
                                 current_page,
@@ -598,17 +669,20 @@ pub fn RequirementDrawerView(
                                 && !has_entry_facets
                                 && !has_entry_sort
                             {
+                                let count = set.cards.len();
+                                let requested_page =
+                                    compute_retiled_page(anchor_idx, section_page_size, count);
                                 let page_slice =
                                     paginate_items(&set.cards, requested_page, section_page_size);
                                 (
-                                    set.cards.len(),
+                                    count,
                                     page_slice.page,
                                     page_slice.total_pages,
                                     page_slice.has_prev,
                                     page_slice.has_next,
                                     page_slice.display_start,
                                     page_slice.display_end,
-                                    page_slice.items.to_vec(),
+                                    page_slice.items,
                                 )
                             } else {
                                 let filtered_refs = filter_similar_cards_refs(
@@ -618,6 +692,8 @@ pub fn RequirementDrawerView(
                                     Some(&idx_rc),
                                 );
                                 let count = filtered_refs.len();
+                                let requested_page =
+                                    compute_retiled_page(anchor_idx, section_page_size, count);
                                 let page_slice = paginate_items(
                                     &filtered_refs,
                                     requested_page,
@@ -668,8 +744,8 @@ pub fn RequirementDrawerView(
                                                 value: "{search_val}",
                                                 oninput: move |evt| {
                                                     let val = evt.value();
-                                                    section_searches.write().insert(set_idx, val);
-                                                    section_pages.write().insert(set_idx, 0);
+                                                    vec_set(&mut section_searches.write(), set_idx, val);
+                                                    vec_set(&mut section_anchors.write(), set_idx, 0);
                                                 },
                                             }
                                             if !search_val.is_empty() {
@@ -677,8 +753,8 @@ pub fn RequirementDrawerView(
                                                     r#type: "button",
                                                     class: "pagination-btn similar-search-clear",
                                                     onclick: move |_| {
-                                                        section_searches.write().remove(&set_idx);
-                                                        section_pages.write().insert(set_idx, 0);
+                                                        vec_set(&mut section_searches.write(), set_idx, String::new());
+                                                        vec_set(&mut section_anchors.write(), set_idx, 0);
                                                     },
                                                     "Clear"
                                                 }
@@ -692,10 +768,10 @@ pub fn RequirementDrawerView(
                                                     value: "{sec_sort_field.code()}",
                                                     onchange: move |evt| {
                                                         if let Some(next_field) = CardSortField::from_code(&evt.value()) {
-                                                            let mut next_f = section_filters().get(&set_idx).cloned().unwrap_or_default();
+                                                            let mut next_f = section_filters.read().get(set_idx).cloned().unwrap_or_default();
                                                             next_f.set_sort_field(next_field);
-                                                            section_filters.write().insert(set_idx, next_f);
-                                                            section_pages.write().insert(set_idx, 0);
+                                                            vec_set(&mut section_filters.write(), set_idx, next_f);
+                                                            vec_set(&mut section_anchors.write(), set_idx, 0);
                                                         }
                                                     },
                                                     for &field_opt in CardSortField::ALL {
@@ -714,10 +790,10 @@ pub fn RequirementDrawerView(
                                                     "data-sort-dir": "{sec_sort_dir.code()}",
                                                     title: "Toggle ascending / descending sort order",
                                                     onclick: move |_| {
-                                                        let mut next_f = section_filters().get(&set_idx).cloned().unwrap_or_default();
+                                                        let mut next_f = section_filters.read().get(set_idx).cloned().unwrap_or_default();
                                                         next_f.toggle_sort_direction();
-                                                        section_filters.write().insert(set_idx, next_f);
-                                                        section_pages.write().insert(set_idx, 0);
+                                                        vec_set(&mut section_filters.write(), set_idx, next_f);
+                                                        vec_set(&mut section_anchors.write(), set_idx, 0);
                                                     },
                                                     "{sec_sort_dir.button_label()}"
                                                 }
@@ -732,7 +808,7 @@ pub fn RequirementDrawerView(
                                                 "data-section-filter-toggle": "{set_idx}",
                                                 "aria-expanded": "{is_filter_open}",
                                                 onclick: move |_| {
-                                                    section_filter_open.write().insert(set_idx, !is_filter_open);
+                                                    vec_set(&mut section_filter_open.write(), set_idx, !is_filter_open);
                                                 },
                                                 if is_filter_open {
                                                     if entry_facet_count > 0 {
@@ -752,10 +828,10 @@ pub fn RequirementDrawerView(
                                                     class: "filter-chip mdm-reset-chip",
                                                     "data-section-filter-reset": "{set_idx}",
                                                     onclick: move |_| {
-                                                        section_filters.write().remove(&set_idx);
-                                                        let next_ep = section_reset_epochs().get(&set_idx).copied().unwrap_or(0) + 1;
-                                                        section_reset_epochs.write().insert(set_idx, next_ep);
-                                                        section_pages.write().insert(set_idx, 0);
+                                                        vec_set(&mut section_filters.write(), set_idx, CardSearchFilter::default());
+                                                        let next_ep = section_reset_epochs.read().get(set_idx).copied().unwrap_or(0) + 1;
+                                                        vec_set(&mut section_reset_epochs.write(), set_idx, next_ep);
+                                                        vec_set(&mut section_anchors.write(), set_idx, 0);
                                                     },
                                                     "✕ Reset"
                                                 }
@@ -764,6 +840,27 @@ pub fn RequirementDrawerView(
                                         div {
                                             class: "similar-pagination-controls",
                                             "data-similar-pagination": "{set_idx}",
+                                            onkeydown: move |evt| {
+                                                match evt.key() {
+                                                    Key::ArrowLeft if current_page > 0 => {
+                                                        evt.prevent_default();
+                                                        vec_set(
+                                                            &mut section_anchors.write(),
+                                                            set_idx,
+                                                            (current_page - 1) * section_page_size,
+                                                        );
+                                                    }
+                                                    Key::ArrowRight if has_next => {
+                                                        evt.prevent_default();
+                                                        vec_set(
+                                                            &mut section_anchors.write(),
+                                                            set_idx,
+                                                            (current_page + 1) * section_page_size,
+                                                        );
+                                                    }
+                                                    _ => {}
+                                                }
+                                            },
                                             button {
                                                 r#type: "button",
                                                 class: "pagination-btn pagination-prev",
@@ -771,7 +868,11 @@ pub fn RequirementDrawerView(
                                                 disabled: !has_prev,
                                                 onclick: move |_| {
                                                     if current_page > 0 {
-                                                        section_pages.write().insert(set_idx, current_page - 1);
+                                                        vec_set(
+                                                            &mut section_anchors.write(),
+                                                            set_idx,
+                                                            (current_page - 1) * section_page_size,
+                                                        );
                                                     }
                                                 },
                                                 "‹ Prev"
@@ -780,6 +881,8 @@ pub fn RequirementDrawerView(
                                                 class: "pagination-info",
                                                 "data-page-current": "{current_page + 1}",
                                                 "data-page-total": "{total_pages}",
+                                                "data-page-size": "{section_page_size}",
+                                                "data-anchor-index": "{anchor_idx}",
                                                 "Page {current_page + 1} / {total_pages} ({range_start}–{range_end} of {match_count})"
                                             }
                                             button {
@@ -789,7 +892,11 @@ pub fn RequirementDrawerView(
                                                 disabled: !has_next,
                                                 onclick: move |_| {
                                                     if has_next {
-                                                        section_pages.write().insert(set_idx, current_page + 1);
+                                                        vec_set(
+                                                            &mut section_anchors.write(),
+                                                            set_idx,
+                                                            (current_page + 1) * section_page_size,
+                                                        );
                                                     }
                                                 },
                                                 "Next ›"
@@ -801,7 +908,7 @@ pub fn RequirementDrawerView(
                                     if is_filter_open {
                                         {
                                             let pool_caps = PoolCapabilities::from_summaries(&set.cards);
-                                            let sec_reset_ep = section_reset_epochs().get(&set_idx).copied().unwrap_or(0);
+                                            let sec_reset_ep = section_reset_epochs.read().get(set_idx).copied().unwrap_or(0);
                                             let section_pool_cards: Rc<[CardSummary]> = Rc::from(set.cards.as_slice());
                                             rsx! {
                                                 CardFilterPanelView {
@@ -812,12 +919,8 @@ pub fn RequirementDrawerView(
                                                     pool_cards: Some(section_pool_cards),
                                                     reset_epoch: sec_reset_ep,
                                                     on_change: move |next_filter: CardSearchFilter| {
-                                                        if next_filter.is_empty() && !next_filter.has_explicit_sort() {
-                                                            section_filters.write().remove(&set_idx);
-                                                        } else {
-                                                            section_filters.write().insert(set_idx, next_filter);
-                                                        }
-                                                        section_pages.write().insert(set_idx, 0);
+                                                        vec_set(&mut section_filters.write(), set_idx, next_filter);
+                                                        vec_set(&mut section_anchors.write(), set_idx, 0);
                                                     },
                                                 }
                                             }
@@ -832,6 +935,31 @@ pub fn RequirementDrawerView(
 
                                     div {
                                         class: "requirement-pills",
+                                        "data-grid-cols": "{section_tiling.cols}",
+                                        "data-grid-rows": "{section_tiling.rows}",
+                                        "data-page-size": "{section_page_size}",
+                                        "data-anchor-index": "{anchor_idx}",
+                                        onkeydown: move |evt| {
+                                            match evt.key() {
+                                                Key::ArrowLeft if current_page > 0 => {
+                                                    evt.prevent_default();
+                                                    vec_set(
+                                                        &mut section_anchors.write(),
+                                                        set_idx,
+                                                        (current_page - 1) * section_page_size,
+                                                    );
+                                                }
+                                                Key::ArrowRight if has_next => {
+                                                    evt.prevent_default();
+                                                    vec_set(
+                                                        &mut section_anchors.write(),
+                                                        set_idx,
+                                                        (current_page + 1) * section_page_size,
+                                                    );
+                                                }
+                                                _ => {}
+                                            }
+                                        },
                                         if visible_cards.is_empty() {
                                             span { class: "req-empty-note", "No matching cards found for this filter." }
                                         } else {
@@ -926,34 +1054,54 @@ pub fn ArchetypeMembershipView(
     current_card_id: u32,
     current_card_name: String,
     card_index: Signal<Rc<CardIndex>>,
-    archetype_sections: Vec<ResolvedArchetypeSection>,
+    archetype_sections: Rc<[ResolvedArchetypeSection]>,
     search_query: String,
     is_visible: bool,
+    #[props(default)] drawer_cols: Option<usize>,
     #[props(default)] on_select_card: Option<EventHandler<u32>>,
 ) -> Element {
-    let mut section_pages = use_signal(HashMap::<usize, usize>::new);
-    let mut section_searches = use_signal(HashMap::<usize, String>::new);
-    let mut section_filters = use_signal(HashMap::<usize, CardSearchFilter>::new);
-    let mut section_filter_open = use_signal(HashMap::<usize, bool>::new);
-    let mut section_reset_epochs = use_signal(HashMap::<usize, usize>::new);
+    let mut section_anchors = use_signal(Vec::<usize>::new);
+    let mut section_searches = use_signal(Vec::<String>::new);
+    let mut section_filters = use_signal(Vec::<CardSearchFilter>::new);
+    let mut section_filter_open = use_signal(Vec::<bool>::new);
+    let mut section_reset_epochs = use_signal(Vec::<usize>::new);
     let mut focused_archetype = use_signal(|| None::<usize>);
-    let mut last_card_id = use_signal(|| current_card_id);
-    let mut last_card_name = use_signal(|| current_card_name.clone());
+    let last_card_context = use_hook(|| {
+        Rc::new(std::cell::RefCell::new((
+            current_card_id,
+            current_card_name.clone(),
+        )))
+    });
 
     let hovered_card = try_use_context::<Signal<Option<HoveredCardState>>>();
 
-    if last_card_id() != current_card_id || last_card_name() != current_card_name {
-        last_card_id.set(current_card_id);
-        last_card_name.set(current_card_name.clone());
+    let card_context_changed = {
+        let prev = last_card_context.borrow();
+        prev.0 != current_card_id || prev.1 != current_card_name
+    };
+    if card_context_changed {
+        *last_card_context.borrow_mut() = (current_card_id, current_card_name.clone());
         if let Some(sig) = hovered_card {
             clear_hover_card_signal(sig);
         }
-        focused_archetype.set(None);
-        section_pages.set(HashMap::new());
-        section_searches.set(HashMap::new());
-        section_filters.set(HashMap::new());
-        section_filter_open.set(HashMap::new());
-        section_reset_epochs.set(HashMap::new());
+        if focused_archetype.peek().is_some() {
+            focused_archetype.set(None);
+        }
+        if !section_anchors.peek().is_empty() {
+            section_anchors.write().clear();
+        }
+        if !section_searches.peek().is_empty() {
+            section_searches.write().clear();
+        }
+        if !section_filters.peek().is_empty() {
+            section_filters.write().clear();
+        }
+        if !section_filter_open.peek().is_empty() {
+            section_filter_open.write().clear();
+        }
+        if !section_reset_epochs.peek().is_empty() {
+            section_reset_epochs.write().clear();
+        }
     }
 
     let idx_rc = card_index();
@@ -964,7 +1112,16 @@ pub fn ArchetypeMembershipView(
     } else {
         total_archetypes.max(1)
     };
-    let section_page_size = compute_section_page_size(visible_group_count, MAX_DRAWER_TOTAL_CARDS);
+    let resolved_cols = drawer_cols.unwrap_or_else(|| {
+        compute_grid_columns(
+            DEFAULT_DRAWER_GRID_WIDTH_PX,
+            CARD_GRID_MIN_TILE_WIDTH_PX,
+            CARD_GRID_GAP_PX,
+        )
+    });
+    let section_tiling =
+        compute_tiled_section_page_size(resolved_cols, visible_group_count, MAX_DRAWER_TOTAL_CARDS);
+    let section_page_size = section_tiling.per_page;
 
     let subtitle_text = if total_archetypes == 0 {
         "Generic card — does not belong to a specific archetype or series.".to_string()
@@ -1103,7 +1260,7 @@ pub fn ArchetypeMembershipView(
                     }
                 } else {
                     for (sec_idx , arch_sec) in archetype_sections
-                        .into_iter()
+                        .iter()
                         .enumerate()
                         .filter(|(idx, _)| active_focus.is_none_or(|f| f == *idx))
                     {
@@ -1126,24 +1283,27 @@ pub fn ArchetypeMembershipView(
                                 "Support Card"
                             };
                             let total_unfiltered = arch_sec.cards.len();
-                            let search_val = section_searches()
-                                .get(&sec_idx)
+                            let search_val = section_searches
+                                .read()
+                                .get(sec_idx)
                                 .cloned()
                                 .unwrap_or_default();
-                            let entry_filter = section_filters()
-                                .get(&sec_idx)
+                            let entry_filter = section_filters
+                                .read()
+                                .get(sec_idx)
                                 .cloned()
                                 .unwrap_or_default();
                             let entry_facet_count = entry_filter.total_active_filter_count();
                             let has_entry_facets = entry_facet_count > 0;
                             let has_entry_sort = entry_filter.has_explicit_sort();
                             let (sec_sort_field, sec_sort_dir) = entry_filter.effective_sort();
-                            let is_filter_open = section_filter_open()
-                                .get(&sec_idx)
+                            let is_filter_open = section_filter_open
+                                .read()
+                                .get(sec_idx)
                                 .copied()
                                 .unwrap_or(false);
 
-                            let requested_page = section_pages().get(&sec_idx).copied().unwrap_or(0);
+                            let anchor_idx = section_anchors.read().get(sec_idx).copied().unwrap_or(0);
                             let (
                                 match_count,
                                 current_page,
@@ -1157,20 +1317,23 @@ pub fn ArchetypeMembershipView(
                                 && !has_entry_facets
                                 && !has_entry_sort
                             {
+                                let count = arch_sec.cards.len();
+                                let requested_page =
+                                    compute_retiled_page(anchor_idx, section_page_size, count);
                                 let page_slice = paginate_items(
                                     &arch_sec.cards,
                                     requested_page,
                                     section_page_size,
                                 );
                                 (
-                                    arch_sec.cards.len(),
+                                    count,
                                     page_slice.page,
                                     page_slice.total_pages,
                                     page_slice.has_prev,
                                     page_slice.has_next,
                                     page_slice.display_start,
                                     page_slice.display_end,
-                                    page_slice.items.to_vec(),
+                                    page_slice.items,
                                 )
                             } else {
                                 let filtered_refs = filter_similar_cards_refs(
@@ -1180,6 +1343,8 @@ pub fn ArchetypeMembershipView(
                                     Some(&idx_rc),
                                 );
                                 let count = filtered_refs.len();
+                                let requested_page =
+                                    compute_retiled_page(anchor_idx, section_page_size, count);
                                 let page_slice = paginate_items(
                                     &filtered_refs,
                                     requested_page,
@@ -1237,8 +1402,8 @@ pub fn ArchetypeMembershipView(
                                                 value: "{search_val}",
                                                 oninput: move |evt| {
                                                     let val = evt.value();
-                                                    section_searches.write().insert(sec_idx, val);
-                                                    section_pages.write().insert(sec_idx, 0);
+                                                    vec_set(&mut section_searches.write(), sec_idx, val);
+                                                    vec_set(&mut section_anchors.write(), sec_idx, 0);
                                                 },
                                             }
                                             if !search_val.is_empty() {
@@ -1246,8 +1411,8 @@ pub fn ArchetypeMembershipView(
                                                     r#type: "button",
                                                     class: "pagination-btn similar-search-clear",
                                                     onclick: move |_| {
-                                                        section_searches.write().remove(&sec_idx);
-                                                        section_pages.write().insert(sec_idx, 0);
+                                                        vec_set(&mut section_searches.write(), sec_idx, String::new());
+                                                        vec_set(&mut section_anchors.write(), sec_idx, 0);
                                                     },
                                                     "Clear"
                                                 }
@@ -1261,10 +1426,10 @@ pub fn ArchetypeMembershipView(
                                                     value: "{sec_sort_field.code()}",
                                                     onchange: move |evt| {
                                                         if let Some(next_field) = CardSortField::from_code(&evt.value()) {
-                                                            let mut next_f = section_filters().get(&sec_idx).cloned().unwrap_or_default();
+                                                            let mut next_f = section_filters.read().get(sec_idx).cloned().unwrap_or_default();
                                                             next_f.set_sort_field(next_field);
-                                                            section_filters.write().insert(sec_idx, next_f);
-                                                            section_pages.write().insert(sec_idx, 0);
+                                                            vec_set(&mut section_filters.write(), sec_idx, next_f);
+                                                            vec_set(&mut section_anchors.write(), sec_idx, 0);
                                                         }
                                                     },
                                                     for &field_opt in CardSortField::ALL {
@@ -1283,10 +1448,10 @@ pub fn ArchetypeMembershipView(
                                                     "data-sort-dir": "{sec_sort_dir.code()}",
                                                     title: "Toggle ascending / descending sort order",
                                                     onclick: move |_| {
-                                                        let mut next_f = section_filters().get(&sec_idx).cloned().unwrap_or_default();
+                                                        let mut next_f = section_filters.read().get(sec_idx).cloned().unwrap_or_default();
                                                         next_f.toggle_sort_direction();
-                                                        section_filters.write().insert(sec_idx, next_f);
-                                                        section_pages.write().insert(sec_idx, 0);
+                                                        vec_set(&mut section_filters.write(), sec_idx, next_f);
+                                                        vec_set(&mut section_anchors.write(), sec_idx, 0);
                                                     },
                                                     "{sec_sort_dir.button_label()}"
                                                 }
@@ -1301,7 +1466,7 @@ pub fn ArchetypeMembershipView(
                                                 "data-archetype-filter-toggle": "{sec_idx}",
                                                 "aria-expanded": "{is_filter_open}",
                                                 onclick: move |_| {
-                                                    section_filter_open.write().insert(sec_idx, !is_filter_open);
+                                                    vec_set(&mut section_filter_open.write(), sec_idx, !is_filter_open);
                                                 },
                                                 if is_filter_open {
                                                     if entry_facet_count > 0 {
@@ -1321,10 +1486,10 @@ pub fn ArchetypeMembershipView(
                                                     class: "filter-chip mdm-reset-chip",
                                                     "data-archetype-filter-reset": "{sec_idx}",
                                                     onclick: move |_| {
-                                                        section_filters.write().remove(&sec_idx);
-                                                        let next_ep = section_reset_epochs().get(&sec_idx).copied().unwrap_or(0) + 1;
-                                                        section_reset_epochs.write().insert(sec_idx, next_ep);
-                                                        section_pages.write().insert(sec_idx, 0);
+                                                        vec_set(&mut section_filters.write(), sec_idx, CardSearchFilter::default());
+                                                        let next_ep = section_reset_epochs.read().get(sec_idx).copied().unwrap_or(0) + 1;
+                                                        vec_set(&mut section_reset_epochs.write(), sec_idx, next_ep);
+                                                        vec_set(&mut section_anchors.write(), sec_idx, 0);
                                                     },
                                                 "✕ Reset"
                                                 }
@@ -1333,6 +1498,27 @@ pub fn ArchetypeMembershipView(
                                         div {
                                             class: "similar-pagination-controls",
                                             "data-archetype-pagination": "{sec_idx}",
+                                            onkeydown: move |evt| {
+                                                match evt.key() {
+                                                    Key::ArrowLeft if current_page > 0 => {
+                                                        evt.prevent_default();
+                                                        vec_set(
+                                                            &mut section_anchors.write(),
+                                                            sec_idx,
+                                                            (current_page - 1) * section_page_size,
+                                                        );
+                                                    }
+                                                    Key::ArrowRight if has_next => {
+                                                        evt.prevent_default();
+                                                        vec_set(
+                                                            &mut section_anchors.write(),
+                                                            sec_idx,
+                                                            (current_page + 1) * section_page_size,
+                                                        );
+                                                    }
+                                                    _ => {}
+                                                }
+                                            },
                                             button {
                                                 r#type: "button",
                                                 class: "pagination-btn pagination-prev",
@@ -1340,7 +1526,11 @@ pub fn ArchetypeMembershipView(
                                                 disabled: !has_prev,
                                                 onclick: move |_| {
                                                     if current_page > 0 {
-                                                        section_pages.write().insert(sec_idx, current_page - 1);
+                                                        vec_set(
+                                                            &mut section_anchors.write(),
+                                                            sec_idx,
+                                                            (current_page - 1) * section_page_size,
+                                                        );
                                                     }
                                                 },
                                                 "‹ Prev"
@@ -1349,6 +1539,8 @@ pub fn ArchetypeMembershipView(
                                                 class: "pagination-info",
                                                 "data-page-current": "{current_page + 1}",
                                                 "data-page-total": "{total_pages}",
+                                                "data-page-size": "{section_page_size}",
+                                                "data-anchor-index": "{anchor_idx}",
                                                 "Page {current_page + 1} / {total_pages} ({range_start}–{range_end} of {match_count})"
                                             }
                                             button {
@@ -1358,7 +1550,11 @@ pub fn ArchetypeMembershipView(
                                                 disabled: !has_next,
                                                 onclick: move |_| {
                                                     if has_next {
-                                                        section_pages.write().insert(sec_idx, current_page + 1);
+                                                        vec_set(
+                                                            &mut section_anchors.write(),
+                                                            sec_idx,
+                                                            (current_page + 1) * section_page_size,
+                                                        );
                                                     }
                                                 },
                                                 "Next ›"
@@ -1369,7 +1565,7 @@ pub fn ArchetypeMembershipView(
                                     // Unified Single-Click Multi-Faceted Filter Panel
                                     if is_filter_open {
                                         {
-                                            let sec_reset_ep = section_reset_epochs().get(&sec_idx).copied().unwrap_or(0);
+                                            let sec_reset_ep = section_reset_epochs.read().get(sec_idx).copied().unwrap_or(0);
                                             rsx! {
                                                 CardFilterPanelView {
                                                     filter: entry_filter.clone(),
@@ -1380,12 +1576,8 @@ pub fn ArchetypeMembershipView(
                                                     pool_cards: Some(arch_sec.cards.clone()),
                                                     reset_epoch: sec_reset_ep,
                                                     on_change: move |next_filter: CardSearchFilter| {
-                                                        if next_filter.is_empty() && !next_filter.has_explicit_sort() {
-                                                            section_filters.write().remove(&sec_idx);
-                                                        } else {
-                                                            section_filters.write().insert(sec_idx, next_filter);
-                                                        }
-                                                        section_pages.write().insert(sec_idx, 0);
+                                                        vec_set(&mut section_filters.write(), sec_idx, next_filter);
+                                                        vec_set(&mut section_anchors.write(), sec_idx, 0);
                                                     },
                                                 }
                                             }
@@ -1394,6 +1586,31 @@ pub fn ArchetypeMembershipView(
 
                                     div {
                                         class: "requirement-pills",
+                                        "data-grid-cols": "{section_tiling.cols}",
+                                        "data-grid-rows": "{section_tiling.rows}",
+                                        "data-page-size": "{section_page_size}",
+                                        "data-anchor-index": "{anchor_idx}",
+                                        onkeydown: move |evt| {
+                                            match evt.key() {
+                                                Key::ArrowLeft if current_page > 0 => {
+                                                    evt.prevent_default();
+                                                    vec_set(
+                                                        &mut section_anchors.write(),
+                                                        sec_idx,
+                                                        (current_page - 1) * section_page_size,
+                                                    );
+                                                }
+                                                Key::ArrowRight if has_next => {
+                                                    evt.prevent_default();
+                                                    vec_set(
+                                                        &mut section_anchors.write(),
+                                                        sec_idx,
+                                                        (current_page + 1) * section_page_size,
+                                                    );
+                                                }
+                                                _ => {}
+                                            }
+                                        },
                                         if visible_cards.is_empty() {
                                             span { class: "req-empty-note", "No matching cards found for this filter." }
                                         } else {
@@ -1436,6 +1653,7 @@ pub fn ArchetypeMembershipView(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::HashMap;
     use ygo_psct_core::db::CardIndex;
     use ygo_psct_core::types::{Attribute, Race};
 
@@ -1747,8 +1965,19 @@ mod tests {
         let tdmg_sections = build_resolved_archetype_sections(tdmg, &index);
         assert!(tdmg_sections.len() >= 4);
         assert_eq!(tdmg_sections[0].name, "Dark Magician Girl");
-        let page_size = compute_section_page_size(tdmg_sections.len(), MAX_DRAWER_TOTAL_CARDS);
+        let page_size = ygo_psct_core::rate_limiter::compute_section_page_size(
+            tdmg_sections.len(),
+            MAX_DRAWER_TOTAL_CARDS,
+        );
         assert!(tdmg_sections.len() * page_size <= MAX_DRAWER_TOTAL_CARDS);
+        for cols in 1..=7 {
+            let tiled =
+                compute_tiled_section_page_size(cols, tdmg_sections.len(), MAX_DRAWER_TOTAL_CARDS);
+            assert_eq!(tiled.cols, cols);
+            assert!(tiled.rows >= 1);
+            assert_eq!(tiled.per_page, tiled.cols * tiled.rows);
+            assert_eq!(tiled.per_page % tiled.cols, 0);
+        }
 
         // Generic card: Twin Twisters
         let twin = index.get_card(43898403).expect("Twin Twisters");
@@ -2033,5 +2262,90 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn dynamic_grid_tiling_and_place_preserving_retiling_invariants_across_filtered_queries() {
+        use ygo_psct_core::query::CorpusCategoryFilter;
+        use ygo_psct_core::rate_limiter::{
+            compute_drawer_section_tiling, compute_explorer_grid_tiling, TiledPaginationState,
+        };
+
+        let index = CardIndex::builtin_demo_index();
+        let all_cards: Vec<CardSummary> = (0..75)
+            .map(|i| {
+                let mut base = CardSummary::from(&index.cards()[i % index.cards().len()]);
+                base.id = 80000000 + i as u32;
+                base.name = format!("{} #{}", base.name, i + 1);
+                base
+            })
+            .collect();
+
+        // 1. Verify Explorer & Drawer tiling across screen sizes fill every row on non-final pages
+        for &(explorer_w, explorer_h, drawer_w) in &[
+            (1225.0, 800.0, 874.0), // Desktop (7 cols explorer, 5 cols drawer)
+            (1020.0, 768.0, 700.0), // Laptop (6 cols explorer, 4 cols drawer)
+            (680.0, 640.0, 510.0),  // Tablet (4 cols explorer, 3 cols drawer)
+            (350.0, 667.0, 340.0),  // Mobile (2 cols explorer, 2 cols drawer)
+        ] {
+            let exp_tiling = compute_explorer_grid_tiling(explorer_w, explorer_h);
+            assert!(exp_tiling.cols >= 1 && exp_tiling.rows >= 1);
+            assert_eq!(exp_tiling.per_page, exp_tiling.cols * exp_tiling.rows);
+
+            let drw_tiling = compute_drawer_section_tiling(drawer_w, 2, MAX_DRAWER_TOTAL_CARDS);
+            assert!(drw_tiling.cols >= 1 && drw_tiling.rows >= 1);
+            assert_eq!(drw_tiling.per_page, drw_tiling.cols * drw_tiling.rows);
+
+            let page0 = paginate_items(&all_cards, 0, drw_tiling.per_page);
+            assert_eq!(page0.items.len(), drw_tiling.per_page);
+            assert_eq!(page0.items.len() % drw_tiling.cols, 0);
+
+            let last_page_idx = page0.total_pages - 1;
+            let last_page = paginate_items(&all_cards, last_page_idx, drw_tiling.per_page);
+            let expected_rem = all_cards.len() - last_page_idx * drw_tiling.per_page;
+            assert_eq!(last_page.items.len(), expected_rem);
+            assert!(!last_page.has_next);
+        }
+
+        // 2. Verify place preservation on retiling vs intentional reset on filter change
+        let wide_tiling = compute_drawer_section_tiling(874.0, 1, MAX_DRAWER_TOTAL_CARDS); // 5 cols * 4 rows = 20
+        assert_eq!(wide_tiling.cols, 5);
+        assert_eq!(wide_tiling.per_page, 20);
+
+        let mut pag = TiledPaginationState::new(wide_tiling.per_page);
+        pag.navigate_to_page(1, all_cards.len()); // Page 2 (cards 21..=40, anchor_idx = 20)
+        let anchor_card_id = all_cards[pag.anchor_idx].id;
+
+        // Resize to 3-col tablet (`drawer_w = 510.0` -> 3 cols * 8 rows = 24)
+        let tablet_tiling = compute_drawer_section_tiling(510.0, 1, MAX_DRAWER_TOTAL_CARDS);
+        assert_eq!(tablet_tiling.cols, 3);
+        let tablet_page = pag.retile(tablet_tiling.per_page, all_cards.len());
+        let tablet_slice = paginate_items(&all_cards, tablet_page, tablet_tiling.per_page);
+        assert!(tablet_slice.items.iter().any(|c| c.id == anchor_card_id));
+
+        // Resize to 2-col mobile with 4 sections (`drawer_w = 340.0`)
+        let mobile_tiling = compute_drawer_section_tiling(340.0, 4, MAX_DRAWER_TOTAL_CARDS);
+        assert_eq!(mobile_tiling.cols, 2);
+        let mobile_page = pag.retile(mobile_tiling.per_page, all_cards.len());
+        let mobile_slice = paginate_items(&all_cards, mobile_page, mobile_tiling.per_page);
+        assert!(mobile_slice.items.iter().any(|c| c.id == anchor_card_id));
+
+        // Resize back to wide 5-col desktop -> lands back on page 1 (anchor_idx = 20)
+        let restored_page = pag.retile(wide_tiling.per_page, all_cards.len());
+        assert_eq!(restored_page, 1);
+        assert_eq!(pag.anchor_idx, 20);
+        let restored_slice = paginate_items(&all_cards, restored_page, wide_tiling.per_page);
+        assert_eq!(restored_slice.items[0].id, anchor_card_id);
+
+        // Applying a facet filter resets pagination to page 0 / anchor 0
+        let mut spell_filter = CardSearchFilter::default();
+        spell_filter.sanitize_for_category(CorpusCategoryFilter::Spell);
+        let filtered_spells =
+            filter_similar_cards_refs(&all_cards, "", &spell_filter, Some(&index));
+        assert!(!filtered_spells.is_empty() && filtered_spells.len() < all_cards.len());
+        pag.reset();
+        let filtered_page0 = paginate_items(&filtered_spells, pag.page, wide_tiling.per_page);
+        assert_eq!(filtered_page0.page, 0);
+        assert_eq!(filtered_page0.display_start, 1);
     }
 }

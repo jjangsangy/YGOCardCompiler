@@ -85,6 +85,267 @@ let wasmHoverShowCallback:
   | ((cardId: number, clientX: number, clientY: number) => void)
   | null = null;
 let wasmHoverDismissCallback: (() => void) | null = null;
+let wasmGridResizeCallback:
+  | ((explorerWidth: number, explorerHeight: number, drawerWidth: number) => void)
+  | null = null;
+let gridResizeControllerInstalled = false;
+let gridResizeObserver: ResizeObserver | null = null;
+const observedGridContainers = new WeakSet<Element>();
+let resizeRafId: number | null = null;
+let lastExplorerCols = -1;
+let lastExplorerRows = -1;
+let lastDrawerCols = -1;
+const cachedExplorerWidthByViewport = new Map<string, number>();
+const cachedExplorerHeightByViewport = new Map<string, number>();
+const cachedDrawerWidthByViewport = new Map<string, number>();
+
+const CARD_GRID_MIN_TILE_WIDTH_PX = 156.0;
+const CARD_GRID_GAP_PX = 14.4;
+const CARD_GRID_ROW_HEIGHT_PX = 192.0;
+
+function computeGridCols(widthPx: number): number {
+  if (!Number.isFinite(widthPx) || widthPx <= 0) {
+    return 1;
+  }
+  return Math.max(
+    1,
+    Math.min(
+      256,
+      Math.floor(
+        (widthPx + CARD_GRID_GAP_PX + 1e-6) /
+          (CARD_GRID_MIN_TILE_WIDTH_PX + CARD_GRID_GAP_PX),
+      ),
+    ),
+  );
+}
+
+function computeGridRows(heightPx: number): number {
+  if (!Number.isFinite(heightPx) || heightPx <= 0) {
+    return 1;
+  }
+  return Math.max(
+    1,
+    Math.min(
+      256,
+      Math.floor(
+        (heightPx + CARD_GRID_GAP_PX + 1e-6) /
+          (CARD_GRID_ROW_HEIGHT_PX + CARD_GRID_GAP_PX),
+      ),
+    ),
+  );
+}
+
+export function clearGridMetricsCache(): void {
+  cachedExplorerWidthByViewport.clear();
+  cachedExplorerHeightByViewport.clear();
+  cachedDrawerWidthByViewport.clear();
+  lastExplorerCols = -1;
+  lastExplorerRows = -1;
+  lastDrawerCols = -1;
+}
+
+export function measureGridLayoutMetrics(): Float64Array {
+  if (typeof window === "undefined" || typeof document === "undefined") {
+    return Float64Array.of(1246.0, 575.0, 874.0);
+  }
+  const vw = window.innerWidth || 1280;
+  const vh = window.innerHeight || 800;
+  const clientW = document.documentElement?.clientWidth || vw;
+  const viewportKey = `${vw}x${vh}`;
+  const isCompactOverlay = vh <= 720 || vw <= 768;
+  const maxDialogHeight = vh - (isCompactOverlay ? 24.0 : 94.4);
+
+  let explorerW = 1246.0;
+  let explorerH = 575.0;
+  const dialog = document.getElementById("view-corpus");
+  const cardList = document.getElementById("card-list");
+  if (
+    dialog instanceof HTMLElement &&
+    cardList instanceof HTMLElement &&
+    cardList.clientWidth > 0 &&
+    dialog.offsetHeight > 0
+  ) {
+    const dlgRect = dialog.getBoundingClientRect();
+    const listRect = cardList.getBoundingClientRect();
+    explorerW = Math.max(
+      CARD_GRID_MIN_TILE_WIDTH_PX,
+      listRect.width || cardList.clientWidth,
+    );
+    const minBottomChrome = isCompactOverlay ? 11.4 : 14.6;
+    const nonGridChromeHeight = Math.max(
+      dlgRect.height - listRect.height,
+      listRect.top - dlgRect.top + minBottomChrome,
+    );
+    explorerH = Math.max(
+      CARD_GRID_ROW_HEIGHT_PX,
+      maxDialogHeight - nonGridChromeHeight,
+    );
+    cachedExplorerWidthByViewport.set(viewportKey, explorerW);
+    if (document.getElementById("explorer-facet-panel") === null) {
+      cachedExplorerHeightByViewport.set(viewportKey, explorerH);
+    }
+  } else {
+    const cachedExpW = cachedExplorerWidthByViewport.get(viewportKey);
+    if (cachedExpW !== undefined) {
+      explorerW = cachedExpW;
+    } else {
+      const dialogOuterW = Math.min(
+        1280,
+        vw * 0.96,
+        Math.max(200, clientW - 48),
+      );
+      explorerW = Math.max(
+        CARD_GRID_MIN_TILE_WIDTH_PX,
+        dialogOuterW - 2.0 - 32.0,
+      );
+    }
+    const cachedExpH = cachedExplorerHeightByViewport.get(viewportKey);
+    if (cachedExpH !== undefined) {
+      explorerH = cachedExpH;
+    } else {
+      const chromeH = isCompactOverlay
+        ? vw >= 720
+          ? 162.0
+          : vw >= 480
+            ? 190.0
+            : 278.0
+        : 225.0;
+      explorerH = Math.max(CARD_GRID_ROW_HEIGHT_PX, vh - chromeH);
+    }
+  }
+
+  let drawerW = 874.0;
+  let measuredPills = false;
+  const pillsNodes = document.getElementsByClassName("requirement-pills");
+  for (let i = 0; i < pillsNodes.length; i += 1) {
+    const node = pillsNodes[i];
+    if (node instanceof HTMLElement && node.clientWidth > 0) {
+      drawerW = Math.max(CARD_GRID_MIN_TILE_WIDTH_PX, node.clientWidth);
+      cachedDrawerWidthByViewport.set(viewportKey, drawerW);
+      measuredPills = true;
+      break;
+    }
+  }
+  if (!measuredPills) {
+    const cachedDrwW = cachedDrawerWidthByViewport.get(viewportKey);
+    if (cachedDrwW !== undefined) {
+      drawerW = cachedDrwW;
+      measuredPills = true;
+    }
+  }
+  if (!measuredPills) {
+    const rightStage = document.querySelector(".right-stage-container");
+    if (rightStage instanceof HTMLElement && rightStage.clientWidth > 0) {
+      drawerW = Math.max(
+        CARD_GRID_MIN_TILE_WIDTH_PX,
+        rightStage.clientWidth - 68.0,
+      );
+      measuredPills = true;
+    }
+  }
+  if (!measuredPills) {
+    const workspaceW = Math.min(clientW, 1780) - 48;
+    const rightStageW = vw > 1120 ? workspaceW - 425 - 21.6 : workspaceW;
+    drawerW = Math.max(CARD_GRID_MIN_TILE_WIDTH_PX, rightStageW - 68.0);
+  }
+
+  return Float64Array.of(explorerW, explorerH, drawerW);
+}
+
+function observeGridContainers(): void {
+  if (!gridResizeObserver || typeof document === "undefined") {
+    return;
+  }
+  const candidates: (Element | null)[] = [
+    document.documentElement,
+    document.getElementById("card-list"),
+    document.getElementById("view-corpus"),
+    document.querySelector(".right-stage-container"),
+  ];
+  for (const el of candidates) {
+    if (el && !observedGridContainers.has(el)) {
+      observedGridContainers.add(el);
+      gridResizeObserver.observe(el);
+    }
+  }
+}
+
+function notifyGridResizeIfChanged(force = false): void {
+  if (!wasmGridResizeCallback) {
+    return;
+  }
+  const metrics = measureGridLayoutMetrics();
+  const expW = metrics[0];
+  const expH = metrics[1];
+  const drwW = metrics[2];
+  const expCols = computeGridCols(expW);
+  const expRows = computeGridRows(expH);
+  const drwCols = computeGridCols(drwW);
+  if (
+    force ||
+    expCols !== lastExplorerCols ||
+    expRows !== lastExplorerRows ||
+    drwCols !== lastDrawerCols
+  ) {
+    lastExplorerCols = expCols;
+    lastExplorerRows = expRows;
+    lastDrawerCols = drwCols;
+    try {
+      wasmGridResizeCallback(expW, expH, drwW);
+    } catch {
+      // Ignore transient Dioxus unmount errors
+    }
+  }
+}
+
+function scheduleGridResizeMeasurement(): void {
+  if (typeof window === "undefined" || resizeRafId !== null) {
+    return;
+  }
+  if (typeof window.requestAnimationFrame === "function") {
+    resizeRafId = window.requestAnimationFrame(() => {
+      resizeRafId = null;
+      notifyGridResizeIfChanged(false);
+    });
+  } else {
+    notifyGridResizeIfChanged(false);
+  }
+}
+
+function installGridResizeController(): void {
+  if (gridResizeControllerInstalled || typeof window === "undefined") {
+    return;
+  }
+  gridResizeControllerInstalled = true;
+
+  if (typeof ResizeObserver !== "undefined") {
+    gridResizeObserver = new ResizeObserver(() => {
+      scheduleGridResizeMeasurement();
+    });
+    observeGridContainers();
+  }
+
+  window.addEventListener(
+    "resize",
+    () => {
+      scheduleGridResizeMeasurement();
+    },
+    { passive: true },
+  );
+}
+
+export function registerGridResizeCallback(
+  onResize: (
+    explorerWidth: number,
+    explorerHeight: number,
+    drawerWidth: number,
+  ) => void,
+): void {
+  wasmGridResizeCallback = onResize;
+  installGridResizeController();
+  observeGridContainers();
+  notifyGridResizeIfChanged(true);
+}
 
 function isCoarseTouchEnvironment(): boolean {
   if (lastPointerType === "touch") {
@@ -729,6 +990,8 @@ declare global {
       computeHoverPlacement: typeof computeHoverPlacement;
       registerHoverCallbacks: typeof registerHoverCallbacks;
       clearHoverTargetTracking: typeof clearHoverTargetTracking;
+      measureGridLayoutMetrics: typeof measureGridLayoutMetrics;
+      registerGridResizeCallback: typeof registerGridResizeCallback;
       rateLimiter: YgoProDeckRateLimiter;
       sleepMs: typeof sleepMs;
     };
@@ -739,6 +1002,7 @@ export function registerYgoStorageBridge(): void {
   installArtworkDomObserver();
   installLoreBoxWheelHandler();
   installCardHoverController();
+  installGridResizeController();
   window.__YGO_STORAGE__ = {
     loadIndexBinWithCache,
     loadLocalPopularityWithCache,
@@ -757,6 +1021,8 @@ export function registerYgoStorageBridge(): void {
     computeHoverPlacement,
     registerHoverCallbacks,
     clearHoverTargetTracking,
+    measureGridLayoutMetrics,
+    registerGridResizeCallback,
     rateLimiter: globalRateLimiter,
     sleepMs,
   };

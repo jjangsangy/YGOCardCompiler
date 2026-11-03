@@ -1,6 +1,7 @@
 use crate::bridge::{
     await_popularity_fetch, fetch_index_from_browser_cache, fetch_index_from_network_bypass_cache,
-    fetch_popularity_overlay_from_network, register_hover_callbacks, sleep_ms,
+    fetch_popularity_overlay_from_network, measure_grid_layout_from_dom,
+    register_grid_resize_callback, register_hover_callbacks, sleep_ms,
     start_local_popularity_fetch,
 };
 use crate::components::card_hover_preview::{
@@ -31,7 +32,10 @@ pub use ygo_psct_core::query::{
     CardCategoryFilter, CardQuery, CardSearchFilter, CardSortField, CmpOp, RouteParamParseError,
     SortDirection,
 };
-use ygo_psct_core::rate_limiter::{paginate_items, EXPLORER_MODAL_PAGE_SIZE};
+use ygo_psct_core::rate_limiter::{
+    compute_explorer_grid_tiling, compute_grid_columns, compute_retiled_page, paginate_items,
+    TiledPaginationState, CARD_GRID_GAP_PX, CARD_GRID_MIN_TILE_WIDTH_PX, MAX_PAGE_DOWNLOAD_CARDS,
+};
 use ygo_psct_core::types::{Attribute, CardData, CardType, ConjunctionKind, LinkMarkers, Race};
 use ygo_psct_core::visualizer::{build_conjunction_playback_frames, VisualStep};
 
@@ -498,6 +502,7 @@ struct AppContext {
     active_conjunction: Signal<Option<ConjunctionKind>>,
     active_query: Signal<Option<ActiveRequirementQuery>>,
     is_playing: Signal<bool>,
+    drawer_cols: Signal<usize>,
 }
 
 /// Root Dioxus application mounting the declarative `Router::<Route>`.
@@ -506,6 +511,25 @@ pub fn App() -> Element {
     rsx! {
         Router::<Route> {}
     }
+}
+
+struct CachedExplorerIds {
+    index_ptr: *const CardIndex,
+    index_len: usize,
+    popularity_epoch: usize,
+    query: String,
+    filter: CardSearchFilter,
+    ids: Rc<[u32]>,
+}
+
+struct CachedCompiledCard {
+    card: CardData,
+    index_ptr: *const CardIndex,
+    index_len: usize,
+    doc: ygo_psct_core::types::CardDocument,
+    visual_steps: Vec<VisualStep>,
+    requirements: Rc<[crate::ResolvedRequirementSet]>,
+    archetype_sections: Rc<[crate::components::requirement_drawer::ResolvedArchetypeSection]>,
 }
 
 /// Shared layout shell rendered across all routes via `#[layout(AppShell)]`.
@@ -540,6 +564,37 @@ pub fn AppShell() -> Element {
     let mut explorer_filter = use_signal(CardSearchFilter::default);
     let mut show_explorer_filters = use_signal(|| false);
     let mut explorer_reset_epoch = use_signal(|| 0usize);
+    let mut full_index_loaded = use_signal(|| false);
+    let mut popularity_epoch = use_signal(|| 0usize);
+
+    let initial_metrics = measure_grid_layout_from_dom();
+    let initial_explorer_tiling = compute_explorer_grid_tiling(
+        initial_metrics.explorer_grid_width,
+        initial_metrics.explorer_avail_height,
+    );
+    let initial_drawer_cols = compute_grid_columns(
+        initial_metrics.drawer_grid_width,
+        CARD_GRID_MIN_TILE_WIDTH_PX,
+        CARD_GRID_GAP_PX,
+    );
+    let mut explorer_tiling_sig = use_signal(|| initial_explorer_tiling);
+    let mut drawer_cols_sig = use_signal(|| initial_drawer_cols);
+
+    let current_route = use_route::<Route>();
+    let nav = use_navigator();
+    let initial_overlay_open = current_route.is_browse_open();
+    let initial_requested_page = current_route.browse_page();
+    let mut explorer_pagination_ctrl = use_signal(|| {
+        ExplorerPaginationController::new(
+            initial_overlay_open,
+            initial_requested_page,
+            initial_explorer_tiling.per_page,
+            false,
+        )
+    });
+    let explorer_filtered_ids =
+        use_hook(|| Rc::new(std::cell::RefCell::new(None::<CachedExplorerIds>)));
+    let empty_ids = use_hook(|| Rc::<[u32]>::from(&[][..]));
 
     use_context_provider(|| hovered_card);
     let ctx = use_context_provider(|| AppContext {
@@ -555,9 +610,10 @@ pub fn AppShell() -> Element {
         active_conjunction,
         active_query,
         is_playing,
+        drawer_cols: drawer_cols_sig,
     });
 
-    // Register global hover preview show/dismiss bridge callbacks once on mount
+    // Register global hover preview show/dismiss and screen-size grid tiling callbacks once on mount
     use_effect(move || {
         let show_cb = wasm_bindgen::closure::Closure::wrap(Box::new(
             move |card_id: u32, client_x: f64, client_y: f64| {
@@ -574,6 +630,31 @@ pub fn AppShell() -> Element {
         );
         show_cb.forget();
         dismiss_cb.forget();
+
+        let mut is_initial_mount_call = true;
+        let resize_cb = wasm_bindgen::closure::Closure::wrap(Box::new(
+            move |explorer_w: f64, explorer_h: f64, drawer_w: f64| {
+                let next_exp = compute_explorer_grid_tiling(explorer_w, explorer_h);
+                let next_d_cols =
+                    compute_grid_columns(drawer_w, CARD_GRID_MIN_TILE_WIDTH_PX, CARD_GRID_GAP_PX);
+                if is_initial_mount_call {
+                    is_initial_mount_call = false;
+                    let mut ctrl = explorer_pagination_ctrl.write();
+                    let cur_page = ctrl.pagination.page;
+                    ctrl.pagination =
+                        TiledPaginationState::with_initial_page(cur_page, next_exp.per_page);
+                }
+                if *explorer_tiling_sig.peek() != next_exp {
+                    explorer_tiling_sig.set(next_exp);
+                }
+                if *drawer_cols_sig.peek() != next_d_cols {
+                    drawer_cols_sig.set(next_d_cols);
+                }
+            },
+        )
+            as Box<dyn FnMut(f64, f64, f64)>);
+        register_grid_resize_callback(resize_cb.as_ref().unchecked_ref());
+        resize_cb.forget();
     });
 
     // Load `cards-index.bin` and local `popularity.bin` (+ cached IDB overlay) immediately without blocking
@@ -641,8 +722,10 @@ pub fn AppShell() -> Element {
                     if let Some(ref triplets) = pop.overlay_triplets {
                         idx_mut.apply_popularity_overlay_triplets(triplets);
                     }
+                    *popularity_epoch.write() += 1;
                 }
             }
+            full_index_loaded.set(true);
 
             if needs_overlay_network_refresh {
                 if let Some(fresh_triplets) = fetch_popularity_overlay_from_network().await {
@@ -650,14 +733,12 @@ pub fn AppShell() -> Element {
                         let mut idx_rc = card_index.write();
                         Rc::make_mut(&mut *idx_rc)
                             .apply_popularity_overlay_triplets(&fresh_triplets);
+                        *popularity_epoch.write() += 1;
                     }
                 }
             }
         });
     });
-
-    let current_route = use_route::<Route>();
-    let nav = use_navigator();
 
     let idx_rc = (ctx.card_index)();
     let q = current_route.search_query().to_string();
@@ -678,8 +759,8 @@ pub fn AppShell() -> Element {
     let (explorer_sort_field, explorer_sort_dir) = active_explorer_filter.effective_sort();
 
     // Immediately dismiss any active hover preview when route, modal, page, tab, filter, or sort state changes
-    let mut last_hover_route_state = use_signal(|| {
-        (
+    let last_hover_route_state = use_hook(|| {
+        Rc::new(std::cell::RefCell::new((
             overlay_is_open,
             requested_page,
             current_card_id,
@@ -689,7 +770,7 @@ pub fn AppShell() -> Element {
             explorer_sort_field,
             explorer_sort_dir,
             show_explorer_filters(),
-        )
+        )))
     });
     let cur_hover_route_state = (
         overlay_is_open,
@@ -702,30 +783,96 @@ pub fn AppShell() -> Element {
         explorer_sort_dir,
         show_explorer_filters(),
     );
-    if *last_hover_route_state.peek() != cur_hover_route_state {
-        last_hover_route_state.set(cur_hover_route_state);
+    if *last_hover_route_state.borrow() != cur_hover_route_state {
+        *last_hover_route_state.borrow_mut() = cur_hover_route_state;
         clear_hover_card_signal(hovered_card);
     }
 
-    let mut explorer_query_state = use_signal(|| (overlay_is_open, q.clone()));
-    if explorer_query_state.peek().0 != overlay_is_open || explorer_query_state.peek().1 != q {
-        explorer_query_state.set((overlay_is_open, q.clone()));
-    }
-    let explorer_filtered_ids = use_memo(move || {
-        let (is_open, ref query_str) = *explorer_query_state.read();
-        if !is_open {
-            return Rc::<[u32]>::from(&[][..]);
+    let pop_ep = popularity_epoch();
+    let matched_ids: Rc<[u32]> = if !overlay_is_open {
+        empty_ids.clone()
+    } else {
+        let index_ptr = Rc::as_ptr(&idx_rc);
+        let index_len = idx_rc.cards().len();
+        let mut cache_borrow = explorer_filtered_ids.borrow_mut();
+        let hit = cache_borrow.as_ref().and_then(|c| {
+            if std::ptr::eq(c.index_ptr, index_ptr)
+                && c.index_len == index_len
+                && c.popularity_epoch == pop_ep
+                && c.query == q
+                && c.filter == active_explorer_filter
+            {
+                Some(c.ids.clone())
+            } else {
+                None
+            }
+        });
+        if let Some(cached) = hit {
+            cached
+        } else {
+            let (_, matched) = idx_rc.filter_cards(&q, &active_explorer_filter, index_len);
+            let ids: Rc<[u32]> = matched
+                .into_iter()
+                .map(|c| c.id)
+                .collect::<Vec<u32>>()
+                .into();
+            *cache_borrow = Some(CachedExplorerIds {
+                index_ptr,
+                index_len,
+                popularity_epoch: pop_ep,
+                query: q.clone(),
+                filter: active_explorer_filter.clone(),
+                ids: ids.clone(),
+            });
+            ids
         }
-        let idx = card_index();
-        let filter = explorer_filter();
-        let (_, matched) = idx.filter_cards(query_str, &filter, idx.cards().len());
-        let ids: Vec<u32> = matched.into_iter().map(|c| c.id).collect();
-        Rc::<[u32]>::from(ids)
-    });
-    let matched_ids = explorer_filtered_ids();
+    };
     let total_filtered_count = matched_ids.len();
+    let explorer_tiling = explorer_tiling_sig();
+    let explorer_page_size = explorer_tiling.per_page;
+    let is_full_index_loaded = full_index_loaded();
+
+    let last_explorer_filter = use_hook(|| {
+        Rc::new(std::cell::RefCell::new((
+            q.clone(),
+            active_explorer_filter.clone(),
+        )))
+    });
+
+    let filter_or_query_changed = {
+        let prev = last_explorer_filter.borrow();
+        prev.0 != q || prev.1 != active_explorer_filter
+    };
+    if filter_or_query_changed {
+        *last_explorer_filter.borrow_mut() = (q.clone(), active_explorer_filter.clone());
+    }
+
+    let prev_ctrl = *explorer_pagination_ctrl.peek();
+    let mut ctrl = prev_ctrl;
+    let replace_route_page = ctrl.sync(
+        overlay_is_open,
+        requested_page,
+        explorer_page_size,
+        total_filtered_count,
+        is_full_index_loaded,
+        filter_or_query_changed,
+    );
+    if ctrl != prev_ctrl {
+        *explorer_pagination_ctrl.write() = ctrl;
+    }
+    if let Some(new_page) = replace_route_page {
+        nav.replace(Route::Browse {
+            q: q.clone(),
+            page: new_page,
+        });
+    }
+
+    let pag_state = ctrl.pagination;
+    let explorer_effective_page =
+        ctrl.effective_page(overlay_is_open, explorer_page_size, total_filtered_count);
+    let explorer_anchor_idx = pag_state.anchor_idx;
     let explorer_page_slice =
-        paginate_items(&matched_ids, requested_page, EXPLORER_MODAL_PAGE_SIZE);
+        paginate_items(&matched_ids, explorer_effective_page, explorer_page_size);
     let filtered_cards: Vec<CardSummary> = explorer_page_slice
         .items
         .iter()
@@ -766,7 +913,10 @@ pub fn AppShell() -> Element {
     let close_for_backdrop = close_overlay_route.clone();
     let q_for_prev_page = q.clone();
     let q_for_next_page = q.clone();
-    let reset_browse_page = move || {
+    let q_for_key_nav = q.clone();
+    let q_for_grid_key_nav = q.clone();
+    let mut reset_browse_page = move || {
+        explorer_pagination_ctrl.write().reset(explorer_page_size);
         if requested_page > 0 {
             let cur = router().current::<Route>();
             nav.replace(Route::Browse {
@@ -969,6 +1119,7 @@ pub fn AppShell() -> Element {
                                     onclick: move |_| {
                                         explorer_filter.set(CardSearchFilter::default());
                                         explorer_reset_epoch.set(explorer_reset_epoch() + 1);
+                                        explorer_pagination_ctrl.write().reset(explorer_page_size);
                                     },
                                     "✕ Reset"
                                 }
@@ -977,6 +1128,39 @@ pub fn AppShell() -> Element {
                         div {
                             class: "similar-pagination-controls",
                             id: "explorer-pagination-controls",
+                            onkeydown: move |evt| {
+                                match evt.key() {
+                                    Key::ArrowLeft if explorer_cur_page > 0 => {
+                                        evt.prevent_default();
+                                        let target_page = explorer_cur_page - 1;
+                                        let nav_page = explorer_pagination_ctrl.write().navigate_explicit(
+                                            target_page,
+                                            explorer_page_size,
+                                            total_filtered_count,
+                                            is_full_index_loaded,
+                                        );
+                                        nav.push(Route::Browse {
+                                            q: q_for_key_nav.clone(),
+                                            page: nav_page,
+                                        });
+                                    }
+                                    Key::ArrowRight if explorer_has_next => {
+                                        evt.prevent_default();
+                                        let target_page = explorer_cur_page + 1;
+                                        let nav_page = explorer_pagination_ctrl.write().navigate_explicit(
+                                            target_page,
+                                            explorer_page_size,
+                                            total_filtered_count,
+                                            is_full_index_loaded,
+                                        );
+                                        nav.push(Route::Browse {
+                                            q: q_for_key_nav.clone(),
+                                            page: nav_page,
+                                        });
+                                    }
+                                    _ => {}
+                                }
+                            },
                             button {
                                 r#type: "button",
                                 id: "explorer-page-prev",
@@ -985,9 +1169,16 @@ pub fn AppShell() -> Element {
                                 disabled: !explorer_has_prev,
                                 onclick: move |_| {
                                     if explorer_cur_page > 0 {
+                                        let target_page = explorer_cur_page - 1;
+                                        let nav_page = explorer_pagination_ctrl.write().navigate_explicit(
+                                            target_page,
+                                            explorer_page_size,
+                                            total_filtered_count,
+                                            is_full_index_loaded,
+                                        );
                                         nav.push(Route::Browse {
                                             q: q_for_prev_page.clone(),
-                                            page: explorer_cur_page - 1,
+                                            page: nav_page,
                                         });
                                     }
                                 },
@@ -998,6 +1189,8 @@ pub fn AppShell() -> Element {
                                 id: "explorer-page-info",
                                 "data-page-current": "{explorer_cur_page + 1}",
                                 "data-page-total": "{explorer_total_pages}",
+                                "data-page-size": "{explorer_page_size}",
+                                "data-anchor-index": "{explorer_anchor_idx}",
                                 "Page {explorer_cur_page + 1} / {explorer_total_pages}"
                             }
                             button {
@@ -1008,9 +1201,16 @@ pub fn AppShell() -> Element {
                                 disabled: !explorer_has_next,
                                 onclick: move |_| {
                                     if explorer_has_next {
+                                        let target_page = explorer_cur_page + 1;
+                                        let nav_page = explorer_pagination_ctrl.write().navigate_explicit(
+                                            target_page,
+                                            explorer_page_size,
+                                            total_filtered_count,
+                                            is_full_index_loaded,
+                                        );
                                         nav.push(Route::Browse {
                                             q: q_for_next_page.clone(),
-                                            page: explorer_cur_page + 1,
+                                            page: nav_page,
                                         });
                                     }
                                 },
@@ -1038,6 +1238,43 @@ pub fn AppShell() -> Element {
                         id: "card-list",
                         role: "listbox",
                         "aria-label": "Yu-Gi-Oh! Card List",
+                        "data-grid-cols": "{explorer_tiling.cols}",
+                        "data-grid-rows": "{explorer_tiling.rows}",
+                        "data-page-size": "{explorer_page_size}",
+                        "data-anchor-index": "{explorer_anchor_idx}",
+                        onkeydown: move |evt| {
+                            match evt.key() {
+                                Key::ArrowLeft if explorer_cur_page > 0 => {
+                                    evt.prevent_default();
+                                    let target_page = explorer_cur_page - 1;
+                                    let nav_page = explorer_pagination_ctrl.write().navigate_explicit(
+                                        target_page,
+                                        explorer_page_size,
+                                        total_filtered_count,
+                                        is_full_index_loaded,
+                                    );
+                                    nav.push(Route::Browse {
+                                        q: q_for_grid_key_nav.clone(),
+                                        page: nav_page,
+                                    });
+                                }
+                                Key::ArrowRight if explorer_has_next => {
+                                    evt.prevent_default();
+                                    let target_page = explorer_cur_page + 1;
+                                    let nav_page = explorer_pagination_ctrl.write().navigate_explicit(
+                                        target_page,
+                                        explorer_page_size,
+                                        total_filtered_count,
+                                        is_full_index_loaded,
+                                    );
+                                    nav.push(Route::Browse {
+                                        q: q_for_grid_key_nav.clone(),
+                                        page: nav_page,
+                                    });
+                                }
+                                _ => {}
+                            }
+                        },
                         if filtered_cards.is_empty() {
                             div { class: "card-list-empty",
                                 if q.trim().is_empty() {
@@ -1327,19 +1564,50 @@ fn WorkspaceRouteContent(
         }
     }
 
-    // Memoize card compilation, 14,139-card requirement resolution, and archetype membership
-    let compiled_state = use_memo(move || {
-        let current = (ctx.editor_card)();
-        let idx = (ctx.card_index)();
-        let doc = compile_card(&current, Some(&idx));
-        let steps: Vec<VisualStep> = doc.all_visual_steps().into_iter().cloned().collect();
-        let reqs = build_resolved_requirements(&current, &doc, &idx);
-        let arch_sections = build_resolved_archetype_sections(&current, &idx);
-        (doc, steps, reqs, arch_sections)
-    });
-
+    // Single-pass synchronous card compilation, requirement resolution, and archetype membership cache
+    let compiled_cache = use_hook(|| Rc::new(std::cell::RefCell::new(None::<CachedCompiledCard>)));
     let current_card = (ctx.editor_card)();
-    let (compiled_doc, visual_steps, resolved_requirements, archetype_sections) = compiled_state();
+    let (compiled_doc, visual_steps, resolved_requirements, archetype_sections) = {
+        let index_ptr = Rc::as_ptr(&idx_rc);
+        let index_len = idx_rc.cards().len();
+        let mut cache_borrow = compiled_cache.borrow_mut();
+        let hit = cache_borrow.as_ref().and_then(|c| {
+            if std::ptr::eq(c.index_ptr, index_ptr)
+                && c.index_len == index_len
+                && c.card == current_card
+            {
+                Some((
+                    c.doc.clone(),
+                    c.visual_steps.clone(),
+                    c.requirements.clone(),
+                    c.archetype_sections.clone(),
+                ))
+            } else {
+                None
+            }
+        });
+        if let Some(cached) = hit {
+            cached
+        } else {
+            let doc = compile_card(&current_card, Some(&idx_rc));
+            let steps: Vec<VisualStep> = doc.all_visual_steps().into_iter().cloned().collect();
+            let reqs: Rc<[crate::ResolvedRequirementSet]> =
+                Rc::from(build_resolved_requirements(&current_card, &doc, &idx_rc));
+            let arch_sections: Rc<
+                [crate::components::requirement_drawer::ResolvedArchetypeSection],
+            > = Rc::from(build_resolved_archetype_sections(&current_card, &idx_rc));
+            *cache_borrow = Some(CachedCompiledCard {
+                card: current_card.clone(),
+                index_ptr,
+                index_len,
+                doc: doc.clone(),
+                visual_steps: steps.clone(),
+                requirements: reqs.clone(),
+                archetype_sections: arch_sections.clone(),
+            });
+            (doc, steps, reqs, arch_sections)
+        }
+    };
 
     // Automated step-by-step playback loop
     let steps_for_playback = visual_steps.clone();
@@ -1369,24 +1637,23 @@ fn WorkspaceRouteContent(
 
     // When the user clicks an inline entity pill in PsctInspectorView, CardSvgView, Hero Lore, or DuelBoardView,
     // navigate to the Related Cards (`Matches`) tab via Dioxus Router so Back returns to the previous tab.
-    let mut current_nav_params = use_signal(|| (current_card.id, tab, q.clone()));
-    if *current_nav_params.peek() != (current_card.id, tab, q.clone()) {
-        current_nav_params.set((current_card.id, tab, q.clone()));
-    }
+    let current_nav_params =
+        use_hook(|| Rc::new(std::cell::RefCell::new((current_card.id, tab, q.clone()))));
+    *current_nav_params.borrow_mut() = (current_card.id, tab, q.clone());
+    let nav_params_for_effect = current_nav_params.clone();
     let active_query_sig = ctx.active_query;
     let mut last_tab_sig = ctx.last_synced_tab;
     use_effect(move || {
-        let (cur_card_id, cur_tab, cur_q) = current_nav_params();
-        if active_query_sig().is_some()
-            && cur_tab != WorkspaceTab::Matches
-            && last_tab_sig() == cur_tab
-        {
-            last_tab_sig.set(WorkspaceTab::Matches);
-            nav.push(Route::CardTab {
-                card_id: cur_card_id,
-                tab: WorkspaceTab::Matches,
-                q: cur_q,
-            });
+        if active_query_sig().is_some() {
+            let (cur_card_id, cur_tab, cur_q) = nav_params_for_effect.borrow().clone();
+            if cur_tab != WorkspaceTab::Matches && *last_tab_sig.peek() == cur_tab {
+                last_tab_sig.set(WorkspaceTab::Matches);
+                nav.push(Route::CardTab {
+                    card_id: cur_card_id,
+                    tab: WorkspaceTab::Matches,
+                    q: cur_q,
+                });
+            }
         }
     });
 
@@ -1592,6 +1859,7 @@ fn WorkspaceRouteContent(
                             active_query: ctx.active_query,
                             search_query: q.clone(),
                             is_visible: show_matches_pane && !overlay_is_open,
+                            drawer_cols: Some((ctx.drawer_cols)()),
                         }
                     }
 
@@ -1606,6 +1874,7 @@ fn WorkspaceRouteContent(
                             archetype_sections,
                             search_query: q.clone(),
                             is_visible: show_archetype_pane && !overlay_is_open,
+                            drawer_cols: Some((ctx.drawer_cols)()),
                         }
                     }
 
@@ -2018,6 +2287,198 @@ fn apply_sandbox_preset(
     editor_card.set(synthetic);
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ExplorerPaginationController {
+    pub pagination: TiledPaginationState,
+    pub last_observed_route_page: usize,
+    pub pending_replace_page: Option<usize>,
+    pub was_overlay_open: bool,
+    pub was_full_index_loaded: bool,
+}
+
+impl ExplorerPaginationController {
+    pub fn new(
+        overlay_is_open: bool,
+        requested_page: usize,
+        per_page: usize,
+        is_full_index_loaded: bool,
+    ) -> Self {
+        let initial_page = if overlay_is_open { requested_page } else { 0 };
+        Self {
+            pagination: TiledPaginationState::with_initial_page(initial_page, per_page),
+            last_observed_route_page: initial_page,
+            pending_replace_page: None,
+            was_overlay_open: overlay_is_open,
+            was_full_index_loaded: is_full_index_loaded,
+        }
+    }
+
+    pub fn reset(&mut self, explorer_page_size: usize) {
+        let page_size = explorer_page_size.clamp(1, MAX_PAGE_DOWNLOAD_CARDS);
+        self.pagination.per_page = page_size;
+        self.pagination.reset();
+        self.last_observed_route_page = 0;
+        self.pending_replace_page = None;
+    }
+
+    pub fn navigate_explicit(
+        &mut self,
+        target_page: usize,
+        explorer_page_size: usize,
+        total_filtered_count: usize,
+        is_full_index_loaded: bool,
+    ) -> usize {
+        let page_size = explorer_page_size.clamp(1, MAX_PAGE_DOWNLOAD_CARDS);
+        self.pagination.per_page = page_size;
+        self.pending_replace_page = None;
+        if is_full_index_loaded {
+            let clamped = self
+                .pagination
+                .navigate_to_page(target_page, total_filtered_count);
+            self.last_observed_route_page = clamped;
+            clamped
+        } else {
+            self.pagination.page = target_page;
+            self.pagination.anchor_idx = target_page.saturating_mul(page_size);
+            self.last_observed_route_page = target_page;
+            target_page
+        }
+    }
+
+    pub fn effective_page(
+        &self,
+        overlay_is_open: bool,
+        explorer_page_size: usize,
+        total_filtered_count: usize,
+    ) -> usize {
+        if !overlay_is_open {
+            return 0;
+        }
+        if !self.was_full_index_loaded {
+            return self.pagination.page;
+        }
+        compute_retiled_page(
+            self.pagination.anchor_idx,
+            explorer_page_size,
+            total_filtered_count,
+        )
+    }
+
+    pub fn sync(
+        &mut self,
+        overlay_is_open: bool,
+        requested_page: usize,
+        explorer_page_size: usize,
+        total_filtered_count: usize,
+        is_full_index_loaded: bool,
+        filter_or_query_changed: bool,
+    ) -> Option<usize> {
+        let page_size = explorer_page_size.clamp(1, MAX_PAGE_DOWNLOAD_CARDS);
+
+        if filter_or_query_changed {
+            self.reset(page_size);
+            self.was_overlay_open = overlay_is_open;
+            self.was_full_index_loaded = is_full_index_loaded;
+            return None;
+        }
+
+        if !overlay_is_open {
+            self.pagination.per_page = page_size;
+            self.last_observed_route_page = 0;
+            self.pending_replace_page = None;
+            self.was_overlay_open = false;
+            self.was_full_index_loaded = is_full_index_loaded;
+            return None;
+        }
+
+        let just_opened = !self.was_overlay_open;
+        let just_loaded_full_index = !self.was_full_index_loaded && is_full_index_loaded;
+        self.was_overlay_open = true;
+        self.was_full_index_loaded = is_full_index_loaded;
+
+        if self.pending_replace_page == Some(requested_page) {
+            self.last_observed_route_page = requested_page;
+            self.pending_replace_page = None;
+        }
+
+        let explicit_route_page_change =
+            self.pending_replace_page.is_none() && requested_page != self.last_observed_route_page;
+
+        if !is_full_index_loaded {
+            let target_page = if just_opened || explicit_route_page_change {
+                requested_page
+            } else {
+                self.pagination.page
+            };
+            self.last_observed_route_page = target_page;
+            self.pending_replace_page = None;
+            self.pagination = TiledPaginationState::with_initial_page(target_page, page_size);
+            return None;
+        }
+
+        let mut replace_route_page = None;
+
+        if just_opened || explicit_route_page_change {
+            self.pagination.per_page = page_size;
+            let clamped_page = self
+                .pagination
+                .navigate_to_page(requested_page, total_filtered_count);
+            self.last_observed_route_page = clamped_page;
+            if clamped_page != requested_page {
+                self.pending_replace_page = Some(clamped_page);
+                replace_route_page = Some(clamped_page);
+            } else {
+                self.pending_replace_page = None;
+            }
+        } else if just_loaded_full_index {
+            self.pagination.per_page = page_size;
+            let clamped_page = self
+                .pagination
+                .navigate_to_page(self.pagination.page, total_filtered_count);
+            self.last_observed_route_page = clamped_page;
+            if clamped_page != requested_page {
+                self.pending_replace_page = Some(clamped_page);
+                replace_route_page = Some(clamped_page);
+            } else {
+                self.pending_replace_page = None;
+            }
+        } else if self.pagination.per_page != page_size {
+            if total_filtered_count > 0 {
+                self.pagination.anchor_idx =
+                    self.pagination.anchor_idx.min(total_filtered_count - 1);
+            } else {
+                self.pagination.anchor_idx = 0;
+            }
+            let new_page = self.pagination.retile(page_size, total_filtered_count);
+            self.last_observed_route_page = new_page;
+            if new_page != requested_page {
+                self.pending_replace_page = Some(new_page);
+                replace_route_page = Some(new_page);
+            } else {
+                self.pending_replace_page = None;
+            }
+        } else {
+            let effective_page =
+                compute_retiled_page(self.pagination.anchor_idx, page_size, total_filtered_count);
+            if self.pagination.page != effective_page {
+                self.pagination.page = effective_page;
+            }
+            if total_filtered_count > 0 && self.pagination.anchor_idx >= total_filtered_count {
+                self.pagination.anchor_idx = self.pagination.page.saturating_mul(page_size);
+            }
+            if self.pagination.page != requested_page
+                && self.pending_replace_page != Some(self.pagination.page)
+            {
+                self.last_observed_route_page = self.pagination.page;
+                self.pending_replace_page = Some(self.pagination.page);
+                replace_route_page = Some(self.pagination.page);
+            }
+        }
+
+        replace_route_page
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2251,5 +2712,175 @@ mod tests {
             .map(|a| a.name.as_str())
             .collect();
         assert_eq!(archs, vec!["Elemental HERO", "HERO"]);
+    }
+
+    #[test]
+    fn explorer_pagination_cold_load_does_not_corrupt_page_or_anchor_before_full_index_loads() {
+        // Reproduce Defect 2(1): Cold-loading `/browse?q=&page=4` while `card_index` is still the
+        // 56-card `builtin_demo_index` (`is_full_index_loaded == false`), including initial DOM mount
+        // measurement of `#card-list`, followed by `cards-index.bin` loading (14,139 cards).
+        for &(pre_mount_per_page, mounted_per_page) in &[
+            (28usize, 24usize), // 1280x800 (7x4 fallback -> 6x4 mounted)
+            (20, 16),           // 940x800 (5x4 fallback -> 4x4 mounted)
+            (8, 6),             // 768x600 (4x2 fallback -> 3x2 mounted)
+            (6, 4),             // 600x550 (3x2 fallback -> 2x2 mounted)
+            (24, 24),           // Exact match pre-mount and post-mount
+        ] {
+            let requested_page = 4usize;
+            let demo_count = 56usize;
+            let full_count = 14139usize;
+
+            let mut ctrl =
+                ExplorerPaginationController::new(true, requested_page, pre_mount_per_page, false);
+
+            // Render 1: initial render on 56-card demo index before `#card-list` mount measurement
+            let replace1 = ctrl.sync(
+                true,
+                requested_page,
+                pre_mount_per_page,
+                demo_count,
+                false,
+                false,
+            );
+            assert_eq!(
+                replace1, None,
+                "Must not replace URL while on 56-card demo index"
+            );
+            assert_eq!(ctrl.pagination.page, requested_page);
+
+            // Render 2: `#card-list` mounts and reports `mounted_per_page` while still on 56-card demo index
+            let replace2 = ctrl.sync(
+                true,
+                requested_page,
+                mounted_per_page,
+                demo_count,
+                false,
+                false,
+            );
+            assert_eq!(
+                replace2, None,
+                "Initial mount measurement before full index load must not clamp to 56 cards or replace URL"
+            );
+            assert_eq!(ctrl.pagination.page, requested_page);
+            assert_eq!(ctrl.pagination.per_page, mounted_per_page);
+            assert_eq!(
+                ctrl.pagination.anchor_idx,
+                requested_page * mounted_per_page
+            );
+
+            // Render 3: `cards-index.bin` (14,139 cards) finishes loading (`is_full_index_loaded = true`)
+            let replace3 = ctrl.sync(
+                true,
+                requested_page,
+                mounted_per_page,
+                full_count,
+                true,
+                false,
+            );
+            assert_eq!(
+                replace3, None,
+                "Page 4 is valid in 14,139 cards; URL must remain ?page=4"
+            );
+            assert_eq!(ctrl.pagination.page, requested_page);
+            assert_eq!(ctrl.pagination.per_page, mounted_per_page);
+            assert_eq!(
+                ctrl.pagination.anchor_idx,
+                requested_page * mounted_per_page
+            );
+            assert_eq!(
+                ctrl.effective_page(true, mounted_per_page, full_count),
+                requested_page,
+                "effective_page, pagination.page, and URL page must be synchronized"
+            );
+        }
+
+        // Also verify out-of-bounds URL page (e.g. `?page=9999`) clamps and replaces URL ONLY after full index loads
+        let mut oob_ctrl = ExplorerPaginationController::new(true, 9999, 24, false);
+        assert_eq!(oob_ctrl.sync(true, 9999, 24, 56, false, false), None);
+        assert_eq!(oob_ctrl.pagination.page, 9999);
+
+        let expected_max_page = 14139usize.div_ceil(24) - 1; // 589
+        let replace_oob = oob_ctrl.sync(true, 9999, 24, 14139, true, false);
+        assert_eq!(replace_oob, Some(expected_max_page));
+        assert_eq!(oob_ctrl.pagination.page, expected_max_page);
+        assert_eq!(oob_ctrl.pagination.anchor_idx, expected_max_page * 24);
+        assert_eq!(oob_ctrl.effective_page(true, 24, 14139), expected_max_page);
+    }
+
+    #[test]
+    fn explorer_pagination_resizing_while_closed_then_opening_route_uses_current_page_size() {
+        // Reproduce Defect 2(2): Start at 1280x800 (`per_page = 24`) with modal closed,
+        // resize while modal is closed to 768x600 (`per_page = 6`) or 940x800 (`per_page = 16`),
+        // then navigate to `/browse?q=&page=2`.
+        let full_count = 14139usize;
+        let mut ctrl = ExplorerPaginationController::new(false, 0, 24, true);
+        assert_eq!(ctrl.sync(false, 0, 24, full_count, true, false), None);
+
+        // Case A: Resize occurs while closed, then route navigates to `/browse?q=&page=2`
+        assert_eq!(ctrl.sync(false, 0, 6, full_count, true, false), None);
+        let replace_open = ctrl.sync(true, 2, 6, full_count, true, false);
+        assert_eq!(
+            replace_open, None,
+            "Navigating to ?page=2 must not retile to a different page"
+        );
+        assert_eq!(ctrl.pagination.page, 2);
+        assert_eq!(ctrl.pagination.per_page, 6);
+        assert_eq!(ctrl.pagination.anchor_idx, 12);
+        assert_eq!(ctrl.effective_page(true, 6, full_count), 2);
+
+        // Case B: Close modal from page 2, resize occurs on the same frame as opening `/browse?q=&page=3`
+        assert_eq!(ctrl.sync(false, 0, 6, full_count, true, false), None);
+        let replace_open_simultaneous = ctrl.sync(true, 3, 16, full_count, true, false);
+        assert_eq!(replace_open_simultaneous, None);
+        assert_eq!(ctrl.pagination.page, 3);
+        assert_eq!(ctrl.pagination.per_page, 16);
+        assert_eq!(ctrl.pagination.anchor_idx, 48);
+        assert_eq!(ctrl.effective_page(true, 16, full_count), 3);
+
+        // Case C: Explicit route navigation while open with a simultaneous `per_page` change
+        let replace_nav = ctrl.sync(true, 4, 24, full_count, true, false);
+        assert_eq!(replace_nav, None);
+        assert_eq!(ctrl.pagination.page, 4);
+        assert_eq!(ctrl.pagination.per_page, 24);
+        assert_eq!(ctrl.pagination.anchor_idx, 96);
+        assert_eq!(ctrl.effective_page(true, 24, full_count), 4);
+    }
+
+    #[test]
+    fn explorer_pagination_retile_while_open_preserves_anchor_and_keeps_url_synchronized() {
+        let full_count = 14139usize;
+        let mut ctrl = ExplorerPaginationController::new(true, 4, 24, true);
+        let mut url_page = 4usize;
+        assert_eq!(ctrl.sync(true, url_page, 24, full_count, true, false), None);
+        assert_eq!(ctrl.pagination.anchor_idx, 96);
+
+        // Sweep across viewports while open: 1280x800 (24) -> 940x800 (16) -> 768x600 (6) -> 600x550 (4) -> 1280x800 (24)
+        for &next_per_page in &[16usize, 6, 4, 16, 24] {
+            if let Some(replaced) =
+                ctrl.sync(true, url_page, next_per_page, full_count, true, false)
+            {
+                url_page = replaced;
+            }
+            // Simulate subsequent render after `nav.replace` updates `requested_page` to `url_page`
+            assert_eq!(
+                ctrl.sync(true, url_page, next_per_page, full_count, true, false),
+                None
+            );
+            assert_eq!(
+                ctrl.pagination.anchor_idx, 96,
+                "Anchor index 96 must be preserved across all open resizes"
+            );
+            assert_eq!(ctrl.pagination.per_page, next_per_page);
+            assert_eq!(ctrl.pagination.page, 96 / next_per_page);
+            assert_eq!(url_page, ctrl.pagination.page);
+            assert_eq!(
+                ctrl.effective_page(true, next_per_page, full_count),
+                ctrl.pagination.page
+            );
+        }
+        assert_eq!(
+            url_page, 4,
+            "Returning to 1280x800 must restore exact page 4"
+        );
     }
 }

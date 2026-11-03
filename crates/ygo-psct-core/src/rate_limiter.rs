@@ -30,6 +30,25 @@ pub const DEFAULT_SIMILAR_CARDS_PAGE_SIZE: usize = 24;
 /// allowing up to 6 sections of 24 cards each (`1 Hero + 144 Drawer = 145 <= 256`).
 pub const MAX_DRAWER_TOTAL_CARDS: usize = 144;
 
+/// Minimum width in CSS pixels of a card tile in `.mdm-card-grid` and `.requirement-pills`
+/// (`grid-template-columns: repeat(auto-fill, minmax(156px, 1fr))`).
+pub const CARD_GRID_MIN_TILE_WIDTH_PX: f64 = 156.0;
+
+/// Grid gap in CSS pixels between card tiles (`0.9rem` at `16px` root font size = `14.4px`).
+pub const CARD_GRID_GAP_PX: f64 = 14.4;
+
+/// Vertical height in CSS pixels of a single card tile row (art + 2-line name + subtitle + borders).
+pub const CARD_GRID_ROW_HEIGHT_PX: f64 = 192.0;
+
+/// Default desktop inner width in CSS pixels for the Explorer modal grid (`#card-list`).
+pub const DEFAULT_EXPLORER_GRID_WIDTH_PX: f64 = 1246.0;
+
+/// Default desktop inner available height in CSS pixels for the Explorer modal grid (`#card-list`).
+pub const DEFAULT_VIEWPORT_HEIGHT_PX: f64 = 575.0;
+
+/// Default desktop inner width in CSS pixels for the right-stage drawer grids (`.requirement-pills`).
+pub const DEFAULT_DRAWER_GRID_WIDTH_PX: f64 = 874.0;
+
 /// Returns the `images.ygoprodeck.com` cropped artwork URL for a valid card Passcode.
 pub fn ygoprodeck_cropped_art_url(card_id: u32) -> Option<String> {
     if card_id == 0 || card_id == 99999999 {
@@ -427,6 +446,237 @@ pub fn paginate_items<T: Clone>(
     }
 }
 
+/// Screen-size-aware grid tiling parameters guaranteeing every full page completely fills
+/// all columns in every row (`per_page == cols * rows`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GridTiling {
+    /// Number of cards per horizontal row (`>= 1`).
+    pub cols: usize,
+    /// Number of rows per page (`>= 1`).
+    pub rows: usize,
+    /// Total cards per full page (`cols * rows`, always an exact multiple of `cols`).
+    pub per_page: usize,
+}
+
+impl GridTiling {
+    /// Constructs a `GridTiling` from `(cols, rows)`, clamping so that `cols >= 1`, `rows >= 1`,
+    /// `per_page == cols * rows`, and `per_page <= MAX_PAGE_DOWNLOAD_CARDS`.
+    pub fn new(cols: usize, rows: usize) -> Self {
+        let clamped_cols = cols.clamp(1, MAX_PAGE_DOWNLOAD_CARDS);
+        let max_rows = (MAX_PAGE_DOWNLOAD_CARDS / clamped_cols).max(1);
+        let clamped_rows = rows.clamp(1, max_rows);
+        Self {
+            cols: clamped_cols,
+            rows: clamped_rows,
+            per_page: clamped_cols * clamped_rows,
+        }
+    }
+}
+
+/// Computes how many cards fit in a single row (`cols >= 1`) for a CSS Grid with
+/// `grid-template-columns: repeat(auto-fill, minmax(min_tile_width_px, 1fr))` and `gap: gap_px`.
+pub fn compute_grid_columns(container_width_px: f64, min_tile_width_px: f64, gap_px: f64) -> usize {
+    if !container_width_px.is_finite() || container_width_px <= 0.0 {
+        return 1;
+    }
+    let min_w = if min_tile_width_px.is_finite() && min_tile_width_px > 0.0 {
+        min_tile_width_px
+    } else {
+        CARD_GRID_MIN_TILE_WIDTH_PX
+    };
+    let gap = if gap_px.is_finite() && gap_px >= 0.0 {
+        gap_px
+    } else {
+        CARD_GRID_GAP_PX
+    };
+    let cols = ((container_width_px + gap + 1e-6) / (min_w + gap)).floor() as usize;
+    cols.clamp(1, MAX_PAGE_DOWNLOAD_CARDS)
+}
+
+/// Computes how many card rows (`rows >= 1`) fit in `container_height_px` given `row_height_px` and `gap_px`.
+pub fn compute_grid_rows(container_height_px: f64, row_height_px: f64, gap_px: f64) -> usize {
+    if !container_height_px.is_finite() || container_height_px <= 0.0 {
+        return 1;
+    }
+    let row_h = if row_height_px.is_finite() && row_height_px > 0.0 {
+        row_height_px
+    } else {
+        CARD_GRID_ROW_HEIGHT_PX
+    };
+    let gap = if gap_px.is_finite() && gap_px >= 0.0 {
+        gap_px
+    } else {
+        CARD_GRID_GAP_PX
+    };
+    let rows = ((container_height_px + gap + 1e-6) / (row_h + gap)).floor() as usize;
+    rows.clamp(1, MAX_PAGE_DOWNLOAD_CARDS)
+}
+
+/// Computes `GridTiling` (`cols`, `rows`, `per_page = cols * rows`) for a container of
+/// `(container_width_px, container_height_px)` and tile metrics `(min_tile_width_px, row_height_px, gap_px)`.
+pub fn compute_grid_tiling(
+    container_width_px: f64,
+    container_height_px: f64,
+    min_tile_width_px: f64,
+    row_height_px: f64,
+    gap_px: f64,
+) -> GridTiling {
+    let cols = compute_grid_columns(container_width_px, min_tile_width_px, gap_px);
+    let rows = compute_grid_rows(container_height_px, row_height_px, gap_px);
+    GridTiling::new(cols, rows)
+}
+
+/// Computes the screen-size-aware `GridTiling` for the Card Database Explorer modal (`#card-list`)
+/// given the grid's inner width (`grid_width_px`) and inner available height (`grid_height_px`).
+/// Guarantees `cols >= 1`, `rows >= 1`, `per_page == cols * rows`, and when `rows > 1`,
+/// `rows * CARD_GRID_ROW_HEIGHT_PX + (rows - 1) * CARD_GRID_GAP_PX <= grid_height_px`.
+pub fn compute_explorer_grid_tiling(grid_width_px: f64, grid_height_px: f64) -> GridTiling {
+    let cols = compute_grid_columns(grid_width_px, CARD_GRID_MIN_TILE_WIDTH_PX, CARD_GRID_GAP_PX);
+    let effective_h = if !grid_height_px.is_finite() || grid_height_px <= 0.0 {
+        DEFAULT_VIEWPORT_HEIGHT_PX
+    } else {
+        grid_height_px
+    };
+    let rows = compute_grid_rows(effective_h, CARD_GRID_ROW_HEIGHT_PX, CARD_GRID_GAP_PX);
+    GridTiling::new(cols, rows)
+}
+
+/// Computes the screen-size-aware `GridTiling` for each section in the Related Cards or Archetype drawer
+/// given `cols` (cards per row), `active_sections`, and `max_total_budget`.
+/// Guarantees `cols >= 1`, `rows >= 1`, and `per_page == cols * rows`.
+pub fn compute_tiled_section_page_size(
+    cols: usize,
+    active_sections: usize,
+    max_total_budget: usize,
+) -> GridTiling {
+    let cols = cols.clamp(1, MAX_PAGE_DOWNLOAD_CARDS);
+    let sections = active_sections.max(1);
+    let budget = max_total_budget.clamp(cols, MAX_PAGE_DOWNLOAD_CARDS);
+    let per_sec_target = if sections <= 1 {
+        budget.min(DEFAULT_SIMILAR_CARDS_PAGE_SIZE.max(cols))
+    } else {
+        (budget / sections).clamp(cols, DEFAULT_SIMILAR_CARDS_PAGE_SIZE.max(cols))
+    };
+    let rows = (per_sec_target / cols).max(1);
+    GridTiling::new(cols, rows)
+}
+
+/// Computes the screen-size-aware `GridTiling` for a drawer section from its inner container width
+/// (`drawer_grid_width_px`), `active_sections`, and `max_total_budget`.
+pub fn compute_drawer_section_tiling(
+    drawer_grid_width_px: f64,
+    active_sections: usize,
+    max_total_budget: usize,
+) -> GridTiling {
+    let cols = compute_grid_columns(
+        drawer_grid_width_px,
+        CARD_GRID_MIN_TILE_WIDTH_PX,
+        CARD_GRID_GAP_PX,
+    );
+    compute_tiled_section_page_size(cols, active_sections, max_total_budget)
+}
+
+/// Computes the 0-based page index in a retiled grid (`new_per_page` cards per page)
+/// that contains the card at `anchor_idx` within a result set of `total_items`.
+///
+/// Guarantees:
+/// - If `total_items == 0`, returns `0`.
+/// - Otherwise, for `clamped_anchor = anchor_idx.min(total_items - 1)` and
+///   `per_page = new_per_page.clamp(1, MAX_PAGE_DOWNLOAD_CARDS)`, returns `new_page`
+///   such that `new_page * per_page <= clamped_anchor < (new_page + 1) * per_page`.
+pub fn compute_retiled_page(anchor_idx: usize, new_per_page: usize, total_items: usize) -> usize {
+    if total_items == 0 {
+        return 0;
+    }
+    let per_page = new_per_page.clamp(1, MAX_PAGE_DOWNLOAD_CARDS);
+    let clamped_anchor = anchor_idx.min(total_items.saturating_sub(1));
+    clamped_anchor / per_page
+}
+
+/// Given a current `(current_page, old_per_page)` and a new `new_per_page`, computes
+/// `(new_page, anchor_idx)` where `anchor_idx = current_page * old_per_page` (clamped if
+/// `total_items > 0`) and `new_page` is the page under `new_per_page` containing `anchor_idx`.
+pub fn retile_page_from_current(
+    current_page: usize,
+    old_per_page: usize,
+    new_per_page: usize,
+    total_items: usize,
+) -> (usize, usize) {
+    let old_size = old_per_page.clamp(1, MAX_PAGE_DOWNLOAD_CARDS);
+    let raw_anchor = current_page.saturating_mul(old_size);
+    let effective_anchor = if total_items == 0 {
+        0
+    } else {
+        raw_anchor.min(total_items - 1)
+    };
+    let new_page = compute_retiled_page(effective_anchor, new_per_page, total_items);
+    (new_page, effective_anchor)
+}
+
+/// Tracks pagination state and the user's anchor card index (`anchor_idx`) across dynamic
+/// screen-size retiling so resizing never loses the user's place in the card list,
+/// including across back-and-forth resizes (`wide -> narrow -> wide`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TiledPaginationState {
+    /// 0-based index of the anchor card in the current filtered result list.
+    /// Preserved across screen/grid resizes; updated on explicit page navigation or filter resets.
+    pub anchor_idx: usize,
+    /// Current 0-based page index under `per_page`.
+    pub page: usize,
+    /// Current dynamic page size (`cols * rows`).
+    pub per_page: usize,
+}
+
+impl TiledPaginationState {
+    pub fn new(per_page: usize) -> Self {
+        let per_page = per_page.clamp(1, MAX_PAGE_DOWNLOAD_CARDS);
+        Self {
+            anchor_idx: 0,
+            page: 0,
+            per_page,
+        }
+    }
+
+    pub fn with_initial_page(page: usize, per_page: usize) -> Self {
+        let per_page = per_page.clamp(1, MAX_PAGE_DOWNLOAD_CARDS);
+        Self {
+            anchor_idx: page.saturating_mul(per_page),
+            page,
+            per_page,
+        }
+    }
+
+    /// Resets pagination to the first page (`page = 0`, `anchor_idx = 0`), used when search query,
+    /// facet filter, or sort order changes.
+    pub fn reset(&mut self) {
+        self.anchor_idx = 0;
+        self.page = 0;
+    }
+
+    /// Explicitly navigates to `target_page` (e.g. via Prev/Next button or URL page change),
+    /// updating `anchor_idx` to the first item of the resulting page.
+    pub fn navigate_to_page(&mut self, target_page: usize, total_items: usize) -> usize {
+        let clamped_page = if total_items == 0 {
+            target_page
+        } else {
+            let total_pages = total_items.div_ceil(self.per_page);
+            target_page.min(total_pages.saturating_sub(1))
+        };
+        self.page = clamped_page;
+        self.anchor_idx = clamped_page.saturating_mul(self.per_page);
+        clamped_page
+    }
+
+    /// Retiles pagination to `new_per_page` without losing the user's `anchor_idx`, returning
+    /// the new 0-based page index that contains `anchor_idx`.
+    pub fn retile(&mut self, new_per_page: usize, total_items: usize) -> usize {
+        let per_page = new_per_page.clamp(1, MAX_PAGE_DOWNLOAD_CARDS);
+        self.per_page = per_page;
+        self.page = compute_retiled_page(self.anchor_idx, per_page, total_items);
+        self.page
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -584,5 +834,321 @@ mod tests {
         }
         assert_eq!(limiter.total_dispatched(), 15);
         assert_eq!(limiter.total_cache_hits(), 3 + 15);
+    }
+
+    #[test]
+    fn grid_tiling_invariants_hold_across_all_viewport_and_container_dimensions() {
+        // 1. Verify exact CSS Grid column math (`repeat(auto-fill, minmax(156px, 1fr))` with `gap: 14.4px`)
+        let min_w = CARD_GRID_MIN_TILE_WIDTH_PX;
+        let gap = CARD_GRID_GAP_PX;
+        for expected_cols in 1..=12usize {
+            let exact_min_width =
+                (expected_cols as f64) * min_w + ((expected_cols - 1) as f64) * gap;
+            assert_eq!(
+                compute_grid_columns(exact_min_width, min_w, gap),
+                expected_cols,
+                "Exact boundary width {exact_min_width}px must fit {expected_cols} columns"
+            );
+            if expected_cols > 1 {
+                assert_eq!(
+                    compute_grid_columns(exact_min_width - 0.5, min_w, gap),
+                    expected_cols - 1,
+                    "Just below boundary width ({:.1}px) must fit {} columns",
+                    exact_min_width - 0.5,
+                    expected_cols - 1
+                );
+            }
+        }
+
+        // 2. Degenerate / non-positive / non-finite dimensions safely clamp to >= 1
+        for bad_dim in [-500.0, 0.0, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            let cols = compute_grid_columns(bad_dim, min_w, gap);
+            let rows = compute_grid_rows(bad_dim, CARD_GRID_ROW_HEIGHT_PX, gap);
+            assert!((1..=MAX_PAGE_DOWNLOAD_CARDS).contains(&cols));
+            assert!((1..=MAX_PAGE_DOWNLOAD_CARDS).contains(&rows));
+            let tiling = compute_explorer_grid_tiling(bad_dim, bad_dim);
+            assert!(tiling.cols >= 1);
+            assert!(tiling.rows >= 1);
+            assert_eq!(tiling.per_page, tiling.cols * tiling.rows);
+            assert_eq!(tiling.per_page % tiling.cols, 0);
+        }
+
+        // 3. Sweep across mobile, tablet, laptop, desktop, and ultrawide container dimensions
+        let widths = [
+            120.0, 280.0, 326.4, 375.0, 480.0, 496.8, 667.2, 768.0, 837.6, 874.0, 1008.0, 1178.4,
+            1225.0, 1440.0, 1920.0, 2560.0, 3840.0,
+        ];
+        let heights = [
+            180.0, 360.0, 520.0, 667.0, 768.0, 800.0, 900.0, 1080.0, 1440.0,
+        ];
+        for &w in &widths {
+            for &h in &heights {
+                let generic = compute_grid_tiling(
+                    w,
+                    h,
+                    CARD_GRID_MIN_TILE_WIDTH_PX,
+                    CARD_GRID_ROW_HEIGHT_PX,
+                    CARD_GRID_GAP_PX,
+                );
+                assert!(generic.cols >= 1);
+                assert!(generic.rows >= 1);
+                assert_eq!(generic.per_page, generic.cols * generic.rows);
+                assert_eq!(generic.per_page % generic.cols, 0);
+                assert!(generic.per_page <= MAX_PAGE_DOWNLOAD_CARDS);
+
+                let explorer = compute_explorer_grid_tiling(w, h);
+                assert!(explorer.cols >= 1);
+                assert!(explorer.rows >= 1);
+                assert_eq!(explorer.per_page, explorer.cols * explorer.rows);
+                assert_eq!(explorer.per_page % explorer.cols, 0);
+                assert!(explorer.per_page <= MAX_PAGE_DOWNLOAD_CARDS);
+                if explorer.rows > 1 {
+                    let required_h = (explorer.rows as f64) * CARD_GRID_ROW_HEIGHT_PX
+                        + ((explorer.rows - 1) as f64) * CARD_GRID_GAP_PX;
+                    assert!(
+                        required_h <= h + 1e-6,
+                        "Explorer grid with {} rows requires {:.1}px but container height is {:.1}px",
+                        explorer.rows,
+                        required_h,
+                        h
+                    );
+                }
+            }
+
+            // Drawer section tiling across 1..=20 sections must always be an exact multiple of `cols`
+            for sections in 1..=20 {
+                let drawer = compute_drawer_section_tiling(w, sections, MAX_DRAWER_TOTAL_CARDS);
+                assert!(drawer.cols >= 1);
+                assert!(drawer.rows >= 1);
+                assert_eq!(drawer.per_page, drawer.cols * drawer.rows);
+                assert_eq!(drawer.per_page % drawer.cols, 0);
+                assert!(drawer.per_page <= MAX_PAGE_DOWNLOAD_CARDS);
+            }
+        }
+    }
+
+    #[test]
+    fn retiling_preserves_anchor_place_and_survives_back_and_forth_resizes() {
+        let total_items = 500usize;
+        let cards: Vec<u32> = (1..=total_items as u32).collect();
+
+        // 1. Invariant: for any anchor_idx and new_per_page, new_page * new_per_page <= anchor_idx < (new_page + 1) * new_per_page
+        for anchor_idx in [0usize, 1, 5, 19, 20, 27, 28, 35, 56, 99, 143, 255, 499] {
+            for cols in 1..=8usize {
+                for rows in 1..=6usize {
+                    let new_per_page = cols * rows;
+                    let new_page = compute_retiled_page(anchor_idx, new_per_page, total_items);
+                    let page_start = new_page * new_per_page;
+                    let page_end = (new_page + 1) * new_per_page;
+                    assert!(
+                        page_start <= anchor_idx && anchor_idx < page_end,
+                        "Anchor {anchor_idx} must fall within page {new_page} [{page_start}..{page_end}) for per_page={new_per_page}"
+                    );
+                    let slice = paginate_items(&cards, new_page, new_per_page);
+                    let anchor_card_id = cards[anchor_idx];
+                    assert!(
+                        slice.items.contains(&anchor_card_id),
+                        "Paginated slice on retiled page {new_page} must contain the anchor card #{anchor_card_id}"
+                    );
+                }
+            }
+        }
+
+        // 2. Back-and-forth resize sequence (wide -> medium -> narrow -> mobile -> wide)
+        // Start on a wide 7x4=28 grid, navigate to page 2 (0-based, anchor_idx = 56, card #57)
+        let mut state = TiledPaginationState::new(28);
+        assert_eq!(state.navigate_to_page(2, total_items), 2);
+        assert_eq!(state.anchor_idx, 56);
+
+        // Resize to 5x4=20 -> lands on page 2 (indices 40..60, containing 56), anchor_idx stays 56
+        assert_eq!(state.retile(20, total_items), 2);
+        assert_eq!(state.anchor_idx, 56);
+        assert!(state.page * state.per_page <= 56 && 56 < (state.page + 1) * state.per_page);
+
+        // Resize to 4x3=12 -> lands on page 4 (indices 48..60, containing 56), anchor_idx stays 56
+        assert_eq!(state.retile(12, total_items), 4);
+        assert_eq!(state.anchor_idx, 56);
+        assert!(state.page * state.per_page <= 56 && 56 < (state.page + 1) * state.per_page);
+
+        // Resize to 2x3=6 (mobile) -> lands on page 9 (indices 54..60, containing 56), anchor_idx stays 56
+        assert_eq!(state.retile(6, total_items), 9);
+        assert_eq!(state.anchor_idx, 56);
+        assert!(state.page * state.per_page <= 56 && 56 < (state.page + 1) * state.per_page);
+
+        // Resize back to wide 7x4=28 -> returns to exact original page 2 (indices 56..84)!
+        assert_eq!(state.retile(28, total_items), 2);
+        assert_eq!(state.anchor_idx, 56);
+
+        // Explicit navigation on narrow 4x3=12 updates anchor_idx to the new page start
+        assert_eq!(state.retile(12, total_items), 4);
+        assert_eq!(state.navigate_to_page(5, total_items), 5);
+        assert_eq!(state.anchor_idx, 60);
+        assert_eq!(state.retile(28, total_items), 2); // 60 / 28 == 2 (indices 56..84)
+
+        // Filter/search reset intentionally resets both page and anchor_idx to 0
+        state.reset();
+        assert_eq!(state.page, 0);
+        assert_eq!(state.anchor_idx, 0);
+
+        // 3. Out-of-bounds and empty result set boundary conditions
+        assert_eq!(compute_retiled_page(100, 20, 0), 0);
+        assert_eq!(compute_retiled_page(999, 20, 45), 2); // clamped to 44 -> page 2 (40..45)
+        let (clamped_page, clamped_anchor) = retile_page_from_current(10, 28, 12, 50);
+        assert_eq!(clamped_anchor, 49);
+        assert_eq!(clamped_page, 4); // 49 / 12 == 4 (indices 48..50)
+    }
+
+    #[test]
+    fn dynamic_per_page_pagination_fills_all_non_final_pages_and_bounds_final_page() {
+        let cards: Vec<u32> = (1..=95).collect();
+        for cols in 1..=7usize {
+            for rows in 1..=5usize {
+                let tiling = GridTiling::new(cols, rows);
+                let per_page = tiling.per_page;
+                let total_pages = cards.len().div_ceil(per_page);
+
+                for page in 0..total_pages {
+                    let slice = paginate_items(&cards, page, per_page);
+                    assert_eq!(slice.page, page);
+                    assert_eq!(slice.page_size, per_page);
+                    assert_eq!(slice.total_pages, total_pages);
+                    assert_eq!(slice.has_prev, page > 0);
+                    assert_eq!(slice.has_next, page + 1 < total_pages);
+
+                    if page + 1 < total_pages {
+                        // Every non-final page MUST have exactly `per_page` cards (`cols * rows`),
+                        // so every row has `cols` cards with zero partially-filled last row!
+                        assert_eq!(slice.items.len(), per_page);
+                        assert_eq!(slice.items.len() % tiling.cols, 0);
+                    } else {
+                        // Final page has the remaining 1..=per_page items
+                        let expected_rem = cards.len() - page * per_page;
+                        assert_eq!(slice.items.len(), expected_rem);
+                        assert!(!slice.items.is_empty() && slice.items.len() <= per_page);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn unmounted_explorer_width_fallback_matches_mounted_dom_column_counts_across_viewports() {
+        // Verifies that the pre-mount / hidden `#card-list` fallback formula in `measureGridLayoutMetrics()`
+        // (`dialogOuterW - 2.0 - 32.0` and `vh - chromeH`)
+        // resolves to the exact same `cols` and `GridTiling` as the mounted `#card-list` DOM element,
+        // and that `rows` card tiles plus gaps always fit inside `fallback_explorer_h`.
+        let cases = [
+            (1920.0, 1080.0, 7usize, 4usize),
+            (1440.0, 900.0, 7, 3),
+            (1280.0, 800.0, 7, 2),
+            (940.0, 800.0, 5, 2),
+            (768.0, 600.0, 4, 2),
+            (600.0, 550.0, 3, 1),
+            (375.0, 667.0, 1, 1),
+        ];
+
+        for &(vw, vh, expected_cols, expected_rows) in &cases {
+            for &scrollbar_w in &[0.0f64, 15.0f64] {
+                let client_w = vw - scrollbar_w;
+                let dialog_outer_w = 1280.0f64.min(vw * 0.96).min((client_w - 48.0).max(200.0));
+                let fallback_explorer_w =
+                    (dialog_outer_w - 2.0 - 32.0).max(CARD_GRID_MIN_TILE_WIDTH_PX);
+                let chrome_h: f64 = if vh <= 720.0 || vw <= 768.0 {
+                    if vw >= 720.0 {
+                        162.0
+                    } else if vw >= 480.0 {
+                        190.0
+                    } else {
+                        278.0
+                    }
+                } else {
+                    225.0
+                };
+                let fallback_explorer_h = (vh - chrome_h).max(CARD_GRID_ROW_HEIGHT_PX);
+                let tiling = compute_explorer_grid_tiling(fallback_explorer_w, fallback_explorer_h);
+                assert_eq!(
+                    tiling.cols, expected_cols,
+                    "Viewport {vw}x{vh} (scrollbar {scrollbar_w}px, fallback width {fallback_explorer_w:.1}px) must resolve to {expected_cols} cols"
+                );
+                assert_eq!(
+                    tiling.rows, expected_rows,
+                    "Viewport {vw}x{vh} (fallback height {fallback_explorer_h:.1}px) must resolve to {expected_rows} rows"
+                );
+                assert_eq!(tiling.per_page, expected_cols * expected_rows);
+                let required_h = (tiling.rows as f64) * CARD_GRID_ROW_HEIGHT_PX
+                    + ((tiling.rows - 1) as f64) * CARD_GRID_GAP_PX;
+                assert!(
+                    required_h <= fallback_explorer_h + 1e-6,
+                    "Viewport {vw}x{vh}: {expected_rows} rows require {required_h:.1}px > available {fallback_explorer_h:.1}px"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn auto_height_dialog_budget_fits_viewport_across_collapsed_and_expanded_filter_states() {
+        // Verifies that computing `available_grid_h = max_dialog_h - non_grid_chrome_h`
+        // guarantees the auto-height `.search-overlay-dialog` (`non_grid_chrome_h + grid_h`)
+        // never exceeds `max_dialog_h` (`<= vh`) whether filters are collapsed or expanded,
+        // and that expanding/collapsing filters preserves `anchor_idx` without losing place.
+        let actual_tile_h = 190.15625f64;
+        let viewports: [(f64, f64, f64, f64, usize, usize); 7] = [
+            // (vw, vh, collapsed_non_grid_chrome, expanded_non_grid_chrome, expected_collapsed_rows, expected_expanded_rows)
+            (1920.0, 1080.0, 130.6, 185.4, 4usize, 3usize),
+            (1440.0, 900.0, 130.6, 185.4, 3, 3),
+            (1280.0, 800.0, 130.6, 185.4, 2, 2),
+            (940.0, 800.0, 130.6, 185.4, 2, 2),
+            (768.0, 600.0, 139.8, 201.1, 2, 1),
+            (600.0, 550.0, 174.1, 246.0, 1, 1),
+            (375.0, 667.0, 254.1, 431.7, 1, 1),
+        ];
+
+        for &(vw, vh, collapsed_chrome, expanded_chrome, exp_collapsed_rows, exp_expanded_rows) in
+            &viewports
+        {
+            let is_compact = vh <= 720.0 || vw <= 768.0;
+            let overlay_top_pad = if is_compact { 12.0 } else { 70.4 };
+            let max_dialog_h = vh - if is_compact { 24.0 } else { 94.4 };
+            let dialog_outer_w = 1280.0f64.min(vw * 0.96).min((vw - 48.0).max(200.0));
+            let explorer_w = (dialog_outer_w - 34.0).max(CARD_GRID_MIN_TILE_WIDTH_PX);
+
+            let avail_collapsed_h = (max_dialog_h - collapsed_chrome).max(CARD_GRID_ROW_HEIGHT_PX);
+            let collapsed_tiling = compute_explorer_grid_tiling(explorer_w, avail_collapsed_h);
+            assert_eq!(collapsed_tiling.rows, exp_collapsed_rows);
+
+            let rendered_collapsed_grid_h = (collapsed_tiling.rows as f64) * actual_tile_h
+                + ((collapsed_tiling.rows - 1) as f64) * CARD_GRID_GAP_PX;
+            let rendered_collapsed_dialog_h = collapsed_chrome + rendered_collapsed_grid_h;
+            assert!(
+                rendered_collapsed_dialog_h <= max_dialog_h + 1e-6,
+                "Viewport {vw}x{vh} collapsed dialog height {rendered_collapsed_dialog_h:.1}px must fit within maxDialogHeight {max_dialog_h:.1}px"
+            );
+            assert!(overlay_top_pad + rendered_collapsed_dialog_h <= vh + 1e-6);
+
+            let avail_expanded_h = (max_dialog_h - expanded_chrome).max(CARD_GRID_ROW_HEIGHT_PX);
+            let expanded_tiling = compute_explorer_grid_tiling(explorer_w, avail_expanded_h);
+            assert_eq!(expanded_tiling.rows, exp_expanded_rows);
+
+            let rendered_expanded_grid_h = (expanded_tiling.rows as f64) * actual_tile_h
+                + ((expanded_tiling.rows - 1) as f64) * CARD_GRID_GAP_PX;
+            let rendered_expanded_dialog_h = expanded_chrome + rendered_expanded_grid_h;
+            assert!(
+                rendered_expanded_dialog_h <= max_dialog_h + 1e-6,
+                "Viewport {vw}x{vh} expanded dialog height {rendered_expanded_dialog_h:.1}px must fit within maxDialogHeight {max_dialog_h:.1}px"
+            );
+            assert!(overlay_top_pad + rendered_expanded_dialog_h <= vh + 1e-6);
+
+            // Verify toggling filters open -> closed preserves anchor_idx
+            let total_items = 14139usize;
+            let mut pag = TiledPaginationState::new(collapsed_tiling.per_page);
+            pag.navigate_to_page(3, total_items);
+            let anchor = pag.anchor_idx;
+            pag.retile(expanded_tiling.per_page, total_items);
+            assert_eq!(pag.anchor_idx, anchor);
+            assert!(pag.page * pag.per_page <= anchor && anchor < (pag.page + 1) * pag.per_page);
+            pag.retile(collapsed_tiling.per_page, total_items);
+            assert_eq!(pag.anchor_idx, anchor);
+            assert_eq!(pag.page, 3);
+        }
     }
 }

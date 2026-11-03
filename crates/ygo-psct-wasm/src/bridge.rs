@@ -40,7 +40,66 @@ extern "C" {
 
     #[wasm_bindgen(js_namespace = ["window", "__YGO_STORAGE__"], js_name = clearHoverTargetTracking, catch)]
     fn clear_hover_target_tracking_js() -> Result<(), JsValue>;
+
+    #[wasm_bindgen(js_namespace = ["window", "__YGO_STORAGE__"], js_name = measureGridLayoutMetrics, catch)]
+    fn measure_grid_layout_metrics_js() -> Result<JsValue, JsValue>;
+
+    #[wasm_bindgen(js_namespace = ["window", "__YGO_STORAGE__"], js_name = registerGridResizeCallback, catch)]
+    fn register_grid_resize_callback_js(on_resize: &Function) -> Result<(), JsValue>;
 }
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct GridLayoutMetrics {
+    pub explorer_grid_width: f64,
+    pub explorer_avail_height: f64,
+    pub drawer_grid_width: f64,
+}
+
+impl Default for GridLayoutMetrics {
+    fn default() -> Self {
+        Self {
+            explorer_grid_width: ygo_psct_core::rate_limiter::DEFAULT_EXPLORER_GRID_WIDTH_PX,
+            explorer_avail_height: ygo_psct_core::rate_limiter::DEFAULT_VIEWPORT_HEIGHT_PX,
+            drawer_grid_width: ygo_psct_core::rate_limiter::DEFAULT_DRAWER_GRID_WIDTH_PX,
+        }
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+pub fn measure_grid_layout_from_dom() -> GridLayoutMetrics {
+    let Ok(val) = measure_grid_layout_metrics_js() else {
+        return GridLayoutMetrics::default();
+    };
+    if val.is_null() || val.is_undefined() {
+        return GridLayoutMetrics::default();
+    }
+    let Ok(arr) = val.dyn_into::<Float64Array>() else {
+        return GridLayoutMetrics::default();
+    };
+    if arr.length() < 3 {
+        return GridLayoutMetrics::default();
+    }
+    let mut buf = [0.0f64; 3];
+    arr.copy_to(&mut buf);
+    GridLayoutMetrics {
+        explorer_grid_width: buf[0],
+        explorer_avail_height: buf[1],
+        drawer_grid_width: buf[2],
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub fn measure_grid_layout_from_dom() -> GridLayoutMetrics {
+    GridLayoutMetrics::default()
+}
+
+#[cfg(target_arch = "wasm32")]
+pub fn register_grid_resize_callback(on_resize: &Function) {
+    let _ = register_grid_resize_callback_js(on_resize);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub fn register_grid_resize_callback(_on_resize: &Function) {}
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct HoverPlacement {
@@ -53,12 +112,25 @@ pub struct HoverPlacement {
 }
 
 #[cfg(target_arch = "wasm32")]
+thread_local! {
+    static CACHED_ARTWORK_URLS: std::cell::RefCell<std::collections::HashMap<String, String>> =
+        std::cell::RefCell::new(std::collections::HashMap::new());
+}
+
+#[cfg(target_arch = "wasm32")]
 pub fn resolve_cached_artwork_url(url: &str) -> Option<String> {
     if url.is_empty() {
         return None;
     }
+    if let Some(hit) = CACHED_ARTWORK_URLS.with(|cache| cache.borrow().get(url).cloned()) {
+        return Some(hit);
+    }
     let val = get_cached_artwork_url_js(url).ok()?;
-    val.as_string()
+    let resolved = val.as_string()?;
+    CACHED_ARTWORK_URLS.with(|cache| {
+        cache.borrow_mut().insert(url.to_string(), resolved.clone());
+    });
+    Some(resolved)
 }
 
 #[cfg(not(target_arch = "wasm32"))]

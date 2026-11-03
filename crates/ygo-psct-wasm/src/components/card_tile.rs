@@ -1,3 +1,4 @@
+use crate::bridge::resolve_cached_artwork_url;
 use crate::components::card_hover_preview::{
     clear_hover_card_signal, show_hover_card_signal, HoveredCardState,
 };
@@ -40,6 +41,19 @@ pub fn CardTileView(
     };
     let data_art_url = thumb_url.as_deref().unwrap_or("");
     let placeholder_url = resolve_card_placeholder_url(cid, card.card_type_bits);
+    let cached_art_url = if data_art_url.is_empty() {
+        None
+    } else {
+        resolve_cached_artwork_url(data_art_url)
+    };
+    let initial_src: &str = cached_art_url.as_deref().unwrap_or(&placeholder_url);
+    let (initial_art_state, loaded_art_url, loaded_card_id) = if cached_art_url.is_some() {
+        ("loaded", data_art_url, format!("{cid}"))
+    } else if data_art_url.is_empty() {
+        ("placeholder", "", String::new())
+    } else {
+        ("loading", "", String::new())
+    };
 
     let (
         btn_cls,
@@ -98,6 +112,7 @@ pub fn CardTileView(
             div {
                 class: "{art_wrap_cls}",
                 "data-card-id": "{cid}",
+                "data-artwork-state": "{initial_art_state}",
                 onmouseenter: move |evt| {
                     if let Some(sig) = hovered_card {
                         let coords = evt.client_coordinates();
@@ -106,10 +121,13 @@ pub fn CardTileView(
                 },
                 img {
                     class: "{thumb_cls}",
-                    src: "{placeholder_url}",
+                    src: "{initial_src}",
                     "data-artwork-url": "{data_art_url}",
                     "data-fallback-src": "{placeholder_url}",
                     "data-card-id": "{cid}",
+                    "data-artwork-state": "{initial_art_state}",
+                    "data-loaded-artwork-url": "{loaded_art_url}",
+                    "data-loaded-card-id": "{loaded_card_id}",
                     alt: "{card.name}",
                     decoding: "async",
                     width: "{thumb_size}",

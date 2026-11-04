@@ -684,7 +684,11 @@ fn ArchetypeComboboxView(
                                                 "data-archetype-option": "{opt_name}",
                                                 "data-archetype-count": "{opt_count}",
                                                 onmousedown: move |evt| evt.prevent_default(),
-                                                onmouseenter: move |_| highlighted_idx.set(opt_idx),
+                                                onmouseenter: move |_| {
+                                                    if !crate::bridge::is_coarse_touch_environment() {
+                                                        highlighted_idx.set(opt_idx);
+                                                    }
+                                                },
                                                 onclick: move |evt| {
                                                     evt.stop_propagation();
                                                     let mut next = filter_for_opt.clone();

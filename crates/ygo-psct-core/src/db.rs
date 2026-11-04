@@ -14,6 +14,7 @@ use crate::types::{
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
+use std::sync::OnceLock;
 
 /// Magic 4-byte header for `/data/popularity.bin` sidecar files.
 pub const POPULARITY_SIDECAR_MAGIC: &[u8; 4] = b"YPOP";
@@ -228,7 +229,7 @@ pub struct CardIndex {
     archetype_setcodes_by_name: HashMap<String, Vec<u16>>,
     /// `mentioned_card_id` -> set of `source_card_id`s whose parsed AST contains `EntitySpan::Card { id: mentioned_card_id }`.
     mentions_index: HashMap<u32, HashSet<u32>>,
-    fuzzy_entries: Vec<SearchEntry>,
+    fuzzy_entries: OnceLock<Vec<SearchEntry>>,
     /// Precomputed 1-based alphabetical name rank per card index (`1..=N`) for O(1) tie-breaking.
     name_ranks: Vec<u32>,
     /// Precomputed PSCT support centrality per card index (`incoming_mentions * 100 + outgoing_mentions`).
@@ -279,7 +280,7 @@ impl CardIndex {
             archetype_by_name,
             archetype_setcodes_by_name,
             mentions_index: HashMap::new(),
-            fuzzy_entries: Vec::new(),
+            fuzzy_entries: OnceLock::new(),
             name_ranks: Vec::new(),
             centrality_scores: Vec::new(),
             pop_ranks: Vec::new(),
@@ -304,7 +305,6 @@ impl CardIndex {
             index.archetype_registry =
                 ArchetypeRegistry::build_minimal(&index.cards, &index.archetypes);
         }
-        index.build_fuzzy_entries();
         index.build_centrality_and_popularity();
         index
     }
@@ -388,7 +388,7 @@ impl CardIndex {
             archetype_by_name,
             archetype_setcodes_by_name,
             mentions_index,
-            fuzzy_entries: Vec::new(),
+            fuzzy_entries: OnceLock::new(),
             name_ranks: Vec::new(),
             centrality_scores: Vec::new(),
             pop_ranks: Vec::new(),
@@ -436,7 +436,6 @@ impl CardIndex {
                 ArchetypeRegistry::build_minimal(&idx.cards, &idx.archetypes)
             };
         }
-        idx.build_fuzzy_entries();
         idx.build_centrality_and_popularity();
         idx
     }
@@ -597,19 +596,33 @@ impl CardIndex {
         self.mentions_index = mentions_map;
     }
 
-    fn build_fuzzy_entries(&mut self) {
-        self.fuzzy_entries = self
-            .cards
-            .iter()
-            .map(|card| {
-                let mentions_count = self
-                    .mentions_index
-                    .get(&card.id)
-                    .map(|s| s.len())
-                    .unwrap_or(0);
-                SearchEntry::new(&card.name, mentions_count)
-            })
-            .collect();
+    #[inline]
+    fn fuzzy_entries(&self) -> &[SearchEntry] {
+        self.fuzzy_entries.get_or_init(|| {
+            self.cards
+                .iter()
+                .map(|card| {
+                    let mentions_count = self
+                        .mentions_index
+                        .get(&card.id)
+                        .map(|s| s.len())
+                        .unwrap_or(0);
+                    SearchEntry::new(&card.name, mentions_count)
+                })
+                .collect()
+        })
+    }
+
+    /// Returns `true` if the lazy fuzzy search entry table has been initialized.
+    #[inline]
+    pub fn is_fuzzy_entries_initialized(&self) -> bool {
+        self.fuzzy_entries.get().is_some()
+    }
+
+    /// Pre-warms the fuzzy search entry table if not already initialized.
+    #[inline]
+    pub fn warm_fuzzy_entries(&self) {
+        let _ = self.fuzzy_entries();
     }
 
     fn build_centrality_and_popularity(&mut self) {
@@ -767,7 +780,7 @@ impl CardIndex {
         query: &PreparedQuery,
     ) -> Option<i32> {
         if let Some(&idx) = self.by_id.get(&card_id) {
-            self.fuzzy_entries[idx].score(query)
+            self.fuzzy_entries()[idx].score(query)
         } else {
             score_name(fallback_name, query)
         }
@@ -866,16 +879,19 @@ impl CardIndex {
         }
 
         let prepared = PreparedQuery::new(query);
+        let fuzzy_entries = self.fuzzy_entries();
         let mut scored: Vec<(i32, usize)> = Vec::new();
-        for (idx, (card, entry)) in self.cards.iter().zip(self.fuzzy_entries.iter()).enumerate() {
+        for (idx, entry) in fuzzy_entries.iter().enumerate() {
+            let Some(s) = entry.score(&prepared) else {
+                continue;
+            };
+            let card = &self.cards[idx];
             if card.card_type.contains(CardType::TOKEN)
                 || !filter.matches_card_with_prepared_archetype(card, &prepared_arch)
             {
                 continue;
             }
-            if let Some(s) = entry.score(&prepared) {
-                scored.push((s, idx));
-            }
+            scored.push((s, idx));
         }
 
         let total = scored.len();
@@ -947,14 +963,17 @@ impl CardIndex {
         }
 
         let prepared = PreparedQuery::new(query);
+        let fuzzy_entries = self.fuzzy_entries();
         let mut scored: Vec<(i32, usize)> = Vec::new();
-        for (idx, (card, entry)) in self.cards.iter().zip(self.fuzzy_entries.iter()).enumerate() {
+        for (idx, entry) in fuzzy_entries.iter().enumerate() {
+            let Some(s) = entry.score(&prepared) else {
+                continue;
+            };
+            let card = &self.cards[idx];
             if card.card_type.contains(CardType::TOKEN) || !filter(card) {
                 continue;
             }
-            if let Some(s) = entry.score(&prepared) {
-                scored.push((s, idx));
-            }
+            scored.push((s, idx));
         }
 
         let total = scored.len();
@@ -1047,34 +1066,47 @@ impl CardIndex {
     }
 
     pub fn lookup_card_id_by_name(&self, name: &str) -> Option<u32> {
-        let lower = name.to_ascii_lowercase();
-        if let Some(&id) = self.name_to_id.get(&lower) {
-            return Some(id);
-        }
-        // Also check quoted official card names (e.g., `"A Case for K9"`, `"Infernoble Arms - Almace"`)
-        let quoted_lower = format!("\"{lower}\"");
-        if let Some(&id) = self.name_to_id.get(&quoted_lower) {
-            return Some(id);
-        }
-        match lower.as_str() {
-            "adventurer token" => return Some(3285552),
-            "engine token" => return Some(21593978),
-            _ => {}
-        }
-        let alias_target = match lower.as_str() {
-            "frog the jam" => Some("slime toad"),
-            "null and void" => Some("muko"),
-            "dark trap hole" => Some("darkfall"),
-            "legendary dragon timaeus" => Some("the eye of timaeus"),
-            "legendary dragon critias" => Some("the fang of critias"),
-            "legendary dragon hermos" => Some("the claw of hermos"),
-            "i" => Some("spirit message \"i\""),
-            "n" => Some("spirit message \"n\""),
-            "a" => Some("spirit message \"a\""),
-            "l" => Some("spirit message \"l\""),
-            _ => None,
-        };
-        alias_target.and_then(|target| self.name_to_id.get(target).copied())
+        with_ascii_lowercase(name, |lower| {
+            if let Some(&id) = self.name_to_id.get(lower) {
+                return Some(id);
+            }
+            // Also check quoted official card names (e.g., `"A Case for K9"`, `"Infernoble Arms - Almace"`)
+            let mut qbuf = [0u8; 98];
+            if lower.len() + 2 <= qbuf.len() {
+                qbuf[0] = b'"';
+                qbuf[1..1 + lower.len()].copy_from_slice(lower.as_bytes());
+                qbuf[1 + lower.len()] = b'"';
+                if let Ok(quoted_str) = std::str::from_utf8(&qbuf[..lower.len() + 2]) {
+                    if let Some(&id) = self.name_to_id.get(quoted_str) {
+                        return Some(id);
+                    }
+                }
+            } else {
+                let quoted_lower = format!("\"{lower}\"");
+                if let Some(&id) = self.name_to_id.get(&quoted_lower) {
+                    return Some(id);
+                }
+            }
+            match lower {
+                "adventurer token" => return Some(3285552),
+                "engine token" => return Some(21593978),
+                _ => {}
+            }
+            let alias_target = match lower {
+                "frog the jam" => Some("slime toad"),
+                "null and void" => Some("muko"),
+                "dark trap hole" => Some("darkfall"),
+                "legendary dragon timaeus" => Some("the eye of timaeus"),
+                "legendary dragon critias" => Some("the fang of critias"),
+                "legendary dragon hermos" => Some("the claw of hermos"),
+                "i" => Some("spirit message \"i\""),
+                "n" => Some("spirit message \"n\""),
+                "a" => Some("spirit message \"a\""),
+                "l" => Some("spirit message \"l\""),
+                _ => None,
+            };
+            alias_target.and_then(|target| self.name_to_id.get(target).copied())
+        })
     }
 
     pub fn lookup_archetype_setcode(&self, name: &str) -> Option<u16> {
@@ -2478,12 +2510,24 @@ fn build_lookup_tables(
 ) {
     let mut by_id = HashMap::with_capacity(cards.len());
     let mut name_to_id = HashMap::with_capacity(cards.len());
+    let mut entries: Vec<GazetteerEntry> = Vec::with_capacity(cards.len() + archetypes.len());
+    let mut seen: HashMap<String, usize> = HashMap::with_capacity(cards.len() + archetypes.len());
     let mut sub_family_roots: HashSet<u16> = HashSet::new();
     for (idx, card) in cards.iter().enumerate() {
         by_id.insert(card.id, idx);
-        name_to_id
-            .entry(card.name.to_ascii_lowercase())
-            .or_insert(card.id);
+        let key = card.name.to_ascii_lowercase();
+        if let std::collections::hash_map::Entry::Vacant(vacant) = name_to_id.entry(key) {
+            let lower_key = vacant.key().clone();
+            vacant.insert(card.id);
+            let entry_idx = entries.len();
+            entries.push(GazetteerEntry {
+                canonical_name: card.name.clone(),
+                card_id: Some(card.id),
+                setcode: None,
+                is_counter: false,
+            });
+            seen.insert(lower_key, entry_idx);
+        }
         let mut raw = card.setcode;
         for _ in 0..4 {
             let part = (raw & 0xFFFF) as u16;
@@ -2510,63 +2554,13 @@ fn build_lookup_tables(
             let key = trimmed.to_ascii_lowercase();
             // Preserve the first (official) setcode rather than overwriting with later anime/duplicate setcodes
             archetype_by_name.entry(key.clone()).or_insert(arch.setcode);
-            let list = archetype_setcodes_by_name.entry(key).or_default();
+            let list = archetype_setcodes_by_name.entry(key.clone()).or_default();
             let is_shadowed_family_root = !list.is_empty()
                 && (arch.setcode & 0xF000) == 0
                 && sub_family_roots.contains(&arch.setcode);
             if !is_shadowed_family_root && !list.contains(&arch.setcode) {
                 list.push(arch.setcode);
             }
-        }
-    }
-
-    let ner = build_ner_engine(cards, archetypes, &archetype_by_name);
-    (
-        by_id,
-        name_to_id,
-        archetype_by_name,
-        archetype_setcodes_by_name,
-        ner,
-    )
-}
-
-fn build_ner_engine(
-    cards: &[CardData],
-    archetypes: &[ArchetypeEntry],
-    archetype_by_name: &HashMap<String, u16>,
-) -> NerEngine {
-    let mut entries: Vec<GazetteerEntry> = Vec::with_capacity(cards.len() + archetypes.len());
-    let mut seen: HashMap<String, usize> = HashMap::with_capacity(cards.len() + archetypes.len());
-
-    for card in cards {
-        let key = card.name.to_ascii_lowercase();
-        let setcode = archetype_by_name.get(&key).copied().filter(|&sc| sc != 0);
-        if let Some(&existing_idx) = seen.get(&key) {
-            if entries[existing_idx].card_id.is_none() {
-                entries[existing_idx].card_id = Some(card.id);
-            }
-        } else {
-            let idx = entries.len();
-            entries.push(GazetteerEntry {
-                canonical_name: card.name.clone(),
-                card_id: Some(card.id),
-                setcode,
-                is_counter: false,
-            });
-            seen.insert(key, idx);
-        }
-    }
-
-    for arch in archetypes {
-        if arch.setcode == 0 {
-            continue;
-        }
-        for alias in arch.name.split('|') {
-            let trimmed = alias.trim();
-            if trimmed.is_empty() {
-                continue;
-            }
-            let key = trimmed.to_ascii_lowercase();
             if let Some(&existing_idx) = seen.get(&key) {
                 if entries[existing_idx].setcode.is_none() {
                     entries[existing_idx].setcode = Some(arch.setcode);
@@ -2584,6 +2578,18 @@ fn build_ner_engine(
         }
     }
 
+    let ner = build_ner_engine(entries, seen);
+    (
+        by_id,
+        name_to_id,
+        archetype_by_name,
+        archetype_setcodes_by_name,
+        ner,
+    )
+}
+
+#[inline]
+fn build_ner_engine(entries: Vec<GazetteerEntry>, seen: HashMap<String, usize>) -> NerEngine {
     NerEngine::from_entries_and_lookup(entries, seen)
 }
 
@@ -2736,5 +2742,115 @@ mod tests {
             cards_ptr_before,
             "Rc::make_mut with strong_count == 1 must not deep-clone cards vector"
         );
+    }
+
+    #[test]
+    fn fuzzy_entries_are_lazily_initialized_only_on_non_empty_fuzzy_queries() {
+        let index = CardIndex::builtin_demo_index();
+        assert!(
+            !index.is_fuzzy_entries_initialized(),
+            "builtin_demo_index must not eagerly build fuzzy_entries during mount"
+        );
+
+        let snap_bytes = index.to_bincode_bytes().expect("serialize snapshot");
+        let from_snap = CardIndex::from_bincode_bytes(&snap_bytes).expect("deserialize snapshot");
+        assert!(
+            !from_snap.is_fuzzy_entries_initialized(),
+            "from_snapshot must not eagerly build fuzzy_entries during cold load"
+        );
+
+        // Empty-query filtering and sorting must NOT initialize fuzzy_entries
+        let (total_all, top_all) = from_snap.filter_cards("", &CardSearchFilter::default(), 10);
+        assert!(total_all >= 18);
+        assert_eq!(top_all.len(), 10);
+        assert!(
+            !from_snap.is_fuzzy_entries_initialized(),
+            "Empty search queries must not initialize fuzzy_entries"
+        );
+
+        // Non-empty fuzzy query initializes fuzzy_entries on demand and returns ranked results
+        let (total_dm, top_dm) =
+            from_snap.filter_cards("dark magician", &CardSearchFilter::default(), 5);
+        assert!(from_snap.is_fuzzy_entries_initialized());
+        assert!(total_dm >= 2);
+        assert_eq!(top_dm[0].id, 46986414);
+
+        // Background pre-warming explicitly initializes fuzzy_entries ahead of the first keystroke
+        let warm_snap = CardIndex::from_bincode_bytes(&snap_bytes).expect("deserialize snapshot");
+        assert!(!warm_snap.is_fuzzy_entries_initialized());
+        warm_snap.warm_fuzzy_entries();
+        assert!(warm_snap.is_fuzzy_entries_initialized());
+    }
+
+    #[test]
+    fn shared_lookup_table_and_ner_pipeline_preserves_deduplication_and_setcodes() {
+        let cards = vec![
+            CardData {
+                id: 46986414,
+                alias: 0,
+                conditional_alias: None,
+                name: "Dark Magician".to_string(),
+                card_type: CardType::MONSTER,
+                atk: 2500,
+                def: 2100,
+                level: 7,
+                race: Race::SPELLCASTER,
+                attribute: Attribute::DARK,
+                setcode: 0x10a2,
+                desc: "The ultimate wizard.".to_string(),
+                art: None,
+                release_date: 1,
+            },
+            // Duplicate card name (e.g. alternate artwork / duplicate entry) must preserve first card_id
+            CardData {
+                id: 46986415,
+                alias: 46986414,
+                conditional_alias: None,
+                name: "Dark Magician".to_string(),
+                card_type: CardType::MONSTER,
+                atk: 2500,
+                def: 2100,
+                level: 7,
+                race: Race::SPELLCASTER,
+                attribute: Attribute::DARK,
+                setcode: 0x10a2,
+                desc: "The ultimate wizard.".to_string(),
+                art: None,
+                release_date: 2,
+            },
+        ];
+        let archetypes = vec![
+            ArchetypeEntry {
+                setcode: 0x10a2,
+                name: "Dark Magician".to_string(),
+            },
+            ArchetypeEntry {
+                setcode: 0x05a2,
+                name: "Dark Magician".to_string(),
+            },
+            ArchetypeEntry {
+                setcode: 0x017e,
+                name: "Labrynth".to_string(),
+            },
+        ];
+
+        let (by_id, name_to_id, archetype_by_name, _, ner) =
+            build_lookup_tables(&cards, &archetypes);
+        assert_eq!(by_id.get(&46986414), Some(&0));
+        assert_eq!(by_id.get(&46986415), Some(&1));
+        assert_eq!(name_to_id.get("dark magician"), Some(&46986414));
+        assert_eq!(archetype_by_name.get("dark magician"), Some(&0x10a2));
+
+        let dm_entry = ner
+            .lookup_exact("DARK MAGICIAN")
+            .expect("Dark Magician in NER gazetteer");
+        assert_eq!(dm_entry.card_id, Some(46986414));
+        assert_eq!(dm_entry.setcode, Some(0x10a2));
+
+        let lab_entry = ner
+            .lookup_exact("labrynth")
+            .expect("Labrynth in NER gazetteer");
+        assert_eq!(lab_entry.card_id, None);
+        assert_eq!(lab_entry.setcode, Some(0x017e));
     }
 }

@@ -112,8 +112,31 @@ summary,
 .mdm-card-tile,
 .visual-step-card,
 .psct-inline-chip,
-.psct-entity-card {
+.psct-entity,
+.psct-entity-card,
+.psct-entity-archetype,
+.psct-entity-requirement,
+.psct-condition,
+.psct-cost,
+.psct-subclause,
+.psct-conjunction,
+.psct-effect-num,
+.psct-bullet-item,
+.psct-material,
+.psct-inherent-summon,
+.timing-guide-item,
+.ygo-link-arrow,
+.mdm-archetype-combobox-field,
+.mdm-archetype-chip-remove,
+.mdm-archetype-clear-btn,
+.mdm-archetype-option,
+.search-overlay-backdrop,
+.ygo-lore-box,
+#view-corpus,
+#explorer-facet-panel,
+.mdm-archetype-options-list {
   touch-action: manipulation;
+  -webkit-tap-highlight-color: transparent;
 }
 
 body {
@@ -227,11 +250,18 @@ a.primary-btn {
   background: rgba(2, 132, 199, 0.18);
 }
 
-.browse-overlay-btn:hover,
 .browse-overlay-btn.active {
   background: linear-gradient(135deg, #0284c7, #2563eb);
   border-color: #7dd3fc;
   color: #ffffff;
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .browse-overlay-btn:hover {
+    background: linear-gradient(135deg, #0284c7, #2563eb);
+    border-color: #7dd3fc;
+    color: #ffffff;
+  }
 }
 
 /* Master Duel Meta–Inspired Search & Card Explorer Overlay Modal */
@@ -275,6 +305,7 @@ body:has(.search-overlay-backdrop.open) {
   flex-direction: column;
   gap: 0.55rem;
   box-shadow: 0 28px 68px rgba(0, 0, 0, 0.85);
+  outline: none;
 }
 
 @media (max-height: 720px), (max-width: 860px) {
@@ -445,10 +476,12 @@ body:has(.search-overlay-backdrop.open) {
   cursor: pointer;
 }
 
-.overlay-close-btn:hover {
-  background: #ef4444;
-  border-color: #fca5a5;
-  color: #ffffff;
+@media (hover: hover) and (pointer: fine) {
+  .overlay-close-btn:hover {
+    background: #ef4444;
+    border-color: #fca5a5;
+    color: #ffffff;
+  }
 }
 
 /* Main 2-Column Workspace */
@@ -738,7 +771,7 @@ body:has(.search-overlay-backdrop.open) {
   overflow-wrap: break-word;
   word-wrap: break-word;
   pointer-events: auto;
-  touch-action: pan-y;
+  touch-action: manipulation;
 }
 
 .ygo-lore-box::-webkit-scrollbar {
@@ -882,13 +915,20 @@ body:has(.search-overlay-backdrop.open) {
   color: #11080e;
 }
 
-.ygo-lore-box .psct-condition:hover,
-.ygo-lore-box .psct-cost:hover,
-.ygo-lore-box .psct-subclause:hover,
 .ygo-lore-box .clause-playing-pulse {
   outline: none;
   border: none;
   background: rgba(245, 158, 11, 0.28);
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .ygo-lore-box .psct-condition:hover,
+  .ygo-lore-box .psct-cost:hover,
+  .ygo-lore-box .psct-subclause:hover {
+    outline: none;
+    border: none;
+    background: rgba(245, 158, 11, 0.28);
+  }
 }
 
 .ygo-lore-box .psct-delimiter {
@@ -916,9 +956,11 @@ body:has(.search-overlay-backdrop.open) {
   text-decoration: none;
 }
 
-.ygo-lore-box .psct-entity:hover {
-  text-decoration: underline;
-  text-decoration-color: rgba(79, 70, 229, 0.8);
+@media (hover: hover) and (pointer: fine) {
+  .ygo-lore-box .psct-entity:hover {
+    text-decoration: underline;
+    text-decoration-color: rgba(79, 70, 229, 0.8);
+  }
 }
 
 .ygo-lore-box .psct-badge-quick {
@@ -976,12 +1018,14 @@ body:has(.search-overlay-backdrop.open) {
   transition: transform 0.16s ease, border-color 0.16s ease, box-shadow 0.16s ease;
 }
 
-.mdm-card-tile:hover,
-.card-list-item:hover,
-.req-card-pill:hover {
-  transform: translateY(-3px);
-  border-color: #60a5fa;
-  box-shadow: 0 12px 24px -6px rgba(0, 0, 0, 0.65);
+@media (hover: hover) and (pointer: fine) {
+  .mdm-card-tile:hover,
+  .card-list-item:hover,
+  .req-card-pill:hover {
+    transform: translateY(-3px);
+    border-color: #60a5fa;
+    box-shadow: 0 12px 24px -6px rgba(0, 0, 0, 0.65);
+  }
 }
 
 .card-list-item.selected {
@@ -1184,9 +1228,11 @@ body:has(.search-overlay-backdrop.open) {
   object-position: center top;
 }
 
-.mdm-card-tile:hover .card-list-thumb,
-.mdm-card-tile:hover .req-pill-thumb {
-  transform: scale(1.05);
+@media (hover: hover) and (pointer: fine) {
+  .mdm-card-tile:hover .card-list-thumb,
+  .mdm-card-tile:hover .req-pill-thumb {
+    transform: scale(1.05);
+  }
 }
 
 .mdm-tile-art-wrap .card-frame-tag,
@@ -1352,9 +1398,11 @@ body:has(.search-overlay-backdrop.open) {
   transition: all 0.15s ease;
 }
 
-.seg-tab-btn:hover {
-  color: var(--text-main);
-  background: rgba(30, 41, 59, 0.65);
+@media (hover: hover) and (pointer: fine) {
+  .seg-tab-btn:hover {
+    color: var(--text-main);
+    background: rgba(30, 41, 59, 0.65);
+  }
 }
 
 .seg-tab-btn.active {
@@ -1413,9 +1461,11 @@ body:has(.search-overlay-backdrop.open) {
   transition: all 0.15s ease;
 }
 
-.tab-btn:hover {
-  background: rgba(51, 65, 85, 0.8);
-  color: #fff;
+@media (hover: hover) and (pointer: fine) {
+  .tab-btn:hover {
+    background: rgba(51, 65, 85, 0.8);
+    color: #fff;
+  }
 }
 
 .tab-btn.active {
@@ -1443,6 +1493,7 @@ body:has(.search-overlay-backdrop.open) {
   width: 100%;
   background: rgba(9, 13, 22, 0.9);
   color: var(--text-main);
+  caret-color: #38bdf8;
   border: 1px solid rgba(71, 85, 105, 0.85);
   border-radius: 9px;
   padding: 0.56rem 0.85rem;
@@ -1484,11 +1535,18 @@ body:has(.search-overlay-backdrop.open) {
   transition: all 0.12s ease;
 }
 
-.filter-chip:hover,
 .filter-chip.active {
   background: #2563eb;
   border-color: #60a5fa;
   color: #ffffff;
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .filter-chip:hover {
+    background: #2563eb;
+    border-color: #60a5fa;
+    color: #ffffff;
+  }
 }
 
 .browser-title {
@@ -1642,8 +1700,10 @@ body:has(.search-overlay-backdrop.open) {
   padding: 0.25rem 0.4rem;
 }
 
-.psct-bullet-item:hover {
-  background: rgba(56, 189, 248, 0.14);
+@media (hover: hover) and (pointer: fine) {
+  .psct-bullet-item:hover {
+    background: rgba(56, 189, 248, 0.14);
+  }
 }
 
 .psct-bullet-marker {
@@ -1674,12 +1734,18 @@ body:has(.search-overlay-backdrop.open) {
   transition: background 0.12s ease;
 }
 
-.psct-subclause:hover,
-.psct-condition:hover,
-.psct-cost:hover,
 .clause-step-active {
   outline: none;
   background: rgba(56, 189, 248, 0.18);
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .psct-subclause:hover,
+  .psct-condition:hover,
+  .psct-cost:hover {
+    outline: none;
+    background: rgba(56, 189, 248, 0.18);
+  }
 }
 
 .psct-delimiter {
@@ -1706,8 +1772,10 @@ body:has(.search-overlay-backdrop.open) {
   transition: filter 0.12s ease;
 }
 
-.psct-entity:hover {
-  filter: brightness(1.18);
+@media (hover: hover) and (pointer: fine) {
+  .psct-entity:hover {
+    filter: brightness(1.18);
+  }
 }
 
 .psct-entity-card {
@@ -1812,8 +1880,10 @@ body:has(.search-overlay-backdrop.open) {
   display: none;
 }
 
-.disclosure-summary:hover {
-  background: rgba(30, 41, 59, 0.5);
+@media (hover: hover) and (pointer: fine) {
+  .disclosure-summary:hover {
+    background: rgba(30, 41, 59, 0.5);
+  }
 }
 
 .disclosure-title {
@@ -1937,10 +2007,16 @@ body:has(.search-overlay-backdrop.open) {
   cursor: pointer;
 }
 
-.visual-step-card.active,
-.visual-step-card:hover {
+.visual-step-card.active {
   border-color: #38bdf8;
   background: rgba(12, 36, 68, 0.85);
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .visual-step-card:hover {
+    border-color: #38bdf8;
+    background: rgba(12, 36, 68, 0.85);
+  }
 }
 
 .step-card-main {
@@ -2174,9 +2250,11 @@ body:has(.search-overlay-backdrop.open) {
   border-color: #475569;
 }
 
-.secondary-btn:hover,
-.primary-btn:hover {
-  filter: brightness(1.12);
+@media (hover: hover) and (pointer: fine) {
+  .secondary-btn:hover,
+  .primary-btn:hover {
+    filter: brightness(1.12);
+  }
 }
 
 .editor-grid-2col {
@@ -2275,8 +2353,9 @@ body:has(.search-overlay-backdrop.open) {
   padding: 0.34rem 0.62rem;
   font-size: 0.78rem;
   color: #f8fafc;
+  caret-color: #38bdf8;
   outline: none;
-  transition: border-color 0.15s ease;
+  transition: border-color 0.15s ease, box-shadow 0.15s ease;
 }
 
 .similar-search-wrap > .similar-search-input {
@@ -2287,6 +2366,7 @@ body:has(.search-overlay-backdrop.open) {
 
 .similar-search-input:focus {
   border-color: #38bdf8;
+  box-shadow: 0 0 0 2px rgba(56, 189, 248, 0.22);
 }
 
 .mdm-sort-controls-wrap {
@@ -2313,12 +2393,18 @@ body:has(.search-overlay-backdrop.open) {
   transition: border-color 0.14s ease, background 0.14s ease;
 }
 
-.mdm-facet-select.mdm-sort-select:hover,
 .mdm-facet-select.mdm-sort-select:focus,
-.mdm-sort-select:hover,
 .mdm-sort-select:focus {
   border-color: #38bdf8;
   background: rgba(30, 41, 59, 0.95);
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .mdm-facet-select.mdm-sort-select:hover,
+  .mdm-sort-select:hover {
+    border-color: #38bdf8;
+    background: rgba(30, 41, 59, 0.95);
+  }
 }
 
 .mdm-sort-dir-btn {
@@ -2345,10 +2431,12 @@ body:has(.search-overlay-backdrop.open) {
   transition: all 0.14s ease;
 }
 
-.pagination-btn:hover:not(:disabled) {
-  background: rgba(56, 189, 248, 0.2);
-  border-color: #38bdf8;
-  color: #f8fafc;
+@media (hover: hover) and (pointer: fine) {
+  .pagination-btn:hover:not(:disabled) {
+    background: rgba(56, 189, 248, 0.2);
+    border-color: #38bdf8;
+    color: #f8fafc;
+  }
 }
 
 .pagination-btn:disabled {
@@ -2542,8 +2630,10 @@ body:has(.search-overlay-backdrop.open) {
   transition: border-color 0.15s ease, box-shadow 0.15s ease, background 0.15s ease;
 }
 
-.mdm-archetype-combobox-field:hover {
-  border-color: rgba(148, 163, 184, 0.85);
+@media (hover: hover) and (pointer: fine) {
+  .mdm-archetype-combobox-field:hover {
+    border-color: rgba(148, 163, 184, 0.85);
+  }
 }
 
 .mdm-archetype-combobox-field.has-selections {
@@ -2598,9 +2688,11 @@ body:has(.search-overlay-backdrop.open) {
   transition: background 0.12s ease, color 0.12s ease;
 }
 
-.mdm-archetype-chip-remove:hover {
-  background: rgba(239, 68, 68, 0.9);
-  color: #ffffff;
+@media (hover: hover) and (pointer: fine) {
+  .mdm-archetype-chip-remove:hover {
+    background: rgba(239, 68, 68, 0.9);
+    color: #ffffff;
+  }
 }
 
 .mdm-archetype-or-badge {
@@ -2660,10 +2752,12 @@ body:has(.search-overlay-backdrop.open) {
   transition: all 0.12s ease;
 }
 
-.mdm-archetype-clear-btn:hover {
-  background: rgba(220, 38, 38, 0.85);
-  border-color: rgba(248, 113, 113, 0.85);
-  color: #ffffff;
+@media (hover: hover) and (pointer: fine) {
+  .mdm-archetype-clear-btn:hover {
+    background: rgba(220, 38, 38, 0.85);
+    border-color: rgba(248, 113, 113, 0.85);
+    color: #ffffff;
+  }
 }
 
 .mdm-archetype-dropdown {
@@ -2758,11 +2852,18 @@ body:has(.search-overlay-backdrop.open) {
   transition: background 0.1s ease, border-color 0.1s ease, color 0.1s ease;
 }
 
-.mdm-archetype-option:hover,
 .mdm-archetype-option.highlighted {
   background: linear-gradient(90deg, rgba(56, 189, 248, 0.18), rgba(99, 102, 241, 0.22));
   border-color: rgba(56, 189, 248, 0.45);
   color: #ffffff;
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .mdm-archetype-option:hover {
+    background: linear-gradient(90deg, rgba(56, 189, 248, 0.18), rgba(99, 102, 241, 0.22));
+    border-color: rgba(56, 189, 248, 0.45);
+    color: #ffffff;
+  }
 }
 
 .mdm-archetype-option-name {
@@ -2783,11 +2884,18 @@ body:has(.search-overlay-backdrop.open) {
   font-family: ui-monospace, SFMono-Regular, monospace;
 }
 
-.mdm-archetype-option:hover .mdm-archetype-option-count,
 .mdm-archetype-option.highlighted .mdm-archetype-option-count {
   background: rgba(37, 99, 235, 0.35);
   border-color: rgba(96, 165, 250, 0.75);
   color: #f0f9ff;
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .mdm-archetype-option:hover .mdm-archetype-option-count {
+    background: rgba(37, 99, 235, 0.35);
+    border-color: rgba(96, 165, 250, 0.75);
+    color: #f0f9ff;
+  }
 }
 
 .mdm-archetype-empty {
@@ -2812,10 +2920,12 @@ body:has(.search-overlay-backdrop.open) {
   font-weight: 700;
 }
 
-.mdm-reset-chip:hover {
-  background: #dc2626;
-  border-color: #f87171;
-  color: #ffffff;
+@media (hover: hover) and (pointer: fine) {
+  .mdm-reset-chip:hover {
+    background: #dc2626;
+    border-color: #f87171;
+    color: #ffffff;
+  }
 }
 
 /* Floating Full-Card Hover Preview Overlay */

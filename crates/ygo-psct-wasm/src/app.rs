@@ -1,7 +1,8 @@
 use crate::bridge::{
-    await_popularity_fetch, fetch_index_from_browser_cache, fetch_index_from_network_bypass_cache,
-    load_browse_session_state, measure_grid_layout_from_dom, register_grid_resize_callback,
-    register_hover_callbacks, save_browse_session_state, sleep_ms, start_local_popularity_fetch,
+    await_popularity_fetch, blur_explorer_search_input, fetch_index_from_browser_cache,
+    fetch_index_from_network_bypass_cache, focus_explorer_search_input, load_browse_session_state,
+    measure_grid_layout_from_dom, register_grid_resize_callback, register_hover_callbacks,
+    save_browse_session_state, sleep_ms, start_local_popularity_fetch,
 };
 use crate::components::card_hover_preview::{
     clear_hover_card_signal, show_hover_card_signal, CardHoverPreviewView, HoveredCardState,
@@ -521,7 +522,7 @@ struct CachedExplorerIds {
     ids: Rc<[u32]>,
 }
 
-struct CachedCompiledCard {
+pub(crate) struct CachedCompiledCard {
     card: CardData,
     index_ptr: *const CardIndex,
     index_len: usize,
@@ -534,16 +535,15 @@ struct CachedCompiledCard {
 /// Shared layout shell rendered across all routes via `#[layout(AppShell)]`.
 #[component]
 pub fn AppShell() -> Element {
-    let initial_index = Rc::new(CardIndex::builtin_demo_index());
-    let default_card = initial_index
-        .get_card(DEFAULT_CARD_ID)
-        .cloned()
-        .unwrap_or_else(|| initial_index.cards()[0].clone());
-
-    let mut card_index = use_signal(|| initial_index);
-    let last_corpus_card_id = use_signal(|| default_card.id);
+    let mut card_index = use_signal(|| Rc::new(CardIndex::builtin_demo_index()));
+    let mut editor_card = use_signal(|| {
+        let idx = card_index.peek();
+        idx.get_card(DEFAULT_CARD_ID)
+            .cloned()
+            .unwrap_or_else(|| idx.cards()[0].clone())
+    });
+    let last_corpus_card_id = use_signal(|| editor_card.peek().id);
     let last_corpus_tab = use_signal(WorkspaceTab::default);
-    let mut editor_card = use_signal(|| default_card);
     let last_synced_target = use_signal(|| {
         (
             ActiveMode::Corpus,
@@ -554,8 +554,8 @@ pub fn AppShell() -> Element {
     let last_synced_req_preset = use_signal(|| None::<RequirementPresetKey>);
     let last_synced_tab = use_signal(WorkspaceTab::default);
 
-    let mut active_step_idx = use_signal(|| Some(0usize));
-    let mut active_step_range = use_signal(|| (0usize, 1usize));
+    let active_step_idx = use_signal(|| Some(0usize));
+    let active_step_range = use_signal(|| (0usize, 1usize));
     let active_conjunction = use_signal(|| None::<ConjunctionKind>);
     let active_query = use_signal(|| None::<ActiveRequirementQuery>);
     let is_playing = use_signal(|| false);
@@ -566,18 +566,20 @@ pub fn AppShell() -> Element {
     let mut full_index_loaded = use_signal(|| false);
     let mut popularity_epoch = use_signal(|| 0usize);
 
-    let initial_metrics = measure_grid_layout_from_dom();
-    let initial_explorer_tiling = compute_explorer_grid_tiling(
-        initial_metrics.explorer_grid_width,
-        initial_metrics.explorer_avail_height,
-    );
-    let initial_drawer_cols = compute_grid_columns(
-        initial_metrics.drawer_grid_width,
-        CARD_GRID_MIN_TILE_WIDTH_PX,
-        CARD_GRID_GAP_PX,
-    );
-    let mut explorer_tiling_sig = use_signal(|| initial_explorer_tiling);
-    let mut drawer_cols_sig = use_signal(|| initial_drawer_cols);
+    let initial_metrics = use_hook(measure_grid_layout_from_dom);
+    let mut explorer_tiling_sig = use_signal(|| {
+        compute_explorer_grid_tiling(
+            initial_metrics.explorer_grid_width,
+            initial_metrics.explorer_avail_height,
+        )
+    });
+    let mut drawer_cols_sig = use_signal(|| {
+        compute_grid_columns(
+            initial_metrics.drawer_grid_width,
+            CARD_GRID_MIN_TILE_WIDTH_PX,
+            CARD_GRID_GAP_PX,
+        )
+    });
 
     let current_route = use_route::<Route>();
     let nav = use_navigator();
@@ -588,7 +590,7 @@ pub fn AppShell() -> Element {
         let mut ctrl = ExplorerPaginationController::new(
             initial_overlay_open,
             initial_requested_page,
-            initial_explorer_tiling.per_page,
+            explorer_tiling_sig.peek().per_page,
             false,
         );
         if initial_requested_page == 0 {
@@ -611,6 +613,10 @@ pub fn AppShell() -> Element {
     });
     let explorer_filtered_ids =
         use_hook(|| Rc::new(std::cell::RefCell::new(None::<CachedExplorerIds>)));
+    let explorer_focus_ctrl =
+        use_hook(|| Rc::new(std::cell::Cell::new(ExplorerFocusController::new())));
+    let workspace_bg_route_props =
+        use_hook(|| Rc::new(std::cell::RefCell::new((initial_q.clone(), 0usize))));
     let empty_ids = use_hook(|| Rc::<[u32]>::from(&[][..]));
 
     use_context_provider(|| hovered_card);
@@ -712,15 +718,8 @@ pub fn AppShell() -> Element {
                     }
                 }
                 let (mode, target_id, _) = *last_synced_target.peek();
-                if mode == ActiveMode::Corpus {
+                if mode == ActiveMode::Corpus && editor_card.peek().id == target_id {
                     if let Some(updated_card) = loaded.get_card(target_id).cloned() {
-                        sync_step_signals_for_card(
-                            &updated_card,
-                            &loaded,
-                            0,
-                            &mut active_step_idx,
-                            &mut active_step_range,
-                        );
                         if *editor_card.peek() != updated_card {
                             editor_card.set(updated_card);
                         }
@@ -738,6 +737,8 @@ pub fn AppShell() -> Element {
                 }
             }
             full_index_loaded.set(true);
+            sleep_ms(0).await;
+            card_index.peek().warm_fuzzy_entries();
         });
     });
 
@@ -745,8 +746,20 @@ pub fn AppShell() -> Element {
     let q = current_route.search_query().to_string();
     let overlay_is_open = current_route.is_browse_open();
     let requested_page = current_route.browse_page();
-    let fallback_card_id = (ctx.last_corpus_card_id)();
-    let fallback_tab = (ctx.last_corpus_tab)();
+    match ExplorerFocusController::sync_rc(&explorer_focus_ctrl, overlay_is_open) {
+        ExplorerFocusAction::FocusSearchInput => {
+            focus_explorer_search_input();
+        }
+        ExplorerFocusAction::BlurModalControls => {
+            blur_explorer_search_input();
+        }
+        ExplorerFocusAction::None => {}
+    }
+    let (fallback_card_id, fallback_tab) = resolve_corpus_fallback_for_route(
+        &current_route,
+        *ctx.last_corpus_card_id.peek(),
+        *ctx.last_corpus_tab.peek(),
+    );
     let current_card_id = current_route.active_card_id(fallback_card_id);
     let current_tab = current_route.active_tab(fallback_tab);
 
@@ -878,6 +891,12 @@ pub fn AppShell() -> Element {
     let explorer_effective_page =
         ctrl.effective_page(overlay_is_open, explorer_page_size, total_filtered_count);
     let remembered_browse_page = ctrl.remembered_page(explorer_page_size, total_filtered_count);
+    let (ws_q, ws_remembered_browse_page) = resolve_workspace_route_query_and_page(
+        &mut workspace_bg_route_props.borrow_mut(),
+        overlay_is_open,
+        &q,
+        remembered_browse_page,
+    );
     let explorer_anchor_idx = pag_state.anchor_idx;
     let explorer_page_slice =
         paginate_items(&matched_ids, explorer_effective_page, explorer_page_size);
@@ -957,29 +976,33 @@ pub fn AppShell() -> Element {
                         input {
                             r#type: "search",
                             id: "card-search-input",
+                            class: "topbar-search-trigger",
                             placeholder: "Search {idx_rc.cards().len()} cards by name (click to open Card Explorer)...",
                             autocomplete: "off",
                             autocorrect: "off",
                             autocapitalize: "off",
                             spellcheck: "false",
                             value: "{q}",
+                            onmousedown: move |evt| {
+                                evt.prevent_default();
+                            },
                             onfocus: move |_| {
-                                blur_element_by_id_on_touch("card-search-input");
                                 if !overlay_is_open && !is_browser_currently_on_browse_path() {
                                     nav.push(Route::Browse {
                                         q: q_for_search_focus.clone(),
                                         page: remembered_browse_page,
                                     });
                                 }
+                                focus_explorer_search_input();
                             },
                             onclick: move |_| {
-                                blur_element_by_id_on_touch("card-search-input");
                                 if !overlay_is_open && !is_browser_currently_on_browse_path() {
                                     nav.push(Route::Browse {
                                         q: q_for_search_click.clone(),
                                         page: remembered_browse_page,
                                     });
                                 }
+                                focus_explorer_search_input();
                             },
                             oninput: move |evt| {
                                 let new_q = evt.value();
@@ -994,6 +1017,7 @@ pub fn AppShell() -> Element {
                                 } else {
                                     nav.replace(target);
                                 }
+                                focus_explorer_search_input();
                             },
                         }
                     }
@@ -1025,6 +1049,7 @@ pub fn AppShell() -> Element {
                 div {
                     id: "view-corpus",
                     class: "tab-view corpus-browser-box search-overlay-dialog",
+                    tabindex: "-1",
                     onclick: move |evt| evt.stop_propagation(),
                     onkeydown: move |evt| {
                         if evt.key() == Key::Escape && overlay_is_open {
@@ -1056,8 +1081,9 @@ pub fn AppShell() -> Element {
                         div { class: "similar-search-wrap",
                             input {
                                 r#type: "search",
-                                id: "overlay-search-input",
+                                id: "explorer-search-input",
                                 class: "similar-search-input",
+                                "data-explorer-search-input": "true",
                                 placeholder: "Filter cards by name...",
                                 autocomplete: "off",
                                 autocorrect: "off",
@@ -1149,6 +1175,7 @@ pub fn AppShell() -> Element {
                                         explorer_reset_epoch.set(explorer_reset_epoch() + 1);
                                         explorer_pagination_ctrl.write().reset(explorer_page_size);
                                         save_browse_session_state("", 0, explorer_page_size, 0);
+                                        focus_explorer_search_input();
                                     },
                                     "✕ Reset"
                                 }
@@ -1432,7 +1459,7 @@ pub fn AppShell() -> Element {
                                 None,
                             ),
                             Route::Studio { .. } => {
-                                let editor_id = (ctx.editor_card)().id;
+                                let editor_id = ctx.editor_card.peek().id;
                                 let cid = if editor_id == 99999999 {
                                     99999999
                                 } else {
@@ -1468,9 +1495,8 @@ pub fn AppShell() -> Element {
                             tab: ws_tab,
                             sandbox_preset: ws_sandbox_preset,
                             req_preset: ws_req_preset,
-                            q: q.clone(),
-                            overlay_is_open,
-                            remembered_browse_page,
+                            q: ws_q,
+                            remembered_browse_page: ws_remembered_browse_page,
                         }
                     }
                 }
@@ -1563,65 +1589,50 @@ fn WorkspaceRouteContent(
     sandbox_preset: Option<SandboxPresetKey>,
     req_preset: Option<RequirementPresetKey>,
     q: String,
-    #[props(default = false)] overlay_is_open: bool,
     #[props(default = 0)] remembered_browse_page: usize,
 ) -> Element {
     let mut ctx = use_context::<AppContext>();
     let nav = use_navigator();
 
     // Keep last corpus card ID and tab updated for `/browse` and `/studio` return links
-    if mode == ActiveMode::Corpus && card_id != 99999999 && (ctx.last_corpus_card_id)() != card_id {
+    if mode == ActiveMode::Corpus
+        && card_id != 99999999
+        && *ctx.last_corpus_card_id.peek() != card_id
+    {
         ctx.last_corpus_card_id.set(card_id);
     }
-    if tab != WorkspaceTab::Studio && (ctx.last_corpus_tab)() != tab {
+    if tab != WorkspaceTab::Studio && *ctx.last_corpus_tab.peek() != tab {
         ctx.last_corpus_tab.set(tab);
     }
 
     let idx_rc = (ctx.card_index)();
     let target_key = (mode, card_id, sandbox_preset);
+    let mut pending_step_sync_start: Option<usize> = None;
 
-    if (ctx.last_synced_target)() != target_key {
+    if *ctx.last_synced_target.peek() != target_key {
         let preserve_inline_query = sandbox_preset.is_none()
             && req_preset.is_none()
-            && (ctx.editor_card)().id == card_id
-            && (ctx.last_synced_tab)() == tab
-            && (ctx.active_query)().is_some();
+            && ctx.editor_card.peek().id == card_id
+            && *ctx.last_synced_tab.peek() == tab
+            && ctx.active_query.peek().is_some();
 
         ctx.last_synced_target.set(target_key);
         ctx.is_playing.set(false);
+        pending_step_sync_start = Some(0);
 
         if let Some(preset_key) = sandbox_preset {
             if let Some(preset_def) = SANDBOX_PRESETS.iter().find(|p| p.key == preset_key) {
                 apply_sandbox_preset(
                     preset_def,
-                    &idx_rc,
                     &mut ctx.editor_card,
-                    &mut ctx.active_step_idx,
-                    &mut ctx.active_step_range,
                     &mut ctx.active_query,
                     &mut ctx.is_playing,
                 );
             }
         } else if card_id != 99999999 {
             if let Some(found) = idx_rc.get_card(card_id).cloned() {
-                sync_step_signals_for_card(
-                    &found,
-                    &idx_rc,
-                    0,
-                    &mut ctx.active_step_idx,
-                    &mut ctx.active_step_range,
-                );
                 ctx.editor_card.set(found);
             }
-        } else {
-            let custom = (ctx.editor_card)();
-            sync_step_signals_for_card(
-                &custom,
-                &idx_rc,
-                0,
-                &mut ctx.active_step_idx,
-                &mut ctx.active_step_range,
-            );
         }
 
         ctx.last_synced_req_preset.set(req_preset);
@@ -1631,27 +1642,22 @@ fn WorkspaceRouteContent(
         }
         ctx.last_synced_tab.set(tab);
     } else {
-        // If `cards-index.bin` just finished loading for a deep-linked card ID outside the 18 starter cards
-        if mode == ActiveMode::Corpus && card_id != 99999999 && (ctx.editor_card)().id != card_id {
+        // If `cards-index.bin` just finished loading for a deep-linked card ID outside the starter cards
+        if mode == ActiveMode::Corpus && card_id != 99999999 && ctx.editor_card.peek().id != card_id
+        {
             if let Some(found) = idx_rc.get_card(card_id).cloned() {
-                sync_step_signals_for_card(
-                    &found,
-                    &idx_rc,
-                    0,
-                    &mut ctx.active_step_idx,
-                    &mut ctx.active_step_range,
-                );
                 ctx.editor_card.set(found);
+                pending_step_sync_start = Some(0);
             }
         }
 
-        if (ctx.last_synced_req_preset)() != req_preset {
+        if *ctx.last_synced_req_preset.peek() != req_preset {
             ctx.last_synced_req_preset.set(req_preset);
             ctx.active_query
                 .set(req_preset.map(|p| p.to_active_query()));
         }
 
-        if (ctx.last_synced_tab)() != tab {
+        if *ctx.last_synced_tab.peek() != tab {
             ctx.last_synced_tab.set(tab);
             if tab != WorkspaceTab::Matches {
                 ctx.active_query.set(None);
@@ -1662,50 +1668,29 @@ fn WorkspaceRouteContent(
     // Single-pass synchronous card compilation, requirement resolution, and archetype membership cache
     let compiled_cache = use_hook(|| Rc::new(std::cell::RefCell::new(None::<CachedCompiledCard>)));
     let current_card = (ctx.editor_card)();
-    let (compiled_doc, visual_steps, resolved_requirements, archetype_sections) = {
-        let index_ptr = Rc::as_ptr(&idx_rc);
-        let index_len = idx_rc.cards().len();
-        let mut cache_borrow = compiled_cache.borrow_mut();
-        let hit = cache_borrow.as_ref().and_then(|c| {
-            if std::ptr::eq(c.index_ptr, index_ptr)
-                && c.index_len == index_len
-                && c.card == current_card
-            {
-                Some((
-                    c.doc.clone(),
-                    c.visual_steps.clone(),
-                    c.requirements.clone(),
-                    c.archetype_sections.clone(),
-                ))
-            } else {
-                None
-            }
-        });
-        if let Some(cached) = hit {
-            cached
-        } else {
-            let doc = compile_card(&current_card, Some(&idx_rc));
-            let steps: Vec<VisualStep> = doc.all_visual_steps().into_iter().cloned().collect();
-            let reqs: Rc<[crate::ResolvedRequirementSet]> =
-                Rc::from(build_resolved_requirements(&current_card, &doc, &idx_rc));
-            let arch_sections: Rc<
-                [crate::components::requirement_drawer::ResolvedArchetypeSection],
-            > = Rc::from(build_resolved_archetype_sections(&current_card, &idx_rc));
-            *cache_borrow = Some(CachedCompiledCard {
-                card: current_card.clone(),
-                index_ptr,
-                index_len,
-                doc: doc.clone(),
-                visual_steps: steps.clone(),
-                requirements: reqs.clone(),
-                archetype_sections: arch_sections.clone(),
-            });
-            (doc, steps, reqs, arch_sections)
-        }
-    };
+    let (compiled_doc, visual_steps, resolved_requirements, archetype_sections, desc_changed) =
+        resolve_or_compile_card_cached(&compiled_cache, &current_card, &idx_rc);
+
+    if let Some(preferred_start) = pending_step_sync_start {
+        sync_step_signals_from_visual_steps(
+            &visual_steps,
+            preferred_start,
+            &mut ctx.active_step_idx,
+            &mut ctx.active_step_range,
+        );
+    } else if desc_changed {
+        let cur = (*ctx.active_step_idx.peek()).unwrap_or(0);
+        sync_step_signals_from_visual_steps(
+            &visual_steps,
+            cur,
+            &mut ctx.active_step_idx,
+            &mut ctx.active_step_range,
+        );
+    }
 
     // Automated step-by-step playback loop
     let steps_for_playback = visual_steps.clone();
+    let steps_for_compile_btn = visual_steps.clone();
     let mut is_playing_sig = ctx.is_playing;
     let mut active_step_idx_sig = ctx.active_step_idx;
     let mut active_step_range_sig = ctx.active_step_range;
@@ -1844,13 +1829,23 @@ fn WorkspaceRouteContent(
                                 span { class: "hero-passcode-pill", "#{current_card.id:08}" }
                             }
                         }
-                        Link {
-                            to: Route::Browse {
+                        {
+                            let switch_browse_route = Route::Browse {
                                 q: q.clone(),
                                 page: remembered_browse_page,
-                            },
-                            class: "filter-chip",
-                            "Switch Card (⊞)"
+                            };
+                            let switch_browse_href = switch_browse_route.to_string();
+                            rsx! {
+                                a {
+                                    href: "{switch_browse_href}",
+                                    class: "filter-chip",
+                                    onclick: move |evt| {
+                                        evt.prevent_default();
+                                        nav.push(switch_browse_route.clone());
+                                    },
+                                    "Switch Card (⊞)"
+                                }
+                            }
                         }
                     }
                     PsctInspectorView {
@@ -1953,7 +1948,7 @@ fn WorkspaceRouteContent(
                             card_requirements: resolved_requirements,
                             active_query: ctx.active_query,
                             search_query: q.clone(),
-                            is_visible: show_matches_pane && !overlay_is_open,
+                            is_visible: show_matches_pane,
                             drawer_cols: Some((ctx.drawer_cols)()),
                         }
                     }
@@ -1968,7 +1963,7 @@ fn WorkspaceRouteContent(
                             card_index: ctx.card_index,
                             archetype_sections,
                             search_query: q.clone(),
-                            is_visible: show_archetype_pane && !overlay_is_open,
+                            is_visible: show_archetype_pane,
                             drawer_cols: Some((ctx.drawer_cols)()),
                         }
                     }
@@ -2035,18 +2030,9 @@ fn WorkspaceRouteContent(
                                     value: "{current_card.desc}",
                                     oninput: move |evt| {
                                         let new_desc = evt.value();
-                                        let idx_in = (ctx.card_index)();
-                                        let mut updated = (ctx.editor_card)();
+                                        let mut updated = ctx.editor_card.peek().clone();
                                         mark_as_custom_studio_card(&mut updated);
                                         updated.desc = new_desc;
-                                        let cur = (ctx.active_step_idx)().unwrap_or(0);
-                                        sync_step_signals_for_card(
-                                            &updated,
-                                            &idx_in,
-                                            cur,
-                                            &mut ctx.active_step_idx,
-                                            &mut ctx.active_step_range,
-                                        );
                                         ctx.editor_card.set(updated);
                                     },
                                 }
@@ -2289,11 +2275,8 @@ fn WorkspaceRouteContent(
                                     id: "compile-custom-btn",
                                     onclick: move |_| {
                                         ctx.is_playing.set(false);
-                                        let idx_btn = (ctx.card_index)();
-                                        let c = (ctx.editor_card)();
-                                        sync_step_signals_for_card(
-                                            &c,
-                                            &idx_btn,
+                                        sync_step_signals_from_visual_steps(
+                                            &steps_for_compile_btn,
                                             0,
                                             &mut ctx.active_step_idx,
                                             &mut ctx.active_step_range,
@@ -2317,45 +2300,167 @@ fn is_browser_currently_on_browse_path() -> bool {
         .unwrap_or(false)
 }
 
-fn blur_element_by_id_on_touch(id: &str) {
-    #[cfg(target_arch = "wasm32")]
-    {
-        if crate::bridge::is_coarse_touch_environment() {
-            if let Some(el) = web_sys::window()
-                .and_then(|w| w.document())
-                .and_then(|d| d.get_element_by_id(id))
-                .and_then(|el| el.dyn_into::<web_sys::HtmlElement>().ok())
-            {
-                let _ = el.blur();
-            }
-        }
-    }
-    #[cfg(not(target_arch = "wasm32"))]
-    let _ = id;
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExplorerFocusAction {
+    None,
+    FocusSearchInput,
+    BlurModalControls,
 }
 
-fn sync_step_signals_for_card(
-    card: &CardData,
-    index: &CardIndex,
-    preferred_start: usize,
-    active_step_idx: &mut Signal<Option<usize>>,
-    active_step_range: &mut Signal<(usize, usize)>,
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct ExplorerFocusController {
+    pub was_overlay_open: bool,
+}
+
+impl ExplorerFocusController {
+    pub const fn new() -> Self {
+        Self {
+            was_overlay_open: false,
+        }
+    }
+
+    pub fn sync(&mut self, overlay_is_open: bool) -> ExplorerFocusAction {
+        match (self.was_overlay_open, overlay_is_open) {
+            (false, true) => {
+                self.was_overlay_open = true;
+                ExplorerFocusAction::FocusSearchInput
+            }
+            (true, false) => {
+                self.was_overlay_open = false;
+                ExplorerFocusAction::BlurModalControls
+            }
+            (true, true) | (false, false) => ExplorerFocusAction::None,
+        }
+    }
+
+    pub fn sync_rc(
+        shared: &Rc<std::cell::Cell<Self>>,
+        overlay_is_open: bool,
+    ) -> ExplorerFocusAction {
+        let mut ctrl = shared.get();
+        let action = ctrl.sync(overlay_is_open);
+        shared.set(ctrl);
+        action
+    }
+}
+
+pub(crate) fn resolve_corpus_fallback_for_route(
+    route: &Route,
+    prev_card_id: u32,
+    prev_tab: WorkspaceTab,
+) -> (u32, WorkspaceTab) {
+    match route {
+        Route::Home { .. } => (DEFAULT_CARD_ID, WorkspaceTab::Matches),
+        Route::Card { card_id, .. } | Route::CardMatchesPreset { card_id, .. } => {
+            let cid = if *card_id != 99999999 {
+                *card_id
+            } else {
+                prev_card_id
+            };
+            (cid, WorkspaceTab::Matches)
+        }
+        Route::CardTab { card_id, tab, .. } => {
+            let cid = if *tab != WorkspaceTab::Studio && *card_id != 99999999 {
+                *card_id
+            } else {
+                prev_card_id
+            };
+            let next_tab = if *tab != WorkspaceTab::Studio {
+                *tab
+            } else {
+                prev_tab
+            };
+            (cid, next_tab)
+        }
+        Route::Browse { .. }
+        | Route::Studio { .. }
+        | Route::StudioPreset { .. }
+        | Route::NotFound { .. } => (prev_card_id, prev_tab),
+    }
+}
+
+#[allow(clippy::type_complexity)]
+pub(crate) fn resolve_or_compile_card_cached(
+    compiled_cache: &std::cell::RefCell<Option<CachedCompiledCard>>,
+    current_card: &CardData,
+    idx_rc: &Rc<CardIndex>,
+) -> (
+    ygo_psct_core::types::CardDocument,
+    Vec<VisualStep>,
+    Rc<[crate::ResolvedRequirementSet]>,
+    Rc<[crate::components::requirement_drawer::ResolvedArchetypeSection]>,
+    bool,
 ) {
-    let doc = compile_card(card, Some(index));
-    let steps: Vec<VisualStep> = doc.all_visual_steps().into_iter().cloned().collect();
+    let index_ptr = Rc::as_ptr(idx_rc);
+    let index_len = idx_rc.cards().len();
+    let mut cache_borrow = compiled_cache.borrow_mut();
+    let hit = cache_borrow.as_ref().and_then(|c| {
+        if std::ptr::eq(c.index_ptr, index_ptr)
+            && c.index_len == index_len
+            && c.card == *current_card
+        {
+            Some((
+                c.doc.clone(),
+                c.visual_steps.clone(),
+                c.requirements.clone(),
+                c.archetype_sections.clone(),
+                false,
+            ))
+        } else {
+            None
+        }
+    });
+    if let Some(cached) = hit {
+        cached
+    } else {
+        let desc_changed = cache_borrow
+            .as_ref()
+            .is_some_and(|c| c.card.id == current_card.id && c.card.desc != current_card.desc);
+        let doc = compile_card(current_card, Some(idx_rc));
+        let steps: Vec<VisualStep> = doc.all_visual_steps().into_iter().cloned().collect();
+        let reqs: Rc<[crate::ResolvedRequirementSet]> =
+            Rc::from(build_resolved_requirements(current_card, &doc, idx_rc));
+        let arch_sections: Rc<[crate::components::requirement_drawer::ResolvedArchetypeSection]> =
+            Rc::from(build_resolved_archetype_sections(current_card, idx_rc));
+        *cache_borrow = Some(CachedCompiledCard {
+            card: current_card.clone(),
+            index_ptr,
+            index_len,
+            doc: doc.clone(),
+            visual_steps: steps.clone(),
+            requirements: reqs.clone(),
+            archetype_sections: arch_sections.clone(),
+        });
+        (doc, steps, reqs, arch_sections, desc_changed)
+    }
+}
+
+pub(crate) fn compute_initial_step_selection(
+    steps: &[VisualStep],
+    preferred_start: usize,
+) -> (Option<usize>, (usize, usize)) {
     if steps.is_empty() {
-        active_step_idx.set(None);
-        active_step_range.set((0, 0));
+        (None, (0, 0))
     } else {
         let clamped = if preferred_start >= steps.len() {
             0
         } else {
             preferred_start
         };
-        let init_r = resolve_highlighted_step_range(&steps, clamped, 1);
-        active_step_idx.set(Some(init_r.0));
-        active_step_range.set(init_r);
+        let init_r = resolve_highlighted_step_range(steps, clamped, 1);
+        (Some(init_r.0), init_r)
     }
+}
+
+fn sync_step_signals_from_visual_steps(
+    steps: &[VisualStep],
+    preferred_start: usize,
+    active_step_idx: &mut Signal<Option<usize>>,
+    active_step_range: &mut Signal<(usize, usize)>,
+) {
+    let (next_idx, next_range) = compute_initial_step_selection(steps, preferred_start);
+    active_step_idx.set(next_idx);
+    active_step_range.set(next_range);
 }
 
 fn mark_as_custom_studio_card(card: &mut CardData) {
@@ -2379,10 +2484,7 @@ fn toggle_card_link_marker(card: &mut CardData, marker: LinkMarkers, force_link_
 
 fn apply_sandbox_preset(
     preset: &SandboxPreset,
-    index: &CardIndex,
     editor_card: &mut Signal<CardData>,
-    active_step_idx: &mut Signal<Option<usize>>,
-    active_step_range: &mut Signal<(usize, usize)>,
     active_query: &mut Signal<Option<ActiveRequirementQuery>>,
     is_playing: &mut Signal<bool>,
 ) {
@@ -2403,7 +2505,6 @@ fn apply_sandbox_preset(
         art: None,
         release_date: 0,
     };
-    sync_step_signals_for_card(&synthetic, index, 0, active_step_idx, active_step_range);
     active_query.set(None);
     editor_card.set(synthetic);
 }
@@ -2663,6 +2764,25 @@ impl ExplorerPaginationController {
 
         replace_route_page
     }
+}
+
+/// Freezes the background workspace's `(q, remembered_browse_page)` props while the Card Database Explorer
+/// modal is open (`overlay_is_open == true`) so typing in `#explorer-search-input` never forces Dioxus to
+/// re-render `WorkspaceRouteContent` or mutate background `.workspace-grid` DOM nodes behind the backdrop.
+fn resolve_workspace_route_query_and_page(
+    cache: &mut (String, usize),
+    overlay_is_open: bool,
+    q: &str,
+    remembered_browse_page: usize,
+) -> (String, usize) {
+    if !overlay_is_open {
+        if cache.0 != q {
+            cache.0.clear();
+            cache.0.push_str(q);
+        }
+        cache.1 = remembered_browse_page;
+    }
+    cache.clone()
 }
 
 #[cfg(test)]
@@ -3173,5 +3293,209 @@ mod tests {
         assert_eq!(ctrl.pagination.anchor_idx, 0);
         assert_eq!(ctrl.remembered_page(8, 120), 0);
         assert_eq!(ctrl.effective_page(true, 8, 120), 0);
+    }
+
+    #[test]
+    fn resolve_or_compile_card_cached_and_step_selection_reuse_compiled_steps_without_recompiling()
+    {
+        let idx_rc = Rc::new(CardIndex::builtin_demo_index());
+        let cache = std::cell::RefCell::new(None::<CachedCompiledCard>);
+
+        let card = idx_rc
+            .get_card(DEFAULT_CARD_ID)
+            .expect("Big Welcome Labrynth")
+            .clone();
+
+        // First call compiles the card and populates the cache (`desc_changed == false`)
+        let (doc1, steps1, reqs1, arch1, desc_changed1) =
+            resolve_or_compile_card_cached(&cache, &card, &idx_rc);
+        assert!(!desc_changed1);
+        assert!(!steps1.is_empty());
+
+        let (init_idx, init_range) = compute_initial_step_selection(&steps1, 0);
+        assert_eq!(init_idx, Some(0));
+        assert!(init_range.1 >= 1);
+
+        // Second call with the same card and index reuses Rc pointers from cache
+        let (doc2, steps2, reqs2, arch2, desc_changed2) =
+            resolve_or_compile_card_cached(&cache, &card, &idx_rc);
+        assert!(!desc_changed2);
+        assert_eq!(doc1.raw_text, doc2.raw_text);
+        assert_eq!(steps1.len(), steps2.len());
+        assert!(Rc::ptr_eq(&reqs1, &reqs2));
+        assert!(Rc::ptr_eq(&arch1, &arch2));
+
+        // Editing the card description (e.g. in Studio) flags `desc_changed == true` and updates steps
+        let mut edited = card.clone();
+        edited.desc = "Draw 1 card.".to_string();
+        let (_, steps_edited, _, _, desc_changed3) =
+            resolve_or_compile_card_cached(&cache, &edited, &idx_rc);
+        assert!(desc_changed3);
+        assert_eq!(steps_edited.len(), 1);
+        assert_eq!(
+            compute_initial_step_selection(&steps_edited, 99),
+            (Some(0), (0, 1))
+        );
+
+        // Empty-step cards (e.g. Normal Monster flavor text) resolve to `(None, (0, 0))`
+        assert_eq!(compute_initial_step_selection(&[], 0), (None, (0, 0)));
+    }
+
+    #[test]
+    fn resolve_corpus_fallback_for_route_tracks_corpus_routes_and_preserves_on_browse_and_studio() {
+        let (cid, tab) = resolve_corpus_fallback_for_route(
+            &Route::CardTab {
+                card_id: 46986414,
+                tab: WorkspaceTab::Archetype,
+                q: String::new(),
+            },
+            DEFAULT_CARD_ID,
+            WorkspaceTab::Matches,
+        );
+        assert_eq!(cid, 46986414);
+        assert_eq!(tab, WorkspaceTab::Archetype);
+
+        // Navigating to /browse or /studio preserves the last corpus card ID and tab
+        assert_eq!(
+            resolve_corpus_fallback_for_route(
+                &Route::Browse {
+                    q: String::new(),
+                    page: 0
+                },
+                cid,
+                tab,
+            ),
+            (46986414, WorkspaceTab::Archetype)
+        );
+        assert_eq!(
+            resolve_corpus_fallback_for_route(&Route::Studio { q: String::new() }, cid, tab),
+            (46986414, WorkspaceTab::Archetype)
+        );
+        assert_eq!(
+            resolve_corpus_fallback_for_route(
+                &Route::CardTab {
+                    card_id: 99999999,
+                    tab: WorkspaceTab::Studio,
+                    q: String::new(),
+                },
+                cid,
+                tab,
+            ),
+            (46986414, WorkspaceTab::Archetype)
+        );
+    }
+
+    #[test]
+    fn explorer_focus_controller_focuses_search_input_on_every_open_and_never_steals_focus_while_open(
+    ) {
+        let mut ctrl = ExplorerFocusController::new();
+        assert!(!ctrl.was_overlay_open);
+
+        // 1. Steady-state closed renders (e.g. `/` or `/card/:id/matches`) do not trigger modal focus actions
+        assert_eq!(ctrl.sync(false), ExplorerFocusAction::None);
+        assert_eq!(ctrl.sync(false), ExplorerFocusAction::None);
+        assert!(!ctrl.was_overlay_open);
+
+        // 2. First open of `/browse` (via clicking topbar search bar, Browse button, or direct `/browse` boot)
+        //    must focus `#explorer-search-input`
+        assert_eq!(ctrl.sync(true), ExplorerFocusAction::FocusSearchInput);
+        assert!(ctrl.was_overlay_open);
+
+        // 3. Re-renders while already inside the open modal (typing query, clicking filter buttons,
+        //    interacting with `#explorer-archetype-input`, changing sort order, or paginating)
+        //    must NEVER steal focus back to `#explorer-search-input`
+        for _ in 0..5 {
+            assert_eq!(ctrl.sync(true), ExplorerFocusAction::None);
+            assert!(ctrl.was_overlay_open);
+        }
+
+        // 4. Closing the modal (Escape, backdrop click, Close button, or selecting a card)
+        //    blurs modal controls and resets state to closed
+        assert_eq!(ctrl.sync(false), ExplorerFocusAction::BlurModalControls);
+        assert!(!ctrl.was_overlay_open);
+        assert_eq!(ctrl.sync(false), ExplorerFocusAction::None);
+
+        // 5. Second and third close-and-reopen cycles must focus `#explorer-search-input` every single time
+        for _ in 0..3 {
+            assert_eq!(ctrl.sync(true), ExplorerFocusAction::FocusSearchInput);
+            assert!(ctrl.was_overlay_open);
+            assert_eq!(ctrl.sync(true), ExplorerFocusAction::None);
+            assert_eq!(ctrl.sync(false), ExplorerFocusAction::BlurModalControls);
+            assert!(!ctrl.was_overlay_open);
+        }
+
+        // 6. Cold boot directly onto `/browse` (`overlay_is_open = true` on initial render)
+        //    must immediately focus `#explorer-search-input`
+        let mut cold_browse_ctrl = ExplorerFocusController::new();
+        assert_eq!(
+            cold_browse_ctrl.sync(true),
+            ExplorerFocusAction::FocusSearchInput
+        );
+        assert_eq!(cold_browse_ctrl.sync(true), ExplorerFocusAction::None);
+
+        // 7. Simulated `use_hook` render passes (`Rc::clone` per render): state inside
+        //    `Rc<Cell<ExplorerFocusController>>` must persist across renders so typing into
+        //    modal filter inputs (`min_atk`, `archetype`, `sort`) never steals focus back
+        //    to `#explorer-search-input`, and closing the modal emits `BlurModalControls`.
+        let hook_slot = Rc::new(std::cell::Cell::new(ExplorerFocusController::new()));
+        assert_eq!(
+            ExplorerFocusController::sync_rc(&hook_slot.clone(), false),
+            ExplorerFocusAction::None
+        );
+        assert_eq!(
+            ExplorerFocusController::sync_rc(&hook_slot.clone(), true),
+            ExplorerFocusAction::FocusSearchInput
+        );
+        for _ in 0..6 {
+            assert_eq!(
+                ExplorerFocusController::sync_rc(&hook_slot.clone(), true),
+                ExplorerFocusAction::None
+            );
+        }
+        assert_eq!(
+            ExplorerFocusController::sync_rc(&hook_slot.clone(), false),
+            ExplorerFocusAction::BlurModalControls
+        );
+        assert_eq!(
+            ExplorerFocusController::sync_rc(&hook_slot.clone(), false),
+            ExplorerFocusAction::None
+        );
+    }
+
+    #[test]
+    fn workspace_route_query_and_page_freeze_while_explorer_overlay_is_open() {
+        // Simulate `use_hook(|| Rc::new(RefCell::new((initial_q, 0usize))))` cloning the Rc on every render pass
+        let hook_slot = Rc::new(std::cell::RefCell::new((String::new(), 0usize)));
+        let render_pass = |overlay_is_open: bool, q: &str, page: usize| -> (String, usize) {
+            let cloned_hook = hook_slot.clone();
+            let mut guard = cloned_hook.borrow_mut();
+            resolve_workspace_route_query_and_page(&mut guard, overlay_is_open, q, page)
+        };
+
+        // When overlay is closed, changes to `q` and `remembered_browse_page` propagate immediately and persist across renders
+        assert_eq!(render_pass(false, "", 0), (String::new(), 0));
+        assert_eq!(render_pass(false, "initial", 2), ("initial".to_string(), 2));
+
+        // While the Explorer modal is open (`overlay_is_open == true`), typing keystrokes or changing
+        // filtered page counts must keep `WorkspaceRouteContent`'s `(ws_q, ws_remembered_browse_page)` frozen
+        for typed in ["d", "da", "dar", "dark", "dark m", "dark magician"] {
+            assert_eq!(render_pass(true, typed, 0), ("initial".to_string(), 2));
+        }
+
+        // Closing the modal or selecting a card (`overlay_is_open == false`) updates the cached props in the shared Rc<RefCell<...>>
+        assert_eq!(
+            render_pass(false, "dark magician", 1),
+            ("dark magician".to_string(), 1)
+        );
+
+        // Reopening `/browse` after closing with a non-empty query retains `"dark magician"` rather than reverting to `""`
+        assert_eq!(
+            render_pass(true, "dark magician", 1),
+            ("dark magician".to_string(), 1)
+        );
+        assert_eq!(
+            render_pass(true, "dark magician girl", 0),
+            ("dark magician".to_string(), 1)
+        );
     }
 }

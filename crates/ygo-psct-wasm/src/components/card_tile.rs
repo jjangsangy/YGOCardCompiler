@@ -114,9 +114,11 @@ pub fn CardTileView(
                 "data-card-id": "{cid}",
                 "data-artwork-state": "{initial_art_state}",
                 onmouseenter: move |evt| {
-                    if let Some(sig) = hovered_card {
-                        let coords = evt.client_coordinates();
-                        show_hover_card_signal(sig, cid, coords.x, coords.y);
+                    if !crate::bridge::is_coarse_touch_environment() {
+                        if let Some(sig) = hovered_card {
+                            let coords = evt.client_coordinates();
+                            show_hover_card_signal(sig, cid, coords.x, coords.y);
+                        }
                     }
                 },
                 img {
@@ -138,9 +140,11 @@ pub fn CardTileView(
             div {
                 class: "{meta_cls}",
                 onmouseenter: move |evt| {
-                    if let Some(sig) = hovered_card {
-                        let coords = evt.client_coordinates();
-                        show_hover_card_signal(sig, cid, coords.x, coords.y);
+                    if !crate::bridge::is_coarse_touch_environment() {
+                        if let Some(sig) = hovered_card {
+                            let coords = evt.client_coordinates();
+                            show_hover_card_signal(sig, cid, coords.x, coords.y);
+                        }
                     }
                 },
                 span { class: "{name_cls}", "{card.name}" }

@@ -57,6 +57,12 @@ extern "C" {
 
     #[wasm_bindgen(js_namespace = ["window", "__YGO_STORAGE__"], js_name = loadBrowseSessionState, catch)]
     fn load_browse_session_state_js(expected_q: &str) -> Result<JsValue, JsValue>;
+
+    #[wasm_bindgen(js_namespace = ["window", "__YGO_STORAGE__"], js_name = focusExplorerSearchInput, catch)]
+    fn focus_explorer_search_input_js() -> Result<(), JsValue>;
+
+    #[wasm_bindgen(js_namespace = ["window", "__YGO_STORAGE__"], js_name = blurExplorerSearchInput, catch)]
+    fn blur_explorer_search_input_js() -> Result<(), JsValue>;
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -149,6 +155,22 @@ pub fn load_browse_session_state(expected_q: &str) -> Option<(usize, usize, usiz
 pub fn load_browse_session_state(_expected_q: &str) -> Option<(usize, usize, usize)> {
     None
 }
+
+#[cfg(target_arch = "wasm32")]
+pub fn focus_explorer_search_input() {
+    let _ = focus_explorer_search_input_js();
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub fn focus_explorer_search_input() {}
+
+#[cfg(target_arch = "wasm32")]
+pub fn blur_explorer_search_input() {
+    let _ = blur_explorer_search_input_js();
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub fn blur_explorer_search_input() {}
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct HoverPlacement {

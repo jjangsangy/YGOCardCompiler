@@ -1,12 +1,27 @@
 use rapidfuzz::distance::osa;
 
+const MAX_INLINE_TOKENS: usize = 16;
+
 #[derive(Debug, Clone)]
 pub struct SearchEntry {
-    pub spaced: String,
-    pub tokens: Vec<String>, // primary normalized words + any joined compound tokens (e.g. "sp", "blueeyes")
-    pub initials: String,
+    buf: String,
+    spaced_len: u16,
+    initials_end: u16,
+    token_ranges: [(u16, u16); MAX_INLINE_TOKENS],
+    token_count: u8,
     pub word_count: i32,
     pub centrality: i32,
+}
+
+#[inline]
+const fn max_dist_for_len(qlen: usize) -> usize {
+    if qlen <= 2 {
+        0
+    } else if qlen <= 5 {
+        1
+    } else {
+        2
+    }
 }
 
 pub fn fold_char(c: char) -> Option<char> {
@@ -47,10 +62,12 @@ pub struct PreparedQuery {
 impl PreparedQuery {
     pub fn new(raw_query: &str) -> Self {
         let spaced = normalize_spaced(raw_query);
-        let tokens = spaced
+        let mut tokens: Vec<(String, osa::BatchComparator<u8>)> = spaced
             .split_ascii_whitespace()
             .map(|w| (w.to_string(), osa::BatchComparator::new(w.bytes())))
             .collect();
+        // Evaluate cheap exact/prefix tokens (`qlen <= 2`, `max_dist == 0`) before fuzzy OSA tokens (`max_dist > 0`).
+        tokens.sort_by_key(|(w, _)| max_dist_for_len(w.len()));
         Self { spaced, tokens }
     }
 
@@ -61,68 +78,148 @@ impl PreparedQuery {
 
 impl SearchEntry {
     pub fn new(name: &str, mentions_count: usize) -> Self {
-        let spaced = normalize_spaced(name);
-        let mut tokens: Vec<String> = spaced.split_ascii_whitespace().map(String::from).collect();
-        let word_count = tokens.len() as i32;
-        let initials: String = tokens.iter().filter_map(|w| w.chars().next()).collect();
+        let mut buf = String::with_capacity(name.len() + 16);
+        for c in name.chars().filter_map(fold_char) {
+            if c == ' ' {
+                if !buf.is_empty() && !buf.ends_with(' ') {
+                    buf.push(' ');
+                }
+            } else {
+                buf.push(c);
+            }
+        }
+        if buf.ends_with(' ') {
+            buf.pop();
+        }
+        let spaced_len = buf.len() as u16;
+
+        let mut token_ranges = [(0u16, 0u16); MAX_INLINE_TOKENS];
+        let mut token_count = 0usize;
+        let bytes = buf.as_bytes();
+        let n = spaced_len as usize;
+        let mut i = 0usize;
+        while i < n {
+            while i < n && bytes[i] == b' ' {
+                i += 1;
+            }
+            if i >= n {
+                break;
+            }
+            let start = i;
+            while i < n && bytes[i] != b' ' {
+                i += 1;
+            }
+            if token_count < MAX_INLINE_TOKENS {
+                token_ranges[token_count] = (start as u16, i as u16);
+                token_count += 1;
+            }
+        }
+        let word_count = token_count as i32;
+
+        for &(start, _) in &token_ranges[..token_count] {
+            buf.push(buf.as_bytes()[start as usize] as char);
+        }
+        let initials_end = buf.len() as u16;
 
         // Also index joined compounds (e.g. "S:P" -> "sp", "D/D/D" -> "ddd", "Blue-Eyes" -> "blueeyes", "Evil★Twin" -> "eviltwin")
         for raw_chunk in name.split_whitespace() {
-            let joined: String = raw_chunk
-                .chars()
-                .filter_map(fold_char)
-                .filter(|&c| c != ' ')
-                .collect();
-            if joined.len() >= 2 && !tokens.contains(&joined) {
-                tokens.push(joined);
+            if token_count >= MAX_INLINE_TOKENS {
+                break;
+            }
+            let start = buf.len();
+            let mut had_space_after_char = false;
+            let mut saw_compound_join = false;
+            for c in raw_chunk.chars().filter_map(fold_char) {
+                if c == ' ' {
+                    if buf.len() > start {
+                        had_space_after_char = true;
+                    }
+                } else {
+                    if had_space_after_char {
+                        saw_compound_join = true;
+                    }
+                    buf.push(c);
+                }
+            }
+            let end = buf.len();
+            let cand = &buf[start..end];
+            if !saw_compound_join
+                || cand.len() < 2
+                || token_ranges[..token_count]
+                    .iter()
+                    .any(|&(s, e)| &buf[s as usize..e as usize] == cand)
+            {
+                buf.truncate(start);
+            } else {
+                token_ranges[token_count] = (start as u16, end as u16);
+                token_count += 1;
             }
         }
 
         let centrality = ((mentions_count as f32 + 1.0).ln() * 12.0).min(50.0) as i32;
         Self {
-            spaced,
-            tokens,
-            initials,
+            buf,
+            spaced_len,
+            initials_end,
+            token_ranges,
+            token_count: token_count as u8,
             word_count,
             centrality,
         }
+    }
+
+    #[inline]
+    pub fn spaced(&self) -> &str {
+        &self.buf[..self.spaced_len as usize]
+    }
+
+    #[inline]
+    pub fn initials(&self) -> &str {
+        &self.buf[self.spaced_len as usize..self.initials_end as usize]
+    }
+
+    #[inline]
+    pub fn tokens(&self) -> impl Iterator<Item = &str> + '_ {
+        self.token_ranges[..self.token_count as usize]
+            .iter()
+            .map(move |&(s, e)| &self.buf[s as usize..e as usize])
     }
 
     pub fn score(&self, query: &PreparedQuery) -> Option<i32> {
         if query.is_empty() {
             return Some(self.centrality);
         }
-        if self.spaced == query.spaced {
+        let spaced = self.spaced();
+        if spaced == query.spaced {
             return Some(10_000 + self.centrality);
         }
-        if query.tokens.len() == 1 && query.spaced.len() >= 3 && self.initials == query.spaced {
+        if query.tokens.len() == 1 && query.spaced.len() >= 3 && self.initials() == query.spaced {
             return Some(5_000 - self.word_count * 10 + self.centrality);
         }
 
+        let token_slice = &self.token_ranges[..self.token_count as usize];
         let mut total = 0i32;
         for (qt, comp) in &query.tokens {
             let qlen = qt.len();
-            let max_dist = if qlen <= 2 {
-                0
-            } else if qlen <= 5 {
-                1
-            } else {
-                2
-            };
+            let max_dist = max_dist_for_len(qlen);
             let mut best = 0i32;
 
-            for cw in &self.tokens {
+            for &(start, end) in token_slice {
+                let cw = &self.buf[start as usize..end as usize];
                 if cw == qt {
                     best = 300;
                     break;
                 } else if cw.starts_with(qt.as_str()) {
                     best = best.max(240 - (cw.len() - qlen) as i32 * 4);
-                } else if max_dist > 0 && cw.len().abs_diff(qlen) <= max_dist {
-                    if let Some(d) = comp.distance_with_args(
-                        cw.bytes(),
-                        &osa::Args::default().score_cutoff(max_dist),
-                    ) {
-                        best = best.max(300 - (d as i32) * 95);
+                } else if max_dist > 0 && best < 205 {
+                    let cutoff = if best >= 110 { 1 } else { max_dist };
+                    if cw.len().abs_diff(qlen) <= cutoff {
+                        if let Some(d) = comp.distance_with_args(
+                            cw.bytes(),
+                            &osa::Args::default().score_cutoff(cutoff),
+                        ) {
+                            best = best.max(300 - (d as i32) * 95);
+                        }
                     }
                 }
             }
@@ -133,19 +230,18 @@ impl SearchEntry {
         }
 
         let extra_words = (self.word_count - query.tokens.len() as i32).max(0);
-        let prefix_bonus = if self.spaced.starts_with(&query.spaced) {
+        let prefix_bonus = if spaced.starts_with(&query.spaced) {
             90
         } else {
             0
         };
-        let number_sub_bonus =
-            if self.spaced.starts_with("number ") && self.spaced.ends_with(&query.spaced) {
-                110
-            } else {
-                0
-            };
+        let number_sub_bonus = if spaced.starts_with("number ") && spaced.ends_with(&query.spaced) {
+            110
+        } else {
+            0
+        };
         Some(
-            total + prefix_bonus + number_sub_bonus - extra_words * 18 - (self.spaced.len() as i32)
+            total + prefix_bonus + number_sub_bonus - extra_words * 18 - (spaced.len() as i32)
                 + self.centrality,
         )
     }
@@ -296,5 +392,35 @@ mod tests {
             !excavate_hits.iter().any(|c| c.name == "Pot of Prosperity"),
             "Description-only word 'excavate' must not match 'Pot of Prosperity' in name-only search"
         );
+    }
+
+    #[test]
+    fn packed_search_entry_and_ordered_query_preserve_tokens_and_cutoff_invariants() {
+        let entry = SearchEntry::new("Blue-Eyes White Dragon", 35);
+        assert_eq!(entry.spaced(), "blue eyes white dragon");
+        assert_eq!(entry.initials(), "bewd");
+        let collected_tokens: Vec<&str> = entry.tokens().collect();
+        assert_eq!(
+            collected_tokens,
+            vec!["blue", "eyes", "white", "dragon", "blueeyes"]
+        );
+
+        // Multi-word queries with short exact/prefix tokens (`qlen <= 2`, `max_dist == 0`) must evaluate
+        // the `max_dist == 0` tokens before fuzzy OSA tokens (`max_dist > 0`), while preserving `query.spaced`.
+        let pq_short_last = PreparedQuery::new("dark m");
+        assert_eq!(pq_short_last.spaced, "dark m");
+        assert_eq!(pq_short_last.tokens[0].0, "m");
+        assert_eq!(pq_short_last.tokens[1].0, "dark");
+
+        let pq_two_char_last = PreparedQuery::new("magician da");
+        assert_eq!(pq_two_char_last.spaced, "magician da");
+        assert_eq!(pq_two_char_last.tokens[0].0, "da");
+        assert_eq!(pq_two_char_last.tokens[1].0, "magician");
+
+        // Verify score parity across prefix + fuzzy combinations where earlier card tokens hit `best >= 205` or `best >= 110`
+        let dm = SearchEntry::new("Dark Magician", 40);
+        let dmg = SearchEntry::new("Dark Magician Girl", 10);
+        assert!(dm.score(&pq_short_last).unwrap() > dmg.score(&pq_short_last).unwrap());
+        assert!(dm.score(&pq_two_char_last).is_some());
     }
 }

@@ -258,6 +258,9 @@ fn hover_clause_step_range(
     active_step_idx: &mut Signal<Option<usize>>,
     active_step_range: &mut Signal<(usize, usize)>,
 ) {
+    if crate::bridge::is_coarse_touch_environment() {
+        return;
+    }
     if count > 0 && !is_playing() {
         let range = resolve_highlighted_step_range(steps, start, count);
         active_step_idx.set(Some(range.0));
@@ -911,10 +914,14 @@ pub fn PsctSentenceView(
                                             active_conjunction.set(Some(conj_kind));
                                         },
                                         onmouseenter: move |_| {
-                                            active_conjunction.set(Some(conj_kind));
+                                            if !crate::bridge::is_coarse_touch_environment() {
+                                                active_conjunction.set(Some(conj_kind));
+                                            }
                                         },
                                         onmouseleave: move |_| {
-                                            active_conjunction.set(None);
+                                            if !crate::bridge::is_coarse_touch_environment() {
+                                                active_conjunction.set(None);
+                                            }
                                         },
                                         "{conj_text}"
                                         if show_clause_badges {
@@ -1100,7 +1107,7 @@ pub fn PsctLeavesView(
                                 "data-card-id": "{id}",
                                 "data-card-name": "{name}",
                                 onmouseenter: move |evt| {
-                                    if id > 0 {
+                                    if id > 0 && !crate::bridge::is_coarse_touch_environment() {
                                         if let Some(sig) = hovered_card {
                                             let coords = evt.client_coordinates();
                                             show_hover_card_signal(sig, id, coords.x, coords.y);

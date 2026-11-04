@@ -1,3 +1,4 @@
+use crate::archetype::with_ascii_lowercase;
 use crate::db::CardIndex;
 use crate::lexer::{
     is_replacement_effect_quote, tokenize_psct, HeadCategory, ProtectionMap, SpannedToken,
@@ -266,9 +267,15 @@ impl NerEngine {
         out
     }
 
+    /// Returns `true` if the full `AhoCorasick` substring automaton has been initialized.
+    #[inline]
+    pub fn is_automaton_initialized(&self) -> bool {
+        self.automaton.get().is_some()
+    }
+
     pub fn lookup_exact(&self, name: &str) -> Option<&GazetteerEntry> {
-        let idx = self.lower_lookup.get(&name.to_ascii_lowercase())?;
-        self.entries.get(*idx)
+        let idx = with_ascii_lowercase(name, |lower| self.lower_lookup.get(lower).copied())?;
+        self.entries.get(idx)
     }
 }
 
@@ -706,13 +713,6 @@ fn lookup_single_card_id(
     index
         .and_then(|idx| idx.lookup_card_id_by_name(candidate))
         .or_else(|| ner.lookup_exact(candidate).and_then(|e| e.card_id))
-        .or_else(|| {
-            let matches = ner.find_longest_matches(candidate);
-            matches
-                .into_iter()
-                .find(|(sp, _)| sp.start == 0 && sp.end == candidate.len())
-                .and_then(|(_, e)| e.card_id)
-        })
 }
 
 fn resolve_card_entity(
@@ -1249,5 +1249,57 @@ mod tests {
             .filter(|l| matches!(l.entity, EntitySpan::Card { id: 89943723, .. }))
             .collect();
         assert_eq!(card_entities.len(), 1);
+    }
+
+    #[test]
+    fn lookup_single_card_id_and_annotate_clause_do_not_initialize_full_automaton() {
+        let index = CardIndex::builtin_demo_index();
+        let ner = index.ner();
+        assert!(
+            !ner.is_automaton_initialized(),
+            "CardIndex construction must not eagerly initialize full AhoCorasick automaton"
+        );
+
+        // 1. Exact card lookups (case-insensitive) resolve in O(1) without building the automaton
+        assert_eq!(
+            lookup_single_card_id("Dark Magician", ner, Some(&index)),
+            Some(46986414)
+        );
+        assert_eq!(
+            lookup_single_card_id("dark magician", ner, Some(&index)),
+            Some(46986414)
+        );
+        assert_eq!(
+            lookup_single_card_id("DARK MAGICIAN GIRL", ner, None),
+            Some(38033121)
+        );
+        assert!(!ner.is_automaton_initialized());
+
+        // 2. Non-exact / archetype / substring misses return None without building the automaton
+        for miss in [
+            "Labrynth",
+            "Tearlaments",
+            "Dark Magician monster",
+            "Nonexistent Card Name",
+            "Special Summon 1 Dark Magician",
+        ] {
+            assert_eq!(lookup_single_card_id(miss, ner, Some(&index)), None);
+            assert_eq!(lookup_single_card_id(miss, ner, None), None);
+        }
+        assert!(
+            !ner.is_automaton_initialized(),
+            "lookup_single_card_id misses must never trigger lazy AhoCorasick compilation"
+        );
+
+        // 3. Full clause annotation with quoted archetypes and cards also keeps the automaton uninitialized
+        let clause = r#"Special Summon 1 "Labrynth" monster from your hand or Deck, then add 1 "Dark Magician" from your GY to your hand."#;
+        let leaves = annotate_clause_span(clause, Span::new(0, clause.len()), ner, Some(&index));
+        assert!(leaves.iter().any(
+            |l| matches!(&l.entity, EntitySpan::Archetype { name, .. } if name == "Labrynth")
+        ));
+        assert!(leaves.iter().any(
+            |l| matches!(&l.entity, EntitySpan::Card { id: 46986414, name } if name == "Dark Magician")
+        ));
+        assert!(!ner.is_automaton_initialized());
     }
 }

@@ -14,12 +14,11 @@ import {
 import {
   EXPECTED_INDEX_SNAPSHOT_VERSION,
   type IndexLoadTelemetry,
-  loadIndexBinWithCache,
-  loadLocalPopularityWithCache,
-  loadPopularityDataWithCache,
   maybeDecompressGzip,
   POPULARITY_TTL_MS,
   type PopularityLoadTelemetry,
+  loadIndexBinWithCache as rawLoadIndexBinWithCache,
+  loadLocalPopularityWithCache as rawLoadLocalPopularityWithCache,
 } from "./index-idb-cache";
 import {
   ensureArtServiceWorkerReady,
@@ -33,9 +32,6 @@ export {
   ensureArtServiceWorkerReady,
   EXPECTED_INDEX_SNAPSHOT_VERSION,
   getSwArtTelemetry,
-  loadIndexBinWithCache,
-  loadLocalPopularityWithCache,
-  loadPopularityDataWithCache,
   maybeDecompressGzip,
   MAX_CARDS_PER_SECOND,
   MAX_PAGE_DOWNLOAD_CARDS,
@@ -65,6 +61,49 @@ export interface ArtRangeTelemetry {
 }
 
 const globalRateLimiter = new YgoProDeckRateLimiter();
+let inflightOrCachedIndexPromise: Promise<IndexLoadTelemetry> | null = null;
+let inflightOrCachedPopularityPromise: Promise<PopularityLoadTelemetry> | null =
+  null;
+
+export function loadIndexBinWithCache(
+  forceRefresh = false,
+): Promise<IndexLoadTelemetry> {
+  if (forceRefresh || !inflightOrCachedIndexPromise) {
+    const p = rawLoadIndexBinWithCache(forceRefresh).then((res) => {
+      if (!res.bytes || res.byteLength === 0) {
+        if (inflightOrCachedIndexPromise === p) {
+          inflightOrCachedIndexPromise = null;
+        }
+      }
+      return res;
+    });
+    if (!forceRefresh) {
+      inflightOrCachedIndexPromise = p;
+    }
+    return p;
+  }
+  return inflightOrCachedIndexPromise;
+}
+
+export function loadLocalPopularityWithCache(): Promise<PopularityLoadTelemetry> {
+  if (!inflightOrCachedPopularityPromise) {
+    const p = rawLoadLocalPopularityWithCache().then((res) => {
+      if (!res.sidecarBytes || res.sidecarBytes.byteLength === 0) {
+        if (inflightOrCachedPopularityPromise === p) {
+          inflightOrCachedPopularityPromise = null;
+        }
+      }
+      return res;
+    });
+    inflightOrCachedPopularityPromise = p;
+  }
+  return inflightOrCachedPopularityPromise;
+}
+
+export function loadPopularityDataWithCache(): Promise<PopularityLoadTelemetry> {
+  return loadLocalPopularityWithCache();
+}
+
 let observerInstalled = false;
 let wheelHandlerInstalled = false;
 let hoverControllerInstalled = false;
@@ -88,7 +127,9 @@ let wasmGridResizeCallback:
 let gridResizeControllerInstalled = false;
 let gridResizeObserver: ResizeObserver | null = null;
 const observedGridContainers = new WeakSet<Element>();
+let allCoreGridContainersObserved = false;
 let resizeRafId: number | null = null;
+let pendingForceGridResize = false;
 let lastExplorerCols = -1;
 let lastExplorerRows = -1;
 let lastDrawerCols = -1;
@@ -384,20 +425,30 @@ function observeGridContainers(): void {
   if (!gridResizeObserver || typeof document === "undefined") {
     return;
   }
-  const candidates: (Element | null)[] = [
+  const coreCandidates: (Element | null)[] = [
     document.documentElement,
     document.getElementById("card-list"),
     document.getElementById("view-corpus"),
-    document.getElementById("explorer-facet-panel"),
     document.querySelector(".overlay-pagination-toolbar"),
     document.querySelector(".right-stage-container"),
   ];
-  for (const el of candidates) {
-    if (el && !observedGridContainers.has(el)) {
+  let allCorePresent = true;
+  for (const el of coreCandidates) {
+    if (!el) {
+      allCorePresent = false;
+      continue;
+    }
+    if (!observedGridContainers.has(el)) {
       observedGridContainers.add(el);
       gridResizeObserver.observe(el);
     }
   }
+  const facetPanel = document.getElementById("explorer-facet-panel");
+  if (facetPanel && !observedGridContainers.has(facetPanel)) {
+    observedGridContainers.add(facetPanel);
+    gridResizeObserver.observe(facetPanel);
+  }
+  allCoreGridContainersObserved = allCorePresent;
 }
 
 function notifyGridResizeIfChanged(force = false): void {
@@ -428,17 +479,24 @@ function notifyGridResizeIfChanged(force = false): void {
   }
 }
 
-function scheduleGridResizeMeasurement(): void {
+function scheduleGridResizeMeasurement(force = false): void {
+  if (force) {
+    pendingForceGridResize = true;
+  }
   if (typeof window === "undefined" || resizeRafId !== null) {
     return;
   }
   if (typeof window.requestAnimationFrame === "function") {
     resizeRafId = window.requestAnimationFrame(() => {
       resizeRafId = null;
-      notifyGridResizeIfChanged(false);
+      const shouldForce = pendingForceGridResize;
+      pendingForceGridResize = false;
+      notifyGridResizeIfChanged(shouldForce);
     });
   } else {
-    notifyGridResizeIfChanged(false);
+    const shouldForce = pendingForceGridResize;
+    pendingForceGridResize = false;
+    notifyGridResizeIfChanged(shouldForce);
   }
 }
 
@@ -474,10 +532,126 @@ export function registerGridResizeCallback(
   wasmGridResizeCallback = onResize;
   installGridResizeController();
   observeGridContainers();
-  notifyGridResizeIfChanged(true);
+  scheduleGridResizeMeasurement(true);
 }
 
 const BROWSE_SESSION_STORAGE_KEY = "ygo_explorer_browse_state_v1";
+let explorerFocusRafId: number | null = null;
+
+function cancelPendingExplorerFocus(): void {
+  if (
+    explorerFocusRafId !== null &&
+    typeof window !== "undefined" &&
+    typeof window.cancelAnimationFrame === "function"
+  ) {
+    window.cancelAnimationFrame(explorerFocusRafId);
+    explorerFocusRafId = null;
+  }
+}
+
+function applyFocusToExplorerInput(onlyIfModalNotFocused: boolean): boolean {
+  if (typeof document === "undefined") {
+    return false;
+  }
+  const topbarInput = document.getElementById("card-search-input");
+  if (
+    topbarInput instanceof HTMLElement &&
+    document.activeElement === topbarInput
+  ) {
+    topbarInput.blur();
+  }
+  const modal = document.getElementById("search-overlay-modal");
+  if (!modal) {
+    return false;
+  }
+  if (!modal.classList.contains("open")) {
+    modal.classList.add("open");
+  }
+  const explorerInput = document.getElementById(
+    "explorer-search-input",
+  ) as HTMLInputElement | null;
+  if (!explorerInput) {
+    return false;
+  }
+  const active = document.activeElement;
+  if (active === explorerInput) {
+    return true;
+  }
+  if (
+    onlyIfModalNotFocused &&
+    active instanceof Element &&
+    modal.contains(active) &&
+    active !== modal &&
+    active.id !== "view-corpus"
+  ) {
+    return true;
+  }
+  try {
+    explorerInput.focus({ preventScroll: true });
+  } catch {
+    explorerInput.focus();
+  }
+  try {
+    const len = explorerInput.value.length;
+    explorerInput.setSelectionRange(len, len);
+  } catch {
+    // Ignore selection range errors if unsupported
+  }
+  return document.activeElement === explorerInput;
+}
+
+export function focusExplorerSearchInput(): void {
+  if (typeof window === "undefined" || typeof document === "undefined") {
+    return;
+  }
+  cancelPendingExplorerFocus();
+  applyFocusToExplorerInput(false);
+
+  queueMicrotask(() => {
+    const modal = document.getElementById("search-overlay-modal");
+    if (
+      modal?.classList.contains("open") ||
+      window.location.pathname === "/browse"
+    ) {
+      applyFocusToExplorerInput(true);
+    }
+  });
+
+  if (typeof window.requestAnimationFrame === "function") {
+    explorerFocusRafId = window.requestAnimationFrame(() => {
+      explorerFocusRafId = null;
+      const modal = document.getElementById("search-overlay-modal");
+      if (
+        modal?.classList.contains("open") ||
+        window.location.pathname === "/browse"
+      ) {
+        applyFocusToExplorerInput(true);
+      }
+    });
+  }
+}
+
+export function blurExplorerSearchInput(): void {
+  if (typeof document === "undefined") {
+    return;
+  }
+  cancelPendingExplorerFocus();
+  const topbarInput = document.getElementById("card-search-input");
+  if (
+    topbarInput instanceof HTMLElement &&
+    document.activeElement === topbarInput
+  ) {
+    topbarInput.blur();
+  }
+  const modal = document.getElementById("search-overlay-modal");
+  if (modal) {
+    modal.classList.remove("open");
+    const active = document.activeElement;
+    if (active instanceof HTMLElement && modal.contains(active)) {
+      active.blur();
+    }
+  }
+}
 
 export function isCoarseTouchEnvironment(): boolean {
   if (lastPointerType === "touch") {
@@ -551,7 +725,11 @@ function hideHoverPreviewDomImmediate(): void {
     return;
   }
   const preview = document.getElementById("card-hover-preview");
-  if (preview) {
+  if (
+    preview &&
+    (preview.getAttribute("data-hover-visible") === "true" ||
+      preview.classList.contains("visible"))
+  ) {
     preview.classList.remove("visible");
     preview.setAttribute("data-hover-visible", "false");
     preview.setAttribute("aria-hidden", "true");
@@ -935,6 +1113,46 @@ function installCardHoverController(): void {
     },
     { capture: true },
   );
+  document.addEventListener("keydown", (evt: KeyboardEvent) => {
+    if (evt.defaultPrevented) {
+      return;
+    }
+    if (evt.key === "Escape") {
+      const modal = document.getElementById("search-overlay-modal");
+      if (modal?.classList.contains("open")) {
+        const dialog = document.getElementById("view-corpus");
+        const active = document.activeElement;
+        if (!dialog || !active || !dialog.contains(active)) {
+          const closeBtn = document.getElementById("close-search-overlay-btn");
+          if (closeBtn instanceof HTMLElement) {
+            evt.preventDefault();
+            closeBtn.click();
+          }
+        }
+      }
+      return;
+    }
+    if (evt.key === "/" && !evt.ctrlKey && !evt.metaKey && !evt.altKey) {
+      const active = document.activeElement;
+      const isEditable =
+        active instanceof HTMLInputElement ||
+        active instanceof HTMLTextAreaElement ||
+        active instanceof HTMLSelectElement ||
+        (active instanceof HTMLElement && active.isContentEditable);
+      if (!isEditable) {
+        evt.preventDefault();
+        const modal = document.getElementById("search-overlay-modal");
+        if (modal?.classList.contains("open")) {
+          focusExplorerSearchInput();
+        } else {
+          const trigger = document.getElementById("card-search-input");
+          if (trigger instanceof HTMLElement) {
+            trigger.click();
+          }
+        }
+      }
+    }
+  });
 
   if (typeof window !== "undefined") {
     window.addEventListener("blur", dismissAll, { passive: true });
@@ -995,11 +1213,19 @@ function installScrollPreservationController(): void {
   let preservedScrollX = 0;
   let preservedScrollY = 0;
   let preserveScrollUntil = 0;
+  let scrollRestoreMicrotaskPending = false;
+  let scrollRestoreRafId: number | null = null;
   let lastKnownCardId =
     extractRouteDescriptor(window.location.pathname).cardId ?? "92714517";
 
   const restorePreservedScroll = (): void => {
     if (performance.now() > preserveScrollUntil) {
+      return;
+    }
+    if (
+      Math.abs(window.scrollY - preservedScrollY) <= 1 &&
+      Math.abs(window.scrollX - preservedScrollX) <= 1
+    ) {
       return;
     }
     const maxScrollY = Math.max(
@@ -1016,15 +1242,25 @@ function installScrollPreservationController(): void {
   };
 
   const lockCurrentScrollPosition = (durationMs = 300): void => {
-    preservedScrollX = window.scrollX;
-    preservedScrollY = window.scrollY;
-    preserveScrollUntil = Math.max(
-      preserveScrollUntil,
-      performance.now() + durationMs,
-    );
-    queueMicrotask(restorePreservedScroll);
-    if (typeof window.requestAnimationFrame === "function") {
-      window.requestAnimationFrame(() => {
+    const now = performance.now();
+    if (now >= preserveScrollUntil - 200 || window.scrollY > 0) {
+      preservedScrollX = window.scrollX;
+      preservedScrollY = window.scrollY;
+    }
+    preserveScrollUntil = Math.max(preserveScrollUntil, now + durationMs);
+    if (!scrollRestoreMicrotaskPending) {
+      scrollRestoreMicrotaskPending = true;
+      queueMicrotask(() => {
+        scrollRestoreMicrotaskPending = false;
+        restorePreservedScroll();
+      });
+    }
+    if (
+      scrollRestoreRafId === null &&
+      typeof window.requestAnimationFrame === "function"
+    ) {
+      scrollRestoreRafId = window.requestAnimationFrame(() => {
+        scrollRestoreRafId = null;
         restorePreservedScroll();
       });
     }
@@ -1032,7 +1268,12 @@ function installScrollPreservationController(): void {
 
   const handleTabOrInlineTrigger = (evt: Event): void => {
     const target = evt.target;
-    if (!(target instanceof Element) || !target.closest(".mdm-archetype-combobox")) {
+    if (
+      document.querySelector(".mdm-archetype-combobox-field.is-open") !==
+        null &&
+      (!(target instanceof Element) ||
+        !target.closest(".mdm-archetype-combobox"))
+    ) {
       const openComboboxes = document.querySelectorAll(
         ".mdm-archetype-combobox:has(.mdm-archetype-combobox-field.is-open)",
       );
@@ -1054,7 +1295,7 @@ function installScrollPreservationController(): void {
     }
     if (
       target.closest(
-        ".seg-tabs-group, .seg-tab-btn, .psct-entity-card, .psct-inline-chip, .studio-toggle-btn, .browse-overlay-btn, #close-search-overlay-btn",
+        ".seg-tabs-group, .seg-tab-btn, .psct-entity-card, .psct-inline-chip, .studio-toggle-btn, .browse-overlay-btn, #close-search-overlay-btn, #card-search-input, .topbar-search-trigger",
       )
     ) {
       lockCurrentScrollPosition(350);
@@ -1269,6 +1510,7 @@ function installArtworkDomObserver(): void {
   const observer = new MutationObserver((mutations) => {
     const toSchedule = new Set<Element>();
     let shouldResetLoreScroll = false;
+    let shouldObserveGrid = !allCoreGridContainersObserved;
     let shouldMeasureGrid = false;
 
     for (const m of mutations) {
@@ -1290,19 +1532,25 @@ function installArtworkDomObserver(): void {
           shouldResetLoreScroll = true;
         }
       } else if (m.type === "childList") {
-        if (
-          !shouldMeasureGrid &&
-          m.target instanceof Element &&
-          (m.target.id === "view-corpus" ||
-            m.target.id === "explorer-facet-panel" ||
-            m.target.closest("#view-corpus") !== null ||
-            m.target.closest(".right-stage-container") !== null)
-        ) {
-          shouldMeasureGrid = true;
+        for (let i = 0; i < m.removedNodes.length; i += 1) {
+          const removed = m.removedNodes[i];
+          if (
+            removed instanceof Element &&
+            removed.id === "explorer-facet-panel"
+          ) {
+            shouldMeasureGrid = true;
+          }
         }
         for (let i = 0; i < m.addedNodes.length; i += 1) {
           const node = m.addedNodes[i];
           if (node instanceof Element) {
+            if (
+              node.id === "explorer-facet-panel" ||
+              node.id === "view-corpus"
+            ) {
+              shouldObserveGrid = true;
+              shouldMeasureGrid = true;
+            }
             if (node.hasAttribute("data-artwork-url")) {
               toSchedule.add(node);
             }
@@ -1326,8 +1574,10 @@ function installArtworkDomObserver(): void {
       }
     }
 
-    if (shouldMeasureGrid) {
+    if (shouldObserveGrid) {
       observeGridContainers();
+    }
+    if (shouldMeasureGrid) {
       scheduleGridResizeMeasurement();
     }
 
@@ -1443,6 +1693,8 @@ declare global {
       isCoarseTouchEnvironment: typeof isCoarseTouchEnvironment;
       saveBrowseSessionState: typeof saveBrowseSessionState;
       loadBrowseSessionState: typeof loadBrowseSessionState;
+      focusExplorerSearchInput: typeof focusExplorerSearchInput;
+      blurExplorerSearchInput: typeof blurExplorerSearchInput;
       rateLimiter: YgoProDeckRateLimiter;
       sleepMs: typeof sleepMs;
     };
@@ -1476,6 +1728,8 @@ export function registerYgoStorageBridge(): void {
     isCoarseTouchEnvironment,
     saveBrowseSessionState,
     loadBrowseSessionState,
+    focusExplorerSearchInput,
+    blurExplorerSearchInput,
     rateLimiter: globalRateLimiter,
     sleepMs,
   };

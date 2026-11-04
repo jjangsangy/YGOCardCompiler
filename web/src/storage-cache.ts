@@ -13,13 +13,11 @@ import {
 } from "./art-pointer";
 import {
   EXPECTED_INDEX_SNAPSHOT_VERSION,
-  extractYgoProDeckOverlayTriplets,
-  formatStartDate60DaysAgo,
   type IndexLoadTelemetry,
   loadIndexBinWithCache,
   loadLocalPopularityWithCache,
   loadPopularityDataWithCache,
-  loadPopularityOverlayFromNetwork,
+  maybeDecompressGzip,
   POPULARITY_TTL_MS,
   type PopularityLoadTelemetry,
 } from "./index-idb-cache";
@@ -34,13 +32,11 @@ export const ART_CACHE_NAME = ARTWORK_CACHE_STORAGE_NAME;
 export {
   ensureArtServiceWorkerReady,
   EXPECTED_INDEX_SNAPSHOT_VERSION,
-  extractYgoProDeckOverlayTriplets,
-  formatStartDate60DaysAgo,
   getSwArtTelemetry,
   loadIndexBinWithCache,
   loadLocalPopularityWithCache,
   loadPopularityDataWithCache,
-  loadPopularityOverlayFromNetwork,
+  maybeDecompressGzip,
   MAX_CARDS_PER_SECOND,
   MAX_PAGE_DOWNLOAD_CARDS,
   MIN_REQUEST_SPACING_MS,
@@ -1430,8 +1426,6 @@ declare global {
       loadIndexBinWithCache: typeof loadIndexBinWithCache;
       loadLocalPopularityWithCache: typeof loadLocalPopularityWithCache;
       loadPopularityDataWithCache: typeof loadPopularityDataWithCache;
-      loadPopularityOverlayFromNetwork: typeof loadPopularityOverlayFromNetwork;
-      extractYgoProDeckOverlayTriplets: typeof extractYgoProDeckOverlayTriplets;
       loadCardArtRange: typeof loadCardArtRange;
       loadCardArtwork: typeof loadCardArtwork;
       resolveCardArtSliceUrl: typeof resolveCardArtSliceUrl;
@@ -1465,8 +1459,6 @@ export function registerYgoStorageBridge(): void {
     loadIndexBinWithCache,
     loadLocalPopularityWithCache,
     loadPopularityDataWithCache,
-    loadPopularityOverlayFromNetwork,
-    extractYgoProDeckOverlayTriplets,
     loadCardArtRange,
     loadCardArtwork,
     resolveCardArtSliceUrl,

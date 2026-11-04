@@ -9,6 +9,7 @@ const PKG_WASM_PATH = path.resolve(__dirname, "src/pkg/ygo_psct_wasm_bg.wasm");
 const DIST_DIR = path.resolve(__dirname, "dist");
 const fileBufferCache = new Map<string, { mtimeMs: number; buf: Buffer }>();
 const brotliBufferCache = new Map<string, { mtimeMs: number; buf: Buffer }>();
+const gzipBufferCache = new Map<string, { mtimeMs: number; buf: Buffer }>();
 
 function compressBrotliQuality11(raw: Buffer): Buffer {
   return zlib.brotliCompressSync(raw, {
@@ -19,26 +20,50 @@ function compressBrotliQuality11(raw: Buffer): Buffer {
   });
 }
 
-function ensureBrotliSidecar(filePath: string): Buffer {
+function getCachedBrotliBuffer(filePath: string, persistSidecar = false): Buffer {
   const stat = fs.statSync(filePath);
   const cached = brotliBufferCache.get(filePath);
   if (cached && cached.mtimeMs === stat.mtimeMs) {
     return cached.buf;
   }
-  const brPath = `${filePath}.br`;
-  if (fs.existsSync(brPath)) {
-    const brStat = fs.statSync(brPath);
-    if (brStat.mtimeMs >= stat.mtimeMs && brStat.size > 0) {
-      const brBuf = fs.readFileSync(brPath);
-      brotliBufferCache.set(filePath, { mtimeMs: stat.mtimeMs, buf: brBuf });
-      return brBuf;
+  const candidateBrPaths = [`${filePath}.br`];
+  if (filePath.startsWith(CANONICAL_DATA_DIR + path.sep)) {
+    const rel = path.relative(CANONICAL_DATA_DIR, filePath);
+    candidateBrPaths.push(`${path.resolve(DIST_DIR, "data", rel)}.br`);
+  }
+  for (const brPath of candidateBrPaths) {
+    if (fs.existsSync(brPath)) {
+      const brStat = fs.statSync(brPath);
+      if (brStat.mtimeMs >= stat.mtimeMs && brStat.size > 0) {
+        const brBuf = fs.readFileSync(brPath);
+        brotliBufferCache.set(filePath, { mtimeMs: stat.mtimeMs, buf: brBuf });
+        return brBuf;
+      }
     }
   }
-  const raw = fs.readFileSync(filePath);
+  const raw = getCachedFileBuffer(filePath);
   const brBuf = compressBrotliQuality11(raw);
-  fs.writeFileSync(brPath, brBuf);
+  if (persistSidecar) {
+    fs.writeFileSync(`${filePath}.br`, brBuf);
+  }
   brotliBufferCache.set(filePath, { mtimeMs: stat.mtimeMs, buf: brBuf });
   return brBuf;
+}
+
+function ensureBrotliSidecar(filePath: string): Buffer {
+  return getCachedBrotliBuffer(filePath, true);
+}
+
+function getCachedGzipBuffer(filePath: string): Buffer {
+  const stat = fs.statSync(filePath);
+  const cached = gzipBufferCache.get(filePath);
+  if (cached && cached.mtimeMs === stat.mtimeMs) {
+    return cached.buf;
+  }
+  const raw = getCachedFileBuffer(filePath);
+  const gzBuf = zlib.gzipSync(raw, { level: 9 });
+  gzipBufferCache.set(filePath, { mtimeMs: stat.mtimeMs, buf: gzBuf });
+  return gzBuf;
 }
 
 function resolveWasmFilePath(rawUrl: string): string | null {
@@ -121,7 +146,7 @@ function precompressDirectoryBrotli(dirPath: string): void {
       precompressDirectoryBrotli(fullPath);
     } else if (
       entry.isFile() &&
-      /\.(wasm|js|css)$/i.test(entry.name) &&
+      /\.(wasm|js|css|bin|json)$/i.test(entry.name) &&
       !entry.name.endsWith(".br")
     ) {
       ensureBrotliSidecar(fullPath);
@@ -156,6 +181,11 @@ function handleDataMiddleware(
   res: ServerResponse,
   next: () => void,
 ): void {
+  const method = req.method || "GET";
+  if (method !== "GET" && method !== "HEAD") {
+    next();
+    return;
+  }
   const rawUrl = req.url ? req.url.split("?")[0] : "";
   if (!rawUrl.startsWith("/data/")) {
     next();
@@ -169,19 +199,52 @@ function handleDataMiddleware(
     return;
   }
 
-  const fileBuf = getCachedFileBuffer(filePath);
-  const totalLength = fileBuf.byteLength;
   const contentType = filePath.endsWith(".json")
     ? "application/json; charset=utf-8"
     : "application/octet-stream";
 
   res.setHeader("Accept-Ranges", "bytes");
   res.setHeader("Access-Control-Allow-Origin", "*");
-
-  res.statusCode = 200;
   res.setHeader("Content-Type", contentType);
-  res.setHeader("Content-Length", String(totalLength));
-  res.end(fileBuf);
+
+  const isCompressible = /\.(bin|json)$/i.test(filePath) && !req.headers.range;
+  if (isCompressible) {
+    const acceptEncoding = String(req.headers["accept-encoding"] || "");
+    res.setHeader("Vary", "Accept-Encoding");
+    if (/\bbr\b/i.test(acceptEncoding)) {
+      const brBuf = getCachedBrotliBuffer(filePath, false);
+      res.statusCode = 200;
+      res.setHeader("Content-Encoding", "br");
+      res.setHeader("Content-Length", String(brBuf.byteLength));
+      if (method === "HEAD") {
+        res.end();
+      } else {
+        res.end(brBuf);
+      }
+      return;
+    }
+    if (/\bgzip\b/i.test(acceptEncoding)) {
+      const gzBuf = getCachedGzipBuffer(filePath);
+      res.statusCode = 200;
+      res.setHeader("Content-Encoding", "gzip");
+      res.setHeader("Content-Length", String(gzBuf.byteLength));
+      if (method === "HEAD") {
+        res.end();
+      } else {
+        res.end(gzBuf);
+      }
+      return;
+    }
+  }
+
+  const fileBuf = getCachedFileBuffer(filePath);
+  res.statusCode = 200;
+  res.setHeader("Content-Length", String(fileBuf.byteLength));
+  if (method === "HEAD") {
+    res.end();
+  } else {
+    res.end(fileBuf);
+  }
 }
 
 function handleSpaFallbackMiddleware(

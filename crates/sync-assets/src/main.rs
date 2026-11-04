@@ -1,14 +1,16 @@
 mod cdb;
 mod pack;
 
-pub use crate::cdb::load_cards_from_cdb;
+pub use crate::cdb::{load_cards_from_cdb, load_cdb_aliases};
 pub use crate::pack::{
-    compute_card_content_hash, diff_and_migrate_cards, is_valid_webp_container,
-    pack_missing_artworks, parse_mdm_pop_ranks_json, read_pack_slice, sync_popularity_sidecar,
-    sync_release_dates, verify_range_slice, AssetManifest, SyncDiffReport, MAX_PACK_CHUNK_BYTES,
+    compute_card_content_hash, compute_synthetic_popularity_ranks, diff_and_migrate_cards,
+    fetch_url_bytes, is_valid_webp_container, pack_missing_artworks, parse_mdm_pop_ranks_json,
+    read_pack_slice, sync_popularity_sidecar, sync_popularity_sidecar_with_corpus,
+    sync_release_dates, verify_range_slice, AssetManifest, SyncDiffReport, YgoCardMiscRow,
+    YgoImageEntry, YgoMiscEntry, YgoMiscResponse, MAX_PACK_CHUNK_BYTES,
 };
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -134,6 +136,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
 
+    let cdb_aliases: HashMap<u32, u32> = if let Some(ref cdb_path) = cards_cdb_path {
+        load_cdb_aliases(cdb_path).unwrap_or_default()
+    } else {
+        HashMap::new()
+    };
+
     let allow_network = cards_cdb_path.is_some();
     let diff = diff_and_migrate_cards(&mut cards, &mut manifest);
     sync_release_dates(
@@ -143,9 +151,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         Path::new("data/mdm-release-cache.json"),
         allow_network,
     );
-    let pop_ranked_count = sync_popularity_sidecar(
+    let pop_ranked_count = sync_popularity_sidecar_with_corpus(
+        &cards,
+        &cdb_aliases,
         &output_dir,
         Path::new("data/mdm-pop-cache.json"),
+        Path::new("data/ygo-misc-cache.json"),
         allow_network,
     )
     .unwrap_or(0);
@@ -435,5 +446,175 @@ mod tests {
             .expect("decode preserved popularity.bin");
         assert_eq!(decoded.len(), 3);
         let _ = fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn compute_synthetic_popularity_ranks_resolves_alt_arts_and_ranks_100_percent_of_cards() {
+        let cards = vec![
+            CardData {
+                id: 81439173,
+                alias: 0,
+                conditional_alias: None,
+                name: "Foolish Burial".to_string(),
+                card_type: CardType::SPELL,
+                atk: 0,
+                def: 0,
+                level: 0,
+                race: Race::empty(),
+                attribute: Attribute::empty(),
+                setcode: 0,
+                desc: "Send 1 monster from your Deck to the GY.".to_string(),
+                art: None,
+                release_date: 3000,
+            },
+            CardData {
+                id: 5405694,
+                alias: 0,
+                conditional_alias: None,
+                name: "Black Luster Soldier".to_string(),
+                card_type: CardType::MONSTER | CardType::RITUAL,
+                atk: 3000,
+                def: 2500,
+                level: 8,
+                race: Race::WARRIOR,
+                attribute: Attribute::EARTH,
+                setcode: 0x10cf,
+                desc: "You can Ritual Summon this card with \"Black Luster Ritual\".".to_string(),
+                art: None,
+                release_date: 1200,
+            },
+            CardData {
+                id: 101305001,
+                alias: 0,
+                conditional_alias: None,
+                name: "New OCG Pre-Release Monster".to_string(),
+                card_type: CardType::MONSTER | CardType::EFFECT,
+                atk: 1800,
+                def: 1000,
+                level: 4,
+                race: Race::CYBERSE,
+                attribute: Attribute::LIGHT,
+                setcode: 0,
+                desc: "If this card is Normal Summoned: Draw 1 card.".to_string(),
+                art: None,
+                release_date: 65000,
+            },
+        ];
+
+        // 81439174 is alt-art Foolish Burial in MDM (#63); 5405695 is promo alt-art Black Luster Soldier (#2722)
+        let mdm_entries = vec![(81439174u32, 63u16), (5405695u32, 2722u16)];
+        let mut cdb_aliases = HashMap::new();
+        cdb_aliases.insert(81439174u32, 81439173u32);
+
+        let ygo_rows = vec![
+            YgoCardMiscRow {
+                id: Some(81439173),
+                name: Some("Foolish Burial".to_string()),
+                card_images: vec![
+                    YgoImageEntry { id: 81439173 },
+                    YgoImageEntry { id: 81439174 },
+                ],
+                misc_info: vec![YgoMiscEntry {
+                    views: 1_500_000,
+                    viewsweek: 8_000,
+                    upvotes: 120,
+                    staple: Some("Yes".to_string()),
+                    beta_id: None,
+                }],
+            },
+            YgoCardMiscRow {
+                id: Some(5405694),
+                name: Some("Black Luster Soldier".to_string()),
+                card_images: vec![YgoImageEntry { id: 5405694 }, YgoImageEntry { id: 5405695 }],
+                misc_info: vec![YgoMiscEntry {
+                    views: 400_000,
+                    viewsweek: 900,
+                    upvotes: 45,
+                    staple: None,
+                    beta_id: None,
+                }],
+            },
+            YgoCardMiscRow {
+                id: Some(99887766),
+                name: Some("New OCG Pre-Release Monster".to_string()),
+                card_images: vec![YgoImageEntry { id: 99887766 }],
+                misc_info: vec![YgoMiscEntry {
+                    views: 25_000,
+                    viewsweek: 1_200,
+                    upvotes: 10,
+                    staple: None,
+                    beta_id: Some(101305001),
+                }],
+            },
+        ];
+
+        let ranks =
+            compute_synthetic_popularity_ranks(&cards, &mdm_entries, &cdb_aliases, &ygo_rows);
+        assert_eq!(ranks.len(), 3);
+        let rank_map: HashMap<u32, u16> = ranks.into_iter().collect();
+        assert_eq!(rank_map.get(&81439173), Some(&1));
+        assert_eq!(rank_map.get(&5405694), Some(&2));
+        assert_eq!(rank_map.get(&101305001), Some(&3));
+    }
+
+    #[test]
+    #[cfg(not(target_arch = "wasm32"))]
+    fn pure_rust_http_fetch_and_sqlite_reader_have_zero_external_binary_dependencies() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind ephemeral port");
+        let addr = listener.local_addr().expect("local addr");
+        let expected_payload = br#"[{"konamiID":"81439174","popRank":63}]"#;
+
+        let server = std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let mut req_buf = [0u8; 512];
+                let _ = stream.read(&mut req_buf);
+                let req_str = String::from_utf8_lossy(&req_buf);
+                assert!(
+                    req_str
+                        .to_ascii_lowercase()
+                        .contains("user-agent: ygocardcompiler-sync-assets"),
+                    "Pure-Rust HTTP client must send User-Agent header, got: {req_str}"
+                );
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    expected_payload.len()
+                );
+                let _ = stream.write_all(resp.as_bytes());
+                let _ = stream.write_all(expected_payload);
+            }
+        });
+
+        let url = format!("http://{addr}/test-mdm-pop.json");
+        let bytes = fetch_url_bytes(&url).expect("fetch_url_bytes over loopback");
+        server.join().expect("server thread");
+
+        let parsed = parse_mdm_pop_ranks_json(&bytes).expect("parse fetched JSON");
+        assert_eq!(parsed, vec![(81439174, 63)]);
+
+        // Also verify pure-Rust rusqlite reader on an in-memory/temp SQLite database
+        let tmp_db =
+            std::env::temp_dir().join(format!("ygo_pure_sqlite_test_{}.cdb", std::process::id()));
+        let _ = fs::remove_file(&tmp_db);
+        {
+            let conn = rusqlite::Connection::open(&tmp_db).expect("create temp cdb");
+            conn.execute_batch(
+                "CREATE TABLE datas (id INTEGER PRIMARY KEY, ot INTEGER, alias INTEGER, setcode INTEGER, type INTEGER, atk INTEGER, def INTEGER, level INTEGER, race INTEGER, attribute INTEGER, category INTEGER);
+                 CREATE TABLE texts (id INTEGER PRIMARY KEY, name TEXT, desc TEXT);
+                 INSERT INTO datas VALUES (81439173, 3, 0, 0, 2, 0, 0, 0, 0, 0, 0);
+                 INSERT INTO texts VALUES (81439173, 'Foolish Burial', 'Send 1 monster from your Deck to the GY.');
+                 INSERT INTO datas VALUES (81439174, 3, 81439173, 0, 2, 0, 0, 0, 0, 0, 0);
+                 INSERT INTO texts VALUES (81439174, 'Foolish Burial', 'Send 1 monster from your Deck to the GY.');",
+            )
+            .expect("seed temp cdb");
+        }
+        let loaded_cards = load_cards_from_cdb(&tmp_db).expect("load_cards_from_cdb via rusqlite");
+        assert_eq!(loaded_cards.len(), 1);
+        assert_eq!(loaded_cards[0].id, 81439173);
+        let loaded_aliases = load_cdb_aliases(&tmp_db).expect("load_cdb_aliases via rusqlite");
+        assert_eq!(loaded_aliases.get(&81439174), Some(&81439173));
+        let _ = fs::remove_file(&tmp_db);
     }
 }

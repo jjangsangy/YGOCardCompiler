@@ -23,7 +23,7 @@ pub const POPULARITY_SIDECAR_VERSION: u16 = 1;
 
 /// Current binary format version for `CardIndexSnapshot` (`cards-index.bin`).
 /// Bump whenever `CardIndexSnapshot`, `CardData`, `ArchetypeEntry`, or `ResolvedArchetype` fields change.
-pub const CARD_INDEX_SNAPSHOT_VERSION: u32 = 2;
+pub const CARD_INDEX_SNAPSHOT_VERSION: u32 = 3;
 
 /// Encodes `(card_id, pop_rank)` pairs into a compact 6-bytes-per-entry binary sidecar (`popularity.bin`).
 pub fn encode_popularity_sidecar(entries: &[(u32, u16)]) -> Vec<u8> {
@@ -193,7 +193,21 @@ impl CardSummary {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CardIndexSnapshot {
     pub version: u32,
-    pub cards: Vec<CardData>,
+    pub ids: Vec<u32>,
+    pub aliases: Vec<u32>,
+    pub conditional_aliases: Vec<Option<u32>>,
+    pub card_types: Vec<CardType>,
+    pub atks: Vec<i32>,
+    pub defs: Vec<i32>,
+    pub levels: Vec<u32>,
+    pub races: Vec<Race>,
+    pub attributes: Vec<Attribute>,
+    pub setcodes: Vec<u64>,
+    pub release_dates: Vec<u16>,
+    pub name_lengths: Vec<u8>,
+    pub names_utf8: String,
+    pub desc_lengths: Vec<u16>,
+    pub descs_utf8: String,
     pub archetypes: Vec<ArchetypeEntry>,
     /// Precomputed map from `mentioned_card_id` -> sorted list of `source_card_id`s that mention it as `EntitySpan::Card`.
     pub mentions_map: Vec<(u32, Vec<u32>)>,
@@ -219,11 +233,9 @@ pub struct CardIndex {
     name_ranks: Vec<u32>,
     /// Precomputed PSCT support centrality per card index (`incoming_mentions * 100 + outgoing_mentions`).
     centrality_scores: Vec<u32>,
-    /// Layer A MDM `popRank` per card index (`0` = unranked, `1..=65535` = rank where 1 is most popular).
+    /// External `popRank` per card index (`0` = unranked, `1..=65535` = rank where 1 is most popular).
     pop_ranks: Vec<u16>,
-    /// Layer B YGOPRODeck live overlay `(viewsweek, views)` per card index.
-    overlay_views: Vec<(u32, u32)>,
-    /// Precomputed composite popularity score (`Layer A + Layer B + Centrality`) per card index.
+    /// Precomputed popularity score per card index (pure `pop_ranks` when `> 0`, falling back to `centrality_scores` when `0`).
     popularity_scores: Vec<u64>,
     ner: NerEngine,
 }
@@ -271,7 +283,6 @@ impl CardIndex {
             name_ranks: Vec::new(),
             centrality_scores: Vec::new(),
             pop_ranks: Vec::new(),
-            overlay_views: Vec::new(),
             popularity_scores: Vec::new(),
             ner,
         };
@@ -301,13 +312,66 @@ impl CardIndex {
     /// Reconstructs a `CardIndex` from a `CardIndexSnapshot` (loaded from `cards-index.bin`).
     #[cfg_attr(target_arch = "wasm32", allow(unused_mut))]
     pub fn from_snapshot(mut snapshot: CardIndexSnapshot) -> Self {
+        let n = snapshot
+            .ids
+            .len()
+            .min(snapshot.aliases.len())
+            .min(snapshot.conditional_aliases.len())
+            .min(snapshot.card_types.len())
+            .min(snapshot.atks.len())
+            .min(snapshot.defs.len())
+            .min(snapshot.levels.len())
+            .min(snapshot.races.len())
+            .min(snapshot.attributes.len())
+            .min(snapshot.setcodes.len())
+            .min(snapshot.release_dates.len())
+            .min(snapshot.name_lengths.len())
+            .min(snapshot.desc_lengths.len());
+        let mut cards = Vec::with_capacity(n);
+        let mut n_off = 0usize;
+        let mut d_off = 0usize;
+        for i in 0..n {
+            let nl = snapshot.name_lengths[i] as usize;
+            let dl = snapshot.desc_lengths[i] as usize;
+            let n_end = n_off.saturating_add(nl);
+            let d_end = d_off.saturating_add(dl);
+            let name = snapshot
+                .names_utf8
+                .get(n_off..n_end)
+                .unwrap_or("")
+                .to_string();
+            let desc = snapshot
+                .descs_utf8
+                .get(d_off..d_end)
+                .unwrap_or("")
+                .to_string();
+            n_off = n_end;
+            d_off = d_end;
+            cards.push(CardData {
+                id: snapshot.ids[i],
+                alias: snapshot.aliases[i],
+                conditional_alias: snapshot.conditional_aliases[i],
+                name,
+                card_type: snapshot.card_types[i],
+                atk: snapshot.atks[i],
+                def: snapshot.defs[i],
+                level: snapshot.levels[i],
+                race: snapshot.races[i],
+                attribute: snapshot.attributes[i],
+                setcode: snapshot.setcodes[i],
+                desc,
+                art: None,
+                release_date: snapshot.release_dates[i],
+            });
+        }
+
         #[cfg(not(target_arch = "wasm32"))]
         if snapshot.resolved_archetypes.is_empty() {
             snapshot.archetypes =
-                Self::reconcile_archetypes_with_cards(&mut snapshot.cards, snapshot.archetypes);
+                Self::reconcile_archetypes_with_cards(&mut cards, snapshot.archetypes);
         }
         let (by_id, name_to_id, archetype_by_name, archetype_setcodes_by_name, ner) =
-            build_lookup_tables(&snapshot.cards, &snapshot.archetypes);
+            build_lookup_tables(&cards, &snapshot.archetypes);
 
         let mut mentions_index: HashMap<u32, HashSet<u32>> =
             HashMap::with_capacity(snapshot.mentions_map.len());
@@ -316,7 +380,7 @@ impl CardIndex {
         }
 
         let mut idx = Self {
-            cards: snapshot.cards,
+            cards,
             archetypes: snapshot.archetypes,
             archetype_registry: ArchetypeRegistry::default(),
             by_id,
@@ -328,7 +392,6 @@ impl CardIndex {
             name_ranks: Vec::new(),
             centrality_scores: Vec::new(),
             pop_ranks: Vec::new(),
-            overlay_views: Vec::new(),
             popularity_scores: Vec::new(),
             ner,
         };
@@ -391,9 +454,60 @@ impl CardIndex {
             .collect();
         mentions_map.sort_by_key(|(id, _)| *id);
 
+        let n = self.cards.len();
+        let mut ids = Vec::with_capacity(n);
+        let mut aliases = Vec::with_capacity(n);
+        let mut conditional_aliases = Vec::with_capacity(n);
+        let mut card_types = Vec::with_capacity(n);
+        let mut atks = Vec::with_capacity(n);
+        let mut defs = Vec::with_capacity(n);
+        let mut levels = Vec::with_capacity(n);
+        let mut races = Vec::with_capacity(n);
+        let mut attributes = Vec::with_capacity(n);
+        let mut setcodes = Vec::with_capacity(n);
+        let mut release_dates = Vec::with_capacity(n);
+        let mut name_lengths = Vec::with_capacity(n);
+        let mut desc_lengths = Vec::with_capacity(n);
+        let total_names_bytes: usize = self.cards.iter().map(|c| c.name.len()).sum();
+        let total_descs_bytes: usize = self.cards.iter().map(|c| c.desc.len()).sum();
+        let mut names_utf8 = String::with_capacity(total_names_bytes);
+        let mut descs_utf8 = String::with_capacity(total_descs_bytes);
+
+        for card in &self.cards {
+            ids.push(card.id);
+            aliases.push(card.alias);
+            conditional_aliases.push(card.conditional_alias);
+            card_types.push(card.card_type);
+            atks.push(card.atk);
+            defs.push(card.def);
+            levels.push(card.level);
+            races.push(card.race);
+            attributes.push(card.attribute);
+            setcodes.push(card.setcode);
+            release_dates.push(card.release_date);
+            name_lengths.push(card.name.len() as u8);
+            names_utf8.push_str(&card.name);
+            desc_lengths.push(card.desc.len() as u16);
+            descs_utf8.push_str(&card.desc);
+        }
+
         CardIndexSnapshot {
             version: CARD_INDEX_SNAPSHOT_VERSION,
-            cards: self.cards.clone(),
+            ids,
+            aliases,
+            conditional_aliases,
+            card_types,
+            atks,
+            defs,
+            levels,
+            races,
+            attributes,
+            setcodes,
+            release_dates,
+            name_lengths,
+            names_utf8,
+            desc_lengths,
+            descs_utf8,
             archetypes: self.archetypes.clone(),
             mentions_map,
             resolved_archetypes: self.archetype_registry.resolved_archetypes().to_vec(),
@@ -548,7 +662,6 @@ impl CardIndex {
             })
             .collect();
         self.pop_ranks = vec![0u16; n];
-        self.overlay_views = vec![(0u32, 0u32); n];
         self.popularity_scores = vec![0u64; n];
         self.recompute_all_popularity_scores();
     }
@@ -556,17 +669,11 @@ impl CardIndex {
     #[inline]
     fn compute_composite_popularity_at(&self, idx: usize) -> u64 {
         let rank = self.pop_ranks[idx];
-        let (views_week, views_total) = self.overlay_views[idx];
-        let cent = self.centrality_scores[idx] as u64;
-        let layer_b_raw = (views_week as u64) * 1_000 + (views_total as u64 / 100);
         if rank > 0 {
-            let layer_a = (100_000u64.saturating_sub(rank as u64)) * 100_000_000;
-            let tie_breaker = (layer_b_raw + cent).min(99_999_999);
-            layer_a + tie_breaker
-        } else if views_week > 0 || views_total > 0 {
-            1_000_000_000 + layer_b_raw + cent
+            (100_000u64.saturating_sub(rank as u64)) * 100_000_000
         } else {
-            cent
+            // Fallback only when no popularity.bin sidecar is loaded (e.g. builtin_demo_index unit tests)
+            self.centrality_scores[idx] as u64
         }
     }
 
@@ -576,7 +683,7 @@ impl CardIndex {
         }
     }
 
-    /// Applies Layer A weekly MDM `popRank` entries (`1` = most popular) and updates composite popularity scores.
+    /// Applies external `popRank` entries (`1` = most popular) and updates popularity scores.
     pub fn set_popularity_ranks(&mut self, ranks: &[(u32, u16)]) {
         self.pop_ranks.fill(0);
         for &(card_id, pop_rank) in ranks {
@@ -601,7 +708,7 @@ impl CardIndex {
         self.recompute_all_popularity_scores();
     }
 
-    /// Decodes `/data/popularity.bin` bytes and applies Layer A `popRank` data to `self`.
+    /// Decodes `/data/popularity.bin` bytes and applies `popRank` data to `self`.
     pub fn apply_popularity_sidecar_bytes(&mut self, bytes: &[u8]) -> Result<usize, String> {
         let entries = decode_popularity_sidecar(bytes)?;
         let count = entries.len();
@@ -609,48 +716,7 @@ impl CardIndex {
         Ok(count)
     }
 
-    /// Merges Layer B YGOPRODeck live overlay `(card_id, viewsweek, views)` into `self`.
-    pub fn apply_popularity_overlay(&mut self, entries: &[(u32, u32, u32)]) {
-        for &(card_id, views_week, views_total) in entries {
-            if let Some(&idx) = self.by_id.get(&card_id) {
-                let (cur_w, cur_t) = self.overlay_views[idx];
-                self.overlay_views[idx] = (cur_w.max(views_week), cur_t.max(views_total));
-            }
-        }
-        for idx in 0..self.cards.len() {
-            let canon = self.cards[idx].canonical_id();
-            if canon != self.cards[idx].id && self.overlay_views[idx] == (0, 0) {
-                if let Some(&c_idx) = self.by_id.get(&canon) {
-                    self.overlay_views[idx] = self.overlay_views[c_idx];
-                }
-            }
-        }
-        self.recompute_all_popularity_scores();
-    }
-
-    /// Merges packed `[card_id, viewsweek, views, ...]` `u32` triplets from the browser IndexedDB cache.
-    pub fn apply_popularity_overlay_triplets(&mut self, triplets: &[u32]) -> usize {
-        let mut applied = 0usize;
-        for &[card_id, views_week, views_total] in triplets.as_chunks::<3>().0 {
-            if let Some(&idx) = self.by_id.get(&card_id) {
-                let (cur_w, cur_t) = self.overlay_views[idx];
-                self.overlay_views[idx] = (cur_w.max(views_week), cur_t.max(views_total));
-                applied += 1;
-            }
-        }
-        for idx in 0..self.cards.len() {
-            let canon = self.cards[idx].canonical_id();
-            if canon != self.cards[idx].id && self.overlay_views[idx] == (0, 0) {
-                if let Some(&c_idx) = self.by_id.get(&canon) {
-                    self.overlay_views[idx] = self.overlay_views[c_idx];
-                }
-            }
-        }
-        self.recompute_all_popularity_scores();
-        applied
-    }
-
-    /// Returns the composite popularity score (`Layer A + Layer B + Centrality`) for `card_id`.
+    /// Returns the popularity score for `card_id`.
     #[inline]
     pub fn card_popularity_score(&self, card_id: u32) -> u64 {
         self.by_id
@@ -2547,25 +2613,51 @@ mod tests {
     #[test]
     fn bincode_snapshot_enforces_version_header_and_rejects_stale_v1_bytes() {
         let index = CardIndex::builtin_demo_index();
-        let mut bytes = index.to_bincode_bytes().expect("serialize v2 snapshot");
+        let mut bytes = index.to_bincode_bytes().expect("serialize v3 snapshot");
         assert!(bytes.len() > 64);
         assert_eq!(
             u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]),
             CARD_INDEX_SNAPSHOT_VERSION
         );
+        assert_eq!(CARD_INDEX_SNAPSHOT_VERSION, 3);
 
-        let restored = CardIndex::from_bincode_bytes(&bytes).expect("deserialize v2 snapshot");
-        assert_eq!(restored.cards().len(), index.cards().len());
-
-        // Simulating a stale v1 cached IndexedDB blob must immediately fail
-        bytes[0..4].copy_from_slice(&1u32.to_le_bytes());
-        assert!(
-            CardIndex::from_bincode_bytes(&bytes).is_err(),
-            "from_bincode_bytes must reject stale v1 snapshot header"
+        let restored = CardIndex::from_bincode_bytes(&bytes).expect("deserialize v3 snapshot");
+        assert_eq!(restored.cards(), index.cards());
+        assert_eq!(restored.archetypes(), index.archetypes());
+        assert_eq!(
+            restored.archetype_registry().resolved_archetypes(),
+            index.archetype_registry().resolved_archetypes()
         );
 
+        // Simulating a stale v1 or v2 cached IndexedDB blob must immediately fail
+        for stale_ver in [1u32, 2u32] {
+            bytes[0..4].copy_from_slice(&stale_ver.to_le_bytes());
+            assert!(
+                CardIndex::from_bincode_bytes(&bytes).is_err(),
+                "from_bincode_bytes must reject stale v{stale_ver} snapshot header"
+            );
+        }
+
         // Truncated bytes must also fail cleanly
-        assert!(CardIndex::from_bincode_bytes(&[2, 0]).is_err());
+        assert!(CardIndex::from_bincode_bytes(&[3, 0]).is_err());
+    }
+
+    #[test]
+    fn from_snapshot_handles_mismatched_column_lengths_and_invalid_utf8_boundaries_without_panicking(
+    ) {
+        let index = CardIndex::builtin_demo_index();
+        let mut snap = index.to_snapshot();
+        // Truncate one column and corrupt UTF-8 slice boundaries with a multi-byte character
+        snap.atks.truncate(2);
+        snap.names_utf8 = "①②③".to_string(); // 3-byte UTF-8 chars
+        snap.name_lengths = vec![1, 2]; // mid-codepoint byte offsets
+        snap.descs_utf8 = "★".to_string();
+        snap.desc_lengths = vec![200, 500]; // out-of-bounds byte offsets
+
+        let recovered = CardIndex::from_snapshot(snap);
+        assert_eq!(recovered.cards().len(), 2);
+        assert_eq!(recovered.cards()[0].name, "");
+        assert_eq!(recovered.cards()[0].desc, "");
     }
 
     #[test]
@@ -2589,27 +2681,38 @@ mod tests {
     }
 
     #[test]
-    fn composite_popularity_preserves_layer_a_pop_rank_order_under_high_layer_b_views() {
+    fn popularity_score_uses_pure_pop_ranks_without_centrality_mixing_and_falls_back_when_unranked()
+    {
         let mut index = CardIndex::builtin_demo_index();
-        // Simulate rank 1 (Dark Magician), rank 2 (Blue-Eyes White Dragon), rank 5 (Twin Twisters), rank 8 (Accesscode Talker)
-        index.set_popularity_ranks(&[(46986414, 1), (89631139, 2), (43898403, 5), (86066372, 8)]);
-        // Give rank 5 and rank 8 massive YGOPRODeck weekly/total views (e.g. 50,000 viewsweek, 8,000,000 views)
-        index.apply_popularity_overlay_triplets(&[
-            43898403, 50_000, 8_000_000, 86066372, 45_000, 7_500_000,
-        ]);
+        // Before loading popularity ranks, unranked cards fall back to PSCT centrality
+        let dm_cent = index.card_centrality_score(46986414) as u64;
+        assert!(dm_cent > 0);
+        assert_eq!(index.card_popularity_score(46986414), dm_cent);
 
-        let s_r1 = index.card_popularity_score(46986414);
-        let s_r2 = index.card_popularity_score(89631139);
-        let s_r5 = index.card_popularity_score(43898403);
-        let s_r8 = index.card_popularity_score(86066372);
-        assert!(
-            s_r1 > s_r2 && s_r2 > s_r5 && s_r5 > s_r8,
-            "Layer A MDM popRank order (1 > 2 > 5 > 8) must be strictly preserved even when lower-ranked cards have massive Layer B views: {s_r1}, {s_r2}, {s_r5}, {s_r8}"
+        // Once pop_ranks are set, ranked cards use pure `(100_000 - rank) * 100_000_000` with zero centrality mixed in
+        index.set_popularity_ranks(&[(86066372, 1), (46986414, 2), (89631139, 5)]);
+        assert_eq!(
+            index.card_popularity_score(86066372),
+            (100_000 - 1) * 100_000_000
+        );
+        assert_eq!(
+            index.card_popularity_score(46986414),
+            (100_000 - 2) * 100_000_000
+        );
+        assert_eq!(
+            index.card_popularity_score(89631139),
+            (100_000 - 5) * 100_000_000
+        );
+        // Unranked cards still fall back to centrality_scores
+        assert_eq!(index.card_pop_rank(38033121), None);
+        assert_eq!(
+            index.card_popularity_score(38033121),
+            index.card_centrality_score(38033121) as u64
         );
     }
 
     #[test]
-    fn rc_make_mut_popularity_overlay_mutates_in_place_without_deep_cloning() {
+    fn rc_make_mut_popularity_sidecar_mutates_in_place_without_deep_cloning() {
         use std::rc::Rc;
 
         let mut idx_rc = Rc::new(CardIndex::builtin_demo_index());
@@ -2622,10 +2725,6 @@ mod tests {
             .apply_popularity_sidecar_bytes(&sidecar)
             .expect("apply sidecar in place");
         assert_eq!(updated_sidecar, 2);
-
-        let updated_overlay = Rc::make_mut(&mut idx_rc)
-            .apply_popularity_overlay_triplets(&[46986414, 12_000, 900_000]);
-        assert_eq!(updated_overlay, 1);
 
         assert_eq!(
             Rc::as_ptr(&idx_rc),

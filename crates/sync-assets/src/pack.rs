@@ -1,11 +1,13 @@
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
-use std::process::Command;
+#[cfg(not(target_arch = "wasm32"))]
+use std::time::Duration;
 use std::time::SystemTime;
 use ygo_psct_core::db::{decode_popularity_sidecar, encode_popularity_sidecar};
+use ygo_psct_core::query::cmp_card_names_ascii_insensitive;
 use ygo_psct_core::types::{
     min_nonzero_release_days, ArtPointer, Attribute, CardData, CardType, PRERELEASE_DATE_DAYS,
 };
@@ -356,6 +358,44 @@ struct MdmPopRow {
     pop_rank: Option<u32>,
 }
 
+#[derive(Debug, Clone, Deserialize, Default)]
+pub struct YgoImageEntry {
+    #[serde(default)]
+    pub id: u32,
+}
+
+#[derive(Debug, Clone, Deserialize, Default)]
+pub struct YgoMiscEntry {
+    #[serde(default)]
+    pub views: u64,
+    #[serde(default)]
+    pub viewsweek: u64,
+    #[serde(default)]
+    pub upvotes: u64,
+    #[serde(default)]
+    pub staple: Option<String>,
+    #[serde(default)]
+    pub beta_id: Option<u32>,
+}
+
+#[derive(Debug, Clone, Deserialize, Default)]
+pub struct YgoCardMiscRow {
+    #[serde(default)]
+    pub id: Option<u32>,
+    #[serde(default)]
+    pub name: Option<String>,
+    #[serde(default)]
+    pub card_images: Vec<YgoImageEntry>,
+    #[serde(default)]
+    pub misc_info: Vec<YgoMiscEntry>,
+}
+
+#[derive(Debug, Clone, Deserialize, Default)]
+pub struct YgoMiscResponse {
+    #[serde(default)]
+    pub data: Vec<YgoCardMiscRow>,
+}
+
 fn parse_konami_id(val: &serde_json::Value) -> Option<u32> {
     match val {
         serde_json::Value::String(s) => s.trim().parse::<u32>().ok().filter(|&id| id > 0),
@@ -383,16 +423,42 @@ fn is_cache_file_fresh(path: &Path, ttl_secs: u64) -> bool {
     elapsed.as_secs() < ttl_secs
 }
 
-fn fetch_url_via_curl(url: &str) -> Option<Vec<u8>> {
-    let output = Command::new("curl")
-        .args(["-fsSL", "-g", "--max-time", "20", url])
-        .output()
+#[cfg(not(target_arch = "wasm32"))]
+fn http_agent() -> ureq::Agent {
+    ureq::AgentBuilder::new()
+        .timeout_connect(Duration::from_secs(15))
+        .timeout_read(Duration::from_secs(60))
+        .timeout_write(Duration::from_secs(15))
+        .redirects(5)
+        .user_agent("YGOCardCompiler-sync-assets/0.1")
+        .build()
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub fn fetch_url_bytes(url: &str) -> Option<Vec<u8>> {
+    let resp = http_agent()
+        .get(url)
+        .set("Accept", "application/json")
+        .call()
         .ok()?;
-    if output.status.success() && !output.stdout.is_empty() {
-        Some(output.stdout)
-    } else {
-        None
+    if !(200..300).contains(&resp.status()) {
+        return None;
     }
+    let mut bytes = Vec::new();
+    resp.into_reader()
+        .take(64 * 1024 * 1024)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    if bytes.is_empty() {
+        None
+    } else {
+        Some(bytes)
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+pub fn fetch_url_bytes(_url: &str) -> Option<Vec<u8>> {
+    None
 }
 
 fn merge_mdm_release_rows(rows: &[MdmReleaseRow], out: &mut BTreeMap<u32, u16>) {
@@ -441,7 +507,7 @@ pub fn sync_release_dates(
             let url = format!(
                 "https://www.masterduelmeta.com/api/v1/cards?limit=3000&page={page}&fields=konamiID,release,tcgRelease,ocgRelease"
             );
-            let Some(bytes) = fetch_url_via_curl(&url) else {
+            let Some(bytes) = fetch_url_bytes(&url) else {
                 break;
             };
             let Ok(rows) = serde_json::from_slice::<Vec<MdmReleaseRow>>(&bytes) else {
@@ -479,7 +545,7 @@ pub fn sync_release_dates(
             let url = format!(
                 "https://www.masterduelmeta.com/api/v1/cards?konamiID%5B%24in%5D={csv}&fields=konamiID,release,tcgRelease,ocgRelease"
             );
-            if let Some(bytes) = fetch_url_via_curl(&url) {
+            if let Some(bytes) = fetch_url_bytes(&url) {
                 if let Ok(rows) = serde_json::from_slice::<Vec<MdmReleaseRow>>(&bytes) {
                     merge_mdm_release_rows(&rows, &mut manifest.release_dates);
                 }
@@ -524,36 +590,209 @@ pub fn parse_mdm_pop_ranks_json(json_bytes: &[u8]) -> Result<Vec<(u32, u16)>, se
     Ok(best_by_id.into_iter().collect())
 }
 
-/// Fetches or reads cached MDM `popRank` data (`data/mdm-pop-cache.json` with 24h TTL)
-/// and writes the compact binary sidecar `web/public/data/popularity.bin`.
-pub fn sync_popularity_sidecar(
+/// Computes 100%-coverage dense synthetic popularity ranks (`1..=N`) for all `cards` by combining:
+/// 1. Master Duel Meta `popRank` (resolving alternate-art passcodes via `cdb_aliases` and `card_images[].id -> row.id`),
+/// 2. Full-corpus YGOPRODeck `misc=yes` metrics (`viewsweek`, `views`, `staple`, `upvotes`) matched across
+///    `id`, `alias`, `beta_id`, `card_images[].id`, and normalized lowercase `name`,
+/// 3. Tie-breaking by `release_date` descending, then case-insensitive card name ascending.
+pub fn compute_synthetic_popularity_ranks(
+    cards: &[CardData],
+    mdm_entries: &[(u32, u16)],
+    cdb_aliases: &HashMap<u32, u32>,
+    ygo_rows: &[YgoCardMiscRow],
+) -> Vec<(u32, u16)> {
+    if cards.is_empty() {
+        return mdm_entries.to_vec();
+    }
+
+    let card_ids: HashSet<u32> = cards.iter().map(|c| c.id).collect();
+    let mut alt_to_canonical: HashMap<u32, u32> = cdb_aliases.clone();
+
+    let mut by_id: HashMap<u32, usize> = HashMap::with_capacity(ygo_rows.len());
+    let mut by_beta_id: HashMap<u32, usize> = HashMap::new();
+    let mut by_image_id: HashMap<u32, usize> = HashMap::with_capacity(ygo_rows.len());
+    let mut by_lower_name: HashMap<String, usize> = HashMap::with_capacity(ygo_rows.len());
+
+    for (idx, row) in ygo_rows.iter().enumerate() {
+        let row_id = row.id.filter(|&id| id > 0);
+        if let Some(id) = row_id {
+            by_id.entry(id).or_insert(idx);
+        }
+        for img in &row.card_images {
+            if img.id > 0 {
+                by_image_id.entry(img.id).or_insert(idx);
+                if let Some(canon_id) = row_id {
+                    if img.id != canon_id {
+                        alt_to_canonical.entry(img.id).or_insert(canon_id);
+                    }
+                }
+            }
+        }
+        if let Some(beta_id) = row
+            .misc_info
+            .first()
+            .and_then(|m| m.beta_id)
+            .filter(|&id| id > 0)
+        {
+            by_beta_id.entry(beta_id).or_insert(idx);
+        }
+        if let Some(name) = row.name.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            by_lower_name
+                .entry(name.to_ascii_lowercase())
+                .or_insert(idx);
+        }
+    }
+
+    let mut mdm_ranks: HashMap<u32, u16> = HashMap::with_capacity(mdm_entries.len());
+    for &(raw_id, rank) in mdm_entries {
+        if raw_id == 0 || rank == 0 {
+            continue;
+        }
+        let resolved_id = if card_ids.contains(&raw_id) {
+            Some(raw_id)
+        } else if let Some(&canon) = alt_to_canonical
+            .get(&raw_id)
+            .filter(|&&c| card_ids.contains(&c))
+        {
+            Some(canon)
+        } else if raw_id > 1 && card_ids.contains(&(raw_id - 1)) {
+            Some(raw_id - 1)
+        } else {
+            None
+        };
+        if let Some(canon_id) = resolved_id {
+            mdm_ranks
+                .entry(canon_id)
+                .and_modify(|cur| {
+                    if rank < *cur {
+                        *cur = rank;
+                    }
+                })
+                .or_insert(rank);
+        }
+    }
+
+    let mut scores: Vec<f64> = Vec::with_capacity(cards.len());
+    for c in cards {
+        let mdm_score = if let Some(&r) = mdm_ranks.get(&c.id) {
+            1_000_000.0 / (1.0 + (r as f64 - 1.0) * 0.015)
+        } else {
+            0.0
+        };
+
+        let matched_row = by_id
+            .get(&c.id)
+            .copied()
+            .or_else(|| {
+                (c.alias > 0)
+                    .then(|| by_id.get(&c.alias).copied())
+                    .flatten()
+            })
+            .or_else(|| by_beta_id.get(&c.id).copied())
+            .or_else(|| {
+                by_image_id.get(&c.id).copied().or_else(|| {
+                    (c.alias > 0)
+                        .then(|| by_image_id.get(&c.alias).copied())
+                        .flatten()
+                })
+            })
+            .or_else(|| by_lower_name.get(&c.name.to_ascii_lowercase()).copied());
+
+        let ygo_score =
+            if let Some(misc) = matched_row.and_then(|idx| ygo_rows[idx].misc_info.first()) {
+                let is_staple = misc
+                    .staple
+                    .as_deref()
+                    .is_some_and(|s| s.eq_ignore_ascii_case("yes"));
+                (misc.viewsweek as f64) * 45.0
+                    + (misc.views as f64) * 0.12
+                    + if is_staple { 150_000.0 } else { 0.0 }
+                    + (misc.upvotes as f64) * 200.0
+            } else {
+                0.0
+            };
+
+        scores.push(mdm_score + ygo_score);
+    }
+
+    let mut order: Vec<usize> = (0..cards.len()).collect();
+    order.sort_by(|&a, &b| {
+        scores[b]
+            .total_cmp(&scores[a])
+            .then_with(|| cards[b].release_date.cmp(&cards[a].release_date))
+            .then_with(|| {
+                cmp_card_names_ascii_insensitive(
+                    &cards[a].name,
+                    cards[a].id,
+                    &cards[b].name,
+                    cards[b].id,
+                )
+            })
+    });
+
+    let mut entries = Vec::with_capacity(cards.len());
+    for (rank_zero, &card_idx) in order.iter().enumerate() {
+        let rank = (rank_zero + 1).min(u16::MAX as usize) as u16;
+        entries.push((cards[card_idx].id, rank));
+    }
+    entries
+}
+
+/// Fetches or reads cached MDM `popRank` data (`data/mdm-pop-cache.json`) and full-corpus
+/// YGOPRODeck `misc=yes` metadata (`data/ygo-misc-cache.json`, 24h TTL) and writes the
+/// 100%-coverage compact binary sidecar `web/public/data/popularity.bin` in `YPOP` v1 format.
+pub fn sync_popularity_sidecar_with_corpus(
+    cards: &[CardData],
+    cdb_aliases: &HashMap<u32, u32>,
     output_dir: &Path,
-    cache_path: &Path,
+    mdm_cache_path: &Path,
+    ygo_misc_cache_path: &Path,
     allow_network: bool,
 ) -> std::io::Result<usize> {
     fs::create_dir_all(output_dir)?;
 
-    if allow_network && !is_cache_file_fresh(cache_path, MDM_CACHE_TTL_SECS) {
+    if allow_network && !is_cache_file_fresh(mdm_cache_path, MDM_CACHE_TTL_SECS) {
         let url = "https://www.masterduelmeta.com/api/v1/cards?popRank%5B%24lt%5D=100000&limit=3000&fields=konamiID,popRank";
-        if let Some(bytes) = fetch_url_via_curl(url) {
+        if let Some(bytes) = fetch_url_bytes(url) {
             if serde_json::from_slice::<Vec<MdmPopRow>>(&bytes).is_ok() {
-                if let Some(parent) = cache_path.parent() {
+                if let Some(parent) = mdm_cache_path.parent() {
                     let _ = fs::create_dir_all(parent);
                 }
-                let _ = fs::write(cache_path, &bytes);
+                let _ = fs::write(mdm_cache_path, &bytes);
             }
         }
     }
 
-    let entries = if cache_path.exists() {
-        let raw = fs::read(cache_path)?;
+    if allow_network && !is_cache_file_fresh(ygo_misc_cache_path, MDM_CACHE_TTL_SECS) {
+        let url = "https://db.ygoprodeck.com/api/v7/cardinfo.php?misc=yes";
+        if let Some(bytes) = fetch_url_bytes(url) {
+            if serde_json::from_slice::<YgoMiscResponse>(&bytes).is_ok() {
+                if let Some(parent) = ygo_misc_cache_path.parent() {
+                    let _ = fs::create_dir_all(parent);
+                }
+                let _ = fs::write(ygo_misc_cache_path, &bytes);
+            }
+        }
+    }
+
+    let mdm_entries = if mdm_cache_path.exists() {
+        let raw = fs::read(mdm_cache_path)?;
         parse_mdm_pop_ranks_json(&raw).unwrap_or_default()
     } else {
         Vec::new()
     };
 
+    let ygo_rows = if ygo_misc_cache_path.exists() {
+        let raw = fs::read(ygo_misc_cache_path)?;
+        serde_json::from_slice::<YgoMiscResponse>(&raw)
+            .map(|r| r.data)
+            .unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+
     let sidecar_path = output_dir.join("popularity.bin");
-    if entries.is_empty() && sidecar_path.exists() {
+    if mdm_entries.is_empty() && ygo_rows.is_empty() && sidecar_path.exists() {
         if let Ok(existing_bytes) = fs::read(&sidecar_path) {
             if let Ok(existing_entries) = decode_popularity_sidecar(&existing_bytes) {
                 return Ok(existing_entries.len());
@@ -561,7 +800,35 @@ pub fn sync_popularity_sidecar(
         }
     }
 
+    let entries = if cards.is_empty() {
+        mdm_entries
+    } else {
+        compute_synthetic_popularity_ranks(cards, &mdm_entries, cdb_aliases, &ygo_rows)
+    };
+
     let sidecar_bytes = encode_popularity_sidecar(&entries);
     fs::write(sidecar_path, sidecar_bytes)?;
     Ok(entries.len())
+}
+
+/// Fetches or reads cached MDM `popRank` data (`data/mdm-pop-cache.json` with 24h TTL)
+/// and writes the compact binary sidecar `web/public/data/popularity.bin`.
+pub fn sync_popularity_sidecar(
+    output_dir: &Path,
+    cache_path: &Path,
+    allow_network: bool,
+) -> std::io::Result<usize> {
+    let empty_aliases = HashMap::new();
+    let default_ygo_cache = cache_path
+        .parent()
+        .unwrap_or_else(|| Path::new("data"))
+        .join("ygo-misc-cache.json");
+    sync_popularity_sidecar_with_corpus(
+        &[],
+        &empty_aliases,
+        output_dir,
+        cache_path,
+        &default_ygo_cache,
+        allow_network,
+    )
 }

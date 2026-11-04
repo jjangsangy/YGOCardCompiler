@@ -28,6 +28,8 @@ dioxus = { version = "0.7.10", default-features = false, features = ["macro", "h
 dioxus-web = { version = "0.7.10", default-features = false, features = ["mounted", "document"] }
 proptest = "1.5"
 insta = { version = "1.40", features = ["json", "yaml"] }
+rusqlite = { version = "0.32", features = ["bundled"] }
+ureq = { version = "2.12", features = ["gzip", "brotli"] }
 
 [profile.release]
 opt-level = "z"

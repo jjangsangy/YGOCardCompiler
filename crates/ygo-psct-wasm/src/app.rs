@@ -1,8 +1,7 @@
 use crate::bridge::{
     await_popularity_fetch, fetch_index_from_browser_cache, fetch_index_from_network_bypass_cache,
-    fetch_popularity_overlay_from_network, load_browse_session_state, measure_grid_layout_from_dom,
-    register_grid_resize_callback, register_hover_callbacks, save_browse_session_state, sleep_ms,
-    start_local_popularity_fetch,
+    load_browse_session_state, measure_grid_layout_from_dom, register_grid_resize_callback,
+    register_hover_callbacks, save_browse_session_state, sleep_ms, start_local_popularity_fetch,
 };
 use crate::components::card_hover_preview::{
     clear_hover_card_signal, show_hover_card_signal, CardHoverPreviewView, HoveredCardState,
@@ -682,8 +681,7 @@ pub fn AppShell() -> Element {
         resize_cb.forget();
     });
 
-    // Load `cards-index.bin` and local `popularity.bin` (+ cached IDB overlay) immediately without blocking
-    // on external `db.ygoprodeck.com` requests, then apply any fresh network overlay asynchronously.
+    // Load `cards-index.bin` and local `popularity.bin` immediately in parallel.
     use_effect(move || {
         spawn(async move {
             let local_pop_promise = start_local_popularity_fetch();
@@ -706,17 +704,11 @@ pub fn AppShell() -> Element {
             }
 
             let pop_payload = await_popularity_fetch(local_pop_promise).await;
-            let needs_overlay_network_refresh = pop_payload
-                .as_ref()
-                .is_none_or(|p| p.overlay_source != "idb-hit");
 
             if let Some(mut loaded) = loaded_opt {
                 if let Some(ref pop) = pop_payload {
                     if let Some(ref sidecar) = pop.sidecar_bytes {
                         let _ = loaded.apply_popularity_sidecar_bytes(sidecar);
-                    }
-                    if let Some(ref triplets) = pop.overlay_triplets {
-                        loaded.apply_popularity_overlay_triplets(triplets);
                     }
                 }
                 let (mode, target_id, _) = *last_synced_target.peek();
@@ -736,32 +728,16 @@ pub fn AppShell() -> Element {
                 }
                 card_index.set(Rc::new(loaded));
             } else if let Some(ref pop) = pop_payload {
-                let has_sidecar = pop.sidecar_bytes.as_ref().is_some_and(|b| !b.is_empty());
-                let has_overlay = pop.overlay_triplets.as_ref().is_some_and(|t| !t.is_empty());
-                if has_sidecar || has_overlay {
-                    let mut idx_rc = card_index.write();
-                    let idx_mut = Rc::make_mut(&mut *idx_rc);
-                    if let Some(ref sidecar) = pop.sidecar_bytes {
-                        let _ = idx_mut.apply_popularity_sidecar_bytes(sidecar);
-                    }
-                    if let Some(ref triplets) = pop.overlay_triplets {
-                        idx_mut.apply_popularity_overlay_triplets(triplets);
-                    }
-                    *popularity_epoch.write() += 1;
-                }
-            }
-            full_index_loaded.set(true);
-
-            if needs_overlay_network_refresh {
-                if let Some(fresh_triplets) = fetch_popularity_overlay_from_network().await {
-                    if !fresh_triplets.is_empty() {
+                if let Some(ref sidecar) = pop.sidecar_bytes {
+                    if !sidecar.is_empty() {
                         let mut idx_rc = card_index.write();
-                        Rc::make_mut(&mut *idx_rc)
-                            .apply_popularity_overlay_triplets(&fresh_triplets);
+                        let idx_mut = Rc::make_mut(&mut *idx_rc);
+                        let _ = idx_mut.apply_popularity_sidecar_bytes(sidecar);
                         *popularity_epoch.write() += 1;
                     }
                 }
             }
+            full_index_loaded.set(true);
         });
     });
 

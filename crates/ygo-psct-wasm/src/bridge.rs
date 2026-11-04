@@ -1,6 +1,6 @@
 #[cfg(target_arch = "wasm32")]
-use js_sys::Float64Array;
-use js_sys::{Function, Reflect, Uint32Array, Uint8Array};
+use js_sys::{Float64Array, Uint32Array};
+use js_sys::{Function, Reflect, Uint8Array};
 use wasm_bindgen::prelude::*;
 use wasm_bindgen::JsCast;
 use wasm_bindgen_futures::JsFuture;
@@ -15,9 +15,6 @@ extern "C" {
 
     #[wasm_bindgen(js_namespace = ["window", "__YGO_STORAGE__"], js_name = loadPopularityDataWithCache, catch)]
     fn load_popularity_data_js() -> Result<js_sys::Promise, JsValue>;
-
-    #[wasm_bindgen(js_namespace = ["window", "__YGO_STORAGE__"], js_name = loadPopularityOverlayFromNetwork, catch)]
-    fn load_popularity_overlay_network_js() -> Result<js_sys::Promise, JsValue>;
 
     #[wasm_bindgen(js_namespace = ["window", "__YGO_STORAGE__"], js_name = sleepMs, catch)]
     fn sleep_ms_js(ms: u32) -> Result<js_sys::Promise, JsValue>;
@@ -301,9 +298,7 @@ async fn fetch_index_with_refresh_mode(force_refresh: bool) -> Option<IndexCache
 #[derive(Debug, Clone, Default)]
 pub struct PopularityCachePayload {
     pub sidecar_bytes: Option<Vec<u8>>,
-    pub overlay_triplets: Option<Vec<u32>>,
     pub sidecar_source: String,
-    pub overlay_source: String,
 }
 
 pub fn start_local_popularity_fetch() -> Option<js_sys::Promise> {
@@ -314,15 +309,6 @@ pub fn start_local_popularity_fetch() -> Option<js_sys::Promise> {
 
 pub fn start_popularity_fetch() -> Option<js_sys::Promise> {
     load_popularity_data_js().ok()
-}
-
-pub async fn fetch_popularity_overlay_from_network() -> Option<Vec<u32>> {
-    let promise = load_popularity_overlay_network_js().ok()?;
-    let val = JsFuture::from(promise).await.ok()?;
-    if val.is_null() || val.is_undefined() {
-        return None;
-    }
-    val.dyn_into::<Uint32Array>().ok().map(|arr| arr.to_vec())
 }
 
 pub async fn await_popularity_fetch(
@@ -339,11 +325,6 @@ pub async fn await_popularity_fetch(
         .and_then(|v| v.as_string())
         .unwrap_or_else(|| "unavailable".to_string());
 
-    let overlay_source = Reflect::get(&val, &JsValue::from_str("overlaySource"))
-        .ok()
-        .and_then(|v| v.as_string())
-        .unwrap_or_else(|| "unavailable".to_string());
-
     let sidecar_bytes = Reflect::get(&val, &JsValue::from_str("sidecarBytes"))
         .ok()
         .and_then(|v| {
@@ -354,21 +335,9 @@ pub async fn await_popularity_fetch(
             }
         });
 
-    let overlay_triplets = Reflect::get(&val, &JsValue::from_str("overlayTriplets"))
-        .ok()
-        .and_then(|v| {
-            if v.is_null() || v.is_undefined() {
-                None
-            } else {
-                v.dyn_into::<Uint32Array>().ok().map(|arr| arr.to_vec())
-            }
-        });
-
     Some(PopularityCachePayload {
         sidecar_bytes,
-        overlay_triplets,
         sidecar_source,
-        overlay_source,
     })
 }
 

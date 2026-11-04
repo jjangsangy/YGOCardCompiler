@@ -420,13 +420,35 @@ fn ygoprodeck_artwork_rate_limiter_and_yugilife_frames_configured_across_codebas
         );
     }
 
-    // 4. Verify Featured Cards / Quick Showcase Dock dead code and selectors are completely removed
+    // 4. Verify Featured Cards / Quick Showcase Dock dead code and selectors are completely removed,
+    //    and sync-assets has zero external CLI binary invocations (no std::process::Command, curl, or sqlite3 CLI)
     let cdb_rs = std::fs::read_to_string(root.join("crates/sync-assets/src/cdb.rs"))
         .expect("crates/sync-assets/src/cdb.rs must exist");
     assert!(
         !cdb_rs.contains("FEATURED_SHOWCASE_ORDER") && !cdb_rs.contains("featured_set"),
         "cdb.rs must not contain FEATURED_SHOWCASE_ORDER or featured_set"
     );
+    let pack_rs = std::fs::read_to_string(root.join("crates/sync-assets/src/pack.rs"))
+        .expect("crates/sync-assets/src/pack.rs must exist");
+    let sync_main_rs = std::fs::read_to_string(root.join("crates/sync-assets/src/main.rs"))
+        .expect("crates/sync-assets/src/main.rs must exist");
+    for (file_label, src) in [
+        ("cdb.rs", &cdb_rs),
+        ("pack.rs", &pack_rs),
+        ("main.rs", &sync_main_rs),
+    ] {
+        for forbidden_bin in [
+            "std::process::Command",
+            "Command::new",
+            "\"curl\"",
+            "\"sqlite3\"",
+        ] {
+            assert!(
+                !src.contains(forbidden_bin),
+                "crates/sync-assets/src/{file_label} must not invoke external binary '{forbidden_bin}'"
+            );
+        }
+    }
 
     let app_rs = std::fs::read_to_string(root.join("crates/ygo-psct-wasm/src/app.rs"))
         .expect("crates/ygo-psct-wasm/src/app.rs must exist");
@@ -484,28 +506,50 @@ fn ygoprodeck_artwork_rate_limiter_and_yugilife_frames_configured_across_codebas
         );
     }
 
-    // 5. Verify 24h client cache, binary version header validation, self-healing network retry, and popularity sidecar
+    // 5. Verify 24h client cache, binary version header validation, self-healing network retry, Gzip decompression, and popularity sidecar
     let idb_cache_ts = std::fs::read_to_string(root.join("web/src/index-idb-cache.ts"))
         .expect("web/src/index-idb-cache.ts must exist");
     for required_idb_token in [
-        "cards-index-r12-v18",
-        "EXPECTED_INDEX_SNAPSHOT_VERSION = 2",
+        "cards-index-r13-v3",
+        "popularity-sidecar-v2",
+        "EXPECTED_INDEX_SNAPSHOT_VERSION = 3",
+        "maybeDecompressGzip",
+        "DecompressionStream(\"gzip\")",
         "isValidIndexBuffer",
         "pruneStaleIndexKeys",
         "forceRefresh",
         "loadLocalPopularityWithCache",
-        "loadPopularityOverlayFromNetwork",
-        "extractYgoProDeckOverlayTriplets",
-        "card_images",
         "86_400_000",
         "/data/popularity.bin",
-        "staple=yes&misc=yes",
-        "banlist=tcg&misc=yes",
-        "startdate=",
     ] {
         assert!(
             idb_cache_ts.contains(required_idb_token),
             "index-idb-cache.ts must contain '{required_idb_token}'"
+        );
+    }
+    for forbidden_idb_token in [
+        "db.ygoprodeck.com/api/v7/cardinfo.php",
+        "staple=yes&misc=yes",
+        "banlist=tcg&misc=yes",
+        "loadPopularityOverlayFromNetwork",
+        "fetchYgoProDeckOverlayNetwork",
+    ] {
+        assert!(
+            !idb_cache_ts.contains(forbidden_idb_token),
+            "index-idb-cache.ts must not contain removed client-side YGOPRODeck JSON fetch token '{forbidden_idb_token}'"
+        );
+    }
+    let vite_config_ts = std::fs::read_to_string(root.join("web/vite.config.ts"))
+        .expect("web/vite.config.ts must exist");
+    for required_vite_token in [
+        "handleDataMiddleware",
+        "getCachedBrotliBuffer",
+        "getCachedGzipBuffer",
+        "Content-Encoding",
+    ] {
+        assert!(
+            vite_config_ts.contains(required_vite_token),
+            "web/vite.config.ts must contain '{required_vite_token}'"
         );
     }
     assert!(
@@ -513,20 +557,53 @@ fn ygoprodeck_artwork_rate_limiter_and_yugilife_frames_configured_across_codebas
             && app_rs.contains("start_local_popularity_fetch")
             && app_rs.contains("explorer_filtered_ids")
             && app_rs.contains("card_index.write()")
-            && !app_rs.contains("card_index.peek().clone()"),
-        "app.rs must self-heal via fetch_index_from_network_bypass_cache, load local popularity non-blockingly, mutate card_index in place via card_index.write(), and memoize explorer_filtered_ids"
+            && !app_rs.contains("card_index.peek().clone()")
+            && !app_rs.contains("fetch_popularity_overlay_from_network"),
+        "app.rs must self-heal via fetch_index_from_network_bypass_cache, load local popularity non-blockingly, mutate card_index in place via card_index.write(), memoize explorer_filtered_ids, and not fire background YGOPRODeck overlay fetches"
     );
 
     let pop_bin_path = root.join("web/public/data/popularity.bin");
-    if pop_bin_path.exists() {
+    let index_bin_path = root.join("web/public/data/cards-index.bin");
+    if pop_bin_path.exists() && index_bin_path.exists() {
         let pop_bytes = std::fs::read(&pop_bin_path).expect("read popularity.bin");
         let entries = ygo_psct_core::db::decode_popularity_sidecar(&pop_bytes)
             .expect("decode popularity.bin");
-        assert!(
-            entries.len() > 2000,
-            "popularity.bin must contain >2000 ranked cards, got {}",
-            entries.len()
+        let index_bytes = std::fs::read(&index_bin_path).expect("read cards-index.bin");
+        let mut index =
+            CardIndex::from_bincode_bytes(&index_bytes).expect("decode cards-index.bin");
+        assert_eq!(
+            entries.len(),
+            index.cards().len(),
+            "popularity.bin must cover 100% of cards in cards-index.bin ({} != {})",
+            entries.len(),
+            index.cards().len()
         );
+        let mut ranks: Vec<u16> = entries.iter().map(|&(_, r)| r).collect();
+        ranks.sort_unstable();
+        let expected_ranks: Vec<u16> = (1..=entries.len() as u16).collect();
+        assert_eq!(
+            ranks, expected_ranks,
+            "popularity.bin must assign dense 1..=N ranks to all cards"
+        );
+        index
+            .apply_popularity_sidecar_bytes(&pop_bytes)
+            .expect("apply popularity.bin to index");
+        // Iconic cards whose MDM popRank is attached to an alternate-art passcode must rank in top tier
+        for (card_id, card_name, max_expected_rank) in [
+            (81439173u32, "Foolish Burial", 200u16),
+            (18144506u32, "Harpie's Feather Duster", 500u16),
+            (46986414u32, "Dark Magician", 1500u16),
+            (74677422u32, "Red-Eyes Black Dragon", 2000u16),
+            (83764718u32, "Monster Reborn", 2500u16),
+        ] {
+            let r = index
+                .card_pop_rank(card_id)
+                .unwrap_or_else(|| panic!("{card_name} ({card_id}) must have a popularity rank"));
+            assert!(
+                r <= max_expected_rank,
+                "{card_name} ({card_id}) expected rank <= {max_expected_rank} via alt-art resolution, got #{r}"
+            );
+        }
     }
 }
 

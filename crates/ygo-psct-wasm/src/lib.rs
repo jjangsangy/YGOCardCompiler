@@ -84,16 +84,11 @@ impl WasmPsctEngine {
         Ok(count)
     }
 
-    /// Applies Layer A `/data/popularity.bin` bytes to the in-memory `CardIndex`.
+    /// Applies `/data/popularity.bin` bytes to the in-memory `CardIndex`.
     pub fn load_popularity_sidecar_bytes(&mut self, bytes: &[u8]) -> Result<usize, JsValue> {
         self.index
             .apply_popularity_sidecar_bytes(bytes)
             .map_err(|e| JsValue::from_str(&e))
-    }
-
-    /// Merges Layer B YGOPRODeck live popularity overlay `[card_id, viewsweek, views, ...]` triplets.
-    pub fn apply_popularity_overlay_triplets(&mut self, triplets: &[u32]) -> usize {
-        self.index.apply_popularity_overlay_triplets(triplets)
     }
 
     pub fn card_count(&self) -> usize {

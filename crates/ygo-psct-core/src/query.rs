@@ -6152,27 +6152,25 @@ mod tests {
         let (_, cent_asc) = idx.filter_cards("", &filter, 20);
         assert_eq!(cent_asc.last().unwrap().id, 10001);
 
-        // 2. Composite Popularity (Layer A popularity.bin + Layer B overlay + Layer C centrality fallback):
-        // Before Layer A/B are loaded, Popularity falls back to PSCT centrality, so 10001 is #1
+        // 2. Popularity (popularity.bin sidecar + centrality fallback when unranked):
+        // Before popularity.bin is loaded, Popularity falls back to PSCT centrality, so 10001 is #1
         let default_filter = CardSearchFilter::default();
         let (_, pop_fallback) = idx.filter_cards("", &default_filter, 20);
         assert_eq!(pop_fallback[0].id, 10001);
 
-        // Layer A: encode and decode popularity.bin sidecar with Delta Link Knight (#1) and Theta Counter Trap (#2)
-        let sidecar_bytes = encode_popularity_sidecar(&[(10004, 1), (10008, 2)]);
+        // Encode and decode popularity.bin sidecar with Delta Link Knight (#1), Theta Counter Trap (#2), and Eta Spoiler Spell (#3)
+        let sidecar_bytes = encode_popularity_sidecar(&[(10004, 1), (10008, 2), (101305001, 3)]);
         let decoded_pairs = decode_popularity_sidecar(&sidecar_bytes).expect("decode sidecar");
-        assert_eq!(decoded_pairs, vec![(10004, 1), (10008, 2)]);
+        assert_eq!(decoded_pairs, vec![(10004, 1), (10008, 2), (101305001, 3)]);
         idx.apply_popularity_sidecar_bytes(&sidecar_bytes)
             .expect("apply sidecar");
         assert_eq!(idx.card_pop_rank(10004), Some(1));
         assert_eq!(idx.card_pop_rank(10008), Some(2));
+        assert_eq!(idx.card_pop_rank(101305001), Some(3));
         assert_eq!(idx.card_pop_rank(10001), None);
 
-        // Layer B: apply live YGOPRODeck overlay giving Eta Spoiler Spell (101305001, unranked in MDM) high weekly views
-        idx.apply_popularity_overlay_triplets(&[101305001, 25_000, 500_000]);
-
         let (_, pop_desc) = idx.filter_cards("", &default_filter, 20);
-        // Order: #1 Delta (Layer A rank 1) -> #2 Theta (Layer A rank 2) -> #3 Eta (Layer B recent release boost) -> #4 Alpha (Layer C centrality hub)
+        // Order: #1 Delta (rank 1) -> #2 Theta (rank 2) -> #3 Eta (rank 3) -> #4 Alpha (centrality fallback when unranked)
         assert_eq!(pop_desc[0].id, 10004);
         assert_eq!(pop_desc[1].id, 10008);
         assert_eq!(pop_desc[2].id, 101305001);

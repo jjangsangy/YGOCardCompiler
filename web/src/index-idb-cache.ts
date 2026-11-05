@@ -172,7 +172,10 @@ async function loadPopularitySidecar(
         POPULARITY_SIDECAR_CACHE_KEY,
       );
       if (rec?.buffer && rec.buffer.byteLength >= 8) {
-        if (nowMs - rec.cachedAtMs < POPULARITY_TTL_MS) {
+        const entryCount = new DataView(rec.buffer).getUint16(6, true);
+        const hasMetaFlagsTrailer =
+          rec.buffer.byteLength >= 8 + entryCount * 7;
+        if (hasMetaFlagsTrailer && nowMs - rec.cachedAtMs < POPULARITY_TTL_MS) {
           return {
             bytes: new Uint8Array(rec.buffer),
             source: "idb-hit",

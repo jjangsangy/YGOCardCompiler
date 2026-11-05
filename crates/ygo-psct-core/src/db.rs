@@ -26,6 +26,116 @@ pub const POPULARITY_SIDECAR_VERSION: u16 = 1;
 /// Bump whenever `CardIndexSnapshot`, `CardData`, `ArchetypeEntry`, or `ResolvedArchetype` fields change.
 pub const CARD_INDEX_SNAPSHOT_VERSION: u32 = 3;
 
+/// Official TCG/OCG Forbidden & Limited List status for a card.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[repr(u8)]
+pub enum BanlistStatus {
+    #[default]
+    Unlimited = 0,
+    Forbidden = 1,
+    Limited = 2,
+    SemiLimited = 3,
+}
+
+impl BanlistStatus {
+    #[inline]
+    pub const fn from_bits(bits: u8) -> Self {
+        match bits & 0b11 {
+            1 => Self::Forbidden,
+            2 => Self::Limited,
+            3 => Self::SemiLimited,
+            _ => Self::Unlimited,
+        }
+    }
+
+    #[inline]
+    pub fn from_ygoprodeck_str(s: &str) -> Self {
+        let trimmed = s.trim();
+        if trimmed.eq_ignore_ascii_case("forbidden") {
+            Self::Forbidden
+        } else if trimmed.eq_ignore_ascii_case("limited") {
+            Self::Limited
+        } else if trimmed.eq_ignore_ascii_case("semi-limited") {
+            Self::SemiLimited
+        } else {
+            Self::Unlimited
+        }
+    }
+
+    #[inline]
+    pub const fn badge_label(self) -> &'static str {
+        match self {
+            Self::Unlimited => "Unlimited",
+            Self::Forbidden => "Forbidden",
+            Self::Limited => "Limited 1",
+            Self::SemiLimited => "Semi-Limited 2",
+        }
+    }
+
+    #[inline]
+    pub const fn tcg_badge_label(self) -> &'static str {
+        match self {
+            Self::Unlimited => "TCG Unlimited",
+            Self::Forbidden => "TCG Forbidden",
+            Self::Limited => "TCG Limited 1",
+            Self::SemiLimited => "TCG Semi-Limited 2",
+        }
+    }
+
+    #[inline]
+    pub const fn ocg_badge_label(self) -> &'static str {
+        match self {
+            Self::Unlimited => "OCG Unlimited",
+            Self::Forbidden => "OCG Forbidden",
+            Self::Limited => "OCG Limited 1",
+            Self::SemiLimited => "OCG Semi-Limited 2",
+        }
+    }
+
+    #[inline]
+    pub const fn css_slug(self) -> &'static str {
+        match self {
+            Self::Unlimited => "unlimited",
+            Self::Forbidden => "forbidden",
+            Self::Limited => "limited",
+            Self::SemiLimited => "semi-limited",
+        }
+    }
+}
+
+/// Bit-packed 1-byte card metadata trailer in `popularity.bin` (`M2-A`):
+/// - bits `0..2`: `tcg_ban` (`BanlistStatus`)
+/// - bits `2..4`: `ocg_ban` (`BanlistStatus`)
+/// - bit `4`: `is_staple`
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct CardMetaFlags(pub u8);
+
+impl CardMetaFlags {
+    #[inline]
+    pub const fn new(tcg_ban: BanlistStatus, ocg_ban: BanlistStatus, is_staple: bool) -> Self {
+        let mut bits = (tcg_ban as u8 & 0b11) | ((ocg_ban as u8 & 0b11) << 2);
+        if is_staple {
+            bits |= 1 << 4;
+        }
+        Self(bits)
+    }
+
+    #[inline]
+    pub const fn tcg_ban(self) -> BanlistStatus {
+        BanlistStatus::from_bits(self.0 & 0b11)
+    }
+
+    #[inline]
+    pub const fn ocg_ban(self) -> BanlistStatus {
+        BanlistStatus::from_bits((self.0 >> 2) & 0b11)
+    }
+
+    #[inline]
+    pub const fn is_staple(self) -> bool {
+        (self.0 & (1 << 4)) != 0
+    }
+}
+
 /// Encodes `(card_id, pop_rank)` pairs into a compact 6-bytes-per-entry binary sidecar (`popularity.bin`).
 pub fn encode_popularity_sidecar(entries: &[(u32, u16)]) -> Vec<u8> {
     let mut sorted: Vec<(u32, u16)> = entries
@@ -44,6 +154,32 @@ pub fn encode_popularity_sidecar(entries: &[(u32, u16)]) -> Vec<u8> {
     for &(card_id, pop_rank) in &sorted[..count] {
         buf.extend_from_slice(&card_id.to_le_bytes());
         buf.extend_from_slice(&pop_rank.to_le_bytes());
+    }
+    buf
+}
+
+/// Encodes `(card_id, pop_rank, meta_flags)` tuples into `popularity.bin` (`YPOP` v1 header +
+/// `count * 6` rank bytes + `count` dense 1-byte `CardMetaFlags` trailer `M2-A`).
+pub fn encode_popularity_sidecar_with_flags(entries: &[(u32, u16, u8)]) -> Vec<u8> {
+    let mut sorted: Vec<(u32, u16, u8)> = entries
+        .iter()
+        .copied()
+        .filter(|&(id, rank, _)| id > 0 && rank > 0)
+        .collect();
+    sorted.sort_unstable_by_key(|&(id, rank, _)| (id, rank));
+    sorted.dedup_by_key(|&mut (id, _, _)| id);
+
+    let count = sorted.len().min(u16::MAX as usize);
+    let mut buf = Vec::with_capacity(8 + count * 7);
+    buf.extend_from_slice(POPULARITY_SIDECAR_MAGIC);
+    buf.extend_from_slice(&POPULARITY_SIDECAR_VERSION.to_le_bytes());
+    buf.extend_from_slice(&(count as u16).to_le_bytes());
+    for &(card_id, pop_rank, _) in &sorted[..count] {
+        buf.extend_from_slice(&card_id.to_le_bytes());
+        buf.extend_from_slice(&pop_rank.to_le_bytes());
+    }
+    for &(_, _, flags) in &sorted[..count] {
+        buf.push(flags);
     }
     buf
 }
@@ -75,6 +211,46 @@ pub fn decode_popularity_sidecar(bytes: &[u8]) -> Result<Vec<(u32, u16)>, String
     }
     bincode::deserialize::<Vec<(u32, u16)>>(bytes)
         .map_err(|e| format!("Invalid popularity sidecar bytes: {e}"))
+}
+
+/// Decodes `/data/popularity.bin` bytes into `(card_id, pop_rank, meta_flags)` tuples,
+/// reading the optional `count`-byte `M2-A` trailer when `bytes.len() >= 8 + count * 7`.
+pub fn decode_popularity_sidecar_with_flags(bytes: &[u8]) -> Result<Vec<(u32, u16, u8)>, String> {
+    if bytes.len() >= 8 && &bytes[0..4] == POPULARITY_SIDECAR_MAGIC {
+        let version = u16::from_le_bytes([bytes[4], bytes[5]]);
+        if version != POPULARITY_SIDECAR_VERSION {
+            return Err(format!("Unsupported popularity.bin version: {version}"));
+        }
+        let count = u16::from_le_bytes([bytes[6], bytes[7]]) as usize;
+        let expected_len = 8 + count * 6;
+        if bytes.len() < expected_len {
+            return Err(format!(
+                "Truncated popularity.bin: expected at least {expected_len} bytes, got {}",
+                bytes.len()
+            ));
+        }
+        let trailer = if bytes.len() >= expected_len + count {
+            Some(&bytes[expected_len..expected_len + count])
+        } else {
+            None
+        };
+        let mut out = Vec::with_capacity(count);
+        for (i, chunk) in bytes[8..expected_len].as_chunks::<6>().0.iter().enumerate() {
+            let id = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+            let rank = u16::from_le_bytes([chunk[4], chunk[5]]);
+            let flags = trailer.map(|t| t[i]).unwrap_or(0);
+            if id > 0 && rank > 0 {
+                out.push((id, rank, flags));
+            }
+        }
+        return Ok(out);
+    }
+    let pairs = bincode::deserialize::<Vec<(u32, u16)>>(bytes)
+        .map_err(|e| format!("Invalid popularity sidecar bytes: {e}"))?;
+    Ok(pairs
+        .into_iter()
+        .map(|(id, rank)| (id, rank, 0u8))
+        .collect())
 }
 
 /// Lightweight card summary used by UI grids, explorer pagination, and `RequirementDrawerView`.
@@ -236,6 +412,8 @@ pub struct CardIndex {
     centrality_scores: Vec<u32>,
     /// External `popRank` per card index (`0` = unranked, `1..=65535` = rank where 1 is most popular).
     pop_ranks: Vec<u16>,
+    /// Bit-packed `CardMetaFlags` (TCG/OCG banlist status + staple flag) per card index (`14.1 KB` for 14k cards).
+    meta_flags: Vec<u8>,
     /// Precomputed popularity score per card index (pure `pop_ranks` when `> 0`, falling back to `centrality_scores` when `0`).
     popularity_scores: Vec<u64>,
     ner: NerEngine,
@@ -284,6 +462,7 @@ impl CardIndex {
             name_ranks: Vec::new(),
             centrality_scores: Vec::new(),
             pop_ranks: Vec::new(),
+            meta_flags: Vec::new(),
             popularity_scores: Vec::new(),
             ner,
         };
@@ -392,6 +571,7 @@ impl CardIndex {
             name_ranks: Vec::new(),
             centrality_scores: Vec::new(),
             pop_ranks: Vec::new(),
+            meta_flags: Vec::new(),
             popularity_scores: Vec::new(),
             ner,
         };
@@ -675,8 +855,55 @@ impl CardIndex {
             })
             .collect();
         self.pop_ranks = vec![0u16; n];
+        self.meta_flags = vec![0u8; n];
+        self.seed_builtin_meta_flags();
         self.popularity_scores = vec![0u64; n];
         self.recompute_all_popularity_scores();
+    }
+
+    fn seed_builtin_meta_flags(&mut self) {
+        use BanlistStatus::{Forbidden, Limited, SemiLimited, Unlimited};
+        const BUILTIN_DEFAULTS: &[(u32, CardMetaFlags)] = &[
+            (55144522, CardMetaFlags::new(Forbidden, Forbidden, true)), // Pot of Greed
+            (79571449, CardMetaFlags::new(Forbidden, Forbidden, false)), // Graceful Charity
+            (23434538, CardMetaFlags::new(Forbidden, SemiLimited, true)), // Maxx "C"
+            (84815190, CardMetaFlags::new(Forbidden, Unlimited, true)), // Baronne de Fleur
+            (83764718, CardMetaFlags::new(Limited, Limited, true)),     // Monster Reborn
+            (24224830, CardMetaFlags::new(Limited, SemiLimited, true)), // Called by the Grave
+            (18144506, CardMetaFlags::new(Limited, Limited, true)),     // Harpie's Feather Duster
+            (14558127, CardMetaFlags::new(Unlimited, Unlimited, true)), // Ash Blossom & Joyous Spring
+            (10045474, CardMetaFlags::new(Unlimited, Unlimited, true)), // Infinite Impermanence
+            (97268402, CardMetaFlags::new(Unlimited, Unlimited, true)), // Effect Veiler
+            (27204311, CardMetaFlags::new(Unlimited, Unlimited, true)), // Nibiru, the Primal Being
+            (94145021, CardMetaFlags::new(Unlimited, Unlimited, true)), // Droll & Lock Bird
+            (24508238, CardMetaFlags::new(Unlimited, Unlimited, true)), // D.D. Crow
+            (65681983, CardMetaFlags::new(Limited, Limited, true)),     // Crossout Designator
+            (54693926, CardMetaFlags::new(Unlimited, Unlimited, true)), // Dark Ruler No More
+            (24299458, CardMetaFlags::new(Unlimited, Unlimited, true)), // Forbidden Droplet
+            (15693423, CardMetaFlags::new(Unlimited, Unlimited, true)), // Evenly Matched
+            (12580477, CardMetaFlags::new(SemiLimited, SemiLimited, true)), // Raigeki
+            (32909498, CardMetaFlags::new(Unlimited, Forbidden, true)), // Kashtira Fenrir
+            (29301450, CardMetaFlags::new(Unlimited, Limited, true)),   // S:P Little Knight
+            (86066372, CardMetaFlags::new(Unlimited, Unlimited, true)), // Accesscode Talker
+            (82732705, CardMetaFlags::new(Limited, Unlimited, false)),  // Skill Drain
+        ];
+        for &(id, flags) in BUILTIN_DEFAULTS {
+            if let Some(&idx) = self.by_id.get(&id) {
+                self.meta_flags[idx] = flags.0;
+            }
+        }
+        self.propagate_alias_meta_flags();
+    }
+
+    fn propagate_alias_meta_flags(&mut self) {
+        for idx in 0..self.cards.len() {
+            let canon = self.cards[idx].canonical_id();
+            if canon != self.cards[idx].id && self.meta_flags[idx] == 0 {
+                if let Some(&c_idx) = self.by_id.get(&canon) {
+                    self.meta_flags[idx] = self.meta_flags[c_idx];
+                }
+            }
+        }
     }
 
     #[inline]
@@ -721,12 +948,75 @@ impl CardIndex {
         self.recompute_all_popularity_scores();
     }
 
-    /// Decodes `/data/popularity.bin` bytes and applies `popRank` data to `self`.
+    /// Applies external `(card_id, pop_rank, meta_flags)` entries and updates popularity scores & banlist/staple flags.
+    pub fn set_popularity_ranks_with_flags(&mut self, entries: &[(u32, u16, u8)]) {
+        self.pop_ranks.fill(0);
+        let has_any_flags = entries.iter().any(|&(_, _, f)| f != 0);
+        if has_any_flags {
+            self.meta_flags.fill(0);
+        }
+        for &(card_id, pop_rank, flags) in entries {
+            if pop_rank == 0 {
+                continue;
+            }
+            if let Some(&idx) = self.by_id.get(&card_id) {
+                let cur = self.pop_ranks[idx];
+                if cur == 0 || pop_rank < cur {
+                    self.pop_ranks[idx] = pop_rank;
+                }
+                if flags != 0 {
+                    self.meta_flags[idx] |= flags;
+                }
+            }
+        }
+        for idx in 0..self.cards.len() {
+            let canon = self.cards[idx].canonical_id();
+            if canon != self.cards[idx].id {
+                if let Some(&c_idx) = self.by_id.get(&canon) {
+                    if self.pop_ranks[idx] == 0 {
+                        self.pop_ranks[idx] = self.pop_ranks[c_idx];
+                    }
+                    if self.meta_flags[idx] == 0 {
+                        self.meta_flags[idx] = self.meta_flags[c_idx];
+                    }
+                }
+            }
+        }
+        self.recompute_all_popularity_scores();
+    }
+
+    /// Decodes `/data/popularity.bin` bytes (including the `M2-A` 1-byte `CardMetaFlags` trailer when present)
+    /// and applies `popRank` and banlist/staple metadata to `self`.
     pub fn apply_popularity_sidecar_bytes(&mut self, bytes: &[u8]) -> Result<usize, String> {
-        let entries = decode_popularity_sidecar(bytes)?;
+        let entries = decode_popularity_sidecar_with_flags(bytes)?;
         let count = entries.len();
-        self.set_popularity_ranks(&entries);
+        self.set_popularity_ranks_with_flags(&entries);
         Ok(count)
+    }
+
+    /// Returns the bit-packed `CardMetaFlags` (TCG/OCG banlist status + staple flag) for `card_id` in $O(1)$.
+    #[inline]
+    pub fn card_meta_flags(&self, card_id: u32) -> CardMetaFlags {
+        self.by_id
+            .get(&card_id)
+            .and_then(|&idx| self.meta_flags.get(idx).copied())
+            .map(CardMetaFlags)
+            .unwrap_or_default()
+    }
+
+    /// Returns the number of distinct cards in the corpus whose PSCT text explicitly mentions `card_id`
+    /// (resolving `canonical_id()` for alias cards) in $O(1)$ without heap allocations.
+    #[inline]
+    pub fn incoming_mentions_count(&self, card_id: u32) -> usize {
+        let target_id = self
+            .by_id
+            .get(&card_id)
+            .map(|&idx| self.cards[idx].canonical_id())
+            .unwrap_or(card_id);
+        self.mentions_index
+            .get(&target_id)
+            .map(HashSet::len)
+            .unwrap_or(0)
     }
 
     /// Returns the popularity score for `card_id`.
@@ -862,17 +1152,24 @@ impl CardIndex {
                 })
                 .collect();
             let total = matched_indices.len();
-            matched_indices.sort_unstable_by(|&a_idx, &b_idx| {
+            if limit == 0 {
+                return (total, Vec::new());
+            }
+            let cmp = |&a_idx: &usize, &b_idx: &usize| {
                 compare_sortable_cards(
                     &self.sortable_at(a_idx),
                     &self.sortable_at(b_idx),
                     sort_field,
                     sort_dir,
                 )
-            });
+            };
+            if limit < total {
+                matched_indices.select_nth_unstable_by(limit - 1, cmp);
+                matched_indices.truncate(limit);
+            }
+            matched_indices.sort_unstable_by(cmp);
             let top = matched_indices
                 .into_iter()
-                .take(limit)
                 .map(|idx| &self.cards[idx])
                 .collect();
             return (total, top);
@@ -946,17 +1243,24 @@ impl CardIndex {
                 })
                 .collect();
             let total = matched_indices.len();
-            matched_indices.sort_unstable_by(|&a_idx, &b_idx| {
+            if limit == 0 {
+                return (total, Vec::new());
+            }
+            let cmp = |&a_idx: &usize, &b_idx: &usize| {
                 compare_sortable_cards(
                     &self.sortable_at(a_idx),
                     &self.sortable_at(b_idx),
                     CardSortField::Popularity,
                     SortDirection::Desc,
                 )
-            });
+            };
+            if limit < total {
+                matched_indices.select_nth_unstable_by(limit - 1, cmp);
+                matched_indices.truncate(limit);
+            }
+            matched_indices.sort_unstable_by(cmp);
             let top = matched_indices
                 .into_iter()
-                .take(limit)
                 .map(|idx| &self.cards[idx])
                 .collect();
             return (total, top);
@@ -1152,13 +1456,152 @@ impl CardIndex {
             .unwrap_or(false)
     }
 
+    /// Attempts to narrow `query` to a small candidate set in O(k) time using `self.mentions_index`
+    /// or `self.by_id` before falling back to a full corpus scan.
+    fn narrow_query_candidates<'a>(&'a self, query: &CardQuery) -> Option<Vec<&'a CardData>> {
+        match query {
+            CardQuery::MentionsCard(target_id) => {
+                let Some(ids) = self.mentions_index.get(target_id) else {
+                    return Some(Vec::new());
+                };
+                Some(ids.iter().filter_map(|&id| self.get_card(id)).collect())
+            }
+            CardQuery::NamedCard(target_id) => {
+                let mut out = Vec::new();
+                if let Some(c) = self.get_card(*target_id) {
+                    out.push(c);
+                }
+                for c in &self.cards {
+                    if c.alias == *target_id && c.id != *target_id {
+                        out.push(c);
+                    }
+                }
+                Some(out)
+            }
+            CardQuery::Archetype { name, setcode } => {
+                let arch = self.archetype_registry.get_by_name(name)?;
+                if !arch.setcodes.is_empty()
+                    && !arch.member_card_ids.is_empty()
+                    && setcode.is_none_or(|sc| sc == 0 || arch.setcodes.contains(&sc))
+                {
+                    Some(
+                        arch.member_card_ids
+                            .iter()
+                            .filter_map(|&id| self.get_card(id))
+                            .collect(),
+                    )
+                } else {
+                    None
+                }
+            }
+            CardQuery::And(children) => {
+                for child in children {
+                    if let Some(cands) = self.narrow_query_candidates(child) {
+                        return Some(cands);
+                    }
+                }
+                None
+            }
+            CardQuery::Except(base, _) => self.narrow_query_candidates(base),
+            CardQuery::Or(children) if !children.is_empty() => {
+                let mut out = Vec::new();
+                let mut seen = HashSet::new();
+                for child in children {
+                    let cands = self.narrow_query_candidates(child)?;
+                    for c in cands {
+                        if seen.insert(c.id) {
+                            out.push(c);
+                        }
+                    }
+                }
+                Some(out)
+            }
+            _ => None,
+        }
+    }
+
+    /// Returns `true` as soon as at least one card in the index satisfies `query`,
+    /// short-circuiting without scanning remaining cards or sorting.
+    #[inline]
+    pub fn has_any_match(&self, query: &CardQuery) -> bool {
+        self.query_has_any_match(query)
+    }
+
+    /// Returns `true` as soon as at least one card in the index satisfies `query`,
+    /// short-circuiting without scanning remaining cards or sorting.
+    pub fn query_has_any_match(&self, query: &CardQuery) -> bool {
+        let prepared = crate::query::PreparedCardQuery::prepare(query, self);
+        if let Some(candidates) = self.narrow_query_candidates(query) {
+            candidates.into_iter().any(|c| prepared.matches(c, self))
+        } else {
+            self.cards.iter().any(|c| prepared.matches(c, self))
+        }
+    }
+
+    /// Returns `true` if `expected_id` is the ONLY card in the index matching `query`,
+    /// short-circuiting as soon as a second matching card is encountered.
+    pub fn query_is_unique_match(&self, query: &CardQuery, expected_id: u32) -> bool {
+        let prepared = crate::query::PreparedCardQuery::prepare(query, self);
+        let mut found_expected = false;
+        for c in &self.cards {
+            if prepared.matches(c, self) {
+                if c.id == expected_id {
+                    found_expected = true;
+                } else {
+                    return false;
+                }
+            }
+        }
+        found_expected
+    }
+
+    /// Evaluates a `CardQuery` against all cards in the index, returning matching cards sorted by
+    /// the default `(CardSortField::Popularity, SortDirection::Desc)` order using O(1) precomputed sort tables.
+    pub fn evaluate_query_by_popularity(&self, query: &CardQuery) -> Vec<&CardData> {
+        let prepared = crate::query::PreparedCardQuery::prepare(query, self);
+        let mut matched_indices: Vec<usize> =
+            if let Some(candidates) = self.narrow_query_candidates(query) {
+                candidates
+                    .into_iter()
+                    .filter(|c| prepared.matches(c, self))
+                    .filter_map(|c| self.by_id.get(&c.id).copied())
+                    .collect()
+            } else {
+                self.cards
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(idx, c)| prepared.matches(c, self).then_some(idx))
+                    .collect()
+            };
+        matched_indices.sort_unstable_by(|&a_idx, &b_idx| {
+            compare_sortable_cards(
+                &self.sortable_at(a_idx),
+                &self.sortable_at(b_idx),
+                CardSortField::Popularity,
+                SortDirection::Desc,
+            )
+        });
+        matched_indices
+            .into_iter()
+            .map(|idx| &self.cards[idx])
+            .collect()
+    }
+
     /// Evaluates a `CardQuery` against all cards in the index, returning matching cards sorted by name.
     pub fn evaluate_query(&self, query: &CardQuery) -> Vec<&CardData> {
-        let mut matches: Vec<&CardData> = self
-            .cards
-            .iter()
-            .filter(|c| query.matches(c, self))
-            .collect();
+        let prepared = crate::query::PreparedCardQuery::prepare(query, self);
+        let mut matches: Vec<&CardData> =
+            if let Some(candidates) = self.narrow_query_candidates(query) {
+                candidates
+                    .into_iter()
+                    .filter(|c| prepared.matches(c, self))
+                    .collect()
+            } else {
+                self.cards
+                    .iter()
+                    .filter(|c| prepared.matches(c, self))
+                    .collect()
+            };
         matches.sort_by(|a, b| a.name.cmp(&b.name));
         matches
     }
@@ -1185,11 +1628,45 @@ impl CardIndex {
         crate::archetype::parse_strings_conf_counters(conf_text)
     }
 
+    /// Loads and caches the full 14,139-card `web/public/data/cards-index.bin` snapshot once per process.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn try_cached_full_corpus_index() -> Option<&'static Self> {
+        static FULL_CORPUS_INDEX: OnceLock<Option<CardIndex>> = OnceLock::new();
+        FULL_CORPUS_INDEX
+            .get_or_init(|| {
+                let manifest_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+                let root = manifest_dir.parent().and_then(|p| p.parent())?;
+                let bin_path = root.join("web/public/data/cards-index.bin");
+                let bytes = std::fs::read(&bin_path).ok()?;
+                Self::from_bincode_bytes(&bytes).ok()
+            })
+            .as_ref()
+    }
+
+    /// Returns a cached reference to the full 14,139-card corpus index if `web/public/data/cards-index.bin`
+    /// is present, or falls back to a cached reference to `Self::builtin_demo_index()`.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn cached_corpus_or_demo_index() -> &'static Self {
+        if let Some(full) = Self::try_cached_full_corpus_index() {
+            full
+        } else {
+            static FALLBACK_DEMO: OnceLock<CardIndex> = OnceLock::new();
+            FALLBACK_DEMO.get_or_init(Self::builtin_demo_index)
+        }
+    }
+
     /// Built-in curated card & archetype index covering all card frames (Normal, Effect, Ritual,
     /// Fusion, Synchro, Xyz, Pendulum, Link, Spell, Trap) and ruling edge cases (*The Eye of Timaeus*,
     /// *Soul Servant*, *Dark Magical Circle*, *Twin Twisters*, *Dark World Dealings*, *Cyber Dragon*,
     /// *D.D. Crow*, *Number 39: Utopia*, *Astrograf Sorcerer*, *Accesscode Talker*, etc.).
     pub fn builtin_demo_index() -> Self {
+        static DEMO_INDEX: OnceLock<CardIndex> = OnceLock::new();
+        DEMO_INDEX
+            .get_or_init(Self::build_builtin_demo_index)
+            .clone()
+    }
+
+    fn build_builtin_demo_index() -> Self {
         let archetypes = vec![
             ArchetypeEntry {
                 setcode: 0x10a2,
@@ -2256,6 +2733,14 @@ pub fn is_negative_or_excluded_card_reference(raw_text: &str, span: crate::types
             && idx >= 2
             && prefix_tokens[idx - 2].slice.eq_ignore_ascii_case("other")
         {
+            let between = &prefix_tokens[idx..];
+            let has_comma_or = between
+                .windows(2)
+                .any(|w| w[0].tok == Token::Comma && w[1].tok == Token::Or);
+            let between_quotes = between.iter().filter(|t| t.tok == Token::Quoted).count();
+            if has_comma_or && between_quotes < 2 {
+                return false;
+            }
             let has_prior_quote = prefix_tokens[..idx - 2]
                 .iter()
                 .any(|t| t.tok == Token::Quoted);
@@ -2288,6 +2773,7 @@ pub fn is_negative_or_excluded_card_reference(raw_text: &str, span: crate::types
         if tok.slice.eq_ignore_ascii_case("a")
             || tok.slice.eq_ignore_ascii_case("an")
             || tok.slice.eq_ignore_ascii_case("the")
+            || tok.slice.eq_ignore_ascii_case("for")
             || matches!(
                 tok.tok,
                 Token::Quoted | Token::Comma | Token::Or | Token::And | Token::AndOr
@@ -2320,7 +2806,11 @@ pub fn is_restriction_self_reference(raw_text: &str, span: crate::types::Span) -
     let prefix = &raw_text[start..end];
     let prefix_tokens = tokenize_psct(prefix);
     let prefix_lower = prefix.to_ascii_lowercase();
-    if prefix_tokens.last().is_some_and(|t| t.tok == Token::Except) {
+    if prefix_tokens.last().is_some_and(|t| t.tok == Token::Except)
+        || (prefix_tokens.len() >= 2
+            && prefix_tokens[prefix_tokens.len() - 2].tok == Token::Except
+            && prefix_tokens.last().is_some_and(|t| t.is_word("for")))
+    {
         return true;
     }
     if prefix_tokens

@@ -321,12 +321,9 @@ fn missing_icon_img_score(report: &ygo_psct_core::svg_card::VisualAuditReport) -
 #[test]
 fn stratified_random_sample_across_14000_card_corpus_validates_all_frames_and_icons() {
     let root = repo_root();
-    let bin_path = root.join("web/public/data/cards-index.bin");
-    if !bin_path.exists() {
+    let Some(index) = CardIndex::try_cached_full_corpus_index() else {
         return;
-    }
-    let bytes = std::fs::read(&bin_path).expect("read cards-index.bin");
-    let index = CardIndex::from_bincode_bytes(&bytes).expect("decode 14k CardIndex");
+    };
     assert!(index.cards().len() >= 13500);
 
     // Deterministic xorshift64 PRNG to sample 240 random cards across all frames & subtypes

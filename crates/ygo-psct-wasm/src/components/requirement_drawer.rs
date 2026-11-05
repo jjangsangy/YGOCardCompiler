@@ -361,11 +361,8 @@ pub fn expand_requirements_for_drawer(
             }) {
             existing.clone()
         } else {
-            let mut matches: Vec<CardSummary> = idx_rc
-                .evaluate_query(&req.query)
-                .into_iter()
-                .map(CardSummary::from)
-                .collect();
+            let mut matches: Vec<CardSummary> =
+                crate::requirements::evaluate_query_summaries_by_popularity(idx_rc, &req.query);
 
             if matches.is_empty() {
                 match &req.query {
@@ -2094,10 +2091,9 @@ mod tests {
             .parent()
             .and_then(|p| p.parent())
             .expect("workspace root");
-        let index_path = root.join("web/public/data/cards-index.bin");
-        let bytes = std::fs::read(&index_path).expect("read web/public/data/cards-index.bin");
-        let mut index =
-            CardIndex::from_bincode_bytes(&bytes).expect("deserialize full cards-index.bin");
+        let mut index = CardIndex::try_cached_full_corpus_index()
+            .expect("deserialize full cards-index.bin")
+            .clone();
         assert!(
             index.cards().len() >= 14000,
             "Expected >= 14000 cards in cards-index.bin, got {}",

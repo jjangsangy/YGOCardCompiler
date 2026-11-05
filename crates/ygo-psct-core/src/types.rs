@@ -1,5 +1,5 @@
 use crate::query::CardQuery;
-use crate::visualizer::VisualStep;
+use crate::visualizer::{DuelZone, VisualStep};
 use bitflags::bitflags;
 use serde::{Deserialize, Serialize};
 
@@ -318,6 +318,104 @@ pub fn min_nonzero_release_days(
         .min()
 }
 
+/// Converts `u16` days since `1999-01-01` back into a `(year, month, day)` proleptic Gregorian date
+/// in $O(1)$ without heap allocations. Returns `None` for `0` (unknown) or `PRERELEASE_DATE_DAYS`.
+#[inline]
+pub const fn civil_from_days_since_1999(days: u16) -> Option<(u16, u8, u8)> {
+    if days == 0 || days == PRERELEASE_DATE_DAYS {
+        return None;
+    }
+    let epoch_1999 = days_from_civil(1999, 1, 1);
+    let z = epoch_1999 + (days as i32) + 719468;
+    let era = (if z >= 0 { z } else { z - 146096 }) / 146097;
+    let doe = (z - era * 146097) as u32;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    let y = (yoe as i32) + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = if m <= 2 { y + 1 } else { y };
+    Some((year as u16, m as u8, d as u8))
+}
+
+/// Formats `u16` days since `1999-01-01` as an ISO-8601 `YYYY-MM-DD` string.
+pub fn format_release_date_iso(days: u16) -> Option<String> {
+    let (y, m, d) = civil_from_days_since_1999(days)?;
+    Some(format!("{y:04}-{m:02}-{d:02}"))
+}
+
+/// Historical Yu-Gi-Oh! release era derived from `CardData::release_date`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[repr(u8)]
+pub enum ReleaseEra {
+    Dm = 0,
+    Gx = 1,
+    FiveDs = 2,
+    Zexal = 3,
+    ArcV = 4,
+    Vrains = 5,
+    Series11 = 6,
+    Series12 = 7,
+    PreRelease = 8,
+}
+
+impl ReleaseEra {
+    #[inline]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Dm => "DM Era",
+            Self::Gx => "GX Era",
+            Self::FiveDs => "5D's Era",
+            Self::Zexal => "ZEXAL Era",
+            Self::ArcV => "ARC-V Era",
+            Self::Vrains => "VRAINS Era",
+            Self::Series11 => "Series 11",
+            Self::Series12 => "Series 12",
+            Self::PreRelease => "Pre-Release",
+        }
+    }
+
+    #[inline]
+    pub const fn css_slug(self) -> &'static str {
+        match self {
+            Self::Dm => "dm",
+            Self::Gx => "gx",
+            Self::FiveDs => "5ds",
+            Self::Zexal => "zexal",
+            Self::ArcV => "arc-v",
+            Self::Vrains => "vrains",
+            Self::Series11 => "series-11",
+            Self::Series12 => "series-12",
+            Self::PreRelease => "prerelease",
+        }
+    }
+}
+
+/// Classifies `u16` days since `1999-01-01` into its `ReleaseEra` in $O(1)$.
+#[inline]
+pub const fn classify_release_era(days: u16) -> Option<ReleaseEra> {
+    if days == 0 {
+        return None;
+    }
+    if days == PRERELEASE_DATE_DAYS {
+        return Some(ReleaseEra::PreRelease);
+    }
+    let Some((year, _, _)) = civil_from_days_since_1999(days) else {
+        return None;
+    };
+    Some(match year {
+        0..=2004 => ReleaseEra::Dm,
+        2005..=2007 => ReleaseEra::Gx,
+        2008..=2010 => ReleaseEra::FiveDs,
+        2011..=2013 => ReleaseEra::Zexal,
+        2014..=2016 => ReleaseEra::ArcV,
+        2017..=2019 => ReleaseEra::Vrains,
+        2020..=2022 => ReleaseEra::Series11,
+        _ => ReleaseEra::Series12,
+    })
+}
+
 impl CardData {
     /// Returns the canonical passcode, resolving unconditional `alias` ("always treated as").
     pub fn canonical_id(&self) -> u32 {
@@ -436,17 +534,39 @@ pub enum Block {
         span: Span,
         leaves: Vec<AnnotatedSpan>,
         query: Option<CardQuery>,
+        #[serde(default)]
+        uses_opponent_field_as_material: bool,
     },
     /// Non-activated summoning constraint (`Must be Special Summoned...`, `Cannot be Normal Summoned/Set.`).
     SummonCondition {
         span: Span,
         leaves: Vec<AnnotatedSpan>,
+        #[serde(default)]
+        has_inherent_summon_proc: bool,
+        #[serde(default)]
+        tributes_opponent_monsters: bool,
+        #[serde(default)]
+        summons_from_gy_or_banished: bool,
+        #[serde(default)]
+        has_self_lock: bool,
+        #[serde(default)]
+        procedure_summary: String,
+        #[serde(default)]
+        visual_steps: Vec<VisualStep>,
     },
     /// Unclassified summoning procedure (`You can Special Summon this card (from your hand)...` with no `:` or `;`).
     InherentSummon {
         span: Span,
         leaves: Vec<AnnotatedSpan>,
         visual_steps: Vec<VisualStep>,
+        #[serde(default)]
+        tributes_opponent_monsters: bool,
+        #[serde(default)]
+        summons_from_gy_or_banished: bool,
+        #[serde(default)]
+        has_self_lock: bool,
+        #[serde(default)]
+        procedure_summary: String,
     },
     /// OCG-numbered effect (`①`, `②`, `③`...) with main/continuation sentences and optional `●` modal bullets.
     NumberedEffect {
@@ -454,17 +574,23 @@ pub enum Block {
         span: Span,
         sentences: Vec<ParsedSentence>,
         bullets: Vec<ModalBullet>,
+        #[serde(default)]
+        trailing_sentences: Vec<ParsedSentence>,
     },
     /// Trailing OPT or activation restriction (`You can only use this effect of "..." once per turn.`).
     RestrictionBlock {
         span: Span,
         kind: RestrictionKind,
         leaves: Vec<AnnotatedSpan>,
+        #[serde(default)]
+        is_self_lock: bool,
     },
     /// Normal monster flavor text or parenthetical rule reminder (`(This card is always treated as...)`).
     FlavorOrReminder {
         span: Span,
         leaves: Vec<AnnotatedSpan>,
+        #[serde(default)]
+        is_always_treated_as_rule: bool,
     },
     /// Whitespace / newline trivia between blocks to guarantee byte-for-byte lossless reconstruction.
     TriviaGap { span: Span },
@@ -497,13 +623,19 @@ impl Block {
                 }
             }
             Block::NumberedEffect {
-                sentences, bullets, ..
+                sentences,
+                bullets,
+                trailing_sentences,
+                ..
             } => {
                 for s in sentences {
                     s.collect_leaf_spans(out);
                 }
                 for b in bullets {
                     b.collect_leaf_spans(out);
+                }
+                for s in trailing_sentences {
+                    s.collect_leaf_spans(out);
                 }
             }
             Block::TriviaGap { span } => {
@@ -529,13 +661,19 @@ impl Block {
                 }
             }
             Block::NumberedEffect {
-                sentences, bullets, ..
+                sentences,
+                bullets,
+                trailing_sentences,
+                ..
             } => {
                 for s in sentences {
                     s.collect_entities(out);
                 }
                 for b in bullets {
                     s_bullet_entities(b, out);
+                }
+                for s in trailing_sentences {
+                    s.collect_entities(out);
                 }
             }
             Block::TriviaGap { .. } => {}
@@ -544,17 +682,26 @@ impl Block {
 
     pub fn collect_visual_steps<'a>(&'a self, out: &mut Vec<&'a VisualStep>) {
         match self {
-            Block::InherentSummon { visual_steps, .. } => {
+            Block::SummonCondition { visual_steps, .. }
+            | Block::InherentSummon { visual_steps, .. } => {
                 out.extend(visual_steps.iter());
             }
             Block::NumberedEffect {
-                sentences, bullets, ..
+                sentences,
+                bullets,
+                trailing_sentences,
+                ..
             } => {
                 for s in sentences {
                     s.collect_visual_steps(out);
                 }
                 for b in bullets {
-                    b.sentence.collect_visual_steps(out);
+                    for s in b.all_sentences() {
+                        s.collect_visual_steps(out);
+                    }
+                }
+                for s in trailing_sentences {
+                    s.collect_visual_steps(out);
                 }
             }
             _ => {}
@@ -563,7 +710,9 @@ impl Block {
 }
 
 fn s_bullet_entities<'a>(bullet: &'a ModalBullet, out: &mut Vec<&'a AnnotatedSpan>) {
-    bullet.sentence.collect_entities(out);
+    for s in bullet.all_sentences() {
+        s.collect_entities(out);
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -571,7 +720,120 @@ pub enum RestrictionKind {
     HardOncePerTurnUse,
     HardOncePerTurnActivate,
     OncePerDuel,
+    SoftOncePerTurn,
     OtherRestriction,
+}
+
+/// Specific Summon mechanic parsed from PSCT summon verbs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+pub enum SummonMechanic {
+    #[default]
+    Standard,
+    Fusion,
+    Synchro,
+    Xyz,
+    Link,
+    Ritual,
+    Pendulum,
+    Token,
+}
+
+impl SummonMechanic {
+    #[inline]
+    pub const fn is_extra_deck_summon(self) -> bool {
+        matches!(self, Self::Fusion | Self::Synchro | Self::Xyz | Self::Link)
+    }
+
+    #[inline]
+    pub const fn verb_label(self) -> &'static str {
+        match self {
+            Self::Standard => "Special Summon",
+            Self::Fusion => "Fusion Summon",
+            Self::Synchro => "Synchro Summon",
+            Self::Xyz => "Xyz Summon",
+            Self::Link => "Link Summon",
+            Self::Ritual => "Ritual Summon",
+            Self::Pendulum => "Pendulum Summon",
+            Self::Token => "Special Summon Token",
+        }
+    }
+}
+
+/// Controller / ownership scope of targeted or affected cards in a clause.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+pub enum TargetController {
+    #[default]
+    Any,
+    SelfControl,
+    OpponentControl,
+    Either,
+    SelfCard,
+    AllOnField,
+}
+
+/// Grammatical card/item class affected or referenced by a clause.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+pub enum AffectedItemClass {
+    #[default]
+    Unspecified,
+    AnyCard,
+    Monster,
+    MainDeckMonster,
+    ExtraDeckMonster,
+    SpellTrap,
+    Token,
+    HandCard,
+    TopOfDeck,
+}
+
+/// Semantic classification of a condition clause's trigger or timing window.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+pub enum TriggerKind {
+    #[default]
+    None,
+    OnSummon,
+    GyOrBanishEvent,
+    PhaseEvent,
+    ActivationResponse,
+    BattleOrDamageEvent,
+    StateEvent,
+}
+
+/// Once-per-turn or once-per-duel restriction scope parsed inside a sentence or clause.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+pub enum OptScope {
+    #[default]
+    None,
+    SoftOncePerTurn,
+    HardOncePerTurnUse,
+    HardOncePerTurnActivate,
+    OncePerDuel,
+}
+
+/// Scope of an active or passive negation clause.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+pub enum NegateScope {
+    #[default]
+    None,
+    OmniCardOrEffect,
+    ConditionalCardOrEffect,
+    BoardCardEffects,
+    MonsterEffect,
+    SpellTrapCardOrEffect,
+    Summon,
+    Attack,
+    ActivationOnly,
+}
+
+/// Polarity of a resolution sub-clause (active action vs. prohibition, protection, unrespondable, or drawback).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+pub enum ClausePolarity {
+    #[default]
+    ActiveAction,
+    Prohibition,
+    Protection,
+    Unrespondable,
+    SelfSummonDrawback,
 }
 
 /// Modal `●` bullet attached to a parent `NumberedEffect`.
@@ -580,14 +842,28 @@ pub struct ModalBullet {
     pub span: Span,
     pub leading_trivia_and_marker: Span,
     pub sentence: ParsedSentence,
+    #[serde(default)]
+    pub trailing_sentences: Vec<ParsedSentence>,
 }
 
 impl ModalBullet {
+    #[inline]
+    pub fn all_sentences(&self) -> impl Iterator<Item = &ParsedSentence> {
+        std::iter::once(&self.sentence).chain(self.trailing_sentences.iter())
+    }
+
+    #[inline]
+    pub fn all_sentences_mut(&mut self) -> impl Iterator<Item = &mut ParsedSentence> {
+        std::iter::once(&mut self.sentence).chain(self.trailing_sentences.iter_mut())
+    }
+
     pub fn collect_leaf_spans(&self, out: &mut Vec<Span>) {
         if !self.leading_trivia_and_marker.is_empty() {
             out.push(self.leading_trivia_and_marker);
         }
-        self.sentence.collect_leaf_spans(out);
+        for s in self.all_sentences() {
+            s.collect_leaf_spans(out);
+        }
     }
 }
 
@@ -600,11 +876,30 @@ pub struct ParsedSentence {
     pub cost_or_target: Option<CostOrTargetClause>,
     pub resolution: ResolutionClause,
     pub trailing_trivia: Span,
+    #[serde(default)]
+    pub opt_scope: OptScope,
+    #[serde(default)]
+    pub is_optional_when: bool,
+    #[serde(default)]
+    pub is_destruction_replacement: bool,
+    #[serde(default)]
+    pub is_trap_hand_activation: bool,
+    #[serde(default)]
+    pub is_trap_set_turn_activation: bool,
+    #[serde(default)]
+    pub is_quick_effect_continuation: bool,
+    #[serde(default)]
+    pub is_conditional_name_alias: bool,
+    #[serde(default)]
+    pub starts_with_activate_this_card: bool,
 }
 
 impl ParsedSentence {
     pub fn is_activated(&self) -> bool {
-        self.condition.is_some() || self.cost_or_target.is_some()
+        self.condition
+            .as_ref()
+            .is_some_and(|c| !c.is_bullet_label_only)
+            || self.cost_or_target.is_some()
     }
 
     pub fn collect_leaf_spans(&self, out: &mut Vec<Span>) {
@@ -689,6 +984,32 @@ pub struct ConditionClause {
     pub leaves: Vec<AnnotatedSpan>,
     pub is_quick_effect: bool,
     #[serde(default)]
+    pub trigger_kind: TriggerKind,
+    #[serde(default)]
+    pub can_miss_timing_when: bool,
+    #[serde(default)]
+    pub is_umbrella_negation: bool,
+    #[serde(default)]
+    pub is_conditional_mechanic_negation: bool,
+    #[serde(default)]
+    pub is_bullet_label_only: bool,
+    #[serde(default)]
+    pub activates_from_hand: bool,
+    #[serde(default)]
+    pub is_gy_or_banished_self: bool,
+    #[serde(default)]
+    pub is_opponent_trigger: bool,
+    #[serde(default)]
+    pub is_card_activation_window: bool,
+    #[serde(default)]
+    pub is_damage_step_window: bool,
+    #[serde(default)]
+    pub excludes_damage_step: bool,
+    #[serde(default)]
+    pub context_item_class: AffectedItemClass,
+    #[serde(default)]
+    pub opt_scope: OptScope,
+    #[serde(default)]
     pub queries: Vec<CardQuery>,
     pub visual_steps: Vec<VisualStep>,
 }
@@ -702,6 +1023,32 @@ pub struct CostOrTargetClause {
     pub is_quick_effect: bool,
     pub targets: bool,
     #[serde(default)]
+    pub starts_with_you_can: bool,
+    #[serde(default)]
+    pub target_zones: Vec<DuelZone>,
+    #[serde(default)]
+    pub target_controller: TargetController,
+    #[serde(default)]
+    pub target_item_class: AffectedItemClass,
+    #[serde(default)]
+    pub activates_from_hand_self: bool,
+    #[serde(default)]
+    pub banishes_self_from_gy: bool,
+    #[serde(default)]
+    pub declares_card_name: bool,
+    #[serde(default)]
+    pub reveals_for_cost: bool,
+    #[serde(default)]
+    pub pays_lp_for_cost: bool,
+    #[serde(default)]
+    pub removes_counter_for_cost: bool,
+    #[serde(default)]
+    pub is_modal_preamble: bool,
+    #[serde(default)]
+    pub is_sequential_bullet_preamble: bool,
+    #[serde(default)]
+    pub summary_label: String,
+    #[serde(default)]
     pub queries: Vec<CardQuery>,
     pub visual_steps: Vec<VisualStep>,
 }
@@ -711,6 +1058,16 @@ pub struct CostOrTargetClause {
 pub struct ResolutionClause {
     pub span: Span,
     pub sub_clauses: Vec<ResolutionSubClause>,
+    #[serde(default)]
+    pub starts_with_you_can: bool,
+    #[serde(default)]
+    pub mentions_main_deck: bool,
+    #[serde(default)]
+    pub is_modal_preamble: bool,
+    #[serde(default)]
+    pub is_sequential_bullet_preamble: bool,
+    #[serde(default)]
+    pub summary_label: String,
 }
 
 impl ResolutionClause {
@@ -734,6 +1091,69 @@ pub struct ResolutionSubClause {
     pub leaves: Vec<AnnotatedSpan>,
     pub queries: Vec<CardQuery>,
     pub visual_steps: Vec<VisualStep>,
+    #[serde(default)]
+    pub polarity: ClausePolarity,
+    #[serde(default)]
+    pub passive_negate_scope: NegateScope,
+    #[serde(default)]
+    pub is_target_immune: bool,
+    #[serde(default)]
+    pub is_destruction_immune: bool,
+    #[serde(default)]
+    pub is_unaffected: bool,
+    #[serde(default)]
+    pub is_unrespondable: bool,
+    #[serde(default)]
+    pub is_self_lock: bool,
+    #[serde(default)]
+    pub is_floodgate: bool,
+    #[serde(default)]
+    pub is_tribute_removal: bool,
+    #[serde(default)]
+    pub is_control_or_st_place_removal: bool,
+    #[serde(default)]
+    pub is_hand_rip: bool,
+    #[serde(default)]
+    pub is_direct_st_set: bool,
+    #[serde(default)]
+    pub is_quick_extra_summon: bool,
+    #[serde(default)]
+    pub is_deck_search: bool,
+    #[serde(default)]
+    pub is_grave_banish_recovery: bool,
+    #[serde(default)]
+    pub is_non_targeting_opponent_choice: bool,
+    #[serde(default)]
+    pub is_battle_indestructible: bool,
+    #[serde(default)]
+    pub is_attack_target_immune: bool,
+    #[serde(default)]
+    pub is_damage_prevention: bool,
+    #[serde(default)]
+    pub is_piercing: bool,
+    #[serde(default)]
+    pub is_direct_attack: bool,
+    #[serde(default)]
+    pub is_multi_attack: bool,
+    #[serde(default)]
+    pub is_extra_normal_summon: bool,
+    #[serde(default)]
+    pub is_material_extension: bool,
+    #[serde(default)]
+    pub ignores_summon_conditions: bool,
+    #[serde(default)]
+    pub summary_label: String,
+}
+
+impl ResolutionSubClause {
+    /// Returns the byte span of the sub-clause body excluding any `leading_conjunction`.
+    #[inline]
+    pub const fn body_span(&self) -> Span {
+        match &self.leading_conjunction {
+            Some(conj) => Span::new(conj.span.end, self.span.end),
+            None => self.span,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

@@ -4,6 +4,7 @@ use crate::bridge::{
     measure_grid_layout_from_dom, register_grid_resize_callback, register_hover_callbacks,
     save_browse_session_state, sleep_ms, start_local_popularity_fetch,
 };
+use crate::components::card_dossier::CardDossierView;
 use crate::components::card_hover_preview::{
     clear_hover_card_signal, show_hover_card_signal, CardHoverPreviewView, HoveredCardState,
 };
@@ -28,6 +29,7 @@ use std::str::FromStr;
 use wasm_bindgen::JsCast;
 use ygo_psct_core::compile_card;
 use ygo_psct_core::db::CardIndex;
+use ygo_psct_core::gist::{extract_card_gist, CardGist};
 pub use ygo_psct_core::query::{
     CardCategoryFilter, CardQuery, CardSearchFilter, CardSortField, CmpOp, RouteParamParseError,
     SortDirection,
@@ -36,7 +38,9 @@ use ygo_psct_core::rate_limiter::{
     compute_explorer_grid_tiling, compute_grid_columns, compute_retiled_page, paginate_items,
     TiledPaginationState, CARD_GRID_GAP_PX, CARD_GRID_MIN_TILE_WIDTH_PX, MAX_PAGE_DOWNLOAD_CARDS,
 };
-use ygo_psct_core::types::{Attribute, CardData, CardType, ConjunctionKind, LinkMarkers, Race};
+use ygo_psct_core::types::{
+    Attribute, CardData, CardType, ConjunctionKind, LinkMarkers, Race, Span,
+};
 use ygo_psct_core::visualizer::{build_conjunction_playback_frames, VisualStep};
 
 pub const DEFAULT_CARD_ID: u32 = 92714517;
@@ -499,6 +503,7 @@ struct AppContext {
     last_synced_tab: Signal<WorkspaceTab>,
     active_step_idx: Signal<Option<usize>>,
     active_step_range: Signal<(usize, usize)>,
+    active_effect_span: Signal<Option<Span>>,
     active_conjunction: Signal<Option<ConjunctionKind>>,
     active_query: Signal<Option<ActiveRequirementQuery>>,
     is_playing: Signal<bool>,
@@ -526,10 +531,11 @@ pub(crate) struct CachedCompiledCard {
     card: CardData,
     index_ptr: *const CardIndex,
     index_len: usize,
-    doc: ygo_psct_core::types::CardDocument,
-    visual_steps: Vec<VisualStep>,
+    doc: Rc<ygo_psct_core::types::CardDocument>,
+    visual_steps: Rc<[VisualStep]>,
     requirements: Rc<[crate::ResolvedRequirementSet]>,
     archetype_sections: Rc<[crate::components::requirement_drawer::ResolvedArchetypeSection]>,
+    gist: Rc<CardGist>,
 }
 
 /// Shared layout shell rendered across all routes via `#[layout(AppShell)]`.
@@ -556,6 +562,7 @@ pub fn AppShell() -> Element {
 
     let active_step_idx = use_signal(|| Some(0usize));
     let active_step_range = use_signal(|| (0usize, 1usize));
+    let active_effect_span = use_signal(|| None::<Span>);
     let active_conjunction = use_signal(|| None::<ConjunctionKind>);
     let active_query = use_signal(|| None::<ActiveRequirementQuery>);
     let is_playing = use_signal(|| false);
@@ -630,6 +637,7 @@ pub fn AppShell() -> Element {
         last_synced_tab,
         active_step_idx,
         active_step_range,
+        active_effect_span,
         active_conjunction,
         active_query,
         is_playing,
@@ -1665,13 +1673,20 @@ fn WorkspaceRouteContent(
         }
     }
 
-    // Single-pass synchronous card compilation, requirement resolution, and archetype membership cache
+    // Single-pass synchronous card compilation, requirement resolution, archetype membership, and tactical gist cache
     let compiled_cache = use_hook(|| Rc::new(std::cell::RefCell::new(None::<CachedCompiledCard>)));
     let current_card = (ctx.editor_card)();
-    let (compiled_doc, visual_steps, resolved_requirements, archetype_sections, desc_changed) =
-        resolve_or_compile_card_cached(&compiled_cache, &current_card, &idx_rc);
+    let (
+        compiled_doc,
+        visual_steps,
+        resolved_requirements,
+        archetype_sections,
+        card_gist,
+        desc_changed,
+    ) = resolve_or_compile_card_cached(&compiled_cache, &current_card, &idx_rc);
 
     if let Some(preferred_start) = pending_step_sync_start {
+        ctx.active_effect_span.set(None);
         sync_step_signals_from_visual_steps(
             &visual_steps,
             preferred_start,
@@ -1679,6 +1694,7 @@ fn WorkspaceRouteContent(
             &mut ctx.active_step_range,
         );
     } else if desc_changed {
+        ctx.active_effect_span.set(None);
         let cur = (*ctx.active_step_idx.peek()).unwrap_or(0);
         sync_step_signals_from_visual_steps(
             &visual_steps,
@@ -1689,14 +1705,14 @@ fn WorkspaceRouteContent(
     }
 
     // Automated step-by-step playback loop
-    let steps_for_playback = visual_steps.clone();
-    let steps_for_compile_btn = visual_steps.clone();
+    let steps_for_playback = Rc::clone(&visual_steps);
+    let steps_for_compile_btn = Rc::clone(&visual_steps);
     let mut is_playing_sig = ctx.is_playing;
     let mut active_step_idx_sig = ctx.active_step_idx;
     let mut active_step_range_sig = ctx.active_step_range;
     use_effect(move || {
         let playing = is_playing_sig();
-        let steps = steps_for_playback.clone();
+        let steps = Rc::clone(&steps_for_playback);
         if playing && !steps.is_empty() {
             spawn(async move {
                 let frames = build_conjunction_playback_frames(&steps);
@@ -1772,7 +1788,7 @@ fn WorkspaceRouteContent(
 
     rsx! {
         main { class: "workspace-grid",
-            // Left Stage: Organic Hero Card Showcase
+            // Left Stage: Organic Hero Card Showcase + Tactical Card Dossier
             aside { class: "panel panel-left hero-card-stage",
                 div {
                     class: "svg-card-stage",
@@ -1780,20 +1796,34 @@ fn WorkspaceRouteContent(
                     div { class: "svg-card-container", id: "svg-card-container",
                         CardSvgView {
                             card: current_card.clone(),
-                            document: compiled_doc.clone(),
-                            visual_steps: visual_steps.clone(),
+                            document: Rc::clone(&compiled_doc),
+                            visual_steps: Rc::clone(&visual_steps),
                             art_url: active_art_url,
                             active_step_idx: ctx.active_step_idx,
                             active_step_range: ctx.active_step_range,
                             active_conjunction: ctx.active_conjunction,
                             active_query: ctx.active_query,
                             is_playing: ctx.is_playing,
+                            active_effect_span: Some(ctx.active_effect_span),
                             on_toggle_link_marker: move |marker: LinkMarkers| {
                                 let mut card = editor_card_sig.write();
                                 toggle_card_link_marker(&mut card, marker, false);
                             },
                         }
                     }
+                }
+                CardDossierView {
+                    card: current_card.clone(),
+                    gist: card_gist,
+                    visual_steps: Rc::clone(&visual_steps),
+                    card_index: ctx.card_index,
+                    archetype_sections: archetype_sections.clone(),
+                    active_step_idx: ctx.active_step_idx,
+                    active_step_range: ctx.active_step_range,
+                    active_effect_span: ctx.active_effect_span,
+                    active_query: ctx.active_query,
+                    is_playing: ctx.is_playing,
+                    search_query: q.clone(),
                 }
             }
 
@@ -1851,12 +1881,13 @@ fn WorkspaceRouteContent(
                     PsctInspectorView {
                         card: current_card.clone(),
                         document: compiled_doc,
-                        visual_steps: visual_steps.clone(),
+                        visual_steps: Rc::clone(&visual_steps),
                         active_step_idx: ctx.active_step_idx,
                         active_step_range: ctx.active_step_range,
                         active_conjunction: ctx.active_conjunction,
                         active_query: ctx.active_query,
                         is_playing: ctx.is_playing,
+                        active_effect_span: Some(ctx.active_effect_span),
                     }
                 }
 
@@ -1972,7 +2003,7 @@ fn WorkspaceRouteContent(
                     div {
                         class: if show_board_pane { "workspace-pane" } else { "workspace-pane workspace-pane-hidden" },
                         DuelBoardView {
-                            visual_steps: visual_steps.clone(),
+                            visual_steps: Rc::clone(&visual_steps),
                             active_step_idx: ctx.active_step_idx,
                             active_step_range: ctx.active_step_range,
                             active_query: ctx.active_query,
@@ -2385,10 +2416,11 @@ pub(crate) fn resolve_or_compile_card_cached(
     current_card: &CardData,
     idx_rc: &Rc<CardIndex>,
 ) -> (
-    ygo_psct_core::types::CardDocument,
-    Vec<VisualStep>,
+    Rc<ygo_psct_core::types::CardDocument>,
+    Rc<[VisualStep]>,
     Rc<[crate::ResolvedRequirementSet]>,
     Rc<[crate::components::requirement_drawer::ResolvedArchetypeSection]>,
+    Rc<CardGist>,
     bool,
 ) {
     let index_ptr = Rc::as_ptr(idx_rc);
@@ -2400,10 +2432,11 @@ pub(crate) fn resolve_or_compile_card_cached(
             && c.card == *current_card
         {
             Some((
-                c.doc.clone(),
-                c.visual_steps.clone(),
-                c.requirements.clone(),
-                c.archetype_sections.clone(),
+                Rc::clone(&c.doc),
+                Rc::clone(&c.visual_steps),
+                Rc::clone(&c.requirements),
+                Rc::clone(&c.archetype_sections),
+                Rc::clone(&c.gist),
                 false,
             ))
         } else {
@@ -2416,22 +2449,25 @@ pub(crate) fn resolve_or_compile_card_cached(
         let desc_changed = cache_borrow
             .as_ref()
             .is_some_and(|c| c.card.id == current_card.id && c.card.desc != current_card.desc);
-        let doc = compile_card(current_card, Some(idx_rc));
-        let steps: Vec<VisualStep> = doc.all_visual_steps().into_iter().cloned().collect();
+        let doc = Rc::new(compile_card(current_card, Some(idx_rc)));
+        let steps_vec: Vec<VisualStep> = doc.all_visual_steps().into_iter().cloned().collect();
         let reqs: Rc<[crate::ResolvedRequirementSet]> =
             Rc::from(build_resolved_requirements(current_card, &doc, idx_rc));
         let arch_sections: Rc<[crate::components::requirement_drawer::ResolvedArchetypeSection]> =
             Rc::from(build_resolved_archetype_sections(current_card, idx_rc));
+        let gist = Rc::new(extract_card_gist(current_card, &doc, &steps_vec));
+        let steps: Rc<[VisualStep]> = Rc::from(steps_vec);
         *cache_borrow = Some(CachedCompiledCard {
             card: current_card.clone(),
             index_ptr,
             index_len,
-            doc: doc.clone(),
-            visual_steps: steps.clone(),
-            requirements: reqs.clone(),
-            archetype_sections: arch_sections.clone(),
+            doc: Rc::clone(&doc),
+            visual_steps: Rc::clone(&steps),
+            requirements: Rc::clone(&reqs),
+            archetype_sections: Rc::clone(&arch_sections),
+            gist: Rc::clone(&gist),
         });
-        (doc, steps, reqs, arch_sections, desc_changed)
+        (doc, steps, reqs, arch_sections, gist, desc_changed)
     }
 }
 
@@ -3307,31 +3343,36 @@ mod tests {
             .clone();
 
         // First call compiles the card and populates the cache (`desc_changed == false`)
-        let (doc1, steps1, reqs1, arch1, desc_changed1) =
+        let (doc1, steps1, reqs1, arch1, gist1, desc_changed1) =
             resolve_or_compile_card_cached(&cache, &card, &idx_rc);
         assert!(!desc_changed1);
         assert!(!steps1.is_empty());
+        assert!(!gist1.recipes.is_empty());
 
         let (init_idx, init_range) = compute_initial_step_selection(&steps1, 0);
         assert_eq!(init_idx, Some(0));
         assert!(init_range.1 >= 1);
 
         // Second call with the same card and index reuses Rc pointers from cache
-        let (doc2, steps2, reqs2, arch2, desc_changed2) =
+        let (doc2, steps2, reqs2, arch2, gist2, desc_changed2) =
             resolve_or_compile_card_cached(&cache, &card, &idx_rc);
         assert!(!desc_changed2);
-        assert_eq!(doc1.raw_text, doc2.raw_text);
-        assert_eq!(steps1.len(), steps2.len());
+        assert!(Rc::ptr_eq(&doc1, &doc2));
+        assert!(Rc::ptr_eq(&steps1, &steps2));
         assert!(Rc::ptr_eq(&reqs1, &reqs2));
         assert!(Rc::ptr_eq(&arch1, &arch2));
+        assert!(Rc::ptr_eq(&gist1, &gist2));
 
-        // Editing the card description (e.g. in Studio) flags `desc_changed == true` and updates steps
+        // Editing the card description (e.g. in Studio) flags `desc_changed == true` and updates steps + gist
         let mut edited = card.clone();
         edited.desc = "Draw 1 card.".to_string();
-        let (_, steps_edited, _, _, desc_changed3) =
+        let (_, steps_edited, _, _, gist_edited, desc_changed3) =
             resolve_or_compile_card_cached(&cache, &edited, &idx_rc);
         assert!(desc_changed3);
         assert_eq!(steps_edited.len(), 1);
+        assert!(gist_edited
+            .role_mask
+            .contains(ygo_psct_core::gist::TacticalRoleTag::DrawPower));
         assert_eq!(
             compute_initial_step_selection(&steps_edited, 99),
             (Some(0), (0, 1))

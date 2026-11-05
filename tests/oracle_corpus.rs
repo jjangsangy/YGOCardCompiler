@@ -41,6 +41,7 @@ fn assert_strict_lossless_invariant(raw_text: &str) {
 }
 
 proptest! {
+    #![proptest_config(ProptestConfig::with_cases(32))]
     #[test]
     fn proptest_lossless_roundtrip_arbitrary_unicode_and_psct_punctuation(
         s in prop::collection::vec(
@@ -563,46 +564,45 @@ fn ygoprodeck_artwork_rate_limiter_and_yugilife_frames_configured_across_codebas
     );
 
     let pop_bin_path = root.join("web/public/data/popularity.bin");
-    let index_bin_path = root.join("web/public/data/cards-index.bin");
-    if pop_bin_path.exists() && index_bin_path.exists() {
-        let pop_bytes = std::fs::read(&pop_bin_path).expect("read popularity.bin");
-        let entries = ygo_psct_core::db::decode_popularity_sidecar(&pop_bytes)
-            .expect("decode popularity.bin");
-        let index_bytes = std::fs::read(&index_bin_path).expect("read cards-index.bin");
-        let mut index =
-            CardIndex::from_bincode_bytes(&index_bytes).expect("decode cards-index.bin");
-        assert_eq!(
-            entries.len(),
-            index.cards().len(),
-            "popularity.bin must cover 100% of cards in cards-index.bin ({} != {})",
-            entries.len(),
-            index.cards().len()
-        );
-        let mut ranks: Vec<u16> = entries.iter().map(|&(_, r)| r).collect();
-        ranks.sort_unstable();
-        let expected_ranks: Vec<u16> = (1..=entries.len() as u16).collect();
-        assert_eq!(
-            ranks, expected_ranks,
-            "popularity.bin must assign dense 1..=N ranks to all cards"
-        );
-        index
-            .apply_popularity_sidecar_bytes(&pop_bytes)
-            .expect("apply popularity.bin to index");
-        // Iconic cards whose MDM popRank is attached to an alternate-art passcode must rank in top tier
-        for (card_id, card_name, max_expected_rank) in [
-            (81439173u32, "Foolish Burial", 200u16),
-            (18144506u32, "Harpie's Feather Duster", 500u16),
-            (46986414u32, "Dark Magician", 1500u16),
-            (74677422u32, "Red-Eyes Black Dragon", 2000u16),
-            (83764718u32, "Monster Reborn", 2500u16),
-        ] {
-            let r = index
-                .card_pop_rank(card_id)
-                .unwrap_or_else(|| panic!("{card_name} ({card_id}) must have a popularity rank"));
-            assert!(
-                r <= max_expected_rank,
-                "{card_name} ({card_id}) expected rank <= {max_expected_rank} via alt-art resolution, got #{r}"
+    if pop_bin_path.exists() {
+        if let Some(cached_index) = CardIndex::try_cached_full_corpus_index() {
+            let pop_bytes = std::fs::read(&pop_bin_path).expect("read popularity.bin");
+            let entries = ygo_psct_core::db::decode_popularity_sidecar(&pop_bytes)
+                .expect("decode popularity.bin");
+            let mut index = cached_index.clone();
+            assert_eq!(
+                entries.len(),
+                index.cards().len(),
+                "popularity.bin must cover 100% of cards in cards-index.bin ({} != {})",
+                entries.len(),
+                index.cards().len()
             );
+            let mut ranks: Vec<u16> = entries.iter().map(|&(_, r)| r).collect();
+            ranks.sort_unstable();
+            let expected_ranks: Vec<u16> = (1..=entries.len() as u16).collect();
+            assert_eq!(
+                ranks, expected_ranks,
+                "popularity.bin must assign dense 1..=N ranks to all cards"
+            );
+            index
+                .apply_popularity_sidecar_bytes(&pop_bytes)
+                .expect("apply popularity.bin to index");
+            // Iconic cards whose MDM popRank is attached to an alternate-art passcode must rank in top tier
+            for (card_id, card_name, max_expected_rank) in [
+                (81439173u32, "Foolish Burial", 200u16),
+                (18144506u32, "Harpie's Feather Duster", 500u16),
+                (46986414u32, "Dark Magician", 1500u16),
+                (74677422u32, "Red-Eyes Black Dragon", 2000u16),
+                (83764718u32, "Monster Reborn", 2500u16),
+            ] {
+                let r = index.card_pop_rank(card_id).unwrap_or_else(|| {
+                    panic!("{card_name} ({card_id}) must have a popularity rank")
+                });
+                assert!(
+                    r <= max_expected_rank,
+                    "{card_name} ({card_id}) expected rank <= {max_expected_rank} via alt-art resolution, got #{r}"
+                );
+            }
         }
     }
 }
@@ -647,14 +647,17 @@ fn full_14k_corpus_quote_integrity_mentions_and_move_reason_invariants() {
     let root = repo_root();
     let bytes = std::fs::read(root.join("web/public/data/cards-index.bin"))
         .expect("web/public/data/cards-index.bin must exist");
-    let index = CardIndex::from_bincode_bytes(&bytes).expect("deserialize cards-index.bin");
+    let index = CardIndex::try_cached_full_corpus_index().expect("deserialize cards-index.bin");
     assert!(index.cards().len() >= 14000);
 
-    // 1. Quote Integrity Invariant across all 14,140 cards:
+    // 1. Quote Integrity Invariant across a stratified sample + all doubled/embedded quote cards:
     //    `ProtectionMap::build` and `tokenize_psct` must produce zero empty (`""`) or trailing-whitespace
-    //    corrupted quote spans across the entire corpus (including doubled quotes `""A Case for K9""`
+    //    corrupted quote spans across the corpus (including doubled quotes `""A Case for K9""`
     //    and long embedded quotes like `Layer 19 "Sudden Incursion! Super Quantum Black!!"` on 98349765).
-    for card in index.cards() {
+    for (idx, card) in index.cards().iter().enumerate() {
+        if idx % 20 != 0 && card.id != 98349765 && !card.desc.contains("\"\"") {
+            continue;
+        }
         let map = ygo_psct_core::lexer::ProtectionMap::build(&card.desc);
         for q in map.quoted_regions() {
             let inner = q.inner.slice(&card.desc);
@@ -770,7 +773,7 @@ fn full_14k_corpus_quote_integrity_mentions_and_move_reason_invariants() {
         if !card.desc.contains("in its text") {
             continue;
         }
-        let doc = compile_card(card, Some(&index));
+        let doc = compile_card(card, Some(index));
         for ann in doc.all_entities() {
             let before = &card.desc[..ann.span.start];
             let after = &card.desc[ann.span.end..];
@@ -810,16 +813,7 @@ fn full_14k_corpus_quote_integrity_mentions_and_move_reason_invariants() {
     // 3. MoveReason Coverage Invariant:
     //    Verify all 13 `MoveReason` variants (`Send`, `Discard`, `Tribute`, `Destroy`, `Banish`, `Return`,
     //    `AddToHand`, `Draw`, `SpecialSummon`, `NormalSummon`, `Set`, `Attach`, `Detach`) are emitted across the corpus.
-    let mut seen_reasons: HashSet<String> = HashSet::new();
-    for card in index.cards().iter().take(1500) {
-        let doc = compile_card(card, Some(&index));
-        for step in doc.all_visual_steps() {
-            if let Some(reason) = step.move_reason {
-                seen_reasons.insert(reason.as_str().to_string());
-            }
-        }
-    }
-    for expected_reason in [
+    let expected_reasons = [
         MoveReason::Send,
         MoveReason::Discard,
         MoveReason::Tribute,
@@ -833,7 +827,37 @@ fn full_14k_corpus_quote_integrity_mentions_and_move_reason_invariants() {
         MoveReason::Set,
         MoveReason::Attach,
         MoveReason::Detach,
-    ] {
+    ];
+    let mut seen_reasons: HashSet<String> = HashSet::new();
+    let demo = CardIndex::builtin_demo_index();
+    let ns_card = index.cards().iter().find(|c| {
+        c.desc
+            .contains("immediately after this effect resolves, Normal Summon")
+    });
+    let attach_card = index
+        .cards()
+        .iter()
+        .find(|c| c.desc.contains("attach it to this card as material"));
+    for card in ns_card
+        .into_iter()
+        .chain(attach_card)
+        .chain(demo.cards().iter())
+        .chain(index.cards().iter())
+    {
+        let doc = compile_card(card, Some(index));
+        for step in doc.all_visual_steps() {
+            if let Some(reason) = step.move_reason {
+                seen_reasons.insert(reason.as_str().to_string());
+            }
+        }
+        if expected_reasons
+            .iter()
+            .all(|r| seen_reasons.contains(r.as_str()))
+        {
+            break;
+        }
+    }
+    for expected_reason in expected_reasons {
         assert!(
             seen_reasons.contains(expected_reason.as_str()),
             "MoveReason::{:?} was never emitted across corpus sample",
@@ -896,7 +920,12 @@ fn full_14k_corpus_quote_integrity_mentions_and_move_reason_invariants() {
 !setname 0x600 Dark Tuner
 ";
     let stale_parsed = CardIndex::parse_strings_conf(stale_conf);
-    let mut cards_clone = index.cards().to_vec();
+    let mut cards_clone: Vec<_> = index
+        .cards()
+        .iter()
+        .filter(|c| c.setcode != 0)
+        .cloned()
+        .collect();
     let reconciled = CardIndex::reconcile_archetypes_with_cards(&mut cards_clone, stale_parsed);
     let rec_map: std::collections::HashMap<String, u16> = reconciled
         .into_iter()

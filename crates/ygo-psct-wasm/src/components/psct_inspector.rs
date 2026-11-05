@@ -29,6 +29,7 @@ pub struct IndexedBullet {
     pub step_start: usize,
     pub step_count: usize,
     pub indexed_sentence: IndexedSentence,
+    pub indexed_trailing: Vec<IndexedSentence>,
 }
 
 #[derive(Clone, PartialEq)]
@@ -44,6 +45,7 @@ pub enum IndexedBlock {
     },
     InherentSummon {
         block_idx: usize,
+        span: Span,
         step_start: usize,
         step_count: usize,
         leaves: Vec<AnnotatedSpan>,
@@ -51,10 +53,12 @@ pub enum IndexedBlock {
     NumberedEffect {
         block_idx: usize,
         effect_index: u8,
+        span: Span,
         step_start: usize,
         step_count: usize,
         sentences: Vec<IndexedSentence>,
         bullets: Vec<IndexedBullet>,
+        trailing_sentences: Vec<IndexedSentence>,
     },
     RestrictionBlock {
         block_idx: usize,
@@ -111,13 +115,34 @@ pub fn index_blocks_with_offset(blocks: &[Block], cursor: &mut usize) -> Vec<Ind
                     query: query.clone(),
                 });
             }
-            Block::SummonCondition { leaves, .. } => {
-                out.push(IndexedBlock::SummonCondition {
-                    block_idx,
-                    leaves: leaves.clone(),
-                });
+            Block::SummonCondition {
+                span,
+                leaves,
+                has_inherent_summon_proc,
+                visual_steps,
+                ..
+            } => {
+                if *has_inherent_summon_proc && !visual_steps.is_empty() {
+                    let step_start = *cursor;
+                    let step_count = visual_steps.len();
+                    *cursor += step_count;
+                    out.push(IndexedBlock::InherentSummon {
+                        block_idx,
+                        span: *span,
+                        step_start,
+                        step_count,
+                        leaves: leaves.clone(),
+                    });
+                } else {
+                    *cursor += visual_steps.len();
+                    out.push(IndexedBlock::SummonCondition {
+                        block_idx,
+                        leaves: leaves.clone(),
+                    });
+                }
             }
             Block::InherentSummon {
+                span,
                 leaves,
                 visual_steps,
                 ..
@@ -127,6 +152,7 @@ pub fn index_blocks_with_offset(blocks: &[Block], cursor: &mut usize) -> Vec<Ind
                 *cursor += step_count;
                 out.push(IndexedBlock::InherentSummon {
                     block_idx,
+                    span: *span,
                     step_start,
                     step_count,
                     leaves: leaves.clone(),
@@ -134,9 +160,10 @@ pub fn index_blocks_with_offset(blocks: &[Block], cursor: &mut usize) -> Vec<Ind
             }
             Block::NumberedEffect {
                 index,
+                span,
                 sentences,
                 bullets,
-                ..
+                trailing_sentences,
             } => {
                 let step_start = *cursor;
                 let indexed_sentences = sentences
@@ -148,22 +175,34 @@ pub fn index_blocks_with_offset(blocks: &[Block], cursor: &mut usize) -> Vec<Ind
                     .map(|b| {
                         let b_start = *cursor;
                         let indexed_sentence = index_sentence_steps(&b.sentence, cursor);
+                        let indexed_trailing = b
+                            .trailing_sentences
+                            .iter()
+                            .map(|ts| index_sentence_steps(ts, cursor))
+                            .collect();
                         let b_count = *cursor - b_start;
                         IndexedBullet {
                             step_start: b_start,
                             step_count: b_count,
                             indexed_sentence,
+                            indexed_trailing,
                         }
                     })
+                    .collect();
+                let indexed_trailing = trailing_sentences
+                    .iter()
+                    .map(|s| index_sentence_steps(s, cursor))
                     .collect();
                 let step_count = *cursor - step_start;
                 out.push(IndexedBlock::NumberedEffect {
                     block_idx,
                     effect_index: *index,
+                    span: *span,
                     step_start,
                     step_count,
                     sentences: indexed_sentences,
                     bullets: indexed_bullets,
+                    trailing_sentences: indexed_trailing,
                 });
             }
             Block::RestrictionBlock { leaves, .. } => {
@@ -183,7 +222,7 @@ pub fn index_blocks_with_offset(blocks: &[Block], cursor: &mut usize) -> Vec<Ind
     out
 }
 
-fn is_step_range_active(
+pub(crate) fn is_step_range_active(
     visual_steps: &[VisualStep],
     active_step_idx: Option<usize>,
     active_step_range: (usize, usize),
@@ -232,6 +271,7 @@ fn short_conjunction_ruling_tag(kind: ConjunctionKind) -> &'static str {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn select_clause_step_range(
     evt: &Event<MouseData>,
     steps: &[VisualStep],
@@ -240,16 +280,29 @@ fn select_clause_step_range(
     is_playing: &mut Signal<bool>,
     active_step_idx: &mut Signal<Option<usize>>,
     active_step_range: &mut Signal<(usize, usize)>,
+    active_effect_span: Option<Signal<Option<Span>>>,
+    span_override: Option<Span>,
 ) {
+    if let Some(mut eff_sig) = active_effect_span {
+        if eff_sig() != span_override {
+            eff_sig.set(span_override);
+        }
+    }
     if count > 0 {
         evt.stop_propagation();
         is_playing.set(false);
         let range = resolve_highlighted_step_range(steps, start, count);
         active_step_idx.set(Some(range.0));
         active_step_range.set(range);
+    } else if span_override.is_some() {
+        evt.stop_propagation();
+        is_playing.set(false);
+        active_step_idx.set(None);
+        active_step_range.set((0, 0));
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn hover_clause_step_range(
     steps: &[VisualStep],
     start: usize,
@@ -257,27 +310,43 @@ fn hover_clause_step_range(
     is_playing: Signal<bool>,
     active_step_idx: &mut Signal<Option<usize>>,
     active_step_range: &mut Signal<(usize, usize)>,
+    active_effect_span: Option<Signal<Option<Span>>>,
+    span_override: Option<Span>,
 ) {
     if crate::bridge::is_coarse_touch_environment() {
         return;
     }
-    if count > 0 && !is_playing() {
-        let range = resolve_highlighted_step_range(steps, start, count);
-        active_step_idx.set(Some(range.0));
-        active_step_range.set(range);
+    if !is_playing() {
+        if count > 0 {
+            if let Some(mut eff_sig) = active_effect_span {
+                if eff_sig() != span_override {
+                    eff_sig.set(span_override);
+                }
+            }
+            let range = resolve_highlighted_step_range(steps, start, count);
+            active_step_idx.set(Some(range.0));
+            active_step_range.set(range);
+        } else if span_override.is_some() {
+            if let Some(mut eff_sig) = active_effect_span {
+                if eff_sig() != span_override {
+                    eff_sig.set(span_override);
+                }
+            }
+        }
     }
 }
 
 #[component]
 pub fn PsctInspectorView(
     card: CardData,
-    document: CardDocument,
-    visual_steps: Vec<VisualStep>,
+    document: Rc<CardDocument>,
+    visual_steps: Rc<[VisualStep]>,
     active_step_idx: Signal<Option<usize>>,
     active_step_range: Signal<(usize, usize)>,
     active_conjunction: Signal<Option<ConjunctionKind>>,
     active_query: Signal<Option<ActiveRequirementQuery>>,
     is_playing: Signal<bool>,
+    #[props(default)] active_effect_span: Option<Signal<Option<Span>>>,
 ) -> Element {
     let mut step_cursor = 0usize;
     let pend_indexed = index_blocks_with_offset(&document.pendulum_blocks, &mut step_cursor);
@@ -335,13 +404,14 @@ pub fn PsctInspectorView(
                         PsctBlocksView {
                             raw_text: document.raw_text.clone(),
                             blocks: pend_indexed,
-                            visual_steps: visual_steps.clone(),
+                            visual_steps: Rc::clone(&visual_steps),
                             show_clause_badges: true,
                             active_step_idx,
                             active_step_range,
                             active_conjunction,
                             active_query,
                             is_playing,
+                            active_effect_span,
                             card_id: card.id,
                             card_name: card.name.clone(),
                         }
@@ -369,13 +439,14 @@ pub fn PsctInspectorView(
                     PsctBlocksView {
                         raw_text: document.raw_text.clone(),
                         blocks: monster_indexed,
-                        visual_steps: visual_steps.clone(),
+                        visual_steps: Rc::clone(&visual_steps),
                         show_clause_badges: true,
                         active_step_idx,
                         active_step_range,
                         active_conjunction,
                         active_query,
                         is_playing,
+                        active_effect_span,
                         card_id: card.id,
                         card_name: card.name.clone(),
                     }
@@ -442,13 +513,14 @@ pub fn PsctInspectorView(
 pub fn PsctBlocksView(
     raw_text: String,
     blocks: Vec<IndexedBlock>,
-    visual_steps: Vec<VisualStep>,
+    visual_steps: Rc<[VisualStep]>,
     show_clause_badges: bool,
     active_step_idx: Signal<Option<usize>>,
     active_step_range: Signal<(usize, usize)>,
     active_conjunction: Signal<Option<ConjunctionKind>>,
     active_query: Signal<Option<ActiveRequirementQuery>>,
     is_playing: Signal<bool>,
+    #[props(default)] active_effect_span: Option<Signal<Option<Span>>>,
     #[props(default)] card_id: u32,
     #[props(default)] card_name: String,
 ) -> Element {
@@ -509,18 +581,23 @@ pub fn PsctBlocksView(
                         }
                     }
                 }
-                IndexedBlock::InherentSummon { block_idx, step_start, step_count, leaves } => {
+                IndexedBlock::InherentSummon { block_idx, span, step_start, step_count, leaves } => {
                     let raw = raw_text.clone();
                     let cname = card_name.clone();
                     let steps_click = visual_steps.clone();
                     let steps_hover = visual_steps.clone();
-                    let is_active = is_step_range_active(
-                        &visual_steps,
-                        active_step_idx(),
-                        active_step_range(),
-                        step_start,
-                        step_count,
-                    );
+                    let is_span_active = active_effect_span
+                        .and_then(|s| s())
+                        .is_some_and(|sp| sp == span);
+                    let is_active = is_span_active
+                        || (step_count > 0
+                            && is_step_range_active(
+                                &visual_steps,
+                                active_step_idx(),
+                                active_step_range(),
+                                step_start,
+                                step_count,
+                            ));
                     let cls = if is_active {
                         "psct-block psct-inherent-summon clause-step-active"
                     } else {
@@ -531,6 +608,7 @@ pub fn PsctBlocksView(
                             key: "block-{block_idx}",
                             class: "{cls}",
                             "data-block-idx": "{block_idx}",
+                            "data-block-span": "{span.start}..{span.end}",
                             "data-step-start": "{step_start}",
                             "data-step-count": "{step_count}",
                             onclick: move |evt| {
@@ -542,6 +620,8 @@ pub fn PsctBlocksView(
                                     &mut is_playing,
                                     &mut active_step_idx,
                                     &mut active_step_range,
+                                    active_effect_span,
+                                    Some(span),
                                 );
                             },
                             onmouseenter: move |_| {
@@ -552,6 +632,8 @@ pub fn PsctBlocksView(
                                     is_playing,
                                     &mut active_step_idx,
                                     &mut active_step_range,
+                                    active_effect_span,
+                                    Some(span),
                                 );
                             },
                             if show_clause_badges {
@@ -571,21 +653,32 @@ pub fn PsctBlocksView(
                 IndexedBlock::NumberedEffect {
                     block_idx,
                     effect_index,
+                    span,
                     step_start,
                     step_count,
                     sentences,
                     bullets,
+                    trailing_sentences,
                 } => {
                     let circled = ocg_circled_number(effect_index);
                     let raw = raw_text.clone();
                     let cname = card_name.clone();
                     let steps_for_effect = visual_steps.clone();
+                    let is_span_active = active_effect_span
+                        .and_then(|s| s())
+                        .is_some_and(|sp| sp == span);
+                    let eff_cls = if is_span_active {
+                        "psct-block psct-effect clause-step-active"
+                    } else {
+                        "psct-block psct-effect"
+                    };
                     rsx! {
                         div {
                             key: "block-{block_idx}",
-                            class: "psct-block psct-effect",
+                            class: "{eff_cls}",
                             "data-block-idx": "{block_idx}",
                             "data-effect-index": "{effect_index}",
+                            "data-block-span": "{span.start}..{span.end}",
                             "data-step-start": "{step_start}",
                             "data-step-count": "{step_count}",
                             span {
@@ -602,6 +695,8 @@ pub fn PsctBlocksView(
                                             &mut is_playing,
                                             &mut active_step_idx,
                                             &mut active_step_range,
+                                            active_effect_span,
+                                            Some(span),
                                         );
                                     }
                                 },
@@ -624,6 +719,7 @@ pub fn PsctBlocksView(
                                             active_conjunction,
                                             active_query,
                                             is_playing,
+                                            active_effect_span,
                                             card_id,
                                             card_name: cname.clone(),
                                         }
@@ -668,6 +764,8 @@ pub fn PsctBlocksView(
                                                                 &mut is_playing,
                                                                 &mut active_step_idx,
                                                                 &mut active_step_range,
+                                                                active_effect_span,
+                                                                None,
                                                             );
                                                         },
                                                         onmouseenter: move |_| {
@@ -678,6 +776,8 @@ pub fn PsctBlocksView(
                                                                 is_playing,
                                                                 &mut active_step_idx,
                                                                 &mut active_step_range,
+                                                                active_effect_span,
+                                                                None,
                                                             );
                                                         },
                                                         span { class: "psct-bullet-marker", "●" }
@@ -692,12 +792,53 @@ pub fn PsctBlocksView(
                                                             active_conjunction,
                                                             active_query,
                                                             is_playing,
+                                                            active_effect_span,
                                                             card_id,
-                                                            card_name: b_cname,
+                                                            card_name: b_cname.clone(),
+                                                        }
+                                                        for (bts_idx, b_trail_sent) in bullet.indexed_trailing.into_iter().enumerate() {
+                                                            span {
+                                                                key: "bullet-trail-{bts_idx}",
+                                                                " "
+                                                                PsctSentenceView {
+                                                                    raw_text: raw.clone(),
+                                                                    indexed_sent: b_trail_sent,
+                                                                    visual_steps: visual_steps.clone(),
+                                                                    show_clause_badges,
+                                                                    active_step_idx,
+                                                                    active_step_range,
+                                                                    active_conjunction,
+                                                                    active_query,
+                                                                    is_playing,
+                                                                    active_effect_span,
+                                                                    card_id,
+                                                                    card_name: b_cname.clone(),
+                                                                }
+                                                            }
                                                         }
                                                     }
                                                 }
                                             }
+                                        }
+                                    }
+                                }
+                                for (ts_idx , indexed_sent) in trailing_sentences.into_iter().enumerate() {
+                                    span {
+                                        key: "trail-sent-{ts_idx}",
+                                        " "
+                                        PsctSentenceView {
+                                            raw_text: raw.clone(),
+                                            indexed_sent,
+                                            visual_steps: visual_steps.clone(),
+                                            show_clause_badges,
+                                            active_step_idx,
+                                            active_step_range,
+                                            active_conjunction,
+                                            active_query,
+                                            is_playing,
+                                            active_effect_span,
+                                            card_id,
+                                            card_name: cname.clone(),
                                         }
                                     }
                                 }
@@ -754,13 +895,14 @@ pub fn PsctBlocksView(
 pub fn PsctSentenceView(
     raw_text: String,
     indexed_sent: IndexedSentence,
-    visual_steps: Vec<VisualStep>,
+    visual_steps: Rc<[VisualStep]>,
     show_clause_badges: bool,
     active_step_idx: Signal<Option<usize>>,
     active_step_range: Signal<(usize, usize)>,
     active_conjunction: Signal<Option<ConjunctionKind>>,
     active_query: Signal<Option<ActiveRequirementQuery>>,
     is_playing: Signal<bool>,
+    #[props(default)] active_effect_span: Option<Signal<Option<Span>>>,
     #[props(default)] card_id: u32,
     #[props(default)] card_name: String,
 ) -> Element {
@@ -802,6 +944,8 @@ pub fn PsctSentenceView(
                                     &mut is_playing,
                                     &mut active_step_idx,
                                     &mut active_step_range,
+                                    active_effect_span,
+                                    None,
                                 );
                             },
                             onmouseenter: move |_| {
@@ -812,6 +956,8 @@ pub fn PsctSentenceView(
                                     is_playing,
                                     &mut active_step_idx,
                                     &mut active_step_range,
+                                    active_effect_span,
+                                    None,
                                 );
                             },
                             if show_clause_badges {
@@ -864,6 +1010,8 @@ pub fn PsctSentenceView(
                                     &mut is_playing,
                                     &mut active_step_idx,
                                     &mut active_step_range,
+                                    active_effect_span,
+                                    None,
                                 );
                             },
                             onmouseenter: move |_| {
@@ -874,6 +1022,8 @@ pub fn PsctSentenceView(
                                     is_playing,
                                     &mut active_step_idx,
                                     &mut active_step_range,
+                                    active_effect_span,
+                                    None,
                                 );
                             },
                             if show_clause_badges {
@@ -968,6 +1118,8 @@ pub fn PsctSentenceView(
                                             &mut is_playing,
                                             &mut active_step_idx,
                                             &mut active_step_range,
+                                            active_effect_span,
+                                            None,
                                         );
                                     },
                                     onmouseenter: move |_| {
@@ -978,6 +1130,8 @@ pub fn PsctSentenceView(
                                             is_playing,
                                             &mut active_step_idx,
                                             &mut active_step_range,
+                                            active_effect_span,
+                                            None,
                                         );
                                     },
                                     if show_clause_badges && sub_idx == 0 && (sent.condition.is_some() || sent.cost_or_target.is_some()) {

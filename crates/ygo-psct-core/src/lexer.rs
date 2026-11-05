@@ -27,6 +27,11 @@ pub enum ActionVerbToken {
     Negate,
     Pay,
     ChangeStat,
+    Inflict,
+    Excavate,
+    Reveal,
+    Declare,
+    TossOrRoll,
 }
 
 /// Level, Rank, or Link Rating keyword classifier.
@@ -193,7 +198,7 @@ pub enum Token {
 
     // --- Official PSCT Resolution Conjunctions ---
     #[regex(
-        r"(?i),[ \t]*and[ \t]+if[ \t]+you[ \t]+do,[ \t]*",
+        r"(?i),[ \t]*and[ \t]+if[ \t]+(you[ \t]+do([ \t]+that)?|it[ \t]+does|they[ \t]+do),[ \t]*",
         |_| ConjunctionKind::AndIfYouDo,
         priority = 20
     )]
@@ -246,7 +251,7 @@ pub enum Token {
 
     // --- Mention & Name-Containment Keywords ---
     #[regex(
-        r"(?i)(specifically[ \t]+)?lists?([ \t]+the[ \t]+card)?|mentions?|named",
+        r"(?i)(specifically[ \t]+)?(lists?|listed|listing)([ \t]+the[ \t]+card)?|mentions?|mentioned|mentioning|named",
         priority = 16
     )]
     MentionsMarker,
@@ -290,8 +295,8 @@ pub enum Token {
     )]
     CmpOp(CmpOp),
 
-    #[regex(r"(?i)atk", |_| StatKind::Atk, priority = 10)]
-    #[regex(r"(?i)def", |_| StatKind::Def, priority = 10)]
+    #[regex(r"(?i)atk('s)?", |_| StatKind::Atk, priority = 10)]
+    #[regex(r"(?i)def('s)?", |_| StatKind::Def, priority = 10)]
     StatKw(StatKind),
 
     #[regex(r"(?i)up[ \t]+to", priority = 14)]
@@ -323,60 +328,60 @@ pub enum Token {
     Attribute(Attribute),
 
     // --- Monster Races / Types (with optional legacy `-Type` suffix) ---
-    #[regex(r"(?i)non-spellcaster(-type)?", |_| Race::SPELLCASTER, priority = 15)]
-    #[regex(r"(?i)non-dragon(-type)?", |_| Race::DRAGON, priority = 15)]
-    #[regex(r"(?i)non-warrior(-type)?", |_| Race::WARRIOR, priority = 15)]
-    #[regex(r"(?i)non-fiend(-type)?", |_| Race::FIEND, priority = 15)]
-    #[regex(r"(?i)non-fairy(-type)?", |_| Race::FAIRY, priority = 15)]
-    #[regex(r"(?i)non-zombie(-type)?", |_| Race::ZOMBIE, priority = 15)]
-    #[regex(r"(?i)non-machine(-type)?", |_| Race::MACHINE, priority = 15)]
-    #[regex(r"(?i)non-cyberse(-type)?", |_| Race::CYBERSE, priority = 15)]
-    #[regex(r"(?i)non-winged[ \t]+beast(-type)?", |_| Race::WINGEDBEAST, priority = 16)]
-    #[regex(r"(?i)non-beast-warrior(-type)?", |_| Race::BEASTWARRIOR, priority = 16)]
-    #[regex(r"(?i)non-sea[ \t]+serpent(-type)?", |_| Race::SEASERPENT, priority = 16)]
-    #[regex(r"(?i)non-divine-beast(-type)?", |_| Race::DIVINE, priority = 16)]
-    #[regex(r"(?i)non-creator[ \t]+god(-type)?", |_| Race::CREATORGOD, priority = 16)]
-    #[regex(r"(?i)non-dinosaur(-type)?", |_| Race::DINOSAUR, priority = 15)]
-    #[regex(r"(?i)non-psychic(-type)?", |_| Race::PSYCHIC, priority = 15)]
-    #[regex(r"(?i)non-wyrm(-type)?", |_| Race::WYRM, priority = 15)]
-    #[regex(r"(?i)non-illusion(-type)?", |_| Race::ILLUSION, priority = 15)]
-    #[regex(r"(?i)non-thunder(-type)?", |_| Race::THUNDER, priority = 15)]
-    #[regex(r"(?i)non-plant(-type)?", |_| Race::PLANT, priority = 15)]
-    #[regex(r"(?i)non-insect(-type)?", |_| Race::INSECT, priority = 15)]
-    #[regex(r"(?i)non-aqua(-type)?", |_| Race::AQUA, priority = 15)]
-    #[regex(r"(?i)non-pyro(-type)?", |_| Race::PYRO, priority = 15)]
-    #[regex(r"(?i)non-rock(-type)?", |_| Race::ROCK, priority = 15)]
-    #[regex(r"(?i)non-reptile(-type)?", |_| Race::REPTILE, priority = 15)]
-    #[regex(r"(?i)non-fish(-type)?", |_| Race::FISH, priority = 15)]
-    #[regex(r"(?i)non-beast(-type)?", |_| Race::BEAST, priority = 15)]
+    #[regex(r"(?i)non-spellcasters?(-type)?", |_| Race::SPELLCASTER, priority = 15)]
+    #[regex(r"(?i)non-dragons?(-type)?", |_| Race::DRAGON, priority = 15)]
+    #[regex(r"(?i)non-warriors?(-type)?", |_| Race::WARRIOR, priority = 15)]
+    #[regex(r"(?i)non-fiends?(-type)?", |_| Race::FIEND, priority = 15)]
+    #[regex(r"(?i)non-fair(y|ies)(-type)?", |_| Race::FAIRY, priority = 15)]
+    #[regex(r"(?i)non-zombies?(-type)?", |_| Race::ZOMBIE, priority = 15)]
+    #[regex(r"(?i)non-machines?(-type)?", |_| Race::MACHINE, priority = 15)]
+    #[regex(r"(?i)non-cyberses?(-type)?", |_| Race::CYBERSE, priority = 15)]
+    #[regex(r"(?i)non-winged[ \t]+beasts?(-type)?", |_| Race::WINGEDBEAST, priority = 16)]
+    #[regex(r"(?i)non-beast-warriors?(-type)?", |_| Race::BEASTWARRIOR, priority = 16)]
+    #[regex(r"(?i)non-sea[ \t]+serpents?(-type)?", |_| Race::SEASERPENT, priority = 16)]
+    #[regex(r"(?i)non-divine-beasts?(-type)?", |_| Race::DIVINE, priority = 16)]
+    #[regex(r"(?i)non-creator[ \t]+gods?(-type)?", |_| Race::CREATORGOD, priority = 16)]
+    #[regex(r"(?i)non-dinosaurs?(-type)?", |_| Race::DINOSAUR, priority = 15)]
+    #[regex(r"(?i)non-psychics?(-type)?", |_| Race::PSYCHIC, priority = 15)]
+    #[regex(r"(?i)non-wyrms?(-type)?", |_| Race::WYRM, priority = 15)]
+    #[regex(r"(?i)non-illusions?(-type)?", |_| Race::ILLUSION, priority = 15)]
+    #[regex(r"(?i)non-thunders?(-type)?", |_| Race::THUNDER, priority = 15)]
+    #[regex(r"(?i)non-plants?(-type)?", |_| Race::PLANT, priority = 15)]
+    #[regex(r"(?i)non-insects?(-type)?", |_| Race::INSECT, priority = 15)]
+    #[regex(r"(?i)non-aquas?(-type)?", |_| Race::AQUA, priority = 15)]
+    #[regex(r"(?i)non-pyros?(-type)?", |_| Race::PYRO, priority = 15)]
+    #[regex(r"(?i)non-rocks?(-type)?", |_| Race::ROCK, priority = 15)]
+    #[regex(r"(?i)non-reptiles?(-type)?", |_| Race::REPTILE, priority = 15)]
+    #[regex(r"(?i)non-fish(es)?(-type)?", |_| Race::FISH, priority = 15)]
+    #[regex(r"(?i)non-beasts?(-type)?", |_| Race::BEAST, priority = 15)]
     NonRace(Race),
 
-    #[regex(r"(?i)spellcaster(-type)?", |_| Race::SPELLCASTER, priority = 11)]
-    #[regex(r"(?i)dragon(-type)?", |_| Race::DRAGON, priority = 11)]
-    #[regex(r"(?i)warrior(-type)?", |_| Race::WARRIOR, priority = 11)]
-    #[regex(r"(?i)fiend(-type)?", |_| Race::FIEND, priority = 11)]
-    #[regex(r"(?i)fairy(-type)?", |_| Race::FAIRY, priority = 11)]
-    #[regex(r"(?i)zombie(-type)?", |_| Race::ZOMBIE, priority = 11)]
-    #[regex(r"(?i)machine(-type)?", |_| Race::MACHINE, priority = 11)]
-    #[regex(r"(?i)cyberse(-type)?", |_| Race::CYBERSE, priority = 11)]
-    #[regex(r"(?i)winged[ \t]+beast(-type)?", |_| Race::WINGEDBEAST, priority = 14)]
-    #[regex(r"(?i)beast-warrior(-type)?", |_| Race::BEASTWARRIOR, priority = 14)]
-    #[regex(r"(?i)sea[ \t]+serpent(-type)?", |_| Race::SEASERPENT, priority = 14)]
-    #[regex(r"(?i)divine-beast(-type)?", |_| Race::DIVINE, priority = 14)]
-    #[regex(r"(?i)creator[ \t]+god(-type)?", |_| Race::CREATORGOD, priority = 14)]
-    #[regex(r"(?i)dinosaur(-type)?", |_| Race::DINOSAUR, priority = 11)]
-    #[regex(r"(?i)psychic(-type)?", |_| Race::PSYCHIC, priority = 11)]
-    #[regex(r"(?i)wyrm(-type)?", |_| Race::WYRM, priority = 11)]
-    #[regex(r"(?i)illusion(-type)?", |_| Race::ILLUSION, priority = 11)]
-    #[regex(r"(?i)thunder(-type)?", |_| Race::THUNDER, priority = 11)]
-    #[regex(r"(?i)plant(-type)?", |_| Race::PLANT, priority = 11)]
-    #[regex(r"(?i)insect(-type)?", |_| Race::INSECT, priority = 11)]
-    #[regex(r"(?i)aqua(-type)?", |_| Race::AQUA, priority = 11)]
-    #[regex(r"(?i)pyro(-type)?", |_| Race::PYRO, priority = 11)]
-    #[regex(r"(?i)rock(-type)?", |_| Race::ROCK, priority = 11)]
-    #[regex(r"(?i)reptile(-type)?", |_| Race::REPTILE, priority = 11)]
-    #[regex(r"(?i)fish(-type)?", |_| Race::FISH, priority = 11)]
-    #[regex(r"(?i)beast(-type)?", |_| Race::BEAST, priority = 11)]
+    #[regex(r"(?i)spellcasters?(-type)?", |_| Race::SPELLCASTER, priority = 11)]
+    #[regex(r"(?i)dragons?(-type)?", |_| Race::DRAGON, priority = 11)]
+    #[regex(r"(?i)warriors?(-type)?", |_| Race::WARRIOR, priority = 11)]
+    #[regex(r"(?i)fiends?(-type)?", |_| Race::FIEND, priority = 11)]
+    #[regex(r"(?i)fair(y|ies)(-type)?", |_| Race::FAIRY, priority = 11)]
+    #[regex(r"(?i)zombies?(-type)?", |_| Race::ZOMBIE, priority = 11)]
+    #[regex(r"(?i)machines?(-type)?", |_| Race::MACHINE, priority = 11)]
+    #[regex(r"(?i)cyberses?(-type)?", |_| Race::CYBERSE, priority = 11)]
+    #[regex(r"(?i)winged[ \t]+beasts?(-type)?", |_| Race::WINGEDBEAST, priority = 14)]
+    #[regex(r"(?i)beast-warriors?(-type)?", |_| Race::BEASTWARRIOR, priority = 14)]
+    #[regex(r"(?i)sea[ \t]+serpents?(-type)?", |_| Race::SEASERPENT, priority = 14)]
+    #[regex(r"(?i)divine-beasts?(-type)?", |_| Race::DIVINE, priority = 14)]
+    #[regex(r"(?i)creator[ \t]+gods?(-type)?", |_| Race::CREATORGOD, priority = 14)]
+    #[regex(r"(?i)dinosaurs?(-type)?", |_| Race::DINOSAUR, priority = 11)]
+    #[regex(r"(?i)psychics?(-type)?", |_| Race::PSYCHIC, priority = 11)]
+    #[regex(r"(?i)wyrms?(-type)?", |_| Race::WYRM, priority = 11)]
+    #[regex(r"(?i)illusions?(-type)?", |_| Race::ILLUSION, priority = 11)]
+    #[regex(r"(?i)thunders?(-type)?", |_| Race::THUNDER, priority = 11)]
+    #[regex(r"(?i)plants?(-type)?", |_| Race::PLANT, priority = 11)]
+    #[regex(r"(?i)insects?(-type)?", |_| Race::INSECT, priority = 11)]
+    #[regex(r"(?i)aquas?(-type)?", |_| Race::AQUA, priority = 11)]
+    #[regex(r"(?i)pyros?(-type)?", |_| Race::PYRO, priority = 11)]
+    #[regex(r"(?i)rocks?(-type)?", |_| Race::ROCK, priority = 11)]
+    #[regex(r"(?i)reptiles?(-type)?", |_| Race::REPTILE, priority = 11)]
+    #[regex(r"(?i)fish(es)?(-type)?", |_| Race::FISH, priority = 11)]
+    #[regex(r"(?i)beasts?(-type)?", |_| Race::BEAST, priority = 11)]
     Race(Race),
 
     // --- Card Sub-Types ---
@@ -464,7 +469,7 @@ pub enum Token {
     HeadCategory(HeadCategory),
 
     // --- Duel Zones ---
-    #[regex(r"(?i)extra[ \t]+deck", |_| DuelZone::ExtraDeck, priority = 16)]
+    #[regex(r"(?i)extra[ \t]+decks?", |_| DuelZone::ExtraDeck, priority = 16)]
     #[regex(
         r"(?i)spells?[ \t]*(&|and)[ \t]*traps?[ \t]+zones?|spell/trap[ \t]+zones?|pendulum[ \t]+zones?",
         |_| DuelZone::SpellTrapZone,
@@ -480,37 +485,59 @@ pub enum Token {
 
     // --- Action Verbs ---
     #[regex(
-        r"(?i)(fusion|synchro|xyz|link)[ \t]+summons?",
+        r"(?i)(fusion|synchro|xyz|link)[ \t]+(summons?|summoned|summoning)",
         |_| ActionVerbToken::ExtraSummon,
         priority = 18
     )]
     #[regex(
-        r"(?i)(special|ritual|pendulum)[ \t]+summons?",
+        r"(?i)(special|ritual|pendulum)[ \t]+(summons?|summoned|summoning)",
         |_| ActionVerbToken::SpecialSummon,
         priority = 18
     )]
     #[regex(
-        r"(?i)normal[ \t]+summons?(/sets?)?",
+        r"(?i)(normal|tribute|flip)[ \t]+(summons?|summoned|summoning)(/(sets?|setting))?",
         |_| ActionVerbToken::NormalSummon,
         priority = 18
     )]
-    #[regex(r"(?i)targets?", |_| ActionVerbToken::Target, priority = 11)]
-    #[regex(r"(?i)discards?", |_| ActionVerbToken::Discard, priority = 11)]
-    #[regex(r"(?i)draws?", |_| ActionVerbToken::Draw, priority = 11)]
-    #[regex(r"(?i)detach(es)?", |_| ActionVerbToken::Detach, priority = 11)]
+    #[regex(
+        r"(?i)(removes?|removed|removing)[ \t]+from[ \t]+play",
+        |_| ActionVerbToken::Banish,
+        priority = 18
+    )]
+    #[regex(
+        r"(?i)(toss(es|ed|ing)?)[ \t]+a[ \t]+coin|(rolls?|rolled|rolling)[ \t]+a[ \t]+six-sided[ \t]+die",
+        |_| ActionVerbToken::TossOrRoll,
+        priority = 18
+    )]
+    #[regex(r"(?i)targets?|targeting", |_| ActionVerbToken::Target, priority = 11)]
+    #[regex(r"(?i)discards?|discarding", |_| ActionVerbToken::Discard, priority = 11)]
+    #[regex(r"(?i)draws?|drawing", |_| ActionVerbToken::Draw, priority = 11)]
+    #[regex(r"(?i)detach(es)?|detaching", |_| ActionVerbToken::Detach, priority = 11)]
     #[regex(r"(?i)tributing", |_| ActionVerbToken::Tribute, priority = 11)]
-    #[regex(r"(?i)banish(es)?", |_| ActionVerbToken::Banish, priority = 11)]
+    #[regex(r"(?i)banish(es)?|banishing", |_| ActionVerbToken::Banish, priority = 11)]
     #[regex(r"(?i)sends?|sending", |_| ActionVerbToken::Send, priority = 11)]
-    #[regex(r"(?i)places?|placing", |_| ActionVerbToken::Place, priority = 11)]
-    #[regex(r"(?i)adds?", |_| ActionVerbToken::Add, priority = 11)]
-    #[regex(r"(?i)destroys?", |_| ActionVerbToken::Destroy, priority = 11)]
+    #[regex(
+        r"(?i)places?|placing|puts?|putting|distributes?|distributing",
+        |_| ActionVerbToken::Place,
+        priority = 11
+    )]
+    #[regex(r"(?i)adds?|adding", |_| ActionVerbToken::Add, priority = 11)]
+    #[regex(r"(?i)destroys?|destroying", |_| ActionVerbToken::Destroy, priority = 11)]
     #[regex(r"(?i)returns?|returning", |_| ActionVerbToken::Return, priority = 11)]
     #[regex(r"(?i)shuffles?|shuffling", |_| ActionVerbToken::Shuffle, priority = 11)]
     #[regex(r"(?i)sets?", |_| ActionVerbToken::Set, priority = 11)]
-    #[regex(r"(?i)attach(es)?", |_| ActionVerbToken::Attach, priority = 11)]
-    #[regex(r"(?i)negates?", |_| ActionVerbToken::Negate, priority = 11)]
+    #[regex(r"(?i)attach(es)?|attaching", |_| ActionVerbToken::Attach, priority = 11)]
+    #[regex(r"(?i)negates?|negating", |_| ActionVerbToken::Negate, priority = 11)]
     #[regex(r"(?i)pays?|paying", |_| ActionVerbToken::Pay, priority = 11)]
-    #[regex(r"(?i)gains|loses", |_| ActionVerbToken::ChangeStat, priority = 11)]
+    #[regex(
+        r"(?i)gains?|loses?|doubles?|doubled|halves?|halved|increases?|increased|decreases?|decreased|reduces?|reduced",
+        |_| ActionVerbToken::ChangeStat,
+        priority = 11
+    )]
+    #[regex(r"(?i)inflicts?", |_| ActionVerbToken::Inflict, priority = 11)]
+    #[regex(r"(?i)excavates?|excavating", |_| ActionVerbToken::Excavate, priority = 11)]
+    #[regex(r"(?i)reveals?|revealing", |_| ActionVerbToken::Reveal, priority = 11)]
+    #[regex(r"(?i)declares?|declaring", |_| ActionVerbToken::Declare, priority = 11)]
     ActionVerb(ActionVerbToken),
 
     // --- Catch-all Word ---
@@ -562,6 +589,626 @@ impl<'a> SpannedToken<'a> {
         let bytes = self.slice.as_bytes();
         bytes.ends_with(b"s") || bytes.ends_with(b"S") || bytes.ends_with(b"(s)")
     }
+
+    /// Case-insensitive exact word check on the token slice.
+    #[inline]
+    pub fn is_word(&self, word: &str) -> bool {
+        word_matches(self.slice, word)
+    }
+
+    /// Returns true if the token slice matches any word in `words` case-insensitively.
+    #[inline]
+    pub fn is_any_word(&self, words: &[&str]) -> bool {
+        words.iter().any(|w| word_matches(self.slice, w))
+    }
+}
+
+/// Case-insensitive word comparison that also normalizes PSCT `(s)` plural suffixes
+/// (`"card(s)"` matches both `"card"` and `"cards"`).
+#[inline]
+pub fn word_matches(actual: &str, expected: &str) -> bool {
+    if actual.eq_ignore_ascii_case(expected) {
+        return true;
+    }
+    if actual.len() > 3 && (actual.ends_with("(s)") || actual.ends_with("(S)")) {
+        let stem = &actual[..actual.len() - 3];
+        if stem.eq_ignore_ascii_case(expected) {
+            return true;
+        }
+        if expected.len() > 1
+            && (expected.ends_with('s') || expected.ends_with('S'))
+            && stem.eq_ignore_ascii_case(&expected[..expected.len() - 1])
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Checks if `tokens[idx..]` begins a self-reference NP (`"this card"`, `"this face-up card"`,
+/// `"this Fusion Summoned card"`, `"itself"`), returning the token length of the self-reference.
+pub fn match_self_ref_at(tokens: &[SpannedToken<'_>], idx: usize) -> Option<usize> {
+    let first = tokens.get(idx)?;
+    if first.is_word("itself") {
+        return Some(1);
+    }
+    if !first.is_word("this") {
+        return None;
+    }
+    let max_lookahead = (tokens.len() - idx).min(5);
+    for k in 1..max_lookahead {
+        let cand = &tokens[idx + k];
+        if matches!(
+            cand.tok,
+            Token::HeadCategory(
+                HeadCategory::Card
+                    | HeadCategory::Monster
+                    | HeadCategory::Spell
+                    | HeadCategory::Trap
+            )
+        ) && cand.is_any_word(&["card", "monster", "spell", "trap"])
+        {
+            let valid_modifiers = tokens[idx + 1..idx + k].iter().all(|m| {
+                matches!(
+                    m.tok,
+                    Token::SubType(_)
+                        | Token::ActionVerb(
+                            ActionVerbToken::SpecialSummon
+                                | ActionVerbToken::ExtraSummon
+                                | ActionVerbToken::NormalSummon
+                        )
+                ) || m.is_any_word(&[
+                    "face-up",
+                    "face-down",
+                    "attack",
+                    "defense",
+                    "position",
+                    "summoned",
+                    "ed",
+                    "set",
+                    "normal",
+                    "special",
+                    "tribute",
+                    "ritual",
+                    "fusion",
+                    "synchro",
+                    "xyz",
+                    "pendulum",
+                    "link",
+                    "flip",
+                    "tuner",
+                    "equipped",
+                    "destroyed",
+                    "banished",
+                ])
+            });
+            if valid_modifiers {
+                return Some(k + 1);
+            }
+        }
+    }
+    None
+}
+
+/// Returns `true` if `tokens` contains any self-reference NP (`"this card"`, `"itself"`, etc.).
+#[inline]
+pub fn has_self_ref(tokens: &[SpannedToken<'_>]) -> bool {
+    (0..tokens.len()).any(|idx| match_self_ref_at(tokens, idx).is_some())
+}
+
+/// Returns `true` if `tokens[idx]` marks the end of a verb's direct object and the start of a
+/// prepositional, participial, material, exclusion, relative, comparison, or subordinate modifier.
+pub fn is_direct_object_boundary(tokens: &[SpannedToken<'_>], idx: usize) -> bool {
+    let Some(t) = tokens.get(idx) else {
+        return true;
+    };
+    if matches!(
+        t.tok,
+        Token::Using
+            | Token::Including
+            | Token::Except
+            | Token::With
+            | Token::That
+            | Token::CmpOp(_)
+            | Token::Colon
+            | Token::Semicolon
+            | Token::Period
+            | Token::Conjunction(_)
+    ) {
+        return true;
+    }
+    if matches!(t.tok, Token::ActionVerb(_)) {
+        let prev_is_or = idx > 0 && tokens[idx - 1].tok == Token::Or;
+        if !prev_is_or {
+            return true;
+        }
+    }
+    if t.is_word("other") && tokens.get(idx + 1).is_some_and(|n| n.is_word("than")) {
+        return true;
+    }
+    if t.is_word("points") && tokens.get(idx + 1).is_some_and(|n| n.is_word("to")) {
+        return true;
+    }
+    t.is_any_word(&[
+        "from", "to", "into", "onto", "in", "on", "by", "as", "for", "whose", "where", "than",
+        "while", "if", "when", "until", "unless", "after", "before", "during", "instead", "but",
+        "battles", "battled", "attacked", "equipped",
+    ])
+}
+
+/// Determines whether the action verb at `verb_idx` takes `"this card"` / `"itself"` as its
+/// direct object (before any prepositional/participial/material/exclusion boundary such as
+/// `"using ..."`, `"including this card"`, `"except this card"`, `"from ..."`, `"to ..."`,
+/// or a contact relative clause such as `"1 monster [that] this card points to"`).
+pub fn verb_targets_self(tokens: &[SpannedToken<'_>], verb_idx: usize) -> bool {
+    let mut seen_non_self_head = false;
+    let mut seen_both = false;
+    for j in (verb_idx + 1)..tokens.len() {
+        let tok = &tokens[j];
+        if tok.in_paren || matches!(tok.tok, Token::LParen | Token::RParen) {
+            continue;
+        }
+        if is_direct_object_boundary(tokens, j) {
+            break;
+        }
+        if tok.is_word("both") {
+            seen_both = true;
+        }
+        if let Some(self_len) = match_self_ref_at(tokens, j) {
+            if seen_both || seen_non_self_head {
+                return false;
+            }
+            let mut has_coord_after = false;
+            for k in (j + self_len)..tokens.len() {
+                let kt = &tokens[k];
+                if kt.in_paren || matches!(kt.tok, Token::LParen | Token::RParen) {
+                    continue;
+                }
+                if is_direct_object_boundary(tokens, k) {
+                    break;
+                }
+                if kt.tok == Token::And {
+                    has_coord_after = true;
+                    break;
+                }
+            }
+            return !has_coord_after;
+        }
+        if matches!(tok.tok, Token::HeadCategory(_))
+            || tok.is_any_word(&["it", "them", "that", "those"])
+        {
+            seen_non_self_head = true;
+        }
+    }
+    false
+}
+
+/// Determines whether `tokens[idx]` is an active `Tribute` / `Tributing` verb rather than
+/// a nominal `"Tribute"` noun (`"1 Tribute"`, `"for a Tribute"`, `"as 2 Tributes"`, `"Tribute Summon"`).
+pub fn is_active_tribute_verb_at(tokens: &[SpannedToken<'_>], idx: usize) -> bool {
+    let Some(t) = tokens.get(idx) else {
+        return false;
+    };
+    if t.in_paren {
+        return false;
+    }
+    if t.tok == Token::ActionVerb(ActionVerbToken::Tribute) {
+        let prev_without = idx > 0 && tokens[idx - 1].is_word("without");
+        return !prev_without;
+    }
+    if t.tok != Token::HeadCategory(HeadCategory::Tribute)
+        || !t.slice.eq_ignore_ascii_case("tribute")
+    {
+        return false;
+    }
+    if idx > 0 {
+        let prev = &tokens[idx - 1];
+        if matches!(prev.tok, Token::Number(_) | Token::CountPlus(_))
+            || prev.is_any_word(&[
+                "a",
+                "an",
+                "the",
+                "no",
+                "any",
+                "1",
+                "2",
+                "3",
+                "for",
+                "as",
+                "of",
+                "without",
+                "this",
+                "that",
+                "each",
+                "extra",
+                "additional",
+                "double",
+                "triple",
+            ])
+        {
+            return false;
+        }
+    }
+    let Some(next) = tokens.get(idx + 1) else {
+        return false;
+    };
+    if matches!(
+        next.tok,
+        Token::ActionVerb(
+            ActionVerbToken::NormalSummon
+                | ActionVerbToken::SpecialSummon
+                | ActionVerbToken::ExtraSummon
+                | ActionVerbToken::Set
+        )
+    ) || next.is_any_word(&[
+        "summon",
+        "summons",
+        "summoned",
+        "summoning",
+        "set",
+        "monsters",
+        "monster",
+    ]) && idx > 0
+        && tokens[idx - 1].is_any_word(&["is", "was", "were", "are", "be", "been"])
+    {
+        return false;
+    }
+    matches!(
+        next.tok,
+        Token::Number(_)
+            | Token::CountPlus(_)
+            | Token::UpToKw
+            | Token::AllKw
+            | Token::Quoted
+            | Token::HeadCategory(_)
+            | Token::SubType(_)
+            | Token::Attribute(_)
+            | Token::Race(_)
+            | Token::LevelRankLinkKw(_)
+    ) || next.is_any_word(&[
+        "this",
+        "it",
+        "them",
+        "that",
+        "those",
+        "a",
+        "an",
+        "the",
+        "any",
+        "all",
+        "both",
+        "1",
+        "2",
+        "3",
+        "as",
+        "your",
+        "either",
+        "face-up",
+        "face-down",
+        "other",
+        "another",
+    ])
+}
+
+/// Slices a pre-tokenized `tokens` slice to the sub-slice contained within `span` in $O(\log N)$.
+#[inline]
+pub fn slice_tokens_in_span<'a>(
+    tokens: &'a [SpannedToken<'a>],
+    span: Span,
+) -> &'a [SpannedToken<'a>] {
+    if span.is_empty() || tokens.is_empty() {
+        return &[];
+    }
+    let start_idx = tokens.partition_point(|t| t.span.start < span.start);
+    let end_len = tokens[start_idx..].partition_point(|t| t.span.end <= span.end);
+    &tokens[start_idx..start_idx + end_len]
+}
+
+const MAX_CLAUSE_WORDS: usize = 192;
+
+/// Zero-allocation stack view over a clause's `SpannedToken` slice for AST semantic analysis.
+/// Uses `MaybeUninit` so only the `words_len` active slots are written (avoiding 3 KB stack zeroing),
+/// and treats `Token::Quoted` (`"..."`) as an opaque `"\""` atom so words inside quoted card/archetype
+/// names never cause false-positive grammatical matches.
+pub struct ClauseTokenView<'a> {
+    pub tokens: &'a [SpannedToken<'a>],
+    words_buf: [std::mem::MaybeUninit<&'a str>; MAX_CLAUSE_WORDS],
+    words_len: usize,
+}
+
+impl<'a> ClauseTokenView<'a> {
+    #[inline]
+    pub fn from_tokens(tokens: &'a [SpannedToken<'a>]) -> Self {
+        Self::build_view(tokens, false)
+    }
+
+    #[inline]
+    pub fn from_tokens_with_parens(tokens: &'a [SpannedToken<'a>]) -> Self {
+        Self::build_view(tokens, true)
+    }
+
+    fn build_view(tokens: &'a [SpannedToken<'a>], include_parens: bool) -> Self {
+        // Uninitialized stack array avoids zeroing 3,072 bytes on every clause view construction.
+        let mut words_buf: [std::mem::MaybeUninit<&'a str>; MAX_CLAUSE_WORDS] =
+            unsafe { std::mem::MaybeUninit::uninit().assume_init() };
+        let mut words_len = 0usize;
+
+        let all_in_paren = include_parens
+            || tokens.iter().all(|t| {
+                t.in_paren
+                    || matches!(
+                        t.tok,
+                        Token::LParen | Token::RParen | Token::Period | Token::Star
+                    )
+            });
+
+        let mut push_word = |w: &'a str| {
+            if w.is_empty() {
+                return;
+            }
+            if w.eq_ignore_ascii_case("ed") && words_len > 0 {
+                let prev = unsafe { words_buf[words_len - 1].assume_init() };
+                if prev.eq_ignore_ascii_case("summon") {
+                    words_buf[words_len - 1].write("summoned");
+                    return;
+                }
+            }
+            if w.eq_ignore_ascii_case("ing") && words_len > 0 {
+                let prev = unsafe { words_buf[words_len - 1].assume_init() };
+                if prev.eq_ignore_ascii_case("summon") {
+                    words_buf[words_len - 1].write("summoning");
+                    return;
+                }
+            }
+            if words_len < MAX_CLAUSE_WORDS {
+                words_buf[words_len].write(w);
+                words_len += 1;
+            }
+        };
+
+        for t in tokens {
+            if t.in_paren && !all_in_paren && t.tok != Token::QuickEffectMarker {
+                continue;
+            }
+            match t.tok {
+                Token::LParen
+                | Token::RParen
+                | Token::Colon
+                | Token::Semicolon
+                | Token::Period
+                | Token::Bullet
+                | Token::Divider
+                | Token::Star
+                | Token::Question
+                | Token::Plus => {}
+                Token::Comma => push_word(","),
+                Token::Quoted => push_word("\""),
+                Token::QuickEffectMarker => {
+                    push_word("quick");
+                    push_word("effect");
+                }
+                Token::Conjunction(_) => {
+                    push_word(",");
+                    for w in t.slice.split(|c: char| c.is_ascii_whitespace() || c == ',') {
+                        push_word(w);
+                    }
+                }
+                Token::AndOr => push_word("and/or"),
+                _ => {
+                    for w in t.slice.split(|c: char| c.is_ascii_whitespace() || c == '/') {
+                        let cleaned = w.trim_matches([',', '.', ';', ':']);
+                        push_word(cleaned);
+                    }
+                }
+            }
+        }
+
+        Self {
+            tokens,
+            words_buf,
+            words_len,
+        }
+    }
+
+    #[inline]
+    pub fn words(&self) -> &[&'a str] {
+        unsafe {
+            std::slice::from_raw_parts(self.words_buf.as_ptr() as *const &'a str, self.words_len)
+        }
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.words_len == 0
+    }
+
+    #[inline]
+    pub fn has_word(&self, expected: &str) -> bool {
+        self.words().iter().any(|w| word_matches(w, expected))
+    }
+
+    #[inline]
+    pub fn has_any_word(&self, list: &[&str]) -> bool {
+        self.words()
+            .iter()
+            .any(|w| list.iter().any(|exp| word_matches(w, exp)))
+    }
+
+    #[inline]
+    pub fn has_seq(&self, seq: &[&str]) -> bool {
+        if seq.is_empty() || self.words_len < seq.len() {
+            return false;
+        }
+        self.words().windows(seq.len()).any(|win| {
+            win.iter()
+                .zip(seq.iter())
+                .all(|(actual, exp)| word_matches(actual, exp))
+        })
+    }
+
+    #[inline]
+    pub fn has_any_seq(&self, seqs: &[&[&str]]) -> bool {
+        seqs.iter().any(|s| self.has_seq(s))
+    }
+
+    #[inline]
+    pub fn starts_with_seq(&self, seq: &[&str]) -> bool {
+        if seq.is_empty() || self.words_len < seq.len() {
+            return false;
+        }
+        self.words()[..seq.len()]
+            .iter()
+            .zip(seq.iter())
+            .all(|(actual, exp)| word_matches(actual, exp))
+    }
+
+    /// Checks if the clause starts with `seq` after skipping an optional leading `"Once per turn,"`.
+    pub fn starts_with_after_opt(&self, seq: &[&str]) -> bool {
+        let words = self.words();
+        let offset = if words.len() >= 4
+            && word_matches(words[0], "once")
+            && word_matches(words[1], "per")
+            && word_matches(words[2], "turn")
+            && words[3] == ","
+        {
+            4
+        } else if words.len() >= 3
+            && word_matches(words[0], "once")
+            && word_matches(words[1], "per")
+            && word_matches(words[2], "turn")
+        {
+            3
+        } else {
+            0
+        };
+        let rem = &words[offset..];
+        if seq.is_empty() || rem.len() < seq.len() {
+            return false;
+        }
+        rem[..seq.len()]
+            .iter()
+            .zip(seq.iter())
+            .all(|(actual, exp)| word_matches(actual, exp))
+    }
+
+    #[inline]
+    pub fn has_zone(&self, zone: DuelZone) -> bool {
+        self.tokens
+            .iter()
+            .any(|t| !t.in_paren && t.tok == Token::Zone(zone))
+    }
+
+    #[inline]
+    pub fn has_any_zone(&self, zones: &[DuelZone]) -> bool {
+        self.tokens
+            .iter()
+            .any(|t| !t.in_paren && matches!(t.tok, Token::Zone(z) if zones.contains(&z)))
+    }
+
+    #[inline]
+    pub fn has_verb(&self, verb: ActionVerbToken) -> bool {
+        self.tokens.iter().enumerate().any(|(idx, t)| {
+            !t.in_paren
+                && match verb {
+                    ActionVerbToken::Tribute => is_active_tribute_verb_at(self.tokens, idx),
+                    ActionVerbToken::SpecialSummon
+                    | ActionVerbToken::ExtraSummon
+                    | ActionVerbToken::NormalSummon => {
+                        t.tok == Token::ActionVerb(verb)
+                            && !crate::query::contains_ignore_ascii_case(t.slice, "summoned")
+                            && !crate::query::contains_ignore_ascii_case(t.slice, "summoning")
+                    }
+                    _ => t.tok == Token::ActionVerb(verb),
+                }
+        })
+    }
+
+    #[inline]
+    pub fn has_counter_noun(&self) -> bool {
+        self.tokens.iter().any(|t| {
+            if t.in_paren {
+                return false;
+            }
+            if t.tok == Token::SubType(SubTypeToken::Counter) {
+                return true;
+            }
+            if t.is_any_word(&["counter", "counters"]) {
+                return true;
+            }
+            let b = t.slice.as_bytes();
+            (b.len() > 8 && b[b.len() - 8..].eq_ignore_ascii_case(b"-counter"))
+                || (b.len() > 9 && b[b.len() - 9..].eq_ignore_ascii_case(b"-counters"))
+                || (b.len() > 11 && b[b.len() - 11..].eq_ignore_ascii_case(b"-counter(s)"))
+        })
+    }
+
+    #[inline]
+    pub fn has_head(&self, head: HeadCategory) -> bool {
+        self.tokens
+            .iter()
+            .any(|t| !t.in_paren && t.tok == Token::HeadCategory(head))
+    }
+
+    #[inline]
+    pub fn has_self_ref(&self) -> bool {
+        has_self_ref(self.tokens)
+    }
+
+    #[inline]
+    pub fn has_unqualified_card_or_effect(&self) -> bool {
+        self.has_any_seq(&[
+            &["a", "card", "or", "effect"],
+            &["any", "card", "or", "effect"],
+            &["cards", "or", "effects"],
+            &["other", "card", "or", "effect"],
+            &["effect", "of", "a", "card"],
+            &["effects", "of", "a", "card"],
+            &["effects", "of", "cards"],
+            &["activated", "card", "effects"],
+            &["activated", "card", "effect"],
+            &["opponent's", "card", "effects"],
+            &["opponent's", "card", "effect"],
+        ])
+    }
+}
+
+/// Formats a normalized clause label from a raw clause slice for AST display without character truncation.
+pub fn format_clause_summary_label(raw: &str, _max_chars: usize) -> String {
+    let trimmed = raw.trim();
+    let stripped = if let Some(rest) = trimmed.strip_prefix("You can ") {
+        rest
+    } else if let Some(rest) = trimmed.strip_prefix("you can ") {
+        rest
+    } else {
+        trimmed
+    };
+    let clean = stripped.trim().trim_end_matches(['.', ';', ':']);
+    if clean.is_empty() {
+        return String::new();
+    }
+    let mut out = String::with_capacity(clean.len());
+    let mut prev_space = false;
+    for ch in clean.chars() {
+        if ch.is_whitespace() {
+            if !prev_space && !out.is_empty() {
+                out.push(' ');
+                prev_space = true;
+            }
+            continue;
+        }
+        prev_space = false;
+        out.push(ch);
+    }
+    let trimmed_end = out.trim_end().len();
+    out.truncate(trimmed_end);
+    if let Some(first) = out.chars().next() {
+        if first.is_ascii_lowercase() {
+            if let Some(b) = unsafe { out.as_bytes_mut().first_mut() } {
+                *b = b.to_ascii_uppercase();
+            }
+        }
+    }
+    out
 }
 
 /// Tokenizes `input` into a `Vec<SpannedToken>` using the `logos` DFA, annotating each token
@@ -618,13 +1265,14 @@ pub fn tokenize_psct(input: &str) -> Vec<SpannedToken<'_>> {
     out
 }
 
-/// Per-byte protection flags for a string slice.
+/// Span-based protection map for a string slice.
 /// Any byte inside `"..."` or `(...)` is marked protected so top-level splitters
 /// (`.`, `:`, `;`, conjunctions) never split inside card/archetype names or reminder text.
-#[derive(Debug, Clone)]
+/// Stores compact `Span` ranges rather than per-byte `Vec<bool>` arrays, performing zero heap
+/// allocations when no quotes or parentheses are present.
+#[derive(Debug, Clone, Default)]
 pub struct ProtectionMap {
-    in_quote: Vec<bool>,
-    in_paren: Vec<bool>,
+    paren_spans: Vec<Span>,
     quoted_spans: Vec<QuotedRegion>,
 }
 
@@ -643,8 +1291,7 @@ impl ProtectionMap {
     pub fn build(text: &str) -> Self {
         let len = text.len();
         let bytes = text.as_bytes();
-        let mut in_quote = vec![false; len];
-        let mut in_paren = vec![false; len];
+        let mut paren_spans = Vec::new();
         let mut quoted_spans = Vec::new();
 
         let mut i = 0;
@@ -652,9 +1299,6 @@ impl ProtectionMap {
             match bytes[i] {
                 b'"' => {
                     if let Some(close) = find_closing_quote(bytes, i + 1) {
-                        for flag in &mut in_quote[i..=close] {
-                            *flag = true;
-                        }
                         if is_replacement_effect_quote(bytes, i) {
                             let before_len = quoted_spans.len();
                             let mut j = i + 1;
@@ -691,9 +1335,7 @@ impl ProtectionMap {
                 }
                 b'(' => {
                     if let Some(close) = find_closing_paren(bytes, i + 1) {
-                        for flag in &mut in_paren[i..=close] {
-                            *flag = true;
-                        }
+                        paren_spans.push(Span::new(i, close + 1));
                         // Also record any quoted regions inside the parentheses (e.g., `(except "Frog the Jam")`)
                         let mut j = i + 1;
                         while j < close {
@@ -701,9 +1343,6 @@ impl ProtectionMap {
                                 if let Some(q_close) =
                                     find_closing_quote_bounded(bytes, j + 1, close)
                                 {
-                                    for flag in &mut in_quote[j..=q_close] {
-                                        *flag = true;
-                                    }
                                     quoted_spans.push(QuotedRegion {
                                         outer: Span::new(j, q_close + 1),
                                         inner: Span::new(j + 1, q_close),
@@ -724,8 +1363,7 @@ impl ProtectionMap {
         }
 
         Self {
-            in_quote,
-            in_paren,
+            paren_spans,
             quoted_spans,
         }
     }
@@ -734,20 +1372,23 @@ impl ProtectionMap {
     /// is inside a quoted string `"..."` or parenthesized group `(...)`.
     #[inline]
     pub fn is_protected(&self, idx: usize) -> bool {
-        self.in_quote.get(idx).copied().unwrap_or(false)
-            || self.in_paren.get(idx).copied().unwrap_or(false)
+        self.is_in_quote(idx) || self.is_in_paren(idx)
     }
 
     /// Returns true if byte offset `idx` is inside a quoted string `"..."`.
     #[inline]
     pub fn is_in_quote(&self, idx: usize) -> bool {
-        self.in_quote.get(idx).copied().unwrap_or(false)
+        self.quoted_spans
+            .iter()
+            .any(|q| idx >= q.outer.start && idx < q.outer.end)
     }
 
     /// Returns true if byte offset `idx` is inside parentheses `(...)`.
     #[inline]
     pub fn is_in_paren(&self, idx: usize) -> bool {
-        self.in_paren.get(idx).copied().unwrap_or(false)
+        self.paren_spans
+            .iter()
+            .any(|p| idx >= p.start && idx < p.end)
     }
 
     /// Returns all matched `"..."` regions in order of appearance.
@@ -757,44 +1398,99 @@ impl ProtectionMap {
     }
 }
 
+#[inline]
+fn prev_ascii_word(bytes: &[u8], mut end: usize) -> (&[u8], usize) {
+    while end > 0 && bytes[end - 1].is_ascii_whitespace() {
+        end -= 1;
+    }
+    let word_end = end;
+    while end > 0 {
+        let b = bytes[end - 1];
+        if b.is_ascii_whitespace()
+            || matches!(
+                b,
+                b':' | b';' | b'.' | b',' | b'(' | b')' | b'"' | b'?' | b'*' | b'/'
+            )
+        {
+            break;
+        }
+        end -= 1;
+    }
+    (&bytes[end..word_end], end)
+}
+
 pub(crate) fn is_replacement_effect_quote(bytes: &[u8], quote_pos: usize) -> bool {
-    let mut start = quote_pos.saturating_sub(80);
-    while start < quote_pos && (bytes[start] & 0b1100_0000) == 0b1000_0000 {
-        start += 1;
+    let mut pos = quote_pos.min(bytes.len());
+    while pos > 0 && bytes[pos - 1].is_ascii_whitespace() {
+        pos -= 1;
     }
-    let Ok(prefix) = std::str::from_utf8(&bytes[start..quote_pos]) else {
+    if pos == 0 {
         return false;
-    };
-    let tokens = tokenize_psct(prefix);
-    if let Some(last) = tokens.last() {
-        if last.slice.eq_ignore_ascii_case("becomes") || last.slice.eq_ignore_ascii_case("become") {
-            let clause_tokens = match tokens[..tokens.len() - 1].iter().rposition(|t| {
-                !t.in_paren && matches!(t.tok, Token::Colon | Token::Semicolon | Token::Period)
-            }) {
-                Some(idx) => &tokens[idx + 1..tokens.len() - 1],
-                None => &tokens[..tokens.len() - 1],
-            };
-            if clause_tokens.iter().any(|t| {
-                t.tok == Token::SubType(SubTypeToken::Effect)
-                    || t.slice.eq_ignore_ascii_case("effect")
-                    || t.slice.eq_ignore_ascii_case("effects")
-            }) || prefix[..last.span.start].trim_end().ends_with('"')
-            {
-                return true;
+    }
+
+    if bytes[pos - 1] == b',' {
+        let (w, _) = prev_ascii_word(bytes, pos - 1);
+        return w.eq_ignore_ascii_case(b"effect");
+    }
+    if bytes[pos - 1] == b':' {
+        let (w, _) = prev_ascii_word(bytes, pos - 1);
+        return w.eq_ignore_ascii_case(b"heads") || w.eq_ignore_ascii_case(b"tails");
+    }
+
+    let (last_word, last_start) = prev_ascii_word(bytes, pos);
+    if last_word.eq_ignore_ascii_case(b"effect") {
+        let (prev_word, _) = prev_ascii_word(bytes, last_start);
+        return prev_word.eq_ignore_ascii_case(b"card's");
+    }
+
+    if last_word.eq_ignore_ascii_case(b"becomes") || last_word.eq_ignore_ascii_case(b"become") {
+        let mut before_becomes = last_start;
+        while before_becomes > 0 && bytes[before_becomes - 1].is_ascii_whitespace() {
+            before_becomes -= 1;
+        }
+        if before_becomes > 0 && bytes[before_becomes - 1] == b'"' {
+            return true;
+        }
+        let bound = quote_pos.saturating_sub(80);
+        let mut cur = before_becomes;
+        let mut paren_depth = 0usize;
+        while cur > bound {
+            let b = bytes[cur - 1];
+            if b == b')' {
+                paren_depth += 1;
+                cur -= 1;
+                continue;
             }
+            if b == b'(' {
+                paren_depth = paren_depth.saturating_sub(1);
+                cur -= 1;
+                continue;
+            }
+            if paren_depth == 0 && matches!(b, b':' | b';' | b'.' | b'\n') {
+                break;
+            }
+            if b.is_ascii_alphabetic() {
+                let w_end = cur;
+                while cur > bound
+                    && (bytes[cur - 1].is_ascii_alphanumeric()
+                        || bytes[cur - 1] == b'\''
+                        || bytes[cur - 1] == b'-')
+                {
+                    cur -= 1;
+                }
+                if paren_depth == 0 {
+                    let w = &bytes[cur..w_end];
+                    if w.eq_ignore_ascii_case(b"effect") || w.eq_ignore_ascii_case(b"effects") {
+                        return true;
+                    }
+                }
+                continue;
+            }
+            cur -= 1;
         }
     }
-    match tokens.as_slice() {
-        [.., prev, last] => {
-            (prev.slice.eq_ignore_ascii_case("effect") && last.tok == Token::Comma)
-                || (prev.slice.eq_ignore_ascii_case("card's")
-                    && last.slice.eq_ignore_ascii_case("effect"))
-                || ((prev.slice.eq_ignore_ascii_case("heads")
-                    || prev.slice.eq_ignore_ascii_case("tails"))
-                    && last.tok == Token::Colon)
-        }
-        _ => false,
-    }
+
+    false
 }
 
 fn find_closing_quote(bytes: &[u8], start: usize) -> Option<usize> {
@@ -824,7 +1520,7 @@ pub(crate) fn find_closing_quote_bounded(
         }
     }
 
-    let eff = start > 0 && is_replacement_effect_quote(bytes, start - 1);
+    let mut eff: Option<bool> = None;
     let mut depth = 1usize;
     let mut i = start;
     while i < line_end {
@@ -841,7 +1537,10 @@ pub(crate) fn find_closing_quote_bounded(
                 && preceded_by_space_or_start
                 && followed_by_word
                 && rem_quotes >= 2
-                && (eff || is_embedded_card_nickname_quote(bytes, i, line_end))
+                && (is_embedded_card_nickname_quote(bytes, i, line_end)
+                    || *eff.get_or_insert_with(|| {
+                        start > 0 && is_replacement_effect_quote(bytes, start - 1)
+                    }))
             {
                 depth += 1;
             } else {

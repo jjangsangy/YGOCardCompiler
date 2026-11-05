@@ -47,6 +47,19 @@ cp -rf source dest          # NOT: cp -r source dest
 - `apt-get` - use `-y` flag
 - `brew` - use `HOMEBREW_NO_AUTO_UPDATE=1` env var
 
+## Rust Testing (`cargo nextest`)
+
+- **Always use `cargo nextest` instead of `cargo test`**, configured so that only failures/errors are propagated to stdout/stderr (preventing passing-test output from flooding the context window):
+  ```bash
+  # Run the entire workspace test suite (only errors/failures + 1-line summary printed)
+  cargo nextest run --cargo-quiet --status-level fail --final-status-level fail
+
+  # Run a specific crate or test filter
+  cargo nextest run -p ygo-psct-core --cargo-quiet --status-level fail --final-status-level fail -E 'test(gist)'
+  ```
+- **Terminal Timeouts**: Always pass a generous timeout (e.g., `timeout_ms: 300000`) when invoking `cargo nextest`, `cargo check`, or `cargo clippy` so incremental Rust compilation and linking are never killed mid-build.
+- **Keep Tests Fast**: Never write `#[test]` functions that loop over all 14,139 cards in debug mode or repeatedly deserialize `web/public/data/cards-index.bin` without `OnceLock` caching.
+
 ## Web Tooling (`bun`), CLI Tools (`cli-web-search`, `agent-browser`), & Filesystem Boundaries
 
 - **`node` and `npm` do NOT exist on this system**: You cannot run `node`, `npm`, or `npx`. Always use `bun` and `bunx` (e.g., `bun run build`, `bunx vite`) for all frontend package management, scripts, and builds.

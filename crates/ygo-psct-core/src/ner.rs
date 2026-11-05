@@ -144,6 +144,8 @@ const BUILTIN_COUNTERS: &[&str] = &[
     "Charge Counter",
     "Trickstar Counter",
     "Hydradrive Counter",
+    "E.C. Counter",
+    "C Counter",
 ];
 
 impl NerEngine {
@@ -163,9 +165,21 @@ impl NerEngine {
         mut entries: Vec<GazetteerEntry>,
         mut lower_lookup: HashMap<String, usize>,
     ) -> Self {
+        static BUILTIN_COUNTER_AUTOMATON: OnceLock<AhoCorasick> = OnceLock::new();
+
+        let had_custom_counters = entries.iter().any(|e| e.is_counter);
+        let mut all_builtin_inserted = !had_custom_counters;
+        let mut counter_entry_indices: Vec<usize> = if all_builtin_inserted {
+            Vec::with_capacity(BUILTIN_COUNTERS.len())
+        } else {
+            Vec::new()
+        };
+
         for &counter in BUILTIN_COUNTERS {
             let key = counter.to_ascii_lowercase();
-            lower_lookup.entry(key).or_insert_with(|| {
+            let mut inserted = false;
+            let idx = *lower_lookup.entry(key).or_insert_with(|| {
+                inserted = true;
                 let idx = entries.len();
                 entries.push(GazetteerEntry {
                     canonical_name: counter.to_string(),
@@ -175,21 +189,39 @@ impl NerEngine {
                 });
                 idx
             });
-        }
-
-        let mut counter_patterns: Vec<&str> = Vec::new();
-        let mut counter_entry_indices: Vec<usize> = Vec::new();
-        for (idx, entry) in entries.iter().enumerate() {
-            if entry.is_counter {
-                counter_patterns.push(entry.canonical_name.as_str());
+            if inserted && all_builtin_inserted {
                 counter_entry_indices.push(idx);
+            } else {
+                all_builtin_inserted = false;
             }
         }
-        let counter_automaton = AhoCorasick::builder()
-            .match_kind(MatchKind::LeftmostLongest)
-            .ascii_case_insensitive(true)
-            .build(&counter_patterns)
-            .expect("Failed to build counter Aho-Corasick automaton");
+
+        let counter_automaton =
+            if all_builtin_inserted && counter_entry_indices.len() == BUILTIN_COUNTERS.len() {
+                BUILTIN_COUNTER_AUTOMATON
+                    .get_or_init(|| {
+                        AhoCorasick::builder()
+                            .match_kind(MatchKind::LeftmostLongest)
+                            .ascii_case_insensitive(true)
+                            .build(BUILTIN_COUNTERS)
+                            .expect("Failed to build counter Aho-Corasick automaton")
+                    })
+                    .clone()
+            } else {
+                counter_entry_indices.clear();
+                let mut counter_patterns: Vec<&str> = Vec::new();
+                for (idx, entry) in entries.iter().enumerate() {
+                    if entry.is_counter {
+                        counter_patterns.push(entry.canonical_name.as_str());
+                        counter_entry_indices.push(idx);
+                    }
+                }
+                AhoCorasick::builder()
+                    .match_kind(MatchKind::LeftmostLongest)
+                    .ascii_case_insensitive(true)
+                    .build(&counter_patterns)
+                    .expect("Failed to build counter Aho-Corasick automaton")
+            };
 
         Self {
             automaton: OnceLock::new(),
@@ -239,7 +271,7 @@ impl NerEngine {
     /// Runs `LeftmostLongest` matching strictly for unquoted Counter entities,
     /// including plural suffixes (`Spell Counters`, `Predator Counter(s)`).
     pub fn find_counter_matches<'a>(&'a self, text: &str) -> Vec<(Span, &'a GazetteerEntry)> {
-        if self.counter_entry_indices.is_empty() {
+        if self.counter_entry_indices.is_empty() || !contains_ignore_ascii_case(text, "counter") {
             return Vec::new();
         }
         let bytes = text.as_bytes();
@@ -281,14 +313,11 @@ impl NerEngine {
 
 /// Runs Pass 3 (NER & Requirement Query Extraction) across all blocks of a `CardDocument`.
 pub fn annotate_document(doc: &mut CardDocument, index: Option<&CardIndex>) {
-    let raw_text = doc.raw_text.clone();
-    let default_ner;
+    static DEFAULT_NER: OnceLock<NerEngine> = OnceLock::new();
+    let raw_text = &doc.raw_text;
     let ner = match index {
         Some(idx) => idx.ner(),
-        None => {
-            default_ner = NerEngine::default();
-            &default_ner
-        }
+        None => DEFAULT_NER.get_or_init(NerEngine::default),
     };
 
     for block in doc
@@ -296,7 +325,7 @@ pub fn annotate_document(doc: &mut CardDocument, index: Option<&CardIndex>) {
         .iter_mut()
         .chain(doc.monster_blocks.iter_mut())
     {
-        annotate_block(&raw_text, block, ner, index);
+        annotate_block(raw_text, block, ner, index);
     }
 }
 
@@ -306,18 +335,19 @@ fn annotate_block(raw_text: &str, block: &mut Block, ner: &NerEngine, index: Opt
             span,
             leaves,
             query,
+            ..
         } => {
             *leaves = annotate_clause_span(raw_text, *span, ner, index);
             if let Some(idx) = index {
                 *query = extract_material_line_query(span.slice(raw_text), idx);
             }
         }
-        Block::SummonCondition { span, leaves }
+        Block::SummonCondition { span, leaves, .. }
         | Block::InherentSummon { span, leaves, .. }
         | Block::RestrictionBlock { span, leaves, .. } => {
             *leaves = annotate_clause_span(raw_text, *span, ner, index);
         }
-        Block::FlavorOrReminder { span, leaves } => {
+        Block::FlavorOrReminder { span, leaves, .. } => {
             if span.slice(raw_text).trim_start().starts_with('(') {
                 *leaves = annotate_clause_span(raw_text, *span, ner, index);
             } else if !span.is_empty() {
@@ -328,7 +358,10 @@ fn annotate_block(raw_text: &str, block: &mut Block, ner: &NerEngine, index: Opt
             }
         }
         Block::NumberedEffect {
-            sentences, bullets, ..
+            sentences,
+            bullets,
+            trailing_sentences,
+            ..
         } => {
             let bullet_intro_prefix = sentences
                 .last()
@@ -338,13 +371,12 @@ fn annotate_block(raw_text: &str, block: &mut Block, ner: &NerEngine, index: Opt
                 annotate_sentence(raw_text, sent, "", ner, index);
             }
             for bullet in bullets {
-                annotate_sentence(
-                    raw_text,
-                    &mut bullet.sentence,
-                    bullet_intro_prefix,
-                    ner,
-                    index,
-                );
+                for sent in bullet.all_sentences_mut() {
+                    annotate_sentence(raw_text, sent, bullet_intro_prefix, ner, index);
+                }
+            }
+            for sent in trailing_sentences {
+                annotate_sentence(raw_text, sent, "", ner, index);
             }
         }
         Block::HeaderMarker { .. } | Block::TriviaGap { .. } => {}
@@ -507,7 +539,7 @@ pub fn annotate_clause_span(
                 continue;
             }
             if let Some((label, query)) = np.build_unquoted_query(idx) {
-                if !idx.evaluate_query(&query).is_empty() {
+                if idx.has_any_match(&query) {
                     tagged_regions.push((r_start, r_end, EntitySpan::Requirement { label, query }));
                 }
             }
@@ -580,6 +612,12 @@ fn normalize_token_or_counter_name(name: &str) -> String {
 /// Checks whether `before_quote` ends with a card-mention marker (`mentions`, `[specifically] lists [the card]`, `named`),
 /// including conjoined card-mention lists such as `lists the card "Dark Magician" or "Dark Magician Girl"`.
 pub(crate) fn is_preceded_by_card_mention_marker(before_quote: &str) -> bool {
+    if !contains_ignore_ascii_case(before_quote, "mention")
+        && !contains_ignore_ascii_case(before_quote, "list")
+        && !contains_ignore_ascii_case(before_quote, "named")
+    {
+        return false;
+    }
     let tokens = tokenize_psct(before_quote);
     if tokens.is_empty() {
         return false;
@@ -669,11 +707,13 @@ fn classify_quoted_entity(
         let setcode = index
             .and_then(|idx| idx.lookup_archetype_setcode(trimmed_inner))
             .or_else(|| ner.lookup_exact(trimmed_inner).and_then(|e| e.setcode));
-        return EntitySpan::Archetype {
-            name: trimmed_inner.to_string(),
-            setcode,
-            category_suffix,
-        };
+        if resolved_card.is_none() || setcode.is_some() {
+            return EntitySpan::Archetype {
+                name: trimmed_inner.to_string(),
+                setcode,
+                category_suffix,
+            };
+        }
     }
 
     // 4. Resolve as a specific Card via exact lookup / depluralized lookup / LeftmostLongest automaton / CardIndex
@@ -771,33 +811,33 @@ pub(crate) fn detect_archetype_context_with_card_check(
         }
     }
 
+    let after_tokens = tokenize_psct(after_quote);
     let preceded_by_mention = is_preceded_by_card_mention_marker(before_quote);
     if !preceded_by_mention {
-        if let Some(cat) = detect_archetype_category_suffix(after_quote, is_known_card) {
+        if let Some(cat) = detect_archetype_category_suffix_tokens(&after_tokens, is_known_card) {
             return Some(cat);
         }
-        if has_name_containment_suffix(after_quote, is_known_card) {
+        if has_name_containment_suffix_tokens(&after_tokens, is_known_card) {
             return Some(infer_category_from_before_quote(before_quote));
         }
         if let Some(cat) =
-            detect_parenthetical_archetype_list(before_quote, after_quote, is_known_card)
+            detect_parenthetical_archetype_list(before_quote, &after_tokens, is_known_card)
         {
             return Some(cat);
         }
     }
 
     // Text-mention category phrases like `mentions "Union monster" in its text` (only when NOT a known card)
-    if !is_known_card {
-        let after_tokens = tokenize_psct(after_quote);
-        if matches!(
+    if !is_known_card
+        && matches!(
             after_tokens.first(),
             Some(SpannedToken {
                 tok: Token::InItsText,
                 ..
             })
-        ) {
-            return Some(infer_category_from_before_quote(before_quote));
-        }
+        )
+    {
+        return Some(infer_category_from_before_quote(before_quote));
     }
 
     None
@@ -807,7 +847,7 @@ pub(crate) fn detect_archetype_context_with_card_check(
 /// `1 monster from your Deck to your hand ("True Draco", "True King", "Dracoslayer" Pendulum, or "Dracoverlord" Pendulum)`
 fn detect_parenthetical_archetype_list(
     before_quote: &str,
-    after_quote: &str,
+    after_tokens: &[SpannedToken<'_>],
     is_known_card: bool,
 ) -> Option<String> {
     let open_paren_pos = before_quote.rfind('(')?;
@@ -830,8 +870,7 @@ fn detect_parenthetical_archetype_list(
         return None;
     }
 
-    let after_tokens = tokenize_psct(after_quote);
-    let mut slice = after_tokens.as_slice();
+    let mut slice = after_tokens;
     let _ = repeat::<_, _, (), _, _>(0.., |i: &mut &[SpannedToken<'_>]| {
         parse_conjoined_quoted_step(i, is_known_card)
     })
@@ -1069,26 +1108,30 @@ const fn format_canonical_category_suffix(
 /// Checks whether the text immediately after a closing quote `"` starts with an archetype
 /// category noun phrase (`monster`, `Dragon Xyz Monster`, `Warrior monster`, `Spell/Trap`, etc.)
 /// or a conjoined list of quoted archetypes (`"A", "B", and/or "C" <classifier>`) using `winnow`.
-pub(crate) fn detect_archetype_category_suffix(
-    after_quote: &str,
+#[cfg(test)]
+fn detect_archetype_category_suffix(after_quote: &str, is_known_card: bool) -> Option<String> {
+    let tokens = tokenize_psct(after_quote);
+    detect_archetype_category_suffix_tokens(&tokens, is_known_card)
+}
+
+fn detect_archetype_category_suffix_tokens(
+    tokens: &[SpannedToken<'_>],
     is_known_card: bool,
 ) -> Option<String> {
-    let tokens = tokenize_psct(after_quote);
     if tokens.is_empty() {
         return None;
     }
-    let mut slice = tokens.as_slice();
+    let mut slice = tokens;
     parse_archetype_tail(&mut slice, is_known_card)
         .ok()
         .map(str::to_string)
 }
 
-pub(crate) fn has_name_containment_suffix(after_quote: &str, is_known_card: bool) -> bool {
-    let tokens = tokenize_psct(after_quote);
+fn has_name_containment_suffix_tokens(tokens: &[SpannedToken<'_>], is_known_card: bool) -> bool {
     if tokens.is_empty() {
         return false;
     }
-    let mut slice = tokens.as_slice();
+    let mut slice = tokens;
     let _ = repeat::<_, _, (), _, _>(0.., |i: &mut &[SpannedToken<'_>]| {
         parse_conjoined_quoted_step(i, is_known_card)
     })

@@ -1,3 +1,4 @@
+pub mod card_dossier;
 pub mod card_hover_preview;
 pub mod card_svg;
 pub mod card_tile;

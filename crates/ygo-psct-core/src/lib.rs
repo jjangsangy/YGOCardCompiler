@@ -1,6 +1,7 @@
 pub mod archetype;
 pub mod db;
 pub mod fuzzy;
+pub mod gist;
 pub mod lexer;
 pub mod ner;
 pub mod parser;
@@ -17,10 +18,11 @@ pub mod yugilife;
 pub mod yugilife_s10_data;
 
 use crate::db::CardIndex;
+use crate::lexer::tokenize_psct;
 use crate::ner::annotate_document;
-use crate::splitter::split_card_text;
+use crate::splitter::split_card_text_with_tokens;
 use crate::types::{CardData, CardDocument, CardType};
-use crate::visualizer::populate_visual_steps;
+use crate::visualizer::populate_visual_steps_with_tokens;
 
 /// Runs the full 3-pass PSCT compiler pipeline over `raw_text`:
 /// - Pass 1 (`splitter.rs`): Pendulum dual-box separation, quote/paren-safe sentence segmentation,
@@ -33,7 +35,9 @@ pub fn compile_card_text(
     card_type: Option<CardType>,
     index: Option<&CardIndex>,
 ) -> CardDocument {
-    let (pendulum_blocks, monster_blocks) = split_card_text(raw_text, card_type);
+    let all_tokens = tokenize_psct(raw_text);
+    let (pendulum_blocks, monster_blocks) =
+        split_card_text_with_tokens(raw_text, &all_tokens, card_type);
     let mut doc = CardDocument {
         raw_text: raw_text.to_string(),
         pendulum_blocks,
@@ -41,7 +45,13 @@ pub fn compile_card_text(
         unclassified_warnings: Vec::new(),
     };
     annotate_document(&mut doc, index);
-    populate_visual_steps(&mut doc, index);
+    populate_visual_steps_with_tokens(
+        raw_text,
+        &mut doc.pendulum_blocks,
+        &mut doc.monster_blocks,
+        &all_tokens,
+        index,
+    );
     doc
 }
 

@@ -62,10 +62,17 @@ impl RgbImage {
 
     /// Copies `src` onto `self` at top-left offset `(x0, y0)`.
     pub fn blit_rgb(&mut self, x0: u32, y0: u32, src: &RgbImage) {
-        for y in 0..src.height {
-            for x in 0..src.width {
-                self.set_pixel(x0 + x, y0 + y, src.get_pixel(x, y));
-            }
+        if x0 >= self.width || y0 >= self.height || src.width == 0 || src.height == 0 {
+            return;
+        }
+        let copy_w = src.width.min(self.width - x0) as usize;
+        let copy_h = src.height.min(self.height - y0);
+        let row_bytes = copy_w * 3;
+        for y in 0..copy_h {
+            let src_off = (y as usize) * (src.width as usize) * 3;
+            let dst_off = (((y0 + y) as usize) * (self.width as usize) + (x0 as usize)) * 3;
+            self.data[dst_off..dst_off + row_bytes]
+                .copy_from_slice(&src.data[src_off..src_off + row_bytes]);
         }
     }
 
@@ -420,6 +427,13 @@ pub fn synthesize_frame_template(frame_asset_name: &str) -> RgbImage {
         "effect"
     };
 
+    static FRAME_TEMPLATE_CACHE: OnceLock<Mutex<HashMap<&'static str, RgbImage>>> = OnceLock::new();
+    let cache = FRAME_TEMPLATE_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    let cached_frame = cache.lock().unwrap().get(variant).cloned();
+    if let Some(cached) = cached_frame {
+        return cached;
+    }
+
     let (
         primary_hex,
         secondary_hex,
@@ -478,10 +492,24 @@ pub fn synthesize_frame_template(frame_asset_name: &str) -> RgbImage {
     let rim_light = parse_hex_rgb("#6C748B");
 
     let mut img = RgbImage::new(813, 1185);
+    let (bevel_x0, bevel_y0, bevel_x1, bevel_y1, art_x0, art_y0, art_x1, art_y1) = if is_pendulum {
+        (46u32, 202u32, 767u32, 744u32, 55u32, 210u32, 758u32, 735u32)
+    } else {
+        (84u32, 204u32, 729u32, 849u32, 98u32, 218u32, 715u32, 835u32)
+    };
 
-    // 1. Outer metallic rim + marbled body texture
+    // 1. Outer metallic rim + marbled body texture (skipping interior boxes overwritten in Steps 2, 3, and 5)
     for y in 0..1185u32 {
+        let in_name_y = (44..130).contains(&y);
+        let in_art_y = (bevel_y0..bevel_y1).contains(&y);
+        let in_lore_y = (880..1124).contains(&y);
         for x in 0..813u32 {
+            if (in_name_y && (46..767).contains(&x))
+                || (in_art_y && (bevel_x0..bevel_x1).contains(&x))
+                || (in_lore_y && (44..769).contains(&x))
+            {
+                continue;
+            }
             let dist_edge = x.min(812 - x).min(y).min(1184 - y);
             if dist_edge < 26 {
                 let t = (dist_edge as f32 / 25.0).clamp(0.0, 1.0);
@@ -539,12 +567,6 @@ pub fn synthesize_frame_template(frame_asset_name: &str) -> RgbImage {
     }
 
     // 3. 3D Artwork Frame Bevel & Interior Viewport
-    let (bevel_x0, bevel_y0, bevel_x1, bevel_y1, art_x0, art_y0, art_x1, art_y1) = if is_pendulum {
-        (46u32, 202u32, 767u32, 744u32, 55u32, 210u32, 758u32, 735u32)
-    } else {
-        (84u32, 204u32, 729u32, 849u32, 98u32, 218u32, 715u32, 835u32)
-    };
-
     for y in bevel_y0..bevel_y1 {
         for x in bevel_x0..bevel_x1 {
             if x >= art_x0 && x < art_x1 && y >= art_y0 && y < art_y1 {
@@ -663,6 +685,7 @@ pub fn synthesize_frame_template(frame_asset_name: &str) -> RgbImage {
         }
     }
 
+    cache.lock().unwrap().insert(variant, img.clone());
     img
 }
 
@@ -1013,6 +1036,14 @@ pub fn synthesize_orb_rgba(orb_asset_name: &str) -> Vec<u8> {
             ("#475569", "#94A3B8", "#1E293B", "SPELL", '魔')
         };
 
+    type OrbKey = (&'static str, &'static str);
+    static ORB_RGBA_CACHE: OnceLock<Mutex<HashMap<OrbKey, Vec<u8>>>> = OnceLock::new();
+    let cache = ORB_RGBA_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    let cached_orb = cache.lock().unwrap().get(&(fill_hex, micro_label)).cloned();
+    if let Some(cached) = cached_orb {
+        return cached;
+    }
+
     let fill = parse_hex_rgb(fill_hex);
     let highlight = parse_hex_rgb(highlight_hex);
     let shadow = parse_hex_rgb(shadow_hex);
@@ -1128,6 +1159,10 @@ pub fn synthesize_orb_rgba(orb_asset_name: &str) -> Vec<u8> {
         }
     }
 
+    cache
+        .lock()
+        .unwrap()
+        .insert((fill_hex, micro_label), rgba.clone());
     rgba
 }
 
@@ -1162,6 +1197,13 @@ pub fn synthesize_property_icon_rgba(icon_asset_name: &str) -> Vec<u8> {
     } else {
         "icon_ritual.webp"
     };
+
+    static PROP_ICON_CACHE: OnceLock<Mutex<HashMap<&'static str, Vec<u8>>>> = OnceLock::new();
+    let cache = PROP_ICON_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    let cached_icon = cache.lock().unwrap().get(name).cloned();
+    if let Some(cached) = cached_icon {
+        return cached;
+    }
 
     let size = 46u32;
     let center = 22.5f32;
@@ -1248,6 +1290,7 @@ pub fn synthesize_property_icon_rgba(icon_asset_name: &str) -> Vec<u8> {
             rgba[idx + 3] = alpha;
         }
     }
+    cache.lock().unwrap().insert(name, rgba.clone());
     rgba
 }
 
@@ -1258,6 +1301,13 @@ pub fn synthesize_bracket_strip(bracket_asset_name: &str) -> RgbImage {
         .rsplit('/')
         .next()
         .unwrap_or(bracket_asset_name);
+
+    static BRACKET_STRIP_CACHE: OnceLock<Mutex<HashMap<String, RgbImage>>> = OnceLock::new();
+    let cache = BRACKET_STRIP_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    let cached_strip = cache.lock().unwrap().get(name).cloned();
+    if let Some(cached) = cached_strip {
+        return cached;
+    }
 
     let is_spell = name.starts_with("bracket_spell");
     let frame_name = if is_spell {
@@ -1344,11 +1394,26 @@ pub fn synthesize_bracket_strip(bracket_asset_name: &str) -> RgbImage {
         strip.blend_rgba(265, 8, 46, 46, &rgba);
     }
 
+    cache
+        .lock()
+        .unwrap()
+        .insert(name.to_string(), strip.clone());
     strip
 }
 
 /// Synthesizes a `42x42` RGBA 3D Level or Rank star sphere (`star_level.webp` or `star_rank.webp`).
 pub fn synthesize_star_rgba(is_rank: bool) -> Vec<u8> {
+    static LEVEL_STAR_CACHE: OnceLock<Vec<u8>> = OnceLock::new();
+    static RANK_STAR_CACHE: OnceLock<Vec<u8>> = OnceLock::new();
+    let cell = if is_rank {
+        &RANK_STAR_CACHE
+    } else {
+        &LEVEL_STAR_CACHE
+    };
+    if let Some(cached) = cell.get() {
+        return cached.clone();
+    }
+
     let size = 42u32;
     let center = 20.5f32;
     let r_outer = 20.2f32;
@@ -1410,6 +1475,7 @@ pub fn synthesize_star_rgba(is_rank: bool) -> Vec<u8> {
             rgba[idx + 3] = alpha;
         }
     }
+    let _ = cell.set(rgba.clone());
     rgba
 }
 
@@ -1465,6 +1531,21 @@ pub fn synthesize_link_arrow_rgb(arrow_asset_name: &str) -> RgbImage {
 /// Synthesizes a clean, non-copyrighted geometric/sacred-geometry card artwork of `(width, height)`
 /// seeded deterministically by `card.id`, `card.card_type`, and `card.attribute`.
 pub fn synthesize_card_artwork(card: &CardData, width: u32, height: u32) -> RgbImage {
+    type ArtKey = (u32, u32, u32, u32, u32);
+    static ARTWORK_CACHE: OnceLock<Mutex<HashMap<ArtKey, RgbImage>>> = OnceLock::new();
+    let key: ArtKey = (
+        card.id,
+        card.card_type.bits(),
+        card.attribute.bits(),
+        width,
+        height,
+    );
+    let cache = ARTWORK_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    let cached_art = cache.lock().unwrap().get(&key).cloned();
+    if let Some(cached) = cached_art {
+        return cached;
+    }
+
     let layout = compute_card_svg_layout(card);
     let primary = parse_hex_rgb(layout.frame.primary_hex);
     let secondary = parse_hex_rgb(layout.frame.secondary_hex);
@@ -1480,10 +1561,11 @@ pub fn synthesize_card_artwork(card: &CardData, width: u32, height: u32) -> RgbI
     let sym = ((card.id / 7) % 5 + 3) as f32;
     let phase = ((card.id % 360) as f32).to_radians();
 
-    for y in 0..height {
-        for x in 0..width {
+    for y in (0..height).step_by(2) {
+        let dy = (y as f32) - cy;
+        let cos_dy = (dy * 0.18).cos();
+        for x in (0..width).step_by(2) {
             let dx = (x as f32) - cx;
-            let dy = (y as f32) - cy;
             let r = (dx * dx + dy * dy).sqrt();
             let nr = (r / max_r).clamp(0.0, 1.45);
             let theta = dy.atan2(dx) + phase;
@@ -1492,7 +1574,7 @@ pub fn synthesize_card_artwork(card: &CardData, width: u32, height: u32) -> RgbI
             let ray_wave = ((theta * rays).cos() * 0.5 + 0.5).clamp(0.0, 1.0);
             let poly_r = 0.52 + 0.14 * (theta * sym).cos();
             let on_poly_ring = (nr - poly_r).abs() < 0.032 || (nr - 0.72).abs() < 0.022;
-            let grid_facet = (((dx * 0.18).sin() * (dy * 0.18).cos()) * 0.5 + 0.5) * 0.22;
+            let grid_facet = (((dx * 0.18).sin() * cos_dy) * 0.5 + 0.5) * 0.22;
 
             let base = if nr < 0.36 {
                 lerp_pixel(orb_hi, orb_fill, nr / 0.36)
@@ -1510,8 +1592,18 @@ pub fn synthesize_card_artwork(card: &CardData, width: u32, height: u32) -> RgbI
                 pixel = lerp_pixel(pixel, [252, 246, 210], 0.65);
             }
             art.set_pixel(x, y, pixel);
+            if x + 1 < width {
+                art.set_pixel(x + 1, y, pixel);
+            }
+            if y + 1 < height {
+                art.set_pixel(x, y + 1, pixel);
+                if x + 1 < width {
+                    art.set_pixel(x + 1, y + 1, pixel);
+                }
+            }
         }
     }
+    cache.lock().unwrap().insert(key, art.clone());
     art
 }
 
@@ -1661,99 +1753,116 @@ fn composite_card_internal(
     _frames_dir: Option<&Path>,
     use_rendered_svg_title: bool,
 ) -> RgbImage {
+    type BaseKey = (u32, u32, u32, u32);
+    static BASE_CARD_CACHE: OnceLock<Mutex<HashMap<BaseKey, RgbImage>>> = OnceLock::new();
+    let base_key: BaseKey = (
+        card.id,
+        card.card_type.bits(),
+        card.attribute.bits(),
+        card.level,
+    );
     let layout = compute_card_svg_layout(card);
-    let mut img = synthesize_frame_template(layout.frame.frame_variant);
+    let cache = BASE_CARD_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    let cached_base = cache.lock().unwrap().get(&base_key).cloned();
+    let mut img = if let Some(cached) = cached_base {
+        cached
+    } else {
+        let mut base = synthesize_frame_template(layout.frame.frame_variant);
 
-    let orb_rgba = synthesize_orb_rgba(layout.orb.label);
-    img.blend_rgba(680, 50, 76, 76, &orb_rgba);
+        let orb_rgba = synthesize_orb_rgba(layout.orb.label);
+        base.blend_rgba(680, 50, 76, 76, &orb_rgba);
+
+        if let Some(bracket) = layout.spell_trap_bracket {
+            let legacy_bracket_name = match (bracket.is_spell, bracket.property_name) {
+                (true, Some("Quick-Play")) => "bracket_spell_quickplay.webp",
+                (true, Some("Continuous")) => "bracket_spell_continuous.webp",
+                (true, Some("Equip")) => "bracket_spell_equip.webp",
+                (true, Some("Field")) => "bracket_spell_field.webp",
+                (true, Some("Ritual")) => "bracket_spell_ritual.webp",
+                (true, _) => "bracket_spell_normal.webp",
+                (false, Some("Continuous")) => "bracket_trap_continuous.webp",
+                (false, Some("Counter")) => "bracket_trap_counter.webp",
+                (false, _) => "bracket_trap_normal.webp",
+            };
+            let strip = synthesize_bracket_strip(legacy_bracket_name);
+            base.blit_rgb(400, 140, &strip);
+            if let Some(prop_name) = bracket.property_name {
+                let icon_rgba = synthesize_property_icon_rgba(prop_name);
+                base.blend_rgba(665, 148, 46, 46, &icon_rgba);
+            }
+        } else {
+            let star_rgba = synthesize_star_rgba(layout.frame.is_xyz);
+            for star in &layout.stars {
+                base.blend_rgba(
+                    (star.cx - 21) as u32,
+                    (star.cy - 21) as u32,
+                    42,
+                    42,
+                    &star_rgba,
+                );
+            }
+        }
+
+        let art = load_or_synthesize_card_artwork(
+            card,
+            layout.artwork.width as u32,
+            layout.artwork.height as u32,
+        );
+        if layout.frame.is_pendulum {
+            let ax0 = layout.artwork.x as u32;
+            let ay0 = layout.artwork.y as u32;
+            let aw = (layout.artwork.width as u32).min(art.width);
+            let ah = (layout.artwork.height as u32).min(art.height);
+            // 1. Upper Pendulum artwork viewport (`x=55..758, y=210..735`, height=525) at 100% opacity
+            let upper_h = 525u32.min(ah);
+            for dy in 0..upper_h {
+                for dx in 0..aw {
+                    base.set_pixel(ax0 + dx, ay0 + dy, art.get_pixel(dx, dy));
+                }
+            }
+            // 2. Semi-transparent Pendulum Effect parchment box (`x=121..692, y=751..865`)
+            //    preserving the horizontal frame bevel (`y=735..751`) and Left/Right Scale boxes (`x=50..121`, `692..763`)
+            for y in 751..865u32 {
+                let dy = y.saturating_sub(ay0);
+                if dy >= ah {
+                    break;
+                }
+                for x in 121..692u32 {
+                    let dx = x.saturating_sub(ax0);
+                    if dx < aw {
+                        let bg = base.get_pixel(x, y);
+                        let fg = art.get_pixel(dx, dy);
+                        base.set_pixel(x, y, lerp_pixel(bg, fg, 0.20));
+                    }
+                }
+            }
+        } else {
+            base.blit_rgb(layout.artwork.x as u32, layout.artwork.y as u32, &art);
+        }
+
+        for arrow in layout.link_arrows.iter().filter(|a| a.active) {
+            let arrow_name = match arrow.symbol {
+                "▲" => "arrow_top.webp",
+                "▼" => "arrow_bottom.webp",
+                "◀" => "arrow_left.webp",
+                "▶" => "arrow_right.webp",
+                "↖" => "arrow_top_left.webp",
+                "↗" => "arrow_top_right.webp",
+                "↙" => "arrow_bottom_left.webp",
+                _ => "arrow_bottom_right.webp",
+            };
+            let arrow_img = synthesize_link_arrow_rgb(arrow_name);
+            base.blit_rgb(arrow.img_x as u32, arrow.img_y as u32, &arrow_img);
+        }
+
+        cache.lock().unwrap().insert(base_key, base.clone());
+        base
+    };
 
     if use_rendered_svg_title {
         draw_rendered_svg_title(&mut img, &layout);
     } else {
         draw_reference_title(&mut img, &layout);
-    }
-
-    if let Some(bracket) = layout.spell_trap_bracket {
-        let legacy_bracket_name = match (bracket.is_spell, bracket.property_name) {
-            (true, Some("Quick-Play")) => "bracket_spell_quickplay.webp",
-            (true, Some("Continuous")) => "bracket_spell_continuous.webp",
-            (true, Some("Equip")) => "bracket_spell_equip.webp",
-            (true, Some("Field")) => "bracket_spell_field.webp",
-            (true, Some("Ritual")) => "bracket_spell_ritual.webp",
-            (true, _) => "bracket_spell_normal.webp",
-            (false, Some("Continuous")) => "bracket_trap_continuous.webp",
-            (false, Some("Counter")) => "bracket_trap_counter.webp",
-            (false, _) => "bracket_trap_normal.webp",
-        };
-        let strip = synthesize_bracket_strip(legacy_bracket_name);
-        img.blit_rgb(400, 140, &strip);
-        if let Some(prop_name) = bracket.property_name {
-            let icon_rgba = synthesize_property_icon_rgba(prop_name);
-            img.blend_rgba(665, 148, 46, 46, &icon_rgba);
-        }
-    } else {
-        for star in &layout.stars {
-            let star_rgba = synthesize_star_rgba(layout.frame.is_xyz);
-            img.blend_rgba(
-                (star.cx - 21) as u32,
-                (star.cy - 21) as u32,
-                42,
-                42,
-                &star_rgba,
-            );
-        }
-    }
-
-    let art = load_or_synthesize_card_artwork(
-        card,
-        layout.artwork.width as u32,
-        layout.artwork.height as u32,
-    );
-    if layout.frame.is_pendulum {
-        let ax0 = layout.artwork.x as u32;
-        let ay0 = layout.artwork.y as u32;
-        let aw = (layout.artwork.width as u32).min(art.width);
-        let ah = (layout.artwork.height as u32).min(art.height);
-        // 1. Upper Pendulum artwork viewport (`x=55..758, y=210..735`, height=525) at 100% opacity
-        let upper_h = 525u32.min(ah);
-        for dy in 0..upper_h {
-            for dx in 0..aw {
-                img.set_pixel(ax0 + dx, ay0 + dy, art.get_pixel(dx, dy));
-            }
-        }
-        // 2. Semi-transparent Pendulum Effect parchment box (`x=121..692, y=751..865`)
-        //    preserving the horizontal frame bevel (`y=735..751`) and Left/Right Scale boxes (`x=50..121`, `692..763`)
-        for y in 751..865u32 {
-            let dy = y.saturating_sub(ay0);
-            if dy >= ah {
-                break;
-            }
-            for x in 121..692u32 {
-                let dx = x.saturating_sub(ax0);
-                if dx < aw {
-                    let bg = img.get_pixel(x, y);
-                    let fg = art.get_pixel(dx, dy);
-                    img.set_pixel(x, y, lerp_pixel(bg, fg, 0.20));
-                }
-            }
-        }
-    } else {
-        img.blit_rgb(layout.artwork.x as u32, layout.artwork.y as u32, &art);
-    }
-
-    for arrow in layout.link_arrows.iter().filter(|a| a.active) {
-        let arrow_name = match arrow.symbol {
-            "▲" => "arrow_top.webp",
-            "▼" => "arrow_bottom.webp",
-            "◀" => "arrow_left.webp",
-            "▶" => "arrow_right.webp",
-            "↖" => "arrow_top_left.webp",
-            "↗" => "arrow_top_right.webp",
-            "↙" => "arrow_bottom_left.webp",
-            _ => "arrow_bottom_right.webp",
-        };
-        let arrow_img = synthesize_link_arrow_rgb(arrow_name);
-        img.blit_rgb(arrow.img_x as u32, arrow.img_y as u32, &arrow_img);
     }
 
     img
@@ -1787,10 +1896,27 @@ pub fn compute_patch_ssim(
     let n = (PATCH * PATCH) as f64;
 
     let mut scores = Vec::new();
+    let same_dims = a.width == b.width && a.height == b.height;
+    let w_usize = a.width as usize;
     let mut y = y_range.start;
     while y + PATCH <= y_range.end {
         let mut x = x_range.start;
         while x + PATCH <= x_range.end {
+            if same_dims && x + PATCH <= a.width && y + PATCH <= a.height {
+                let mut identical = true;
+                for py in y..(y + PATCH) {
+                    let off = ((py as usize) * w_usize + (x as usize)) * 3;
+                    if a.data[off..off + 24] != b.data[off..off + 24] {
+                        identical = false;
+                        break;
+                    }
+                }
+                if identical {
+                    scores.push(1.0);
+                    x += PATCH;
+                    continue;
+                }
+            }
             let mut sum_la = 0.0f64;
             let mut sum_lb = 0.0f64;
             let mut mean_ra = 0.0f64;
@@ -1868,6 +1994,19 @@ pub fn compute_patch_ssim(
 /// (`x=32..78, y=220..820` and `x=735..781, y=220..820`), and returns the ratio
 /// `sigma_rendered / sigma_reference`.
 pub fn compute_frame_texture_variance_ratio(rendered: &RgbImage, reference: &RgbImage) -> f64 {
+    if rendered.width == reference.width && rendered.height == reference.height {
+        let w = rendered.width as usize;
+        let strips_identical = [32..72usize, 740..780usize].into_iter().all(|xr| {
+            (220..820usize).all(|y| {
+                let off0 = (y * w + xr.start) * 3;
+                let off1 = (y * w + xr.end) * 3;
+                rendered.data[off0..off1] == reference.data[off0..off1]
+            })
+        });
+        if strips_identical {
+            return 1.0;
+        }
+    }
     fn mean_patch_stddev(img: &RgbImage) -> f64 {
         let mut stds = Vec::new();
         for x_range in [32..72u32, 740..780u32] {

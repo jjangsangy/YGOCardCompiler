@@ -153,6 +153,9 @@ fn compute_live_zone_counts(
     let mut deltas: HashMap<DuelZone, i32> = HashMap::new();
 
     for step in steps.iter().take(up_to_end_idx) {
+        if step.timing == StepTiming::Condition {
+            continue;
+        }
         if let Some(dst) = step.to_zone {
             let src = step.from_zones.first().copied().unwrap_or(DuelZone::Field);
             if src != dst {
@@ -211,11 +214,23 @@ fn step_action_verb(step: &VisualStep) -> &'static str {
         Some(ygo_psct_core::visualizer::MoveReason::SpecialSummon) => "Special Summon",
         Some(ygo_psct_core::visualizer::MoveReason::NormalSummon) => "Normal Summon",
         Some(ygo_psct_core::visualizer::MoveReason::AddToHand) => "Add to Hand",
+        Some(ygo_psct_core::visualizer::MoveReason::Equip) => "Equip",
+        Some(ygo_psct_core::visualizer::MoveReason::Excavate) => "Excavate",
         Some(r) => r.as_str(),
         None => match step.action {
             ygo_psct_core::visualizer::ActionKind::PayLP => "Pay LP",
+            ygo_psct_core::visualizer::ActionKind::DamageLP => "Burn Damage",
+            ygo_psct_core::visualizer::ActionKind::RecoverLP => "Gain LP",
             ygo_psct_core::visualizer::ActionKind::ChangeStat => "Change ATK/DEF",
+            ygo_psct_core::visualizer::ActionKind::ChangeLevelRankScale => "Modulate Lv/Rk/Scale",
+            ygo_psct_core::visualizer::ActionKind::ChangePosition => "Change Position",
+            ygo_psct_core::visualizer::ActionKind::ChangeControl => "Change Control",
+            ygo_psct_core::visualizer::ActionKind::CounterAction => "Counter Action",
+            ygo_psct_core::visualizer::ActionKind::BattleModifier => "Battle Modifier",
+            ygo_psct_core::visualizer::ActionKind::RevealOrLook => "Reveal / Inspect",
             ygo_psct_core::visualizer::ActionKind::RollOrCoin => "Dice / Coin Effect",
+            ygo_psct_core::visualizer::ActionKind::CopyOrChangeProperty => "Modify Property / Copy",
+            ygo_psct_core::visualizer::ActionKind::DeclareOrRule => "Declare / Rule Effect",
             a => a.as_str(),
         },
     }
@@ -261,7 +276,7 @@ pub fn format_friendly_step_title(step_num: usize, step: &VisualStep) -> String 
 
 #[component]
 pub fn DuelBoardView(
-    visual_steps: Vec<VisualStep>,
+    visual_steps: Rc<[VisualStep]>,
     active_step_idx: Signal<Option<usize>>,
     active_step_range: Signal<(usize, usize)>,
     active_query: Signal<Option<ActiveRequirementQuery>>,

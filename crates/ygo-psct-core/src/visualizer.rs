@@ -1,13 +1,17 @@
 use crate::db::CardIndex;
 use crate::lexer::{
-    tokenize_psct, ActionVerbToken, HeadCategory, SpannedToken, SubTypeToken, Token,
+    has_self_ref, is_active_tribute_verb_at, slice_tokens_in_span, tokenize_psct,
+    verb_targets_self, ActionVerbToken, ClauseTokenView, HeadCategory, SpannedToken, SubTypeToken,
+    Token,
 };
+use crate::parser::resolve_negate_scope;
 use crate::query::CardQuery;
-use crate::types::{Block, CardDocument, ConjunctionKind, ParsedSentence};
+use crate::types::{
+    AffectedItemClass, Block, CardDocument, ClausePolarity, ConjunctionKind, NegateScope,
+    ParsedSentence, SummonMechanic, TargetController,
+};
 use serde::{Deserialize, Serialize};
-use winnow::combinator::alt;
-use winnow::prelude::*;
-use winnow::token::any;
+use std::borrow::Cow;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum StepTiming {
@@ -25,6 +29,16 @@ pub enum ActionKind {
     ChangeStat,
     PayLP,
     RollOrCoin,
+    DamageLP,
+    RecoverLP,
+    ChangeLevelRankScale,
+    ChangePosition,
+    ChangeControl,
+    CounterAction,
+    BattleModifier,
+    RevealOrLook,
+    CopyOrChangeProperty,
+    DeclareOrRule,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -42,12 +56,83 @@ pub enum MoveReason {
     Set,
     Attach,
     Detach,
+    Equip,
+    Excavate,
+}
+
+/// Fine-grained sub-mechanic discriminator on `VisualStep` so `gist.rs` and `duel_board.rs`
+/// can generate exact, untruncated recipe summaries without re-lexing raw text.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum SubActionDetail {
+    #[default]
+    None,
+    // Stat details
+    StatGain,
+    StatLose,
+    StatSetZero,
+    StatBecome,
+    StatDouble,
+    StatHalve,
+    StatSwitch,
+    // Position details
+    FlipFaceDown,
+    FlipFaceUp,
+    ToAttackPosition,
+    ToDefensePosition,
+    SwitchBattlePosition,
+    // Control details
+    TakeControl,
+    SwitchControl,
+    GiveControl,
+    // Counter details
+    PlaceCounter,
+    RemoveCounter,
+    DistributeCounters,
+    // Battle details
+    DirectAttack,
+    MultiAttack,
+    PiercingDamage,
+    PreventDamage,
+    RedirectOrForceAttack,
+    EndBattlePhase,
+    DoubleBattleDamage,
+    DefensePositionAttack,
+    DefensePositionAttackApplyDef,
+    // Property / Copy details
+    CopyEffect,
+    BecomeName,
+    TreatAsTuner,
+    ChangeAttributeOrRace,
+    MaterialExtension,
+    // Rule / Info details
+    RevealHandOrDeck,
+    LookAtDeckOrHand,
+    DeclareCardOrType,
+    MoveMonsterZone,
+    SkipPhaseOrTurn,
+    WinDuel,
+    // Gamble details
+    CoinToss,
+    DiceRoll,
+    // Zone placement details
+    PlaceOnTopOrBottomOfDeck,
+    PlaceInSpellTrapZone,
+    PlaceInPendulumZone,
+    PlaceInFieldZone,
+    ShuffleIntoDeck,
+    ReturnBanishedToGy,
+    ReturnToField,
+    AddToExtraDeckFaceUp,
+    TemporaryBanishUntilEndPhase,
+    ByBanishingMaterials,
+    ByShufflingMaterials,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum CountSpec {
     Exact(u8),
     UpTo(u8),
+    Variable,
     All,
 }
 
@@ -149,6 +234,16 @@ impl ActionKind {
             ActionKind::ChangeStat => "Change ATK/DEF",
             ActionKind::PayLP => "Pay LP",
             ActionKind::RollOrCoin => "Dice / Coin Effect",
+            ActionKind::DamageLP => "Burn Damage",
+            ActionKind::RecoverLP => "Gain LP",
+            ActionKind::ChangeLevelRankScale => "Modulate Level/Rank/Scale",
+            ActionKind::ChangePosition => "Change Position",
+            ActionKind::ChangeControl => "Change Control",
+            ActionKind::CounterAction => "Counter Effect",
+            ActionKind::BattleModifier => "Battle Modifier",
+            ActionKind::RevealOrLook => "Reveal / Inspect",
+            ActionKind::CopyOrChangeProperty => "Modify Property / Copy",
+            ActionKind::DeclareOrRule => "Declare / Rule Effect",
         }
     }
 }
@@ -169,6 +264,8 @@ impl MoveReason {
             MoveReason::Set => "Set",
             MoveReason::Attach => "Attach",
             MoveReason::Detach => "Detach",
+            MoveReason::Equip => "Equip",
+            MoveReason::Excavate => "Excavate",
         }
     }
 }
@@ -178,6 +275,7 @@ impl CountSpec {
         match self {
             CountSpec::Exact(n) => n.to_string(),
             CountSpec::UpTo(n) => format!("Up to {n}"),
+            CountSpec::Variable => "Up to N".to_string(),
             CountSpec::All => "All".to_string(),
         }
     }
@@ -185,6 +283,7 @@ impl CountSpec {
     pub const fn numeric_delta(self) -> i32 {
         match self {
             CountSpec::Exact(n) | CountSpec::UpTo(n) => n as i32,
+            CountSpec::Variable => 1,
             CountSpec::All => 2,
         }
     }
@@ -276,31 +375,190 @@ pub struct VisualStep {
     pub count: CountSpec,
     pub from_zones: Vec<DuelZone>,
     pub to_zone: Option<DuelZone>,
+    #[serde(default)]
+    pub summon_mechanic: SummonMechanic,
+    #[serde(default)]
+    pub targets_self: bool,
+    #[serde(default)]
+    pub uses_self_as_material: bool,
+    #[serde(default)]
+    pub uses_opponent_field_as_material: bool,
+    #[serde(default)]
+    pub is_face_down: bool,
+    #[serde(default)]
+    pub is_board_wipe: bool,
+    #[serde(default)]
+    pub affected_controller: TargetController,
+    #[serde(default)]
+    pub item_class: AffectedItemClass,
+    #[serde(default)]
+    pub negate_scope: NegateScope,
+    #[serde(default)]
+    pub negates_summon: bool,
+    #[serde(default)]
+    pub negates_activation: bool,
+    #[serde(default)]
+    pub is_self_summon_drawback: bool,
+    #[serde(default)]
+    pub is_removal: bool,
+    #[serde(default)]
+    pub is_disjunctive: bool,
+    #[serde(default)]
+    pub is_plural_anaphora: bool,
+    #[serde(default)]
+    pub sub_detail: SubActionDetail,
 }
 
 /// Populates `visual_steps` across all blocks and sentences in `doc`.
-pub fn populate_visual_steps(doc: &mut CardDocument, _index: Option<&CardIndex>) {
-    let raw_text = doc.raw_text.clone();
-    for block in doc
-        .pendulum_blocks
-        .iter_mut()
-        .chain(doc.monster_blocks.iter_mut())
-    {
+pub fn populate_visual_steps(doc: &mut CardDocument, index: Option<&CardIndex>) {
+    let raw_text = &doc.raw_text;
+    let all_tokens = tokenize_psct(raw_text);
+    populate_visual_steps_with_tokens(
+        raw_text,
+        &mut doc.pendulum_blocks,
+        &mut doc.monster_blocks,
+        &all_tokens,
+        index,
+    );
+}
+
+pub(crate) fn populate_visual_steps_with_tokens(
+    raw_text: &str,
+    pendulum_blocks: &mut [Block],
+    monster_blocks: &mut [Block],
+    all_tokens: &[SpannedToken<'_>],
+    _index: Option<&CardIndex>,
+) {
+    for block in pendulum_blocks.iter_mut().chain(monster_blocks.iter_mut()) {
         match block {
             Block::InherentSummon {
-                span, visual_steps, ..
+                span,
+                visual_steps,
+                summons_from_gy_or_banished,
+                ..
             } => {
-                let text = span.slice(&raw_text);
-                *visual_steps = extract_steps_from_clause(text, StepTiming::Resolution, None, None);
+                *visual_steps = extract_inherent_summon_steps(
+                    raw_text,
+                    *span,
+                    all_tokens,
+                    *summons_from_gy_or_banished,
+                );
+            }
+            Block::SummonCondition {
+                span,
+                has_inherent_summon_proc,
+                summons_from_gy_or_banished,
+                visual_steps,
+                ..
+            } => {
+                if *has_inherent_summon_proc {
+                    *visual_steps = extract_inherent_summon_steps(
+                        raw_text,
+                        *span,
+                        all_tokens,
+                        *summons_from_gy_or_banished,
+                    );
+                }
             }
             Block::NumberedEffect {
-                sentences, bullets, ..
+                sentences,
+                bullets,
+                trailing_sentences,
+                ..
             } => {
-                for sent in sentences {
-                    populate_sentence_visual_steps(&raw_text, sent);
+                let is_umbrella_negator = sentences
+                    .iter()
+                    .any(|s| s.condition.as_ref().is_some_and(|c| c.is_umbrella_negation));
+
+                for sent in sentences.iter_mut() {
+                    populate_sentence_visual_steps(raw_text, all_tokens, sent);
                 }
-                for bullet in bullets {
-                    populate_sentence_visual_steps(&raw_text, &mut bullet.sentence);
+                if !is_umbrella_negator {
+                    for bullet in bullets.iter_mut() {
+                        for sent in bullet.all_sentences_mut() {
+                            populate_sentence_visual_steps(raw_text, all_tokens, sent);
+                        }
+                    }
+                }
+                for sent in trailing_sentences.iter_mut() {
+                    populate_sentence_visual_steps(raw_text, all_tokens, sent);
+                }
+
+                let effect_summons_monster =
+                    sentences.iter().chain(trailing_sentences.iter()).any(|s| {
+                        s.resolution.sub_clauses.iter().any(|sub| {
+                            sub.visual_steps
+                                .iter()
+                                .any(|st| st.move_reason == Some(MoveReason::SpecialSummon))
+                        })
+                    });
+
+                let parent_cond = sentences.iter().find_map(|s| s.condition.clone());
+                let mut inherited_ctx = InheritedSentenceContext::default();
+
+                for sent in sentences.iter_mut() {
+                    enrich_sentence_steps_with_context(
+                        raw_text,
+                        all_tokens,
+                        sent,
+                        None,
+                        effect_summons_monster,
+                        &mut inherited_ctx,
+                    );
+                }
+
+                if !is_umbrella_negator {
+                    for bullet in bullets.iter_mut() {
+                        let bullet_summons = bullet.all_sentences().any(|s| {
+                            s.resolution.sub_clauses.iter().any(|sub| {
+                                sub.visual_steps
+                                    .iter()
+                                    .any(|st| st.move_reason == Some(MoveReason::SpecialSummon))
+                            })
+                        });
+                        let mut bullet_ctx = inherited_ctx.clone();
+                        for sent in bullet.all_sentences_mut() {
+                            enrich_sentence_steps_with_context(
+                                raw_text,
+                                all_tokens,
+                                sent,
+                                parent_cond.as_ref(),
+                                effect_summons_monster || bullet_summons,
+                                &mut bullet_ctx,
+                            );
+                        }
+                    }
+                }
+
+                for sent in trailing_sentences.iter_mut() {
+                    enrich_sentence_steps_with_context(
+                        raw_text,
+                        all_tokens,
+                        sent,
+                        parent_cond.as_ref(),
+                        effect_summons_monster,
+                        &mut inherited_ctx,
+                    );
+                }
+
+                let applies_def_in_damage_calc =
+                    sentences.iter().chain(trailing_sentences.iter()).any(|s| {
+                        let stoks = slice_tokens_in_span(all_tokens, s.span);
+                        let sview = ClauseTokenView::from_tokens(stoks);
+                        sview.has_word("apply")
+                            && sview.has_seq(&["damage", "calculation"])
+                            && stoks.iter().any(|t| matches!(t.tok, Token::StatKw(_)))
+                    });
+                if applies_def_in_damage_calc {
+                    for sent in sentences.iter_mut().chain(trailing_sentences.iter_mut()) {
+                        for sub in &mut sent.resolution.sub_clauses {
+                            for st in &mut sub.visual_steps {
+                                if st.sub_detail == SubActionDetail::DefensePositionAttack {
+                                    st.sub_detail = SubActionDetail::DefensePositionAttackApplyDef;
+                                }
+                            }
+                        }
+                    }
                 }
             }
             _ => {}
@@ -308,67 +566,1226 @@ pub fn populate_visual_steps(doc: &mut CardDocument, _index: Option<&CardIndex>)
     }
 }
 
-fn populate_sentence_visual_steps(raw_text: &str, sent: &mut ParsedSentence) {
-    if let Some(cond) = &mut sent.condition {
-        let text = cond.span.slice(raw_text);
-        cond.visual_steps = extract_steps_from_clause(text, StepTiming::Condition, None, None);
+fn extract_inherent_summon_steps(
+    raw_text: &str,
+    span: crate::types::Span,
+    all_tokens: &[SpannedToken<'_>],
+    summons_from_gy_or_banished: bool,
+) -> Vec<VisualStep> {
+    let full_tokens = slice_tokens_in_span(all_tokens, span);
+    let mut steps = extract_steps_from_clause_with_tokens(
+        raw_text,
+        full_tokens,
+        StepTiming::Resolution,
+        None,
+        None,
+    );
+    let mut paren_from_zones = Vec::new();
+    let mut in_paren_from = false;
+    for t in full_tokens {
+        if t.in_paren {
+            if t.is_word("from") {
+                in_paren_from = true;
+            } else if in_paren_from {
+                if let Token::Zone(z) = t.tok {
+                    if !paren_from_zones.contains(&z) {
+                        paren_from_zones.push(z);
+                    }
+                }
+            }
+        } else {
+            in_paren_from = false;
+        }
+    }
+    if summons_from_gy_or_banished
+        && !paren_from_zones.contains(&DuelZone::GY)
+        && !paren_from_zones.contains(&DuelZone::Banished)
+    {
+        paren_from_zones.push(DuelZone::GY);
     }
 
-    if let Some(cost) = &mut sent.cost_or_target {
-        let text = cost.span.slice(raw_text);
-        let tokens = tokenize_psct(text);
-        // Check if `, then target ...` splits a Cost action from a Target declaration
-        let then_target_idx = tokens.windows(2).position(|w| {
-            !w[0].in_paren
-                && w[0].tok == Token::Conjunction(ConjunctionKind::Then)
-                && w[1].slice.eq_ignore_ascii_case("target")
-        });
+    let has_summon_step = steps.iter().any(|s| {
+        matches!(
+            s.move_reason,
+            Some(MoveReason::SpecialSummon | MoveReason::NormalSummon)
+        )
+    });
 
-        match then_target_idx {
-            Some(idx) => {
-                let split_tok = &tokens[idx];
-                let cost_part = &text[..split_tok.span.start];
-                let target_part = &text[split_tok.span.end..];
-                let mut steps = extract_steps_from_clause(cost_part, StepTiming::Cost, None, None);
-                steps.extend(extract_steps_from_clause(
-                    target_part,
-                    StepTiming::Target,
-                    Some(ConjunctionKind::Then),
-                    None,
-                ));
-                cost.visual_steps = steps;
+    if has_summon_step {
+        for s in &mut steps {
+            if matches!(
+                s.move_reason,
+                Some(MoveReason::SpecialSummon | MoveReason::NormalSummon)
+            ) {
+                s.targets_self = true;
+                if !paren_from_zones.is_empty() {
+                    s.from_zones = paren_from_zones.clone();
+                } else if summons_from_gy_or_banished
+                    && !s.from_zones.contains(&DuelZone::GY)
+                    && !s.from_zones.contains(&DuelZone::Banished)
+                {
+                    s.from_zones.push(DuelZone::GY);
+                }
             }
-            None => {
-                let starts_with_target = match tokens.as_slice() {
-                    [first, ..] if first.slice.eq_ignore_ascii_case("target") => true,
-                    [first, second, third, ..]
-                        if first.slice.eq_ignore_ascii_case("you")
-                            && second.slice.eq_ignore_ascii_case("can")
-                            && third.slice.eq_ignore_ascii_case("target") =>
-                    {
-                        true
+        }
+    } else {
+        let from_zones = if !paren_from_zones.is_empty() {
+            paren_from_zones
+        } else if summons_from_gy_or_banished {
+            vec![DuelZone::GY]
+        } else {
+            vec![DuelZone::Hand]
+        };
+        steps.push(VisualStep {
+            timing: StepTiming::Resolution,
+            conjunction: None,
+            action: ActionKind::Move,
+            move_reason: Some(MoveReason::SpecialSummon),
+            subject_label: "this card".to_string(),
+            query: None,
+            count: CountSpec::Exact(1),
+            from_zones,
+            to_zone: Some(DuelZone::MonsterZone),
+            summon_mechanic: SummonMechanic::Standard,
+            targets_self: true,
+            uses_self_as_material: false,
+            uses_opponent_field_as_material: false,
+            is_face_down: false,
+            is_board_wipe: false,
+            affected_controller: TargetController::SelfControl,
+            item_class: AffectedItemClass::Monster,
+            negate_scope: NegateScope::None,
+            negates_summon: false,
+            negates_activation: false,
+            is_self_summon_drawback: false,
+            is_removal: false,
+            is_disjunctive: false,
+            is_plural_anaphora: false,
+            sub_detail: SubActionDetail::None,
+        });
+    }
+    steps
+}
+
+#[derive(Debug, Default, Clone)]
+struct InheritedSentenceContext {
+    targets: bool,
+    target_gy_or_banished: bool,
+    is_gy_self: bool,
+    target_zones: Vec<DuelZone>,
+    target_item_class: AffectedItemClass,
+    target_controller: TargetController,
+    anaphoric_source_zones: Vec<DuelZone>,
+}
+
+fn enrich_sentence_steps_with_context(
+    _raw_text: &str,
+    all_tokens: &[SpannedToken<'_>],
+    sent: &mut ParsedSentence,
+    parent_cond: Option<&crate::types::ConditionClause>,
+    effect_summons_monster: bool,
+    inherited: &mut InheritedSentenceContext,
+) {
+    let mut sent_targets = inherited.targets;
+    let mut target_gy_or_banished = inherited.target_gy_or_banished;
+    let effective_cond = sent.condition.as_ref().or(parent_cond);
+    let is_gy_self = inherited.is_gy_self
+        || effective_cond.is_some_and(|c| c.is_gy_or_banished_self)
+        || sent
+            .cost_or_target
+            .as_ref()
+            .is_some_and(|c| c.banishes_self_from_gy);
+
+    let cost_tokens_slice = sent
+        .cost_or_target
+        .as_ref()
+        .map(|c| slice_tokens_in_span(all_tokens, c.span))
+        .unwrap_or(&[]);
+    let cost_view = ClauseTokenView::from_tokens(cost_tokens_slice);
+
+    let mut cost_target_zones: Vec<DuelZone> = inherited.target_zones.clone();
+    let mut cost_target_item_class: AffectedItemClass = inherited.target_item_class;
+    let mut cost_target_controller: TargetController = inherited.target_controller;
+    let mut cost_target_count: Option<CountSpec> = None;
+    let mut cost_has_plural_target_noun = false;
+
+    if let Some(cost) = &mut sent.cost_or_target {
+        if cost.targets {
+            sent_targets = true;
+            cost_target_zones.clear();
+            cost_target_zones.extend_from_slice(&cost.target_zones);
+            if cost.target_item_class != AffectedItemClass::Unspecified {
+                cost_target_item_class = cost.target_item_class;
+            }
+            if cost.target_controller != TargetController::Any {
+                cost_target_controller = cost.target_controller;
+            }
+            if let Some(t_step) = cost
+                .visual_steps
+                .iter()
+                .find(|s| s.action == ActionKind::Target)
+            {
+                cost_target_count = Some(t_step.count);
+                if cost_target_zones.is_empty() {
+                    cost_target_zones.extend_from_slice(&t_step.from_zones);
+                }
+            }
+            cost_has_plural_target_noun = cost_tokens_slice.iter().any(|t| {
+                !t.in_paren && matches!(t.tok, Token::HeadCategory(_)) && t.is_plural_head()
+            });
+            if cost_target_zones
+                .iter()
+                .any(|z| matches!(z, DuelZone::GY | DuelZone::Banished))
+            {
+                target_gy_or_banished = true;
+            }
+        }
+
+        for step in &mut cost.visual_steps {
+            if step.timing == StepTiming::Cost {
+                match step.move_reason {
+                    Some(MoveReason::Send) => {
+                        if cost_view.has_zone(DuelZone::ExtraDeck)
+                            && !step.from_zones.contains(&DuelZone::ExtraDeck)
+                        {
+                            step.from_zones.insert(0, DuelZone::ExtraDeck);
+                        } else if cost_view.has_zone(DuelZone::Deck)
+                            && cost_view.has_zone(DuelZone::GY)
+                            && !step.from_zones.contains(&DuelZone::Deck)
+                        {
+                            step.from_zones.insert(0, DuelZone::Deck);
+                        }
                     }
-                    _ => false,
-                };
-                let timing = match starts_with_target {
-                    true => StepTiming::Target,
-                    false => StepTiming::Cost,
-                };
-                cost.visual_steps = extract_steps_from_clause(text, timing, None, None);
+                    Some(MoveReason::Tribute)
+                        if cost_view.has_any_seq(&[
+                            &["opponent", "controls"],
+                            &["they", "control"],
+                            &["either", "field"],
+                            &["on", "the", "field"],
+                        ]) =>
+                    {
+                        step.affected_controller = TargetController::OpponentControl;
+                        step.is_removal = true;
+                    }
+                    _ => {}
+                }
             }
         }
     }
 
+    let res_mentions_main_deck = sent.resolution.mentions_main_deck;
+    let sent_negates = sent.resolution.sub_clauses.iter().any(|sc| {
+        sc.visual_steps
+            .iter()
+            .any(|st| st.action == ActionKind::Negate)
+            || sc.passive_negate_scope != NegateScope::None
+    });
+
+    let sent_tokens = slice_tokens_in_span(all_tokens, sent.span);
+    let sent_view = ClauseTokenView::from_tokens(sent_tokens);
+    let effect_summons_monster = effect_summons_monster
+        || sent_view.starts_with_seq(&["if", "summoned", "this", "way"])
+        || sent_view.has_any_seq(&[
+            &["take", "control", "of"],
+            &["takes", "control", "of"],
+            &["gain", "control", "of"],
+            &["gains", "control", "of"],
+        ]);
+
+    let mut anaphoric_source_zones = inherited.anaphoric_source_zones.clone();
+
     for sub in &mut sent.resolution.sub_clauses {
-        let body_span = match &sub.leading_conjunction {
-            Some(conj) => crate::types::Span::new(conj.span.end, sub.span.end),
-            None => sub.span,
+        let sub_tokens = slice_tokens_in_span(all_tokens, sub.body_span());
+        let sub_view = ClauseTokenView::from_tokens(sub_tokens);
+        let action_tokens = skip_leading_condition_clause(sub_tokens);
+        let action_view = ClauseTokenView::from_tokens(action_tokens);
+
+        let targets_opponent = sent
+            .cost_or_target
+            .as_ref()
+            .is_some_and(|c| c.targets && c.target_controller == TargetController::OpponentControl);
+        if sub.polarity == ClausePolarity::SelfSummonDrawback {
+            if effect_summons_monster && !targets_opponent {
+                sub.passive_negate_scope = NegateScope::None;
+            } else {
+                sub.polarity = ClausePolarity::ActiveAction;
+            }
+        }
+
+        let sub_establishes_pool = !sent_targets
+            || sub_view.has_any_word(&["reveal", "revealed", "look", "excavate", "excavated"])
+            || sub.visual_steps.iter().any(|s| {
+                s.action == ActionKind::RevealOrLook || s.move_reason == Some(MoveReason::Excavate)
+            });
+
+        if sub_establishes_pool {
+            if sub_view.has_seq(&["from", "your", "hand"]) {
+                anaphoric_source_zones = vec![DuelZone::Hand];
+            } else if sub_view.has_seq(&["from", "your", "extra", "deck"]) {
+                anaphoric_source_zones = vec![DuelZone::ExtraDeck];
+            } else if sub_view.has_seq(&["from", "your", "deck"])
+                || sub_view.has_seq(&["of", "your", "deck"])
+                || sub.visual_steps.iter().any(|s| {
+                    s.move_reason == Some(MoveReason::Excavate)
+                        || (s.action == ActionKind::RevealOrLook
+                            && s.from_zones.contains(&DuelZone::Deck))
+                })
+            {
+                anaphoric_source_zones = vec![DuelZone::Deck];
+            } else if sub_view.has_seq(&["from", "your", "gy"])
+                || sub_view.has_seq(&["from", "your", "graveyard"])
+            {
+                anaphoric_source_zones = vec![DuelZone::GY];
+            }
+        }
+
+        let has_opp_board_target_in_cleanup = sub_view.has_any_seq(&[
+            &["opponent", "controls"],
+            &["opponent's", "field"],
+            &["opponent's", "monster"],
+            &["opponent's", "monsters"],
+            &["opponent's", "card"],
+            &["opponent's", "cards"],
+            &["all", "monsters"],
+            &["all", "cards"],
+        ]);
+        let has_end_or_battle_phase_timing = sub_view.has_any_seq(&[
+            &["end", "phase"],
+            &["end", "of", "the", "battle", "phase"],
+            &["end", "of", "this", "turn"],
+        ]);
+        let has_anaphoric_cleanup_verb = sub_view.has_any_seq(&[
+            &["destroy", "it"],
+            &["destroy", "them"],
+            &["destroy", "that", "monster"],
+            &["destroy", "those", "monsters"],
+            &["banish", "it"],
+            &["banish", "them"],
+            &["banish", "that", "monster"],
+            &["banish", "those", "monsters"],
+            &["send", "it", "to", "the", "gy"],
+            &["send", "them", "to", "the", "gy"],
+            &["send", "that", "monster", "to", "the", "gy"],
+            &["return", "it", "to", "the"],
+            &["return", "them", "to", "the"],
+            &["return", "that", "monster", "to", "the"],
+            &["shuffle", "it", "into", "the"],
+            &["shuffle", "them", "into", "the"],
+        ]);
+        let is_self_summon_cleanup = (effect_summons_monster
+            && !has_opp_board_target_in_cleanup
+            && (sub_view.has_any_seq(&[
+                &["when", "it", "leaves", "the", "field"],
+                &["when", "they", "leave", "the", "field"],
+                &["when", "this", "card", "leaves", "the", "field"],
+                &["by", "this", "effect"],
+                &["but", "banish", "it"],
+                &["but", "banish", "them"],
+                &["but", "destroy", "it"],
+                &["but", "destroy", "them"],
+                &["they", "are", "destroyed"],
+                &["it", "is", "destroyed"],
+                &["they", "are", "banished"],
+                &["it", "is", "banished"],
+                &["it", "is", "returned"],
+                &["they", "are", "returned"],
+                &["it", "returns", "to", "the"],
+                &["they", "return", "to", "the"],
+                &["it", "is", "sent", "to", "the", "gy"],
+                &["they", "are", "sent", "to", "the", "gy"],
+                &["that", "special", "summoned", "monster"],
+                &[
+                    "summoned", "monster", "to", "the", "gy", "during", "the", "end", "phase",
+                ],
+            ]) || (has_end_or_battle_phase_timing && has_anaphoric_cleanup_verb)))
+            || sub_view.starts_with_seq(&[
+                "when", "this", "card", "leaves", "the", "field", ",", "destroy",
+            ])
+            || sub_view.starts_with_seq(&[
+                "when", "this", "card", "leaves", "the", "field", ",", "banish",
+            ])
+            || sub_view.starts_with_seq(&[
+                "when", "that", "monster", "leaves", "the", "field", ",", "destroy", "this", "card",
+            ])
+            || sub_view.starts_with_seq(&[
+                "when",
+                "that",
+                "monster",
+                "is",
+                "destroyed",
+                ",",
+                "destroy",
+                "this",
+                "card",
+            ])
+            || sub_view.starts_with_seq(&[
+                "when",
+                "the",
+                "equipped",
+                "monster",
+                "is",
+                "destroyed",
+                ",",
+                "destroy",
+                "this",
+                "card",
+            ])
+            || sub_view.starts_with_seq(&[
+                "when", "the", "equipped", "monster", "leaves", "the", "field", ",", "destroy",
+                "this", "card",
+            ]);
+
+        let is_pure_self_disposition = (sub_view.has_any_seq(&[
+            &["destroy", "this", "card"],
+            &["banish", "this", "card"],
+            &["return", "this", "card"],
+            &["send", "this", "card"],
+            &["shuffle", "this", "card"],
+            &["destroy", "this", "monster"],
+            &["banish", "this", "monster"],
+            &["send", "this", "monster"],
+            &["return", "this", "monster"],
+            &["shuffle", "the", "rest"],
+        ]) || (sub_view.has_self_ref()
+            && !sent_targets
+            && sub_view.has_any_seq(&[
+                &["banish", "it"],
+                &["destroy", "it"],
+                &["send", "it"],
+                &["return", "it"],
+                &["shuffle", "it"],
+            ])))
+            && !sub_view.has_any_word(&["opponent", "opponent's", "all"])
+            && !sub_view.has_any_seq(&[
+                &["and", "1"],
+                &["both", "this"],
+                &["also", "any"],
+                &["and", "any"],
+            ]);
+
+        let is_anaphoric = sub_view.has_any_word(&["it", "them", "both", "revealed", "excavated"])
+            || sub_view.has_any_seq(&[
+                &["that", "target"],
+                &["that", "targeted"],
+                &["that", "monster"],
+                &["that", "card"],
+                &["those", "targets"],
+                &["those", "targeted"],
+                &["those", "monsters"],
+                &["those", "cards"],
+                &["the", "targeted"],
+                &["the", "rest"],
+                &["the", "remaining"],
+                &["the", "other"],
+                &["excavated", "card"],
+                &["excavated", "cards"],
+                &["revealed", "card"],
+                &["revealed", "cards"],
+            ]);
+        let is_plural_anaphoric = sub_view.has_any_word(&["them", "both"])
+            || sub_view.has_any_seq(&[
+                &["those", "targets"],
+                &["those", "targeted"],
+                &["those", "monsters"],
+                &["those", "cards"],
+            ]);
+
+        let affects_opponent_or_generic_field = (sub_view
+            .has_any_word(&["opponent", "opponent's"])
+            && !sub_view.has_seq(&["from", "your", "hand"]))
+            || (sub_view.has_seq(&["on", "the", "field"])
+                && !sub_view.has_seq(&["this", "card's", "on", "the", "field"]))
+            || sub_view.has_any_seq(&[
+                &["either", "field"],
+                &["from", "the", "field"],
+                &["field", "and/or", "gys"],
+                &["field", "or", "gy"],
+                &["attacking", "monster"],
+            ])
+            || (sent_targets
+                && (cost_view.has_any_word(&["opponent", "opponent's"])
+                    || cost_view.has_seq(&["on", "the", "field"])));
+
+        let explicit_own_hand_or_deck = action_view.has_any_seq(&[
+            &["from", "your", "hand"],
+            &["from", "your", "deck"],
+            &["from", "your", "extra", "deck"],
+        ]) && !action_view
+            .has_any_seq(&[&["opponent's", "hand"], &["their", "hand"]]);
+
+        let has_generic_on_the_field = action_view.has_seq(&["on", "the", "field"])
+            && !action_view.has_any_seq(&[
+                &["your", "monsters", "on", "the", "field"],
+                &["this", "card's", "on", "the", "field"],
+                &["while", "this", "card", "is", "on", "the", "field"],
+            ]);
+
+        let targets_field_or_opp = is_anaphoric
+            && sent_targets
+            && matches!(
+                cost_target_controller,
+                TargetController::OpponentControl | TargetController::AllOnField
+            );
+
+        let explicit_own_anaphoric_target = action_view.has_any_seq(&[
+            &["that", "card", "you", "control"],
+            &["that", "monster", "you", "control"],
+            &["those", "cards", "you", "control"],
+            &["those", "monsters", "you", "control"],
+        ]);
+
+        let sub_only_own_cards = explicit_own_hand_or_deck
+            || explicit_own_anaphoric_target
+            || (!targets_field_or_opp
+                && !has_generic_on_the_field
+                && action_view.has_any_seq(&[
+                    &["you", "control"],
+                    &["cards", "you", "control"],
+                    &["in", "your", "pendulum", "zone"],
+                    &["in", "your", "pendulum", "zones"],
+                    &["in", "your", "spell"],
+                    &["in", "your", "hand"],
+                    &["of", "your", "deck"],
+                    &["into", "your", "deck"],
+                    &["from", "your", "gy"],
+                    &["in", "your", "gy"],
+                    &["from", "your", "graveyard"],
+                    &["in", "your", "graveyard"],
+                    &["from", "your", "monsters", "on", "the", "field"],
+                ])
+                && !action_view.has_any_word(&["opponent", "opponent's"]));
+
+        let cost_only_own_cards = !targets_field_or_opp
+            && !has_generic_on_the_field
+            && !affects_opponent_or_generic_field
+            && !action_view.has_any_word(&["opponent", "opponent's"])
+            && (cost_target_controller == TargetController::SelfControl
+                || cost_view.has_any_seq(&[
+                    &["you", "control"],
+                    &["cards", "you", "control"],
+                    &["in", "your", "gy"],
+                    &["in", "your", "graveyard"],
+                    &["in", "your", "pendulum", "zone"],
+                    &["in", "your", "pendulum", "zones"],
+                ]));
+
+        let only_own_cards = sub_only_own_cards || cost_only_own_cards;
+
+        let sub_steps_len = sub.visual_steps.len();
+        if sub
+            .visual_steps
+            .iter()
+            .any(|s| s.move_reason == Some(MoveReason::AddToHand))
+        {
+            sub.is_deck_search = false;
+            sub.is_grave_banish_recovery = false;
+        }
+        for step in &mut sub.visual_steps {
+            if step.timing != StepTiming::Resolution {
+                continue;
+            }
+
+            if is_pure_self_disposition
+                && matches!(
+                    step.move_reason,
+                    Some(
+                        MoveReason::Destroy
+                            | MoveReason::Banish
+                            | MoveReason::Send
+                            | MoveReason::Return
+                    )
+                )
+            {
+                step.targets_self = true;
+            }
+
+            if is_anaphoric && step.item_class == AffectedItemClass::AnyCard {
+                if cost_target_item_class != AffectedItemClass::Unspecified {
+                    step.item_class = cost_target_item_class;
+                } else if let Some(cond) = effective_cond {
+                    if cond.context_item_class != AffectedItemClass::Unspecified {
+                        step.item_class = cond.context_item_class;
+                    }
+                }
+            }
+
+            if is_anaphoric
+                && !sub_view.has_word("from")
+                && !step.targets_self
+                && !step.summon_mechanic.is_extra_deck_summon()
+                && !(step.move_reason == Some(MoveReason::Equip)
+                    && sub_view.has_seq(&["with", "this", "card"]))
+                && matches!(
+                    step.move_reason,
+                    Some(
+                        MoveReason::SpecialSummon
+                            | MoveReason::AddToHand
+                            | MoveReason::Set
+                            | MoveReason::Banish
+                            | MoveReason::Destroy
+                            | MoveReason::Return
+                            | MoveReason::Send
+                            | MoveReason::Attach
+                            | MoveReason::Equip
+                    )
+                )
+            {
+                let has_explicit_deck_or_ed = step
+                    .from_zones
+                    .iter()
+                    .any(|z| matches!(z, DuelZone::Deck | DuelZone::ExtraDeck));
+                if !anaphoric_source_zones.is_empty()
+                    && (step.from_zones.is_empty()
+                        || step.from_zones == vec![DuelZone::Hand, DuelZone::Field]
+                        || step.from_zones == vec![DuelZone::Hand]
+                        || (step.from_zones == vec![DuelZone::Field]
+                            && !sub_view.has_any_word(&["field", "controls"]))
+                        || (step.from_zones == vec![DuelZone::Field, DuelZone::GY]
+                            && !sub_view.has_any_word(&["field", "controls", "gy", "graveyard"])))
+                {
+                    step.from_zones = anaphoric_source_zones.clone();
+                } else if !cost_target_zones.is_empty() && !has_explicit_deck_or_ed {
+                    step.from_zones = cost_target_zones.clone();
+                }
+            }
+
+            if is_plural_anaphoric && step.count == CountSpec::Exact(1) {
+                if let Some(tc) = cost_target_count {
+                    if tc != CountSpec::Exact(1) {
+                        step.count = tc;
+                    } else if cost_has_plural_target_noun {
+                        step.is_plural_anaphora = true;
+                    }
+                } else if cost_has_plural_target_noun {
+                    step.is_plural_anaphora = true;
+                }
+            }
+
+            let is_mass_wipe = step.count == CountSpec::All
+                || sub_view.has_any_seq(&[
+                    &["destroy", "all"],
+                    &["banish", "all"],
+                    &["send", "all"],
+                    &["return", "all"],
+                    &["shuffle", "all"],
+                    &["as", "many"],
+                    &["all", "other"],
+                    &["all", "monsters", "your", "opponent", "controls"],
+                    &["all", "spells", "and", "traps"],
+                    &["all", "cards", "your", "opponent", "controls"],
+                    &["same", "number", "of", "cards"],
+                ]);
+
+            if is_mass_wipe
+                && (sub_view.has_any_word(&["field", "controls"])
+                    || step.from_zones.iter().any(|z| {
+                        matches!(
+                            z,
+                            DuelZone::Field | DuelZone::MonsterZone | DuelZone::SpellTrapZone
+                        )
+                    }))
+            {
+                step.is_board_wipe = true;
+            }
+
+            match step.action {
+                ActionKind::Negate => {
+                    let opponent_after_but = match sub_view
+                        .words()
+                        .iter()
+                        .position(|w| w.eq_ignore_ascii_case("but"))
+                    {
+                        Some(b_idx) => sub_view.words()[b_idx + 1..].iter().any(|w| {
+                            w.eq_ignore_ascii_case("opponent")
+                                || w.eq_ignore_ascii_case("opponent's")
+                        }),
+                        None => sub_view.has_any_word(&["opponent", "opponent's"]),
+                    };
+                    if sub_view.has_any_seq(&[
+                        &["negate", "the", "attack"],
+                        &["negate", "that", "attack"],
+                        &["negate", "its", "attack"],
+                    ]) {
+                        step.negate_scope = NegateScope::Attack;
+                    } else if effect_summons_monster
+                        && !targets_opponent
+                        && !opponent_after_but
+                        && sub_view.has_any_seq(&[
+                            &["negate", "its", "effects"],
+                            &["negate", "their", "effects"],
+                            &["negate", "that", "monster's", "effects"],
+                            &["its", "effects", "are", "negated"],
+                            &["their", "effects", "are", "negated"],
+                            &["that", "monster's", "effects", "are", "negated"],
+                            &["those", "monsters'", "effects", "are", "negated"],
+                            &["has", "its", "effects", "negated"],
+                            &["have", "their", "effects", "negated"],
+                        ])
+                    {
+                        step.is_self_summon_drawback = true;
+                        step.negate_scope = NegateScope::None;
+                    } else {
+                        step.negate_scope = resolve_negate_scope(
+                            &sub_view,
+                            effective_cond,
+                            sent.cost_or_target.as_ref(),
+                        );
+                    }
+                }
+                ActionKind::Move => {
+                    let Some(reason) = step.move_reason else {
+                        continue;
+                    };
+
+                    if reason == MoveReason::Send
+                        && (step.from_zones.iter().any(|z| {
+                            matches!(z, DuelZone::Hand | DuelZone::Deck | DuelZone::ExtraDeck)
+                        }) || sub_view.has_any_seq(&[
+                            &["from", "your", "hand"],
+                            &["from", "your", "deck"],
+                            &["from", "your", "extra", "deck"],
+                            &["you", "control"],
+                        ]))
+                    {
+                        step.affected_controller = TargetController::SelfControl;
+                    }
+
+                    let only_gy_or_banished_source = !step.from_zones.is_empty()
+                        && step.from_zones.iter().all(|z| {
+                            matches!(z, DuelZone::GY | DuelZone::Banished)
+                                || (!sub_view.has_any_word(&["opponent", "opponent's"])
+                                    && matches!(
+                                        z,
+                                        DuelZone::Deck | DuelZone::ExtraDeck | DuelZone::Hand
+                                    ))
+                        });
+                    let is_negation_followup_destroy = sent_negates
+                        && !sent_targets
+                        && matches!(reason, MoveReason::Destroy | MoveReason::Banish)
+                        && !sub_view.has_any_seq(&[
+                            &["opponent", "controls"],
+                            &["on", "the", "field"],
+                            &["all", "other"],
+                        ]);
+
+                    let is_step_field_or_opp_removal = !sent.is_destruction_replacement
+                        && !is_self_summon_cleanup
+                        && !is_pure_self_disposition
+                        && !only_own_cards
+                        && !only_gy_or_banished_source
+                        && !is_negation_followup_destroy
+                        && (affects_opponent_or_generic_field
+                            || sent_targets
+                            || step.from_zones.iter().any(|z| {
+                                matches!(
+                                    z,
+                                    DuelZone::Field
+                                        | DuelZone::MonsterZone
+                                        | DuelZone::SpellTrapZone
+                                )
+                            }));
+
+                    if sub_only_own_cards {
+                        step.affected_controller = TargetController::SelfControl;
+                    }
+
+                    match reason {
+                        MoveReason::Draw => {
+                            if sub_view.has_any_seq(&[
+                                &["your", "opponent", "draws"],
+                                &["opponent", "can", "draw"],
+                                &["opponent", "draws"],
+                                &["its", "owner", "draws"],
+                                &["their", "owner", "draws"],
+                                &["its", "owner", "can", "draw"],
+                                &["their", "owner", "can", "draw"],
+                                &["that", "player", "draws"],
+                                &["the", "player", "that"],
+                                &["the", "player", "who"],
+                            ]) {
+                                step.affected_controller = TargetController::OpponentControl;
+                            } else {
+                                step.affected_controller = TargetController::SelfControl;
+                            }
+                        }
+                        MoveReason::AddToHand => {
+                            if sub_view.has_seq(&["to", "your", "opponent's", "hand"]) {
+                                step.affected_controller = TargetController::OpponentControl;
+                                if step.from_zones.is_empty() {
+                                    step.from_zones.push(DuelZone::Deck);
+                                }
+                            } else if step.sub_detail == SubActionDetail::AddToExtraDeckFaceUp
+                                || step.to_zone == Some(DuelZone::ExtraDeck)
+                            {
+                                step.affected_controller = TargetController::SelfControl;
+                                sub.is_deck_search = false;
+                            } else {
+                                step.affected_controller = TargetController::SelfControl;
+                                if step.targets_self && is_gy_self && step.from_zones.is_empty() {
+                                    step.from_zones.push(DuelZone::GY);
+                                }
+                                if step.from_zones.is_empty() {
+                                    let inferred_sources = infer_source_zones(sub_tokens, &[]);
+                                    if !inferred_sources.is_empty() {
+                                        step.from_zones = inferred_sources;
+                                    } else if !anaphoric_source_zones.is_empty()
+                                        && !step.targets_self
+                                    {
+                                        step.from_zones = anaphoric_source_zones.clone();
+                                    } else if target_gy_or_banished && !step.targets_self {
+                                        step.from_zones.push(DuelZone::GY);
+                                    } else if !sub_view.has_zone(DuelZone::ExtraDeck) {
+                                        step.from_zones.push(DuelZone::Deck);
+                                    }
+                                }
+                                let has_gy_or_ban = (step.from_zones.contains(&DuelZone::GY)
+                                    || step.from_zones.contains(&DuelZone::Banished))
+                                    && !sub_view.has_seq(&["number", "of", "cards", "banished"]);
+                                let has_ed_source = step.from_zones.contains(&DuelZone::ExtraDeck);
+                                let has_deck = step.from_zones.contains(&DuelZone::Deck)
+                                    || (res_mentions_main_deck
+                                        && step.from_zones.is_empty()
+                                        && !has_gy_or_ban
+                                        && !target_gy_or_banished
+                                        && !sub_view.has_zone(DuelZone::ExtraDeck));
+                                if has_deck {
+                                    sub.is_deck_search = true;
+                                    if !step.from_zones.contains(&DuelZone::Deck) {
+                                        step.from_zones.insert(0, DuelZone::Deck);
+                                    }
+                                }
+                                if has_gy_or_ban
+                                    || has_ed_source
+                                    || (target_gy_or_banished && !has_deck && !has_ed_source)
+                                {
+                                    sub.is_grave_banish_recovery = true;
+                                    if !has_ed_source
+                                        && !step.from_zones.contains(&DuelZone::GY)
+                                        && !step.from_zones.contains(&DuelZone::Banished)
+                                    {
+                                        step.from_zones.push(DuelZone::GY);
+                                    }
+                                }
+                            }
+                        }
+                        MoveReason::SpecialSummon => {
+                            let is_anaphoric_ss = sub_view.has_any_seq(&[
+                                &["special", "summon", "it"],
+                                &["special", "summon", "that"],
+                                &["special", "summon", "them"],
+                                &["special", "summon", "those"],
+                                &["special", "summon", "both"],
+                            ]);
+                            if is_anaphoric_ss
+                                && !cost_target_zones.is_empty()
+                                && step.from_zones == vec![DuelZone::Hand]
+                            {
+                                step.from_zones = cost_target_zones.clone();
+                            } else if is_anaphoric_ss
+                                && !anaphoric_source_zones.is_empty()
+                                && step.from_zones == vec![DuelZone::Hand]
+                            {
+                                step.from_zones = anaphoric_source_zones.clone();
+                            } else if is_anaphoric_ss
+                                && is_gy_self
+                                && !sent_targets
+                                && step.from_zones == vec![DuelZone::Hand]
+                            {
+                                step.targets_self = true;
+                                step.from_zones = vec![DuelZone::GY];
+                            }
+
+                            let is_reborn = !step.summon_mechanic.is_extra_deck_summon()
+                                && step.summon_mechanic != SummonMechanic::Token
+                                && (step.from_zones.contains(&DuelZone::GY)
+                                    || step.from_zones.contains(&DuelZone::Banished)
+                                    || (target_gy_or_banished && is_anaphoric_ss)
+                                    || (is_gy_self && step.targets_self));
+                            if is_reborn
+                                && !step.from_zones.contains(&DuelZone::GY)
+                                && !step.from_zones.contains(&DuelZone::Banished)
+                            {
+                                step.from_zones.push(DuelZone::GY);
+                            }
+                            if step.uses_opponent_field_as_material {
+                                step.is_removal = true;
+                                sub.is_tribute_removal = true;
+                            }
+                        }
+                        MoveReason::Set => {
+                            if sub_view.has_zone(DuelZone::Deck)
+                                || step.from_zones.contains(&DuelZone::Deck)
+                                || (res_mentions_main_deck
+                                    && sub_view.has_seq(&["from", "your", "deck"]))
+                            {
+                                sub.is_direct_st_set = true;
+                            }
+                        }
+                        MoveReason::Send => {
+                            if step.to_zone == Some(DuelZone::GY)
+                                && !step.targets_self
+                                && sub_steps_len == 1
+                            {
+                                if sub_view.has_zone(DuelZone::ExtraDeck)
+                                    && !step.from_zones.contains(&DuelZone::ExtraDeck)
+                                {
+                                    step.from_zones.insert(0, DuelZone::ExtraDeck);
+                                }
+                                if sub_view.has_zone(DuelZone::Deck)
+                                    && !step.from_zones.contains(&DuelZone::Deck)
+                                {
+                                    step.from_zones.insert(0, DuelZone::Deck);
+                                }
+                            }
+                            if is_step_field_or_opp_removal {
+                                step.is_removal = true;
+                            } else if is_self_summon_cleanup {
+                                step.is_self_summon_drawback = true;
+                            }
+                        }
+                        MoveReason::Destroy | MoveReason::Banish | MoveReason::Return => {
+                            let has_field_source = step.from_zones.iter().any(|z| {
+                                matches!(
+                                    z,
+                                    DuelZone::Field
+                                        | DuelZone::MonsterZone
+                                        | DuelZone::SpellTrapZone
+                                )
+                            });
+                            if reason == MoveReason::Return
+                                && step.to_zone == Some(DuelZone::Hand)
+                                && (action_view.has_any_seq(&[
+                                    &["from", "your", "gy"],
+                                    &["in", "your", "gy"],
+                                    &["from", "your", "graveyard"],
+                                ]) || (target_gy_or_banished
+                                    && cost_target_controller != TargetController::OpponentControl
+                                    && !cost_view
+                                        .has_any_seq(&[&["their", "gy"], &["opponent's", "gy"]])
+                                    && !action_view.has_any_word(&["opponent", "opponent's"])
+                                    && !has_field_source))
+                            {
+                                sub.is_grave_banish_recovery = true;
+                            }
+                            if is_step_field_or_opp_removal {
+                                step.is_removal = true;
+                            } else if is_self_summon_cleanup {
+                                step.is_self_summon_drawback = true;
+                            }
+                        }
+                        MoveReason::Tribute => {
+                            if !step.targets_self
+                                && !only_own_cards
+                                && !only_gy_or_banished_source
+                                && !sent.is_destruction_replacement
+                                && (sub_view.has_any_seq(&[
+                                    &["on", "the", "field"],
+                                    &["opponent", "controls"],
+                                    &["they", "control"],
+                                    &["either", "field"],
+                                ]) || (sent_targets
+                                    && cost_view.has_any_seq(&[
+                                        &["opponent", "controls"],
+                                        &["on", "the", "field"],
+                                        &["either", "field"],
+                                    ])))
+                            {
+                                step.is_removal = true;
+                                sub.is_tribute_removal = true;
+                            }
+                        }
+                        MoveReason::Attach => {
+                            let attaches_from_non_field = sub_view.has_any_seq(&[
+                                &["from", "your", "gy"],
+                                &["from", "your", "hand"],
+                                &["from", "your", "deck"],
+                                &["from", "your", "extra", "deck"],
+                                &["in", "your", "gy"],
+                            ]);
+                            let targets_opp_or_field_material = (sent_targets
+                                && cost_target_zones.iter().any(|z| {
+                                    matches!(
+                                        z,
+                                        DuelZone::Field
+                                            | DuelZone::MonsterZone
+                                            | DuelZone::SpellTrapZone
+                                    )
+                                })
+                                && cost_view.has_any_seq(&[
+                                    &["opponent", "controls"],
+                                    &["on", "the", "field"],
+                                ])
+                                && !attaches_from_non_field)
+                                || sub_view.has_any_seq(&[
+                                    &["opponent", "controls"],
+                                    &["opponent's", "field"],
+                                    &["on", "the", "field"],
+                                ]);
+                            if !step.targets_self
+                                && !only_own_cards
+                                && !only_gy_or_banished_source
+                                && targets_opp_or_field_material
+                            {
+                                step.is_removal = true;
+                            }
+                        }
+                        MoveReason::Equip => {
+                            let equips_self_or_spell = step.targets_self
+                                || sub_view.has_any_seq(&[
+                                    &["equip", "this", "card"],
+                                    &["with", "this", "card"],
+                                    &["equip", "spell"],
+                                ]);
+                            let has_field_source = step
+                                .from_zones
+                                .iter()
+                                .any(|z| matches!(z, DuelZone::Field | DuelZone::MonsterZone));
+                            let targets_opp_field_monster = sub_view.has_any_seq(&[
+                                &["opponent", "controls"],
+                                &["opponent's", "monster"],
+                                &["on", "the", "field"],
+                                &["points", "to"],
+                            ]) || (sent_targets
+                                && cost_target_zones
+                                    .iter()
+                                    .any(|z| matches!(z, DuelZone::Field | DuelZone::MonsterZone))
+                                && cost_view.has_any_word(&["opponent", "opponent's"]));
+                            if !equips_self_or_spell
+                                && !only_own_cards
+                                && !only_gy_or_banished_source
+                                && !effect_summons_monster
+                                && has_field_source
+                                && targets_opp_field_monster
+                            {
+                                step.is_removal = true;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                ActionKind::ChangeControl => {
+                    if step.sub_detail != SubActionDetail::GiveControl {
+                        step.is_removal = true;
+                        step.affected_controller = TargetController::OpponentControl;
+                    }
+                }
+                ActionKind::DamageLP => {
+                    if sub_view.has_any_seq(&[&["both", "players"], &["each", "player"]]) {
+                        step.affected_controller = TargetController::AllOnField;
+                    } else if sub_view.has_any_seq(&[&["you", "take"], &["you", "also", "take"]])
+                        || (sub_view.has_word("take")
+                            && !sub_view.has_verb(ActionVerbToken::Inflict)
+                            && !sub_view.has_any_seq(&[
+                                &["opponent", "takes"],
+                                &["opponent", "take"],
+                                &["player", "takes"],
+                                &["controller", "takes"],
+                            ]))
+                    {
+                        step.affected_controller = TargetController::SelfControl;
+                    } else {
+                        step.affected_controller = TargetController::OpponentControl;
+                    }
+                }
+                ActionKind::RecoverLP => {
+                    if (sub_view.has_any_word(&["opponent", "opponent's"])
+                        && !sub_view.has_any_seq(&[&["both", "players"], &["each", "player"]]))
+                        || sub_view.has_any_seq(&[
+                            &["its", "owner", "gains"],
+                            &["their", "owner", "gains"],
+                            &["that", "player", "gains"],
+                            &["the", "player", "that"],
+                            &["the", "player", "who"],
+                        ])
+                    {
+                        step.affected_controller = TargetController::OpponentControl;
+                    } else {
+                        step.affected_controller = TargetController::SelfControl;
+                    }
+                }
+                ActionKind::ChangeStat
+                    if step.sub_detail == SubActionDetail::StatSetZero
+                        && effect_summons_monster
+                        && !targets_opponent
+                        && !sub_view.has_any_word(&["opponent", "opponent's"])
+                        && sub_view.has_any_seq(&[
+                            &["make", "its"],
+                            &["make", "their"],
+                            &["its", "atk"],
+                            &["their", "atk"],
+                        ]) =>
+                {
+                    step.is_self_summon_drawback = true;
+                }
+                _ => {}
+            }
+        }
+        if !sub.visual_steps.is_empty()
+            && sub.visual_steps.iter().any(|s| !s.is_self_summon_drawback)
+            && matches!(
+                sub.polarity,
+                ClausePolarity::Prohibition | ClausePolarity::Protection
+            )
+        {
+            sub.polarity = ClausePolarity::ActiveAction;
+        }
+    }
+
+    inherited.targets |= sent_targets;
+    inherited.target_gy_or_banished |= target_gy_or_banished;
+    inherited.is_gy_self |= is_gy_self;
+    if !cost_target_zones.is_empty() {
+        inherited.target_zones = cost_target_zones;
+    }
+    if cost_target_item_class != AffectedItemClass::Unspecified {
+        inherited.target_item_class = cost_target_item_class;
+    }
+    if cost_target_controller != TargetController::Any {
+        inherited.target_controller = cost_target_controller;
+    }
+    if !anaphoric_source_zones.is_empty() {
+        inherited.anaphoric_source_zones = anaphoric_source_zones;
+    }
+}
+
+fn populate_sentence_visual_steps(
+    raw_text: &str,
+    all_tokens: &[SpannedToken<'_>],
+    sent: &mut ParsedSentence,
+) {
+    if let Some(cond) = &mut sent.condition {
+        let cond_tokens = slice_tokens_in_span(all_tokens, cond.span);
+        cond.visual_steps = extract_steps_from_clause_with_tokens(
+            raw_text,
+            cond_tokens,
+            StepTiming::Condition,
+            None,
+            None,
+        );
+    }
+
+    if let Some(cost) = &mut sent.cost_or_target {
+        let raw_tokens = slice_tokens_in_span(all_tokens, cost.span);
+        let tokens = skip_leading_condition_clause(raw_tokens);
+        let has_cost_verb_before = |limit_idx: usize| -> bool {
+            tokens[..limit_idx].iter().enumerate().any(|(idx, t)| {
+                !t.in_paren
+                    && !(idx > 0
+                        && tokens[idx - 1].is_any_word(&[
+                            "by", "after", "before", "when", "if", "while", "without",
+                        ]))
+                    && (matches!(
+                        t.tok,
+                        Token::ActionVerb(
+                            ActionVerbToken::Discard
+                                | ActionVerbToken::Send
+                                | ActionVerbToken::Banish
+                                | ActionVerbToken::Detach
+                                | ActionVerbToken::Pay
+                                | ActionVerbToken::Reveal
+                                | ActionVerbToken::Return
+                                | ActionVerbToken::Shuffle
+                                | ActionVerbToken::Destroy
+                                | ActionVerbToken::Place
+                        )
+                    ) || is_active_tribute_verb_at(tokens, idx)
+                        || t.is_any_word(&["remove", "removes", "removing", "flip", "change"]))
+            })
         };
-        let text = body_span.slice(raw_text);
+
+        let target_pos = tokens
+            .iter()
+            .position(|t| !t.in_paren && t.is_any_word(&["target", "targets", "targeting"]));
+
+        match target_pos {
+            Some(t_pos) if has_cost_verb_before(t_pos) => {
+                // Find the nearest conjunction/connector before `t_pos` (even when adverbial words like
+                // `"for every 500 LP paid,"`, `"each player"`, or `"you must"` intervene before `"target"`).
+                let mut split_before_idx = t_pos;
+                let mut conj = None;
+                for idx in (0..t_pos).rev() {
+                    let tok = &tokens[idx];
+                    if tok.in_paren {
+                        continue;
+                    }
+                    if let Token::Conjunction(ck) = tok.tok {
+                        if has_cost_verb_before(idx) {
+                            split_before_idx = idx;
+                            conj = Some(ck);
+                            break;
+                        }
+                    } else if (tok.tok == Token::And || tok.is_word("to"))
+                        && has_cost_verb_before(idx)
+                    {
+                        split_before_idx = idx;
+                        break;
+                    }
+                }
+                let cost_tokens = &tokens[..split_before_idx];
+                let target_tokens = &tokens[t_pos..];
+                let mut steps = extract_steps_from_clause_with_tokens(
+                    raw_text,
+                    cost_tokens,
+                    StepTiming::Cost,
+                    None,
+                    None,
+                );
+                steps.extend(extract_steps_from_clause_with_tokens(
+                    raw_text,
+                    target_tokens,
+                    StepTiming::Target,
+                    conj,
+                    None,
+                ));
+                cost.visual_steps = steps;
+            }
+            Some(_) => {
+                cost.visual_steps = extract_steps_from_clause_with_tokens(
+                    raw_text,
+                    tokens,
+                    StepTiming::Target,
+                    None,
+                    None,
+                );
+            }
+            None => {
+                cost.visual_steps = extract_steps_from_clause_with_tokens(
+                    raw_text,
+                    tokens,
+                    StepTiming::Cost,
+                    None,
+                    None,
+                );
+            }
+        }
+    }
+
+    if !sent.is_activated() {
+        let sent_tokens = slice_tokens_in_span(all_tokens, sent.span);
+        let sent_view = ClauseTokenView::from_tokens(sent_tokens);
+        if sent_view.starts_with_seq(&["to", "activate", "this", "card"])
+            || (sent_view.has_word("must")
+                && sent_view.has_any_seq(&[
+                    &["to", "activate", "and", "to", "resolve"],
+                    &["to", "activate", "and", "resolve"],
+                ]))
+        {
+            return;
+        }
+    }
+
+    for sub in &mut sent.resolution.sub_clauses {
+        let body_span = sub.body_span();
+        let sub_tokens = slice_tokens_in_span(all_tokens, body_span);
         let conj_kind = sub.leading_conjunction.as_ref().map(|c| c.kind);
         let query = sub.queries.first().cloned();
-        sub.visual_steps =
-            extract_steps_from_clause(text, StepTiming::Resolution, conj_kind, query);
+        sub.visual_steps = extract_steps_from_clause_with_tokens(
+            raw_text,
+            sub_tokens,
+            StepTiming::Resolution,
+            conj_kind,
+            query,
+        );
     }
 }
 
@@ -413,6 +1830,11 @@ pub const fn map_verb_to_action(
         (ActionVerbToken::Negate, _) => Some((ActionKind::Negate, None)),
         (ActionVerbToken::Pay, _) => Some((ActionKind::PayLP, None)),
         (ActionVerbToken::ChangeStat, _) => Some((ActionKind::ChangeStat, None)),
+        (ActionVerbToken::Inflict, _) => Some((ActionKind::DamageLP, None)),
+        (ActionVerbToken::Excavate, _) => Some((ActionKind::Move, Some(MoveReason::Excavate))),
+        (ActionVerbToken::Reveal, _) => Some((ActionKind::RevealOrLook, None)),
+        (ActionVerbToken::Declare, _) => Some((ActionKind::DeclareOrRule, None)),
+        (ActionVerbToken::TossOrRoll, _) => Some((ActionKind::RollOrCoin, None)),
     }
 }
 
@@ -422,55 +1844,121 @@ enum ClauseActionSpec {
     Draw,
     Detach,
     Tribute,
-    Banish,
+    Banish {
+        sub_detail: SubActionDetail,
+    },
     SendToGy,
     PlaceOnDeck,
+    PlaceInZone {
+        zone: DuelZone,
+        sub_detail: SubActionDetail,
+    },
     AddToHand,
-    SpecialSummon { is_extra_summon: bool },
+    AddToExtraDeckFaceUp,
+    SpecialSummon {
+        is_extra_summon: bool,
+        sub_detail: SubActionDetail,
+    },
     NormalSummon,
     Destroy,
     ReturnToHand,
+    ReturnBanishedToGy,
+    ReturnToField,
     ShuffleIntoDeck,
     SetCard,
     AttachMaterial,
+    Equip,
+    Excavate,
     Target,
     Negate,
     PayLp,
-    ChangeStat,
+    DamageLp {
+        sub_detail: SubActionDetail,
+    },
+    RecoverLp,
+    ChangeStat {
+        sub_detail: SubActionDetail,
+    },
+    ChangeLevelRankScale {
+        sub_detail: SubActionDetail,
+    },
+    ChangePosition {
+        sub_detail: SubActionDetail,
+    },
+    ChangeControl {
+        sub_detail: SubActionDetail,
+    },
+    CounterAction {
+        sub_detail: SubActionDetail,
+    },
+    BattleModifier {
+        sub_detail: SubActionDetail,
+    },
+    RevealOrLook {
+        sub_detail: SubActionDetail,
+    },
+    RollOrCoin {
+        sub_detail: SubActionDetail,
+    },
+    CopyOrChangeProperty {
+        sub_detail: SubActionDetail,
+    },
+    DeclareOrRule {
+        sub_detail: SubActionDetail,
+    },
 }
 
 impl ClauseActionSpec {
-    const fn verb_token(self) -> ActionVerbToken {
+    const fn verb_token(self) -> Option<ActionVerbToken> {
         match self {
-            Self::Discard => ActionVerbToken::Discard,
-            Self::Draw => ActionVerbToken::Draw,
-            Self::Detach => ActionVerbToken::Detach,
-            Self::Tribute => ActionVerbToken::Tribute,
-            Self::Banish => ActionVerbToken::Banish,
-            Self::SendToGy => ActionVerbToken::Send,
-            Self::PlaceOnDeck => ActionVerbToken::Place,
-            Self::AddToHand => ActionVerbToken::Add,
+            Self::Discard => Some(ActionVerbToken::Discard),
+            Self::Draw => Some(ActionVerbToken::Draw),
+            Self::Detach => Some(ActionVerbToken::Detach),
+            Self::Tribute => Some(ActionVerbToken::Tribute),
+            Self::Banish { .. } => Some(ActionVerbToken::Banish),
+            Self::SendToGy => Some(ActionVerbToken::Send),
+            Self::PlaceOnDeck | Self::PlaceInZone { .. } => Some(ActionVerbToken::Place),
+            Self::AddToHand | Self::AddToExtraDeckFaceUp => Some(ActionVerbToken::Add),
             Self::SpecialSummon {
                 is_extra_summon: true,
-            } => ActionVerbToken::ExtraSummon,
+                ..
+            } => Some(ActionVerbToken::ExtraSummon),
             Self::SpecialSummon {
                 is_extra_summon: false,
-            } => ActionVerbToken::SpecialSummon,
-            Self::NormalSummon => ActionVerbToken::NormalSummon,
-            Self::Destroy => ActionVerbToken::Destroy,
-            Self::ReturnToHand => ActionVerbToken::Return,
-            Self::ShuffleIntoDeck => ActionVerbToken::Shuffle,
-            Self::SetCard => ActionVerbToken::Set,
-            Self::AttachMaterial => ActionVerbToken::Attach,
-            Self::Target => ActionVerbToken::Target,
-            Self::Negate => ActionVerbToken::Negate,
-            Self::PayLp => ActionVerbToken::Pay,
-            Self::ChangeStat => ActionVerbToken::ChangeStat,
+                ..
+            } => Some(ActionVerbToken::SpecialSummon),
+            Self::NormalSummon => Some(ActionVerbToken::NormalSummon),
+            Self::Destroy => Some(ActionVerbToken::Destroy),
+            Self::ReturnToHand | Self::ReturnBanishedToGy | Self::ReturnToField => {
+                Some(ActionVerbToken::Return)
+            }
+            Self::ShuffleIntoDeck => Some(ActionVerbToken::Shuffle),
+            Self::SetCard => Some(ActionVerbToken::Set),
+            Self::AttachMaterial => Some(ActionVerbToken::Attach),
+            Self::Excavate => Some(ActionVerbToken::Excavate),
+            Self::Target => Some(ActionVerbToken::Target),
+            Self::Negate => Some(ActionVerbToken::Negate),
+            Self::PayLp => Some(ActionVerbToken::Pay),
+            Self::DamageLp { .. } => Some(ActionVerbToken::Inflict),
+            Self::ChangeStat { .. } => Some(ActionVerbToken::ChangeStat),
+            Self::RevealOrLook { .. } => Some(ActionVerbToken::Reveal),
+            Self::RollOrCoin { .. } => Some(ActionVerbToken::TossOrRoll),
+            Self::DeclareOrRule { .. } => Some(ActionVerbToken::Declare),
+            Self::Equip
+            | Self::RecoverLp
+            | Self::ChangeLevelRankScale { .. }
+            | Self::ChangePosition { .. }
+            | Self::ChangeControl { .. }
+            | Self::CounterAction { .. }
+            | Self::BattleModifier { .. }
+            | Self::CopyOrChangeProperty { .. } => None,
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn into_visual_step(
         self,
+        full_tokens: &[SpannedToken<'_>],
         tokens: &[SpannedToken<'_>],
         timing: StepTiming,
         conjunction: Option<ConjunctionKind>,
@@ -480,281 +1968,801 @@ impl ClauseActionSpec {
     ) -> VisualStep {
         let effective_timing = match self {
             Self::Target => StepTiming::Target,
+            _ if timing == StepTiming::Target => StepTiming::Cost,
             _ => timing,
         };
-        let (action, move_reason) = map_verb_to_action(self.verb_token(), effective_timing)
-            .unwrap_or((ActionKind::Move, None));
+        let verb_tok = self.verb_token();
+        let (action, move_reason) = match self {
+            Self::Equip => (ActionKind::Move, Some(MoveReason::Equip)),
+            Self::Excavate => (ActionKind::Move, Some(MoveReason::Excavate)),
+            Self::DamageLp { .. } => (ActionKind::DamageLP, None),
+            Self::RecoverLp => (ActionKind::RecoverLP, None),
+            Self::ChangeStat { .. } => (ActionKind::ChangeStat, None),
+            Self::ChangeLevelRankScale { .. } => (ActionKind::ChangeLevelRankScale, None),
+            Self::ChangePosition { .. } => (ActionKind::ChangePosition, None),
+            Self::ChangeControl { .. } => (ActionKind::ChangeControl, None),
+            Self::CounterAction { .. } => (ActionKind::CounterAction, None),
+            Self::BattleModifier { .. } => (ActionKind::BattleModifier, None),
+            Self::RevealOrLook { .. } => (ActionKind::RevealOrLook, None),
+            Self::RollOrCoin { .. } => (ActionKind::RollOrCoin, None),
+            Self::CopyOrChangeProperty { .. } => (ActionKind::CopyOrChangeProperty, None),
+            Self::DeclareOrRule { .. } => (ActionKind::DeclareOrRule, None),
+            _ => verb_tok
+                .and_then(|vt| map_verb_to_action(vt, effective_timing))
+                .unwrap_or((ActionKind::Move, None)),
+        };
 
-        match self {
-            Self::Discard => VisualStep {
-                timing: effective_timing,
-                conjunction,
-                action,
-                move_reason,
-                subject_label,
-                query,
-                count,
-                from_zones: vec![DuelZone::Hand],
-                to_zone: Some(DuelZone::GY),
-            },
-            Self::Draw => VisualStep {
-                timing: effective_timing,
-                conjunction,
-                action,
-                move_reason,
-                subject_label,
-                query,
-                count,
-                from_zones: vec![DuelZone::Deck],
-                to_zone: Some(DuelZone::Hand),
-            },
-            Self::Detach => VisualStep {
-                timing: effective_timing,
-                conjunction,
-                action,
-                move_reason,
-                subject_label,
-                query,
-                count,
-                from_zones: vec![DuelZone::XyzMaterial],
-                to_zone: Some(DuelZone::GY),
-            },
-            Self::Tribute => VisualStep {
-                timing: effective_timing,
-                conjunction,
-                action,
-                move_reason,
-                subject_label,
-                query,
-                count,
-                from_zones: vec![DuelZone::MonsterZone],
-                to_zone: Some(DuelZone::GY),
-            },
-            Self::Banish => VisualStep {
-                timing: effective_timing,
-                conjunction,
-                action,
-                move_reason,
-                subject_label,
-                query,
-                count,
-                from_zones: infer_source_zones(tokens, &[DuelZone::Field, DuelZone::GY]),
-                to_zone: Some(DuelZone::Banished),
-            },
-            Self::SendToGy => VisualStep {
-                timing: effective_timing,
-                conjunction,
-                action,
-                move_reason,
-                subject_label,
-                query,
-                count,
-                from_zones: infer_source_zones(tokens, &[DuelZone::Hand, DuelZone::Field]),
-                to_zone: Some(DuelZone::GY),
-            },
-            Self::PlaceOnDeck => VisualStep {
-                timing: effective_timing,
-                conjunction,
-                action,
-                move_reason,
-                subject_label,
-                query,
-                count,
-                from_zones: infer_source_zones(
-                    tokens,
-                    &[DuelZone::Hand, DuelZone::Deck, DuelZone::GY],
-                ),
-                to_zone: Some(DuelZone::Deck),
-            },
-            Self::AddToHand => VisualStep {
-                timing: effective_timing,
-                conjunction,
-                action,
-                move_reason,
-                subject_label,
-                query,
-                count,
-                from_zones: infer_source_zones(tokens, &[DuelZone::Deck]),
-                to_zone: Some(DuelZone::Hand),
-            },
-            Self::SpecialSummon { is_extra_summon } => {
-                let from_zones = match is_extra_summon {
-                    true => {
-                        let using_pos = tokens
-                            .iter()
-                            .position(|t| !t.in_paren && t.tok == Token::Using)
-                            .unwrap_or(tokens.len());
-                        infer_source_zones(&tokens[..using_pos], &[DuelZone::ExtraDeck])
-                    }
-                    false => infer_source_zones(tokens, &[DuelZone::Hand]),
-                };
-                VisualStep {
-                    timing: effective_timing,
-                    conjunction,
-                    action,
-                    move_reason,
-                    subject_label,
-                    query,
-                    count,
-                    from_zones,
-                    to_zone: Some(DuelZone::MonsterZone),
+        let sub_detail = match self {
+            Self::Banish { sub_detail }
+            | Self::SpecialSummon { sub_detail, .. }
+            | Self::PlaceInZone { sub_detail, .. }
+            | Self::DamageLp { sub_detail }
+            | Self::ChangeStat { sub_detail }
+            | Self::ChangeLevelRankScale { sub_detail }
+            | Self::ChangePosition { sub_detail }
+            | Self::ChangeControl { sub_detail }
+            | Self::CounterAction { sub_detail }
+            | Self::BattleModifier { sub_detail }
+            | Self::RevealOrLook { sub_detail }
+            | Self::RollOrCoin { sub_detail }
+            | Self::CopyOrChangeProperty { sub_detail }
+            | Self::DeclareOrRule { sub_detail } => sub_detail,
+            Self::PlaceOnDeck => SubActionDetail::PlaceOnTopOrBottomOfDeck,
+            Self::AddToExtraDeckFaceUp => SubActionDetail::AddToExtraDeckFaceUp,
+            Self::ReturnBanishedToGy => SubActionDetail::ReturnBanishedToGy,
+            Self::ReturnToField => SubActionDetail::ReturnToField,
+            Self::ShuffleIntoDeck => SubActionDetail::ShuffleIntoDeck,
+            _ => SubActionDetail::None,
+        };
+
+        let full_view = ClauseTokenView::from_tokens(full_tokens);
+        let verb_view = ClauseTokenView::from_tokens(tokens);
+        let is_disjunctive_face_up_or_down = verb_view.has_any_seq(&[
+            &["face-up", "attack", "position", "or", "face-down"],
+            &["face-up", "defense", "position", "or", "face-down"],
+            &["face-down", "defense", "position", "or", "face-up"],
+            &["to", "face-up", "or", "face-down"],
+        ]);
+        // Only treat `face-down` as a banish/position destination modifier when it is not
+        // a pre-nominal adjective modifying a card/monster NP (e.g. `1 random face-down card`
+        // or `Change 1 face-down Defense Position "Enneacraft" monster you control to face-up Defense Position`)
+        // and not a disjunctive `"to face-up ... or face-down ..."` choice (`DC-E8`).
+        let is_face_down = !is_disjunctive_face_up_or_down
+            && tokens.iter().enumerate().any(|(idx, t)| {
+                if !t.is_word("face-down") {
+                    return false;
                 }
+                let preceded_by_to_or_into =
+                    idx > 0 && tokens[idx - 1].is_any_word(&["to", "into", "flip", "flipped"]);
+                if preceded_by_to_or_into {
+                    return true;
+                }
+                let mut seen_non_paren = 0usize;
+                for nt in &tokens[idx + 1..] {
+                    if nt.in_paren || matches!(nt.tok, Token::LParen | Token::RParen) {
+                        continue;
+                    }
+                    if matches!(nt.tok, Token::HeadCategory(_)) {
+                        return false;
+                    }
+                    if matches!(
+                        nt.tok,
+                        Token::Comma
+                            | Token::Semicolon
+                            | Token::Period
+                            | Token::Conjunction(_)
+                            | Token::ActionVerb(_)
+                    ) || nt.is_any_word(&["to", "into", "from", "in", "on", "by", "until"])
+                    {
+                        break;
+                    }
+                    seen_non_paren += 1;
+                    if seen_non_paren >= 5 {
+                        break;
+                    }
+                }
+                true
+            });
+        let item_class = if verb_view.has_zone(DuelZone::Deck) && verb_view.has_word("top") {
+            AffectedItemClass::TopOfDeck
+        } else if verb_view.has_zone(DuelZone::ExtraDeck) {
+            AffectedItemClass::ExtraDeckMonster
+        } else if verb_view.has_any_word(&["spell", "spells", "trap", "traps"])
+            || verb_view.has_any_seq(&[
+                &["equip", "card"],
+                &["equip", "cards"],
+                &["field", "card"],
+                &["field", "cards"],
+            ])
+        {
+            AffectedItemClass::SpellTrap
+        } else if verb_view.has_any_word(&["monster", "monsters"]) {
+            AffectedItemClass::Monster
+        } else {
+            AffectedItemClass::AnyCard
+        };
+
+        let targets_self = match verb_tok {
+            Some(vt) => tokens
+                .iter()
+                .enumerate()
+                .find(|&(idx, t)| {
+                    !t.in_paren
+                        && match vt {
+                            ActionVerbToken::Tribute => {
+                                is_active_tribute_verb_at(tokens, idx)
+                                    && !is_negated_token_window(tokens, idx)
+                            }
+                            _ => {
+                                t.tok == Token::ActionVerb(vt)
+                                    && !is_negated_token_window(tokens, idx)
+                            }
+                        }
+                })
+                .is_some_and(|(idx, _)| verb_targets_self(tokens, idx)),
+            None => false,
+        };
+
+        let (
+            from_zones,
+            to_zone,
+            final_count,
+            final_query,
+            summon_mechanic,
+            uses_self_as_material,
+            uses_opponent_field_as_material,
+            negates_summon,
+            negates_activation,
+        ) = match self {
+            Self::Discard => (
+                vec![DuelZone::Hand],
+                Some(DuelZone::GY),
+                count,
+                query,
+                SummonMechanic::Standard,
+                false,
+                false,
+                false,
+                false,
+            ),
+            Self::Draw => (
+                vec![DuelZone::Deck],
+                Some(DuelZone::Hand),
+                count,
+                query,
+                SummonMechanic::Standard,
+                false,
+                false,
+                false,
+                false,
+            ),
+            Self::Detach => (
+                vec![DuelZone::XyzMaterial],
+                Some(DuelZone::GY),
+                count,
+                query,
+                SummonMechanic::Standard,
+                false,
+                false,
+                false,
+                false,
+            ),
+            Self::Tribute => (
+                vec![DuelZone::MonsterZone],
+                Some(DuelZone::GY),
+                count,
+                query,
+                SummonMechanic::Standard,
+                false,
+                false,
+                false,
+                false,
+            ),
+            Self::Banish { .. } => (
+                infer_source_zones(tokens, &[DuelZone::Field]),
+                Some(DuelZone::Banished),
+                count,
+                query,
+                SummonMechanic::Standard,
+                false,
+                false,
+                false,
+                false,
+            ),
+            Self::SendToGy => (
+                infer_source_zones(tokens, &[DuelZone::Hand, DuelZone::Field]),
+                Some(DuelZone::GY),
+                count,
+                query,
+                SummonMechanic::Standard,
+                false,
+                false,
+                false,
+                false,
+            ),
+            Self::PlaceOnDeck => (
+                infer_source_zones(tokens, &[DuelZone::Hand, DuelZone::Deck, DuelZone::GY]),
+                Some(DuelZone::Deck),
+                count,
+                query,
+                SummonMechanic::Standard,
+                false,
+                false,
+                false,
+                false,
+            ),
+            Self::PlaceInZone { zone, .. } => (
+                infer_source_zones(tokens, &[DuelZone::Hand, DuelZone::Deck, DuelZone::GY]),
+                Some(zone),
+                count,
+                query,
+                SummonMechanic::Standard,
+                false,
+                false,
+                false,
+                false,
+            ),
+            Self::AddToHand => (
+                infer_source_zones(tokens, &[]),
+                Some(DuelZone::Hand),
+                count,
+                query,
+                SummonMechanic::Standard,
+                false,
+                false,
+                false,
+                false,
+            ),
+            Self::AddToExtraDeckFaceUp => (
+                infer_source_zones(tokens, &[DuelZone::Deck, DuelZone::GY]),
+                Some(DuelZone::ExtraDeck),
+                count,
+                query,
+                SummonMechanic::Standard,
+                false,
+                false,
+                false,
+                false,
+            ),
+            Self::SpecialSummon {
+                is_extra_summon, ..
+            } => {
+                let mechanic = infer_summon_mechanic(tokens, is_extra_summon);
+                let from_zones = if mechanic == SummonMechanic::Token {
+                    Vec::new()
+                } else if is_extra_summon {
+                    let mat_boundary = tokens
+                        .iter()
+                        .enumerate()
+                        .position(|(idx, t)| {
+                            !t.in_paren
+                                && (t.tok == Token::Using
+                                    || (t.is_word("by")
+                                        && tokens.get(idx + 1).is_some_and(|n| {
+                                            n.is_any_word(&[
+                                                "banishing",
+                                                "shuffling",
+                                                "returning",
+                                                "sending",
+                                                "tributing",
+                                            ])
+                                        })))
+                        })
+                        .unwrap_or(tokens.len());
+                    infer_source_zones(&tokens[..mat_boundary], &[DuelZone::ExtraDeck])
+                } else {
+                    infer_source_zones(tokens, &[DuelZone::Hand])
+                };
+                let (uses_self, uses_opp) = infer_summon_material_flags(full_tokens);
+                (
+                    from_zones,
+                    Some(DuelZone::MonsterZone),
+                    count,
+                    query,
+                    mechanic,
+                    uses_self,
+                    uses_opp,
+                    false,
+                    false,
+                )
             }
-            Self::NormalSummon => VisualStep {
-                timing: effective_timing,
-                conjunction,
-                action,
-                move_reason,
-                subject_label,
-                query,
+            Self::NormalSummon => (
+                vec![DuelZone::Hand],
+                Some(DuelZone::MonsterZone),
                 count,
-                from_zones: vec![DuelZone::Hand],
-                to_zone: Some(DuelZone::MonsterZone),
-            },
-            Self::Destroy => VisualStep {
-                timing: effective_timing,
-                conjunction,
-                action,
-                move_reason,
-                subject_label,
                 query,
+                SummonMechanic::Standard,
+                false,
+                false,
+                false,
+                false,
+            ),
+            Self::Destroy => (
+                infer_source_zones(tokens, &[DuelZone::Field]),
+                Some(DuelZone::GY),
                 count,
-                from_zones: infer_source_zones(tokens, &[DuelZone::Field]),
-                to_zone: Some(DuelZone::GY),
-            },
-            Self::ReturnToHand => VisualStep {
-                timing: effective_timing,
-                conjunction,
-                action,
-                move_reason,
-                subject_label,
                 query,
+                SummonMechanic::Standard,
+                false,
+                false,
+                false,
+                false,
+            ),
+            Self::ReturnToHand => (
+                infer_source_zones(tokens, &[DuelZone::Field, DuelZone::GY]),
+                Some(DuelZone::Hand),
                 count,
-                from_zones: infer_source_zones(tokens, &[DuelZone::Field, DuelZone::GY]),
-                to_zone: Some(DuelZone::Hand),
-            },
-            Self::ShuffleIntoDeck => VisualStep {
-                timing: effective_timing,
-                conjunction,
-                action,
-                move_reason,
-                subject_label,
                 query,
+                SummonMechanic::Standard,
+                false,
+                false,
+                false,
+                false,
+            ),
+            Self::ReturnBanishedToGy => (
+                vec![DuelZone::Banished],
+                Some(DuelZone::GY),
                 count,
-                from_zones: infer_source_zones(tokens, &[DuelZone::Field, DuelZone::GY]),
-                to_zone: Some(DuelZone::Deck),
-            },
-            Self::SetCard => VisualStep {
-                timing: effective_timing,
-                conjunction,
-                action,
-                move_reason,
-                subject_label,
                 query,
+                SummonMechanic::Standard,
+                false,
+                false,
+                false,
+                false,
+            ),
+            Self::ReturnToField => (
+                infer_source_zones(tokens, &[DuelZone::Banished, DuelZone::GY]),
+                Some(DuelZone::MonsterZone),
                 count,
-                from_zones: infer_source_zones(
-                    tokens,
-                    &[DuelZone::Hand, DuelZone::Deck, DuelZone::GY],
-                ),
-                to_zone: Some(DuelZone::SpellTrapZone),
-            },
-            Self::AttachMaterial => VisualStep {
-                timing: effective_timing,
-                conjunction,
-                action,
-                move_reason,
-                subject_label,
                 query,
+                SummonMechanic::Standard,
+                false,
+                false,
+                false,
+                false,
+            ),
+            Self::ShuffleIntoDeck => {
+                let to_extra = full_view.has_any_seq(&[
+                    &["to", "the", "extra", "deck"],
+                    &["into", "the", "extra", "deck"],
+                    &["to", "your", "extra", "deck"],
+                ]);
+                (
+                    infer_source_zones(tokens, &[DuelZone::Field, DuelZone::GY]),
+                    Some(if to_extra {
+                        DuelZone::ExtraDeck
+                    } else {
+                        DuelZone::Deck
+                    }),
+                    count,
+                    query,
+                    SummonMechanic::Standard,
+                    false,
+                    false,
+                    false,
+                    false,
+                )
+            }
+            Self::SetCard => (
+                infer_source_zones(tokens, &[DuelZone::Hand, DuelZone::Field]),
+                Some(DuelZone::SpellTrapZone),
                 count,
-                from_zones: infer_source_zones(tokens, &[DuelZone::Field, DuelZone::GY]),
-                to_zone: Some(DuelZone::XyzMaterial),
-            },
-            Self::Target => VisualStep {
-                timing: effective_timing,
-                conjunction,
-                action,
-                move_reason,
-                subject_label,
                 query,
+                SummonMechanic::Standard,
+                false,
+                false,
+                false,
+                false,
+            ),
+            Self::AttachMaterial => (
+                infer_source_zones(tokens, &[DuelZone::Field, DuelZone::GY]),
+                Some(DuelZone::XyzMaterial),
                 count,
-                from_zones: infer_source_zones(tokens, &[DuelZone::Field]),
-                to_zone: None,
-            },
-            Self::Negate => VisualStep {
-                timing: effective_timing,
-                conjunction,
-                action,
-                move_reason,
-                subject_label,
                 query,
-                count: CountSpec::Exact(1),
-                from_zones: vec![DuelZone::Field],
-                to_zone: None,
-            },
-            Self::PayLp => VisualStep {
-                timing: effective_timing,
-                conjunction,
-                action,
-                move_reason,
-                subject_label,
-                query: None,
-                count: CountSpec::Exact(1),
-                from_zones: Vec::new(),
-                to_zone: None,
-            },
-            Self::ChangeStat => VisualStep {
-                timing: effective_timing,
-                conjunction,
-                action,
-                move_reason,
-                subject_label,
-                query: None,
-                count: CountSpec::Exact(1),
-                from_zones: vec![DuelZone::MonsterZone],
-                to_zone: None,
-            },
+                SummonMechanic::Standard,
+                false,
+                false,
+                false,
+                false,
+            ),
+            Self::Equip => (
+                infer_source_zones(tokens, &[DuelZone::Field]),
+                Some(DuelZone::SpellTrapZone),
+                count,
+                query,
+                SummonMechanic::Standard,
+                false,
+                false,
+                false,
+                false,
+            ),
+            Self::Excavate => (
+                vec![DuelZone::Deck],
+                None,
+                count,
+                query,
+                SummonMechanic::Standard,
+                false,
+                false,
+                false,
+                false,
+            ),
+            Self::Target => (
+                infer_source_zones(tokens, &[DuelZone::Field]),
+                None,
+                count,
+                query,
+                SummonMechanic::Standard,
+                false,
+                false,
+                false,
+                false,
+            ),
+            Self::Negate => {
+                let neg_sum = full_view.has_any_word(&["summon", "summons", "summoned"])
+                    || full_view.has_verb(ActionVerbToken::SpecialSummon)
+                    || full_view.has_verb(ActionVerbToken::NormalSummon);
+                let neg_act = full_view.has_word("activation");
+                (
+                    vec![DuelZone::Field],
+                    None,
+                    CountSpec::Exact(1),
+                    query,
+                    SummonMechanic::Standard,
+                    false,
+                    false,
+                    neg_sum,
+                    neg_act,
+                )
+            }
+            Self::PayLp
+            | Self::DamageLp { .. }
+            | Self::RecoverLp
+            | Self::RollOrCoin { .. }
+            | Self::DeclareOrRule { .. } => (
+                vec![DuelZone::Field],
+                None,
+                CountSpec::Exact(1),
+                None,
+                SummonMechanic::Standard,
+                false,
+                false,
+                false,
+                false,
+            ),
+            Self::ChangeStat { .. }
+            | Self::ChangeLevelRankScale { .. }
+            | Self::ChangePosition { .. }
+            | Self::ChangeControl { .. }
+            | Self::BattleModifier { .. }
+            | Self::CopyOrChangeProperty { .. } => (
+                vec![DuelZone::MonsterZone],
+                None,
+                CountSpec::Exact(1),
+                None,
+                SummonMechanic::Standard,
+                false,
+                false,
+                false,
+                false,
+            ),
+            Self::CounterAction { .. } => (
+                vec![DuelZone::Field],
+                None,
+                count,
+                None,
+                SummonMechanic::Standard,
+                false,
+                false,
+                false,
+                false,
+            ),
+            Self::RevealOrLook { .. } => (
+                infer_source_zones(tokens, &[DuelZone::Hand, DuelZone::Deck]),
+                None,
+                count,
+                query,
+                SummonMechanic::Standard,
+                false,
+                false,
+                false,
+                false,
+            ),
+        };
+
+        VisualStep {
+            timing: effective_timing,
+            conjunction,
+            action,
+            move_reason,
+            subject_label,
+            query: final_query,
+            count: final_count,
+            from_zones,
+            to_zone,
+            summon_mechanic,
+            targets_self,
+            uses_self_as_material,
+            uses_opponent_field_as_material,
+            is_face_down,
+            is_board_wipe: count == CountSpec::All,
+            affected_controller: TargetController::Any,
+            item_class,
+            negate_scope: NegateScope::None,
+            negates_summon,
+            negates_activation,
+            is_self_summon_drawback: false,
+            is_removal: false,
+            is_disjunctive: false,
+            is_plural_anaphora: false,
+            sub_detail,
         }
     }
 }
 
-/// Trims a clause token stream before relative/subordinate clauses (`that was ...`, `whose ...`, `where ...`, `except ...`)
-/// so subordinate verbs and zones do not pollute the main clause's `VisualStep`.
-fn top_level_action_tokens<'a>(tokens: &'a [SpannedToken<'a>]) -> &'a [SpannedToken<'a>] {
-    for (idx, tok) in tokens.iter().enumerate() {
-        if tok.in_paren {
+fn infer_summon_mechanic(tokens: &[SpannedToken<'_>], is_extra_summon: bool) -> SummonMechanic {
+    if is_extra_summon {
+        if let Some(tok) = tokens
+            .iter()
+            .find(|t| !t.in_paren && t.tok == Token::ActionVerb(ActionVerbToken::ExtraSummon))
+        {
+            let s = tok.slice;
+            if s.len() >= 6 && s[..6].eq_ignore_ascii_case("fusion") {
+                return SummonMechanic::Fusion;
+            }
+            if s.len() >= 7 && s[..7].eq_ignore_ascii_case("synchro") {
+                return SummonMechanic::Synchro;
+            }
+            if s.len() >= 3 && s[..3].eq_ignore_ascii_case("xyz") {
+                return SummonMechanic::Xyz;
+            }
+            if s.len() >= 4 && s[..4].eq_ignore_ascii_case("link") {
+                return SummonMechanic::Link;
+            }
+        }
+    }
+    if let Some((idx, tok)) = tokens
+        .iter()
+        .enumerate()
+        .find(|(_, t)| !t.in_paren && t.tok == Token::ActionVerb(ActionVerbToken::SpecialSummon))
+    {
+        let s = tok.slice;
+        if s.len() >= 6 && s[..6].eq_ignore_ascii_case("ritual") {
+            return SummonMechanic::Ritual;
+        }
+        if s.len() >= 8 && s[..8].eq_ignore_ascii_case("pendulum") {
+            return SummonMechanic::Pendulum;
+        }
+        let summons_token = tokens[idx + 1..].iter().take(20).any(|t| {
+            t.is_any_word(&["token", "tokens"])
+                || (t.tok == Token::Quoted
+                    && (t.unquoted_inner().ends_with("Token")
+                        || t.unquoted_inner().ends_with("Tokens")))
+        });
+        if summons_token {
+            return SummonMechanic::Token;
+        }
+    }
+    SummonMechanic::Standard
+}
+
+fn infer_summon_material_flags(full_tokens: &[SpannedToken<'_>]) -> (bool, bool) {
+    let cannot_pos = full_tokens
+        .iter()
+        .position(|t| t.is_word("cannot"))
+        .unwrap_or(full_tokens.len());
+    let active_slice = &full_tokens[..cannot_pos];
+
+    let uses_self = active_slice.iter().enumerate().any(|(idx, t)| {
+        (matches!(t.tok, Token::Using | Token::Including) || t.is_word("tributing"))
+            && has_self_ref(&active_slice[idx + 1..])
+    });
+
+    let mat_pos = active_slice.iter().position(|t| {
+        matches!(t.tok, Token::Using | Token::Including)
+            || t.is_any_word(&["tributing", "material", "materials"])
+    });
+    let uses_opp = match mat_pos {
+        Some(pos) => {
+            let view = ClauseTokenView::from_tokens(&active_slice[pos..]);
+            view.has_any_seq(&[
+                &["either", "field"],
+                &["either", "side"],
+                &["opponent", "controls"],
+                &["they", "control"],
+                &["opponent's", "field"],
+            ])
+        }
+        None => false,
+    };
+
+    (uses_self, uses_opp)
+}
+
+fn is_subordinate_modifier_start(tokens: &[SpannedToken<'_>], idx: usize) -> bool {
+    let tok = &tokens[idx];
+    if tok.in_paren {
+        return false;
+    }
+    if tok.tok == Token::Except || tok.slice.eq_ignore_ascii_case("where") {
+        return true;
+    }
+    if tok.is_word("but") {
+        let tail_view = ClauseTokenView::from_tokens(&tokens[idx + 1..]);
+        if tail_view.has_any_seq(&[
+            &["when", "it", "leaves", "the", "field"],
+            &["when", "they", "leave", "the", "field"],
+            &["when", "this", "card", "leaves", "the", "field"],
+            &["during", "the", "end", "phase"],
+            &["during", "your", "end", "phase"],
+            &["during", "your", "opponent's", "end", "phase"],
+            &["during", "your", "opponent's", "next", "end", "phase"],
+            &["for", "the", "rest", "of", "this", "turn"],
+            &["you", "cannot"],
+            &["unless", "you"],
+        ]) {
+            return true;
+        }
+    }
+    if tok.tok == Token::That {
+        if let Some(next) = tokens.get(idx + 1) {
+            if next.is_any_word(&["was", "were", "has", "had", "have"]) {
+                return true;
+            }
+            if next.is_any_word(&["is", "are"]) {
+                let specifies_zone = tokens[idx + 2..tokens.len().min(idx + 6)]
+                    .iter()
+                    .any(|zt| matches!(zt.tok, Token::Zone(DuelZone::Banished | DuelZone::GY)));
+                if !specifies_zone {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Excises subordinate/exclusion modifier spans (`that was ...`, `whose ...`, `where ...`, `except ...`)
+/// while preserving any main clause tokens after a following top-level comma, conjunction,
+/// source/destination preposition (`from <Zone>`, `to <Zone>`), or passive main-clause predicate.
+pub(crate) fn top_level_action_tokens<'a>(
+    tokens: &'a [SpannedToken<'a>],
+) -> Cow<'a, [SpannedToken<'a>]> {
+    let Some(first_sub_idx) =
+        (0..tokens.len()).find(|&idx| is_subordinate_modifier_start(tokens, idx))
+    else {
+        return Cow::Borrowed(tokens);
+    };
+
+    let mut out = Vec::with_capacity(tokens.len());
+    out.extend_from_slice(&tokens[..first_sub_idx]);
+    let mut i = first_sub_idx;
+    while i < tokens.len() {
+        if is_subordinate_modifier_start(tokens, i) {
+            let started_with_that = tokens[i].tok == Token::That;
+            i += 1;
+            while i < tokens.len() {
+                let t = &tokens[i];
+                if !t.in_paren {
+                    if matches!(
+                        t.tok,
+                        Token::Comma
+                            | Token::Semicolon
+                            | Token::Colon
+                            | Token::Period
+                            | Token::Conjunction(_)
+                    ) {
+                        break;
+                    }
+                    if started_with_that {
+                        // Resume at main-clause passive or active predicate (`are destroyed`, `is banished`, `are returned`, `are sent`, `gains`, `cannot`, etc.)
+                        if (t.is_any_word(&["is", "are"])
+                            && tokens.get(i + 1).is_some_and(|n| {
+                                n.is_any_word(&[
+                                    "destroyed",
+                                    "banished",
+                                    "returned",
+                                    "sent",
+                                    "shuffled",
+                                    "negated",
+                                    "changed",
+                                    "flipped",
+                                    "halved",
+                                    "doubled",
+                                    "increased",
+                                    "decreased",
+                                    "reduced",
+                                    "removed",
+                                ]) || matches!(
+                                    n.tok,
+                                    Token::ActionVerb(
+                                        ActionVerbToken::Destroy
+                                            | ActionVerbToken::Return
+                                            | ActionVerbToken::Send
+                                            | ActionVerbToken::Shuffle
+                                            | ActionVerbToken::Negate
+                                            | ActionVerbToken::ChangeStat
+                                    ) | Token::Zone(DuelZone::Banished)
+                                )
+                            }))
+                            || t.is_any_word(&[
+                                "gains", "loses", "cannot", "must", "give", "gives", "become",
+                                "becomes",
+                            ])
+                        {
+                            break;
+                        }
+                        // Resume at source/destination zone prepositions (`from your GY`, `to your hand`, `to Defense Position`)
+                        // when not part of a passive participle inside the relative clause (`Summoned from`, `sent from`, `banished from`).
+                        let next_has_zone_or_pos =
+                            tokens[i + 1..tokens.len().min(i + 5)].iter().any(|zt| {
+                                matches!(zt.tok, Token::Zone(_))
+                                    || zt.is_any_word(&["position", "positions"])
+                            });
+                        if t.is_any_word(&["from", "to", "into", "onto"])
+                            && next_has_zone_or_pos
+                            && !tokens.get(i.wrapping_sub(1)).is_some_and(|p| {
+                                p.is_any_word(&[
+                                    "summoned",
+                                    "ed",
+                                    "sent",
+                                    "banished",
+                                    "destroyed",
+                                    "returned",
+                                    "added",
+                                    "discarded",
+                                    "detached",
+                                ]) || (matches!(
+                                    p.tok,
+                                    Token::ActionVerb(
+                                        ActionVerbToken::SpecialSummon
+                                            | ActionVerbToken::ExtraSummon
+                                            | ActionVerbToken::NormalSummon
+                                    )
+                                ) && crate::query::contains_ignore_ascii_case(
+                                    p.slice, "summoned",
+                                ))
+                            })
+                        {
+                            break;
+                        }
+                    }
+                }
+                i += 1;
+            }
+        } else {
+            out.push(tokens[i]);
+            i += 1;
+        }
+    }
+    Cow::Owned(out)
+}
+
+pub(crate) fn is_negated_token_window(tokens: &[SpannedToken<'_>], idx: usize) -> bool {
+    let start = idx.saturating_sub(20);
+    for (dist, pos) in (start..idx).rev().enumerate() {
+        let t = &tokens[pos];
+        if t.in_paren {
             continue;
         }
-        if tok.tok == Token::Except {
-            return &tokens[..idx];
-        }
-        if tok.slice.eq_ignore_ascii_case("whose") || tok.slice.eq_ignore_ascii_case("where") {
-            return &tokens[..idx];
-        }
-        if tok.tok == Token::That {
-            if let Some(next) = tokens.get(idx + 1) {
-                if next.slice.eq_ignore_ascii_case("was")
-                    || next.slice.eq_ignore_ascii_case("were")
-                    || next.slice.eq_ignore_ascii_case("is")
-                    || next.slice.eq_ignore_ascii_case("are")
-                    || next.slice.eq_ignore_ascii_case("has")
-                    || next.slice.eq_ignore_ascii_case("had")
-                {
-                    return &tokens[..idx];
-                }
-            }
-        }
-    }
-    tokens
-}
-
-fn is_negated_token_window(tokens: &[SpannedToken<'_>], idx: usize) -> bool {
-    let start = idx.saturating_sub(6);
-    for t in tokens[start..idx].iter().rev() {
         if matches!(
             t.tok,
-            Token::Period | Token::Semicolon | Token::Colon | Token::Comma
-        ) {
+            Token::Period | Token::Semicolon | Token::Colon | Token::Conjunction(_)
+        ) || t.is_any_word(&["then", "but", "also"])
+        {
             break;
+        }
+        if t.tok == Token::Comma {
+            // Only continue across a comma when `idx` is part of a `cannot X, Y, or Z` coordination
+            let is_coord_list = tokens
+                .get(idx.wrapping_sub(1))
+                .is_some_and(|p| p.tok == Token::Or || p.is_word("nor"))
+                || tokens
+                    .get(idx + 1)
+                    .is_some_and(|n| matches!(n.tok, Token::Comma | Token::Or));
+            if !is_coord_list {
+                break;
+            }
         }
         if t.slice.eq_ignore_ascii_case("cannot")
             || t.slice.eq_ignore_ascii_case("can't")
@@ -762,8 +2770,235 @@ fn is_negated_token_window(tokens: &[SpannedToken<'_>], idx: usize) -> bool {
             || t.slice.eq_ignore_ascii_case("neither")
             || t.slice.eq_ignore_ascii_case("never")
             || t.slice.eq_ignore_ascii_case("without")
-            || t.slice.eq_ignore_ascii_case("instead")
-            || t.slice.eq_ignore_ascii_case("would")
+            || (t.slice.eq_ignore_ascii_case("instead")
+                && tokens.get(pos + 1).is_some_and(|n| n.is_word("of")))
+        {
+            return true;
+        }
+        if dist <= 3 && t.slice.eq_ignore_ascii_case("would") {
+            return true;
+        }
+    }
+    false
+}
+
+pub(crate) fn is_passive_summon_noun(tokens: &[SpannedToken<'_>], idx: usize) -> bool {
+    let verb_slice = tokens[idx].slice;
+    if crate::query::contains_ignore_ascii_case(verb_slice, "summoned")
+        || crate::query::contains_ignore_ascii_case(verb_slice, "summoning")
+        || crate::query::contains_ignore_ascii_case(verb_slice, "setting")
+    {
+        return true;
+    }
+    if tokens.get(idx + 1).is_some_and(|next| {
+        next.slice.eq_ignore_ascii_case("ed") || next.slice.eq_ignore_ascii_case("ing")
+    }) {
+        return true;
+    }
+    // 3rd-person singular `Special Summons`, `Fusion Summons`, etc.
+    if (verb_slice.ends_with('s') || verb_slice.ends_with('S'))
+        && !verb_slice.ends_with("Set")
+        && !verb_slice.ends_with("set")
+    {
+        if idx == 0 {
+            return true;
+        }
+        let prev = &tokens[idx - 1];
+        if matches!(prev.tok, Token::Number(_) | Token::CountPlus(_))
+            || prev.is_any_word(&[
+                "no",
+                "any",
+                "all",
+                "both",
+                "more",
+                "fewer",
+                "additional",
+                "extra",
+                "other",
+                "their",
+                "your",
+                "its",
+                "these",
+                "those",
+                "the",
+                "of",
+                "for",
+                "by",
+                "with",
+                "to",
+                "from",
+                "into",
+            ])
+        {
+            return true;
+        }
+        let clause_start = tokens[..idx]
+            .iter()
+            .rposition(|pt| !pt.in_paren && pt.tok == Token::Comma)
+            .map(|p| p + 1)
+            .unwrap_or(0);
+        if tokens[clause_start..idx].iter().any(|pt| {
+            !pt.in_paren
+                && (pt.tok == Token::That
+                    || pt.is_any_word(&[
+                        "if", "when", "while", "time", "whenever", "unless", "until", "before",
+                        "after", "who", "which", "whether",
+                    ]))
+        }) {
+            return true;
+        }
+        return false;
+    }
+    if idx == 0 {
+        return false;
+    }
+    if tokens
+        .get(idx + 1)
+        .is_some_and(|n| n.is_any_word(&["cannot", "can't", "is", "was"]))
+        && tokens.get(idx + 2).is_some_and(|n2| n2.is_word("be"))
+    {
+        return true;
+    }
+    let prev_tok = &tokens[idx - 1];
+    if prev_tok.is_any_word(&["can", "must", "may"])
+        || (prev_tok.is_word("also")
+            && idx >= 2
+            && tokens[idx - 2].is_any_word(&["can", "must", "may"]))
+    {
+        return false;
+    }
+    if prev_tok.slice.ends_with("'s")
+        || prev_tok.slice.ends_with("s'")
+        || prev_tok.is_any_word(&[
+            "a", "an", "the", "this", "that", "its", "your", "their", "each", "every", "no", "any",
+        ])
+    {
+        return true;
+    }
+    if idx >= 2 && tokens[idx - 2].is_word("material") && tokens[idx - 1].is_word("to") {
+        return true;
+    }
+    let lookback_start = idx.saturating_sub(12);
+    for pos in (lookback_start..idx).rev() {
+        let p = &tokens[pos];
+        if p.in_paren {
+            continue;
+        }
+        if matches!(p.tok, Token::SubType(_))
+            || (p.tok == Token::Comma
+                && tokens
+                    .get(pos.wrapping_sub(1))
+                    .is_some_and(|prev| matches!(prev.tok, Token::SubType(_))))
+            || (p.is_any_word(&["or", "and"])
+                && tokens
+                    .get(pos.wrapping_sub(1))
+                    .is_some_and(|prev| matches!(prev.tok, Token::SubType(_) | Token::Comma)))
+        {
+            continue;
+        }
+        if matches!(
+            p.tok,
+            Token::Comma | Token::LParen | Token::RParen | Token::HeadCategory(_)
+        ) || p.is_any_word(&["can", "must", "to", "and", "or", "then", "also"])
+        {
+            break;
+        }
+        if p.is_any_word(&[
+            "for", "of", "during", "after", "before", "unless", "when", "if", "while", "time",
+            "until", "by", "a", "an", "the",
+        ]) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Skips a leading comma-delimited trigger or state condition (`"If ..., "`, `"When ..., "`,
+/// `"While ..., "`, `"Each time ..., "`, `"Whenever ..., "`, `"As long as ..., "`) so verbs
+/// inside the leading condition are never extracted as active resolution steps (`DC-B4`).
+pub(crate) fn skip_leading_condition_clause<'a>(
+    tokens: &'a [SpannedToken<'a>],
+) -> &'a [SpannedToken<'a>] {
+    if tokens.is_empty() {
+        return tokens;
+    }
+
+    let is_cond_starter_at = |slice: &[SpannedToken<'_>]| -> bool {
+        let Some(first) = slice.first() else {
+            return false;
+        };
+        if first.in_paren {
+            return false;
+        }
+        first.is_any_word(&["if", "when", "while", "whenever"])
+            || (first.is_word("each") && slice.get(1).is_some_and(|n| n.is_word("time")))
+            || (first.is_word("as")
+                && slice.get(1).is_some_and(|n| n.is_word("long"))
+                && slice.get(2).is_some_and(|n| n.is_word("as")))
+    };
+
+    let mut cur = 0usize;
+    if !is_cond_starter_at(tokens) {
+        if let Some(first_comma) = tokens[..tokens.len().min(6)]
+            .iter()
+            .position(|t| !t.in_paren && t.tok == Token::Comma)
+        {
+            if is_cond_starter_at(&tokens[first_comma + 1..]) {
+                cur = first_comma + 1;
+            } else {
+                return tokens;
+            }
+        } else {
+            return tokens;
+        }
+    }
+
+    while let Some(rel_comma) = tokens[cur..]
+        .iter()
+        .position(|t| !t.in_paren && t.tok == Token::Comma)
+    {
+        let after_comma = cur + rel_comma + 1;
+        if after_comma >= tokens.len() {
+            break;
+        }
+        let next_tok = &tokens[after_comma];
+        if matches!(next_tok.tok, Token::Or | Token::And)
+            && tokens
+                .get(after_comma + 1)
+                .is_some_and(|t2| t2.is_any_word(&["if", "when", "while", "whenever", "flipped"]))
+        {
+            cur = after_comma + 1;
+            continue;
+        }
+        return &tokens[after_comma..];
+    }
+
+    tokens
+}
+
+fn verb_modifies_lp(tokens: &[SpannedToken<'_>], verb_idx: usize) -> bool {
+    let after_end = (verb_idx + 8).min(tokens.len());
+    for t in &tokens[verb_idx + 1..after_end] {
+        if t.in_paren {
+            continue;
+        }
+        if matches!(
+            t.tok,
+            Token::Comma | Token::StatKw(_) | Token::LevelRankLinkKw(_)
+        ) || t.is_any_word(&[
+            "equal", "for", "until", "effect", "effects", "level", "rank",
+        ]) {
+            break;
+        }
+        if t.is_any_word(&["lp", "life"]) {
+            return true;
+        }
+    }
+    if tokens[verb_idx].is_any_word(&["halved", "halve", "halves"]) && verb_idx >= 2 {
+        let before_start = verb_idx.saturating_sub(4);
+        if tokens[before_start..verb_idx]
+            .iter()
+            .any(|t| !t.in_paren && t.is_any_word(&["lp", "points"]))
         {
             return true;
         }
@@ -771,26 +3006,52 @@ fn is_negated_token_window(tokens: &[SpannedToken<'_>], idx: usize) -> bool {
     false
 }
 
-fn is_passive_summon_noun(tokens: &[SpannedToken<'_>], idx: usize) -> bool {
-    if idx == 0 {
-        return false;
-    }
-    let prev = &tokens[idx - 1];
-    if (prev.slice.eq_ignore_ascii_case("its")
-        || prev.slice.eq_ignore_ascii_case("a")
-        || prev.slice.eq_ignore_ascii_case("the"))
-        && idx >= 2
-    {
-        let prev2 = &tokens[idx - 2];
-        if prev2.slice.eq_ignore_ascii_case("for")
-            || prev2.slice.eq_ignore_ascii_case("of")
-            || prev2.slice.eq_ignore_ascii_case("during")
-            || prev2.slice.eq_ignore_ascii_case("after")
-        {
-            return true;
+fn find_passive_main_verb(tokens: &[SpannedToken<'_>], participle: &str) -> Option<usize> {
+    for (idx, t) in tokens.iter().enumerate() {
+        if t.in_paren || !t.is_word(participle) || is_negated_token_window(tokens, idx) {
+            continue;
+        }
+        let prev_is_aux = (idx >= 1 && tokens[idx - 1].is_any_word(&["is", "are"]))
+            || (idx >= 2
+                && tokens[idx - 2].is_any_word(&["is", "are"])
+                && tokens[idx - 1].is_word("also"));
+        if !prev_is_aux {
+            continue;
+        }
+        if tokens.get(idx + 1).is_some_and(|n| n.is_word("instead")) {
+            continue;
+        }
+        let is_rel_that = |pos: usize| -> bool {
+            tokens[pos].tok == Token::That
+                && tokens.get(pos + 1).is_some_and(|n| {
+                    n.is_any_word(&["is", "are", "was", "were", "has", "have", "had"])
+                })
+        };
+        let clause_start = tokens[..idx]
+            .iter()
+            .rposition(|pt| !pt.in_paren && pt.tok == Token::Comma)
+            .filter(|&c_pos| {
+                !(0..c_pos).any(|p| {
+                    !tokens[p].in_paren
+                        && (is_rel_that(p) || tokens[p].is_any_word(&["which", "who"]))
+                })
+            })
+            .map(|p| p + 1)
+            .unwrap_or(0);
+        let in_subordinate = (clause_start..idx).any(|p| {
+            let pt = &tokens[p];
+            !pt.in_paren
+                && (is_rel_that(p)
+                    || pt.is_any_word(&[
+                        "if", "when", "while", "unless", "whether", "until", "before", "after",
+                        "time", "where", "whose", "which", "who",
+                    ]))
+        });
+        if !in_subordinate {
+            return Some(idx);
         }
     }
-    false
+    None
 }
 
 /// Extracts one or more `VisualStep` transitions from a clause snippet using `logos` tokens.
@@ -804,224 +3065,1794 @@ pub fn extract_steps_from_clause(
     if trimmed.is_empty() {
         return Vec::new();
     }
-
     let full_tokens = tokenize_psct(trimmed);
-    let tokens = top_level_action_tokens(&full_tokens);
-    let count = parse_count_spec_tokens(tokens);
-    let subject = extract_subject_label(trimmed, &full_tokens);
+    let mut steps = extract_steps_from_clause_with_tokens(
+        trimmed,
+        &full_tokens,
+        timing,
+        conjunction,
+        attached_query,
+    );
+    for st in &mut steps {
+        if st.move_reason == Some(MoveReason::AddToHand) && st.from_zones.is_empty() {
+            st.from_zones.push(DuelZone::Deck);
+        }
+    }
+    steps
+}
 
-    let has_active_verb = |target: ActionVerbToken| -> bool {
-        tokens.iter().enumerate().any(|(idx, t)| {
+pub(crate) fn extract_steps_from_clause_with_tokens(
+    source_text: &str,
+    full_tokens: &[SpannedToken<'_>],
+    timing: StepTiming,
+    conjunction: Option<ConjunctionKind>,
+    attached_query: Option<CardQuery>,
+) -> Vec<VisualStep> {
+    if full_tokens.is_empty() {
+        return Vec::new();
+    }
+
+    // DC-04: Trigger conditions before `:` do not execute board transitions, except pre-PSCT
+    // imperative coin/die clauses after a comma (e.g. `"When this card is Summoned, toss a coin:"`).
+    if timing == StepTiming::Condition {
+        if let Some(comma_idx) = full_tokens
+            .iter()
+            .position(|t| !t.in_paren && t.tok == Token::Comma)
+        {
+            let after_comma = &full_tokens[comma_idx + 1..];
+            let after_view = ClauseTokenView::from_tokens(after_comma);
+            if after_view.has_any_seq(&[&["toss", "a", "coin"], &["roll", "a", "six-sided", "die"]])
+            {
+                let sub_detail = if after_view.has_word("coin") {
+                    SubActionDetail::CoinToss
+                } else {
+                    SubActionDetail::DiceRoll
+                };
+                return vec![
+                    ClauseActionSpec::RollOrCoin { sub_detail }.into_visual_step(
+                        after_comma,
+                        after_comma,
+                        StepTiming::Resolution,
+                        None,
+                        extract_subject_label(source_text, full_tokens),
+                        None,
+                        CountSpec::Exact(1),
+                    ),
+                ];
+            }
+        }
+        return Vec::new();
+    }
+
+    let body_tokens = if timing == StepTiming::Resolution {
+        skip_leading_condition_clause(full_tokens)
+    } else {
+        full_tokens
+    };
+    let tokens_cow = top_level_action_tokens(body_tokens);
+    let tokens: &[SpannedToken<'_>] = &tokens_cow;
+    let view = ClauseTokenView::from_tokens(tokens);
+    let full_view = ClauseTokenView::from_tokens(body_tokens);
+    let subject = extract_subject_label(source_text, body_tokens);
+
+    if timing == StepTiming::Resolution && full_view.has_any_word(&["effect", "effects"]) {
+        if let Some(become_idx) = body_tokens.iter().enumerate().position(|(idx, t)| {
             !t.in_paren
-                && match target {
-                    ActionVerbToken::Tribute => {
-                        (t.tok == Token::ActionVerb(ActionVerbToken::Tribute)
-                            || (t.tok == Token::HeadCategory(HeadCategory::Tribute)
-                                && t.slice.eq_ignore_ascii_case("tribute")))
-                            && !is_negated_token_window(tokens, idx)
-                    }
-                    _ => {
-                        t.tok == Token::ActionVerb(target) && !is_negated_token_window(tokens, idx)
+                && t.is_any_word(&["becomes", "become"])
+                && body_tokens[..idx]
+                    .iter()
+                    .any(|pt| !pt.in_paren && pt.is_any_word(&["effect", "effects"]))
+                && body_tokens
+                    .get(idx + 1)
+                    .is_some_and(|nt| nt.tok == Token::Quoted)
+        }) {
+            let first_q = &body_tokens[become_idx + 1];
+            if let Some(last_q) = body_tokens[become_idx + 1..]
+                .iter()
+                .rfind(|t| t.tok == Token::Quoted)
+            {
+                let start_b = first_q.span.start.saturating_add(1);
+                let end_b = last_q.span.end.saturating_sub(1);
+                if start_b < end_b && end_b <= source_text.len() {
+                    let inner_str = source_text[start_b..end_b].trim();
+                    if inner_str.contains(' ') {
+                        let inner_tokens = tokenize_psct(inner_str);
+                        let mut inner_steps = extract_steps_from_clause_with_tokens(
+                            inner_str,
+                            &inner_tokens,
+                            StepTiming::Resolution,
+                            None,
+                            attached_query.clone(),
+                        );
+                        if !inner_steps.is_empty() {
+                            for ist in &mut inner_steps {
+                                if ist.move_reason == Some(MoveReason::AddToHand) {
+                                    ist.affected_controller = TargetController::SelfControl;
+                                    if ist.from_zones.is_empty() {
+                                        if inner_tokens
+                                            .iter()
+                                            .any(|t| t.tok == Token::Zone(DuelZone::GY))
+                                        {
+                                            ist.from_zones.push(DuelZone::GY);
+                                        } else if inner_tokens
+                                            .iter()
+                                            .any(|t| t.tok == Token::Zone(DuelZone::Banished))
+                                        {
+                                            ist.from_zones.push(DuelZone::Banished);
+                                        } else if inner_tokens
+                                            .iter()
+                                            .any(|t| t.tok == Token::Zone(DuelZone::Deck))
+                                        {
+                                            ist.from_zones.push(DuelZone::Deck);
+                                        }
+                                    }
+                                }
+                            }
+                            let mut out = Vec::with_capacity(1 + inner_steps.len());
+                            out.push(
+                                ClauseActionSpec::CopyOrChangeProperty {
+                                    sub_detail: SubActionDetail::CopyEffect,
+                                }
+                                .into_visual_step(
+                                    body_tokens,
+                                    body_tokens,
+                                    timing,
+                                    conjunction,
+                                    subject,
+                                    attached_query,
+                                    CountSpec::Exact(1),
+                                ),
+                            );
+                            out.extend(inner_steps);
+                            return out;
+                        }
                     }
                 }
-        })
+            }
+        }
+    }
+
+    let is_active_verb_at = |idx: usize, target: ActionVerbToken| -> bool {
+        let t = &tokens[idx];
+        if t.in_paren || is_negated_token_window(tokens, idx) {
+            return false;
+        }
+        match target {
+            ActionVerbToken::Tribute => is_active_tribute_verb_at(tokens, idx),
+            ActionVerbToken::Draw => {
+                t.tok == Token::ActionVerb(ActionVerbToken::Draw)
+                    && !tokens.get(idx + 1).is_some_and(|n| n.is_word("phase"))
+                    && !tokens.get(idx.wrapping_sub(1)).is_some_and(|p| {
+                        p.is_any_word(&["normal", "your", "their", "its", "a", "the"])
+                    })
+                    && !(idx >= 2
+                        && tokens[idx - 1].is_any_word(&["you", "they", "opponent"])
+                        && tokens[idx - 2].is_any_word(&["card", "cards"]))
+            }
+            ActionVerbToken::Banish => {
+                if t.tok != Token::ActionVerb(ActionVerbToken::Banish) {
+                    return false;
+                }
+                if t.slice
+                    .get(..7)
+                    .is_some_and(|p| p.eq_ignore_ascii_case("removed"))
+                {
+                    let prev_is_aux = idx >= 1 && tokens[idx - 1].is_any_word(&["is", "are"]);
+                    let has_rel_or_cond = (0..idx).any(|p| {
+                        let pt = &tokens[p];
+                        !pt.in_paren
+                            && ((pt.tok == Token::That
+                                && tokens
+                                    .get(p + 1)
+                                    .is_some_and(|n| n.is_any_word(&["is", "are", "was", "were"])))
+                                || pt.is_any_word(&["if", "when", "while", "which", "who"]))
+                    });
+                    return prev_is_aux && !has_rel_or_cond;
+                }
+                true
+            }
+            _ => t.tok == Token::ActionVerb(target),
+        }
     };
+
+    let find_active_verb = |target: ActionVerbToken| -> Option<usize> {
+        (0..tokens.len()).find(|&idx| is_active_verb_at(idx, target))
+    };
+
+    let find_active_verbs = |target: ActionVerbToken| -> Vec<usize> {
+        let mut out = Vec::new();
+        for idx in 0..tokens.len() {
+            if is_active_verb_at(idx, target) {
+                if let Some(&prev_idx) = out.last() {
+                    let between = &tokens[prev_idx + 1..idx];
+                    let has_coord = between.iter().any(|t| {
+                        !t.in_paren && matches!(t.tok, Token::Or | Token::And | Token::AndOr)
+                    });
+                    let has_or = between.iter().any(|t| !t.in_paren && t.tok == Token::Or);
+                    let has_subord = between.iter().any(|t| {
+                        !t.in_paren
+                            && t.is_any_word(&["when", "while", "until", "unless", "by", "before"])
+                    });
+                    if !has_coord || (has_subord && !has_or) {
+                        continue;
+                    }
+                }
+                out.push(idx);
+            }
+        }
+        out
+    };
+
+    let has_active_verb = |target: ActionVerbToken| -> bool { find_active_verb(target).is_some() };
 
     let has_zone = |zone: DuelZone| -> bool {
-        full_tokens
+        tokens
             .iter()
             .any(|t| !t.in_paren && t.tok == Token::Zone(zone))
+            || body_tokens
+                .iter()
+                .any(|t| !t.in_paren && t.tok == Token::Zone(zone))
     };
 
-    let mut specs = Vec::new();
+    let is_counter_clause = view.has_counter_noun() && !view.has_seq(&["counter", "trap"]);
+    let has_by_banishing_materials = full_view.has_any_seq(&[
+        &["by", "banishing", "fusion", "materials"],
+        &["by", "banishing", "synchro", "materials"],
+    ]);
+    let has_by_shuffling_materials =
+        full_view.has_any_seq(&[&["by", "shuffling", "fusion", "materials"]]);
 
-    if has_active_verb(ActionVerbToken::Discard) {
-        specs.push(ClauseActionSpec::Discard);
+    let mut specs: Vec<(usize, ClauseActionSpec)> = Vec::new();
+
+    for pos in find_active_verbs(ActionVerbToken::Discard) {
+        specs.push((pos, ClauseActionSpec::Discard));
     }
-    if has_active_verb(ActionVerbToken::Draw) {
-        specs.push(ClauseActionSpec::Draw);
+    for pos in find_active_verbs(ActionVerbToken::Draw) {
+        specs.push((pos, ClauseActionSpec::Draw));
     }
-    if has_active_verb(ActionVerbToken::Detach) {
-        specs.push(ClauseActionSpec::Detach);
+    for pos in find_active_verbs(ActionVerbToken::Detach) {
+        specs.push((pos, ClauseActionSpec::Detach));
     }
-    if has_active_verb(ActionVerbToken::Tribute) {
-        specs.push(ClauseActionSpec::Tribute);
+    for pos in find_active_verbs(ActionVerbToken::Tribute) {
+        specs.push((pos, ClauseActionSpec::Tribute));
     }
-    if has_active_verb(ActionVerbToken::Banish) {
-        specs.push(ClauseActionSpec::Banish);
+    let banish_positions = {
+        let mut v = find_active_verbs(ActionVerbToken::Banish);
+        if v.is_empty() && timing == StepTiming::Resolution {
+            if let Some(p_pos) = find_passive_main_verb(tokens, "banished") {
+                v.push(p_pos);
+            }
+        }
+        v
+    };
+    for pos in banish_positions {
+        let is_banish_as_material = full_view.has_any_seq(&[
+            &["as", "fusion", "material"],
+            &["as", "synchro", "material"],
+        ]) && full_view.has_seq(&["if", "summoning"]);
+        if !has_by_banishing_materials && !is_banish_as_material {
+            let sub_detail = if full_view.has_any_seq(&[
+                &["until", "the", "end", "phase"],
+                &["until", "the", "end", "of", "this", "turn"],
+                &["until", "your", "next"],
+            ]) {
+                SubActionDetail::TemporaryBanishUntilEndPhase
+            } else {
+                SubActionDetail::None
+            };
+            specs.push((pos, ClauseActionSpec::Banish { sub_detail }));
+        }
     }
-    if has_active_verb(ActionVerbToken::Send) && has_zone(DuelZone::GY) {
-        specs.push(ClauseActionSpec::SendToGy);
-    } else if has_active_verb(ActionVerbToken::Place)
-        && has_zone(DuelZone::Deck)
-        && tokens
-            .iter()
-            .any(|t| t.slice.eq_ignore_ascii_case("top") || t.slice.eq_ignore_ascii_case("bottom"))
-    {
-        specs.push(ClauseActionSpec::PlaceOnDeck);
+    let send_positions = {
+        let mut v = find_active_verbs(ActionVerbToken::Send);
+        if v.is_empty() && timing == StepTiming::Resolution {
+            if let Some(p_pos) = find_passive_main_verb(tokens, "sent") {
+                v.push(p_pos);
+            }
+        }
+        v
+    };
+    for pos in send_positions {
+        if has_zone(DuelZone::GY) || view.has_any_seq(&[&["top", "card"], &["top", "cards"]]) {
+            specs.push((pos, ClauseActionSpec::SendToGy));
+        }
     }
-    if has_active_verb(ActionVerbToken::Add) && has_zone(DuelZone::Hand) {
-        specs.push(ClauseActionSpec::AddToHand);
-    }
-    if !matches!(timing, StepTiming::Target | StepTiming::Condition) {
-        let is_extra_summon = tokens.iter().enumerate().any(|(idx, t)| {
-            !t.in_paren
-                && t.tok == Token::ActionVerb(ActionVerbToken::ExtraSummon)
-                && !is_negated_token_window(tokens, idx)
-                && !is_passive_summon_noun(tokens, idx)
-        });
-        let is_special_summon = is_extra_summon
-            || tokens.iter().enumerate().any(|(idx, t)| {
-                !t.in_paren
-                    && t.tok == Token::ActionVerb(ActionVerbToken::SpecialSummon)
-                    && !is_negated_token_window(tokens, idx)
-                    && !is_passive_summon_noun(tokens, idx)
-            });
-        if is_special_summon {
-            specs.push(ClauseActionSpec::SpecialSummon { is_extra_summon });
-        } else {
-            let is_normal_summon = tokens.iter().enumerate().any(|(idx, t)| {
-                !t.in_paren
-                    && t.tok == Token::ActionVerb(ActionVerbToken::NormalSummon)
-                    && !is_negated_token_window(tokens, idx)
-                    && !is_passive_summon_noun(tokens, idx)
-            });
-            if is_normal_summon {
-                specs.push(ClauseActionSpec::NormalSummon);
+    for pos in find_active_verbs(ActionVerbToken::Place) {
+        if !is_counter_clause {
+            if has_zone(DuelZone::Deck)
+                && tokens.iter().any(|t| {
+                    t.slice.eq_ignore_ascii_case("top") || t.slice.eq_ignore_ascii_case("bottom")
+                })
+            {
+                specs.push((pos, ClauseActionSpec::PlaceOnDeck));
+            } else if has_zone(DuelZone::Field) || view.has_seq(&["field", "spell"]) {
+                specs.push((
+                    pos,
+                    ClauseActionSpec::PlaceInZone {
+                        zone: DuelZone::Field,
+                        sub_detail: SubActionDetail::PlaceInFieldZone,
+                    },
+                ));
+            } else if has_zone(DuelZone::SpellTrapZone)
+                || view.has_any_seq(&[
+                    &["face-up", "on", "your", "field"],
+                    &["face-up", "on", "either", "field"],
+                    &["face-up", "on", "the", "field"],
+                    &["face-up", "in", "your", "field"],
+                ])
+            {
+                let is_pend = body_tokens.iter().any(|t| {
+                    t.slice
+                        .as_bytes()
+                        .windows(8)
+                        .any(|w| w.eq_ignore_ascii_case(b"pendulum"))
+                });
+                specs.push((
+                    pos,
+                    ClauseActionSpec::PlaceInZone {
+                        zone: DuelZone::SpellTrapZone,
+                        sub_detail: if is_pend {
+                            SubActionDetail::PlaceInPendulumZone
+                        } else {
+                            SubActionDetail::PlaceInSpellTrapZone
+                        },
+                    },
+                ));
             }
         }
     }
-    if has_active_verb(ActionVerbToken::Destroy) {
-        specs.push(ClauseActionSpec::Destroy);
-    }
-    if has_active_verb(ActionVerbToken::Return) && has_zone(DuelZone::Hand) {
-        specs.push(ClauseActionSpec::ReturnToHand);
-    } else if (has_active_verb(ActionVerbToken::Shuffle)
-        || has_active_verb(ActionVerbToken::Return))
-        && (has_zone(DuelZone::Deck) || has_zone(DuelZone::ExtraDeck))
-    {
-        specs.push(ClauseActionSpec::ShuffleIntoDeck);
+    for pos in (0..tokens.len()).filter(|&idx| is_active_verb_at(idx, ActionVerbToken::Add)) {
+        let adds_to_extra_deck = view.has_any_seq(&[
+            &["to", "your", "extra", "deck"],
+            &["to", "the", "extra", "deck"],
+            &["extra", "deck", "face-up"],
+        ]) && !view.has_any_seq(&[
+            &["to", "your", "hand"],
+            &["to", "their", "hand"],
+            &["to", "the", "hand"],
+        ]);
+        if adds_to_extra_deck {
+            specs.push((pos, ClauseActionSpec::AddToExtraDeckFaceUp));
+        } else if has_zone(DuelZone::Hand) {
+            specs.push((pos, ClauseActionSpec::AddToHand));
+        } else if has_zone(DuelZone::ExtraDeck) {
+            specs.push((pos, ClauseActionSpec::AddToExtraDeckFaceUp));
+        }
     }
     if !matches!(timing, StepTiming::Target | StepTiming::Condition) {
-        let has_set_verb = tokens.iter().enumerate().any(|(idx, t)| {
+        let mut summon_positions: Vec<(usize, bool)> = Vec::new();
+        for (idx, t) in tokens.iter().enumerate() {
+            if t.in_paren
+                || is_negated_token_window(tokens, idx)
+                || is_passive_summon_noun(tokens, idx)
+            {
+                continue;
+            }
+            let is_extra = match t.tok {
+                Token::ActionVerb(ActionVerbToken::ExtraSummon) => true,
+                Token::ActionVerb(ActionVerbToken::SpecialSummon) => false,
+                _ => continue,
+            };
+            if let Some(&(prev_idx, _)) = summon_positions.last() {
+                let between = &tokens[prev_idx + 1..idx];
+                let has_coord = between.iter().any(|bt| {
+                    !bt.in_paren && matches!(bt.tok, Token::Or | Token::And | Token::AndOr)
+                });
+                let has_or = between.iter().any(|bt| !bt.in_paren && bt.tok == Token::Or);
+                let has_subord = between.iter().any(|bt| {
+                    !bt.in_paren
+                        && bt.is_any_word(&["when", "while", "until", "unless", "by", "before"])
+                });
+                if !has_coord || (has_subord && !has_or) {
+                    continue;
+                }
+            }
+            summon_positions.push((idx, is_extra));
+        }
+        if !summon_positions.is_empty() {
+            let sub_detail = if has_by_banishing_materials {
+                SubActionDetail::ByBanishingMaterials
+            } else if has_by_shuffling_materials {
+                SubActionDetail::ByShufflingMaterials
+            } else {
+                SubActionDetail::None
+            };
+            for (pos, is_extra_summon) in summon_positions {
+                specs.push((
+                    pos,
+                    ClauseActionSpec::SpecialSummon {
+                        is_extra_summon,
+                        sub_detail,
+                    },
+                ));
+            }
+        } else if let Some(pos) = tokens.iter().enumerate().find_map(|(idx, t)| {
+            (!t.in_paren
+                && t.tok == Token::ActionVerb(ActionVerbToken::NormalSummon)
+                && !is_negated_token_window(tokens, idx)
+                && !is_passive_summon_noun(tokens, idx))
+            .then_some(idx)
+        }) {
+            specs.push((pos, ClauseActionSpec::NormalSummon));
+        }
+    }
+    let destroy_positions = {
+        let mut v = find_active_verbs(ActionVerbToken::Destroy);
+        if v.is_empty() && timing == StepTiming::Resolution {
+            if let Some(p_pos) = find_passive_main_verb(tokens, "destroyed") {
+                v.push(p_pos);
+            }
+        }
+        v
+    };
+    for pos in destroy_positions {
+        specs.push((pos, ClauseActionSpec::Destroy));
+    }
+    let return_positions = {
+        let mut v = find_active_verbs(ActionVerbToken::Return);
+        if v.is_empty() && timing == StepTiming::Resolution {
+            if let Some(p_pos) = find_passive_main_verb(tokens, "returned") {
+                v.push(p_pos);
+            }
+        }
+        v
+    };
+    for pos in return_positions {
+        if has_zone(DuelZone::Hand) {
+            specs.push((pos, ClauseActionSpec::ReturnToHand));
+        } else if has_zone(DuelZone::Deck) || has_zone(DuelZone::ExtraDeck) {
+            specs.push((pos, ClauseActionSpec::ShuffleIntoDeck));
+        } else if has_zone(DuelZone::GY)
+            && view.has_any_seq(&[
+                &["to", "the", "gy"],
+                &["to", "your", "gy"],
+                &["to", "their", "gy"],
+                &["to", "the", "graveyard"],
+                &["to", "your", "graveyard"],
+            ])
+        {
+            specs.push((pos, ClauseActionSpec::ReturnBanishedToGy));
+        } else if view.has_any_seq(&[
+            &["to", "the", "field"],
+            &["to", "your", "field"],
+            &["to", "their", "field"],
+            &["to", "the", "monster", "zone"],
+        ]) {
+            specs.push((pos, ClauseActionSpec::ReturnToField));
+        }
+    }
+    let shuffle_positions = {
+        let mut v = find_active_verbs(ActionVerbToken::Shuffle);
+        if v.is_empty() && timing == StepTiming::Resolution {
+            if let Some(p_pos) = find_passive_main_verb(tokens, "shuffled") {
+                v.push(p_pos);
+            }
+        }
+        v
+    };
+    for pos in shuffle_positions {
+        if !has_by_shuffling_materials
+            && (has_zone(DuelZone::Deck) || has_zone(DuelZone::ExtraDeck))
+            && !specs
+                .iter()
+                .any(|(_, s)| matches!(s, ClauseActionSpec::ShuffleIntoDeck))
+        {
+            specs.push((pos, ClauseActionSpec::ShuffleIntoDeck));
+        }
+    }
+    if !matches!(timing, StepTiming::Target | StepTiming::Condition) {
+        let set_pos = tokens.iter().enumerate().find_map(|(idx, t)| {
             if t.in_paren
                 || t.tok != Token::ActionVerb(ActionVerbToken::Set)
+                || t.slice.eq_ignore_ascii_case("sets")
                 || is_negated_token_window(tokens, idx)
             {
-                return false;
+                return None;
             }
-            tokens.get(idx + 1).is_some_and(|next| {
-                matches!(
-                    next.tok,
-                    Token::Number(_)
-                        | Token::UpToKw
-                        | Token::Quoted
-                        | Token::That
-                        | Token::HeadCategory(_)
-                ) || next.slice.eq_ignore_ascii_case("it")
-                    || next.slice.eq_ignore_ascii_case("them")
-                    || next.slice.eq_ignore_ascii_case("this")
-                    || next.slice.eq_ignore_ascii_case("a")
-                    || next.slice.eq_ignore_ascii_case("an")
-            })
+            if idx > 0 {
+                let prev = &tokens[idx - 1];
+                if matches!(prev.tok, Token::That | Token::Number(_))
+                    || prev.is_any_word(&[
+                        "the", "a", "an", "this", "your", "their", "its", "each", "any", "other",
+                        "was", "were", "is", "are", "be", "been", "must",
+                    ])
+                {
+                    return None;
+                }
+            }
+            let preceded_by_to = idx > 0 && tokens[idx - 1].is_word("to");
+            tokens
+                .get(idx + 1)
+                .is_some_and(|next| {
+                    matches!(
+                        next.tok,
+                        Token::Number(_)
+                            | Token::CountPlus(_)
+                            | Token::UpToKw
+                            | Token::AllKw
+                            | Token::Quoted
+                            | Token::That
+                            | Token::HeadCategory(_)
+                            | Token::SubType(_)
+                            | Token::NonSubType(_)
+                            | Token::Attribute(_)
+                            | Token::NonAttribute(_)
+                            | Token::Race(_)
+                            | Token::NonRace(_)
+                    ) || next.is_any_word(&[
+                        "it", "them", "this", "those", "a", "an", "any", "both", "directly",
+                    ]) || (preceded_by_to && next.is_any_word(&["on", "in", "to", "from"]))
+                })
+                .then_some(idx)
         });
-        if has_set_verb {
-            specs.push(ClauseActionSpec::SetCard);
+        if let Some(pos) = set_pos {
+            specs.push((pos, ClauseActionSpec::SetCard));
         }
-        let has_attach_verb = tokens.iter().enumerate().any(|(idx, t)| {
-            !t.in_paren
+        let attach_pos = tokens.iter().enumerate().find_map(|(idx, t)| {
+            (!t.in_paren
                 && t.tok == Token::ActionVerb(ActionVerbToken::Attach)
                 && !is_negated_token_window(tokens, idx)
                 && tokens[idx + 1..].iter().any(|w| {
                     w.slice.eq_ignore_ascii_case("to") || w.slice.eq_ignore_ascii_case("material")
-                })
+                }))
+            .then_some(idx)
         });
-        if has_attach_verb {
-            specs.push(ClauseActionSpec::AttachMaterial);
+        if let Some(pos) = attach_pos {
+            specs.push((pos, ClauseActionSpec::AttachMaterial));
+        }
+        let equip_pos = tokens.iter().enumerate().find_map(|(idx, t)| {
+            if t.in_paren || is_negated_token_window(tokens, idx) {
+                return None;
+            }
+            if t.is_any_word(&["equips", "equipping", "unequip"]) {
+                return Some(idx);
+            }
+            if t.tok == Token::SubType(SubTypeToken::Equip) {
+                let next_is_st_head = tokens.get(idx + 1).is_some_and(|n| {
+                    matches!(
+                        n.tok,
+                        Token::HeadCategory(
+                            HeadCategory::Spell
+                                | HeadCategory::Card
+                                | HeadCategory::SpellOrTrap
+                                | HeadCategory::Monster
+                        )
+                    )
+                });
+                if !next_is_st_head {
+                    return Some(idx);
+                }
+            }
+            None
+        });
+        if let Some(pos) = equip_pos {
+            specs.push((pos, ClauseActionSpec::Equip));
         }
     }
-    if timing == StepTiming::Target && has_active_verb(ActionVerbToken::Target) {
-        specs.push(ClauseActionSpec::Target);
+    if let Some(pos) = find_active_verb(ActionVerbToken::Excavate) {
+        specs.push((pos, ClauseActionSpec::Excavate));
     }
-    if has_active_verb(ActionVerbToken::Negate) {
-        specs.push(ClauseActionSpec::Negate);
+    if timing == StepTiming::Target {
+        if let Some(pos) = find_active_verb(ActionVerbToken::Target) {
+            specs.push((pos, ClauseActionSpec::Target));
+        }
     }
-    if has_active_verb(ActionVerbToken::Pay)
-        && tokens.iter().any(|t| t.slice.eq_ignore_ascii_case("lp"))
-    {
-        specs.push(ClauseActionSpec::PayLp);
-    }
-    if has_active_verb(ActionVerbToken::ChangeStat)
-        && tokens.iter().any(|t| matches!(t.tok, Token::StatKw(_)))
-    {
-        specs.push(ClauseActionSpec::ChangeStat);
-    }
-
-    specs
-        .into_iter()
-        .map(|spec| {
-            spec.into_visual_step(
-                tokens,
-                timing,
-                conjunction,
-                subject.clone(),
-                attached_query.clone(),
-                count,
-            )
-        })
-        .collect()
-}
-
-/// Parses a `CountSpec` (`UpTo(n)` or `Exact(n)`) from a token slice using `winnow`.
-fn parse_winnow_count<'a>(input: &mut &[SpannedToken<'a>]) -> ModalResult<CountSpec> {
-    alt((
-        (
-            any.verify(|t: &SpannedToken<'a>| !t.in_paren && t.tok == Token::UpToKw),
-            any.verify_map(|t: SpannedToken<'a>| match (!t.in_paren, t.tok) {
-                (true, Token::Number(n)) if n > 0 && n <= 255 => Some(CountSpec::UpTo(n as u8)),
-                _ => None,
-            }),
-        )
-            .map(|(_, c)| c),
-        any.verify_map(|t: SpannedToken<'a>| match (!t.in_paren, t.tok) {
-            (true, Token::Number(n)) if (1..=10).contains(&n) => Some(CountSpec::Exact(n as u8)),
-            _ => None,
-        }),
-    ))
-    .parse_next(input)
-}
-
-fn parse_count_spec_tokens(tokens: &[SpannedToken<'_>]) -> CountSpec {
-    if tokens.windows(2).any(|w| {
-        matches!(
-            w[0].tok,
-            Token::ActionVerb(
-                ActionVerbToken::Destroy | ActionVerbToken::Banish | ActionVerbToken::Send
-            )
-        ) && w[1].tok == Token::AllKw
-    }) {
-        return CountSpec::All;
-    }
-    // First look for `up to N` anywhere in the token stream
-    for idx in 0..tokens.len() {
-        if tokens[idx].tok == Token::UpToKw {
-            let mut slice = &tokens[idx..];
-            if let Ok(spec) = parse_winnow_count.parse_next(&mut slice) {
-                return spec;
+    if !view.has_any_seq(&[
+        &["negate", "this", "effect"],
+        &["negate", "this", "card's", "effect"],
+        &["this", "effect", "is", "negated"],
+        &["this", "card's", "effect", "is", "negated"],
+    ]) {
+        if let Some(pos) = find_active_verb(ActionVerbToken::Negate) {
+            specs.push((pos, ClauseActionSpec::Negate));
+        } else if timing == StepTiming::Resolution
+            && view.has_any_seq(&[
+                &["that", "effect", "is", "negated"],
+                &["the", "activated", "effect", "is", "negated"],
+                &["that", "activation", "is", "negated"],
+            ])
+        {
+            if let Some(p_pos) = find_passive_main_verb(tokens, "negated") {
+                specs.push((p_pos, ClauseActionSpec::Negate));
             }
         }
     }
-    // Otherwise look for the first `1..=10` count token
-    for idx in 0..tokens.len() {
-        let mut slice = &tokens[idx..];
-        if let Ok(spec) = parse_winnow_count.parse_next(&mut slice) {
-            return spec;
+
+    let mentions_lp = view.has_word("lp") || view.has_seq(&["life", "points"]);
+    let recover_pos = tokens.iter().enumerate().find_map(|(idx, t)| {
+        (!t.in_paren
+            && t.is_any_word(&["gain", "gains", "recover", "recovers", "increase"])
+            && !is_negated_token_window(tokens, idx)
+            && verb_modifies_lp(tokens, idx))
+        .then_some(idx)
+    });
+    let is_recover_lp = !matches!(timing, StepTiming::Target | StepTiming::Condition)
+        && mentions_lp
+        && recover_pos.is_some();
+
+    if let (true, Some(pos)) = (is_recover_lp, recover_pos) {
+        specs.push((pos, ClauseActionSpec::RecoverLp));
+    } else if mentions_lp {
+        if let Some(pos) = find_active_verb(ActionVerbToken::Pay) {
+            specs.push((pos, ClauseActionSpec::PayLp));
+        } else if timing == StepTiming::Resolution {
+            if let Some((pos, is_halve)) = tokens.iter().enumerate().find_map(|(idx, t)| {
+                (!t.in_paren
+                    && t.is_any_word(&["lose", "loses", "halve", "halves", "halved"])
+                    && !is_negated_token_window(tokens, idx)
+                    && verb_modifies_lp(tokens, idx))
+                .then(|| (idx, t.is_any_word(&["halve", "halves", "halved"])))
+            }) {
+                let modifies_opp_lp = view.has_any_seq(&[
+                    &["opponent's", "lp"],
+                    &["opponent's", "life", "points"],
+                    &["opponent", "loses"],
+                    &["their", "lp"],
+                    &["both", "players'"],
+                ]) && !view.has_any_seq(&[&["your", "lp"], &["you", "lose"]]);
+                if modifies_opp_lp {
+                    specs.push((
+                        pos,
+                        ClauseActionSpec::DamageLp {
+                            sub_detail: if is_halve {
+                                SubActionDetail::StatHalve
+                            } else {
+                                SubActionDetail::None
+                            },
+                        },
+                    ));
+                } else {
+                    specs.push((pos, ClauseActionSpec::PayLp));
+                }
+            }
         }
+    }
+
+    let dmg_verb_pos = find_active_verb(ActionVerbToken::Inflict).or_else(|| {
+        tokens.iter().enumerate().find_map(|(idx, t)| {
+            (!t.in_paren
+                && t.is_any_word(&["take", "takes"])
+                && !is_negated_token_window(tokens, idx))
+            .then_some(idx)
+        })
+    });
+    let dmg_eq_pos = tokens
+        .iter()
+        .position(|t| !t.in_paren && t.is_word("equal"))
+        .unwrap_or(tokens.len());
+    let pre_eq_dmg_view = ClauseTokenView::from_tokens(&tokens[..dmg_eq_pos]);
+    let is_damage_reflection = view.has_any_seq(&[
+        &["opponent", "takes", "any", "battle", "damage"],
+        &["opponent", "takes", "any", "damage"],
+        &["inflicted", "to", "your", "opponent", "instead"],
+    ]);
+    let is_damage_halved_or_zeroed =
+        view.has_any_seq(&[
+            &["opponent", "takes"],
+            &["you", "take"],
+            &["player", "takes"],
+        ]) && view.has_any_seq(&[&["is", "halved"], &["becomes", "0"], &["is", "doubled"]]);
+    if !matches!(timing, StepTiming::Target | StepTiming::Condition)
+        && dmg_verb_pos.is_some()
+        && view.has_word("damage")
+        && !view.has_word("piercing")
+        && (!pre_eq_dmg_view.has_seq(&["battle", "damage"]) || is_damage_reflection)
+        && !is_damage_halved_or_zeroed
+        && !view.has_any_seq(&[
+            &["no", "damage"],
+            &["no", "further", "damage"],
+            &["no", "battle", "damage"],
+            &["no", "effect", "damage"],
+            &["0", "damage"],
+            &["0", "battle", "damage"],
+            &["reduce", "the", "battle", "damage"],
+            &["takes", "is", "halved"],
+            &["neither", "player", "takes"],
+        ])
+        && (has_active_verb(ActionVerbToken::Inflict)
+            || view.has_any_seq(&[
+                &["take"],
+                &["takes"],
+                &["you", "take"],
+                &["opponent", "takes"],
+                &["players", "take"],
+                &["player", "takes"],
+                &["controller", "takes"],
+            ]))
+    {
+        specs.push((
+            dmg_verb_pos.unwrap_or(0),
+            ClauseActionSpec::DamageLp {
+                sub_detail: SubActionDetail::None,
+            },
+        ));
+    }
+
+    let has_stat_kw = tokens
+        .iter()
+        .any(|t| !t.in_paren && matches!(t.tok, Token::StatKw(_)));
+    if has_stat_kw && !matches!(timing, StepTiming::Target | StepTiming::Condition) {
+        let eq_pos = tokens
+            .iter()
+            .enumerate()
+            .position(|(idx, t)| {
+                !t.in_paren
+                    && (t.is_word("equal")
+                        || (t.is_word("so")
+                            && tokens.get(idx + 1).is_some_and(|n| n.is_word("that"))))
+            })
+            .unwrap_or(tokens.len());
+        let stat_before_eq = tokens[..eq_pos]
+            .iter()
+            .any(|t| !t.in_paren && matches!(t.tok, Token::StatKw(_)));
+        let active_stat_verbs: Vec<usize> = (0..eq_pos)
+            .filter(|&idx| {
+                if !is_active_verb_at(idx, ActionVerbToken::ChangeStat)
+                    || verb_modifies_lp(tokens, idx)
+                {
+                    return false;
+                }
+                let win_start = idx.saturating_sub(3);
+                let win_end = (idx + 7).min(tokens.len());
+                let win = &tokens[win_start..win_end];
+                let has_lvl_nearby = win.iter().any(|nt| {
+                    !nt.in_paren
+                        && (matches!(nt.tok, Token::LevelRankLinkKw(_))
+                            || nt.is_any_word(&[
+                                "level", "levels", "rank", "ranks", "scale", "scales",
+                            ]))
+                });
+                let has_stat_nearby = win
+                    .iter()
+                    .any(|nt| !nt.in_paren && matches!(nt.tok, Token::StatKw(_)));
+                !(has_lvl_nearby && !has_stat_nearby)
+            })
+            .collect();
+        let has_stat_mod_verb = !active_stat_verbs.is_empty()
+            || tokens[..eq_pos].iter().enumerate().any(|(idx, t)| {
+                if t.in_paren || is_negated_token_window(tokens, idx) {
+                    return false;
+                }
+                if t.is_any_word(&["make", "makes"]) {
+                    !tokens
+                        .get(idx + 1)
+                        .is_some_and(|n| n.is_any_word(&["your", "each", "both"]))
+                        && tokens[idx + 1..eq_pos]
+                            .iter()
+                            .any(|nt| !nt.in_paren && matches!(nt.tok, Token::StatKw(_)))
+                } else {
+                    t.is_any_word(&[
+                        "change", "changes", "switch", "switches", "become", "becomes", "give",
+                        "gives",
+                    ])
+                }
+            });
+        let pre_eq_view = ClauseTokenView::from_tokens(&tokens[..eq_pos]);
+        if has_stat_mod_verb && (stat_before_eq || (!is_recover_lp && !view.has_word("damage"))) {
+            let classify_stat_detail = |sv: &ClauseTokenView<'_>| -> SubActionDetail {
+                if sv.has_any_word(&["double", "doubles", "doubled"]) {
+                    SubActionDetail::StatDouble
+                } else if sv.has_any_word(&["halve", "halves", "halved", "half"]) {
+                    SubActionDetail::StatHalve
+                } else if sv.has_any_word(&["switch", "switches"]) {
+                    SubActionDetail::StatSwitch
+                } else if sv.has_any_seq(&[&["becomes", "0"], &["become", "0"], &["to", "0"]])
+                    || (sv.has_word("0")
+                        && sv.has_any_word(&[
+                            "make", "makes", "become", "becomes", "change", "changes", "set",
+                        ])
+                        && !sv.has_any_seq(&[&["with", "0"], &["has", "0"], &["have", "0"]]))
+                {
+                    SubActionDetail::StatSetZero
+                } else if sv.has_any_word(&[
+                    "lose",
+                    "loses",
+                    "decrease",
+                    "decreases",
+                    "decreased",
+                    "reduce",
+                    "reduces",
+                    "reduced",
+                ]) {
+                    SubActionDetail::StatLose
+                } else if sv.has_any_word(&[
+                    "gain",
+                    "gains",
+                    "increase",
+                    "increases",
+                    "increased",
+                    "give",
+                    "gives",
+                ]) {
+                    SubActionDetail::StatGain
+                } else {
+                    SubActionDetail::StatBecome
+                }
+            };
+
+            if active_stat_verbs.len() >= 2 {
+                for (vi, &vpos) in active_stat_verbs.iter().enumerate() {
+                    let vend = active_stat_verbs.get(vi + 1).copied().unwrap_or(eq_pos);
+                    let seg_view = ClauseTokenView::from_tokens(&tokens[vpos..vend]);
+                    let sub_detail = classify_stat_detail(&seg_view);
+                    specs.push((vpos, ClauseActionSpec::ChangeStat { sub_detail }));
+                }
+            } else {
+                let sub_detail = classify_stat_detail(&pre_eq_view);
+                let pos = active_stat_verbs
+                    .first()
+                    .copied()
+                    .or_else(|| {
+                        tokens
+                            .iter()
+                            .position(|t| !t.in_paren && matches!(t.tok, Token::StatKw(_)))
+                    })
+                    .unwrap_or(0);
+                specs.push((pos, ClauseActionSpec::ChangeStat { sub_detail }));
+            }
+        }
+    }
+
+    if !matches!(timing, StepTiming::Target | StepTiming::Condition) {
+        let lv_pos = tokens.iter().enumerate().find_map(|(idx, t)| {
+            if t.in_paren
+                || !t.is_any_word(&["level", "levels", "rank", "ranks", "scale", "scales"])
+                || is_negated_token_window(tokens, idx)
+            {
+                return None;
+            }
+            let win_start = idx.saturating_sub(12);
+            let win_end = (idx + 9).min(tokens.len());
+            let has_mod_nearby = tokens[win_start..win_end]
+                .iter()
+                .enumerate()
+                .any(|(rel, nt)| {
+                    let abs_v = win_start + rel;
+                    if nt.in_paren || is_negated_token_window(tokens, abs_v) {
+                        return false;
+                    }
+                    let is_lv_verb = nt.is_any_word(&[
+                        "increase",
+                        "increases",
+                        "increased",
+                        "decrease",
+                        "decreases",
+                        "decreased",
+                        "reduce",
+                        "reduces",
+                        "reduced",
+                        "becomes",
+                        "become",
+                        "change",
+                        "changes",
+                        "make",
+                        "makes",
+                        "gain",
+                        "gains",
+                        "lose",
+                        "loses",
+                        "double",
+                        "doubles",
+                        "doubled",
+                        "halve",
+                        "halves",
+                        "halved",
+                    ]) || (abs_v < idx && nt.is_any_word(&["treat", "treated"]));
+                    if !is_lv_verb {
+                        return false;
+                    }
+                    if abs_v < idx {
+                        let between = &tokens[abs_v + 1..idx];
+                        if between.iter().any(|bt| {
+                            !bt.in_paren
+                                && (matches!(bt.tok, Token::StatKw(_))
+                                    || bt.is_any_word(&["lp", "life", "damage"]))
+                        }) {
+                            return false;
+                        }
+                    }
+                    true
+                });
+            has_mod_nearby.then_some(idx)
+        });
+        if let Some(pos) = lv_pos {
+            specs.push((
+                pos,
+                ClauseActionSpec::ChangeLevelRankScale {
+                    sub_detail: SubActionDetail::None,
+                },
+            ));
+        }
+    }
+
+    let pos_verb_idx = tokens.iter().enumerate().find_map(|(idx, t)| {
+        (!t.in_paren
+            && t.is_any_word(&[
+                "change", "changes", "changed", "flip", "flips", "flipped", "switch", "switches",
+            ])
+            && !is_negated_token_window(tokens, idx))
+        .then_some(idx)
+    });
+    let has_position_target = tokens.iter().enumerate().any(|(idx, t)| {
+        if t.in_paren {
+            return false;
+        }
+        if t.is_any_word(&["position", "positions"]) {
+            let next_is_monster = tokens
+                .get(idx + 1)
+                .is_some_and(|n| n.tok == Token::HeadCategory(HeadCategory::Monster));
+            let prev_is_to_or_battle = idx > 0
+                && (tokens[idx - 1].is_any_word(&["battle", "to", "into"])
+                    || (idx >= 2
+                        && tokens[idx - 2].is_any_word(&["to", "into"])
+                        && tokens[idx - 1].is_any_word(&["attack", "defense"]))
+                    || (idx >= 3
+                        && tokens[idx - 3].is_any_word(&["to", "into"])
+                        && tokens[idx - 2].is_any_word(&["face-up", "face-down"])
+                        && tokens[idx - 1].is_any_word(&["attack", "defense"])));
+            !next_is_monster && prev_is_to_or_battle
+        } else {
+            false
+        }
+    }) || view.has_any_seq(&[
+        &["to", "face-down"],
+        &["to", "face-up"],
+        &["into", "face-down"],
+        &["into", "face-up"],
+    ]) || (tokens.iter().enumerate().any(|(idx, t)| {
+        !t.in_paren
+            && t.is_any_word(&["flip", "flips", "flipped"])
+            && !is_negated_token_window(tokens, idx)
+    }) && view.has_any_word(&["face-down", "face-up"]));
+
+    let pos_verb_modifies_stat = pos_verb_idx.is_some_and(|p_idx| {
+        tokens[p_idx + 1..tokens.len().min(p_idx + 7)]
+            .iter()
+            .any(|t| !t.in_paren && matches!(t.tok, Token::StatKw(_)))
+    });
+
+    if !matches!(timing, StepTiming::Target | StepTiming::Condition)
+        && pos_verb_idx.is_some()
+        && has_position_target
+        && !pos_verb_modifies_stat
+        && !specs.iter().any(|(_, s)| {
+            matches!(
+                s,
+                ClauseActionSpec::NormalSummon
+                    | ClauseActionSpec::SetCard
+                    | ClauseActionSpec::Banish { .. }
+            )
+        })
+    {
+        let is_disjunctive_face_up_or_down = view.has_any_seq(&[
+            &["face-up", "attack", "position", "or", "face-down"],
+            &["face-up", "defense", "position", "or", "face-down"],
+            &["face-down", "defense", "position", "or", "face-up"],
+            &["to", "face-up", "or", "face-down"],
+        ]);
+        let is_flip_source_face_up = !is_disjunctive_face_up_or_down
+            && view.has_word("face-down")
+            && view.has_any_seq(&[&["to", "face-up"], &["into", "face-up"]]);
+        let sub_detail = if is_disjunctive_face_up_or_down {
+            SubActionDetail::SwitchBattlePosition
+        } else if !is_flip_source_face_up
+            && (view.has_any_seq(&[
+                &["to", "face-down"],
+                &["into", "face-down"],
+                &["flip", "it", "face-down"],
+                &["flip", "them", "face-down"],
+                &["flipped", "face-down"],
+            ]) || (view.has_word("face-down")
+                && !view.has_word("face-up")
+                && tokens
+                    .iter()
+                    .any(|t| !t.in_paren && t.is_any_word(&["flip", "flips", "flipped"]))))
+        {
+            SubActionDetail::FlipFaceDown
+        } else if is_flip_source_face_up
+            || (view.has_word("face-up") && !view.has_any_word(&["attack", "defense"]))
+        {
+            SubActionDetail::FlipFaceUp
+        } else if view.has_any_seq(&[
+            &["to", "defense", "position"],
+            &["to", "face-up", "defense", "position"],
+            &["into", "defense", "position"],
+        ]) {
+            SubActionDetail::ToDefensePosition
+        } else if view.has_any_seq(&[
+            &["to", "attack", "position"],
+            &["to", "face-up", "attack", "position"],
+            &["into", "attack", "position"],
+        ]) {
+            SubActionDetail::ToAttackPosition
+        } else {
+            SubActionDetail::SwitchBattlePosition
+        };
+        specs.push((
+            pos_verb_idx.unwrap_or(0),
+            ClauseActionSpec::ChangePosition { sub_detail },
+        ));
+    }
+
+    if !matches!(timing, StepTiming::Target | StepTiming::Condition) {
+        if let Some(ctrl_pos) = tokens.iter().enumerate().find_map(|(idx, t)| {
+            (!t.in_paren && t.is_word("control") && !is_negated_token_window(tokens, idx))
+                .then_some(idx)
+        }) {
+            if view.has_any_seq(&[
+                &["take", "control"],
+                &["takes", "control"],
+                &["gains", "control", "of"],
+                &["gain", "control", "of"],
+            ]) {
+                specs.push((
+                    ctrl_pos,
+                    ClauseActionSpec::ChangeControl {
+                        sub_detail: SubActionDetail::TakeControl,
+                    },
+                ));
+            } else if view.has_any_seq(&[
+                &["switch", "control"],
+                &["switches", "control"],
+                &["change", "control"],
+                &["changes", "control"],
+            ]) {
+                specs.push((
+                    ctrl_pos,
+                    ClauseActionSpec::ChangeControl {
+                        sub_detail: SubActionDetail::SwitchControl,
+                    },
+                ));
+            } else if view.has_any_seq(&[
+                &["give", "control"],
+                &["gives", "control"],
+                &["give", "your", "opponent", "control"],
+                &["gives", "your", "opponent", "control"],
+                &["return", "control"],
+                &["returns", "control"],
+            ]) {
+                specs.push((
+                    ctrl_pos,
+                    ClauseActionSpec::ChangeControl {
+                        sub_detail: SubActionDetail::GiveControl,
+                    },
+                ));
+            }
+        }
+    }
+
+    if is_counter_clause {
+        if let Some(c_pos) = tokens.iter().enumerate().find_map(|(idx, t)| {
+            if t.in_paren || is_negated_token_window(tokens, idx) {
+                return None;
+            }
+            if t.is_any_word(&[
+                "remove",
+                "removes",
+                "removing",
+                "distribute",
+                "distributes",
+                "distributing",
+                "place",
+                "places",
+                "placing",
+                "put",
+                "puts",
+                "putting",
+            ]) {
+                return Some(idx);
+            }
+            if t.is_word("placed") {
+                let win_start = idx.saturating_sub(6);
+                let has_aux = tokens[win_start..idx]
+                    .iter()
+                    .any(|pt| !pt.in_paren && pt.is_any_word(&["has", "have", "is", "are"]));
+                let has_cond_or_rel = tokens[..idx].iter().any(|pt| {
+                    !pt.in_paren
+                        && (pt.tok == Token::That
+                            || pt.tok == Token::With
+                            || pt.is_any_word(&["if", "when", "while", "time"]))
+                });
+                if has_aux && !has_cond_or_rel {
+                    return Some(idx);
+                }
+            }
+            None
+        }) {
+            if view.has_any_word(&["remove", "removes", "removing"]) {
+                specs.push((
+                    c_pos,
+                    ClauseActionSpec::CounterAction {
+                        sub_detail: SubActionDetail::RemoveCounter,
+                    },
+                ));
+            } else if view.has_any_word(&["distribute", "distributes", "distributing"]) {
+                specs.push((
+                    c_pos,
+                    ClauseActionSpec::CounterAction {
+                        sub_detail: SubActionDetail::DistributeCounters,
+                    },
+                ));
+            } else if has_active_verb(ActionVerbToken::Place)
+                || view.has_any_word(&[
+                    "place", "places", "placing", "placed", "put", "puts", "putting",
+                ])
+            {
+                specs.push((
+                    c_pos,
+                    ClauseActionSpec::CounterAction {
+                        sub_detail: SubActionDetail::PlaceCounter,
+                    },
+                ));
+            }
+        }
+    }
+
+    if !matches!(timing, StepTiming::Target | StepTiming::Condition) {
+        let b_pos = tokens.len().saturating_sub(1);
+        let direct_atk_pos = tokens.iter().enumerate().find_map(|(idx, t)| {
+            (!t.in_paren && t.is_any_word(&["directly", "direct"])).then_some(idx)
+        });
+        if !view.has_seq(&["cannot", "inflict", "piercing"])
+            && (view.has_word("piercing")
+                || view.has_seq(&["inflict", "the", "difference", "as", "battle", "damage"]))
+        {
+            specs.push((
+                b_pos,
+                ClauseActionSpec::BattleModifier {
+                    sub_detail: SubActionDetail::PiercingDamage,
+                },
+            ));
+        } else if direct_atk_pos.is_some_and(|idx| !is_negated_token_window(tokens, idx))
+            && view.has_any_seq(&[
+                &["attack", "directly"],
+                &["attacks", "directly"],
+                &["attack", "your", "opponent", "directly"],
+                &["opponent's", "life", "points", "directly"],
+                &["opponent's", "lp", "directly"],
+                &["direct", "attack"],
+                &["direct", "attacks"],
+            ])
+        {
+            specs.push((
+                b_pos,
+                ClauseActionSpec::BattleModifier {
+                    sub_detail: SubActionDetail::DirectAttack,
+                },
+            ));
+        } else if !view.has_any_seq(&[
+            &["cannot", "make", "a", "second", "attack"],
+            &["cannot", "attack", "twice"],
+        ]) && (view.has_any_seq(&[
+            &["second", "attack"],
+            &["second", "and", "third", "attack"],
+            &["another", "attack"],
+            &["attacks", "on", "monsters"],
+            &["attacks", "on", "your", "opponent's", "monsters"],
+            &["attacks", "on", "opponent's", "monsters"],
+            &["attack", "all", "monsters"],
+            &["up", "to", "2", "attacks"],
+            &["up", "to", "3", "attacks"],
+            &["attack", "twice"],
+            &["attack", "again"],
+            &["attack", "once", "again"],
+            &["again", "in", "a", "row"],
+            &["attack", "an", "opponent's", "monster", "again"],
+            &["attack", "up", "to", "that", "many", "times"],
+            &["attacks", "up", "to", "that", "many", "times"],
+            &["additional", "attack"],
+            &["additional", "attacks"],
+            &["additional", "time"],
+            &["additional", "times"],
+            &["number", "of", "times", "each", "battle", "phase"],
+            &["monsters", "a", "number", "of", "times"],
+            &["attacks", "during", "each", "battle", "phase"],
+            &["once", "each"],
+        ]) || (view.has_any_word(&["attack", "attacks"])
+            && view.has_seq(&["once", "again"])))
+        {
+            specs.push((
+                b_pos,
+                ClauseActionSpec::BattleModifier {
+                    sub_detail: SubActionDetail::MultiAttack,
+                },
+            ));
+        } else if view.has_any_seq(&[
+            &["no", "battle", "damage"],
+            &["no", "effect", "damage"],
+            &["takes", "no", "damage"],
+            &["take", "no", "damage"],
+            &["0", "battle", "damage"],
+            &["neither", "player", "takes", "any", "battle", "damage"],
+            &["neither", "player", "takes", "any", "effect", "damage"],
+        ]) {
+            specs.push((
+                b_pos,
+                ClauseActionSpec::BattleModifier {
+                    sub_detail: SubActionDetail::PreventDamage,
+                },
+            ));
+        } else if view.has_seq(&["end", "the", "battle", "phase"]) {
+            specs.push((
+                b_pos,
+                ClauseActionSpec::BattleModifier {
+                    sub_detail: SubActionDetail::EndBattlePhase,
+                },
+            ));
+        } else if !view.has_word("cannot")
+            && view.has_seq(&["battle", "damage"])
+            && view.has_any_word(&["double", "doubled", "doubles"])
+        {
+            specs.push((
+                b_pos,
+                ClauseActionSpec::BattleModifier {
+                    sub_detail: SubActionDetail::DoubleBattleDamage,
+                },
+            ));
+        } else if !view.has_word("cannot")
+            && view.has_any_word(&["attack", "attacks"])
+            && view.has_any_seq(&[
+                &["while", "in", "face-up", "defense", "position"],
+                &["while", "in", "defense", "position"],
+            ])
+        {
+            let applies_def = view.has_word("apply")
+                && view.has_seq(&["damage", "calculation"])
+                && tokens.iter().any(|t| matches!(t.tok, Token::StatKw(_)));
+            specs.push((
+                b_pos,
+                ClauseActionSpec::BattleModifier {
+                    sub_detail: if applies_def {
+                        SubActionDetail::DefensePositionAttackApplyDef
+                    } else {
+                        SubActionDetail::DefensePositionAttack
+                    },
+                },
+            ));
+        } else if !view.has_word("cannot")
+            && view.has_any_seq(&[
+                &["change", "the", "attack", "target"],
+                &["must", "attack"],
+                &["attacks", "instead"],
+                &["proceed", "to", "damage", "calculation"],
+                &["perform", "damage", "calculation"],
+                &["conduct", "damage", "calculation"],
+            ])
+        {
+            specs.push((
+                b_pos,
+                ClauseActionSpec::BattleModifier {
+                    sub_detail: SubActionDetail::RedirectOrForceAttack,
+                },
+            ));
+        }
+    }
+
+    if let Some(pos) = find_active_verb(ActionVerbToken::Reveal) {
+        specs.push((
+            pos,
+            ClauseActionSpec::RevealOrLook {
+                sub_detail: SubActionDetail::RevealHandOrDeck,
+            },
+        ));
+    } else if view.has_any_seq(&[&["look", "at"], &["looks", "at"]]) {
+        let pos = tokens
+            .iter()
+            .position(|t| t.is_any_word(&["look", "looks"]))
+            .unwrap_or(0);
+        if !is_negated_token_window(tokens, pos) {
+            specs.push((
+                pos,
+                ClauseActionSpec::RevealOrLook {
+                    sub_detail: SubActionDetail::LookAtDeckOrHand,
+                },
+            ));
+        }
+    }
+
+    if (has_active_verb(ActionVerbToken::TossOrRoll)
+        || view.has_any_seq(&[
+            &["toss", "a", "coin"],
+            &["tosses", "a", "coin"],
+            &["coin", "toss"],
+            &["roll", "a", "six-sided", "die"],
+            &["rolls", "a", "six-sided", "die"],
+            &["die", "roll"],
+        ]))
+        && !view.has_seq(&["same", "coin", "toss", "result"])
+    {
+        let sub_detail = if view.has_word("coin") {
+            SubActionDetail::CoinToss
+        } else {
+            SubActionDetail::DiceRoll
+        };
+        let pos = find_active_verb(ActionVerbToken::TossOrRoll).unwrap_or(0);
+        if !is_negated_token_window(tokens, pos) {
+            specs.push((pos, ClauseActionSpec::RollOrCoin { sub_detail }));
+        }
+    }
+
+    if !matches!(timing, StepTiming::Target | StepTiming::Condition) {
+        let is_copy_effect = view.has_any_seq(&[
+            &["effect", "becomes"],
+            &["effect", "become"],
+            &["effects", "become"],
+            &["replace", "this", "effect"],
+            &["gains", "that", "monster's", "effects"],
+            &["gains", "its", "effects"],
+            &["gains", "their", "effects"],
+            &["gains", "the", "effects"],
+            &["gain", "its", "effects"],
+            &["copy", "the", "effect"],
+            &["becomes", "that", "card's", "effect"],
+            &["becomes", "that", "spell's", "effect"],
+            &["becomes", "that", "trap's", "effect"],
+            &["apply", "that", "target's", "effect"],
+            &["apply", "that", "card's", "effect"],
+            &["apply", "that", "spell's", "effect"],
+            &["apply", "that", "trap's", "effect"],
+            &["apply", "that", "monster's", "effect"],
+            &["apply", "its", "effect"],
+            &["apply", "their", "effects"],
+        ]) || (view.has_word("apply")
+            && view.has_any_word(&["effect", "effects"])
+            && !view.has_any_seq(&[
+                &["apply", "this", "effect"],
+                &["apply", "these", "effects"],
+                &["apply", "the", "following"],
+                &["apply", "the", "appropriate"],
+                &["apply", "1", "of"],
+                &["apply", "up", "to"],
+            ])
+            && !view.has_any_word(&[
+                "choose",
+                "chooses",
+                "following",
+                "these",
+                "appropriate",
+                "sequence",
+            ])
+            && view.has_any_word(&[
+                "spell",
+                "trap",
+                "monster",
+                "card",
+                "card's",
+                "spell's",
+                "trap's",
+                "monster's",
+                "target's",
+            ]));
+
+        if is_copy_effect {
+            let copy_pos = tokens
+                .iter()
+                .position(|t| {
+                    !t.in_paren
+                        && t.is_any_word(&[
+                            "apply", "becomes", "become", "gains", "gain", "replace", "copy",
+                        ])
+                })
+                .unwrap_or(0);
+            specs.push((
+                copy_pos,
+                ClauseActionSpec::CopyOrChangeProperty {
+                    sub_detail: SubActionDetail::CopyEffect,
+                },
+            ));
+        } else if specs.is_empty() {
+            if view.has_any_seq(&[&["name", "becomes"], &["treated", "as", "\""]]) {
+                specs.push((
+                    0,
+                    ClauseActionSpec::CopyOrChangeProperty {
+                        sub_detail: SubActionDetail::BecomeName,
+                    },
+                ));
+            } else if !view.has_any_word(&["cannot", "can't"])
+                && view.has_any_seq(&[
+                    &["used", "as", "material"],
+                    &["used", "as", "synchro", "material"],
+                    &["as", "material", "to", "link", "summon"],
+                    &["use", "monsters", "from", "your"],
+                    &["use", "monsters", "in", "your"],
+                    &["use", "1", "monster", "your", "opponent", "controls"],
+                    &["also", "banish", "monsters", "from"],
+                    &["substitute", "for", "any", "1", "fusion"],
+                    &["entire", "requirement"],
+                    &["treated", "as", "2", "tributes"],
+                ])
+            {
+                specs.push((
+                    0,
+                    ClauseActionSpec::CopyOrChangeProperty {
+                        sub_detail: SubActionDetail::MaterialExtension,
+                    },
+                ));
+            } else if (view.has_any_word(&["treat", "treated"])
+                && view.has_any_seq(&[&["as", "a", "tuner"], &["as", "a", "non-tuner"]]))
+                || view.has_any_seq(&[
+                    &["treated", "as", "a", "tuner"],
+                    &["treat", "it", "as", "a", "tuner"],
+                    &["treated", "as", "a", "non-tuner"],
+                ])
+            {
+                specs.push((
+                    0,
+                    ClauseActionSpec::CopyOrChangeProperty {
+                        sub_detail: SubActionDetail::TreatAsTuner,
+                    },
+                ));
+            } else if view.has_any_seq(&[
+                &["attribute", "becomes"],
+                &["type", "becomes"],
+                &["becomes", "that", "attribute"],
+                &["become", "that", "attribute"],
+                &["becomes", "that", "type"],
+                &["become", "that", "type"],
+                &["becomes", "a", "normal", "monster"],
+                &["treated", "as", "a", "normal", "monster"],
+            ]) || (view.has_any_word(&["becomes", "become"])
+                && body_tokens
+                    .iter()
+                    .any(|t| matches!(t.tok, Token::Attribute(_) | Token::Race(_))))
+            {
+                specs.push((
+                    0,
+                    ClauseActionSpec::CopyOrChangeProperty {
+                        sub_detail: SubActionDetail::ChangeAttributeOrRace,
+                    },
+                ));
+            }
+        }
+    }
+
+    if let Some(pos) = find_active_verb(ActionVerbToken::Declare) {
+        let tail = &tokens[pos + 1..tokens.len().min(pos + 7)];
+        let is_attack_decl = tail
+            .iter()
+            .any(|t| t.is_any_word(&["attack", "attacks", "direct"]));
+        let is_card_or_prop_decl = tail.iter().any(|t| {
+            matches!(
+                t.tok,
+                Token::HeadCategory(_) | Token::LevelRankLinkKw(_) | Token::Number(_)
+            ) || t.is_any_word(&[
+                "card",
+                "cards",
+                "name",
+                "names",
+                "type",
+                "types",
+                "attribute",
+                "attributes",
+                "level",
+                "levels",
+                "rank",
+                "ranks",
+                "number",
+                "numbers",
+            ])
+        });
+        if !is_attack_decl && is_card_or_prop_decl {
+            specs.push((
+                pos,
+                ClauseActionSpec::DeclareOrRule {
+                    sub_detail: SubActionDetail::DeclareCardOrType,
+                },
+            ));
+        }
+    } else if timing == StepTiming::Resolution && specs.is_empty() {
+        if view.has_any_seq(&[&["win", "the", "duel"], &["wins", "the", "duel"]]) {
+            specs.push((
+                0,
+                ClauseActionSpec::DeclareOrRule {
+                    sub_detail: SubActionDetail::WinDuel,
+                },
+            ));
+        } else if !view.has_word("cannot")
+            && ((view.has_any_word(&["move", "moves"])
+                && view.has_any_word(&["zone", "zones", "column"]))
+                || view.has_seq(&["switch", "the", "locations", "of"]))
+        {
+            specs.push((
+                0,
+                ClauseActionSpec::DeclareOrRule {
+                    sub_detail: SubActionDetail::MoveMonsterZone,
+                },
+            ));
+        } else if view.has_any_word(&["skip", "skips"])
+            && view.has_any_word(&["phase", "turn", "draw"])
+        {
+            specs.push((
+                0,
+                ClauseActionSpec::DeclareOrRule {
+                    sub_detail: SubActionDetail::SkipPhaseOrTurn,
+                },
+            ));
+        }
+    }
+
+    specs.sort_by_key(|&(pos, _)| pos);
+
+    let specs_len = specs.len();
+    let shared_prefix_zones = if specs_len > 1 {
+        let first_pos = specs[0].0;
+        let pre_zones = infer_source_zones(&tokens[..first_pos], &[]);
+        if !pre_zones.is_empty() {
+            pre_zones
+        } else if matches!(
+            specs[0].1,
+            ClauseActionSpec::RevealOrLook { .. } | ClauseActionSpec::Excavate
+        ) {
+            let second_pos = specs[1].0;
+            infer_source_zones(&tokens[..second_pos], &[])
+        } else {
+            Vec::new()
+        }
+    } else {
+        Vec::new()
+    };
+
+    let mut out_steps = Vec::with_capacity(specs_len);
+    for (i, &(pos, spec)) in specs.iter().enumerate() {
+        let next_pos = specs.get(i + 1).map(|&(np, _)| np).unwrap_or(tokens.len());
+        let seg_start = if i == 0 { 0 } else { pos };
+        let verb_tokens = if specs_len > 1 && seg_start < next_pos {
+            &tokens[seg_start..next_pos]
+        } else {
+            tokens
+        };
+        let step_count = match spec {
+            ClauseActionSpec::Target => parse_target_count_spec_tokens(&tokens[pos..next_pos]),
+            _ => parse_count_spec_tokens_in_range(tokens, pos, next_pos),
+        };
+        let is_disjunctive = i > 0 && {
+            let prev_pos = specs[i - 1].0;
+            tokens[prev_pos..pos]
+                .iter()
+                .any(|t| !t.in_paren && t.tok == Token::Or)
+                || tokens[..pos]
+                    .iter()
+                    .any(|t| !t.in_paren && t.is_word("either"))
+        };
+        let mut st = spec.into_visual_step(
+            body_tokens,
+            verb_tokens,
+            timing,
+            conjunction,
+            subject.clone(),
+            attached_query.clone(),
+            step_count,
+        );
+        if i > 0
+            && matches!(
+                spec,
+                ClauseActionSpec::AddToHand
+                    | ClauseActionSpec::AddToExtraDeckFaceUp
+                    | ClauseActionSpec::SendToGy
+                    | ClauseActionSpec::SpecialSummon { .. }
+                    | ClauseActionSpec::SetCard
+                    | ClauseActionSpec::PlaceInZone { .. }
+                    | ClauseActionSpec::PlaceOnDeck
+                    | ClauseActionSpec::Equip
+                    | ClauseActionSpec::Banish { .. }
+            )
+            && infer_source_zones(verb_tokens, &[]).is_empty()
+        {
+            if !shared_prefix_zones.is_empty() {
+                st.from_zones = shared_prefix_zones.clone();
+            } else if is_disjunctive {
+                let prior_zones = infer_source_zones(&tokens[..pos], &[]);
+                if !prior_zones.is_empty() {
+                    st.from_zones = prior_zones;
+                }
+            }
+        }
+        st.is_disjunctive = is_disjunctive;
+        out_steps.push(st);
+    }
+    out_steps
+}
+
+fn is_valid_card_count_at(tokens: &[SpannedToken<'_>], num_idx: usize) -> bool {
+    let Some(tok) = tokens.get(num_idx) else {
+        return false;
+    };
+    if tok.in_paren {
+        return false;
+    }
+    if num_idx > 0 {
+        let prev = &tokens[num_idx - 1];
+        if matches!(prev.tok, Token::LevelRankLinkKw(_) | Token::Plus)
+            || prev.is_any_word(&[
+                "scale", "scales", "phase", "turn", "turns", "chain", "link", "column", "columns",
+                "than", "least", "most", "equals", "equal", "exactly", "is", "are", "was", "were",
+                "have", "has", "had", "all", "becomes", "become", "lv", "rk",
+            ])
+        {
+            return false;
+        }
+        if num_idx >= 2
+            && matches!(
+                prev.tok,
+                Token::Or | Token::And | Token::Comma | Token::Slash
+            )
+            && matches!(tokens[num_idx - 2].tok, Token::Number(_))
+            && !is_valid_card_count_at(tokens, num_idx - 2)
+        {
+            return false;
+        }
+        if num_idx >= 3
+            && matches!(prev.tok, Token::Or | Token::And)
+            && tokens[num_idx - 2].tok == Token::Comma
+            && matches!(tokens[num_idx - 3].tok, Token::Number(_))
+            && !is_valid_card_count_at(tokens, num_idx - 3)
+        {
+            return false;
+        }
+    }
+    if let Some(next) = tokens.get(num_idx + 1) {
+        if matches!(next.tok, Token::StatKw(_) | Token::CmpOp(_))
+            || next.is_any_word(&[
+                "lp", "life", "damage", "points", "times", "attacks", "turns", "counter",
+                "counters",
+            ])
+            || tokens
+                .get(num_idx + 2)
+                .is_some_and(|n2| n2.is_any_word(&["counter", "counters"]))
+        {
+            return false;
+        }
+        if next.tok == Token::Or
+            && tokens
+                .get(num_idx + 2)
+                .is_some_and(|n2| n2.is_any_word(&["more", "less", "higher", "lower", "fewer"]))
+        {
+            return false;
+        }
+    }
+    true
+}
+
+fn parse_target_count_spec_tokens(tokens: &[SpannedToken<'_>]) -> CountSpec {
+    for idx in 0..tokens.len().saturating_sub(1) {
+        if !tokens[idx].in_paren && tokens[idx].tok == Token::UpToKw {
+            if let Token::Number(n) = tokens[idx + 1].tok {
+                if (1..=255).contains(&n) && is_valid_card_count_at(tokens, idx + 1) {
+                    return CountSpec::UpTo(n as u8);
+                }
+            }
+        }
+    }
+    // Check for compound targets like `target 1 ... and 1 ...`
+    let mut sum_ones = 0u8;
+    let mut seen_and = false;
+    for idx in 0..tokens.len() {
+        if !tokens[idx].in_paren && tokens[idx].tok == Token::And {
+            seen_and = true;
+        }
+        if let Token::Number(n) = tokens[idx].tok {
+            if (1..=10).contains(&n) && is_valid_card_count_at(tokens, idx) {
+                if n >= 2 {
+                    return CountSpec::Exact(n as u8);
+                }
+                if sum_ones == 0 || seen_and {
+                    sum_ones = sum_ones.saturating_add(n as u8);
+                    seen_and = false;
+                }
+            }
+        }
+    }
+    if sum_ones >= 2 {
+        return CountSpec::Exact(sum_ones);
     }
     CountSpec::Exact(1)
 }
 
-fn infer_source_zones(tokens: &[SpannedToken<'_>], default_zones: &[DuelZone]) -> Vec<DuelZone> {
+fn parse_count_spec_tokens_in_range(
+    tokens: &[SpannedToken<'_>],
+    start_idx: usize,
+    end_idx: usize,
+) -> CountSpec {
+    let raw_end = end_idx.min(tokens.len());
+    let start = start_idx.min(raw_end);
+    // Bound direct-object count scanning before subordinate/comparison boundaries
+    let sub_bound = tokens[start..raw_end]
+        .iter()
+        .enumerate()
+        .position(|(rel, t)| {
+            !t.in_paren
+                && rel > 0
+                && (matches!(t.tok, Token::Using)
+                    || t.is_any_word(&[
+                        "whose", "where", "until", "unless", "so", "equal", "equals", "by",
+                    ]))
+        })
+        .map(|rel| start + rel)
+        .unwrap_or(raw_end);
+    let end = sub_bound.min(raw_end);
+    let slice = &tokens[start..end];
+
+    if slice.windows(2).any(|w| {
+        matches!(
+            w[0].tok,
+            Token::ActionVerb(
+                ActionVerbToken::Destroy
+                    | ActionVerbToken::Banish
+                    | ActionVerbToken::Send
+                    | ActionVerbToken::Return
+                    | ActionVerbToken::Shuffle
+                    | ActionVerbToken::Tribute
+                    | ActionVerbToken::Detach
+            )
+        ) && w[1].tok == Token::AllKw
+    }) || (slice
+        .windows(2)
+        .any(|w| w[0].is_word("as") && w[1].is_word("many"))
+        && tokens[start..raw_end]
+            .windows(2)
+            .any(|w| w[0].is_word("as") && w[1].is_word("possible")))
+    {
+        return CountSpec::All;
+    }
+
+    for (rel_idx, tok) in slice.iter().enumerate() {
+        if !tok.in_paren
+            && tok.is_word("both")
+            && !slice.get(rel_idx + 1).is_some_and(|n| n.is_word("players"))
+        {
+            return CountSpec::Exact(2);
+        }
+    }
+
+    for rel_idx in 0..slice.len().saturating_sub(1) {
+        let abs_idx = start + rel_idx;
+        if !tokens[abs_idx].in_paren && tokens[abs_idx].tok == Token::UpToKw {
+            if let Token::Number(n) = tokens[abs_idx + 1].tok {
+                if (1..=255).contains(&n) && is_valid_card_count_at(tokens, abs_idx + 1) {
+                    return CountSpec::UpTo(n as u8);
+                }
+            }
+        }
+    }
+
+    for rel_idx in 0..slice.len() {
+        let abs_idx = start + rel_idx;
+        if let Token::Number(n) = tokens[abs_idx].tok {
+            if (1..=10).contains(&n) && is_valid_card_count_at(tokens, abs_idx) {
+                if abs_idx > start
+                    && tokens[abs_idx - 1].is_word("plus")
+                    && tokens[start..abs_idx]
+                        .windows(2)
+                        .any(|w| w[0].is_word("this") && w[1].is_word("card"))
+                {
+                    return CountSpec::Exact((n as u8).saturating_add(1));
+                }
+                return CountSpec::Exact(n as u8);
+            }
+        }
+    }
+
+    if tokens[start..raw_end].iter().enumerate().any(|(r, t)| {
+        let a = start + r;
+        !t.in_paren
+            && t.tok == Token::UpToKw
+            && tokens.get(a + 1).is_some_and(|n1| {
+                (n1.is_word("that") && tokens.get(a + 2).is_some_and(|n2| n2.is_word("many")))
+                    || (n1.is_word("the")
+                        && tokens.get(a + 2).is_some_and(|n2| n2.is_word("number")))
+            })
+    }) {
+        return CountSpec::Variable;
+    }
+
+    CountSpec::Exact(1)
+}
+
+pub(crate) fn infer_source_zones(
+    tokens: &[SpannedToken<'_>],
+    default_zones: &[DuelZone],
+) -> Vec<DuelZone> {
+    let tokens = skip_leading_condition_clause(tokens);
     let mut has_hand = false;
     let mut has_extra = false;
     let mut has_deck = false;
@@ -1033,14 +4864,81 @@ fn infer_source_zones(tokens: &[SpannedToken<'_>], default_zones: &[DuelZone]) -
 
     let mut in_source_prep = false;
     let mut in_dest_prep = false;
+    let has_place_verb = tokens
+        .iter()
+        .any(|t| !t.in_paren && t.tok == Token::ActionVerb(ActionVerbToken::Place));
 
     for (idx, tok) in tokens.iter().enumerate() {
-        if tok.slice.eq_ignore_ascii_case("from")
-            || tok.slice.eq_ignore_ascii_case("in")
-            || tok.slice.eq_ignore_ascii_case("of")
+        // Stop scanning source zones when reaching count/comparison qualifiers,
+        // unless `"whose"` or `"for each"` is followed later by a `"from <Zone>"` source preposition.
+        if (tok.is_word("whose")
+            && !tokens[idx + 1..]
+                .iter()
+                .any(|ft| !ft.in_paren && ft.is_word("from")))
+            || (tok.tok == Token::UpToKw
+                && tokens.get(idx + 1).is_some_and(|n| n.is_word("the"))
+                && tokens.get(idx + 2).is_some_and(|n| n.is_word("number")))
+            || (tok.is_word("equal")
+                && tokens.get(idx + 1).is_some_and(|n| n.is_word("to"))
+                && tokens.get(idx + 2).is_some_and(|n| n.is_word("the")))
+            || (tok.is_word("for")
+                && tokens.get(idx + 1).is_some_and(|n| n.is_word("each"))
+                && !tokens[idx + 2..]
+                    .iter()
+                    .any(|ft| !ft.in_paren && ft.is_word("from")))
+            || (tok.is_word("same")
+                && tokens.get(idx + 1).is_some_and(|n| n.is_word("name"))
+                && tokens.get(idx + 2).is_some_and(|n| n.is_word("as"))
+                && !tokens[idx + 3..]
+                    .iter()
+                    .any(|ft| !ft.in_paren && ft.is_word("from")))
         {
+            break;
+        }
+
+        if tok.slice.eq_ignore_ascii_case("from") || tok.slice.eq_ignore_ascii_case("at") {
             in_source_prep = true;
             in_dest_prep = false;
+            continue;
+        }
+        if tok.slice.eq_ignore_ascii_case("in") {
+            let next_is_field_or_st_dest = has_place_verb
+                && tokens[idx + 1..tokens.len().min(idx + 5)].iter().any(|zt| {
+                    matches!(
+                        zt.tok,
+                        Token::Zone(
+                            DuelZone::SpellTrapZone | DuelZone::Field | DuelZone::MonsterZone
+                        )
+                    ) || zt.is_word("field")
+                });
+            if next_is_field_or_st_dest {
+                in_dest_prep = true;
+                in_source_prep = false;
+            } else {
+                in_source_prep = true;
+                in_dest_prep = false;
+            }
+            continue;
+        }
+        if tok.slice.eq_ignore_ascii_case("of") {
+            let prev_is_top_or_bottom = idx > 0 && tokens[idx - 1].is_any_word(&["top", "bottom"]);
+            if !(in_dest_prep && prev_is_top_or_bottom) {
+                in_source_prep = true;
+                in_dest_prep = false;
+            }
+            continue;
+        }
+        if tok.slice.eq_ignore_ascii_case("on") {
+            let next_is_top_or_bottom = tokens[idx + 1..tokens.len().min(idx + 3)]
+                .iter()
+                .any(|n| n.is_any_word(&["top", "bottom"]));
+            if next_is_top_or_bottom {
+                in_dest_prep = true;
+                in_source_prep = false;
+            } else {
+                in_source_prep = true;
+                in_dest_prep = false;
+            }
             continue;
         }
         if tok.slice.eq_ignore_ascii_case("to")
@@ -1053,7 +4951,14 @@ fn infer_source_zones(tokens: &[SpannedToken<'_>], default_zones: &[DuelZone]) -
         }
 
         match tok.tok {
-            Token::Zone(DuelZone::Hand) if in_source_prep && !in_dest_prep => {
+            Token::Zone(DuelZone::Hand)
+                if !in_dest_prep
+                    && (in_source_prep
+                        || (idx > 0
+                            && tokens[idx - 1].is_any_word(&[
+                                "your", "their", "his", "her", "entire", "both",
+                            ]))) =>
+            {
                 has_hand = true;
             }
             Token::Zone(DuelZone::ExtraDeck) if in_source_prep && !in_dest_prep => {
@@ -1065,7 +4970,25 @@ fn infer_source_zones(tokens: &[SpannedToken<'_>], default_zones: &[DuelZone]) -
             Token::Zone(DuelZone::GY) if in_source_prep && !in_dest_prep => {
                 has_gy = true;
             }
-            Token::Zone(DuelZone::Banished) if idx > 0 && !in_dest_prep => {
+            Token::Zone(DuelZone::Banished)
+                if idx > 0
+                    && !in_dest_prep
+                    && !tokens[..idx]
+                        .iter()
+                        .rev()
+                        .take(4)
+                        .any(|pt| pt.is_any_word(&["as", "different"])) =>
+            {
+                has_banished = true;
+            }
+            Token::ActionVerb(ActionVerbToken::Banish)
+                if idx > 0
+                    && !in_dest_prep
+                    && tok
+                        .slice
+                        .get(..7)
+                        .is_some_and(|p| p.eq_ignore_ascii_case("removed")) =>
+            {
                 has_banished = true;
             }
             Token::Zone(DuelZone::SpellTrapZone) if !in_dest_prep => {
@@ -1092,7 +5015,10 @@ fn infer_source_zones(tokens: &[SpannedToken<'_>], default_zones: &[DuelZone]) -
             _ => {}
         }
 
-        if tok.slice.eq_ignore_ascii_case("control") || tok.slice.eq_ignore_ascii_case("controls") {
+        if !in_dest_prep
+            && (tok.slice.eq_ignore_ascii_case("control")
+                || tok.slice.eq_ignore_ascii_case("controls"))
+        {
             let has_monster_head = tokens[..idx]
                 .iter()
                 .any(|p| p.tok == Token::HeadCategory(HeadCategory::Monster));
@@ -1103,31 +5029,28 @@ fn infer_source_zones(tokens: &[SpannedToken<'_>], default_zones: &[DuelZone]) -
             }
         }
 
-        if tok.slice.eq_ignore_ascii_case("targeted") || tok.tok == Token::That {
+        if tok.slice.eq_ignore_ascii_case("targeted")
+            && !(idx > 0 && tokens[idx - 1].is_any_word(&["each", "of"]))
+        {
             if let Some(next) = tokens.get(idx + 1) {
                 if next.tok == Token::HeadCategory(HeadCategory::Monster) {
                     has_monster_zone = true;
-                } else if next.tok == Token::HeadCategory(HeadCategory::Card)
-                    || next.tok == Token::ActionVerb(ActionVerbToken::Target)
-                {
+                } else if next.tok == Token::HeadCategory(HeadCategory::Card) {
                     has_field = true;
                 }
             }
         }
     }
 
-    if has_extra {
-        has_deck = false;
-    }
-
     let mut zones = Vec::new();
     if has_hand {
         zones.push(DuelZone::Hand);
     }
+    if has_deck {
+        zones.push(DuelZone::Deck);
+    }
     if has_extra {
         zones.push(DuelZone::ExtraDeck);
-    } else if has_deck {
-        zones.push(DuelZone::Deck);
     }
     if has_gy {
         zones.push(DuelZone::GY);
@@ -1137,7 +5060,7 @@ fn infer_source_zones(tokens: &[SpannedToken<'_>], default_zones: &[DuelZone]) -
     }
     if has_st_zone {
         zones.push(DuelZone::SpellTrapZone);
-    } else if has_monster_zone {
+    } else if has_monster_zone && !has_field {
         zones.push(DuelZone::MonsterZone);
     } else if has_field {
         zones.push(DuelZone::Field);
@@ -1157,14 +5080,13 @@ fn extract_subject_label(clause_text: &str, tokens: &[SpannedToken<'_>]) -> Stri
     }) {
         return quoted_tok.slice.to_string();
     }
-    let trimmed = clause_text.trim().trim_end_matches('.');
-    match trimmed.chars().count() <= 48 {
-        true => trimmed.to_string(),
-        false => {
-            let prefix: String = trimmed.chars().take(45).collect();
-            format!("{prefix}...")
+    let clause_slice = match (tokens.first(), tokens.last()) {
+        (Some(first), Some(last)) if last.span.end <= clause_text.len() => {
+            &clause_text[first.span.start..last.span.end]
         }
-    }
+        _ => clause_text,
+    };
+    clause_slice.trim().trim_end_matches('.').to_string()
 }
 
 #[cfg(test)]

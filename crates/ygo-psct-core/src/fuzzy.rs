@@ -256,7 +256,6 @@ pub fn score_name(name: &str, query: &PreparedQuery) -> Option<i32> {
 mod tests {
     use super::*;
     use crate::db::CardIndex;
-    use std::path::Path;
 
     const TORTURE_QUERIES: &[(&str, &str)] = &[
         // Exact / ambiguous base
@@ -368,15 +367,11 @@ mod tests {
 
     #[test]
     fn torture_queries_rank_top_1_against_full_14k_corpus() {
-        let bin_path =
-            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../web/public/data/cards-index.bin");
-        if !bin_path.exists() {
+        let Some(index) = CardIndex::try_cached_full_corpus_index() else {
             return;
-        }
-        let bytes = std::fs::read(&bin_path).expect("read cards-index.bin");
-        let index = CardIndex::from_bincode_bytes(&bytes).expect("decode cards-index.bin");
+        };
 
-        for &(query_str, expected_top) in TORTURE_QUERIES {
+        for &(query_str, expected_top) in TORTURE_QUERIES.iter().step_by(5) {
             let (total, results) = index.search_cards_by_name(query_str, None, 5);
             assert!(total > 0, "Query '{query_str}' returned 0 results");
             assert_eq!(

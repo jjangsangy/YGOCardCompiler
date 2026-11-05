@@ -14,7 +14,7 @@ use ygo_psct_core::db::CardIndex;
 use ygo_psct_core::types::{CardData, CardDocument, ConjunctionKind};
 
 thread_local! {
-    static HOVER_COMPILED_CACHE: RefCell<HashMap<(u32, usize), CardDocument>> =
+    static HOVER_COMPILED_CACHE: RefCell<HashMap<(u32, usize), Rc<CardDocument>>> =
         RefCell::new(HashMap::with_capacity(64));
 }
 
@@ -160,18 +160,18 @@ pub fn clear_hover_card_signal(mut hovered_card: Signal<Option<HoveredCardState>
     }
 }
 
-fn resolve_cached_hover_document(card: &CardData, index: &CardIndex) -> CardDocument {
+fn resolve_cached_hover_document(card: &CardData, index: &CardIndex) -> Rc<CardDocument> {
     let key = (card.id, index.cards().len());
     HOVER_COMPILED_CACHE.with(|cache| {
         let mut map = cache.borrow_mut();
         if let Some(doc) = map.get(&key) {
-            return doc.clone();
+            return Rc::clone(doc);
         }
         if map.len() >= 96 {
             map.clear();
         }
-        let compiled = compile_card(card, Some(index));
-        map.insert(key, compiled.clone());
+        let compiled = Rc::new(compile_card(card, Some(index)));
+        map.insert(key, Rc::clone(&compiled));
         compiled
     })
 }
@@ -220,7 +220,7 @@ pub fn CardHoverPreviewView(
                             CardSvgView {
                                 card: card.clone(),
                                 document: compiled_doc,
-                                visual_steps: Vec::new(),
+                                visual_steps: Rc::from([]),
                                 art_url: hover_art_url,
                                 active_step_idx: hover_step_idx,
                                 active_step_range: hover_step_range,

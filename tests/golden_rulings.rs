@@ -332,7 +332,6 @@ fn requirement_query_engine_level_attribute_race_and_except() {
 fn svg_card_renderer_supports_all_frame_types_and_link_arrows() {
     let index = CardIndex::builtin_demo_index();
     for card in index.cards() {
-        let doc = compile_card(card, Some(&index));
         let layout = compute_card_svg_layout(card);
         assert_eq!(layout.card_id, card.id);
         assert_eq!(layout.passcode_str, format!("{:08}", card.id));
@@ -340,6 +339,7 @@ fn svg_card_renderer_supports_all_frame_types_and_link_arrows() {
         assert!(!layout.orb.label.is_empty());
 
         if card.id == 86066372 {
+            let doc = compile_card(card, Some(&index));
             // Accesscode Talker: Link-4 with 4 active Link Arrow SVG polygons
             assert!(layout.frame.is_link);
             assert!(layout
@@ -353,6 +353,7 @@ fn svg_card_renderer_supports_all_frame_types_and_link_arrows() {
             assert_eq!(doc.all_visual_steps().len(), 4);
         }
         if card.id == 76794549 {
+            let doc = compile_card(card, Some(&index));
             // Astrograph Sorcerer: Pendulum lore box & tall widened Pendulum artwork region (y=210..866)
             assert!(layout.frame.is_pendulum);
             assert!(!doc.pendulum_blocks.is_empty());
@@ -457,25 +458,13 @@ fn astrograph_sorcerer_conjoined_dragon_archetypes_and_card_references() {
 
 #[test]
 fn compositional_and_disjunctive_query_invariants_across_report_edge_cases() {
-    let manifest_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    let root = if manifest_dir.ends_with("crates/ygo-psct-core") {
-        manifest_dir
-            .parent()
-            .unwrap()
-            .parent()
-            .unwrap()
-            .to_path_buf()
-    } else {
-        manifest_dir
-    };
-    let bytes = std::fs::read(root.join("web/public/data/cards-index.bin"))
+    let index = CardIndex::try_cached_full_corpus_index()
         .expect("web/public/data/cards-index.bin must exist");
-    let index = CardIndex::from_bincode_bytes(&bytes).expect("deserialize cards-index.bin");
 
     // 1. A.I.'s Show (`54374642`): `While you control a Link-3 or higher "@Ignister" monster`
     //    Must preserve `Link >= 3` conjoined with `Archetype("@Ignister")`.
     let ais_show_clause = r#"While you control a Link-3 or higher "@Ignister" monster"#;
-    let ais_queries = ygo_psct_core::query::extract_queries_from_clause(ais_show_clause, &index);
+    let ais_queries = ygo_psct_core::query::extract_queries_from_clause(ais_show_clause, index);
     assert_eq!(ais_queries.len(), 1);
     assert_eq!(
         ais_queries[0].1,
@@ -512,7 +501,7 @@ fn compositional_and_disjunctive_query_invariants_across_report_edge_cases() {
     let gk_trap = index
         .get_card(98715423)
         .expect("Gravekeeper's Trap in corpus");
-    let gk_doc = compile_card(gk_trap, Some(&index));
+    let gk_doc = compile_card(gk_trap, Some(index));
     let gk_queries: Vec<&CardQuery> = gk_doc
         .monster_blocks
         .iter()
@@ -545,7 +534,7 @@ fn compositional_and_disjunctive_query_invariants_across_report_edge_cases() {
 
     // 3. Harr, Generaider Boss of Storms (`68199168`): `Tribute 2 "Generaider" and/or Spellcaster monsters`
     let harr_clause = r#"Tribute 2 "Generaider" and/or Spellcaster monsters"#;
-    let harr_queries = ygo_psct_core::query::extract_queries_from_clause(harr_clause, &index);
+    let harr_queries = ygo_psct_core::query::extract_queries_from_clause(harr_clause, index);
     assert_eq!(harr_queries.len(), 1);
     assert!(matches!(harr_queries[0].1, CardQuery::Or(_)));
     let harr_hits = index.evaluate_query(&harr_queries[0].1);
@@ -568,7 +557,7 @@ fn compositional_and_disjunctive_query_invariants_across_report_edge_cases() {
 
     // 4. Over Fusion (`52553471`): `reveal 1 "Elemental HERO", "Neo-Spacian", or Level 10 monster from your hand`
     let over_fusion = index.get_card(52553471).expect("Over Fusion in corpus");
-    let of_doc = compile_card(over_fusion, Some(&index));
+    let of_doc = compile_card(over_fusion, Some(index));
     let Block::NumberedEffect { sentences, .. } = &of_doc.monster_blocks[0] else {
         panic!("Expected NumberedEffect on Over Fusion");
     };
@@ -602,7 +591,7 @@ fn compositional_and_disjunctive_query_invariants_across_report_edge_cases() {
 
     // 5. Accellight (`34838437`): `Special Summon 1 Level 4 or lower "Photon" or "Galaxy" monster from your Deck.`
     let accellight = index.get_card(34838437).expect("Accellight in corpus");
-    let acc_doc = compile_card(accellight, Some(&index));
+    let acc_doc = compile_card(accellight, Some(index));
     let Block::NumberedEffect {
         sentences: acc_sents,
         ..
@@ -627,7 +616,7 @@ fn compositional_and_disjunctive_query_invariants_across_report_edge_cases() {
     let understudy = index
         .get_card(39024589)
         .expect("Abyss Actor - Trendy Understudy in corpus");
-    let und_doc = compile_card(understudy, Some(&index));
+    let und_doc = compile_card(understudy, Some(index));
     for blocks in [&und_doc.pendulum_blocks, &und_doc.monster_blocks] {
         let q = blocks
             .iter()
@@ -654,7 +643,7 @@ fn compositional_and_disjunctive_query_invariants_across_report_edge_cases() {
 
     // 7. Draco Awakening (`66092596`) & Dark Magic Inheritance (`41735184`)
     let draco = index.get_card(66092596).expect("Draco Awakening in corpus");
-    let draco_doc = compile_card(draco, Some(&index));
+    let draco_doc = compile_card(draco, Some(index));
     let Block::NumberedEffect {
         sentences: draco_sents,
         ..
@@ -672,7 +661,7 @@ fn compositional_and_disjunctive_query_invariants_across_report_edge_cases() {
     let dmi = index
         .get_card(41735184)
         .expect("Dark Magic Inheritance in corpus");
-    let dmi_doc = compile_card(dmi, Some(&index));
+    let dmi_doc = compile_card(dmi, Some(index));
     let Block::NumberedEffect {
         sentences: dmi_sents,
         ..
@@ -701,7 +690,7 @@ fn compositional_and_disjunctive_query_invariants_across_report_edge_cases() {
     // 8. Disjunctive post-head Stat clause (`with 2000 ATK or 1500 DEF`) & Phase 4 Splitter/Visualizer invariants
     let disj_stat_queries = ygo_psct_core::query::extract_queries_from_clause(
         "add 1 monster with 2500 ATK or 2000 DEF from your Deck to your hand",
-        &index,
+        index,
     );
     assert_eq!(disj_stat_queries.len(), 1);
     assert_eq!(
@@ -735,7 +724,7 @@ fn compositional_and_disjunctive_query_invariants_across_report_edge_cases() {
 
     // Verify Cyber Dragon Herz (`56364287`), `20073910`, Battlin' Boxer Sparrer (`32750341`), and `56252810`
     let herz = index.get_card(56364287).unwrap();
-    let herz_doc = compile_card(herz, Some(&index));
+    let herz_doc = compile_card(herz, Some(index));
     assert!(herz_doc.monster_blocks.iter().any(|b| matches!(
         b,
         Block::RestrictionBlock {
@@ -745,14 +734,14 @@ fn compositional_and_disjunctive_query_invariants_across_report_edge_cases() {
     )));
 
     let card_20073910 = index.get_card(20073910).unwrap();
-    let doc_20073910 = compile_card(card_20073910, Some(&index));
+    let doc_20073910 = compile_card(card_20073910, Some(index));
     assert!(doc_20073910
         .monster_blocks
         .iter()
         .any(|b| matches!(b, Block::SummonCondition { .. })));
 
     let sparrer = index.get_card(32750341).unwrap();
-    let sparrer_doc = compile_card(sparrer, Some(&index));
+    let sparrer_doc = compile_card(sparrer, Some(index));
     assert_eq!(
         sparrer_doc
             .monster_blocks
@@ -764,7 +753,7 @@ fn compositional_and_disjunctive_query_invariants_across_report_edge_cases() {
     );
 
     let card_56252810 = index.get_card(56252810).unwrap();
-    let doc_56252810 = compile_card(card_56252810, Some(&index));
+    let doc_56252810 = compile_card(card_56252810, Some(index));
     let Block::NumberedEffect {
         sentences: sents_56252810,
         ..

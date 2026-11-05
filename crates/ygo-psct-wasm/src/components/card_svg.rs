@@ -2,8 +2,9 @@ use crate::bridge::resolve_cached_artwork_url;
 use crate::components::psct_inspector::{index_blocks_with_offset, PsctBlocksView};
 use crate::components::{resolve_card_placeholder_url, ActiveRequirementQuery};
 use dioxus::prelude::*;
+use std::rc::Rc;
 use ygo_psct_core::svg_card::compute_card_svg_layout;
-use ygo_psct_core::types::{Block, CardData, CardDocument, ConjunctionKind, LinkMarkers};
+use ygo_psct_core::types::{Block, CardData, CardDocument, ConjunctionKind, LinkMarkers, Span};
 use ygo_psct_core::visualizer::VisualStep;
 
 /// Computes `(font_size_px, line_height)` so short and medium PSCT/flavor blocks fit cleanly
@@ -63,11 +64,14 @@ pub(crate) fn fit_lore_box_typography(
                     total_margins += mat_margin;
                 }
                 Block::NumberedEffect {
-                    sentences, bullets, ..
+                    sentences,
+                    bullets,
+                    trailing_sentences,
+                    ..
                 } if is_hover_fit && !bullets.is_empty() => {
-                    if !sentences.is_empty() {
+                    if !sentences.is_empty() || !trailing_sentences.is_empty() {
                         let mut lead_chars = 3usize;
-                        for sent in sentences {
+                        for sent in sentences.iter().chain(trailing_sentences.iter()) {
                             lead_chars += sent.span.slice(raw_text).trim().chars().count() + 1;
                         }
                         total_lines += (lead_chars as f32 / chars_per_line).ceil().max(1.0);
@@ -105,8 +109,8 @@ pub(crate) fn fit_lore_box_typography(
 #[component]
 pub fn CardSvgView(
     card: CardData,
-    document: CardDocument,
-    visual_steps: Vec<VisualStep>,
+    document: Rc<CardDocument>,
+    visual_steps: Rc<[VisualStep]>,
     art_url: Option<String>,
     active_step_idx: Signal<Option<usize>>,
     active_step_range: Signal<(usize, usize)>,
@@ -114,6 +118,7 @@ pub fn CardSvgView(
     active_query: Signal<Option<ActiveRequirementQuery>>,
     is_playing: Signal<bool>,
     on_toggle_link_marker: EventHandler<LinkMarkers>,
+    #[props(default)] active_effect_span: Option<Signal<Option<Span>>>,
     #[props(default = "")] svg_id_prefix: &'static str,
     #[props(default = false)] is_hover_preview: bool,
 ) -> Element {
@@ -563,13 +568,14 @@ pub fn CardSvgView(
                             PsctBlocksView {
                                 raw_text: document.raw_text.clone(),
                                 blocks: pend_indexed.clone(),
-                                visual_steps: visual_steps.clone(),
+                                visual_steps: Rc::clone(&visual_steps),
                                 show_clause_badges: false,
                                 active_step_idx,
                                 active_step_range,
                                 active_conjunction,
                                 active_query,
                                 is_playing,
+                                active_effect_span,
                                 card_id: card.id,
                                 card_name: card.name.clone(),
                             }
@@ -607,13 +613,14 @@ pub fn CardSvgView(
                         PsctBlocksView {
                             raw_text: document.raw_text.clone(),
                             blocks: monster_indexed.clone(),
-                            visual_steps: visual_steps.clone(),
+                            visual_steps: Rc::clone(&visual_steps),
                             show_clause_badges: false,
                             active_step_idx,
                             active_step_range,
                             active_conjunction,
                             active_query,
                             is_playing,
+                            active_effect_span,
                             card_id: card.id,
                             card_name: card.name.clone(),
                         }

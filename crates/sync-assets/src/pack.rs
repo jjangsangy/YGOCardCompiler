@@ -6,7 +6,9 @@ use std::path::{Path, PathBuf};
 #[cfg(not(target_arch = "wasm32"))]
 use std::time::Duration;
 use std::time::SystemTime;
-use ygo_psct_core::db::{decode_popularity_sidecar, encode_popularity_sidecar};
+use ygo_psct_core::db::{
+    decode_popularity_sidecar, encode_popularity_sidecar_with_flags, BanlistStatus, CardMetaFlags,
+};
 use ygo_psct_core::query::cmp_card_names_ascii_insensitive;
 use ygo_psct_core::types::{
     min_nonzero_release_days, ArtPointer, Attribute, CardData, CardType, PRERELEASE_DATE_DAYS,
@@ -379,11 +381,21 @@ pub struct YgoMiscEntry {
 }
 
 #[derive(Debug, Clone, Deserialize, Default)]
+pub struct YgoBanlistInfo {
+    #[serde(default)]
+    pub ban_tcg: Option<String>,
+    #[serde(default)]
+    pub ban_ocg: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize, Default)]
 pub struct YgoCardMiscRow {
     #[serde(default)]
     pub id: Option<u32>,
     #[serde(default)]
     pub name: Option<String>,
+    #[serde(default)]
+    pub banlist_info: Option<YgoBanlistInfo>,
     #[serde(default)]
     pub card_images: Vec<YgoImageEntry>,
     #[serde(default)]
@@ -601,8 +613,25 @@ pub fn compute_synthetic_popularity_ranks(
     cdb_aliases: &HashMap<u32, u32>,
     ygo_rows: &[YgoCardMiscRow],
 ) -> Vec<(u32, u16)> {
+    compute_synthetic_popularity_ranks_with_flags(cards, mdm_entries, cdb_aliases, ygo_rows)
+        .into_iter()
+        .map(|(id, rank, _)| (id, rank))
+        .collect()
+}
+
+/// Computes 100%-coverage dense synthetic popularity ranks (`1..=N`) plus bit-packed `CardMetaFlags` (`u8`)
+/// for all `cards` from MDM `popRank` and YGOPRODeck `misc=yes` (`banlist_info` + `staple`).
+pub fn compute_synthetic_popularity_ranks_with_flags(
+    cards: &[CardData],
+    mdm_entries: &[(u32, u16)],
+    cdb_aliases: &HashMap<u32, u32>,
+    ygo_rows: &[YgoCardMiscRow],
+) -> Vec<(u32, u16, u8)> {
     if cards.is_empty() {
-        return mdm_entries.to_vec();
+        return mdm_entries
+            .iter()
+            .map(|&(id, rank)| (id, rank, 0u8))
+            .collect();
     }
 
     let card_ids: HashSet<u32> = cards.iter().map(|c| c.id).collect();
@@ -673,6 +702,7 @@ pub fn compute_synthetic_popularity_ranks(
     }
 
     let mut scores: Vec<f64> = Vec::with_capacity(cards.len());
+    let mut flags_per_card: Vec<u8> = Vec::with_capacity(cards.len());
     for c in cards {
         let mdm_score = if let Some(&r) = mdm_ranks.get(&c.id) {
             1_000_000.0 / (1.0 + (r as f64 - 1.0) * 0.015)
@@ -698,21 +728,39 @@ pub fn compute_synthetic_popularity_ranks(
             })
             .or_else(|| by_lower_name.get(&c.name.to_ascii_lowercase()).copied());
 
-        let ygo_score =
-            if let Some(misc) = matched_row.and_then(|idx| ygo_rows[idx].misc_info.first()) {
+        let (ygo_score, meta_flags) = if let Some(row_idx) = matched_row {
+            let row = &ygo_rows[row_idx];
+            let tcg_ban = row
+                .banlist_info
+                .as_ref()
+                .and_then(|b| b.ban_tcg.as_deref())
+                .map(BanlistStatus::from_ygoprodeck_str)
+                .unwrap_or(BanlistStatus::Unlimited);
+            let ocg_ban = row
+                .banlist_info
+                .as_ref()
+                .and_then(|b| b.ban_ocg.as_deref())
+                .map(BanlistStatus::from_ygoprodeck_str)
+                .unwrap_or(BanlistStatus::Unlimited);
+            if let Some(misc) = row.misc_info.first() {
                 let is_staple = misc
                     .staple
                     .as_deref()
                     .is_some_and(|s| s.eq_ignore_ascii_case("yes"));
-                (misc.viewsweek as f64) * 45.0
+                let score = (misc.viewsweek as f64) * 45.0
                     + (misc.views as f64) * 0.12
                     + if is_staple { 150_000.0 } else { 0.0 }
-                    + (misc.upvotes as f64) * 200.0
+                    + (misc.upvotes as f64) * 200.0;
+                (score, CardMetaFlags::new(tcg_ban, ocg_ban, is_staple).0)
             } else {
-                0.0
-            };
+                (0.0, CardMetaFlags::new(tcg_ban, ocg_ban, false).0)
+            }
+        } else {
+            (0.0, 0u8)
+        };
 
         scores.push(mdm_score + ygo_score);
+        flags_per_card.push(meta_flags);
     }
 
     let mut order: Vec<usize> = (0..cards.len()).collect();
@@ -733,7 +781,7 @@ pub fn compute_synthetic_popularity_ranks(
     let mut entries = Vec::with_capacity(cards.len());
     for (rank_zero, &card_idx) in order.iter().enumerate() {
         let rank = (rank_zero + 1).min(u16::MAX as usize) as u16;
-        entries.push((cards[card_idx].id, rank));
+        entries.push((cards[card_idx].id, rank, flags_per_card[card_idx]));
     }
     entries
 }
@@ -802,11 +850,14 @@ pub fn sync_popularity_sidecar_with_corpus(
 
     let entries = if cards.is_empty() {
         mdm_entries
+            .into_iter()
+            .map(|(id, rank)| (id, rank, 0u8))
+            .collect()
     } else {
-        compute_synthetic_popularity_ranks(cards, &mdm_entries, cdb_aliases, &ygo_rows)
+        compute_synthetic_popularity_ranks_with_flags(cards, &mdm_entries, cdb_aliases, &ygo_rows)
     };
 
-    let sidecar_bytes = encode_popularity_sidecar(&entries);
+    let sidecar_bytes = encode_popularity_sidecar_with_flags(&entries);
     fs::write(sidecar_path, sidecar_bytes)?;
     Ok(entries.len())
 }

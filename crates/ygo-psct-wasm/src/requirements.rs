@@ -13,6 +13,57 @@ use ygo_psct_core::query::{
 };
 use ygo_psct_core::types::{Block, CardData, CardDocument, EntitySpan};
 
+/// Evaluates `query` against `index` sorted by `(CardSortField::Popularity, SortDirection::Desc)`
+/// and caches the resulting `Vec<CardSummary>` for full-corpus queries.
+pub fn evaluate_query_summaries_by_popularity(
+    index: &CardIndex,
+    query: &CardQuery,
+) -> Vec<CardSummary> {
+    if index.cards().len() >= 1000 {
+        if let CardQuery::Except(base, excluded) = query {
+            if let CardQuery::NamedCard(excluded_id) = excluded.as_ref() {
+                let mut base_res = evaluate_query_summaries_by_popularity(index, base);
+                base_res.retain(|c| {
+                    c.id != *excluded_id
+                        && index
+                            .get_card(c.id)
+                            .is_none_or(|cd| cd.alias != *excluded_id)
+                });
+                return base_res;
+            }
+        }
+        type CacheKey = (usize, usize, u64, CardQuery);
+        static SUMMARY_CACHE: std::sync::OnceLock<
+            std::sync::Mutex<std::collections::HashMap<CacheKey, Vec<CardSummary>>>,
+        > = std::sync::OnceLock::new();
+        let pop_sig = index.card_sort_metrics_with_rank(index.cards()[0].id).0;
+        let key: CacheKey = (
+            index.cards().as_ptr() as usize,
+            index.cards().len(),
+            pop_sig,
+            query.clone(),
+        );
+        let cache =
+            SUMMARY_CACHE.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+        let cached = cache.lock().unwrap().get(&key).cloned();
+        if let Some(hit) = cached {
+            return hit;
+        }
+        let res: Vec<CardSummary> = index
+            .evaluate_query_by_popularity(query)
+            .into_iter()
+            .map(CardSummary::from)
+            .collect();
+        cache.lock().unwrap().insert(key, res.clone());
+        return res;
+    }
+    index
+        .evaluate_query_by_popularity(query)
+        .into_iter()
+        .map(CardSummary::from)
+        .collect()
+}
+
 /// Sorts a slice of `CardSummary` items in-place by the default `(CardSortField::Popularity, SortDirection::Desc)` order.
 pub fn sort_card_summaries_default(cards: &mut [CardSummary], index: Option<&CardIndex>) {
     if cards.len() <= 1 {
@@ -150,6 +201,7 @@ pub fn query_has_specific_anchor(q: &CardQuery) -> bool {
         CardQuery::Archetype { .. }
         | CardQuery::MentionsCard(_)
         | CardQuery::NamedCard(_)
+        | CardQuery::TextContains(_)
         | CardQuery::LevelRankLink { .. }
         | CardQuery::Attribute(_)
         | CardQuery::Race(_)
@@ -228,11 +280,7 @@ fn record_clause_queries(
                     r.query == **base && format_friendly_group_title(&r.label) == friendly
                 }) {
                     if !matches!(existing.query, CardQuery::Except(..)) {
-                        let refined_matches: Vec<CardSummary> = index
-                            .evaluate_query(&query)
-                            .into_iter()
-                            .map(CardSummary::from)
-                            .collect();
+                        let refined_matches = evaluate_query_summaries_by_popularity(index, &query);
                         if !refined_matches.is_empty() {
                             existing.query = query.clone();
                             existing.cards = refined_matches;
@@ -248,11 +296,7 @@ fn record_clause_queries(
             && !seen_labels.contains(&friendly)
             && seen_labels.insert(full_label.clone())
         {
-            let mut matches: Vec<CardSummary> = index
-                .evaluate_query(&query)
-                .into_iter()
-                .map(CardSummary::from)
-                .collect();
+            let mut matches = evaluate_query_summaries_by_popularity(index, &query);
             if matches.is_empty() {
                 if let Some(name) = extract_text_fallback_name(&query) {
                     if index.lookup_card_id_by_name(name).is_none() {
@@ -262,6 +306,7 @@ fn record_clause_queries(
                             .filter(|c| matches_non_archetype_constraints(c, &query, index))
                             .map(CardSummary::from)
                             .collect();
+                        sort_card_summaries_default(&mut matches, Some(index));
                     }
                 }
             }
@@ -351,16 +396,18 @@ pub fn build_resolved_requirements(
                         continue;
                     }
                     if let Some(cid) = index.lookup_card_id_by_name(name) {
-                        if cid != card.id {
-                            let arch_matches = index.evaluate_query(&CardQuery::Archetype {
-                                name: name.clone(),
-                                setcode: None,
-                            });
-                            if arch_matches.len() == 1 && arch_matches[0].id == cid {
-                                if let Some(target_card) = index.get_card(cid) {
-                                    if seen_named_card_ids.insert(target_card.id) {
-                                        named_cards.push(CardSummary::from(target_card));
-                                    }
+                        if cid != card.id
+                            && index.query_is_unique_match(
+                                &CardQuery::Archetype {
+                                    name: name.clone(),
+                                    setcode: None,
+                                },
+                                cid,
+                            )
+                        {
+                            if let Some(target_card) = index.get_card(cid) {
+                                if seen_named_card_ids.insert(target_card.id) {
+                                    named_cards.push(CardSummary::from(target_card));
                                 }
                             }
                         }
@@ -398,7 +445,10 @@ pub fn build_resolved_requirements(
     // 2. Collect Cost/Target and Resolution queries from NumberedEffect sentences and bullets
     for block in doc.pendulum_blocks.iter().chain(doc.monster_blocks.iter()) {
         if let Block::NumberedEffect {
-            sentences, bullets, ..
+            sentences,
+            bullets,
+            trailing_sentences,
+            ..
         } = block
         {
             let bullet_intro_prefix = sentences
@@ -408,7 +458,13 @@ pub fn build_resolved_requirements(
             for (is_bullet, sent) in sentences
                 .iter()
                 .map(|s| (false, s))
-                .chain(bullets.iter().map(|b| (true, &b.sentence)))
+                .chain(
+                    bullets
+                        .iter()
+                        .flat_map(|b| b.all_sentences())
+                        .map(|s| (true, s)),
+                )
+                .chain(trailing_sentences.iter().map(|s| (false, s)))
             {
                 let intro_ctx = if is_bullet { bullet_intro_prefix } else { "" };
                 if let Some(cost) = &sent.cost_or_target {
@@ -456,9 +512,16 @@ pub fn build_resolved_requirements(
     for block in doc.pendulum_blocks.iter().chain(doc.monster_blocks.iter()) {
         match block {
             Block::NumberedEffect {
-                sentences, bullets, ..
+                sentences,
+                bullets,
+                trailing_sentences,
+                ..
             } => {
-                for sent in sentences.iter().chain(bullets.iter().map(|b| &b.sentence)) {
+                for sent in sentences
+                    .iter()
+                    .chain(bullets.iter().flat_map(|b| b.all_sentences()))
+                    .chain(trailing_sentences.iter())
+                {
                     if let Some(cond) = &sent.condition {
                         record_clause_queries(
                             cond.span.slice(&doc.raw_text),
@@ -564,11 +627,8 @@ pub fn build_resolved_requirements(
                                 && !seen_labels.contains(&comp_label)
                                 && !seen_labels.contains(&comp_friendly)
                             {
-                                let comp_matches: Vec<CardSummary> = index
-                                    .evaluate_query(&comp_query)
-                                    .into_iter()
-                                    .map(CardSummary::from)
-                                    .collect();
+                                let comp_matches =
+                                    evaluate_query_summaries_by_popularity(index, &comp_query);
                                 if !comp_matches.is_empty() {
                                     seen_labels.insert(comp_label.clone());
                                     seen_labels.insert(comp_friendly);
@@ -624,11 +684,7 @@ pub fn build_resolved_requirements(
                     && !seen_labels.contains(&label)
                     && !seen_labels.contains(&friendly)
                 {
-                    let mut matches: Vec<CardSummary> = index
-                        .evaluate_query(&query)
-                        .into_iter()
-                        .map(CardSummary::from)
-                        .collect();
+                    let mut matches = evaluate_query_summaries_by_popularity(index, &query);
                     if matches.is_empty()
                         && setcode.is_none()
                         && index.lookup_card_id_by_name(name).is_none()
@@ -639,6 +695,7 @@ pub fn build_resolved_requirements(
                             .filter(|c| matches_non_archetype_constraints(c, &query, index))
                             .map(CardSummary::from)
                             .collect();
+                        sort_card_summaries_default(&mut matches, Some(index));
                     }
                     if setcode.is_none()
                         && !matches.is_empty()
@@ -691,11 +748,7 @@ pub fn build_resolved_requirements(
                     && !seen_labels.contains(&friendly)
                     && !seen_labels.contains(&full_label)
                 {
-                    let matches: Vec<CardSummary> = index
-                        .evaluate_query(query)
-                        .into_iter()
-                        .map(CardSummary::from)
-                        .collect();
+                    let matches = evaluate_query_summaries_by_popularity(index, query);
                     if !matches.is_empty() {
                         seen_labels.insert(label.clone());
                         seen_labels.insert(friendly);
@@ -712,12 +765,6 @@ pub fn build_resolved_requirements(
                     }
                 }
             }
-        }
-    }
-
-    for set in &mut out {
-        if set.label != "Specifically Named Cards" {
-            sort_card_summaries_default(&mut set.cards, Some(index));
         }
     }
 

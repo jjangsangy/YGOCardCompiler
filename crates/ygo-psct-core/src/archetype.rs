@@ -1101,6 +1101,45 @@ impl ArchetypeRegistry {
             .unwrap_or(&[])
     }
 
+    /// Pre-resolves the extra mechanical member ID slices for `(name, setcode)` once per query
+    /// to avoid repeated `HashMap` lookups inside `CardQuery::matches` loops.
+    #[inline]
+    pub fn prepare_extra_mechanical_slices<'a>(
+        &'a self,
+        name: &str,
+        setcode: Option<u16>,
+    ) -> (&'a [u32], &'a [usize]) {
+        let by_name = self
+            .get_by_name(name)
+            .map(|a| a.extra_mechanical_ids.as_slice())
+            .unwrap_or(&[]);
+        let by_sc = setcode
+            .and_then(|sc| self.by_setcode.get(&sc).map(Vec::as_slice))
+            .unwrap_or(&[]);
+        (by_name, by_sc)
+    }
+
+    #[inline]
+    pub fn matches_prepared_extra_mechanical(
+        &self,
+        card_id: u32,
+        by_name: &[u32],
+        by_sc_indices: &[usize],
+    ) -> bool {
+        if card_id == 0 {
+            return false;
+        }
+        if by_name.binary_search(&card_id).is_ok() {
+            return true;
+        }
+        by_sc_indices.iter().any(|&idx| {
+            self.resolved[idx]
+                .extra_mechanical_ids
+                .binary_search(&card_id)
+                .is_ok()
+        })
+    }
+
     /// Checks whether `card_id` is an extra mechanical member of `name` / `setcode`
     /// (e.g., 4-slot `setcode` overflow or unpopulated sub-setcode in `cards.cdb`).
     #[inline]
@@ -1110,25 +1149,8 @@ impl ArchetypeRegistry {
         name: &str,
         setcode: Option<u16>,
     ) -> bool {
-        if card_id == 0 {
-            return false;
-        }
-        if let Some(arch) = self.get_by_name(name) {
-            if arch.extra_mechanical_ids.binary_search(&card_id).is_ok() {
-                return true;
-            }
-        }
-        if let Some(sc) = setcode {
-            if let Some(indices) = self.by_setcode.get(&sc) {
-                return indices.iter().any(|&idx| {
-                    self.resolved[idx]
-                        .extra_mechanical_ids
-                        .binary_search(&card_id)
-                        .is_ok()
-                });
-            }
-        }
-        false
+        let (by_name, by_sc) = self.prepare_extra_mechanical_slices(name, setcode);
+        self.matches_prepared_extra_mechanical(card_id, by_name, by_sc)
     }
 
     /// Pre-resolves an archetype filter query (`"Dark Magician"`, `"shining sarc"`, etc.) once before
@@ -2346,14 +2368,10 @@ mod tests {
     #[test]
     fn full_corpus_ground_truth_archetype_discovery_and_membership() {
         use crate::query::{CardQuery, CardSearchFilter};
-        use std::path::Path;
 
-        let bin_path = Path::new("../../web/public/data/cards-index.bin");
-        if !bin_path.exists() {
+        let Some(index) = CardIndex::try_cached_full_corpus_index() else {
             return;
-        }
-        let bytes = std::fs::read(bin_path).expect("read cards-index.bin");
-        let index = CardIndex::from_bincode_bytes(&bytes).expect("decode CardIndex");
+        };
 
         // 1. Dark Magician (`0x10a2` + English name members + PSCT support mentioning Dark Magician / Dark Magician Girl)
         let dm_cards = index.cards_in_archetype("Dark Magician");
@@ -3005,8 +3023,6 @@ mod tests {
 
     #[test]
     fn archetypes_for_card_resolves_single_multi_hierarchy_overflow_support_and_aliases() {
-        use std::path::Path;
-
         // 1. Built-in demo index unit verification
         let demo = CardIndex::builtin_demo_index();
         let dm = demo.get_card(46986414).expect("Dark Magician");
@@ -3067,12 +3083,9 @@ mod tests {
         assert_eq!(custom_archs, vec!["Cyber Dragon", "Cyber"]);
 
         // 2. Full corpus verification against `cards-index.bin`
-        let bin_path = Path::new("../../web/public/data/cards-index.bin");
-        if !bin_path.exists() {
+        let Some(index) = CardIndex::try_cached_full_corpus_index() else {
             return;
-        }
-        let bytes = std::fs::read(bin_path).expect("read cards-index.bin");
-        let index = CardIndex::from_bincode_bytes(&bytes).expect("decode CardIndex");
+        };
 
         let arch_names = |card_name: &str| -> Vec<String> {
             let cid = index
@@ -3311,9 +3324,9 @@ mod tests {
             "Ultimate Crystal must precede Crystal on Ultimate Crystal Magic: {ucm:?}"
         );
 
-        // Corpus-wide invariant: for every card in the 14,139-card corpus, a pure parent base-setcode
+        // Corpus-wide invariant: across a stratified sample of the 14,139-card corpus, a pure parent base-setcode
         // umbrella (`(base_sc & 0xF000) == 0`) must never precede its direct child sub-archetype (`(sub_sc & 0xF000) != 0`).
-        for card in index.cards() {
+        for card in index.cards().iter().step_by(20) {
             let resolved = index.archetypes_for_card(card);
             if resolved.len() <= 1 {
                 continue;

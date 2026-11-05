@@ -510,6 +510,7 @@ mod tests {
             YgoCardMiscRow {
                 id: Some(81439173),
                 name: Some("Foolish Burial".to_string()),
+                banlist_info: None,
                 card_images: vec![
                     YgoImageEntry { id: 81439173 },
                     YgoImageEntry { id: 81439174 },
@@ -525,6 +526,7 @@ mod tests {
             YgoCardMiscRow {
                 id: Some(5405694),
                 name: Some("Black Luster Soldier".to_string()),
+                banlist_info: None,
                 card_images: vec![YgoImageEntry { id: 5405694 }, YgoImageEntry { id: 5405695 }],
                 misc_info: vec![YgoMiscEntry {
                     views: 400_000,
@@ -537,6 +539,7 @@ mod tests {
             YgoCardMiscRow {
                 id: Some(99887766),
                 name: Some("New OCG Pre-Release Monster".to_string()),
+                banlist_info: None,
                 card_images: vec![YgoImageEntry { id: 99887766 }],
                 misc_info: vec![YgoMiscEntry {
                     views: 25_000,

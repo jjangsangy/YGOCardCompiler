@@ -3,7 +3,7 @@ use crate::lexer::{
     ActionVerbToken, ClauseTokenView, HeadCategory, ProtectionMap, SpannedToken, SubTypeToken,
     Token,
 };
-use crate::parser::parse_sentence;
+use crate::parser::parse_sentence_with_tokens;
 use crate::types::{
     AnnotatedSpan, Block, CardType, EntitySpan, ModalBullet, ParsedSentence, RestrictionKind, Span,
 };
@@ -190,23 +190,30 @@ fn split_section(
                     let sent_spans = split_sentences_in_range(raw_text, body_span);
                     let (parsed, trailing) = match sent_spans.split_first() {
                         Some((&first_span, rest)) => {
-                            let first_sent = parse_sentence(raw_text, first_span);
+                            let first_sent =
+                                parse_sentence_with_tokens(raw_text, first_span, all_tokens);
                             let rest_sents = rest
                                 .iter()
-                                .map(|&sp| parse_sentence(raw_text, sp))
+                                .map(|&sp| parse_sentence_with_tokens(raw_text, sp, all_tokens))
                                 .collect();
                             (first_sent, rest_sents)
                         }
-                        None => (parse_sentence(raw_text, body_span), Vec::new()),
+                        None => (
+                            parse_sentence_with_tokens(raw_text, body_span, all_tokens),
+                            Vec::new(),
+                        ),
                     };
                     attach_bullet_to_blocks(
                         raw_text,
+                        all_tokens,
                         &mut blocks,
                         &mut effect_index,
-                        full_span,
-                        marker_span,
-                        parsed,
-                        trailing,
+                        ModalBullet {
+                            span: full_span,
+                            leading_trivia_and_marker: marker_span,
+                            sentence: parsed,
+                            trailing_sentences: trailing,
+                        },
                     );
                 }
                 LineSegment::Sentences(sent_spans) => {
@@ -218,7 +225,19 @@ fn split_section(
                         }
 
                         let sent_tokens = slice_tokens_in_span(all_tokens, sent_span);
-                        match classify_non_effect_sentence(sent_str, sent_tokens) {
+                        let has_prior_effect_or_summon = blocks.iter().any(|b| {
+                            matches!(
+                                b,
+                                Block::NumberedEffect { .. }
+                                    | Block::InherentSummon { .. }
+                                    | Block::SummonCondition { .. }
+                            )
+                        });
+                        match classify_non_effect_sentence(
+                            sent_str,
+                            sent_tokens,
+                            has_prior_effect_or_summon,
+                        ) {
                             Some(NonEffectSentenceKind::FlavorOrReminder) => {
                                 let rem_view = ClauseTokenView::from_tokens(sent_tokens);
                                 let is_always_treated_as_rule =
@@ -272,8 +291,10 @@ fn split_section(
                                 let has_while_or_using_proc = !is_with_external_only
                                     && proc_slice.iter().any(|t| {
                                         !t.in_paren
-                                            && (t.is_any_word(&["while", "without", "during"])
-                                                || t.tok == Token::Using)
+                                            && (t.is_any_word(&[
+                                                "while", "without", "during", "if", "when",
+                                                "unless",
+                                            ]) || t.tok == Token::Using)
                                     });
                                 let has_inherent_summon_proc = sc_view.starts_with_seq(&["must"])
                                     && (has_by_proc || has_while_or_using_proc);
@@ -343,11 +364,15 @@ fn split_section(
                                 });
                             }
                             None => {
-                                let parsed = parse_sentence(raw_text, sent_span);
+                                let parsed =
+                                    parse_sentence_with_tokens(raw_text, sent_span, all_tokens);
                                 match should_attach_as_continuation(sent_tokens, &parsed, &blocks) {
-                                    true => {
-                                        attach_continuation_to_blocks(raw_text, &mut blocks, parsed)
-                                    }
+                                    true => attach_continuation_to_blocks(
+                                        raw_text,
+                                        all_tokens,
+                                        &mut blocks,
+                                        parsed,
+                                    ),
                                     false => {
                                         effect_index = effect_index.saturating_add(1);
                                         blocks.push(Block::NumberedEffect {
@@ -381,6 +406,7 @@ enum NonEffectSentenceKind {
 fn classify_non_effect_sentence(
     sent_str: &str,
     tokens: &[SpannedToken<'_>],
+    has_prior_effect_or_summon: bool,
 ) -> Option<NonEffectSentenceKind> {
     if is_parenthetical_reminder(sent_str)
         || matches!(tokens.first().map(|t| t.tok), Some(Token::Star))
@@ -390,7 +416,7 @@ fn classify_non_effect_sentence(
     if is_summon_condition(tokens) {
         return Some(NonEffectSentenceKind::SummonCondition);
     }
-    if let Some(kind) = classify_restriction_sentence(tokens) {
+    if let Some(kind) = classify_restriction_sentence(tokens, has_prior_effect_or_summon) {
         return Some(NonEffectSentenceKind::Restriction(kind));
     }
     if is_inherent_summon(tokens) {
@@ -680,7 +706,10 @@ fn is_summon_condition(tokens: &[SpannedToken<'_>]) -> bool {
     false
 }
 
-fn classify_restriction_sentence(tokens: &[SpannedToken<'_>]) -> Option<RestrictionKind> {
+fn classify_restriction_sentence(
+    tokens: &[SpannedToken<'_>],
+    has_prior_effect_or_summon: bool,
+) -> Option<RestrictionKind> {
     let has_once_per_duel = tokens.iter().any(|t| t.tok == Token::OncePerDuel);
     let has_once_per_turn = tokens.iter().any(|t| {
         matches!(
@@ -733,6 +762,8 @@ fn classify_restriction_sentence(tokens: &[SpannedToken<'_>]) -> Option<Restrict
         if tokens[0].slice.eq_ignore_ascii_case("you")
             && tokens[1].slice.eq_ignore_ascii_case("cannot")
             && has_turn_word
+            && (has_prior_effect_or_summon
+                || ClauseTokenView::from_tokens(tokens).has_seq(&["the", "turn", "you"]))
         {
             return Some(RestrictionKind::OtherRestriction);
         }
@@ -877,8 +908,7 @@ fn should_attach_as_continuation(
     blocks: &[Block],
 ) -> bool {
     let last_non_trivia = blocks.iter().rev().find(|b| {
-        !matches!(b, Block::TriviaGap { .. })
-            && !(parsed.is_quick_effect_continuation && matches!(b, Block::RestrictionBlock { .. }))
+        !matches!(b, Block::TriviaGap { .. } | Block::RestrictionBlock { .. })
             && !matches!(
                 b,
                 Block::FlavorOrReminder {
@@ -962,7 +992,13 @@ fn should_attach_as_continuation(
     ]) || view.starts_with_seq(&["after", "this", "effect", "resolves"])
         || view.starts_with_seq(&["after", "that"])
         || view.starts_with_seq(&["after", "activation"])
+        || view.has_any_seq(&[
+            &["after", "activation"],
+            &["after", "this", "card's", "activation"],
+        ])
         || view.starts_with_seq(&["if", "you", "activated", "this", "card"])
+        || view.starts_with_seq(&["when", "it", "leaves", "the", "field"])
+        || view.starts_with_seq(&["when", "they", "leave", "the", "field"])
         || view.starts_with_seq(&[
             "when", "this", "card", "leaves", "the", "field", ",", "destroy",
         ])
@@ -1022,14 +1058,56 @@ fn should_attach_as_continuation(
             &["activate", "it", "the", "turn", "it", "was", "set"],
         ])
         || view.starts_with_seq(&["these", "changes"])
+        || view.starts_with_seq(&["these", "effects"])
+        || view.starts_with_seq(&["those", "effects"])
+        || view.starts_with_seq(&["while", "that", "token"])
+        || view.starts_with_seq(&["while", "this", "token"])
+        || view.starts_with_seq(&["while", "these", "tokens"])
+        || view.starts_with_seq(&["while", "those", "tokens"])
         || view.starts_with_seq(&["your", "other", "monsters", "cannot", "attack"])
         || view.starts_with_seq(&["other", "monsters", "you", "control", "cannot", "attack"])
         || view.starts_with_seq(&["other", "monsters", "cannot", "attack"])
         || (tokens.first().is_some_and(|t| t.is_word("only"))
             && view.has_seq(&["using", "this", "effect"]))
+        || view.starts_with_seq(&["you", "must", "also"])
+        || view.starts_with_seq(&["when", "you", "do"])
+        || view.starts_with_seq(&["when", "summoned", "this", "way"])
+        || view.starts_with_seq(&["when", "it", "is"])
+        || view.starts_with_seq(&["when", "they", "are"])
+        || view.starts_with_seq(&["for", "each", "chosen"])
+        || view.starts_with_seq(&["for", "each", "targeted"])
+        || view.starts_with_seq(&["for", "each", "excavated"])
+        || view.starts_with_seq(&["for", "each", "revealed"])
+        || (view.starts_with_seq(&["if", "this", "card", "was"])
+            && view.has_any_seq(&[
+                &["this", "way"],
+                &["by", "this", "effect"],
+                &["equipped", "with", "this"],
+            ]))
         || (view.starts_with_seq(&["if", "summoning"]) && view.has_seq(&["this", "way"]))
         || (view.starts_with_seq(&["if", "you"])
-            && (view.has_seq(&["this", "way"]) || view.has_seq(&["you", "cannot"])))
+            && view.has_any_seq(&[
+                &["this", "way"],
+                &["you", "cannot"],
+                &["to", "activate", "this"],
+                &["by", "this", "effect"],
+                &["at", "activation"],
+                &["at", "resolution"],
+                &["when", "this", "effect", "is", "activated"],
+                &["when", "this", "card", "is", "activated"],
+                &["as", "material"],
+                &["as", "fusion", "material"],
+                &["as", "synchro", "material"],
+                &["as", "xyz", "material"],
+                &["as", "link", "material"],
+            ]))
+        || (tokens.first().is_some_and(|t| {
+            matches!(t.tok, Token::HeadCategory(_)) || t.is_any_word(&["a", "any"])
+        }) && view.has_any_seq(&[
+            &["by", "this", "effect"],
+            &["by", "this", "card's", "effect"],
+            &["by", "this", "card's", "effects"],
+        ]))
         || (view.has_word("must")
             && view.has_any_seq(&[
                 &["to", "activate", "and", "to", "resolve"],
@@ -1038,7 +1116,13 @@ fn should_attach_as_continuation(
         || view.starts_with_seq(&["this", "card", "cannot", "declare", "an", "attack"])
         || view.starts_with_seq(&["this", "card", "cannot", "attack", "the", "turn"])
         || (view.starts_with_seq(&["during", "the", "end", "phase"])
-            && view.has_seq(&["by", "this", "effect"]))
+            && (view.has_any_seq(&[
+                &["by", "this", "effect"],
+                &["that", "monster"],
+                &["those", "monsters"],
+                &["this", "turn"],
+            ]) || view
+                .starts_with_seq(&["during", "the", "end", "phase", "of", "this", "turn"])))
     {
         return true;
     }
@@ -1060,12 +1144,13 @@ fn should_attach_as_continuation(
             if t0.slice.eq_ignore_ascii_case("if")
                 && ((t1.slice.eq_ignore_ascii_case("it")
                     && t2.is_any_word(&[
-                        "is", "was", "does", "did", "cannot", "can't", "has", "had",
+                        "is", "isn't", "was", "wasn't", "does", "did", "cannot", "can't",
+                        "couldn't", "has", "had",
                     ]))
                     || (t1.slice.eq_ignore_ascii_case("they")
                         && t2.is_any_word(&[
                             "are", "were", "do", "did", "cannot", "can't", "have", "had", "chose",
-                            "choose",
+                            "choose", "picked", "pick", "call", "called",
                         ]))
                     || (t1.slice.eq_ignore_ascii_case("summoned")
                         && t2.slice.eq_ignore_ascii_case("this"))) =>
@@ -1135,6 +1220,8 @@ fn should_attach_as_continuation(
                     "targets",
                     "token",
                     "tokens",
+                    "token's",
+                    "tokens'",
                     "player",
                     "summoned",
                     "face-up",
@@ -1217,11 +1304,10 @@ fn should_attach_as_continuation(
             true
         }
 
-        // `This Token cannot...`
-        [t0, t1, t2, ..]
+        // `This Token...` / `This Token's...`
+        [t0, t1, ..]
             if t0.slice.eq_ignore_ascii_case("this")
-                && t1.is_any_word(&["tokens", "token"])
-                && t2.slice.eq_ignore_ascii_case("cannot") =>
+                && t1.is_any_word(&["tokens", "token", "token's", "tokens'"]) =>
         {
             true
         }
@@ -1243,6 +1329,7 @@ fn should_attach_as_continuation(
 
 fn fold_intervening_restriction_into_numbered_effect(
     raw_text: &str,
+    all_tokens: &[SpannedToken<'_>],
     blocks: &mut Vec<Block>,
     require_bullet_preamble: bool,
 ) {
@@ -1254,20 +1341,26 @@ fn fold_intervening_restriction_into_numbered_effect(
         _ => None,
     };
 
-    if matches!(blocks.last(), Some(Block::RestrictionBlock { .. })) {
-        let numbered_block = match blocks.len() {
-            n if n >= 2 => match &blocks[n - 2] {
-                b @ Block::NumberedEffect { .. } => Some(b),
-                Block::TriviaGap { .. } if n >= 3 => match &blocks[n - 3] {
-                    b @ Block::NumberedEffect { .. } => Some(b),
-                    _ => None,
-                },
-                _ => None,
-            },
-            _ => None,
-        };
-        let should_fold = match numbered_block {
-            Some(Block::NumberedEffect { sentences, .. }) => {
+    let num_pos = blocks.iter().rposition(|b| {
+        !matches!(
+            b,
+            Block::RestrictionBlock { .. }
+                | Block::TriviaGap { .. }
+                | Block::FlavorOrReminder {
+                    is_always_treated_as_rule: false,
+                    ..
+                }
+        )
+    });
+    let has_restriction_after = num_pos.is_some_and(|pos| {
+        blocks[pos + 1..]
+            .iter()
+            .any(|b| matches!(b, Block::RestrictionBlock { .. }))
+    });
+
+    if let (true, Some(pos)) = (has_restriction_after, num_pos) {
+        let should_fold = match &blocks[pos] {
+            Block::NumberedEffect { sentences, .. } => {
                 !require_bullet_preamble
                     || sentences.iter().any(|s| {
                         s.cost_or_target
@@ -1287,23 +1380,37 @@ fn fold_intervening_restriction_into_numbered_effect(
             _ => false,
         };
         if should_fold {
-            if let Some(Block::RestrictionBlock {
-                span: mut r_span, ..
-            }) = blocks.pop()
-            {
-                if let Some(&Block::TriviaGap { span: pre_gap }) = blocks.last() {
-                    blocks.pop();
-                    r_span.start = pre_gap.start;
+            let tail: Vec<Block> = blocks.drain(pos + 1..).collect();
+            let mut pending_gap: Option<Span> = None;
+            let mut folded_sentences = Vec::new();
+            for b in tail {
+                match b {
+                    Block::TriviaGap { span } => {
+                        pending_gap = Some(match pending_gap {
+                            Some(prev) => Span::new(prev.start, span.end),
+                            None => span,
+                        });
+                    }
+                    Block::RestrictionBlock { mut span, .. }
+                    | Block::FlavorOrReminder { mut span, .. } => {
+                        if let Some(pre_gap) = pending_gap.take() {
+                            span.start = pre_gap.start;
+                        }
+                        folded_sentences
+                            .push(parse_sentence_with_tokens(raw_text, span, all_tokens));
+                    }
+                    _ => {}
                 }
-                let r_parsed = parse_sentence(raw_text, r_span);
-                if let Some(Block::NumberedEffect {
-                    span,
-                    sentences,
-                    bullets,
-                    trailing_sentences,
-                    ..
-                }) = blocks.last_mut()
-                {
+            }
+            if let Some(Block::NumberedEffect {
+                span,
+                sentences,
+                bullets,
+                trailing_sentences,
+                ..
+            }) = blocks.last_mut()
+            {
+                for r_parsed in folded_sentences {
                     span.end = r_parsed.span.end;
                     if bullets.is_empty() {
                         sentences.push(r_parsed);
@@ -1312,20 +1419,29 @@ fn fold_intervening_restriction_into_numbered_effect(
                     }
                 }
             }
+            if let Some(rem_gap) = pending_gap {
+                blocks.push(Block::TriviaGap { span: rem_gap });
+            }
         }
     }
 
     if let Some(gap_span) = trailing_gap {
-        blocks.push(Block::TriviaGap { span: gap_span });
+        match blocks.last_mut() {
+            Some(Block::TriviaGap { span }) => {
+                span.end = gap_span.end;
+            }
+            _ => blocks.push(Block::TriviaGap { span: gap_span }),
+        }
     }
 }
 
 fn attach_continuation_to_blocks(
     raw_text: &str,
+    all_tokens: &[SpannedToken<'_>],
     blocks: &mut Vec<Block>,
     mut parsed: ParsedSentence,
 ) {
-    fold_intervening_restriction_into_numbered_effect(raw_text, blocks, false);
+    fold_intervening_restriction_into_numbered_effect(raw_text, all_tokens, blocks, false);
     if let Some(&Block::TriviaGap { span: gap_span }) = blocks.last() {
         blocks.pop();
         parsed.leading_trivia = Span::new(gap_span.start, parsed.leading_trivia.end);
@@ -1374,7 +1490,7 @@ fn attach_continuation_to_blocks(
                         trailing_sentences,
                         ..
                     }) => {
-                        let rem_parsed = parse_sentence(raw_text, rem_span);
+                        let rem_parsed = parse_sentence_with_tokens(raw_text, rem_span, all_tokens);
                         span.end = rem_parsed.span.end;
                         if bullets.is_empty() {
                             sentences.push(rem_parsed);
@@ -1453,22 +1569,20 @@ fn attach_continuation_to_blocks(
 
 fn attach_bullet_to_blocks(
     raw_text: &str,
+    all_tokens: &[SpannedToken<'_>],
     blocks: &mut Vec<Block>,
     effect_index: &mut u8,
-    mut full_span: Span,
-    mut marker_span: Span,
-    parsed: ParsedSentence,
-    trailing_sentences: Vec<ParsedSentence>,
+    mut bullet: ModalBullet,
 ) {
-    fold_intervening_restriction_into_numbered_effect(raw_text, blocks, true);
+    fold_intervening_restriction_into_numbered_effect(raw_text, all_tokens, blocks, true);
     if let Some(&Block::TriviaGap { span: gap_span }) = blocks.last() {
         if matches!(
             blocks.get(blocks.len().saturating_sub(2)),
             Some(Block::NumberedEffect { .. })
         ) {
             blocks.pop();
-            full_span.start = gap_span.start;
-            marker_span.start = gap_span.start;
+            bullet.span.start = gap_span.start;
+            bullet.leading_trivia_and_marker.start = gap_span.start;
         }
     }
 
@@ -1482,7 +1596,7 @@ fn attach_bullet_to_blocks(
             !block_trailing.is_empty()
                 || (sentences.is_empty()
                     && !bullets.is_empty()
-                    && parsed.is_activated()
+                    && bullet.sentence.is_activated()
                     && bullets.iter().all(|b| b.sentence.is_activated()))
         }
         _ => true,
@@ -1492,7 +1606,7 @@ fn attach_bullet_to_blocks(
         *effect_index = effect_index.saturating_add(1);
         blocks.push(Block::NumberedEffect {
             index: *effect_index,
-            span: Span::new(full_span.start, full_span.start),
+            span: Span::new(bullet.span.start, bullet.span.start),
             sentences: Vec::new(),
             bullets: Vec::new(),
             trailing_sentences: Vec::new(),
@@ -1500,13 +1614,8 @@ fn attach_bullet_to_blocks(
     }
 
     if let Some(Block::NumberedEffect { span, bullets, .. }) = blocks.last_mut() {
-        span.end = full_span.end;
-        bullets.push(ModalBullet {
-            span: full_span,
-            leading_trivia_and_marker: marker_span,
-            sentence: parsed,
-            trailing_sentences,
-        });
+        span.end = bullet.span.end;
+        bullets.push(bullet);
     }
 }
 
@@ -1731,7 +1840,7 @@ pub(crate) fn parse_inherent_summon_semantics(
             if t.in_paren || t.span.start >= tail_end_byte {
                 return None;
             }
-            if t.is_any_word(&["without", "while", "during"])
+            if t.is_any_word(&["without", "while", "during", "if", "when", "unless"])
                 || matches!(t.tok, Token::With | Token::Using)
             {
                 return Some(t);

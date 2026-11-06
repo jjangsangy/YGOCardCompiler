@@ -1014,7 +1014,8 @@ fn inspect_sentence_ast(
             role_mask.insert(TacticalRoleTag::TributeRemoval);
         }
 
-        if insert_negate_scope_tag(sub.passive_negate_scope, role_mask)
+        if sub.polarity != ClausePolarity::SelfSummonDrawback
+            && insert_negate_scope_tag(sub.passive_negate_scope, role_mask)
             && !sent_targets
             && sub.is_non_targeting_opponent_choice
         {
@@ -1083,7 +1084,11 @@ fn inspect_sentence_ast(
                         let excludes_dmg_step = sent
                             .condition
                             .as_ref()
-                            .is_some_and(|c| c.excludes_damage_step);
+                            .is_some_and(|c| c.excludes_damage_step)
+                            || sent
+                                .cost_or_target
+                                .as_ref()
+                                .is_some_and(|c| c.excludes_damage_step);
                         if is_quick && !excludes_dmg_step {
                             push_callout_unique(callouts, RulingCallout::DamageStepLegal);
                         }
@@ -1237,6 +1242,14 @@ fn inspect_sentence_ast(
                                         role_mask.insert(TacticalRoleTag::FoolishDump);
                                     }
                                 }
+                            } else if matches!(
+                                step.sub_detail,
+                                SubActionDetail::PlaceInFieldZone
+                                    | SubActionDetail::PlaceInSpellTrapZone
+                                    | SubActionDetail::PlaceInPendulumZone
+                            ) && slice_has_zone(&step.from_zones, DuelZone::Deck)
+                            {
+                                role_mask.insert(TacticalRoleTag::DirectSpellTrapSet);
                             }
                             if step.is_removal {
                                 record_removal_tags_ast(step, sent_targets, role_mask, callouts);
@@ -1297,6 +1310,7 @@ fn insert_negate_scope_tag(scope: NegateScope, role_mask: &mut RoleTagMask) -> b
             true
         }
         NegateScope::BoardCardEffects => {
+            role_mask.insert(TacticalRoleTag::OmniNegate);
             role_mask.insert(TacticalRoleTag::MonsterNegate);
             role_mask.insert(TacticalRoleTag::SpellTrapNegate);
             true
@@ -1367,7 +1381,16 @@ fn classify_effect_window_ast(
             s.is_quick_effect_continuation
                 || s.condition.as_ref().is_some_and(|c| c.is_quick_effect)
                 || s.cost_or_target.as_ref().is_some_and(|c| c.is_quick_effect)
-        });
+        })
+        || (sentences
+            .iter()
+            .filter(|s| !(s.is_trap_hand_activation || s.is_trap_set_turn_activation))
+            .all(|s| !s.is_activated())
+            && bullets.iter().flat_map(|b| b.all_sentences()).any(|s| {
+                s.is_quick_effect_continuation
+                    || s.condition.as_ref().is_some_and(|c| c.is_quick_effect)
+                    || s.cost_or_target.as_ref().is_some_and(|c| c.is_quick_effect)
+            }));
 
     if explicit_quick {
         return RecipeWindow::QuickEffect;
@@ -1396,6 +1419,9 @@ fn classify_effect_window_ast(
                 return RecipeWindow::QuickEffect;
             }
             return RecipeWindow::Activate;
+        }
+        if sent.resolution.starts_with_you_can {
+            return RecipeWindow::Ignition;
         }
         return RecipeWindow::Continuous;
     }
@@ -1510,7 +1536,9 @@ fn write_passive_sub_clause_phrase_ast(
         && sub.polarity != ClausePolarity::SelfSummonDrawback
     {
         match sub.passive_negate_scope {
-            NegateScope::OmniCardOrEffect => out.push_str("Negate card/effect"),
+            NegateScope::OmniCardOrEffect | NegateScope::BoardCardEffects => {
+                out.push_str("Negate card/effect")
+            }
             NegateScope::MonsterEffect => out.push_str("Negate monster effects"),
             NegateScope::SpellTrapCardOrEffect => out.push_str("Negate Spell/Trap effects"),
             NegateScope::Attack => out.push_str("Negate attack"),
@@ -1596,8 +1624,15 @@ fn summarize_numbered_effect_ast(
 
         let mut step_idx = 0usize;
         let mut has_replacement_step = false;
+        let mut last_step_phrase = String::with_capacity(32);
+        let mut step_phrase_buf = String::with_capacity(32);
+        let mut had_send_to_gy_in_earlier_sent = false;
         let total_sent_len = sentences.len() + trailing_sentences.len();
-        for sent in sentences.iter().chain(trailing_sentences.iter()) {
+        for (sent_idx, sent) in sentences
+            .iter()
+            .chain(trailing_sentences.iter())
+            .enumerate()
+        {
             if (sent.is_trap_hand_activation
                 || sent.is_trap_set_turn_activation
                 || sent.is_quick_effect_continuation)
@@ -1605,19 +1640,38 @@ fn summarize_numbered_effect_ast(
             {
                 continue;
             }
+            let mut sent_wrote_send_to_gy = false;
             for sub in &sent.resolution.sub_clauses {
                 let mut wrote_sub_active = false;
+                let is_floodgate_only_banish = sub.is_floodgate
+                    && !sub.visual_steps.is_empty()
+                    && sub
+                        .visual_steps
+                        .iter()
+                        .all(|st| st.move_reason == Some(MoveReason::Banish));
+                if is_floodgate_only_banish {
+                    if step_idx == 0
+                        && write_passive_sub_clause_phrase_ast(&mut outcome_buf, sent, sub)
+                    {
+                        step_idx += 1;
+                    }
+                    continue;
+                }
                 if step_idx == 0
                     && !sent.is_activated()
                     && (sub.is_unaffected
                         || sub.is_target_immune
                         || sub.is_destruction_immune
                         || sub.is_battle_indestructible
-                        || sub.is_attack_target_immune)
+                        || sub.is_attack_target_immune
+                        || sub.is_floodgate)
                     && !sub.visual_steps.is_empty()
                     && write_passive_sub_clause_phrase_ast(&mut outcome_buf, sent, sub)
                 {
                     step_idx += 1;
+                    if sub.is_floodgate {
+                        continue;
+                    }
                 }
                 for st in &sub.visual_steps {
                     if st.timing != StepTiming::Resolution || step_idx >= 4 {
@@ -1626,7 +1680,25 @@ fn summarize_numbered_effect_ast(
                     if st.is_self_summon_drawback {
                         continue;
                     }
-                    if !bullets.is_empty() && st.sub_detail == SubActionDetail::SkipPhaseOrTurn {
+                    if !bullets.is_empty()
+                        && matches!(
+                            st.sub_detail,
+                            SubActionDetail::SkipPhaseOrTurn | SubActionDetail::CopyEffect
+                        )
+                    {
+                        continue;
+                    }
+                    if sent_idx > 0
+                        && st.move_reason == Some(MoveReason::Send)
+                        && st.to_zone == Some(DuelZone::GY)
+                        && had_send_to_gy_in_earlier_sent
+                        && sent.is_otherwise_fallback
+                    {
+                        continue;
+                    }
+                    step_phrase_buf.clear();
+                    write_step_phrase_ast(&mut step_phrase_buf, st);
+                    if step_phrase_buf.is_empty() || step_phrase_buf == last_step_phrase {
                         continue;
                     }
                     if step_idx > 0 {
@@ -1643,7 +1715,13 @@ fn summarize_numbered_effect_ast(
                             }
                         }
                     }
-                    write_step_phrase_ast(&mut outcome_buf, st);
+                    outcome_buf.push_str(&step_phrase_buf);
+                    last_step_phrase.clear();
+                    last_step_phrase.push_str(&step_phrase_buf);
+                    if st.move_reason == Some(MoveReason::Send) && st.to_zone == Some(DuelZone::GY)
+                    {
+                        sent_wrote_send_to_gy = true;
+                    }
                     if sent.is_destruction_replacement {
                         has_replacement_step = true;
                     }
@@ -1678,10 +1756,16 @@ fn summarize_numbered_effect_ast(
                         NegateScope::SpellTrapCardOrEffect => {
                             outcome_buf.push_str("Negate Spell/Trap effects")
                         }
+                        NegateScope::OmniCardOrEffect | NegateScope::BoardCardEffects => {
+                            outcome_buf.push_str("Negate card/effect")
+                        }
                         _ => outcome_buf.push_str("Negate effect"),
                     }
                     step_idx += 1;
                 }
+            }
+            if sent_wrote_send_to_gy {
+                had_send_to_gy_in_earlier_sent = true;
             }
         }
         if has_replacement_step && !outcome_buf.is_empty() {
@@ -1692,10 +1776,8 @@ fn summarize_numbered_effect_ast(
     if !is_umbrella_negator && !bullets.is_empty() {
         let mut bullet_buf = String::with_capacity(64);
         let bullet_sep = if is_sequential_bullets { " + " } else { " / " };
-        for (b_i, bullet) in bullets.iter().enumerate() {
-            if b_i > 0 {
-                bullet_buf.push_str(bullet_sep);
-            }
+        let mut last_bullet_entry = String::with_capacity(48);
+        for bullet in bullets {
             let b_sent = &bullet.sentence;
             let mut b_cost = String::new();
             if let Some(cost) = &b_sent.cost_or_target {
@@ -1745,19 +1827,38 @@ fn summarize_numbered_effect_ast(
                         write_step_phrase_ast(&mut b_part, st);
                         b_steps += 1;
                     }
-                    if b_steps == 0 && write_passive_sub_clause_phrase_ast(&mut b_part, s, sub) {
-                        break;
+                    if sub.visual_steps.is_empty() && b_steps < 2 {
+                        let mut passive_buf = String::new();
+                        if write_passive_sub_clause_phrase_ast(&mut passive_buf, s, sub) {
+                            if b_steps > 0 {
+                                b_part.push_str(" + ");
+                            }
+                            b_part.push_str(&passive_buf);
+                            b_steps += 1;
+                        }
                     }
                 }
             }
-            if b_part.is_empty() {
+            if b_part.is_empty() && outcome_buf.is_empty() {
                 b_part.push_str(&b_sent.resolution.summary_label);
             }
-            if !b_cost.is_empty() {
-                bullet_buf.push_str(&b_cost);
-                bullet_buf.push_str(" -> ");
+            if b_part.is_empty() && b_cost.is_empty() {
+                continue;
             }
-            bullet_buf.push_str(&b_part);
+            let mut b_entry = String::with_capacity(b_cost.len() + b_part.len() + 4);
+            if !b_cost.is_empty() {
+                b_entry.push_str(&b_cost);
+                b_entry.push_str(" -> ");
+            }
+            b_entry.push_str(&b_part);
+            if b_entry == last_bullet_entry {
+                continue;
+            }
+            if !bullet_buf.is_empty() {
+                bullet_buf.push_str(bullet_sep);
+            }
+            bullet_buf.push_str(&b_entry);
+            last_bullet_entry = b_entry;
         }
 
         if !bullet_buf.is_empty() {
@@ -1853,16 +1954,17 @@ fn summarize_numbered_effect_ast(
 fn write_step_phrase_ast(out: &mut String, step: &VisualStep) {
     match step.action {
         ActionKind::Target => {
-            let has_field = slice_has_zone(&step.from_zones, DuelZone::Field)
+            let has_mon_or_field = slice_has_zone(&step.from_zones, DuelZone::Field)
                 || slice_has_zone(&step.from_zones, DuelZone::MonsterZone);
             let has_gy = slice_has_zone(&step.from_zones, DuelZone::GY);
             let has_banish = slice_has_zone(&step.from_zones, DuelZone::Banished);
             let has_st = slice_has_zone(&step.from_zones, DuelZone::SpellTrapZone);
+            let has_field = has_mon_or_field || (has_st && (has_gy || has_banish));
 
             out.push_str("Target ");
             let show_count = match step.count {
                 CountSpec::Exact(n) if n >= 2 => true,
-                CountSpec::Exact(1) if has_field && has_gy => true,
+                CountSpec::Exact(1) if has_mon_or_field && has_gy => true,
                 CountSpec::UpTo(_) => true,
                 _ => false,
             };
@@ -1889,14 +1991,20 @@ fn write_step_phrase_ast(out: &mut String, step: &VisualStep) {
             }
         }
         ActionKind::Negate => {
-            if step.negates_summon {
+            if step.negates_summon || step.negate_scope == NegateScope::Summon {
                 out.push_str("Negate Summon");
             } else if step.negates_activation {
                 out.push_str("Negate activation");
-            } else if step.negate_scope == NegateScope::Attack {
-                out.push_str("Negate attack");
             } else {
-                out.push_str("Negate effect");
+                match step.negate_scope {
+                    NegateScope::Attack => out.push_str("Negate attack"),
+                    NegateScope::MonsterEffect => out.push_str("Negate monster effects"),
+                    NegateScope::SpellTrapCardOrEffect => out.push_str("Negate Spell/Trap effects"),
+                    NegateScope::OmniCardOrEffect | NegateScope::BoardCardEffects => {
+                        out.push_str("Negate card/effect")
+                    }
+                    _ => out.push_str("Negate effect"),
+                }
             }
         }
         ActionKind::PayLP => {
@@ -1916,7 +2024,11 @@ fn write_step_phrase_ast(out: &mut String, step: &VisualStep) {
             }
         }
         ActionKind::RecoverLP => {
-            out.push_str("Gain LP");
+            if step.affected_controller == TargetController::OpponentControl {
+                out.push_str("Opponent gains LP");
+            } else {
+                out.push_str("Gain LP");
+            }
         }
         ActionKind::ChangeStat => match step.sub_detail {
             SubActionDetail::StatGain => out.push_str("Gain ATK/DEF"),
@@ -1927,9 +2039,11 @@ fn write_step_phrase_ast(out: &mut String, step: &VisualStep) {
             SubActionDetail::StatSwitch => out.push_str("Switch ATK/DEF"),
             _ => out.push_str("Modify ATK/DEF"),
         },
-        ActionKind::ChangeLevelRankScale => {
-            out.push_str("Modulate Level/Rank/Scale");
-        }
+        ActionKind::ChangeLevelRankScale => match step.sub_detail {
+            SubActionDetail::IncreaseLevel => out.push_str("Increase Level/Rank"),
+            SubActionDetail::DecreaseLevel => out.push_str("Reduce Level/Rank"),
+            _ => out.push_str("Modulate Level/Rank/Scale"),
+        },
         ActionKind::ChangePosition => match step.sub_detail {
             SubActionDetail::FlipFaceDown => out.push_str("Flip face-down"),
             SubActionDetail::FlipFaceUp => out.push_str("Flip face-up"),
@@ -1955,6 +2069,7 @@ fn write_step_phrase_ast(out: &mut String, step: &VisualStep) {
             SubActionDetail::PreventDamage => out.push_str("Prevent battle/effect damage"),
             SubActionDetail::EndBattlePhase => out.push_str("End Battle Phase"),
             SubActionDetail::DoubleBattleDamage => out.push_str("Double battle damage"),
+            SubActionDetail::HalveBattleDamage => out.push_str("Halve battle damage"),
             SubActionDetail::DefensePositionAttack => out.push_str("Attack in Defense Position"),
             SubActionDetail::DefensePositionAttackApplyDef => {
                 out.push_str("Attack in Defense Position (apply DEF)")
@@ -1999,6 +2114,9 @@ fn write_step_phrase_ast(out: &mut String, step: &VisualStep) {
             SubActionDetail::WinDuel => out.push_str("Win the Duel"),
             SubActionDetail::MoveMonsterZone => out.push_str("Move Monster Zone"),
             SubActionDetail::SkipPhaseOrTurn => out.push_str("Skip Phase/turn"),
+            SubActionDetail::ActivateFromHandRule => {
+                out.push_str("Activate Spells/Traps from hand")
+            }
             _ => out.push_str("Declare card/type"),
         },
         ActionKind::Move => match step.move_reason {
@@ -2011,7 +2129,13 @@ fn write_step_phrase_ast(out: &mut String, step: &VisualStep) {
                 }
             }
             Some(MoveReason::Draw) => {
-                out.push_str("Draw ");
+                if step.affected_controller == TargetController::OpponentControl {
+                    out.push_str("Opponent draws ");
+                } else if step.affected_controller == TargetController::AllOnField {
+                    out.push_str("Each player draws ");
+                } else {
+                    out.push_str("Draw ");
+                }
                 out.push_str(&step.count.display_label());
             }
             Some(MoveReason::Detach) => {
@@ -2126,6 +2250,12 @@ fn write_step_phrase_ast(out: &mut String, step: &VisualStep) {
                     out.push_str("Send");
                     push_joined_source_zones(out, &step.from_zones, false);
                     out.push_str(" to GY");
+                } else if step.is_board_wipe || step.count == CountSpec::All {
+                    if has_field {
+                        out.push_str("Send all on field to GY");
+                    } else {
+                        out.push_str("Send all to GY");
+                    }
                 } else if matches!(step.count, CountSpec::Exact(n) if n >= 2) {
                     out.push_str("Send ");
                     out.push_str(&step.count.display_label());
@@ -2140,7 +2270,13 @@ fn write_step_phrase_ast(out: &mut String, step: &VisualStep) {
                 let has_gy = slice_has_zone(&step.from_zones, DuelZone::GY);
                 let has_banish = slice_has_zone(&step.from_zones, DuelZone::Banished);
                 let has_gy_ban = has_gy || has_banish;
-                if step.sub_detail == SubActionDetail::AddToExtraDeckFaceUp
+                if step.affected_controller == TargetController::OpponentControl {
+                    if has_gy_ban {
+                        out.push_str("Opponent recovers from GY");
+                    } else {
+                        out.push_str("Opponent adds to hand");
+                    }
+                } else if step.sub_detail == SubActionDetail::AddToExtraDeckFaceUp
                     || step.to_zone == Some(DuelZone::ExtraDeck)
                 {
                     out.push_str("Add to Extra Deck face-up");
@@ -2175,15 +2311,32 @@ fn write_step_phrase_ast(out: &mut String, step: &VisualStep) {
                         out.push_str("Return to hand");
                     }
                 }
-                (SubActionDetail::ShuffleIntoDeck, _) => out.push_str("Shuffle into Deck"),
-                _ => out.push_str("Return to Deck"),
+                (SubActionDetail::ShuffleIntoDeck, _) => {
+                    let has_field = slice_has_zone(&step.from_zones, DuelZone::Field)
+                        || slice_has_zone(&step.from_zones, DuelZone::MonsterZone);
+                    let has_gy_or_ban = slice_has_gy_or_banished(&step.from_zones);
+                    if step.is_board_wipe
+                        || (step.count == CountSpec::All && (has_field || has_gy_or_ban))
+                    {
+                        if has_field && !has_gy_or_ban {
+                            out.push_str("Shuffle all on field into Deck");
+                        } else {
+                            out.push_str("Shuffle all into Deck");
+                        }
+                    } else {
+                        out.push_str("Shuffle into Deck");
+                    }
+                }
+                _ => {
+                    if step.is_board_wipe || step.count == CountSpec::All {
+                        out.push_str("Return all to Deck");
+                    } else {
+                        out.push_str("Return to Deck");
+                    }
+                }
             },
             Some(MoveReason::SpecialSummon) => {
-                let has_deck = slice_has_zone(&step.from_zones, DuelZone::Deck);
                 let has_ed = slice_has_zone(&step.from_zones, DuelZone::ExtraDeck);
-                let has_gy = slice_has_zone(&step.from_zones, DuelZone::GY);
-                let has_banish = slice_has_zone(&step.from_zones, DuelZone::Banished);
-                let has_gy_ban = has_gy || has_banish;
 
                 if step.targets_self {
                     out.push_str("Special Summon self");
@@ -2211,10 +2364,7 @@ fn write_step_phrase_ast(out: &mut String, step: &VisualStep) {
                     out.push_str("Special Summon Token");
                 } else {
                     out.push_str("Special Summon");
-                    if matches!(step.count, CountSpec::Exact(n) if n >= 2)
-                        && has_gy_ban
-                        && !has_deck
-                    {
+                    if matches!(step.count, CountSpec::Exact(n) if n >= 2) {
                         out.push(' ');
                         out.push_str(&step.count.display_label());
                     }
@@ -2222,6 +2372,9 @@ fn write_step_phrase_ast(out: &mut String, step: &VisualStep) {
                         && slice_has_zone(&step.from_zones, DuelZone::SpellTrapZone)
                     {
                         out.push_str(" from S/T Zone");
+                    }
+                    if step.is_face_down {
+                        out.push_str(" (face-down)");
                     }
                 }
             }
@@ -3375,7 +3528,7 @@ mod tests {
 
             // Invariant 3: Recipe spans, step indices, and summaries are valid and aligned
             let mut expected_cursor = 0usize;
-            for block in doc.pendulum_blocks.iter().chain(doc.monster_blocks.iter()) {
+            for block in doc.all_blocks() {
                 match block {
                     Block::InherentSummon {
                         visual_steps: bs, ..
@@ -3863,7 +4016,7 @@ mod tests {
                 let card = idx.get_card(cid).unwrap();
                 let doc = compile_card(card, Some(idx));
                 let mut found_query = false;
-                for block in doc.pendulum_blocks.iter().chain(doc.monster_blocks.iter()) {
+                for block in doc.all_blocks() {
                     if let Block::NumberedEffect {
                         sentences, bullets, ..
                     } = block
@@ -4718,7 +4871,7 @@ mod tests {
             avida_gist.recipes[0].summary,
             "Cannot be responded to / negated"
         );
-        assert_eq!(avida_gist.recipes[1].summary, "Shuffle into Deck");
+        assert_eq!(avida_gist.recipes[1].summary, "Shuffle all into Deck");
 
         // DC-C7: No false Removal on GY/own Attach, Tribute, or Equip (`Epurrely Plump`, `Starry Knight Orbitael`, `Autonomous Action Unit`)
         let (_, _, _, plump_gist) = gist_from_card(
@@ -5962,5 +6115,467 @@ mod tests {
             powerforce_gist.recipes[0].summary,
             "Target on field -> Double battle damage"
         );
+    }
+
+    #[test]
+    fn defect_classes_dcf1_through_dcf14_verified() {
+        let idx = load_corpus_index();
+
+        // DC-F1: Active anaphoric negation (`Breakthrough Skill`, `Qliphort Genius`, `Aromaseraphy Rosemary`, `Blue Dragon Ninja`),
+        // self-summon drawback + halved battle damage (`D/D Savant Thomas`), and attributive adjective `"negated"` (`Chain Hole`)
+        let (_, _, _, bts_gist) = gist_from_card(
+            78474168,
+            "Breakthrough Skill",
+            CardType::TRAP,
+            "Target 1 face-up Effect Monster your opponent controls; that face-up monster your opponent controls has its effects negated until the end of this turn. During your turn, except the turn this card was sent to the Graveyard: You can banish this card from your Graveyard, then target 1 face-up Effect Monster your opponent controls; that target that your opponent controls has its effects negated until the end of this turn.",
+            idx,
+        );
+        assert!(bts_gist.role_mask.contains(TacticalRoleTag::MonsterNegate));
+        assert_eq!(
+            bts_gist.recipes[0].summary,
+            "Target on field -> Negate monster effects"
+        );
+        assert_eq!(
+            bts_gist.recipes[1].summary,
+            "Banish self from GY + Target on field -> Negate monster effects"
+        );
+
+        let (_, _, _, genius_gist) = gist_from_card(
+            22423493,
+            "Qliphort Genius",
+            CardType::MONSTER | CardType::LINK | CardType::EFFECT,
+            "2 Machine monsters\nThis Link Summoned card is unaffected by Spell/Trap effects and the activated effects from any other Link Monster. Once per turn: You can target 1 face-up card on each player's field, except this card; both those cards have their effects negated until the end of this turn. When 2 monsters are Special Summoned at the same time to the zones this card points to: You can add 1 Level 5 or higher Machine monster from your Deck to your hand.",
+            idx,
+        );
+        assert!(genius_gist.role_mask.contains(TacticalRoleTag::OmniNegate));
+        assert_eq!(
+            genius_gist.recipes[1].summary,
+            "Target 2 on field -> Negate card/effect"
+        );
+
+        let (_, _, _, rosemary_gist) = gist_from_card(
+            38148100,
+            "Aromaseraphy Rosemary",
+            CardType::MONSTER | CardType::SYNCHRO | CardType::EFFECT,
+            "1 Tuner + 1+ non-Tuner monsters\nWhile your LP is higher than your opponent's, all Plant monsters you control gain 500 ATK/DEF. If your LP is higher than your opponent's: You can target 1 face-up card your opponent controls; until the end of this turn, that face-up card has its effects negated.",
+            idx,
+        );
+        assert!(rosemary_gist
+            .role_mask
+            .contains(TacticalRoleTag::OmniNegate));
+        assert_eq!(
+            rosemary_gist.recipes[1].summary,
+            "Target on field -> Negate card/effect"
+        );
+
+        let (_, _, _, thomas_cdb_gist) = gist_from_card(
+            41546,
+            "D/D Savant Thomas",
+            CardType::MONSTER | CardType::PENDULUM | CardType::EFFECT,
+            "[ Pendulum Effect ]\nDuring your Main Phase: You can add 1 face-up \"D/D\" Pendulum Monster from your Extra Deck to your hand. You can only use this effect of \"D/D Savant Thomas\" once per turn.\n----------------------------------------\n[ Monster Effect ]\nYou can target 1 \"D/D\" card in your Pendulum Zone; destroy that card, and if you do, Special Summon 1 Level 8 \"D/D/D\" monster from your Deck in Defense Position, but for the rest of this turn, that monster's effects (if any) are negated, also any battle damage your opponent takes becomes halved. You can only use this effect of \"D/D Savant Thomas\" once per turn.",
+            idx,
+        );
+        assert!(!thomas_cdb_gist
+            .role_mask
+            .contains(TacticalRoleTag::MonsterNegate));
+        assert_eq!(
+            thomas_cdb_gist.recipes[1].summary,
+            "Target in S/T Zone -> Destroy 1 + Special Summon from Deck"
+        );
+
+        let (_, _, _, chain_hole_gist) = gist_from_card(
+            9581215,
+            "Chain Hole",
+            CardType::TRAP,
+            "When your opponent activates a monster effect in response to a card or effect activation: Negate that opponent's effect, then, your opponent can banish 1 card from their hand or Deck with the same original name as that negated card. If they cannot, you can banish 1 random card from their hand.",
+            idx,
+        );
+        assert_eq!(chain_hole_gist.recipes.len(), 1);
+        assert!(
+            !chain_hole_gist.recipes[0].summary.contains("/ Negate"),
+            "Chain Hole must not hallucinate passive negate on 'that negated card'"
+        );
+
+        // DC-F2: `SubTypeToken::Flip` (`1 Flip monster`) must not trigger `ChangePosition` or amputate `from your Deck` (`Conbirdable`, `Master of Ham`)
+        let (_, _, _, conbird_gist) = gist_from_card(
+            79627627,
+            "Conbirdable",
+            CardType::MONSTER | CardType::EFFECT,
+            "You can reveal this card in your hand; Special Summon 1 Flip monster from your Deck in face-down Defense Position, also you cannot Special Summon for the rest of this turn, except Flip monsters.",
+            idx,
+        );
+        assert!(conbird_gist
+            .role_mask
+            .contains(TacticalRoleTag::DeckRecruit));
+        assert!(!conbird_gist
+            .role_mask
+            .contains(TacticalRoleTag::BookOfMoonFlip));
+        assert_eq!(
+            conbird_gist.recipes[0].summary,
+            "Reveal in hand -> Special Summon from Deck (face-down)"
+        );
+
+        let (_, _, _, ham_gist) = gist_from_card(
+            9551692,
+            "Master of Ham",
+            CardType::MONSTER | CardType::FUSION | CardType::FLIP | CardType::EFFECT,
+            "2 Beast monsters\nIf this card is Flip Summoned: You can Special Summon 1 Flip monster from your hand or Deck in face-down Defense Position.",
+            idx,
+        );
+        assert!(ham_gist.role_mask.contains(TacticalRoleTag::DeckRecruit));
+        assert!(!ham_gist.role_mask.contains(TacticalRoleTag::BookOfMoonFlip));
+        assert_eq!(
+            ham_gist.recipes[0].summary,
+            "Special Summon from hand/Deck (face-down)"
+        );
+
+        // DC-F3: Noun-phrase filter `●` bullets must not pollute `EffectRecipe.summary` (`Bingo Machine, Go!!!`, `Onomatopaira`)
+        let (_, _, _, bingo_gist) = gist_from_card(
+            93437091,
+            "Bingo Machine, Go!!!",
+            CardType::SPELL,
+            "Reveal 3 cards from your Deck that each meet at least 1 of the following criteria, your opponent randomly picks 1 for you to add to your hand, and you shuffle the rest into your Deck.\n● \"Blue-Eyes\" monster\n● Spell/Trap that specifically lists the card \"Blue-Eyes White Dragon\" or \"Blue-Eyes Ultimate Dragon\", except \"Bingo Machine, Go!!!\"",
+            idx,
+        );
+        assert!(!bingo_gist.recipes[0].summary.contains("Blue-Eyes"));
+        assert_eq!(
+            bingo_gist.recipes[0].summary,
+            "Reveal from Deck + Search from Deck + Shuffle into Deck"
+        );
+
+        let (_, _, _, onomato_gist) = gist_from_card(
+            6595475,
+            "Onomatopaira",
+            CardType::SPELL,
+            "You can only activate 1 \"Onomatopaira\" per turn. Send 1 card from your hand to the GY; add up to 2 of the following monsters from your Deck to your hand (you cannot add 2 from the same category).\n● 1 \"Zubaba\" monster\n● 1 \"Gagaga\" monster\n● 1 \"Gogogo\" monster\n● 1 \"Dododo\" monster",
+            idx,
+        );
+        assert!(!onomato_gist.recipes[0].summary.contains("Zubaba"));
+        assert_eq!(
+            onomato_gist.recipes[0].summary,
+            "Send from hand to GY -> Search from Deck"
+        );
+
+        // DC-F4: Opponent-perspective `Draw`, `AddToHand`, and `RecoverLP` (`Mimighoul Fork`, `Mimighoul Archfiend`, `Aleirtt, the Ogdoadic Dark`)
+        let (_, _, _, fork_f4_gist) = gist_from_card(
+            19338434,
+            "Mimighoul Fork",
+            CardType::SPELL,
+            "Target 1 face-down monster your opponent controls; your opponent chooses 1 of these effects for you to apply.\n● Change it to face-up Attack or Defense Position.\n● Send it to the GY, then its owner draws 2 cards.",
+            idx,
+        );
+        assert!(fork_f4_gist.recipes[0].summary.contains("Opponent draws 2"));
+
+        let (_, _, _, aleirtt_gist) = gist_from_card(
+            98787535,
+            "Aleirtt, the Ogdoadic Dark",
+            CardType::MONSTER | CardType::EFFECT,
+            "If this card is in your GY: You can Tribute 1 monster; Special Summon this card, then your opponent can add 1 monster from their GY to their hand. If this card is Normal or Special Summoned: You can target 2 of your banished monsters, including a Reptile monster; return them to the GY.",
+            idx,
+        );
+        assert!(!aleirtt_gist
+            .role_mask
+            .contains(TacticalRoleTag::GraveBanishRecovery));
+        assert!(aleirtt_gist.recipes[0]
+            .summary
+            .contains("Opponent recovers from GY"));
+        assert_eq!(
+            aleirtt_gist.recipes[1].summary,
+            "Target 2 banished -> Return banished to GY"
+        );
+
+        // DC-F5: No false-positive `TargetingRemoval` / `NonTargetingRemoval` on non-field zones (`Millennium Seeker`, `Beginning of Heaven and Earth`, `Cataclysmic Circumpolar Chilblainia`, `Kashtira Unicorn`)
+        let (_, _, _, seeker_gist) = gist_from_card(
+            5130393,
+            "Millennium Seeker",
+            CardType::MONSTER | CardType::EFFECT,
+            "When you take battle or effect damage: You can Special Summon this card from your hand. You can target 1 monster in your opponent's GY, except a monster with ? ATK; your opponent can choose 1 monster from their Deck, except a monster with ? ATK. If they chose not to, or if the targeted monster has higher ATK, Special Summon that target to your field, and if you do, shuffle the chosen monster back into the Deck. Otherwise, your opponent adds the chosen monster to their hand, and you shuffle that target into the Deck.",
+            idx,
+        );
+        assert!(!seeker_gist
+            .role_mask
+            .contains(TacticalRoleTag::TargetingRemoval));
+        assert!(!seeker_gist
+            .role_mask
+            .contains(TacticalRoleTag::NonTargetingRemoval));
+
+        let (_, _, _, heaven_gist) = gist_from_card(
+            32360466,
+            "Beginning of Heaven and Earth",
+            CardType::TRAP,
+            "Reveal 3 Warrior monsters from your Deck, including at least 1 \"Black Luster Soldier\" monster or \"Gaia The Fierce Knight\" monster, and have your opponent randomly pick 1 of them. If it is a \"Black Luster Soldier\" monster or \"Gaia The Fierce Knight\" monster, add it to your hand and send the rest to the GY. Otherwise, send all of them to the GY.",
+            idx,
+        );
+        assert!(!heaven_gist
+            .role_mask
+            .contains(TacticalRoleTag::NonTargetingRemoval));
+        assert_eq!(
+            heaven_gist.recipes[0].summary,
+            "Reveal from Deck + Search from Deck + Send from Deck to GY"
+        );
+
+        let (_, _, _, chilblainia_gist) = gist_from_card(
+            62850093,
+            "Cataclysmic Circumpolar Chilblainia",
+            CardType::MONSTER | CardType::EFFECT,
+            "If a WATER monster(s) you control is destroyed by battle or an opponent's card effect: You can Special Summon this card from your hand, then you can send 1 random card from your opponent's hand to the GY.",
+            idx,
+        );
+        assert!(chilblainia_gist
+            .role_mask
+            .contains(TacticalRoleTag::HandRip));
+        assert!(!chilblainia_gist
+            .role_mask
+            .contains(TacticalRoleTag::NonTargetingRemoval));
+
+        let (_, _, _, unicorn_gist) = gist_from_card(
+            68304193,
+            "Kashtira Unicorn",
+            CardType::MONSTER | CardType::EFFECT,
+            "If you control no monsters, you can Special Summon this card (from your hand). During your Main Phase: You can add 1 \"Kashtira\" Spell from your Deck to your hand. When this card declares an attack, or if your opponent activates a monster effect (except during the Damage Step): You can look at your opponent's Extra Deck, and banish 1 monster from it, face-down.",
+            idx,
+        );
+        assert!(unicorn_gist
+            .role_mask
+            .contains(TacticalRoleTag::FaceDownBanish));
+        assert!(!unicorn_gist
+            .role_mask
+            .contains(TacticalRoleTag::NonTargetingRemoval));
+
+        // DC-F6: Expanded PSCT grammatical mechanics (`Number 60: Dugares the Timeless`, `Virtual World Kyubi - Shenshen`, `Geonator Transverser`, `Generaider Boss Fight`, `Performapal Whip Snake`)
+        let (_, _, _, dugares_gist) = gist_from_card(
+            66011101,
+            "Number 60: Dugares the Timeless",
+            CardType::MONSTER | CardType::XYZ | CardType::EFFECT,
+            "2 Level 4 monsters\nYou can detach 2 materials from this card, then activate 1 of the following effects;\n● Skip your next Draw Phase, also draw 2 cards, then discard 1 card.\n● Skip your next Main Phase 1, also Special Summon 1 monster from your GY in Defense Position.\n● Skip the Battle Phase of your next turn, also double the ATK of 1 monster you control until the end of this turn.",
+            idx,
+        );
+        assert_eq!(
+            dugares_gist.recipes[0].summary,
+            "Detach 2 -> Draw 2, then Discard 1 / Special Summon from GY / Double ATK/DEF"
+        );
+
+        let (_, _, _, shenshen_gist) = gist_from_card(
+            92519087,
+            "Virtual World Kyubi - Shenshen",
+            CardType::MONSTER | CardType::SYNCHRO | CardType::EFFECT,
+            "1 Tuner + 1+ non-Tuner monsters\nAny card sent from the field to the GY is banished instead. Once per turn, when one of your monsters declares an attack: You can return 1 banished monster to the owner's GY.",
+            idx,
+        );
+        assert_eq!(shenshen_gist.recipes[1].summary, "Return banished to GY");
+
+        let (_, _, _, geonator_gist) = gist_from_card(
+            63014935,
+            "Geonator Transverser",
+            CardType::MONSTER | CardType::LINK | CardType::EFFECT,
+            "2 Effect Monsters\nIf this card points to 2 monsters: You can switch control of those monsters.",
+            idx,
+        );
+        assert!(geonator_gist
+            .role_mask
+            .contains(TacticalRoleTag::ControlTake));
+        assert_eq!(geonator_gist.recipes[0].summary, "Switch control");
+
+        let (_, _, _, boss_fight_gist) = gist_from_card(
+            37931734,
+            "Generaider Boss Fight",
+            CardType::TRAP,
+            "Activate 1 \"Generaider\" Field Spell directly from your Deck or GY, then your opponent draws 1 card.",
+            idx,
+        );
+        assert!(boss_fight_gist
+            .role_mask
+            .contains(TacticalRoleTag::DirectSpellTrapSet));
+        assert!(!boss_fight_gist
+            .role_mask
+            .contains(TacticalRoleTag::DrawPower));
+        assert_eq!(
+            boss_fight_gist.recipes[0].summary,
+            "Place in Field Zone, then Opponent draws 1"
+        );
+
+        // DC-F7 & DC-F8: Ritual Spell continuation sentences (`Chaos Form`) & contact relative-clause summon verb (`Dogmatikaturgy`),
+        // plus `IncreaseLevel` vs `DecreaseLevel` (`Accel Synchron`)
+        let (_, _, _, chaos_form_gist) = gist_from_card(
+            21082832,
+            "Chaos Form",
+            CardType::SPELL | CardType::RITUAL,
+            "This card can be used to Ritual Summon any \"Chaos\" or \"Black Luster Soldier\" Ritual Monster. You must also Tribute monsters from your hand or field and/or banish \"Blue-Eyes White Dragon\" or \"Dark Magician\" from your GY, whose total Levels exactly equal the Level of the \"Chaos\" or \"Black Luster Soldier\" Ritual Monster you Ritual Summon.",
+            idx,
+        );
+        assert_eq!(chaos_form_gist.recipes.len(), 1);
+        assert_eq!(
+            chaos_form_gist.recipes[0].summary,
+            "Ritual Summon 1 + Tribute 1 / Banish from GY"
+        );
+
+        let (_, _, _, dogmatikaturgy_gist) = gist_from_card(
+            42158279,
+            "Dogmatikaturgy",
+            CardType::TRAP,
+            "Ritual Summon 1 \"Dogmatika\" Ritual Monster from your hand or Deck, by Tributing \"Dogmatika\" monsters, and/or Ritual, Fusion, or Synchro Monsters, from your field whose total Levels exactly equal the Level of the monster you Ritual Summon.",
+            idx,
+        );
+        assert_eq!(
+            dogmatikaturgy_gist.recipes[0].summary,
+            "Ritual Summon 1 + Tribute 1"
+        );
+
+        let (_, _, _, accel_gist) = gist_from_card(
+            37675907,
+            "Accel Synchron",
+            CardType::MONSTER | CardType::SYNCHRO | CardType::TUNER | CardType::EFFECT,
+            "1 Tuner + 1+ non-Tuner monsters\nOnce per turn: You can send 1 \"Synchron\" monster from your Deck to the GY, then activate 1 of these effects;\n● Increase this card's Level by the Level of the sent monster.\n● Reduce this card's Level by the Level of the sent monster.",
+            idx,
+        );
+        assert_eq!(
+            accel_gist.recipes[0].summary,
+            "Send from Deck to GY -> Increase Level/Rank / Reduce Level/Rank"
+        );
+
+        // DC-F9: `MoveReason::Send` & `MoveReason::Return` board-wipe formatting (`Abyss-strom`) and `"both"` count parsing (`Chimera Fusion`, `Duality`)
+        let (_, _, _, strom_gist) = gist_from_card(
+            97697447,
+            "Abyss-strom",
+            CardType::TRAP,
+            "Send 1 face-up \"Umi\" you control to the GY; send all Spells and Traps on the field to the GY.",
+            idx,
+        );
+        assert_eq!(
+            strom_gist.recipes[0].summary,
+            "Send to GY -> Send all on field to GY"
+        );
+
+        let (_, _, _, chimera_fusion_gist) = gist_from_card(
+            63136489,
+            "Chimera Fusion",
+            CardType::SPELL | CardType::QUICKPLAY,
+            "During the Main Phase: Fusion Summon 1 Fusion Monster from your Extra Deck, using monsters from your hand or field as material, including a Beast or Fiend monster. During your Main Phase, if this card is in your GY and you have \"Chimera the Flying Mythical Beast\" on your field or in your GY: You can activate 1 of these effects;\n● Add this card to your hand.\n● Banish this card, and if you do, Special Summon both 1 \"Gazelle the King of Mythical Beasts\" and 1 \"Berfomet\" from your Deck and/or GY.",
+            idx,
+        );
+        assert!(chimera_fusion_gist.recipes[1]
+            .summary
+            .contains("Special Summon 2 from Deck/GY"));
+
+        let (_, _, duality_steps, _) = gist_from_card(
+            39973386,
+            "Duality",
+            CardType::SPELL | CardType::QUICKPLAY,
+            "Tribute 1 LIGHT or DARK monster; Special Summon 1 LIGHT or DARK monster from your hand or Extra Deck with the same original Type and Level, but a different original Attribute. During your Main Phase: You can banish this card from your GY, then target 1 LIGHT and 1 DARK monster in your GY; shuffle both into the Deck, then draw 1 card.",
+            idx,
+        );
+        let duality_shuffle = duality_steps
+            .iter()
+            .find(|s| s.sub_detail == SubActionDetail::ShuffleIntoDeck)
+            .expect("Duality ShuffleIntoDeck step");
+        assert_eq!(duality_shuffle.count, CountSpec::Exact(2));
+
+        // DC-F10: `RecipeWindow` on opponent-turn Trigger/Phase effects & hand-Set effects (`Artifact Scythe`, `Blaster, Dragon Ruler of Infernos`)
+        let (_, _, _, scythe_f10_gist) = gist_from_card(
+            20292186,
+            "Artifact Scythe",
+            CardType::MONSTER | CardType::EFFECT,
+            "You can Set this card from your hand to your Spell & Trap Zone as a Spell. During your opponent's turn, if this Set card in the Spell & Trap Zone is destroyed and sent to your GY: Special Summon it. If this card is Special Summoned during your opponent's turn: Your opponent cannot Special Summon monsters from the Extra Deck for the rest of this turn.",
+            idx,
+        );
+        assert_eq!(scythe_f10_gist.recipes[0].window, RecipeWindow::Ignition);
+        assert_eq!(
+            scythe_f10_gist.recipes[1].window,
+            RecipeWindow::GyOrBanishTrigger
+        );
+        assert_eq!(scythe_f10_gist.recipes[2].window, RecipeWindow::OnSummon);
+
+        let (_, _, _, blaster_gist) = gist_from_card(
+            53804307,
+            "Blaster, Dragon Ruler of Infernos",
+            CardType::MONSTER | CardType::EFFECT,
+            "During your opponent's End Phase, if you control this Special Summoned card: Return it to the hand.",
+            idx,
+        );
+        assert_eq!(blaster_gist.recipes[0].window, RecipeWindow::Trigger);
+
+        // DC-F11: Determiner `"that"` before 3rd-person `Special Summons` (`Ecole de Zone`),
+        // relative-clause `"cards your opponent draws"` (`Grinning Grave Virus`), and `"requires a die roll"` (`Dimension Dice`)
+        let (_, _, _, ecole_gist) = gist_from_card(
+            60514625,
+            "Ecole de Zone",
+            CardType::SPELL | CardType::FIELD,
+            "If the turn player Summons exactly 1 monster: Destroy the monster Summoned this turn, and if you do, the controller of that monster Special Summons 1 \"Mask Token\" (Spellcaster/DARK/Level 1/ATK ?/DEF ?) with the same ATK and DEF that the destroyed monster had on the field.",
+            idx,
+        );
+        assert!(ecole_gist.role_mask.contains(TacticalRoleTag::TokenSummon));
+        assert!(ecole_gist.recipes[0]
+            .summary
+            .contains("Special Summon Token"));
+
+        let (_, _, _, virus_gist) = gist_from_card(
+            85555787,
+            "Grinning Grave Virus",
+            CardType::TRAP,
+            "Tribute 1 DARK monster with 3000 or less ATK; your opponent destroys 1 card from their hand or Deck for every 500 ATK the Tributed monster had on the field. If you Tributed a monster with 2000 or more ATK to activate this card, look at all cards your opponent draws until the end of their 3rd turn after this card's activation, and destroy all monsters among them.",
+            idx,
+        );
+        assert_eq!(virus_gist.recipes.len(), 1);
+        assert!(!virus_gist.role_mask.contains(TacticalRoleTag::DrawPower));
+
+        let (_, _, ddice_steps, _) = gist_from_card(
+            47292920,
+            "Dimension Dice",
+            CardType::SPELL,
+            "If you control a card with an effect that requires a die roll: You can Tribute 1 monster; Special Summon 1 monster with an effect that requires a die roll from your hand or Deck.",
+            idx,
+        );
+        assert!(!ddice_steps
+            .iter()
+            .any(|s| s.action == ActionKind::RollOrCoin));
+
+        // DC-F12: Compound `SummonCondition` blocks (`Crimson Nova the Dark Cubic Lord`, `Block Dragon`)
+        let (_, _, _, crimson_gist) = gist_from_card(
+            30270176,
+            "Crimson Nova the Dark Cubic Lord",
+            CardType::MONSTER | CardType::EFFECT,
+            "Cannot be Normal Summoned/Set. Must be Special Summoned (from your hand) by revealing 3 other \"Cubic\" cards in your hand with different names, and cannot be Special Summoned by other ways.",
+            idx,
+        );
+        assert!(crimson_gist
+            .role_mask
+            .contains(TacticalRoleTag::InherentSummon));
+        assert_eq!(
+            crimson_gist.recipes[0].summary,
+            "Revealing 3 other \"Cubic\" cards in your hand with different names -> Special Summon self"
+        );
+
+        let (_, _, _, block_dragon_gist) = gist_from_card(
+            94689635,
+            "Block Dragon",
+            CardType::MONSTER | CardType::EFFECT,
+            "Cannot be Normal Summoned/Set. Must be Special Summoned (from your hand or GY) by banishing 3 EARTH monsters from your hand and/or GY.",
+            idx,
+        );
+        assert!(block_dragon_gist
+            .role_mask
+            .contains(TacticalRoleTag::InherentSummon));
+        assert_eq!(
+            block_dragon_gist.recipes[0].summary,
+            "Banishing 3 EARTH monsters from your hand and/or GY -> Special Summon self"
+        );
+
+        // DC-F13: Token printed stat definitions must not trigger `StatBoostOrOtk` or `LevelRankModulation`
+        let (_, _, _, token_stat_gist) = gist_from_card(
+            99900001,
+            "Mecha Phantom Beast Token Test",
+            CardType::MONSTER | CardType::EFFECT,
+            "Once per turn: You can Special Summon 1 \"Mecha Phantom Beast Token\" (Machine/WIND/Level 3/ATK 0/DEF 0).",
+            idx,
+        );
+        assert!(token_stat_gist
+            .role_mask
+            .contains(TacticalRoleTag::TokenSummon));
+        assert!(!token_stat_gist
+            .role_mask
+            .contains(TacticalRoleTag::StatBoostOrOtk));
+        assert!(!token_stat_gist
+            .role_mask
+            .contains(TacticalRoleTag::LevelRankModulation));
     }
 }

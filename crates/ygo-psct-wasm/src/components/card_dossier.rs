@@ -3,13 +3,38 @@ use crate::components::psct_inspector::is_step_range_active;
 use crate::components::requirement_drawer::ResolvedArchetypeSection;
 use crate::components::{resolve_highlighted_step_range, ActiveRequirementQuery};
 use dioxus::prelude::*;
+use std::borrow::Cow;
 use std::rc::Rc;
 use ygo_psct_core::db::{BanlistStatus, CardIndex};
 use ygo_psct_core::gist::{CardGist, RulingCallout, TacticalCategory};
 use ygo_psct_core::query::CardQuery;
 use ygo_psct_core::svg_card::ocg_circled_number;
-use ygo_psct_core::types::{classify_release_era, format_release_date_iso, CardData, Span};
+use ygo_psct_core::types::{
+    classify_release_era, format_release_date_iso, CardData, PsctCohort, Span,
+};
 use ygo_psct_core::visualizer::VisualStep;
+
+/// User-facing warning callout displayed when a card uses legacy pre-PSCT formatting.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PrePsctWarningNotice {
+    pub cohort_slug: &'static str,
+    pub title: &'static str,
+    pub body: &'static str,
+}
+
+/// Returns a user-friendly warning callout when `card` is a corpus card in the
+/// `LegacyPrePsct` cohort, or `None` for custom studio cards and `ModernPsct` / `EarlyPsct` cards.
+#[inline]
+pub fn pre_psct_warning_notice(card: &CardData) -> Option<PrePsctWarningNotice> {
+    if card.id == 99999999 || card.psct_cohort() != PsctCohort::LegacyPrePsct {
+        return None;
+    }
+    Some(PrePsctWarningNotice {
+        cohort_slug: PsctCohort::LegacyPrePsct.css_slug(),
+        title: "Older Card Text Formatting",
+        body: "This card uses older text formatting and has not received a modern text update. Because of this formatting, the effect breakdown and rulings analysis may contain mistakes.",
+    })
+}
 
 /// Formats Pendulum Scale summonable Level range note (`Scale L/R • Summons Lv 1–7`).
 pub fn format_pendulum_scale_note(left_scale: u8, right_scale: u8) -> String {
@@ -96,6 +121,7 @@ pub fn CardDossierView(
     let has_identity_notes =
         alias_target_name.is_some() || cond_alias_target_name.is_some() || pendulum_note.is_some();
     let has_ledger = !archetype_sections.is_empty() || has_identity_notes;
+    let pre_psct_warning = pre_psct_warning_notice(&card);
     let identity_label = if alias_target_name.is_none()
         && cond_alias_target_name.is_none()
         && pendulum_note.is_some()
@@ -205,10 +231,10 @@ pub fn CardDossierView(
                         }
                     }
 
-                    // Cell 4: PSCT CENTRALITY
+                    // Cell 4: CARD MENTIONS
                     div {
                         class: "dossier-telemetry-cell",
-                        span { class: "telemetry-cell-label", "PSCT CENTRALITY" }
+                        span { class: "telemetry-cell-label", "CARD MENTIONS" }
                         div { class: "telemetry-cell-value",
                             if mentions_count > 0 {
                                 button {
@@ -216,11 +242,11 @@ pub fn CardDossierView(
                                     class: "dossier-centrality-pill clickable",
                                     id: "dossier-mentions-pill",
                                     "data-mentions-count": "{mentions_count}",
-                                    title: "Click to view all {mentions_count} cards whose PSCT text mentions \"{card.name}\"",
+                                    title: "Click to view all {mentions_count} cards whose text mentions \"{card.name}\"",
                                     onclick: move |_| {
                                         active_query.set(Some(ActiveRequirementQuery {
                                             label: format!("Mentioned by {mentions_count} cards (\"{}\")", card_name_for_mentions),
-                                            rule_note: "Cards whose PSCT text explicitly references this card's exact name.".to_string(),
+                                            rule_note: "Cards whose text explicitly references this card's exact name.".to_string(),
                                             query: CardQuery::MentionsCard(canonical_id),
                                         }));
                                     },
@@ -235,6 +261,31 @@ pub fn CardDossierView(
                                     "0 Direct Mentions"
                                 }
                             }
+                        }
+                    }
+                }
+
+                if let Some(warning) = pre_psct_warning {
+                    div {
+                        class: "dossier-pre-psct-warning psct-cohort-warning cohort-legacy-pre-psct",
+                        id: "dossier-pre-psct-warning",
+                        role: "note",
+                        "data-psct-cohort": "{warning.cohort_slug}",
+                        div {
+                            class: "pre-psct-warning-header",
+                            span {
+                                class: "pre-psct-warning-icon",
+                                "aria-hidden": "true",
+                                "⚠"
+                            }
+                            span {
+                                class: "pre-psct-warning-title",
+                                "{warning.title}"
+                            }
+                        }
+                        p {
+                            class: "pre-psct-warning-body",
+                            "{warning.body}"
                         }
                     }
                 }
@@ -315,7 +366,7 @@ pub fn CardDossierView(
                     div {
                         class: "dossier-section-header",
                         span { class: "recipes-header-title", "TACTICAL PROFILE" }
-                        span { class: "recipes-header-hint", "Compiler AST" }
+                        span { class: "recipes-header-hint", "Roles & Rulings" }
                     }
                     if has_role_tags {
                         div {
@@ -327,7 +378,6 @@ pub fn CardDossierView(
                                     if cat_iter.peek().is_some() {
                                         let cat_slug = cat.css_slug();
                                         let cat_label = cat.label();
-                                        let cat_tags: Vec<_> = cat_iter.collect();
                                         rsx! {
                                             div {
                                                 key: "role-cat-row-{cat_slug}",
@@ -338,7 +388,7 @@ pub fn CardDossierView(
                                                 }
                                                 div {
                                                     class: "dossier-role-cat-tags",
-                                                    for tag in cat_tags {
+                                                    for tag in cat_iter {
                                                         {
                                                             let tag_label = tag.label();
                                                             rsx! {
@@ -375,22 +425,22 @@ pub fn CardDossierView(
                                     {
                                         let slug = callout.css_slug();
                                         let tooltip = callout.ruling_tooltip();
-                                        let badge_label = match callout {
+                                        let badge_label: Cow<'static, str> = match callout {
                                             RulingCallout::AlwaysTreatedAs { target_id } if target_id != 0 => {
                                                 if let Some(t_card) = idx.get_card(target_id) {
-                                                    format!("Always \"{}\"", t_card.name)
+                                                    Cow::Owned(format!("Always \"{}\"", t_card.name))
                                                 } else {
-                                                    callout.badge_label().to_string()
+                                                    Cow::Borrowed(callout.badge_label())
                                                 }
                                             }
                                             RulingCallout::ConditionalAlias { target_id } if target_id != 0 => {
                                                 if let Some(t_card) = idx.get_card(target_id) {
-                                                    format!("Field/GY \"{}\"", t_card.name)
+                                                    Cow::Owned(format!("Field/GY \"{}\"", t_card.name))
                                                 } else {
-                                                    callout.badge_label().to_string()
+                                                    Cow::Borrowed(callout.badge_label())
                                                 }
                                             }
-                                            _ => callout.badge_label().to_string(),
+                                            _ => Cow::Borrowed(callout.badge_label()),
                                         };
                                         rsx! {
                                             span {
@@ -418,7 +468,7 @@ pub fn CardDossierView(
                     div {
                         class: "dossier-recipes-header",
                         span { class: "recipes-header-title", "EFFECT RECIPES" }
-                        span { class: "recipes-header-hint", "Inspect clause" }
+                        span { class: "recipes-header-hint", "Click to highlight" }
                     }
                     for (r_idx, recipe) in gist.recipes.iter().enumerate() {
                         {
@@ -427,10 +477,10 @@ pub fn CardDossierView(
                             let r_count = recipe.step_count;
                             let win_label = recipe.window.label();
                             let win_slug = recipe.window.css_slug();
-                            let num_badge = match (recipe.is_pendulum, recipe.effect_index) {
-                                (true, Some(n)) => Some(format!("P{}", ocg_circled_number(n))),
-                                (false, Some(n)) => Some(ocg_circled_number(n).to_string()),
-                                (true, None) => Some("P".to_string()),
+                            let num_badge: Option<Cow<'static, str>> = match (recipe.is_pendulum, recipe.effect_index) {
+                                (true, Some(n)) => Some(Cow::Owned(format!("P{}", ocg_circled_number(n)))),
+                                (false, Some(n)) => Some(Cow::Borrowed(ocg_circled_number(n))),
+                                (true, None) => Some(Cow::Borrowed("P")),
                                 (false, None) => None,
                             };
                             let is_span_selected = active_effect_span() == Some(r_span);
@@ -450,14 +500,12 @@ pub fn CardDossierView(
                             };
                             let steps_for_click = Rc::clone(&visual_steps);
                             let steps_for_hover = Rc::clone(&visual_steps);
-                            let summary_text = recipe.summary.clone();
-                            let split_formula = summary_text
-                                .split_once(" -> ")
-                                .map(|(lhs, rhs)| (lhs.to_string(), rhs.to_string()));
-                            let step_meta_label = match r_count {
-                                0 => "Passive".to_string(),
-                                1 => "1 step".to_string(),
-                                n => format!("{n} steps"),
+                            let summary_text = recipe.summary.as_str();
+                            let split_formula = summary_text.split_once(" -> ");
+                            let step_meta_label: Cow<'static, str> = match r_count {
+                                0 => Cow::Borrowed("Passive"),
+                                1 => Cow::Borrowed("1 step"),
+                                n => Cow::Owned(format!("{n} steps")),
                             };
 
                             rsx! {
@@ -534,5 +582,104 @@ pub fn CardDossierView(
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ygo_psct_core::types::{Attribute, CardType, Race};
+
+    fn sample_card(id: u32, card_type: CardType, desc: &str, cohort: PsctCohort) -> CardData {
+        let mut card = CardData {
+            id,
+            name: "Sample Card".to_string(),
+            desc: desc.to_string(),
+            card_type,
+            atk: 1000,
+            def: 1000,
+            level: 4,
+            race: Race::FIEND,
+            attribute: Attribute::DARK,
+            setcode: 0,
+            alias: 0,
+            conditional_alias: None,
+            art: None,
+            release_date: 1500,
+        };
+        card.set_psct_cohort(cohort);
+        card
+    }
+
+    #[test]
+    fn pre_psct_warning_notice_emits_clear_notice_only_for_legacy_pre_psct_corpus_cards() {
+        let legacy_card = sample_card(
+            3078576,
+            CardType::MONSTER | CardType::EFFECT | CardType::SPIRIT,
+            "This card cannot be Special Summoned. This card returns to the owner's hand during the End Phase of the turn that this card is Normal Summoned or flipped face-up. When this card inflicts Battle Damage to your opponent's Life Points, your opponent skips their next Draw Phase.",
+            PsctCohort::LegacyPrePsct,
+        );
+        let notice = pre_psct_warning_notice(&legacy_card)
+            .expect("LegacyPrePsct corpus card should produce a warning notice");
+        assert_eq!(notice.cohort_slug, "legacy-pre-psct");
+        assert_eq!(notice.title, "Older Card Text Formatting");
+        assert!(
+            notice.body.contains("older text formatting")
+                && notice.body.contains("modern text update")
+                && notice.body.contains("may contain mistakes"),
+            "warning body must explain in plain language that older formatting may cause mistakes: {}",
+            notice.body
+        );
+        for text in [notice.title, notice.body] {
+            let lower = text.to_ascii_lowercase();
+            for jargon in ["psct", "ast", "compiler", "lexer", "parser", "errata"] {
+                assert!(
+                    !lower.contains(jargon),
+                    "user-facing warning copy must not contain jargon '{jargon}': {text}"
+                );
+            }
+        }
+
+        let early_psct_card = sample_card(
+            83764718,
+            CardType::SPELL,
+            "Target 1 monster in either player's Graveyard; Special Summon it.",
+            PsctCohort::EarlyPsct,
+        );
+        assert_eq!(pre_psct_warning_notice(&early_psct_card), None);
+
+        let modern_psct_card = sample_card(
+            14558127,
+            CardType::MONSTER | CardType::EFFECT | CardType::TUNER,
+            "When a card or effect is activated that includes any of these effects (Quick Effect): You can discard this card; negate that effect.",
+            PsctCohort::ModernPsct,
+        );
+        assert_eq!(pre_psct_warning_notice(&modern_psct_card), None);
+
+        let custom_studio_card = sample_card(
+            99999999,
+            CardType::SPELL,
+            "Select 1 monster on your side of the field and remove it from play.",
+            PsctCohort::LegacyPrePsct,
+        );
+        assert_eq!(
+            pre_psct_warning_notice(&custom_studio_card),
+            None,
+            "Custom Studio sandbox card should not show a legacy corpus print warning"
+        );
+    }
+
+    #[test]
+    fn format_pendulum_scale_note_handles_symmetric_asymmetric_and_low_scales() {
+        assert_eq!(
+            format_pendulum_scale_note(8, 8),
+            "Scale 8 • Pendulum Summons Lv 1–7"
+        );
+        assert_eq!(
+            format_pendulum_scale_note(1, 8),
+            "Scale 1/8 • Pendulum Summons Lv 1–7"
+        );
+        assert_eq!(format_pendulum_scale_note(1, 1), "Scale 1");
+        assert_eq!(format_pendulum_scale_note(0, 1), "Scale 0/1");
     }
 }

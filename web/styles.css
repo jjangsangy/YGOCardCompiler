@@ -862,6 +862,56 @@ body:has(.search-overlay-backdrop.open) {
   color: #64748b;
 }
 
+/* Pre-PSCT Formatting Warning Callout */
+.dossier-pre-psct-warning {
+  display: flex;
+  flex-direction: column;
+  gap: 0.22rem;
+  width: 100%;
+  min-width: 0;
+  box-sizing: border-box;
+  padding: 0.44rem 0.54rem;
+  border-radius: 8px;
+  background: linear-gradient(180deg, rgba(245, 158, 11, 0.14) 0%, rgba(180, 83, 9, 0.1) 100%);
+  border: 1px solid rgba(251, 191, 36, 0.42);
+  border-left: 3px solid #f59e0b;
+}
+
+.pre-psct-warning-header {
+  display: flex;
+  align-items: center;
+  gap: 0.34rem;
+  min-width: 0;
+}
+
+.pre-psct-warning-icon {
+  color: #fbbf24;
+  font-size: 0.76rem;
+  line-height: 1;
+  flex-shrink: 0;
+}
+
+.pre-psct-warning-title {
+  color: #fde68a;
+  font-size: 0.66rem;
+  font-weight: 800;
+  letter-spacing: 0.02em;
+  line-height: 1.25;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+
+.pre-psct-warning-body {
+  margin: 0;
+  color: #fef3c7;
+  font-size: 0.66rem;
+  font-weight: 500;
+  line-height: 1.38;
+  white-space: normal;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+
 /* Section 2: Deckbuilding & Archetype Ledger */
 .dossier-ledger {
   display: flex;
@@ -3853,6 +3903,10 @@ body:has(.search-overlay-backdrop.open) {
 
   .dossier-telemetry-cell {
     padding: 0.34rem 0.44rem;
+  }
+
+  .dossier-pre-psct-warning {
+    padding: 0.4rem 0.48rem;
   }
 
   .dossier-ledger-row,

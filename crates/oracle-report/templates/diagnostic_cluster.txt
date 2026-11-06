@@ -1,0 +1,8 @@
+
+=== Pass-Attributed Actionable FN Diagnostic Cluster ===
+{% for group in groups -%}
+  - {{ group.pass_label }}: {{ group.count }} Actionable FN(s)
+{% for (card_id, card_name, cat_name) in group.examples -%}
+      * [{{ cat_name }}] {{ card_id }} ({{ card_name }})
+{% endfor -%}
+{% endfor -%}

@@ -1,0 +1,38 @@
+pub const COARSE_FAMILY_WATERMARKS: [CategoryWatermark; 4] = [
+{%- for fam in families %}
+    CategoryWatermark {
+        category: EngineCategory::{{ fam.ident }},
+        name: "{{ fam.name }}",
+        min_tp: {{ fam.tp }},
+        max_actionable_fn: {{ fam.act_fn }},
+        min_recall_bps: {{ fam.bps }},
+    },
+{%- endfor %}
+];
+
+pub const FINE_BIT_WATERMARKS: [CategoryWatermark; 32] = [
+{%- for bit in fine_bits %}
+    CategoryWatermark {
+        category: EngineCategory::{{ bit.ident }},
+        name: "{{ bit.label }} (!system {{ bit.sys_id }})",
+        min_tp: {{ bit.tp }},
+        max_actionable_fn: {{ bit.act_fn }},
+        min_recall_bps: {{ bit.bps }},
+    },
+{%- endfor %}
+];
+
+pub const PASS_ACTIONABLE_FN_WATERMARKS: [(DiagnosticPass, usize); 5] = [
+{%- for pass in passes %}
+    (DiagnosticPass::{{ pass.ident }}, {{ pass.count }}),
+{%- endfor %}
+];
+
+pub const CROSS_PASS_CLAUSE_TO_GIST_WATERMARK: usize = {{ cross_pass_clause_to_gist_gaps }};
+pub const CROSS_PASS_COST_TO_CALLOUT_WATERMARK: usize = {{ cross_pass_cost_to_callout_gaps }};
+pub const CROSS_PASS_STEP_TO_GIST_WATERMARK: usize = {{ cross_pass_step_to_gist_gaps }};
+
+pub const STRUCTURAL_EXTRA_DECK_WATERMARK: usize = {{ structural_extra_deck_gaps }};
+pub const STRUCTURAL_PENDULUM_WATERMARK: usize = {{ structural_pendulum_gaps }};
+pub const STRUCTURAL_SPSUMMON_WATERMARK: usize = {{ structural_spsummon_gaps }};
+pub const STRUCTURAL_PROMPT_WATERMARK: usize = {{ structural_prompt_gaps }};

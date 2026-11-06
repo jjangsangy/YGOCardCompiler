@@ -8,16 +8,7 @@ use ygo_psct_core::visual_audit::{
 };
 
 fn repo_root() -> PathBuf {
-    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    if manifest_dir.ends_with("crates/ygo-psct-core") {
-        manifest_dir
-            .parent()
-            .and_then(|p| p.parent())
-            .unwrap()
-            .to_path_buf()
-    } else {
-        manifest_dir
-    }
+    CardIndex::workspace_root()
 }
 
 /// Diverse 12-card benchmark spanning all major Yu-Gi-Oh! card frames, monster attributes,

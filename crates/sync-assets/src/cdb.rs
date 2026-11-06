@@ -4,7 +4,7 @@ use std::collections::HashMap;
 use std::path::Path;
 use ygo_psct_core::types::CardData;
 #[cfg(not(target_arch = "wasm32"))]
-use ygo_psct_core::types::{Attribute, CardType, Race, PRERELEASE_DATE_DAYS};
+use ygo_psct_core::types::{classify_psct_cohort, Attribute, CardType, Race, PRERELEASE_DATE_DAYS};
 
 #[cfg(not(target_arch = "wasm32"))]
 pub fn load_cdb_aliases(cdb_path: &Path) -> Result<HashMap<u32, u32>, Box<dyn std::error::Error>> {
@@ -39,8 +39,12 @@ pub fn load_cards_from_cdb(cdb_path: &Path) -> Result<Vec<CardData>, Box<dyn std
         cdb_path,
         OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
     )?;
-    let sql = "SELECT d.id, d.alias, d.setcode, d.type AS card_type_bits, d.atk, d.def, d.level, d.race AS race_bits, d.attribute AS attribute_bits, t.name, t.desc FROM datas d JOIN texts t ON d.id = t.id WHERE (d.type & 16384) = 0 AND t.name NOT LIKE 'TBR - %' AND (d.alias = 0 OR t.name != COALESCE((SELECT t2.name FROM texts t2 WHERE t2.id = d.alias), '')) ORDER BY t.name ASC, d.id ASC;";
-    let mut stmt = conn.prepare(sql)?;
+    let sql_with_str1 = "SELECT d.id, d.alias, d.setcode, d.type AS card_type_bits, d.atk, d.def, d.level, d.race AS race_bits, d.attribute AS attribute_bits, t.name, t.desc, COALESCE(t.str1, '') FROM datas d JOIN texts t ON d.id = t.id WHERE (d.type & 16384) = 0 AND t.name NOT LIKE 'TBR - %' AND (d.alias = 0 OR t.name != COALESCE((SELECT t2.name FROM texts t2 WHERE t2.id = d.alias), '')) ORDER BY t.name ASC, d.id ASC;";
+    let sql_minimal = "SELECT d.id, d.alias, d.setcode, d.type AS card_type_bits, d.atk, d.def, d.level, d.race AS race_bits, d.attribute AS attribute_bits, t.name, t.desc, '' FROM datas d JOIN texts t ON d.id = t.id WHERE (d.type & 16384) = 0 AND t.name NOT LIKE 'TBR - %' AND (d.alias = 0 OR t.name != COALESCE((SELECT t2.name FROM texts t2 WHERE t2.id = d.alias), '')) ORDER BY t.name ASC, d.id ASC;";
+    let mut stmt = match conn.prepare(sql_with_str1) {
+        Ok(s) => s,
+        Err(_) => conn.prepare(sql_minimal)?,
+    };
     let rows = stmt.query_map([], |row| {
         let id: i64 = row.get(0)?;
         let alias: i64 = row.get(1)?;
@@ -53,6 +57,7 @@ pub fn load_cards_from_cdb(cdb_path: &Path) -> Result<Vec<CardData>, Box<dyn std
         let attribute_bits: i64 = row.get(8)?;
         let name: String = row.get(9)?;
         let desc: String = row.get(10)?;
+        let str1: String = row.get(11)?;
         Ok((
             id as u32,
             alias as u32,
@@ -65,6 +70,7 @@ pub fn load_cards_from_cdb(cdb_path: &Path) -> Result<Vec<CardData>, Box<dyn std
             attribute_bits as u32,
             name,
             desc,
+            !str1.trim().is_empty(),
         ))
     })?;
 
@@ -82,6 +88,7 @@ pub fn load_cards_from_cdb(cdb_path: &Path) -> Result<Vec<CardData>, Box<dyn std
             attribute_bits,
             name,
             desc,
+            has_str1,
         ) = row?;
         let mut clean_desc = desc.replace("\r\n", "\n");
         if let Some(idx) = clean_desc.find("\n\n* The above text is unofficial") {
@@ -92,22 +99,29 @@ pub fn load_cards_from_cdb(cdb_path: &Path) -> Result<Vec<CardData>, Box<dyn std
         } else {
             0
         };
-        cards.push(CardData {
+        let card_type = CardType::from_bits_truncate(card_type_bits);
+        let trimmed_desc = clean_desc.trim_end().to_string();
+        let initial_cohort =
+            classify_psct_cohort(card_type, &trimmed_desc, release_date, 0, has_str1);
+        let mut card = CardData {
             id,
             alias,
             conditional_alias: None,
             name,
-            card_type: CardType::from_bits_truncate(card_type_bits),
+            card_type,
             atk,
             def,
             level,
             race: Race::from_bits_truncate(race_bits),
             attribute: Attribute::from_bits_truncate(attribute_bits),
             setcode,
-            desc: clean_desc.trim_end().to_string(),
+            desc: trimmed_desc,
             art: None,
             release_date,
-        });
+        };
+        card.set_has_cdb_activated_prompt(has_str1);
+        card.set_psct_cohort(initial_cohort);
+        cards.push(card);
     }
 
     Ok(cards)

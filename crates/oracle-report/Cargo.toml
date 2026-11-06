@@ -1,0 +1,25 @@
+[package]
+name = "oracle-report"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "CDB EngineCategory oracle compliance evaluator, ratchet watermark generator, and HTML dashboard CLI"
+default-run = "oracle-report"
+
+[lib]
+name = "oracle_report"
+path = "src/lib.rs"
+
+[[bin]]
+name = "oracle-report"
+path = "src/main.rs"
+
+[dependencies]
+ygo-psct-core = { path = "../ygo-psct-core" }
+askama.workspace = true
+clap.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+rusqlite.workspace = true

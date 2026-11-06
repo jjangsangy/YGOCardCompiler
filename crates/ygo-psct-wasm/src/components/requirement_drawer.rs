@@ -2082,15 +2082,10 @@ mod tests {
     #[test]
     fn full_corpus_related_cards_and_archetype_submenus_populate_and_sort_across_all_fields() {
         use crate::build_resolved_requirements;
-        use std::path::PathBuf;
         use ygo_psct_core::compile_card;
         use ygo_psct_core::query::SortDirection;
 
-        let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-        let root = manifest_dir
-            .parent()
-            .and_then(|p| p.parent())
-            .expect("workspace root");
+        let root = CardIndex::workspace_root();
         let mut index = CardIndex::try_cached_full_corpus_index()
             .expect("deserialize full cards-index.bin")
             .clone();

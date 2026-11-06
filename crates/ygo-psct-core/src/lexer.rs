@@ -308,23 +308,23 @@ pub enum Token {
     #[regex(r"[0-9]+", |lex| lex.slice().parse::<u32>().ok(), priority = 9)]
     Number(u32),
 
-    // --- Monster Attributes ---
-    #[regex(r"(?i)non-light", |_| Attribute::LIGHT, priority = 15)]
-    #[regex(r"(?i)non-dark", |_| Attribute::DARK, priority = 15)]
-    #[regex(r"(?i)non-earth", |_| Attribute::EARTH, priority = 15)]
-    #[regex(r"(?i)non-water", |_| Attribute::WATER, priority = 15)]
-    #[regex(r"(?i)non-fire", |_| Attribute::FIRE, priority = 15)]
-    #[regex(r"(?i)non-wind", |_| Attribute::WIND, priority = 15)]
-    #[regex(r"(?i)non-divine", |_| Attribute::DIVINE, priority = 15)]
+    // --- Monster Attributes (with optional legacy `-Attribute` suffix) ---
+    #[regex(r"(?i)non-light(-attribute)?", |_| Attribute::LIGHT, priority = 15)]
+    #[regex(r"(?i)non-dark(-attribute)?", |_| Attribute::DARK, priority = 15)]
+    #[regex(r"(?i)non-earth(-attribute)?", |_| Attribute::EARTH, priority = 15)]
+    #[regex(r"(?i)non-water(-attribute)?", |_| Attribute::WATER, priority = 15)]
+    #[regex(r"(?i)non-fire(-attribute)?", |_| Attribute::FIRE, priority = 15)]
+    #[regex(r"(?i)non-wind(-attribute)?", |_| Attribute::WIND, priority = 15)]
+    #[regex(r"(?i)non-divine(-attribute)?", |_| Attribute::DIVINE, priority = 15)]
     NonAttribute(Attribute),
 
-    #[regex(r"(?i)light", |_| Attribute::LIGHT, priority = 10)]
-    #[regex(r"(?i)dark", |_| Attribute::DARK, priority = 10)]
-    #[regex(r"(?i)earth", |_| Attribute::EARTH, priority = 10)]
-    #[regex(r"(?i)water", |_| Attribute::WATER, priority = 10)]
-    #[regex(r"(?i)fire", |_| Attribute::FIRE, priority = 10)]
-    #[regex(r"(?i)wind", |_| Attribute::WIND, priority = 10)]
-    #[regex(r"(?i)divine", |_| Attribute::DIVINE, priority = 10)]
+    #[regex(r"(?i)light(-attribute)?", |_| Attribute::LIGHT, priority = 10)]
+    #[regex(r"(?i)dark(-attribute)?", |_| Attribute::DARK, priority = 10)]
+    #[regex(r"(?i)earth(-attribute)?", |_| Attribute::EARTH, priority = 10)]
+    #[regex(r"(?i)water(-attribute)?", |_| Attribute::WATER, priority = 10)]
+    #[regex(r"(?i)fire(-attribute)?", |_| Attribute::FIRE, priority = 10)]
+    #[regex(r"(?i)wind(-attribute)?", |_| Attribute::WIND, priority = 10)]
+    #[regex(r"(?i)divine(-attribute)?", |_| Attribute::DIVINE, priority = 10)]
     Attribute(Attribute),
 
     // --- Monster Races / Types (with optional legacy `-Type` suffix) ---
@@ -904,6 +904,73 @@ pub fn slice_tokens_in_span<'a>(
     &tokens[start_idx..start_idx + end_len]
 }
 
+/// Populates `tokens_out` and `quotes_out` for `clause_span` inside `raw_text` using the
+/// pre-tokenized `all_tokens` slice (`DC-G15`), shifting token spans to clause-relative
+/// offsets (`0..clause_span.len()`) without re-running `tokenize_psct` or `ProtectionMap::build`
+/// unless a token straddles the clause boundary or contains a replacement-effect quote.
+pub fn populate_relative_clause_tokens_and_quotes<'a>(
+    raw_text: &'a str,
+    all_tokens: &[SpannedToken<'a>],
+    clause_span: Span,
+    tokens_out: &mut Vec<SpannedToken<'a>>,
+    quotes_out: &mut Vec<QuotedRegion>,
+) {
+    tokens_out.clear();
+    quotes_out.clear();
+    if clause_span.is_empty() {
+        return;
+    }
+    let slice = clause_span.slice(raw_text);
+    let base = clause_span.start;
+
+    let start_idx = all_tokens.partition_point(|t| t.span.start < clause_span.start);
+    let end_len = all_tokens[start_idx..].partition_point(|t| t.span.end <= clause_span.end);
+    let raw_slice = &all_tokens[start_idx..start_idx + end_len];
+
+    let boundary_straddled = (start_idx > 0
+        && all_tokens[start_idx - 1].span.end > clause_span.start)
+        || (start_idx + end_len < all_tokens.len()
+            && all_tokens[start_idx + end_len].span.start < clause_span.end)
+        || raw_slice.first().is_some_and(|t| t.in_paren);
+
+    if boundary_straddled {
+        *tokens_out = tokenize_psct(slice);
+    } else {
+        tokens_out.reserve(raw_slice.len());
+        for t in raw_slice {
+            tokens_out.push(SpannedToken {
+                tok: t.tok,
+                slice: t.slice,
+                span: Span::new(t.span.start - base, t.span.end - base),
+                in_paren: t.in_paren,
+            });
+        }
+    }
+
+    let slice_bytes = slice.as_bytes();
+    let needs_protection_map = tokens_out.iter().any(|t| {
+        if t.tok == Token::Quoted {
+            is_replacement_effect_quote(slice_bytes, t.span.start)
+        } else {
+            t.slice.as_bytes().contains(&b'"')
+        }
+    });
+
+    if needs_protection_map {
+        let map = ProtectionMap::build(slice);
+        quotes_out.extend_from_slice(map.quoted_regions());
+    } else {
+        for t in tokens_out.iter() {
+            if t.tok == Token::Quoted && t.span.len() >= 2 {
+                quotes_out.push(QuotedRegion {
+                    outer: t.span,
+                    inner: Span::new(t.span.start + 1, t.span.end - 1),
+                });
+            }
+        }
+    }
+}
+
 const MAX_CLAUSE_WORDS: usize = 192;
 
 /// Zero-allocation stack view over a clause's `SpannedToken` slice for AST semantic analysis.
@@ -1135,10 +1202,21 @@ impl<'a> ClauseTokenView<'a> {
             if t.is_any_word(&["counter", "counters"]) {
                 return true;
             }
-            let b = t.slice.as_bytes();
-            (b.len() > 8 && b[b.len() - 8..].eq_ignore_ascii_case(b"-counter"))
-                || (b.len() > 9 && b[b.len() - 9..].eq_ignore_ascii_case(b"-counters"))
-                || (b.len() > 11 && b[b.len() - 11..].eq_ignore_ascii_case(b"-counter(s)"))
+            let s = if t.tok == Token::Quoted {
+                t.unquoted_inner().trim()
+            } else {
+                t.slice
+            };
+            let b = s.as_bytes();
+            (b.len() > 8
+                && (b[b.len() - 8..].eq_ignore_ascii_case(b"-counter")
+                    || b[b.len() - 8..].eq_ignore_ascii_case(b" counter")))
+                || (b.len() > 9
+                    && (b[b.len() - 9..].eq_ignore_ascii_case(b"-counters")
+                        || b[b.len() - 9..].eq_ignore_ascii_case(b" counters")))
+                || (b.len() > 11
+                    && (b[b.len() - 11..].eq_ignore_ascii_case(b"-counter(s)")
+                        || b[b.len() - 11..].eq_ignore_ascii_case(b" counter(s)")))
         })
     }
 

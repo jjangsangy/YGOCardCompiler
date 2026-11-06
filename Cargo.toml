@@ -4,6 +4,7 @@ members = [
     "crates/ygo-psct-core",
     "crates/ygo-psct-wasm",
     "crates/sync-assets",
+    "crates/oracle-report",
 ]
 
 [workspace.package]
@@ -30,6 +31,8 @@ proptest = "1.5"
 insta = { version = "1.40", features = ["json", "yaml"] }
 rusqlite = { version = "0.32", features = ["bundled"] }
 ureq = { version = "2.12", features = ["gzip", "brotli"] }
+askama = "0.12"
+clap = { version = "4", features = ["derive"] }
 
 [profile.release]
 opt-level = "z"

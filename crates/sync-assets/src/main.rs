@@ -6,8 +6,8 @@ pub use crate::pack::{
     compute_card_content_hash, compute_synthetic_popularity_ranks, diff_and_migrate_cards,
     fetch_url_bytes, is_valid_webp_container, pack_missing_artworks, parse_mdm_pop_ranks_json,
     read_pack_slice, sync_popularity_sidecar, sync_popularity_sidecar_with_corpus,
-    sync_release_dates, verify_range_slice, AssetManifest, SyncDiffReport, YgoCardMiscRow,
-    YgoImageEntry, YgoMiscEntry, YgoMiscResponse, MAX_PACK_CHUNK_BYTES,
+    sync_psct_cohorts, sync_release_dates, verify_range_slice, AssetManifest, SyncDiffReport,
+    YgoCardMiscRow, YgoImageEntry, YgoMiscEntry, YgoMiscResponse, MAX_PACK_CHUNK_BYTES,
 };
 
 use std::collections::{HashMap, HashSet};
@@ -26,6 +26,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut cards_cdb_path: Option<PathBuf> = None;
     let mut cards_json_path: Option<PathBuf> = None;
     let mut art_dir: Option<PathBuf> = None;
+    let mut skip_art = false;
+    let mut force_offline = false;
 
     let mut i = 1;
     while i < args.len() {
@@ -54,10 +56,21 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 art_dir = Some(PathBuf::from(&args[i + 1]));
                 i += 2;
             }
+            "--skip-art" => {
+                skip_art = true;
+                i += 1;
+            }
+            "--offline" | "--no-network" => {
+                force_offline = true;
+                i += 1;
+            }
             _ => {
                 i += 1;
             }
         }
+    }
+    if skip_art {
+        art_dir = None;
     }
 
     if cards_cdb_path.is_none() && cards_json_path.is_none() && Path::new("data/cards.cdb").exists()
@@ -142,7 +155,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         HashMap::new()
     };
 
-    let allow_network = cards_cdb_path.is_some();
+    let allow_network = cards_cdb_path.is_some() && !force_offline;
     let diff = diff_and_migrate_cards(&mut cards, &mut manifest);
     sync_release_dates(
         &mut cards,
@@ -150,6 +163,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         &diff,
         Path::new("data/mdm-release-cache.json"),
         allow_network,
+    );
+    sync_psct_cohorts(
+        &mut cards,
+        &mut manifest,
+        Path::new("data/ygo-misc-cache.json"),
     );
     let pop_ranked_count = sync_popularity_sidecar_with_corpus(
         &cards,
@@ -521,6 +539,7 @@ mod tests {
                     upvotes: 120,
                     staple: Some("Yes".to_string()),
                     beta_id: None,
+                    ..Default::default()
                 }],
             },
             YgoCardMiscRow {
@@ -534,6 +553,7 @@ mod tests {
                     upvotes: 45,
                     staple: None,
                     beta_id: None,
+                    ..Default::default()
                 }],
             },
             YgoCardMiscRow {
@@ -547,6 +567,7 @@ mod tests {
                     upvotes: 10,
                     staple: None,
                     beta_id: Some(101305001),
+                    ..Default::default()
                 }],
             },
         ];

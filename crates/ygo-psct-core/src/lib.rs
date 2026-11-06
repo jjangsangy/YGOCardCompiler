@@ -19,7 +19,7 @@ pub mod yugilife_s10_data;
 
 use crate::db::CardIndex;
 use crate::lexer::tokenize_psct;
-use crate::ner::annotate_document;
+use crate::ner::annotate_blocks_with_tokens;
 use crate::splitter::split_card_text_with_tokens;
 use crate::types::{CardData, CardDocument, CardType};
 use crate::visualizer::populate_visual_steps_with_tokens;
@@ -44,7 +44,13 @@ pub fn compile_card_text(
         monster_blocks,
         unclassified_warnings: Vec::new(),
     };
-    annotate_document(&mut doc, index);
+    annotate_blocks_with_tokens(
+        raw_text,
+        &mut doc.pendulum_blocks,
+        &mut doc.monster_blocks,
+        &all_tokens,
+        index,
+    );
     populate_visual_steps_with_tokens(
         raw_text,
         &mut doc.pendulum_blocks,

@@ -729,7 +729,7 @@ mod tests {
 
             // Verify all positive non-self EntitySpan::Card references are present in "Specifically Named Cards"
             let mut expected_named_ids = Vec::new();
-            for block in doc.pendulum_blocks.iter().chain(doc.monster_blocks.iter()) {
+            for block in doc.all_blocks() {
                 let mut ents = Vec::new();
                 block.collect_entities(&mut ents);
                 for ann in ents {

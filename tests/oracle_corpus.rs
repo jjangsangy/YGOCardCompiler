@@ -2,7 +2,7 @@ use proptest::prelude::*;
 use std::collections::HashSet;
 use ygo_psct_core::db::CardIndex;
 use ygo_psct_core::types::{Block, EntitySpan};
-use ygo_psct_core::visualizer::MoveReason;
+use ygo_psct_core::visualizer::{ActionKind, MoveReason};
 use ygo_psct_core::{compile_card, compile_card_text};
 
 /// Verifies that leaf spans cover `0..raw_text.len()` contiguously with zero gaps or overlaps,
@@ -301,18 +301,7 @@ fn layer3_project_ignis_cardscripts_static_metadata_oracle() {
         .any(|st| st.move_reason == Some(MoveReason::Draw)));
 }
 
-fn repo_root() -> std::path::PathBuf {
-    let manifest_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    if manifest_dir.ends_with("crates/ygo-psct-core") {
-        manifest_dir
-            .parent()
-            .and_then(|p| p.parent())
-            .unwrap()
-            .to_path_buf()
-    } else {
-        manifest_dir
-    }
-}
+use oracle_report::repo_root;
 
 #[test]
 fn ygoprodeck_artwork_rate_limiter_and_yugilife_frames_configured_across_codebase() {
@@ -810,9 +799,10 @@ fn full_14k_corpus_quote_integrity_mentions_and_move_reason_invariants() {
         "Expected at least 17 'lists ... in its text' card mentions across corpus, found {verified_in_its_text_cards}"
     );
 
-    // 3. MoveReason Coverage Invariant:
-    //    Verify all 13 `MoveReason` variants (`Send`, `Discard`, `Tribute`, `Destroy`, `Banish`, `Return`,
-    //    `AddToHand`, `Draw`, `SpecialSummon`, `NormalSummon`, `Set`, `Attach`, `Detach`) are emitted across the corpus.
+    // 3. MoveReason, ActionKind, SubActionDetail, TacticalRoleTag, RulingCallout, & RecipeWindow Coverage Invariant:
+    //    Verify all 15 `MoveReason` variants (including `Equip` and `Excavate`), all 16 `ActionKind` variants,
+    //    all 48 `SubActionDetail` variants, all 49 `TacticalRoleTag` variants, all 15 `RulingCallout` variants,
+    //    and all 8 `RecipeWindow` variants are emitted across the corpus.
     let expected_reasons = [
         MoveReason::Send,
         MoveReason::Discard,
@@ -827,8 +817,11 @@ fn full_14k_corpus_quote_integrity_mentions_and_move_reason_invariants() {
         MoveReason::Set,
         MoveReason::Attach,
         MoveReason::Detach,
+        MoveReason::Equip,
+        MoveReason::Excavate,
     ];
-    let mut seen_reasons: HashSet<String> = HashSet::new();
+    assert_eq!(expected_reasons.len(), 15);
+    let mut seen_reasons_mask = 0u32;
     let demo = CardIndex::builtin_demo_index();
     let ns_card = index.cards().iter().find(|c| {
         c.desc
@@ -838,28 +831,35 @@ fn full_14k_corpus_quote_integrity_mentions_and_move_reason_invariants() {
         .cards()
         .iter()
         .find(|c| c.desc.contains("attach it to this card as material"));
+    let equip_card = index
+        .cards()
+        .iter()
+        .find(|c| c.desc.contains("equip it to this card"));
+    let excavate_card = index
+        .cards()
+        .iter()
+        .find(|c| c.desc.contains("excavate the top"));
     for card in ns_card
         .into_iter()
         .chain(attach_card)
+        .chain(equip_card)
+        .chain(excavate_card)
         .chain(demo.cards().iter())
         .chain(index.cards().iter())
     {
         let doc = compile_card(card, Some(index));
         for step in doc.all_visual_steps() {
             if let Some(reason) = step.move_reason {
-                seen_reasons.insert(reason.as_str().to_string());
+                seen_reasons_mask |= 1u32 << (reason as u8);
             }
         }
-        if expected_reasons
-            .iter()
-            .all(|r| seen_reasons.contains(r.as_str()))
-        {
+        if seen_reasons_mask.count_ones() == 15 {
             break;
         }
     }
     for expected_reason in expected_reasons {
         assert!(
-            seen_reasons.contains(expected_reason.as_str()),
+            (seen_reasons_mask & (1u32 << (expected_reason as u8))) != 0,
             "MoveReason::{:?} was never emitted across corpus sample",
             expected_reason
         );
@@ -978,6 +978,812 @@ fn full_14k_corpus_quote_integrity_mentions_and_move_reason_invariants() {
             "Archetype '{expected_arch}' on {} expected >= {min_members} cards, got {}",
             card.name,
             members.len()
+        );
+    }
+}
+
+use oracle_report::{
+    assert_category_watermark, build_pattern_clusters, evaluate_corpus_oracle_report,
+    extract_card_oracle_masks, filter_card_records, is_cdb_quirk_allowlisted,
+    load_cached_cdb_oracle, parse_bit_query, render_card_slices_markdown, render_cluster_markdown,
+    render_html_dashboard, render_summary_markdown, render_updated_watermarks_rust,
+    CategoryWatermark, CdbOracleEntry, CohortFilter, DiagnosticPass, GapFilter, PassDiagnostics,
+    ReportCliArgs, ReportEvalOptions, CDB_QUIRK_ALLOWLIST, GOLDEN_MODERN_PSCT_REPRESENTATIVES,
+};
+
+fn assert_golden_card_oracle_bits(
+    card: &ygo_psct_core::types::CardData,
+    index: &CardIndex,
+    oracle: &CdbOracleEntry,
+    expected_rep_bit: Option<ygo_psct_core::types::EngineCategory>,
+    label: &str,
+) {
+    use oracle_report::{is_category_lexically_feasible, RELATED_CATEGORY_BITS};
+    use ygo_psct_core::gist::extract_card_gist;
+    use ygo_psct_core::types::EngineCategory;
+
+    let doc = compile_card(card, Some(index));
+    let steps_ref = doc.all_visual_steps();
+    let steps: Vec<_> = steps_ref.into_iter().cloned().collect();
+    let gist = extract_card_gist(card, &doc, &steps);
+    let masks = extract_card_oracle_masks(card, &doc, &gist);
+
+    if let Some(rep_bit) = expected_rep_bit {
+        let has_rep = if rep_bit.intersects(RELATED_CATEGORY_BITS) {
+            masks.full_doc.contains(rep_bit)
+        } else {
+            masks.active_res.contains(rep_bit)
+        };
+        assert!(
+            has_rep,
+            "Golden {label} card {} ({}) missed its representative bit {:?}",
+            card.id, card.name, rep_bit
+        );
+    }
+
+    for &(bit, sys_id, name) in EngineCategory::ALL_BITS {
+        if oracle.category.contains(bit)
+            && !is_cdb_quirk_allowlisted(card.id, bit)
+            && is_category_lexically_feasible(card, &doc, bit)
+        {
+            let has_tp = if bit.intersects(RELATED_CATEGORY_BITS) {
+                masks.full_doc.contains(bit)
+            } else {
+                masks.active_res.contains(bit)
+            };
+            assert!(
+                has_tp,
+                "Golden {label} card {} ({}) missed feasible CDB bit !system {} ({})",
+                card.id, card.name, sys_id, name
+            );
+        }
+    }
+}
+
+#[test]
+fn tier1_cdb_engine_oracle_and_psct_cohort_invariants() {
+    use ygo_psct_core::gist::{extract_card_gist, RulingCallout};
+    use ygo_psct_core::types::{EngineCategory, PsctCohort};
+
+    let index = CardIndex::try_cached_full_corpus_index().expect("deserialize cards-index.bin");
+    let cdb_oracle = load_cached_cdb_oracle();
+    assert!(cdb_oracle.len() >= 14_000);
+
+    // 1. Parallel compile & evaluate across the corpus via shared oracle_report engine:
+    let total = evaluate_corpus_oracle_report(index, cdb_oracle, &ReportEvalOptions::default());
+
+    for card in index.cards() {
+        assert_eq!(index.card_psct_cohort(card.id), card.psct_cohort());
+    }
+    assert_eq!(
+        total.persisted_cohort_count, total.total_corpus_cards,
+        "100% of cards in cards-index.bin must have persisted PsctCohort metadata"
+    );
+    assert!(
+        total.cohort_counts[PsctCohort::ModernPsct as usize] >= 10_703,
+        "Expected >= 10,703 ModernPsct cards, got {}",
+        total.cohort_counts[PsctCohort::ModernPsct as usize]
+    );
+    assert!(
+        total.cohort_counts[PsctCohort::EarlyPsct as usize] >= 1_598,
+        "Expected >= 1,598 EarlyPsct cards, got {}",
+        total.cohort_counts[PsctCohort::EarlyPsct as usize]
+    );
+    assert!(
+        total.cohort_counts[PsctCohort::LegacyPrePsct as usize] >= 1_838,
+        "Expected >= 1,838 LegacyPrePsct cards, got {}",
+        total.cohort_counts[PsctCohort::LegacyPrePsct as usize]
+    );
+
+    // Verify canonical cohort examples:
+    // Ash Blossom (14558127) -> ModernPsct
+    assert_eq!(
+        index.card_psct_cohort(14558127),
+        PsctCohort::ModernPsct,
+        "Ash Blossom must be ModernPsct"
+    );
+    // Invader of the Throne (3056267, 'FLIP: Select 1 monster on your opponent's side of the field...') -> LegacyPrePsct
+    assert_eq!(
+        index.card_psct_cohort(3056267),
+        PsctCohort::LegacyPrePsct,
+        "Invader of the Throne must be LegacyPrePsct"
+    );
+
+    // 2. Enforce Exhaustive Variant Coverage Invariants across the Corpus:
+    assert_eq!(
+        total.action_kinds_mask.count_ones(),
+        16,
+        "Expected all 16 ActionKind variants across corpus, got mask 0b{:016b}",
+        total.action_kinds_mask
+    );
+    assert_eq!(
+        total.move_reasons_mask.count_ones(),
+        15,
+        "Expected all 15 MoveReason variants (including Equip & Excavate) across corpus, got mask 0b{:015b}",
+        total.move_reasons_mask
+    );
+    assert!(
+        total.sub_details_mask.count_ones() >= 48,
+        "Expected >= 48 SubActionDetail variants across corpus, got {}",
+        total.sub_details_mask.count_ones()
+    );
+    assert_eq!(
+        total.role_tags_mask.count_ones(),
+        49,
+        "Expected all 49 TacticalRoleTag variants across corpus, got {}",
+        total.role_tags_mask.count_ones()
+    );
+    assert_eq!(
+        total.callouts_mask.count_ones(),
+        15,
+        "Expected all 15 RulingCallout variants across corpus, got {}",
+        total.callouts_mask.count_ones()
+    );
+    assert_eq!(
+        total.windows_mask.count_ones(),
+        8,
+        "Expected all 8 RecipeWindow variants across corpus, got {}",
+        total.windows_mask.count_ones()
+    );
+
+    // 3. Enforce Cross-Pass, Structural, Coarse-Family, 32 Fine-Bit, and Pass-Attributed Ratchet Watermarks:
+    assert!(
+        total.cross_pass_checked >= 10_000,
+        "Expected >= 10,000 ModernPsct cards evaluated for cross-pass consistency, got {}",
+        total.cross_pass_checked
+    );
+    assert!(total.structural_extra_deck_checked >= 1_800);
+    assert!(total.structural_pendulum_checked >= 330);
+    assert!(total.structural_spsummon_checked >= 220);
+    assert!(total.structural_prompt_checked >= 7_300);
+    total.assert_all_watermarks();
+
+    // Verify datas.alias rule-alias ("always treated as") & conditional-alias ("name becomes") cross-checks:
+    for (alias_card_id, expected_target_id) in [
+        (295517u32, 22702055u32),   // A Legendary Ocean -> Umi
+        (91932350u32, 76812113u32), // Harpie Lady 1 -> Harpie Lady
+        (80316585u32, 76812113u32), // Cyber Harpie Lady -> Harpie Lady
+    ] {
+        let oracle = cdb_oracle.get(&alias_card_id).expect("alias card in CDB");
+        assert_eq!(oracle.alias, expected_target_id);
+        let card = index.get_card(alias_card_id).expect("alias card in index");
+        assert_eq!(card.canonical_id(), expected_target_id);
+        let doc = compile_card(card, Some(index));
+        let steps_ref = doc.all_visual_steps();
+        let steps: Vec<_> = steps_ref.into_iter().cloned().collect();
+        let gist = extract_card_gist(card, &doc, &steps);
+        assert!(
+            gist.callouts
+                .iter()
+                .any(|c| matches!(c, RulingCallout::AlwaysTreatedAs { .. })),
+            "Rule-aliased card {} ({}) must emit RulingCallout::AlwaysTreatedAs",
+            card.id,
+            card.name
+        );
+    }
+    let core_card = index.get_card(23893227).expect("Cyber Dragon Core");
+    let core_doc = compile_card(core_card, Some(index));
+    let core_steps: Vec<_> = core_doc.all_visual_steps().into_iter().cloned().collect();
+    let core_gist = extract_card_gist(core_card, &core_doc, &core_steps);
+    assert!(
+        core_gist
+            .callouts
+            .iter()
+            .any(|c| matches!(c, RulingCallout::ConditionalAlias { .. })),
+        "Cyber Dragon Core must emit RulingCallout::ConditionalAlias"
+    );
+
+    // 4. Enforce CdbQuirk Allowlist Integrity & Layer 2 100% Golden Conformance Set:
+    for quirk in CDB_QUIRK_ALLOWLIST {
+        assert!(
+            !quirk.reason.trim().is_empty(),
+            "CdbQuirk for {} must document a non-empty reason",
+            quirk.card_id
+        );
+        assert!(
+            cdb_oracle.contains_key(&quirk.card_id),
+            "CdbQuirk card {} must exist in data/cards.cdb",
+            quirk.card_id
+        );
+    }
+
+    let demo = CardIndex::builtin_demo_index();
+    for demo_card in demo.cards() {
+        let card = index.get_card(demo_card.id).unwrap_or(demo_card);
+        let Some(oracle) = cdb_oracle.get(&card.id) else {
+            continue;
+        };
+        assert_golden_card_oracle_bits(card, index, oracle, None, "builtin_demo_index");
+    }
+
+    assert_eq!(GOLDEN_MODERN_PSCT_REPRESENTATIVES.len(), 32);
+    for (bit_idx, &(card_id, expected_name, expected_bit)) in
+        GOLDEN_MODERN_PSCT_REPRESENTATIVES.iter().enumerate()
+    {
+        assert_eq!(expected_bit, EngineCategory::ALL_BITS[bit_idx].0);
+        let card = index.get_card(card_id).unwrap_or_else(|| {
+            panic!("Golden representative {card_id} ({expected_name}) in index")
+        });
+        assert_eq!(card.psct_cohort(), PsctCohort::ModernPsct);
+        let oracle = cdb_oracle
+            .get(&card_id)
+            .expect("Golden representative in CDB oracle");
+        assert!(
+            oracle.category.contains(expected_bit),
+            "Golden representative {} ({}) must have CDB bit {:?}",
+            card.id,
+            card.name,
+            expected_bit
+        );
+        assert_golden_card_oracle_bits(
+            card,
+            index,
+            oracle,
+            Some(expected_bit),
+            "ModernPsct representative",
+        );
+    }
+
+    // 8. Verify oracle-report summary metrics, clusters, filters, watermark generator, and HTML output contract:
+    //    (Evaluated in-memory on the already-computed report so zero extra corpus passes or disk writes happen.)
+    assert!(total.overall_feasible_compliance_bps() >= 9850);
+    assert!(total.full_card_compliance_pct() > 97.5);
+    assert!(total.cross_pass_sync_rate_pct() > 99.5);
+    assert!(total.structural_conformance_pct() > 97.0);
+
+    let summary_md = render_summary_markdown(&total, false);
+    let summary_lines = summary_md.lines().count();
+    assert!(
+        (25..=55).contains(&summary_lines),
+        "Default --summary output must be concise (~35-45 lines), got {summary_lines} lines:\n{summary_md}"
+    );
+    for required_summary_token in [
+        "Overall Feasible Bit Compliance",
+        "Full-Card Oracle Compliance",
+        "Cross-Pass Internal Sync Rate",
+        "Structural & Prompt Conformance",
+        "Cohort Distribution",
+        "Top Highest-ROI Next Targets",
+    ] {
+        assert!(
+            summary_md.contains(required_summary_token),
+            "Executive summary must contain '{required_summary_token}'"
+        );
+    }
+
+    let all_bits_md = render_summary_markdown(&total, true);
+    assert!(
+        all_bits_md.lines().count() >= summary_lines + 12,
+        "--all-bits summary must include all 32 EngineCategory bits"
+    );
+    for sys_id in 1100..=1131 {
+        assert!(
+            all_bits_md.contains(&format!("| `{sys_id}` |")),
+            "--all-bits summary must contain row for !system {sys_id}"
+        );
+    }
+
+    let clusters = build_pattern_clusters(&total);
+    assert!(
+        !clusters.actionable_fn_clusters.is_empty(),
+        "Expected non-empty actionable_fn_clusters"
+    );
+    assert!(
+        !clusters.cross_pass_clusters.is_empty(),
+        "Expected non-empty cross_pass_clusters"
+    );
+    let cluster_md = render_cluster_markdown(&total, None, None, None);
+    assert!(cluster_md.contains("Actionable FN Pattern Clusters"));
+    assert!(cluster_md.contains("Cross-Pass Internal Sync Gap Clusters"));
+
+    // Verify surgical CLI flag parsing & filtering (--pass, --bit, --gap, --limit):
+    assert_eq!(
+        parse_bit_query("SEND_TO_DECK").unwrap(),
+        EngineCategory::SEND_TO_DECK
+    );
+    assert_eq!(
+        parse_bit_query("1106").unwrap(),
+        EngineCategory::SEND_TO_DECK
+    );
+    assert!(parse_bit_query("negate")
+        .unwrap()
+        .contains(EngineCategory::NEGATE_ACTIVATION | EngineCategory::NEGATE_EFFECT));
+
+    let cli_pass3a = ReportCliArgs::parse_from_args([
+        "oracle-report",
+        "--pass",
+        "3a",
+        "--bit",
+        "TOKEN_RELATED",
+        "--limit",
+        "1",
+    ])
+    .expect("parse --pass 3a --bit TOKEN_RELATED --limit 1");
+    assert_eq!(cli_pass3a.pass_filter, Some(DiagnosticPass::Pass3aNerQuery));
+    assert_eq!(cli_pass3a.bit_filter, Some(EngineCategory::TOKEN_RELATED));
+    assert_eq!(cli_pass3a.limit, 1);
+
+    let pass3a_records = filter_card_records(&total, &cli_pass3a);
+    assert!(!pass3a_records.is_empty());
+    for rec in &pass3a_records {
+        assert!(rec
+            .actionable_fns
+            .iter()
+            .any(|f| f.pass == DiagnosticPass::Pass3aNerQuery
+                && f.bit == EngineCategory::TOKEN_RELATED));
+    }
+    let slice_md = render_card_slices_markdown(&pass3a_records, cli_pass3a.limit, false);
+    assert!(slice_md.contains("Showing `1` of"));
+    assert!(slice_md.contains("Pass 2 (Clauses)"));
+    assert!(slice_md.contains("Pass 3B (VisualSteps)"));
+    assert!(slice_md.contains("Pass 4 (CardGist)"));
+
+    let cli_html_uncorrob = ReportCliArgs::parse_from_args([
+        "oracle-report",
+        "--cohort",
+        "all",
+        "--include-uncorroborated",
+        "--max-cards",
+        "800",
+        "--html",
+        "target/oracle-report/full-audit.html",
+    ])
+    .expect("parse --cohort all --include-uncorroborated --max-cards 800 --html");
+    assert!(!cli_html_uncorrob.has_explicit_slice_query());
+    assert!(
+        !cli_html_uncorrob.has_slice_filters(),
+        "--include-uncorroborated with --html must not trigger stdout card slices"
+    );
+
+    let cli_gap_step =
+        ReportCliArgs::parse_from_args(["oracle-report", "--gap", "step", "--limit", "3"])
+            .expect("parse --gap step --limit 3");
+    assert_eq!(cli_gap_step.gap_filter, Some(GapFilter::Step));
+    assert_eq!(cli_gap_step.cohort_filter, CohortFilter::Modern);
+    let step_gap_records = filter_card_records(&total, &cli_gap_step);
+    assert!(!step_gap_records.is_empty());
+
+    // Verify watermark code generation & 4-space indentation:
+    let wm_rust = render_updated_watermarks_rust(&total);
+    assert!(wm_rust.contains("pub const COARSE_FAMILY_WATERMARKS: [CategoryWatermark; 4]"));
+    assert!(wm_rust.contains("pub const FINE_BIT_WATERMARKS: [CategoryWatermark; 32]"));
+    assert!(
+        wm_rust.contains("pub const PASS_ACTIONABLE_FN_WATERMARKS: [(DiagnosticPass, usize); 5]")
+    );
+    assert!(
+        wm_rust
+            .contains("\n    CategoryWatermark {\n        category: EngineCategory::ANY_DESTROY,"),
+        "Generated watermarks must preserve 4-space indentation on CategoryWatermark entries"
+    );
+    assert!(
+        wm_rust.contains("\n    (DiagnosticPass::Pass1Splitter, 0),"),
+        "Generated watermarks must preserve 4-space indentation on PASS_ACTIONABLE_FN_WATERMARKS entries"
+    );
+
+    // Verify self-contained HTML dashboard structure (no external CDN calls, interactive filters & matrix):
+    let html_doc = render_html_dashboard(&total, &ReportCliArgs::default());
+    assert!(html_doc.starts_with("<!DOCTYPE html>"));
+    assert!(!html_doc.contains("https://cdn."));
+    assert!(!html_doc.contains("http://"));
+    for required_html_id in [
+        "id=\"headline-kpis\"",
+        "id=\"pattern-clusters\"",
+        "id=\"compliance-matrix\"",
+        "id=\"inspector-toolbar\"",
+        "id=\"search-input\"",
+        "id=\"filter-pass\"",
+        "id=\"filter-bit\"",
+        "id=\"filter-gap\"",
+        "id=\"filter-status\"",
+        "id=\"inspector-list\"",
+        "data-cluster-id=\"",
+        "data-cluster-gap=\"structural\"",
+        "data-matrix-bit=\"1100,1101\"",
+        "data-matrix-bit=\"1102,1103,1104\"",
+        "data-matrix-bit=\"1105,1109\"",
+        "data-matrix-bit=\"1116,1117\"",
+        "data-card-id=\"18832779\"",
+        "data-fn-bits=\"1101\" data-fn-pass-bits=\"3b:1101\"",
+    ] {
+        assert!(
+            html_doc.contains(required_html_id),
+            "Self-contained HTML dashboard must contain {required_html_id}"
+        );
+    }
+    assert!(
+        !html_doc.contains("<strong>Samples:</strong> `"),
+        "HTML cluster card samples must not contain raw Markdown backticks"
+    );
+
+    // Verify post-2011 / Series 10-12 / Series 8-9 PSCT cohort classification & standalone effect compilation:
+    for modern_id in [
+        17749468, // Azamina (2025)
+        20011655, // Beast of Talwar - The Sword Summit (2025)
+        70095046, // Clear Vicious Knight (2025)
+        8910240,  // Rose Papillon (2023)
+        67248304, // Reverse Jar (2022)
+        82243738, // Angel O1 (2020)
+        67744384, // Tindangle Protector (2017)
+    ] {
+        let card = index.get_card(modern_id).expect("modern card present");
+        assert_eq!(
+            card.psct_cohort(),
+            PsctCohort::ModernPsct,
+            "{modern_id} ({}) must be classified as ModernPsct",
+            card.name
+        );
+    }
+    for early_id in [
+        27279764, // Apoqliphort Towers
+        33698022, // Black Rose Moonlight Dragon
+        56619314, // D/D/D Dragon King Pendragon
+        23979249, // Bujin Arasuda
+        9418365,  // Bujin Hirume
+    ] {
+        let card = index.get_card(early_id).expect("early psct card present");
+        assert_eq!(
+            card.psct_cohort(),
+            PsctCohort::EarlyPsct,
+            "{early_id} ({}) must be classified as EarlyPsct",
+            card.name
+        );
+    }
+
+    // Verify Cold Feet (40383551) and Linkerbell (54635100) compile standalone "You cannot ..." into NumberedEffect + EffectRecipe:
+    for eff_id in [40383551u32, 54635100] {
+        let card = index.get_card(eff_id).expect("card present");
+        let doc = compile_card(card, Some(index));
+        assert!(
+            doc.all_blocks()
+                .any(|b| matches!(b, Block::NumberedEffect { .. })),
+            "{eff_id} ({}) must contain a Block::NumberedEffect",
+            card.name
+        );
+        let steps: Vec<_> = doc.all_visual_steps().into_iter().cloned().collect();
+        let gist = extract_card_gist(card, &doc, &steps);
+        assert!(
+            !gist.recipes.is_empty(),
+            "{eff_id} ({}) must produce a non-empty recipes list",
+            card.name
+        );
+    }
+
+    // Verify genuine VisualStep / AST extraction for Gamble, Replacement Banish, Non-Effect, and Prohibition cards:
+    for gamble_id in [37812118u32, 11808215, 35772782, 86767655] {
+        let card = index.get_card(gamble_id).expect("gamble card present");
+        let doc = compile_card(card, Some(index));
+        assert!(
+            doc.all_visual_steps()
+                .iter()
+                .any(|st| st.action == ActionKind::RollOrCoin),
+            "{gamble_id} ({}) must emit ActionKind::RollOrCoin in VisualSteps",
+            card.name
+        );
+    }
+    for banish_id in [61528025u32, 94853057, 81674782, 31849106, 7608148] {
+        let card = index.get_card(banish_id).expect("banish card present");
+        let doc = compile_card(card, Some(index));
+        assert!(
+            doc.all_visual_steps()
+                .iter()
+                .any(|st| st.move_reason == Some(MoveReason::Banish)),
+            "{banish_id} ({}) must emit MoveReason::Banish in VisualSteps",
+            card.name
+        );
+    }
+    let quiet_life = index.get_card(31980955).expect("Quiet Life present");
+    let ql_doc = compile_card(quiet_life, Some(index));
+    let ql_steps: Vec<_> = ql_doc.all_visual_steps().into_iter().cloned().collect();
+    let ql_gist = extract_card_gist(quiet_life, &ql_doc, &ql_steps);
+    let ql_masks = extract_card_oracle_masks(quiet_life, &ql_doc, &ql_gist);
+    assert!(
+        !ql_masks.full_doc.contains(EngineCategory::SPECIAL_SUMMON),
+        "Prohibition floodgate Quiet Life (31980955) must not be falsely credited with SPECIAL_SUMMON"
+    );
+
+    // Defect 1: Verify `ygo-psct-core` has zero `referenced_mechanics` side-channel fields,
+    // and Pass 3B genuinely extracts `(This is treated as a <Mechanic> Summon.)` and material-extension mechanics:
+    let core_types_rs =
+        std::fs::read_to_string(repo_root().join("crates/ygo-psct-core/src/types.rs"))
+            .expect("read types.rs");
+    let core_parser_rs =
+        std::fs::read_to_string(repo_root().join("crates/ygo-psct-core/src/parser.rs"))
+            .expect("read parser.rs");
+    assert!(
+        !core_types_rs.contains("referenced_mechanics")
+            && !core_parser_rs.contains("extract_sentence_referenced_mechanics"),
+        "ygo-psct-core must not contain oracle-reporting referenced_mechanics side-channel fields"
+    );
+    for (card_id, expected_mech) in [
+        (76794549u32, ygo_psct_core::types::SummonMechanic::Fusion), // Astrograph Sorcerer
+        (63748694, ygo_psct_core::types::SummonMechanic::Xyz),       // Gunkan Suship Shari Red
+        (61496006, ygo_psct_core::types::SummonMechanic::Xyz),       // Abyss Shark
+    ] {
+        let card = index.get_card(card_id).expect("card in index");
+        let doc = compile_card(card, Some(index));
+        assert!(
+            doc.all_visual_steps()
+                .iter()
+                .any(|st| st.summon_mechanic == expected_mech),
+            "{card_id} ({}) must extract {:?} on a VisualStep in Pass 3B",
+            card.name,
+            expected_mech
+        );
+    }
+
+    // Defect 2: Verify replacement floodgates, material-disposition clauses, and maintenance "but ..." sentences
+    // do not get false `is_removal = true`, `NonTargetingRemoval`, or bogus `"Banish 1"` / `"Destroy 1"` recipes:
+    for floodgate_id in [
+        61528025u32, // Banisher of the Light
+        94853057,    // Banisher of the Radiance
+        81674782,    // Dimensional Fissure
+        31849106,    // Different Dimension Ground
+        30241314,    // Macro Cosmos
+        91800273,    // Dimension Shifter
+        58481572,    // Masked HERO Dark Law
+        92519087,    // Virtual World Kyubi - Shenshen
+        46502744,    // Retaliating "C"
+    ] {
+        let card = index
+            .get_card(floodgate_id)
+            .expect("floodgate card in index");
+        let doc = compile_card(card, Some(index));
+        for sent in doc.all_sentences() {
+            for sub in &sent.resolution.sub_clauses {
+                if sub.is_floodgate {
+                    for st in &sub.visual_steps {
+                        assert!(
+                            !st.is_removal,
+                            "Floodgate sub-clause step on {} ({}) must not set is_removal = true",
+                            card.id, card.name
+                        );
+                    }
+                }
+            }
+        }
+    }
+    for non_removal_id in [
+        61528025u32, // Banisher of the Light
+        94853057,    // Banisher of the Radiance
+        81674782,    // Dimensional Fissure
+        31849106,    // Different Dimension Ground
+        30241314,    // Macro Cosmos
+        91800273,    // Dimension Shifter
+        92519087,    // Virtual World Kyubi - Shenshen
+        46502744,    // Retaliating "C"
+        72302403,    // Swords of Revealing Light
+        84808313,    // Big Evolution Pill
+        20720928,    // Metaphys Factor
+        93130021,    // Victory Viper XX03
+    ] {
+        let card = index.get_card(non_removal_id).expect("card in index");
+        let doc = compile_card(card, Some(index));
+        let steps: Vec<_> = doc.all_visual_steps().into_iter().cloned().collect();
+        let gist = extract_card_gist(card, &doc, &steps);
+        assert!(
+            !gist
+                .role_mask
+                .contains(ygo_psct_core::gist::TacticalRoleTag::NonTargetingRemoval),
+            "{non_removal_id} ({}) must not be falsely tagged with NonTargetingRemoval",
+            card.name
+        );
+    }
+    let shifter = index.get_card(91800273).expect("Dimension Shifter");
+    let shifter_doc = compile_card(shifter, Some(index));
+    let shifter_steps: Vec<_> = shifter_doc
+        .all_visual_steps()
+        .into_iter()
+        .cloned()
+        .collect();
+    let shifter_gist = extract_card_gist(shifter, &shifter_doc, &shifter_steps);
+    assert_eq!(
+        shifter_gist.recipes[0].summary,
+        "Send self from hand -> Floodgate restriction"
+    );
+    let retaliating = index.get_card(46502744).expect("Retaliating C");
+    let ret_doc = compile_card(retaliating, Some(index));
+    let ret_steps: Vec<_> = ret_doc.all_visual_steps().into_iter().cloned().collect();
+    let ret_gist = extract_card_gist(retaliating, &ret_doc, &ret_steps);
+    assert_eq!(ret_gist.recipes[0].summary, "Special Summon self");
+    let fantasy_magic = index
+        .get_card(87390798)
+        .expect("Abyss Script - Fantasy Magic");
+    let fm_doc = compile_card(fantasy_magic, Some(index));
+    let fm_steps: Vec<_> = fm_doc.all_visual_steps().into_iter().cloned().collect();
+    let fm_gist = extract_card_gist(fantasy_magic, &fm_doc, &fm_steps);
+    assert!(
+        !fm_gist.recipes[0].summary.contains("Destroy"),
+        "87390798 ({}) must not emit a bogus Destroy step from 'that battles it, but is not destroyed': {}",
+        fantasy_magic.name,
+        fm_gist.recipes[0].summary
+    );
+    for synchro_mat_id in [20050865u32, 25148255] {
+        let card = index.get_card(synchro_mat_id).expect("card in index");
+        let doc = compile_card(card, Some(index));
+        let steps: Vec<_> = doc.all_visual_steps().into_iter().cloned().collect();
+        let gist = extract_card_gist(card, &doc, &steps);
+        assert!(
+            !gist.recipes[0].summary.contains("Banish"),
+            "{synchro_mat_id} ({}) must not emit bogus Banish step in recipe: {}",
+            card.name,
+            gist.recipes[0].summary
+        );
+    }
+
+    // Defect 3: Verify `extract_card_oracle_masks` does not smear coarse `TacticalRoleTag` unions into `full_doc`:
+    let arrival = index
+        .get_card(11738489)
+        .expect("The Arrival Cyberse @Ignister");
+    let arrival_doc = compile_card(arrival, Some(index));
+    let arrival_steps: Vec<_> = arrival_doc
+        .all_visual_steps()
+        .into_iter()
+        .cloned()
+        .collect();
+    let arrival_gist = extract_card_gist(arrival, &arrival_doc, &arrival_steps);
+    let arrival_masks = extract_card_oracle_masks(arrival, &arrival_doc, &arrival_gist);
+    assert!(arrival_masks
+        .full_doc
+        .contains(EngineCategory::DESTROY_MONSTER));
+    assert!(
+        !arrival_masks.full_doc.intersects(
+            EngineCategory::DESTROY_ST
+                | EngineCategory::BANISH
+                | EngineCategory::SEND_TO_HAND
+                | EngineCategory::SEND_TO_DECK
+        ),
+        "TargetingRemoval on 11738489 must not smear DESTROY_ST/BANISH/SEND_TO_HAND/SEND_TO_DECK into full_doc"
+    );
+    let buzzsaw = index.get_card(7150545).expect("Buzzsaw Shark");
+    let buzz_doc = compile_card(buzzsaw, Some(index));
+    let buzz_steps: Vec<_> = buzz_doc.all_visual_steps().into_iter().cloned().collect();
+    let buzz_gist = extract_card_gist(buzzsaw, &buzz_doc, &buzz_steps);
+    let buzz_masks = extract_card_oracle_masks(buzzsaw, &buzz_doc, &buzz_gist);
+    assert!(buzz_masks.full_doc.contains(EngineCategory::XYZ_RELATED));
+    assert!(
+        !buzz_masks.full_doc.intersects(
+            EngineCategory::FUSION_RELATED
+                | EngineCategory::RITUAL_RELATED
+                | EngineCategory::SYNCHRO_RELATED
+                | EngineCategory::LINK_RELATED
+        ),
+        "is_material_extension on 7150545 must not smear Fusion/Ritual/Synchro/Link into full_doc"
+    );
+}
+
+#[test]
+fn ratchet_watermark_and_pass_diagnostic_clustering_contract() {
+    use ygo_psct_core::types::{
+        classify_psct_cohort, CardType, EngineCategory, PsctCohort, PSCT_DEBUT_DATE_DAYS,
+        SERIES10_DEBUT_DATE_DAYS,
+    };
+
+    // 1. Verify EngineCategory 32-bit coverage (!system 1100..1131) & Coarse Family masks:
+    assert_eq!(EngineCategory::ALL_BITS.len(), 32);
+    let mut union_bits = 0u32;
+    for (idx, &(bit, sys_id, label)) in EngineCategory::ALL_BITS.iter().enumerate() {
+        assert_eq!(bit.bits(), 1u32 << idx);
+        assert_eq!(sys_id, 1100 + idx as u16);
+        assert_eq!(bit.display_name(), label);
+        assert_eq!(bit.system_id(), Some(sys_id));
+        assert_eq!(EngineCategory::from_system_id(sys_id), Some(bit));
+        assert!(!bit.const_ident().is_empty());
+        assert_eq!(EngineCategory::from_name(bit.const_ident()), Some(bit));
+        union_bits |= bit.bits();
+    }
+    assert_eq!(union_bits, u32::MAX);
+    assert_eq!(EngineCategory::empty().format_bits(), "None");
+    assert_eq!(
+        (EngineCategory::SEND_TO_DECK | EngineCategory::NEGATE_EFFECT).format_bits(),
+        "Send to Deck(1106), Negate Effect(1117)"
+    );
+    assert_eq!(
+        EngineCategory::ANY_DESTROY,
+        EngineCategory::DESTROY_MONSTER | EngineCategory::DESTROY_ST
+    );
+    assert_eq!(
+        EngineCategory::ANY_TO_GY,
+        EngineCategory::DESTROY_DECK | EngineCategory::DESTROY_HAND | EngineCategory::SEND_TO_GY
+    );
+    assert_eq!(
+        EngineCategory::ANY_TO_HAND,
+        EngineCategory::SEND_TO_HAND | EngineCategory::SEARCH
+    );
+    assert_eq!(
+        EngineCategory::ANY_NEGATE,
+        EngineCategory::NEGATE_ACTIVATION | EngineCategory::NEGATE_EFFECT
+    );
+
+    // 2. Verify PsctCohort boundary conditions (Normal monsters, LegacyPrePsct markers, EarlyPsct vs ModernPsct):
+    assert_eq!(
+        classify_psct_cohort(
+            CardType::MONSTER | CardType::NORMAL,
+            "A ferocious dragon with a deadly attack.",
+            100,
+            100,
+            false,
+        ),
+        PsctCohort::ModernPsct
+    );
+    assert_eq!(
+        classify_psct_cohort(
+            CardType::MONSTER | CardType::EFFECT | CardType::FLIP,
+            "FLIP: Select 1 monster on your opponent's side of the field and switch control of it with this card.",
+            200,
+            200,
+            true,
+        ),
+        PsctCohort::LegacyPrePsct
+    );
+    assert_eq!(
+        classify_psct_cohort(
+            CardType::SPELL,
+            "Target 1 monster in your Graveyard; Special Summon it.",
+            PSCT_DEBUT_DATE_DAYS + 100,
+            PSCT_DEBUT_DATE_DAYS + 100,
+            true,
+        ),
+        PsctCohort::EarlyPsct
+    );
+    assert_eq!(
+        classify_psct_cohort(
+            CardType::SPELL,
+            "Target 1 monster in your GY; Special Summon it.",
+            SERIES10_DEBUT_DATE_DAYS + 10,
+            SERIES10_DEBUT_DATE_DAYS + 10,
+            true,
+        ),
+        PsctCohort::ModernPsct
+    );
+
+    // 3. Verify Pass-Attributed Diagnostic Clustering & Ratchet Regression Panic Contract:
+    let wm = CategoryWatermark {
+        category: EngineCategory::DESTROY_MONSTER,
+        name: "Destroy Monster (!system 1100)",
+        min_tp: 930,
+        max_actionable_fn: 2,
+        min_recall_bps: 9978,
+    };
+    let diagnostics = PassDiagnostics {
+        counts: [0, 1, 1, 1, 0],
+        examples: [
+            vec![],
+            vec![(
+                88581108,
+                "True King of All Calamities".to_string(),
+                "Destroy Monster",
+            )],
+            vec![(8102334, "Gate Blocker".to_string(), "Counter-related")],
+            vec![(74294676, "Evolzar Laggia".to_string(), "Destroy Monster")],
+            vec![],
+        ],
+    };
+    // Passing watermark must not panic
+    assert_category_watermark(&wm, 930, 2, &diagnostics);
+
+    // Regressing watermark (ActionableFN = 3 > max 2) must panic with Pass-Attributed Diagnostic Cluster
+    let err = std::panic::catch_unwind(|| {
+        assert_category_watermark(&wm, 929, 3, &diagnostics);
+    })
+    .expect_err("Watermark regression must panic");
+    let msg = err
+        .downcast_ref::<String>()
+        .map(String::as_str)
+        .or_else(|| err.downcast_ref::<&str>().copied())
+        .unwrap_or("");
+    for expected_token in [
+        "Oracle ratchet regression on 'Destroy Monster (!system 1100)'",
+        "Pass 1 (splitter.rs)",
+        "Pass 2 (parser.rs): 1 Actionable FN(s)",
+        "88581108 (True King of All Calamities)",
+        "Pass 3A (ner.rs/query.rs): 1 Actionable FN(s)",
+        "Pass 3B (visualizer.rs): 1 Actionable FN(s)",
+        "74294676 (Evolzar Laggia)",
+        "Pass 4 (gist.rs): 0 Actionable FN(s)",
+    ] {
+        assert!(
+            msg.contains(expected_token),
+            "Ratchet failure message must contain '{expected_token}', got:\n{msg}"
         );
     }
 }

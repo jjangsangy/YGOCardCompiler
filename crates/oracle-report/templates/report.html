@@ -1,0 +1,840 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>YGOCardCompiler — Oracle Compliance &amp; Ratchet Report</title>
+<style>
+:root {
+  --bg-0: #0b0f19;
+  --bg-1: #111827;
+  --bg-2: #1e293b;
+  --bg-3: #334155;
+  --text-0: #f8fafc;
+  --text-1: #cbd5e1;
+  --text-2: #94a3b8;
+  --accent: #38bdf8;
+  --accent-dim: rgba(56, 189, 248, 0.15);
+  --ok: #22c55e;
+  --ok-dim: rgba(34, 197, 94, 0.16);
+  --warn: #f59e0b;
+  --warn-dim: rgba(245, 158, 11, 0.16);
+  --err: #ef4444;
+  --err-dim: rgba(239, 68, 68, 0.18);
+  --purple: #a855f7;
+  --purple-dim: rgba(168, 85, 247, 0.16);
+  --border: #263349;
+  --radius: 10px;
+}
+*, *::before, *::after { box-sizing: border-box; }
+html, body {
+  margin: 0;
+  padding: 0;
+  background: var(--bg-0);
+  color: var(--text-0);
+  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Inter, sans-serif;
+  line-height: 1.5;
+  overflow-x: hidden;
+}
+.container {
+  max-width: 1400px;
+  margin: 0 auto;
+  padding: 24px 20px 64px;
+}
+header.report-header {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  align-items: flex-start;
+  gap: 16px;
+  margin-bottom: 24px;
+  padding-bottom: 16px;
+  border-bottom: 1px solid var(--border);
+}
+.report-title {
+  margin: 0;
+  font-size: 1.65rem;
+  font-weight: 700;
+  letter-spacing: -0.02em;
+}
+.report-subtitle {
+  margin: 4px 0 0;
+  color: var(--text-2);
+  font-size: 0.92rem;
+}
+.cohort-pill-bar {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 3px 10px;
+  border-radius: 999px;
+  font-size: 0.78rem;
+  font-weight: 600;
+  white-space: nowrap;
+}
+.badge-ok { background: var(--ok-dim); color: #4ade80; border: 1px solid rgba(74, 222, 128, 0.3); }
+.badge-warn { background: var(--warn-dim); color: #fbbf24; border: 1px solid rgba(251, 191, 36, 0.3); }
+.badge-err { background: var(--err-dim); color: #f87171; border: 1px solid rgba(248, 113, 113, 0.35); }
+.badge-info { background: var(--accent-dim); color: #7dd3fc; border: 1px solid rgba(125, 211, 252, 0.3); }
+.badge-purple { background: var(--purple-dim); color: #d8b4fe; border: 1px solid rgba(216, 180, 254, 0.3); }
+
+.kpi-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(240px, 1fr));
+  gap: 14px;
+  margin-bottom: 28px;
+}
+.kpi-card {
+  background: var(--bg-1);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  padding: 16px 18px;
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+}
+.kpi-label {
+  font-size: 0.8rem;
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+  color: var(--text-2);
+  font-weight: 600;
+}
+.kpi-value {
+  font-size: 1.85rem;
+  font-weight: 800;
+  margin: 6px 0 4px;
+  color: var(--text-0);
+}
+.kpi-meta {
+  font-size: 0.82rem;
+  color: var(--text-1);
+  margin-bottom: 10px;
+}
+.progress-track {
+  width: 100%;
+  height: 8px;
+  background: var(--bg-2);
+  border-radius: 999px;
+  overflow: hidden;
+  display: flex;
+}
+.progress-fill {
+  height: 100%;
+  background: linear-gradient(90deg, #0ea5e9, #22c55e);
+}
+.progress-seg-modern { background: #22c55e; height: 100%; }
+.progress-seg-early { background: #f59e0b; height: 100%; }
+.progress-seg-legacy { background: #64748b; height: 100%; }
+
+.section-header {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  align-items: center;
+  gap: 12px;
+  margin: 28px 0 12px;
+}
+.section-title {
+  margin: 0;
+  font-size: 1.2rem;
+  font-weight: 700;
+}
+.pass-bar {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(200px, 1fr));
+  gap: 10px;
+  margin-bottom: 24px;
+}
+.pass-pill-card {
+  background: var(--bg-1);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  padding: 12px 14px;
+  cursor: pointer;
+  transition: border-color 0.15s, background 0.15s;
+  text-align: left;
+  color: var(--text-0);
+  font: inherit;
+}
+.pass-pill-card:hover {
+  border-color: var(--accent);
+  background: var(--bg-2);
+}
+.pass-pill-title {
+  font-size: 0.82rem;
+  color: var(--text-2);
+  font-weight: 600;
+}
+.pass-pill-count {
+  font-size: 1.25rem;
+  font-weight: 700;
+  margin-top: 4px;
+}
+
+.cluster-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(310px, 1fr));
+  gap: 12px;
+  margin-bottom: 28px;
+}
+.cluster-card {
+  background: var(--bg-1);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  padding: 14px 16px;
+  cursor: pointer;
+  transition: border-color 0.15s;
+}
+.cluster-card:hover {
+  border-color: var(--accent);
+}
+.cluster-card-top {
+  display: flex;
+  justify-content: space-between;
+  align-items: flex-start;
+  gap: 8px;
+  margin-bottom: 6px;
+}
+.cluster-card-title {
+  font-weight: 700;
+  font-size: 0.92rem;
+  color: var(--text-0);
+  word-break: break-word;
+}
+.cluster-card-desc {
+  font-size: 0.82rem;
+  color: var(--text-1);
+  margin: 4px 0 8px;
+}
+.cluster-card-samples {
+  font-size: 0.78rem;
+  color: var(--text-2);
+  word-break: break-word;
+}
+
+.table-wrap {
+  width: 100%;
+  overflow-x: auto;
+  background: var(--bg-1);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  margin-bottom: 28px;
+}
+table.matrix-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 0.86rem;
+}
+table.matrix-table th,
+table.matrix-table td {
+  padding: 10px 12px;
+  text-align: left;
+  border-bottom: 1px solid var(--border);
+}
+table.matrix-table th {
+  background: var(--bg-2);
+  color: var(--text-1);
+  font-weight: 600;
+  cursor: pointer;
+  user-select: none;
+  white-space: nowrap;
+}
+table.matrix-table th:hover {
+  color: var(--accent);
+}
+table.matrix-table tr.matrix-row {
+  cursor: pointer;
+  transition: background 0.12s;
+}
+table.matrix-table tr.matrix-row:hover {
+  background: rgba(56, 189, 248, 0.08);
+}
+table.matrix-table td.num {
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+}
+.inline-recall-cell {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
+}
+.mini-bar {
+  width: 64px;
+  height: 6px;
+  background: var(--bg-2);
+  border-radius: 999px;
+  overflow: hidden;
+  flex-shrink: 0;
+}
+.mini-bar-fill {
+  height: 100%;
+  background: var(--ok);
+}
+
+.filter-toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px;
+  align-items: center;
+  background: var(--bg-1);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  padding: 14px 16px;
+  margin-bottom: 16px;
+}
+.filter-input, .filter-select, .filter-btn {
+  background: var(--bg-2);
+  color: var(--text-0);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  padding: 8px 12px;
+  font-size: 0.86rem;
+  font-family: inherit;
+}
+.filter-input {
+  flex: 1 1 240px;
+  min-width: 180px;
+}
+.filter-select {
+  flex: 0 1 190px;
+  min-width: 140px;
+}
+.filter-btn {
+  cursor: pointer;
+  font-weight: 600;
+  background: var(--bg-3);
+}
+.filter-btn:hover {
+  border-color: var(--accent);
+}
+.inspector-list {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+details.card-diff-row {
+  background: var(--bg-1);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  overflow: hidden;
+}
+details.card-diff-row[open] {
+  border-color: var(--accent);
+}
+summary.card-diff-summary {
+  padding: 12px 16px;
+  cursor: pointer;
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  align-items: center;
+  gap: 10px;
+  list-style: none;
+}
+summary.card-diff-summary::-webkit-details-marker { display: none; }
+.card-summary-left {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+}
+.card-id-code {
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 0.82rem;
+  color: var(--accent);
+  background: var(--bg-2);
+  padding: 2px 7px;
+  border-radius: 4px;
+}
+.card-name-title {
+  font-weight: 700;
+  font-size: 0.96rem;
+  color: var(--text-0);
+}
+.card-summary-badges {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.card-diff-body {
+  border-top: 1px solid var(--border);
+  padding: 16px;
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(300px, 1fr));
+  gap: 16px;
+  background: rgba(15, 23, 42, 0.65);
+}
+.diff-pane {
+  background: var(--bg-1);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 14px;
+  min-width: 0;
+}
+.diff-pane h4 {
+  margin: 0 0 8px;
+  font-size: 0.86rem;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: var(--accent);
+}
+.card-text-box {
+  background: var(--bg-0);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  padding: 10px 12px;
+  font-size: 0.86rem;
+  white-space: pre-wrap;
+  word-break: break-word;
+  color: var(--text-0);
+  margin-bottom: 12px;
+}
+.kv-list {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  font-size: 0.83rem;
+}
+.kv-list li {
+  margin-bottom: 6px;
+  word-break: break-word;
+}
+.kv-key {
+  color: var(--text-2);
+  font-weight: 600;
+}
+.pipeline-sublist {
+  margin: 4px 0 10px;
+  padding-left: 18px;
+  font-size: 0.81rem;
+  color: var(--text-1);
+}
+.pipeline-sublist li {
+  margin-bottom: 3px;
+  word-break: break-word;
+}
+@media (max-width: 640px) {
+  .container { padding: 14px 12px 48px; }
+  .report-title { font-size: 1.3rem; }
+  .kpi-value { font-size: 1.5rem; }
+  .filter-input, .filter-select { flex: 1 1 100%; }
+  table.matrix-table th, table.matrix-table td { padding: 8px 8px; font-size: 0.78rem; }
+}
+</style>
+</head>
+<body>
+<div class="container">
+<header class="report-header">
+  <div>
+    <h1 class="report-title">YGOCardCompiler — Oracle Compliance &amp; Ratchet Report</h1>
+    <p class="report-subtitle">Target Cohort: <strong>{{ cohort_label }}</strong> &bull; Evaluated <strong>{{ cohort_evaluated_cards }}</strong> cohort cards ({{ total_corpus_cards }} total corpus cards in <code>cards-index.bin</code>)</p>
+  </div>
+  <div class="cohort-pill-bar">
+    <span class="badge badge-ok">ModernPsct: {{ modern_cnt }} ({{ modern_pct }}%)</span>
+    <span class="badge badge-warn">EarlyPsct: {{ early_cnt }} ({{ early_pct }}%)</span>
+    <span class="badge badge-info">LegacyPrePsct: {{ legacy_cnt }} ({{ legacy_pct }}%)</span>
+  </div>
+</header>
+
+<section class="kpi-grid" id="headline-kpis">
+  <div class="kpi-card" data-kpi="feasible-bit-compliance">
+    <div>
+      <div class="kpi-label">1. Overall Feasible Bit Compliance</div>
+      <div class="kpi-value">{{ overall_feasible_pct }}%</div>
+      <div class="kpi-meta">{{ total_tp_bits }} / {{ total_feasible_bits }} feasible bits ({{ overall_feasible_bps }} bps &bull; {{ total_actionable_fn_bits }} Actionable FNs)<br>Raw CDB Bit Recall: {{ raw_cdb_recall_pct }}% ({{ total_uncorroborated_cdb_bits }} uncorroborated noise)</div>
+    </div>
+    <div class="progress-track"><div class="progress-fill" style="width:{{ overall_feasible_width_pct }}%"></div></div>
+  </div>
+  <div class="kpi-card" data-kpi="full-card-compliance">
+    <div>
+      <div class="kpi-label">2. Full-Card Oracle Compliance</div>
+      <div class="kpi-value">{{ full_card_pct }}%</div>
+      <div class="kpi-meta">{{ cohort_cards_zero_actionable_fn }} / {{ cohort_cards_with_cdb_tags }} CDB-tagged cards with 0 Actionable FNs<br>({{ cohort_total_cards_zero_actionable_fn }} / {{ cohort_evaluated_cards }} across all cohort cards)</div>
+    </div>
+    <div class="progress-track"><div class="progress-fill" style="width:{{ full_card_width_pct }}%"></div></div>
+  </div>
+  <div class="kpi-card" data-kpi="cross-pass-sync">
+    <div>
+      <div class="kpi-label">3. Cross-Pass Internal Sync Rate</div>
+      <div class="kpi-value">{{ cross_pass_sync_pct }}%</div>
+      <div class="kpi-meta">{{ cross_pass_zero_gap_cards }} / {{ cross_pass_checked }} cards with 0 cross-pass gaps<br>Clause: {{ cross_pass_clause_to_gist_gaps }} &bull; Cost: {{ cross_pass_cost_to_callout_gaps }} &bull; VisualStep: {{ cross_pass_step_to_gist_gaps }}</div>
+    </div>
+    <div class="progress-track"><div class="progress-fill" style="width:{{ cross_pass_width_pct }}%"></div></div>
+  </div>
+  <div class="kpi-card" data-kpi="structural-conformance">
+    <div>
+      <div class="kpi-label">4. Structural &amp; Prompt Conformance</div>
+      <div class="kpi-value">{{ structural_conformance_pct }}%</div>
+      <div class="kpi-meta">{{ structural_total_passing }} / {{ structural_total_checked }} structural &amp; prompt checks passing<br>ExtraDeck: {{ structural_extra_deck_gaps }} gap &bull; Pend: {{ structural_pendulum_gaps }} &bull; SpSum: {{ structural_spsummon_gaps }} &bull; Prompt: {{ structural_prompt_gaps }}</div>
+    </div>
+    <div class="progress-track"><div class="progress-fill" style="width:{{ structural_width_pct }}%"></div></div>
+  </div>
+  <div class="kpi-card" data-kpi="cohort-distribution">
+    <div>
+      <div class="kpi-label">5. Corpus Cohort Distribution</div>
+      <div class="kpi-value">{{ total_corpus_cards }}</div>
+      <div class="kpi-meta">Modern: {{ modern_cnt }} ({{ modern_pct }}%) &bull; Early: {{ early_cnt }} ({{ early_pct }}%) &bull; Legacy: {{ legacy_cnt }} ({{ legacy_pct }}%)</div>
+    </div>
+    <div class="progress-track">
+      <div class="progress-seg-modern" style="width:{{ modern_width_pct }}%"></div>
+      <div class="progress-seg-early" style="width:{{ early_width_pct }}%"></div>
+      <div class="progress-seg-legacy" style="width:{{ legacy_width_pct }}%"></div>
+    </div>
+  </div>
+</section>
+
+<div class="section-header"><h2 class="section-title">Pass-Attributed Actionable FNs vs. Watermarks</h2></div>
+<div class="pass-bar">
+{% for p in pass_pills %}
+  <button type="button" class="pass-pill-card" data-quick-pass="{{ p.short_code }}">
+    <div class="pass-pill-title">{{ p.label }}</div>
+    <div class="pass-pill-count"><span class="badge {{ p.badge_cls }}">{{ p.count }} Actionable FN(s)</span> <span style="font-size:0.78rem;color:var(--text-2)">/ max WM {{ p.watermark }}</span></div>
+  </button>
+{% endfor %}
+</div>
+
+<div class="section-header"><h2 class="section-title">High-Leverage Pattern Clusters</h2></div>
+<div class="cluster-grid" id="pattern-clusters">
+{% for cl in clusters %}
+  <div class="cluster-card" data-cluster-id="{{ cl.cluster_id }}" data-cluster-pass="{{ cl.pass_attr }}" data-cluster-bit="{{ cl.bit_attr }}" data-cluster-gap="{{ cl.gap_attr }}">
+    <div class="cluster-card-top">
+      <span class="cluster-card-title">{{ cl.title }}</span>
+      <span class="badge {{ cl.badge_cls }}">{{ cl.card_count }} card(s)</span>
+    </div>
+    <div class="cluster-card-desc">{{ cl.pattern_signature }}</div>
+    <div class="cluster-card-samples"><strong>Samples:</strong> {{ cl.samples_joined }}</div>
+  </div>
+{% endfor %}
+</div>
+
+<div class="section-header"><h2 class="section-title">32-Bit &amp; Coarse-Family Oracle Compliance Matrix</h2></div>
+<div class="table-wrap">
+<table class="matrix-table" id="compliance-matrix">
+  <thead>
+    <tr>
+      <th data-sort-col="0" data-sort-type="num">!system</th>
+      <th data-sort-col="1" data-sort-type="text">Category / Coarse Family</th>
+      <th data-sort-col="2" data-sort-type="num" style="text-align:right">TP (min WM)</th>
+      <th data-sort-col="3" data-sort-type="num" style="text-align:right">Actionable FN (max WM)</th>
+      <th data-sort-col="4" data-sort-type="num" style="text-align:right">Uncorrob CDB Noise</th>
+      <th data-sort-col="5" data-sort-type="num" style="text-align:right">Feasible Recall %</th>
+      <th data-sort-col="6" data-sort-type="num" style="text-align:right">Raw CDB Recall %</th>
+      <th data-sort-col="7" data-sort-type="text">Status</th>
+    </tr>
+  </thead>
+  <tbody>
+  {% for row in matrix_rows %}
+    <tr class="matrix-row" data-matrix-bit="{{ row.matrix_bit }}">
+      <td data-val="{{ row.sort_id_val }}"><code>{{ row.code_label }}</code></td>
+      <td data-val="{{ row.name_val }}">
+        {% if row.hex_mask.is_some() %}
+          {{ row.display_label }} <span style="color:var(--text-2);font-size:0.76rem">({{ row.hex_mask.as_deref().unwrap_or("") }})</span>
+        {% else %}
+          <strong>{{ row.display_label }}</strong>
+        {% endif %}
+      </td>
+      <td class="num" data-val="{{ row.tp }}">{{ row.tp }} <span style="color:var(--text-2)">({{ row.min_tp_wm }})</span></td>
+      <td class="num" data-val="{{ row.act_fn }}"><strong>{{ row.act_fn }}</strong> <span style="color:var(--text-2)">({{ row.max_fn_wm }})</span></td>
+      <td class="num" data-val="{{ row.uncorrob }}">{{ row.uncorrob }}</td>
+      <td class="num" data-val="{{ row.feasible_sort_val }}"><div class="inline-recall-cell"><span>{{ row.feasible_pct }}%</span><div class="mini-bar"><div class="mini-bar-fill" style="width:{{ row.feasible_bar_pct }}%"></div></div></div></td>
+      <td class="num" data-val="{{ row.raw_sort_val }}">{{ row.raw_pct }}%</td>
+      <td data-val="{{ row.status_lbl }}"><span class="badge {{ row.status_cls }}">{{ row.status_lbl }}</span></td>
+    </tr>
+  {% endfor %}
+  </tbody>
+</table>
+</div>
+
+<div class="section-header">
+  <h2 class="section-title">Side-by-Side Card Diff Inspector</h2>
+  <span class="badge badge-info" id="inspector-count">Showing cards</span>
+</div>
+<div class="filter-toolbar" id="inspector-toolbar">
+  <input type="search" id="search-input" class="filter-input" placeholder="Search by Card ID, Name, or PSCT Text..." aria-label="Search cards">
+  <select id="filter-pass" class="filter-select" aria-label="Filter by Compiler Pass">
+    <option value="">All Passes (1–4)</option>
+    <option value="1">Pass 1 (splitter.rs)</option>
+    <option value="2">Pass 2 (parser.rs)</option>
+    <option value="3a">Pass 3A (ner.rs/query.rs)</option>
+    <option value="3b">Pass 3B (visualizer.rs)</option>
+    <option value="4">Pass 4 (gist.rs)</option>
+  </select>
+  <select id="filter-bit" class="filter-select" aria-label="Filter by Category Bit">
+    <option value="">All 32 Category Bits</option>
+    {% for (csv_bits, name) in family_bit_options %}
+    <option value="{{ csv_bits }}">Family: {{ name }} ({{ csv_bits }})</option>
+    {% endfor %}
+    {% for (sys_id, label) in bit_options %}
+    <option value="{{ sys_id }}">!system {{ sys_id }} — {{ label }}</option>
+    {% endfor %}
+  </select>
+  <select id="filter-gap" class="filter-select" aria-label="Filter by Gap Type">
+    <option value="">All Gap Types</option>
+    <option value="actionable-fn">Actionable FN</option>
+    <option value="clause">Cross-Pass: Clause -&gt; Gist</option>
+    <option value="cost">Cross-Pass: Cost -&gt; Callout</option>
+    <option value="step">Cross-Pass: VisualStep -&gt; Gist</option>
+    <option value="structural">Structural / Prompt Gap</option>
+    <option value="uncorroborated">Uncorroborated CDB Tag</option>
+  </select>
+  <select id="filter-status" class="filter-select" aria-label="Filter by Compliance Status">
+    <option value="">All Statuses</option>
+    <option value="has-fn">Has Actionable FNs</option>
+    <option value="has-gap">Has Cross-Pass / Structural Gaps</option>
+    <option value="compliant">100% Compliant</option>
+  </select>
+  <button type="button" id="reset-filters-btn" class="filter-btn">Reset Filters</button>
+</div>
+<div class="inspector-list" id="inspector-list">
+{% for card in cards %}
+<details class="card-diff-row" data-open="{{ card.is_open }}" data-card-id="{{ card.card_id }}" data-clusters="{{ card.clusters_csv }}" data-passes="{{ card.passes_csv }}" data-bits="{{ card.bits_csv }}" data-fn-bits="{{ card.fn_bits_csv }}" data-fn-pass-bits="{{ card.fn_pass_bits_csv }}" data-gaps="{{ card.gaps_csv }}" data-status="{{ card.status_code }}" data-search="{{ card.search_blob }}">
+  <summary class="card-diff-summary">
+    <div class="card-summary-left">
+      <span class="card-id-code">{{ card.card_id }}</span>
+      <span class="card-name-title">{{ card.card_name }}</span>
+      <span class="badge badge-info">{{ card.cohort_name }}</span>
+    </div>
+    <div class="card-summary-badges">
+      {% for badge in card.fn_badges %}
+      <span class="badge badge-err">{{ badge }}</span>
+      {% endfor %}
+      {% for badge in card.cp_badges %}
+      <span class="badge badge-purple">{{ badge }}</span>
+      {% endfor %}
+      {% for badge in card.sg_badges %}
+      <span class="badge badge-warn">{{ badge }}</span>
+      {% endfor %}
+      {% if card.is_fully_compliant %}
+      <span class="badge badge-ok">100% Oracle Compliant</span>
+      {% endif %}
+    </div>
+  </summary>
+  <div class="card-diff-body">
+    <div class="diff-pane">
+      <h4>Card Text &amp; CDB Oracle vs. Compiler Masks</h4>
+      <div class="card-text-box">{{ card.desc }}</div>
+      <ul class="kv-list">
+        <li><span class="kv-key">Expected CDB Categories:</span> {{ card.cdb_categories_str }}</li>
+        <li><span class="kv-key">Matched TP Bits:</span> {{ card.tp_bits_str }}</li>
+        <li><span class="kv-key">Actionable FN Bits:</span> {{ card.actionable_fn_bits_str }}</li>
+        <li><span class="kv-key">Uncorroborated CDB Noise:</span> {{ card.uncorroborated_bits_str }}</li>
+        <li><span class="kv-key">Compiler Masks:</span> <code>full_doc</code>={{ card.full_doc_str }} | <code>active_res</code>={{ card.active_res_str }} | <code>gist_cat</code>={{ card.gist_cat_str }}</li>
+        {% if card.has_gap_diagnostics %}
+        <li><span class="kv-key">Cross-Pass / Structural Diagnostics:</span>
+          <ul class="pipeline-sublist">
+            {% for (kind_lbl, src, dst) in card.cross_pass_diagnostics %}
+            <li>[{{ kind_lbl }}] <code>{{ src }}</code> &rarr; missing <code>{{ dst }}</code></li>
+            {% endfor %}
+            {% for (kind_lbl, detail) in card.structural_diagnostics %}
+            <li>[{{ kind_lbl }}] {{ detail }}</li>
+            {% endfor %}
+          </ul>
+        </li>
+        {% endif %}
+      </ul>
+    </div>
+    <div class="diff-pane">
+      <h4>Compiler Multi-Pass Output (Pass 2 / Pass 3B / Pass 4)</h4>
+      <div class="kv-key">Pass 1 &amp; 2 (Blocks &amp; Clauses):</div>
+      <ul class="pipeline-sublist">
+        {% if card.pass2_summary.is_empty() %}
+        <li>None</li>
+        {% else %}
+        {% for line in card.pass2_summary %}
+        <li>{{ line }}</li>
+        {% endfor %}
+        {% endif %}
+      </ul>
+      <div class="kv-key">Pass 3B (VisualSteps):</div>
+      <ul class="pipeline-sublist">
+        {% if card.pass3b_summary.is_empty() %}
+        <li>None</li>
+        {% else %}
+        {% for line in card.pass3b_summary %}
+        <li>{{ line }}</li>
+        {% endfor %}
+        {% endif %}
+      </ul>
+      <div class="kv-key">Pass 4 (CardGist RoleTags &amp; Callouts):</div>
+      <ul class="pipeline-sublist">
+        <li><strong>RoleTags:</strong> {{ card.pass4_roles_str }}</li>
+        <li><strong>Callouts:</strong> {{ card.pass4_callouts_str }}</li>
+      </ul>
+    </div>
+  </div>
+</details>
+{% endfor %}
+</div>
+</div>
+<script>
+(() => {
+  const searchInput = document.getElementById('search-input');
+  const filterPass = document.getElementById('filter-pass');
+  const filterBit = document.getElementById('filter-bit');
+  const filterGap = document.getElementById('filter-gap');
+  const filterStatus = document.getElementById('filter-status');
+  const resetBtn = document.getElementById('reset-filters-btn');
+  const inspectorCount = document.getElementById('inspector-count');
+  const rows = Array.from(document.querySelectorAll('details.card-diff-row'));
+  let activeClusterId = '';
+
+  for (const row of rows) {
+    if (row.dataset.open === 'true') {
+      row.open = true;
+    }
+  }
+
+  function applyFilters() {
+    const q = (searchInput.value || '').trim().toLowerCase();
+    const passVal = filterPass.value;
+    const bitVal = filterBit.value;
+    const wantedBits = bitVal ? bitVal.split(',').filter(Boolean) : [];
+    const gapVal = filterGap.value;
+    const statusVal = filterStatus.value;
+    let visible = 0;
+
+    for (const row of rows) {
+      let ok = true;
+      if (q && !(row.dataset.search || '').includes(q)) ok = false;
+      if (ok && activeClusterId) {
+        const cList = (row.dataset.clusters || '').split(',').filter(Boolean);
+        if (!cList.includes(activeClusterId)) ok = false;
+      }
+      if (ok && passVal && wantedBits.length > 0) {
+        const pbList = (row.dataset.fnPassBits || '').split(',').filter(Boolean);
+        if (!wantedBits.some((b) => pbList.includes(`${passVal}:${b}`))) ok = false;
+      } else {
+        if (ok && passVal) {
+          const pList = (row.dataset.passes || '').split(',').filter(Boolean);
+          if (!pList.includes(passVal)) ok = false;
+        }
+        if (ok && wantedBits.length > 0) {
+          const fnBits = row.dataset.fnBits || '';
+          const bSource = (gapVal === 'uncorroborated' || (!fnBits && row.dataset.gaps === 'uncorroborated'))
+            ? (row.dataset.bits || '')
+            : fnBits;
+          const bList = bSource.split(',').filter(Boolean);
+          if (!wantedBits.some((b) => bList.includes(b))) ok = false;
+        }
+      }
+      if (ok && gapVal) {
+        const gList = (row.dataset.gaps || '').split(',').filter(Boolean);
+        if (!gList.includes(gapVal)) ok = false;
+      }
+      if (ok && statusVal) {
+        if (row.dataset.status !== statusVal) ok = false;
+      }
+      row.style.display = ok ? '' : 'none';
+      if (ok) visible++;
+    }
+    inspectorCount.textContent = `Showing ${visible} of ${rows.length} card(s)`;
+  }
+
+  function clearClusterAndApply() {
+    activeClusterId = '';
+    applyFilters();
+  }
+
+  searchInput.addEventListener('input', clearClusterAndApply);
+  filterPass.addEventListener('change', clearClusterAndApply);
+  filterBit.addEventListener('change', clearClusterAndApply);
+  filterGap.addEventListener('change', clearClusterAndApply);
+  filterStatus.addEventListener('change', clearClusterAndApply);
+  resetBtn.addEventListener('click', () => {
+    activeClusterId = '';
+    searchInput.value = '';
+    filterPass.value = '';
+    filterBit.value = '';
+    filterGap.value = '';
+    filterStatus.value = '';
+    applyFilters();
+  });
+
+  document.querySelectorAll('[data-quick-pass]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      activeClusterId = '';
+      filterPass.value = btn.getAttribute('data-quick-pass') || '';
+      filterBit.value = '';
+      filterGap.value = 'actionable-fn';
+      filterStatus.value = '';
+      applyFilters();
+      document.getElementById('inspector-toolbar').scrollIntoView({ behavior: 'smooth' });
+    });
+  });
+
+  document.querySelectorAll('.cluster-card').forEach((card) => {
+    card.addEventListener('click', () => {
+      activeClusterId = card.getAttribute('data-cluster-id') || '';
+      const p = card.getAttribute('data-cluster-pass') || '';
+      const b = card.getAttribute('data-cluster-bit') || '';
+      const g = card.getAttribute('data-cluster-gap') || '';
+      filterPass.value = b ? p : '';
+      filterBit.value = b;
+      filterGap.value = g || (b ? 'actionable-fn' : '');
+      filterStatus.value = '';
+      applyFilters();
+      document.getElementById('inspector-toolbar').scrollIntoView({ behavior: 'smooth' });
+    });
+  });
+
+  document.querySelectorAll('tr.matrix-row').forEach((tr) => {
+    tr.addEventListener('click', () => {
+      const b = tr.getAttribute('data-matrix-bit') || '';
+      if (b) {
+        activeClusterId = '';
+        filterPass.value = '';
+        filterBit.value = b;
+        filterGap.value = '';
+        filterStatus.value = '';
+        applyFilters();
+        document.getElementById('inspector-toolbar').scrollIntoView({ behavior: 'smooth' });
+      }
+    });
+  });
+
+  const matrixTable = document.getElementById('compliance-matrix');
+  if (matrixTable) {
+    const headers = matrixTable.querySelectorAll('th[data-sort-col]');
+    let currentCol = -1;
+    let asc = true;
+    headers.forEach((th) => {
+      th.addEventListener('click', () => {
+        const col = parseInt(th.getAttribute('data-sort-col'), 10);
+        const type = th.getAttribute('data-sort-type') || 'text';
+        if (currentCol === col) {
+          asc = !asc;
+        } else {
+          currentCol = col;
+          asc = (type === 'text');
+        }
+        const tbody = matrixTable.querySelector('tbody');
+        const trs = Array.from(tbody.querySelectorAll('tr'));
+        trs.sort((a, b) => {
+          const av = a.children[col].getAttribute('data-val') || '';
+          const bv = b.children[col].getAttribute('data-val') || '';
+          let cmp = 0;
+          if (type === 'num') {
+            cmp = parseFloat(av) - parseFloat(bv);
+          } else {
+            cmp = av.localeCompare(bv);
+          }
+          return asc ? cmp : -cmp;
+        });
+        trs.forEach((r) => { tbody.appendChild(r); });
+      });
+    });
+  }
+
+  applyFilters();
+})();
+</script>
+</body>
+</html>

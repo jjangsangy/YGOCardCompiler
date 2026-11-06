@@ -1,0 +1,31 @@
+# High-Leverage Pattern Clusters (Cohort: `{{ cohort_label }}`)
+{% if show_fn_section %}
+## 1. Actionable FN Pattern Clusters ({{ fn_clusters.len() }} cluster(s), {{ total_actionable_fn_bits }} total Actionable FN(s))
+{% for cl in fn_clusters -%}
+{{ loop.index }}. **{{ cl.title }}** — **{{ cl.card_count }} card(s)**
+   - Pattern: {{ cl.pattern_signature }}
+   - Target Module: `{{ cl.target_file_hint }}`
+   - Sample Cards: {{ cl.samples_joined }}
+   - Drill-down: `{{ cl.cli_command_hint }}`
+{% endfor -%}
+{% endif -%}
+{% if show_gap_sections %}
+## 2. Cross-Pass Internal Sync Gap Clusters ({{ cross_pass_clusters.len() }} cluster(s))
+{% for cl in cross_pass_clusters -%}
+{{ loop.index }}. **{{ cl.title }}** — **{{ cl.card_count }} card(s)**
+   - Pattern: {{ cl.pattern_signature }}
+   - Target Module: `{{ cl.target_file_hint }}`
+   - Sample Cards: {{ cl.samples_joined }}
+   - Drill-down: `{{ cl.cli_command_hint }}`
+{% endfor -%}
+{% if !structural_clusters.is_empty() %}
+## 3. Structural & CDB Prompt Gap Clusters ({{ structural_clusters.len() }} cluster(s))
+{% for cl in structural_clusters -%}
+{{ loop.index }}. **{{ cl.title }}** — **{{ cl.card_count }} card(s)**
+   - Detail: {{ cl.pattern_signature }}
+   - Target Module: `{{ cl.target_file_hint }}`
+   - Sample Cards: {{ cl.samples_joined }}
+   - Drill-down: `{{ cl.cli_command_hint }}`
+{% endfor -%}
+{% endif -%}
+{% endif -%}

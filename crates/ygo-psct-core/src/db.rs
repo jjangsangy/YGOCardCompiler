@@ -9,12 +9,22 @@ use crate::query::{
     CardQuery, CardSearchFilter, CardSortField, SortDirection, SortableCard,
 };
 use crate::splitter::split_card_text;
-use crate::types::{
-    ArtPointer, Attribute, Block, CardData, CardDocument, CardType, EntitySpan, LinkMarkers, Race,
+pub use crate::types::{
+    ArtPointer, Attribute, Block, CardData, CardDocument, CardType, EngineCategory, EntitySpan,
+    LinkMarkers, PsctCohort, Race,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::sync::OnceLock;
+
+/// Resolves the workspace root directory from `crates/ygo-psct-core`.
+pub fn workspace_root() -> std::path::PathBuf {
+    std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .and_then(|p| p.parent())
+        .expect("workspace root")
+        .to_path_buf()
+}
 
 /// Magic 4-byte header for `/data/popularity.bin` sidecar files.
 pub const POPULARITY_SIDECAR_MAGIC: &[u8; 4] = b"YPOP";
@@ -107,6 +117,7 @@ impl BanlistStatus {
 /// - bits `0..2`: `tcg_ban` (`BanlistStatus`)
 /// - bits `2..4`: `ocg_ban` (`BanlistStatus`)
 /// - bit `4`: `is_staple`
+/// - bits `5..7`: `psct_cohort` (`PsctCohort`)
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct CardMetaFlags(pub u8);
 
@@ -118,6 +129,11 @@ impl CardMetaFlags {
             bits |= 1 << 4;
         }
         Self(bits)
+    }
+
+    #[inline]
+    pub const fn with_psct_cohort(self, cohort: PsctCohort) -> Self {
+        Self((self.0 & !(0b11 << 5)) | (((cohort as u8) & 0b11) << 5))
     }
 
     #[inline]
@@ -133,6 +149,11 @@ impl CardMetaFlags {
     #[inline]
     pub const fn is_staple(self) -> bool {
         (self.0 & (1 << 4)) != 0
+    }
+
+    #[inline]
+    pub const fn psct_cohort(self) -> PsctCohort {
+        PsctCohort::from_bits((self.0 >> 5) & 0b11)
     }
 }
 
@@ -731,7 +752,7 @@ impl CardIndex {
             };
             annotate_document(&mut doc, Some(self));
 
-            for block in doc.pendulum_blocks.iter().chain(doc.monster_blocks.iter()) {
+            for block in doc.all_blocks() {
                 let is_restriction = matches!(block, Block::RestrictionBlock { .. });
                 let mut block_entities = Vec::new();
                 block.collect_entities(&mut block_entities);
@@ -893,6 +914,12 @@ impl CardIndex {
             }
         }
         self.propagate_alias_meta_flags();
+        for idx in 0..self.cards.len() {
+            let cohort = self.cards[idx].psct_cohort();
+            self.meta_flags[idx] = CardMetaFlags(self.meta_flags[idx])
+                .with_psct_cohort(cohort)
+                .0;
+        }
     }
 
     fn propagate_alias_meta_flags(&mut self) {
@@ -981,6 +1008,12 @@ impl CardIndex {
                     }
                 }
             }
+            if ((self.meta_flags[idx] >> 5) & 0b11) == 0 {
+                let cohort = self.cards[idx].psct_cohort();
+                self.meta_flags[idx] = CardMetaFlags(self.meta_flags[idx])
+                    .with_psct_cohort(cohort)
+                    .0;
+            }
         }
         self.recompute_all_popularity_scores();
     }
@@ -994,13 +1027,22 @@ impl CardIndex {
         Ok(count)
     }
 
-    /// Returns the bit-packed `CardMetaFlags` (TCG/OCG banlist status + staple flag) for `card_id` in $O(1)$.
+    /// Returns the bit-packed `CardMetaFlags` (TCG/OCG banlist status + staple flag + PSCT cohort) for `card_id` in $O(1)$.
     #[inline]
     pub fn card_meta_flags(&self, card_id: u32) -> CardMetaFlags {
         self.by_id
             .get(&card_id)
             .and_then(|&idx| self.meta_flags.get(idx).copied())
             .map(CardMetaFlags)
+            .unwrap_or_default()
+    }
+
+    /// Returns the `PsctCohort` (`ModernPsct`, `EarlyPsct`, `LegacyPrePsct`) for `card_id` in $O(1)$.
+    #[inline]
+    pub fn card_psct_cohort(&self, card_id: u32) -> PsctCohort {
+        self.by_id
+            .get(&card_id)
+            .map(|&idx| self.cards[idx].psct_cohort())
             .unwrap_or_default()
     }
 
@@ -1628,19 +1670,27 @@ impl CardIndex {
         crate::archetype::parse_strings_conf_counters(conf_text)
     }
 
+    /// Resolves the workspace root directory from `crates/ygo-psct-core`.
+    pub fn workspace_root() -> std::path::PathBuf {
+        workspace_root()
+    }
+
     /// Loads and caches the full 14,139-card `web/public/data/cards-index.bin` snapshot once per process.
     #[cfg(not(target_arch = "wasm32"))]
     pub fn try_cached_full_corpus_index() -> Option<&'static Self> {
         static FULL_CORPUS_INDEX: OnceLock<Option<CardIndex>> = OnceLock::new();
         FULL_CORPUS_INDEX
             .get_or_init(|| {
-                let manifest_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
-                let root = manifest_dir.parent().and_then(|p| p.parent())?;
-                let bin_path = root.join("web/public/data/cards-index.bin");
+                let bin_path = workspace_root().join("web/public/data/cards-index.bin");
                 let bytes = std::fs::read(&bin_path).ok()?;
                 Self::from_bincode_bytes(&bytes).ok()
             })
             .as_ref()
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    pub fn try_cached_full_corpus_index() -> Option<&'static Self> {
+        None
     }
 
     /// Returns a cached reference to the full 14,139-card corpus index if `web/public/data/cards-index.bin`

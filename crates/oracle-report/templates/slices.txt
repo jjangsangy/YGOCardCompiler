@@ -1,0 +1,25 @@
+## Surgical Card Work-Slices (Showing `{{ shown }}` of `{{ total_matching }}` matching card(s), `--limit {{ limit }}`)
+
+{% for card in cards -%}
+### {{ loop.index }}. `{{ card.card_id }}` — {{ card.card_name }} (`{{ card.cohort_label }}` | `{{ card.card_type_label }}`)
+{% if !card.actionable_fn_line.is_empty() -%}
+- **Actionable FN(s)**: {{ card.actionable_fn_line }}
+{% endif -%}
+{% if !card.cross_pass_line.is_empty() -%}
+- **Cross-Pass Gap(s)**: {{ card.cross_pass_line }}
+{% endif -%}
+{% if !card.structural_line.is_empty() -%}
+- **Structural Gap(s)**: {{ card.structural_line }}
+{% endif -%}
+{% if !card.uncorroborated_line.is_empty() -%}
+- **Uncorroborated CDB Tag(s)**: {{ card.uncorroborated_line }}
+{% endif -%}
+- **CDB Expected Bits**: {{ card.cdb_expected_bits }}
+- **Compiler Masks**: `full_doc`=[{{ card.full_doc_bits }}] | `active_res`=[{{ card.active_res_bits }}] | `gist_cat`=[{{ card.gist_cat_bits }}]
+- **Pass 2 (Clauses)**: {{ card.pass2_joined }}
+- **Pass 3B (VisualSteps)**: {{ card.pass3b_joined }}
+- **Pass 4 (CardGist)**: Roles=[{{ card.pass4_roles_joined }}] | Callouts=[{{ card.pass4_callouts_joined }}]
+- **Card Text**:
+  > {{ card.quoted_desc }}
+
+{% endfor -%}

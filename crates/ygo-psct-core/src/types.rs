@@ -1,4 +1,4 @@
-use crate::query::CardQuery;
+use crate::query::{contains_ignore_ascii_case, CardQuery};
 use crate::visualizer::{DuelZone, VisualStep};
 use bitflags::bitflags;
 use serde::{Deserialize, Serialize};
@@ -238,6 +238,205 @@ bitflags! {
     }
 }
 
+bitflags! {
+    /// Standard YGOPro / BabelCDB `datas.category` bitflags (`!system 1100..1131`)
+    /// plus Coarse Semantic Family masks for noise-tolerant oracle evaluation.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+    pub struct EngineCategory: u32 {
+        /// Bit 0 (`!system 1100`): Destroy Monster
+        const DESTROY_MONSTER     = 1 << 0;
+        /// Bit 1 (`!system 1101`): Destroy S/T
+        const DESTROY_ST          = 1 << 1;
+        /// Bit 2 (`!system 1102`): Destroy Deck (Mill / Foolish / Excavate to GY)
+        const DESTROY_DECK        = 1 << 2;
+        /// Bit 3 (`!system 1103`): Destroy Hand (Discard / Hand rip)
+        const DESTROY_HAND        = 1 << 3;
+        /// Bit 4 (`!system 1104`): Send to GY
+        const SEND_TO_GY          = 1 << 4;
+        /// Bit 5 (`!system 1105`): Send to Hand (Bounce / Recover / Add)
+        const SEND_TO_HAND        = 1 << 5;
+        /// Bit 6 (`!system 1106`): Send to Deck (Return / Shuffle / Place on Deck)
+        const SEND_TO_DECK        = 1 << 6;
+        /// Bit 7 (`!system 1107`): Banish
+        const BANISH              = 1 << 7;
+        /// Bit 8 (`!system 1108`): Draw
+        const DRAW                = 1 << 8;
+        /// Bit 9 (`!system 1109`): Search (Add from Deck to Hand)
+        const SEARCH              = 1 << 9;
+        /// Bit 10 (`!system 1110`): Change ATK/DEF
+        const CHANGE_ATK_DEF      = 1 << 10;
+        /// Bit 11 (`!system 1111`): Change Level/Rank
+        const CHANGE_LEVEL_RANK   = 1 << 11;
+        /// Bit 12 (`!system 1112`): Position (Flip / Battle Position)
+        const POSITION            = 1 << 12;
+        /// Bit 13 (`!system 1113`): Piercing
+        const PIERCING            = 1 << 13;
+        /// Bit 14 (`!system 1114`): Direct Attack
+        const DIRECT_ATTACK       = 1 << 14;
+        /// Bit 15 (`!system 1115`): Multi Attack
+        const MULTI_ATTACK        = 1 << 15;
+        /// Bit 16 (`!system 1116`): Negate Activation
+        const NEGATE_ACTIVATION   = 1 << 16;
+        /// Bit 17 (`!system 1117`): Negate Effect
+        const NEGATE_EFFECT       = 1 << 17;
+        /// Bit 18 (`!system 1118`): Damage LP (Burn)
+        const DAMAGE_LP           = 1 << 18;
+        /// Bit 19 (`!system 1119`): Recover LP
+        const RECOVER_LP          = 1 << 19;
+        /// Bit 20 (`!system 1120`): Special Summon
+        const SPECIAL_SUMMON      = 1 << 20;
+        /// Bit 21 (`!system 1121`): Non-effect-related (Normal Monster support)
+        const NON_EFFECT_RELATED  = 1 << 21;
+        /// Bit 22 (`!system 1122`): Token-related
+        const TOKEN_RELATED       = 1 << 22;
+        /// Bit 23 (`!system 1123`): Fusion-related
+        const FUSION_RELATED      = 1 << 23;
+        /// Bit 24 (`!system 1124`): Ritual-related
+        const RITUAL_RELATED      = 1 << 24;
+        /// Bit 25 (`!system 1125`): Synchro-related
+        const SYNCHRO_RELATED     = 1 << 25;
+        /// Bit 26 (`!system 1126`): Xyz-related
+        const XYZ_RELATED         = 1 << 26;
+        /// Bit 27 (`!system 1127`): Link-related
+        const LINK_RELATED        = 1 << 27;
+        /// Bit 28 (`!system 1128`): Counter-related
+        const COUNTER_RELATED     = 1 << 28;
+        /// Bit 29 (`!system 1129`): Gamble (Coin Toss / Dice Roll)
+        const GAMBLE              = 1 << 29;
+        /// Bit 30 (`!system 1130`): Control
+        const CONTROL             = 1 << 30;
+        /// Bit 31 (`!system 1131`): Move Zones
+        const MOVE_ZONES          = 1 << 31;
+
+        /// Coarse Semantic Family: Any card destruction (`DESTROY_MONSTER | DESTROY_ST`).
+        const ANY_DESTROY         = (1 << 0) | (1 << 1);
+        /// Coarse Semantic Family: Any send/mill/discard to GY (`DESTROY_DECK | DESTROY_HAND | SEND_TO_GY`).
+        const ANY_TO_GY           = (1 << 2) | (1 << 3) | (1 << 4);
+        /// Coarse Semantic Family: Any add/bounce/search to Hand (`SEND_TO_HAND | SEARCH`).
+        const ANY_TO_HAND         = (1 << 5) | (1 << 9);
+        /// Coarse Semantic Family: Any negation (`NEGATE_ACTIVATION | NEGATE_EFFECT`).
+        const ANY_NEGATE          = (1 << 16) | (1 << 17);
+    }
+}
+
+impl EngineCategory {
+    /// All 32 fine-grained `!system 1100..1131` engine category bits in bit-index order (`0..32`).
+    pub const ALL_BITS: &[(Self, u16, &'static str)] = &[
+        (Self::DESTROY_MONSTER, 1100, "Destroy Monster"),
+        (Self::DESTROY_ST, 1101, "Destroy S/T"),
+        (Self::DESTROY_DECK, 1102, "Destroy Deck"),
+        (Self::DESTROY_HAND, 1103, "Destroy Hand"),
+        (Self::SEND_TO_GY, 1104, "Send to GY"),
+        (Self::SEND_TO_HAND, 1105, "Send to Hand"),
+        (Self::SEND_TO_DECK, 1106, "Send to Deck"),
+        (Self::BANISH, 1107, "Banish"),
+        (Self::DRAW, 1108, "Draw"),
+        (Self::SEARCH, 1109, "Search"),
+        (Self::CHANGE_ATK_DEF, 1110, "Change ATK/DEF"),
+        (Self::CHANGE_LEVEL_RANK, 1111, "Change Level/Rank"),
+        (Self::POSITION, 1112, "Position"),
+        (Self::PIERCING, 1113, "Piercing"),
+        (Self::DIRECT_ATTACK, 1114, "Direct Attack"),
+        (Self::MULTI_ATTACK, 1115, "Multi Attack"),
+        (Self::NEGATE_ACTIVATION, 1116, "Negate Activation"),
+        (Self::NEGATE_EFFECT, 1117, "Negate Effect"),
+        (Self::DAMAGE_LP, 1118, "Damage LP"),
+        (Self::RECOVER_LP, 1119, "Recover LP"),
+        (Self::SPECIAL_SUMMON, 1120, "Special Summon"),
+        (Self::NON_EFFECT_RELATED, 1121, "Non-effect-related"),
+        (Self::TOKEN_RELATED, 1122, "Token-related"),
+        (Self::FUSION_RELATED, 1123, "Fusion-related"),
+        (Self::RITUAL_RELATED, 1124, "Ritual-related"),
+        (Self::SYNCHRO_RELATED, 1125, "Synchro-related"),
+        (Self::XYZ_RELATED, 1126, "Xyz-related"),
+        (Self::LINK_RELATED, 1127, "Link-related"),
+        (Self::COUNTER_RELATED, 1128, "Counter-related"),
+        (Self::GAMBLE, 1129, "Gamble"),
+        (Self::CONTROL, 1130, "Control"),
+        (Self::MOVE_ZONES, 1131, "Move Zones"),
+    ];
+
+    /// Coarse semantic families that absorb CDB human-tag boundary ambiguities.
+    pub const COARSE_FAMILIES: &[(Self, &'static str)] = &[
+        (Self::ANY_DESTROY, "ANY_DESTROY"),
+        (Self::ANY_TO_GY, "ANY_TO_GY"),
+        (Self::ANY_TO_HAND, "ANY_TO_HAND"),
+        (Self::ANY_NEGATE, "ANY_NEGATE"),
+    ];
+
+    #[inline]
+    pub const fn display_name(self) -> &'static str {
+        let mut i = 0;
+        while i < Self::ALL_BITS.len() {
+            if Self::ALL_BITS[i].0.bits() == self.bits() {
+                return Self::ALL_BITS[i].2;
+            }
+            i += 1;
+        }
+        let mut j = 0;
+        while j < Self::COARSE_FAMILIES.len() {
+            if Self::COARSE_FAMILIES[j].0.bits() == self.bits() {
+                return Self::COARSE_FAMILIES[j].1;
+            }
+            j += 1;
+        }
+        ""
+    }
+
+    /// Returns the EDOPro `!system 1100..1131` identifier for a single fine-grained bit, or `None` for empty/multi-bit masks.
+    #[inline]
+    pub const fn system_id(self) -> Option<u16> {
+        let mut i = 0;
+        while i < Self::ALL_BITS.len() {
+            if Self::ALL_BITS[i].0.bits() == self.bits() {
+                return Some(Self::ALL_BITS[i].1);
+            }
+            i += 1;
+        }
+        None
+    }
+
+    /// Looks up a single fine-grained `EngineCategory` bit by its EDOPro `!system 1100..1131` ID.
+    #[inline]
+    pub const fn from_system_id(sys_id: u16) -> Option<Self> {
+        let mut i = 0;
+        while i < Self::ALL_BITS.len() {
+            if Self::ALL_BITS[i].1 == sys_id {
+                return Some(Self::ALL_BITS[i].0);
+            }
+            i += 1;
+        }
+        None
+    }
+
+    /// Returns the Rust constant identifier for this category or coarse family (e.g. `"SEND_TO_DECK"`, `"ANY_NEGATE"`).
+    #[inline]
+    pub const fn const_ident(self) -> &'static str {
+        let flags = <Self as bitflags::Flags>::FLAGS;
+        let mut i = 0;
+        while i < flags.len() {
+            if flags[i].value().bits() == self.bits() {
+                return flags[i].name();
+            }
+            i += 1;
+        }
+        ""
+    }
+
+    /// Formats a bitmask of fine-grained `EngineCategory` bits as `"Name(sys_id), ..."` (or `"None"` if empty).
+    pub fn format_bits(self) -> String {
+        if self.is_empty() {
+            return "None".to_string();
+        }
+        Self::ALL_BITS
+            .iter()
+            .filter(|&&(b, _, _)| self.contains(b))
+            .map(|&(_, sys_id, name)| format!("{name}({sys_id})"))
+            .collect::<Vec<_>>()
+            .join(", ")
+    }
+}
+
 /// Byte pointer into `/data/art-{chunk_id}.pack` for HTTP `Range` streaming.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ArtPointer {
@@ -416,6 +615,209 @@ pub const fn classify_release_era(days: u16) -> Option<ReleaseEra> {
     })
 }
 
+/// Official TCG debut date of Problem-Solving Card Text (`2011-07-08`, Starter Deck: Dawn of the Xyz)
+/// represented as days since `1999-01-01` (`4571`).
+pub const PSCT_DEBUT_DATE_DAYS: u16 =
+    (days_from_civil(2011, 7, 8) - days_from_civil(1999, 1, 1)) as u16;
+
+/// Official TCG debut date of Series 10 PSCT (`2017-07-21`, Starter Deck: Link Strike)
+/// represented as days since `1999-01-01` (`6777`).
+pub const SERIES10_DEBUT_DATE_DAYS: u16 =
+    (days_from_civil(2017, 7, 21) - days_from_civil(1999, 1, 1)) as u16;
+
+/// Problem-Solving Card Text (PSCT) standardization cohort of a card's English text.
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default, Serialize, Deserialize,
+)]
+#[repr(u8)]
+pub enum PsctCohort {
+    /// Series 10+ PSCT (`"GY"`, `"LP"`, `"(Quick Effect)"`) or Normal Monsters with zero pre-PSCT markers.
+    #[default]
+    ModernPsct = 0,
+    /// Post-2011 PSCT (`:` / `;`, `"Target "`, `"banish"`) that still spells out pre-Series-10
+    /// terms (`"Graveyard"`, `"Life Points"`, `"either player's turn"`).
+    EarlyPsct = 1,
+    /// Un-errata'd pre-July-2011 card text lacking PSCT `:` / `;` activated-effect structure or
+    /// using retired pre-PSCT vocabulary (`"remove from play"`, `"as a result of battle"`,
+    /// `"side of the field"`, `"Select "` as targeting verb).
+    LegacyPrePsct = 2,
+}
+
+impl PsctCohort {
+    #[inline]
+    pub const fn from_bits(bits: u8) -> Self {
+        match bits & 0b11 {
+            1 => Self::EarlyPsct,
+            2 => Self::LegacyPrePsct,
+            _ => Self::ModernPsct,
+        }
+    }
+
+    #[inline]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::ModernPsct => "Modern PSCT",
+            Self::EarlyPsct => "Early PSCT",
+            Self::LegacyPrePsct => "Pre-PSCT",
+        }
+    }
+
+    #[inline]
+    pub const fn css_slug(self) -> &'static str {
+        match self {
+            Self::ModernPsct => "modern-psct",
+            Self::EarlyPsct => "early-psct",
+            Self::LegacyPrePsct => "legacy-pre-psct",
+        }
+    }
+
+    #[inline]
+    pub const fn is_legacy_pre_psct(self) -> bool {
+        matches!(self, Self::LegacyPrePsct)
+    }
+
+    #[inline]
+    pub const fn is_psct(self) -> bool {
+        !matches!(self, Self::LegacyPrePsct)
+    }
+}
+
+/// Deterministically classifies a card's `PsctCohort` by combining:
+/// 1. Engine activated-effect punctuation invariant (`has_cdb_activated_prompt` or `CardType::FLIP`
+///    with neither `:` nor `;` on pre-2011 / pre-Series-10 text),
+/// 2. Banned pre-PSCT vocabulary fingerprints (`"remove from play"`, `"removed from play"`,
+///    `"as a result of battle"`, `"side of the field"`, `"Select "` targeting verb), and
+/// 3. Print-history / release-date cutoffs (`< 2011-07-08` `PSCT_DEBUT_DATE_DAYS`).
+pub fn classify_psct_cohort(
+    card_type: CardType,
+    desc: &str,
+    first_release_days: u16,
+    latest_print_days: u16,
+    has_cdb_activated_prompt: bool,
+) -> PsctCohort {
+    // Pure Normal Monsters (non-Pendulum, non-Effect) carry lore/flavor text rather than effect syntax.
+    if card_type.contains(CardType::NORMAL)
+        && !card_type.contains(CardType::PENDULUM)
+        && !card_type.contains(CardType::EFFECT)
+    {
+        return PsctCohort::ModernPsct;
+    }
+
+    // Signal 2a: Banned pre-2011 LegacyPrePsct vocabulary markers (apply even if reprinted in a nostalgia set).
+    if contains_ignore_ascii_case(desc, "remove from play")
+        || contains_ignore_ascii_case(desc, "removed from play")
+        || contains_ignore_ascii_case(desc, "remove it from play")
+        || contains_ignore_ascii_case(desc, "remove them from play")
+        || contains_ignore_ascii_case(desc, "remove from the game")
+        || contains_ignore_ascii_case(desc, "removed from the game")
+        || contains_ignore_ascii_case(desc, "as a result of battle")
+        || contains_ignore_ascii_case(desc, "magic card")
+        || desc.contains("Select ")
+    {
+        return PsctCohort::LegacyPrePsct;
+    }
+
+    let has_punct = desc.contains(':') || desc.contains(';');
+    let after_flip = desc.strip_prefix("FLIP:");
+    let body_after_flip = after_flip.unwrap_or(desc);
+    let has_body_punct = body_after_flip.contains(':') || body_after_flip.contains(';');
+    let has_series10_vocab = desc.contains("GY") || desc.contains("(Quick Effect)");
+    let has_banish = contains_ignore_ascii_case(desc, "banish");
+    let has_graveyard = contains_ignore_ascii_case(desc, "graveyard");
+    let has_life_points = contains_ignore_ascii_case(desc, "life points");
+    let has_side_of_field = contains_ignore_ascii_case(desc, "side of the field");
+
+    let is_post2011_first = first_release_days >= PSCT_DEBUT_DATE_DAYS;
+    let is_pre2011_first = first_release_days > 0 && first_release_days < PSCT_DEBUT_DATE_DAYS;
+    let is_pre2011_latest = latest_print_days > 0 && latest_print_days < PSCT_DEBUT_DATE_DAYS;
+    let is_pre2011 = !is_post2011_first && (is_pre2011_latest || is_pre2011_first);
+
+    let has_modern_psct_markers = has_series10_vocab
+        || has_banish
+        || contains_ignore_ascii_case(desc, "cannot be normal summoned/set")
+        || contains_ignore_ascii_case(desc, "must be special summoned")
+        || contains_ignore_ascii_case(desc, "must first be special summoned")
+        || contains_ignore_ascii_case(desc, "(from your hand)")
+        || contains_ignore_ascii_case(desc, "(from your extra deck)")
+        || desc.contains("[ Pendulum Effect ]")
+        || contains_ignore_ascii_case(desc, "you can only use")
+        || contains_ignore_ascii_case(desc, "you can only activate")
+        || contains_ignore_ascii_case(desc, "target ")
+        || contains_ignore_ascii_case(desc, "tribute summon")
+        || contains_ignore_ascii_case(desc, "in addition to your normal summon/set")
+        || contains_ignore_ascii_case(desc, "would be destroyed")
+        || contains_ignore_ascii_case(desc, "spell/trap")
+        || contains_ignore_ascii_case(desc, "piercing battle damage");
+
+    let has_psct_structure = has_body_punct || is_post2011_first || has_modern_psct_markers;
+
+    if has_side_of_field && !has_psct_structure {
+        return PsctCohort::LegacyPrePsct;
+    }
+
+    if !has_psct_structure
+        && !contains_ignore_ascii_case(desc, "target")
+        && (contains_ignore_ascii_case(desc, "can select ")
+            || contains_ignore_ascii_case(desc, "select 1 ")
+            || contains_ignore_ascii_case(desc, "select up to ")
+            || contains_ignore_ascii_case(desc, "select and "))
+    {
+        return PsctCohort::LegacyPrePsct;
+    }
+
+    // Pre-PSCT Flip monsters (`"FLIP: ..."` where the body after `"FLIP:"` has no PSCT structure or post-2011 markers).
+    if let Some(flip_body) = after_flip {
+        let has_flip_psct = has_psct_structure
+            || contains_ignore_ascii_case(flip_body, "then")
+            || contains_ignore_ascii_case(flip_body, "from your deck");
+        if !has_flip_psct
+            && (is_pre2011 || has_graveyard || has_life_points || has_side_of_field || !has_banish)
+        {
+            return PsctCohort::LegacyPrePsct;
+        }
+    }
+
+    // Signal 1: Engine Activated-Effect Punctuation Invariant
+    if !has_punct
+        && !has_psct_structure
+        && (has_cdb_activated_prompt || card_type.contains(CardType::FLIP))
+        && (is_pre2011
+            || has_graveyard
+            || has_life_points
+            || has_side_of_field
+            || (card_type.is_monster() && !has_banish))
+    {
+        return PsctCohort::LegacyPrePsct;
+    }
+
+    // Signal 3: Pre-2011 print-history / first-release cutoff without PSCT punctuation or Series 8+ vocabulary
+    if is_pre2011 && !has_punct && !has_psct_structure {
+        return PsctCohort::LegacyPrePsct;
+    }
+
+    // Pre-PSCT activated phrasing with archaic Graveyard / Life Points / side of the field and zero ':' / ';'
+    if !has_punct
+        && !has_psct_structure
+        && (has_graveyard || has_life_points || has_side_of_field)
+        && (contains_ignore_ascii_case(desc, "when ")
+            || contains_ignore_ascii_case(desc, "you can ")
+            || contains_ignore_ascii_case(desc, "once per turn"))
+    {
+        return PsctCohort::LegacyPrePsct;
+    }
+
+    // Signal 2b: Pre-2017 EarlyPsct markers (post-2011 PSCT structure that still spells out Graveyard, Life Points, or side of the field)
+    if has_graveyard
+        || has_life_points
+        || has_side_of_field
+        || contains_ignore_ascii_case(desc, "either player's turn")
+    {
+        return PsctCohort::EarlyPsct;
+    }
+
+    PsctCohort::ModernPsct
+}
+
 impl CardData {
     /// Returns the canonical passcode, resolving unconditional `alias` ("always treated as").
     pub fn canonical_id(&self) -> u32 {
@@ -461,6 +863,55 @@ impl CardData {
     pub const fn has_setcode(&self, target: u16) -> bool {
         crate::archetype::packed_setcode_matches(self.setcode, target)
     }
+
+    /// Returns `true` if `sync-assets` recorded a non-empty CDB activated-effect prompt (`texts.str1..str16`)
+    /// in bit `11` of `self.level`.
+    #[inline]
+    pub const fn has_cdb_activated_prompt(&self) -> bool {
+        (self.level & (1 << 11)) != 0
+    }
+
+    /// Sets or clears the CDB activated-effect prompt flag in bit `11` of `self.level`.
+    #[inline]
+    pub fn set_has_cdb_activated_prompt(&mut self, has_prompt: bool) {
+        if has_prompt {
+            self.level |= 1 << 11;
+        } else {
+            self.level &= !(1 << 11);
+        }
+    }
+
+    /// Returns `true` if `sync-assets` persisted an explicit `PsctCohort` in bits `8..10` of `self.level`.
+    #[inline]
+    pub const fn has_persisted_psct_cohort(&self) -> bool {
+        ((self.level >> 8) & 0b11) != 0
+    }
+
+    /// Persists `PsctCohort` into bits `8..10` of `self.level` (`1` = `ModernPsct`, `2` = `EarlyPsct`, `3` = `LegacyPrePsct`).
+    #[inline]
+    pub fn set_psct_cohort(&mut self, cohort: PsctCohort) {
+        let encoded = ((cohort as u32) + 1) & 0b11;
+        self.level = (self.level & !(0b11 << 8)) | (encoded << 8);
+    }
+
+    /// Returns the card's `PsctCohort` (reading the persisted cohort from `cards-index.bin` when present,
+    /// or deterministically classifying on the fly).
+    #[inline]
+    pub fn psct_cohort(&self) -> PsctCohort {
+        let encoded = ((self.level >> 8) & 0b11) as u8;
+        match encoded {
+            1 => PsctCohort::ModernPsct,
+            2 => PsctCohort::EarlyPsct,
+            3 => PsctCohort::LegacyPrePsct,
+            _ => classify_psct_cohort(
+                self.card_type,
+                &self.desc,
+                self.effective_release_date().unwrap_or(0),
+                0,
+                self.has_cdb_activated_prompt(),
+            ),
+        }
+    }
 }
 
 /// Top-level compiled AST for a Yu-Gi-Oh! card's text.
@@ -473,13 +924,24 @@ pub struct CardDocument {
 }
 
 impl CardDocument {
+    /// Iterates over all pendulum and monster `Block`s in document order.
+    #[inline]
+    pub fn all_blocks(&self) -> impl Iterator<Item = &Block> {
+        self.pendulum_blocks
+            .iter()
+            .chain(self.monster_blocks.iter())
+    }
+
+    /// Iterates over all `ParsedSentence`s across all `NumberedEffect` blocks in the document.
+    #[inline]
+    pub fn all_sentences(&self) -> impl Iterator<Item = &ParsedSentence> {
+        self.all_blocks().flat_map(Block::all_sentences)
+    }
+
     /// Collects all leaf spans in strictly ordered sequence across the entire document.
     pub fn leaf_spans(&self) -> Vec<Span> {
         let mut out = Vec::new();
-        for block in &self.pendulum_blocks {
-            block.collect_leaf_spans(&mut out);
-        }
-        for block in &self.monster_blocks {
+        for block in self.all_blocks() {
             block.collect_leaf_spans(&mut out);
         }
         out
@@ -497,11 +959,7 @@ impl CardDocument {
     /// Collects all resolved `EntitySpan` instances across the document.
     pub fn all_entities(&self) -> Vec<&AnnotatedSpan> {
         let mut out = Vec::new();
-        for block in self
-            .pendulum_blocks
-            .iter()
-            .chain(self.monster_blocks.iter())
-        {
+        for block in self.all_blocks() {
             block.collect_entities(&mut out);
         }
         out
@@ -510,11 +968,7 @@ impl CardDocument {
     /// Collects all `VisualStep` transitions across the document.
     pub fn all_visual_steps(&self) -> Vec<&VisualStep> {
         let mut out = Vec::new();
-        for block in self
-            .pendulum_blocks
-            .iter()
-            .chain(self.monster_blocks.iter())
-        {
+        for block in self.all_blocks() {
             block.collect_visual_steps(&mut out);
         }
         out
@@ -646,6 +1100,26 @@ impl Block {
         }
     }
 
+    /// Iterates over all `ParsedSentence`s in this block (main sentences, modal bullet sentences, and trailing sentences).
+    #[inline]
+    pub fn all_sentences(&self) -> impl Iterator<Item = &ParsedSentence> {
+        let opt = match self {
+            Block::NumberedEffect {
+                sentences,
+                bullets,
+                trailing_sentences,
+                ..
+            } => Some(
+                sentences
+                    .iter()
+                    .chain(bullets.iter().flat_map(|b| b.all_sentences()))
+                    .chain(trailing_sentences.iter()),
+            ),
+            _ => None,
+        };
+        opt.into_iter().flatten()
+    }
+
     pub fn collect_entities<'a>(&'a self, out: &mut Vec<&'a AnnotatedSpan>) {
         match self {
             Block::HeaderMarker { leaves, .. }
@@ -660,19 +1134,8 @@ impl Block {
                     }
                 }
             }
-            Block::NumberedEffect {
-                sentences,
-                bullets,
-                trailing_sentences,
-                ..
-            } => {
-                for s in sentences {
-                    s.collect_entities(out);
-                }
-                for b in bullets {
-                    s_bullet_entities(b, out);
-                }
-                for s in trailing_sentences {
+            Block::NumberedEffect { .. } => {
+                for s in self.all_sentences() {
                     s.collect_entities(out);
                 }
             }
@@ -686,32 +1149,13 @@ impl Block {
             | Block::InherentSummon { visual_steps, .. } => {
                 out.extend(visual_steps.iter());
             }
-            Block::NumberedEffect {
-                sentences,
-                bullets,
-                trailing_sentences,
-                ..
-            } => {
-                for s in sentences {
-                    s.collect_visual_steps(out);
-                }
-                for b in bullets {
-                    for s in b.all_sentences() {
-                        s.collect_visual_steps(out);
-                    }
-                }
-                for s in trailing_sentences {
+            Block::NumberedEffect { .. } => {
+                for s in self.all_sentences() {
                     s.collect_visual_steps(out);
                 }
             }
             _ => {}
         }
-    }
-}
-
-fn s_bullet_entities<'a>(bullet: &'a ModalBullet, out: &mut Vec<&'a AnnotatedSpan>) {
-    for s in bullet.all_sentences() {
-        s.collect_entities(out);
     }
 }
 
@@ -892,6 +1336,8 @@ pub struct ParsedSentence {
     pub is_conditional_name_alias: bool,
     #[serde(default)]
     pub starts_with_activate_this_card: bool,
+    #[serde(default)]
+    pub is_otherwise_fallback: bool,
 }
 
 impl ParsedSentence {
@@ -1046,6 +1492,8 @@ pub struct CostOrTargetClause {
     pub is_modal_preamble: bool,
     #[serde(default)]
     pub is_sequential_bullet_preamble: bool,
+    #[serde(default)]
+    pub excludes_damage_step: bool,
     #[serde(default)]
     pub summary_label: String,
     #[serde(default)]

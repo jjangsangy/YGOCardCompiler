@@ -11,7 +11,8 @@ use ygo_psct_core::db::{
 };
 use ygo_psct_core::query::cmp_card_names_ascii_insensitive;
 use ygo_psct_core::types::{
-    min_nonzero_release_days, ArtPointer, Attribute, CardData, CardType, PRERELEASE_DATE_DAYS,
+    classify_psct_cohort, min_nonzero_release_days, parse_iso_date_days_since_1999, ArtPointer,
+    Attribute, CardData, CardType, PRERELEASE_DATE_DAYS,
 };
 
 /// Maximum size of a single `art-{n}.pack` file (64 MB) to stay safely under GitHub Pages' 100 MB limit.
@@ -59,7 +60,7 @@ pub fn compute_card_content_hash(card: &CardData) -> u64 {
     feed(&card.card_type.bits().to_le_bytes());
     feed(&card.atk.to_le_bytes());
     feed(&card.def.to_le_bytes());
-    feed(&card.level.to_le_bytes());
+    feed(&(card.level & 0xFFFF_00FF).to_le_bytes());
     feed(&card.race.bits().to_le_bytes());
     feed(&card.attribute.bits().to_le_bytes());
     feed(&card.setcode.to_le_bytes());
@@ -378,6 +379,10 @@ pub struct YgoMiscEntry {
     pub staple: Option<String>,
     #[serde(default)]
     pub beta_id: Option<u32>,
+    #[serde(default)]
+    pub tcg_date: Option<String>,
+    #[serde(default)]
+    pub ocg_date: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize, Default)]
@@ -760,7 +765,11 @@ pub fn compute_synthetic_popularity_ranks_with_flags(
         };
 
         scores.push(mdm_score + ygo_score);
-        flags_per_card.push(meta_flags);
+        flags_per_card.push(
+            CardMetaFlags(meta_flags)
+                .with_psct_cohort(c.psct_cohort())
+                .0,
+        );
     }
 
     let mut order: Vec<usize> = (0..cards.len()).collect();
@@ -784,6 +793,98 @@ pub fn compute_synthetic_popularity_ranks_with_flags(
         entries.push((cards[card_idx].id, rank, flags_per_card[card_idx]));
     }
     entries
+}
+
+/// Enriches `cards` with fallback release dates from `data/ygo-misc-cache.json` (`misc_info[0].tcg_date` / `ocg_date`)
+/// and deterministically classifies and persists `PsctCohort` onto every `CardData`.
+pub fn sync_psct_cohorts(
+    cards: &mut [CardData],
+    manifest: &mut AssetManifest,
+    ygo_misc_cache_path: &Path,
+) {
+    let ygo_rows: Vec<YgoCardMiscRow> = if ygo_misc_cache_path.exists() {
+        fs::read(ygo_misc_cache_path)
+            .ok()
+            .and_then(|raw| serde_json::from_slice::<YgoMiscResponse>(&raw).ok())
+            .map(|r| r.data)
+            .unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+
+    let mut misc_dates_by_id: HashMap<u32, (u16, u16)> = HashMap::with_capacity(ygo_rows.len());
+    for row in &ygo_rows {
+        let Some(misc) = row.misc_info.first() else {
+            continue;
+        };
+        let tcg_days = misc
+            .tcg_date
+            .as_deref()
+            .and_then(parse_iso_date_days_since_1999)
+            .unwrap_or(0);
+        let ocg_days = misc
+            .ocg_date
+            .as_deref()
+            .and_then(parse_iso_date_days_since_1999)
+            .unwrap_or(0);
+        let earliest = match (tcg_days, ocg_days) {
+            (0, o) => o,
+            (t, 0) => t,
+            (t, o) => t.min(o),
+        };
+        let latest = tcg_days.max(ocg_days);
+        if earliest == 0 && latest == 0 {
+            continue;
+        }
+        if let Some(id) = row.id.filter(|&id| id > 0) {
+            misc_dates_by_id.entry(id).or_insert((earliest, latest));
+        }
+        if let Some(beta_id) = misc.beta_id.filter(|&id| id > 0) {
+            misc_dates_by_id
+                .entry(beta_id)
+                .or_insert((earliest, latest));
+        }
+        for img in &row.card_images {
+            if img.id > 0 {
+                misc_dates_by_id.entry(img.id).or_insert((earliest, latest));
+            }
+        }
+    }
+
+    for card in cards.iter_mut() {
+        let (misc_earliest, misc_latest) = misc_dates_by_id
+            .get(&card.id)
+            .copied()
+            .or_else(|| {
+                (card.alias != 0)
+                    .then(|| misc_dates_by_id.get(&card.alias).copied())
+                    .flatten()
+            })
+            .unwrap_or((0, 0));
+
+        if card.release_date == 0 && card.id <= 100_000_000 && misc_earliest > 0 {
+            card.release_date = misc_earliest;
+            manifest
+                .release_dates
+                .entry(card.id)
+                .or_insert(misc_earliest);
+        }
+
+        let first_release = card.effective_release_date().unwrap_or(misc_earliest);
+        let latest_print = misc_latest.max(if first_release < PRERELEASE_DATE_DAYS {
+            first_release
+        } else {
+            0
+        });
+        let cohort = classify_psct_cohort(
+            card.card_type,
+            &card.desc,
+            first_release,
+            latest_print,
+            card.has_cdb_activated_prompt(),
+        );
+        card.set_psct_cohort(cohort);
+    }
 }
 
 /// Fetches or reads cached MDM `popRank` data (`data/mdm-pop-cache.json`) and full-corpus

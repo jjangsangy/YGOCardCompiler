@@ -1,12 +1,11 @@
 use crate::archetype::with_ascii_lowercase;
 use crate::db::CardIndex;
 use crate::lexer::{
-    is_replacement_effect_quote, tokenize_psct, HeadCategory, ProtectionMap, SpannedToken,
+    is_replacement_effect_quote, slice_tokens_in_span, tokenize_psct, HeadCategory, SpannedToken,
     SubTypeToken, Token,
 };
 use crate::query::{
-    contains_ignore_ascii_case, extract_material_line_query,
-    extract_queries_from_clause_with_context, is_np_followed_by_mentions_clause,
+    contains_ignore_ascii_case, is_np_followed_by_mentions_clause,
     is_np_prohibited_or_effect_reference, parse_headless_monster_bullet_np, scan_clause_nps,
     NPItem,
 };
@@ -313,23 +312,56 @@ impl NerEngine {
 
 /// Runs Pass 3 (NER & Requirement Query Extraction) across all blocks of a `CardDocument`.
 pub fn annotate_document(doc: &mut CardDocument, index: Option<&CardIndex>) {
+    let all_tokens = tokenize_psct(&doc.raw_text);
+    annotate_blocks_with_tokens(
+        &doc.raw_text,
+        &mut doc.pendulum_blocks,
+        &mut doc.monster_blocks,
+        &all_tokens,
+        index,
+    );
+}
+
+/// Runs Pass 3 (NER & Requirement Query Extraction) using the pre-tokenized `all_tokens` slice (`DC-G15`),
+/// sharing a single reusable token and quote buffer across all clauses.
+pub fn annotate_blocks_with_tokens<'a>(
+    raw_text: &'a str,
+    pendulum_blocks: &mut [Block],
+    monster_blocks: &mut [Block],
+    all_tokens: &[SpannedToken<'a>],
+    index: Option<&CardIndex>,
+) {
     static DEFAULT_NER: OnceLock<NerEngine> = OnceLock::new();
-    let raw_text = &doc.raw_text;
     let ner = match index {
         Some(idx) => idx.ner(),
         None => DEFAULT_NER.get_or_init(NerEngine::default),
     };
 
-    for block in doc
-        .pendulum_blocks
-        .iter_mut()
-        .chain(doc.monster_blocks.iter_mut())
-    {
-        annotate_block(raw_text, block, ner, index);
+    let mut clause_tokens = Vec::with_capacity(64);
+    let mut quoted_regions = Vec::with_capacity(8);
+
+    for block in pendulum_blocks.iter_mut().chain(monster_blocks.iter_mut()) {
+        annotate_block_with_tokens(
+            raw_text,
+            all_tokens,
+            block,
+            ner,
+            index,
+            &mut clause_tokens,
+            &mut quoted_regions,
+        );
     }
 }
 
-fn annotate_block(raw_text: &str, block: &mut Block, ner: &NerEngine, index: Option<&CardIndex>) {
+fn annotate_block_with_tokens<'a>(
+    raw_text: &'a str,
+    all_tokens: &[SpannedToken<'a>],
+    block: &mut Block,
+    ner: &NerEngine,
+    index: Option<&CardIndex>,
+    clause_tokens: &mut Vec<SpannedToken<'a>>,
+    quoted_regions: &mut Vec<crate::lexer::QuotedRegion>,
+) {
     match block {
         Block::MaterialLine {
             span,
@@ -337,19 +369,66 @@ fn annotate_block(raw_text: &str, block: &mut Block, ner: &NerEngine, index: Opt
             query,
             ..
         } => {
-            *leaves = annotate_clause_span(raw_text, *span, ner, index);
+            crate::lexer::populate_relative_clause_tokens_and_quotes(
+                raw_text,
+                all_tokens,
+                *span,
+                clause_tokens,
+                quoted_regions,
+            );
+            *leaves = annotate_clause_span_with_tokens(
+                raw_text,
+                *span,
+                clause_tokens,
+                quoted_regions,
+                ner,
+                index,
+            );
             if let Some(idx) = index {
-                *query = extract_material_line_query(span.slice(raw_text), idx);
+                *query = crate::query::extract_material_line_query_with_tokens(
+                    span.slice(raw_text),
+                    clause_tokens,
+                    quoted_regions,
+                    idx,
+                );
             }
         }
         Block::SummonCondition { span, leaves, .. }
         | Block::InherentSummon { span, leaves, .. }
         | Block::RestrictionBlock { span, leaves, .. } => {
-            *leaves = annotate_clause_span(raw_text, *span, ner, index);
+            crate::lexer::populate_relative_clause_tokens_and_quotes(
+                raw_text,
+                all_tokens,
+                *span,
+                clause_tokens,
+                quoted_regions,
+            );
+            *leaves = annotate_clause_span_with_tokens(
+                raw_text,
+                *span,
+                clause_tokens,
+                quoted_regions,
+                ner,
+                index,
+            );
         }
         Block::FlavorOrReminder { span, leaves, .. } => {
             if span.slice(raw_text).trim_start().starts_with('(') {
-                *leaves = annotate_clause_span(raw_text, *span, ner, index);
+                crate::lexer::populate_relative_clause_tokens_and_quotes(
+                    raw_text,
+                    all_tokens,
+                    *span,
+                    clause_tokens,
+                    quoted_regions,
+                );
+                *leaves = annotate_clause_span_with_tokens(
+                    raw_text,
+                    *span,
+                    clause_tokens,
+                    quoted_regions,
+                    ner,
+                    index,
+                );
             } else if !span.is_empty() {
                 *leaves = vec![AnnotatedSpan {
                     span: *span,
@@ -368,51 +447,117 @@ fn annotate_block(raw_text: &str, block: &mut Block, ner: &NerEngine, index: Opt
                 .map(|s| s.span.slice(raw_text))
                 .unwrap_or("");
             for sent in sentences {
-                annotate_sentence(raw_text, sent, "", ner, index);
+                annotate_sentence_with_tokens(
+                    raw_text,
+                    all_tokens,
+                    sent,
+                    "",
+                    ner,
+                    index,
+                    clause_tokens,
+                    quoted_regions,
+                );
             }
             for bullet in bullets {
                 for sent in bullet.all_sentences_mut() {
-                    annotate_sentence(raw_text, sent, bullet_intro_prefix, ner, index);
+                    annotate_sentence_with_tokens(
+                        raw_text,
+                        all_tokens,
+                        sent,
+                        bullet_intro_prefix,
+                        ner,
+                        index,
+                        clause_tokens,
+                        quoted_regions,
+                    );
                 }
             }
             for sent in trailing_sentences {
-                annotate_sentence(raw_text, sent, "", ner, index);
+                annotate_sentence_with_tokens(
+                    raw_text,
+                    all_tokens,
+                    sent,
+                    "",
+                    ner,
+                    index,
+                    clause_tokens,
+                    quoted_regions,
+                );
             }
         }
         Block::HeaderMarker { .. } | Block::TriviaGap { .. } => {}
     }
 }
 
-fn annotate_sentence(
-    raw_text: &str,
+#[allow(clippy::too_many_arguments)]
+fn annotate_sentence_with_tokens<'a>(
+    raw_text: &'a str,
+    all_tokens: &[SpannedToken<'a>],
     sent: &mut ParsedSentence,
     bullet_intro_prefix: &str,
     ner: &NerEngine,
     index: Option<&CardIndex>,
+    clause_tokens: &mut Vec<SpannedToken<'a>>,
+    quoted_regions: &mut Vec<crate::lexer::QuotedRegion>,
 ) {
     if let Some(cond) = &mut sent.condition {
-        cond.leaves = annotate_clause_span(raw_text, cond.span, ner, index);
+        crate::lexer::populate_relative_clause_tokens_and_quotes(
+            raw_text,
+            all_tokens,
+            cond.span,
+            clause_tokens,
+            quoted_regions,
+        );
+        cond.leaves = annotate_clause_span_with_tokens(
+            raw_text,
+            cond.span,
+            clause_tokens,
+            quoted_regions,
+            ner,
+            index,
+        );
         if let Some(idx) = index {
             if !cond.span.is_empty() {
-                let extracted =
-                    extract_queries_from_clause_with_context(cond.span.slice(raw_text), "", idx);
+                let extracted = crate::query::extract_queries_from_clause_with_tokens(
+                    cond.span.slice(raw_text),
+                    clause_tokens,
+                    quoted_regions,
+                    "",
+                    idx,
+                );
                 cond.queries = extracted.into_iter().map(|(_, q)| q).collect();
             }
         }
     }
     if let Some(cost) = &mut sent.cost_or_target {
-        cost.leaves = annotate_clause_span(raw_text, cost.span, ner, index);
+        crate::lexer::populate_relative_clause_tokens_and_quotes(
+            raw_text,
+            all_tokens,
+            cost.span,
+            clause_tokens,
+            quoted_regions,
+        );
+        cost.leaves = annotate_clause_span_with_tokens(
+            raw_text,
+            cost.span,
+            clause_tokens,
+            quoted_regions,
+            ner,
+            index,
+        );
         if let Some(idx) = index {
             if !cost.span.is_empty() {
                 let prefix_end = cost.span.start.clamp(sent.span.start, raw_text.len());
                 let local_prefix = &raw_text[sent.span.start..prefix_end];
                 let sentence_prefix = if bullet_intro_prefix.is_empty() {
-                    local_prefix.to_string()
+                    std::borrow::Cow::Borrowed(local_prefix)
                 } else {
-                    format!("{bullet_intro_prefix} {local_prefix}")
+                    std::borrow::Cow::Owned(format!("{bullet_intro_prefix} {local_prefix}"))
                 };
-                let extracted = extract_queries_from_clause_with_context(
+                let extracted = crate::query::extract_queries_from_clause_with_tokens(
                     cost.span.slice(raw_text),
+                    clause_tokens,
+                    quoted_regions,
                     &sentence_prefix,
                     idx,
                 );
@@ -422,18 +567,34 @@ fn annotate_sentence(
     }
     for sub in &mut sent.resolution.sub_clauses {
         let body_span = get_sub_body_span(sub);
-        sub.leaves = annotate_clause_span(raw_text, body_span, ner, index);
+        crate::lexer::populate_relative_clause_tokens_and_quotes(
+            raw_text,
+            all_tokens,
+            body_span,
+            clause_tokens,
+            quoted_regions,
+        );
+        sub.leaves = annotate_clause_span_with_tokens(
+            raw_text,
+            body_span,
+            clause_tokens,
+            quoted_regions,
+            ner,
+            index,
+        );
         if let Some(idx) = index {
             if !body_span.is_empty() {
                 let prefix_end = body_span.start.clamp(sent.span.start, raw_text.len());
                 let local_prefix = &raw_text[sent.span.start..prefix_end];
                 let sentence_prefix = if bullet_intro_prefix.is_empty() {
-                    local_prefix.to_string()
+                    std::borrow::Cow::Borrowed(local_prefix)
                 } else {
-                    format!("{bullet_intro_prefix} {local_prefix}")
+                    std::borrow::Cow::Owned(format!("{bullet_intro_prefix} {local_prefix}"))
                 };
-                let extracted = extract_queries_from_clause_with_context(
+                let extracted = crate::query::extract_queries_from_clause_with_tokens(
                     body_span.slice(raw_text),
+                    clause_tokens,
+                    quoted_regions,
                     &sentence_prefix,
                     idx,
                 );
@@ -461,30 +622,79 @@ pub fn annotate_clause_span(
     if clause_span.is_empty() {
         return Vec::new();
     }
+    let slice = clause_span.slice(raw_text);
+    let all_tokens = tokenize_psct(slice);
+    let mut tokens = Vec::with_capacity(all_tokens.len());
+    let mut quoted_regions = Vec::new();
+    crate::lexer::populate_relative_clause_tokens_and_quotes(
+        slice,
+        &all_tokens,
+        Span::new(0, slice.len()),
+        &mut tokens,
+        &mut quoted_regions,
+    );
+    annotate_clause_span_with_tokens(raw_text, clause_span, &tokens, &quoted_regions, ner, index)
+}
+
+pub fn annotate_clause_span_with_tokens(
+    raw_text: &str,
+    clause_span: Span,
+    tokens: &[SpannedToken<'_>],
+    quoted_regions: &[crate::lexer::QuotedRegion],
+    ner: &NerEngine,
+    index: Option<&CardIndex>,
+) -> Vec<AnnotatedSpan> {
+    if clause_span.is_empty() {
+        return Vec::new();
+    }
 
     let slice = clause_span.slice(raw_text);
     let base = clause_span.start;
-    let tokens = tokenize_psct(slice);
-    let map = ProtectionMap::build(slice);
 
     let mut tagged_regions: Vec<(usize, usize, EntitySpan)> = Vec::new();
 
     // 1. Identify `(Quick Effect)` markers via the `logos` token stream
-    for tok in &tokens {
+    for tok in tokens {
         if tok.tok == Token::QuickEffectMarker {
             tagged_regions.push((tok.span.start, tok.span.end, EntitySpan::QuickEffectMarker));
         }
     }
 
     // 2. Disambiguate every quoted `"..."` region using `LeftmostLongest` + `winnow` lookahead
-    for q in map.quoted_regions() {
+    for q in quoted_regions {
         let inner_str = q.inner.slice(slice);
         if inner_str.is_empty() {
             continue;
         }
-        let after_quote = &slice[q.outer.end..];
         let before_quote = &slice[..q.outer.start];
-        let entity = classify_quoted_entity(inner_str, before_quote, after_quote, ner, index);
+        let after_quote = &slice[q.outer.end..];
+        let has_quote_parity_mismatch = tokens.iter().any(|t| {
+            (t.span.start < q.outer.start && t.span.end > q.outer.start)
+                || (t.span.start < q.outer.end && t.span.end > q.outer.end)
+        });
+        let entity = if has_quote_parity_mismatch {
+            let before_toks = tokenize_psct(before_quote);
+            let after_toks = tokenize_psct(after_quote);
+            classify_quoted_entity_with_tokens(
+                inner_str,
+                before_quote,
+                &before_toks,
+                &after_toks,
+                ner,
+                index,
+            )
+        } else {
+            let before_tokens = slice_tokens_in_span(tokens, Span::new(0, q.outer.start));
+            let after_tokens = slice_tokens_in_span(tokens, Span::new(q.outer.end, slice.len()));
+            classify_quoted_entity_with_tokens(
+                inner_str,
+                before_quote,
+                before_tokens,
+                after_tokens,
+                ner,
+                index,
+            )
+        };
         tagged_regions.push((q.outer.start, q.outer.end, entity));
     }
 
@@ -506,20 +716,20 @@ pub fn annotate_clause_span(
 
     // 4. Emit `EntitySpan::Requirement` for unquoted `CardRequirementNP` spans when `index` resolves matching cards
     if let Some(idx) = index {
-        let mut clause_nps = scan_clause_nps(&tokens);
+        let mut clause_nps = scan_clause_nps(tokens);
         if clause_nps.is_empty()
             && contains_ignore_ascii_case(
                 &raw_text[..clause_span.start.min(raw_text.len())],
                 "following monsters",
             )
         {
-            if let Some(bullet_np) = parse_headless_monster_bullet_np(&tokens) {
+            if let Some(bullet_np) = parse_headless_monster_bullet_np(tokens) {
                 clause_nps.push(bullet_np);
             }
         }
         for np in clause_nps {
-            if is_np_followed_by_mentions_clause(&np, &tokens)
-                || is_np_prohibited_or_effect_reference(&np, &tokens)
+            if is_np_followed_by_mentions_clause(&np, tokens)
+                || is_np_prohibited_or_effect_reference(&np, tokens)
             {
                 continue;
             }
@@ -609,16 +819,9 @@ fn normalize_token_or_counter_name(name: &str) -> String {
     }
 }
 
-/// Checks whether `before_quote` ends with a card-mention marker (`mentions`, `[specifically] lists [the card]`, `named`),
+/// Checks whether `tokens` (before a quote) ends with a card-mention marker (`mentions`, `[specifically] lists [the card]`, `named`),
 /// including conjoined card-mention lists such as `lists the card "Dark Magician" or "Dark Magician Girl"`.
-pub(crate) fn is_preceded_by_card_mention_marker(before_quote: &str) -> bool {
-    if !contains_ignore_ascii_case(before_quote, "mention")
-        && !contains_ignore_ascii_case(before_quote, "list")
-        && !contains_ignore_ascii_case(before_quote, "named")
-    {
-        return false;
-    }
-    let tokens = tokenize_psct(before_quote);
+pub(crate) fn is_preceded_by_card_mention_marker_tokens(tokens: &[SpannedToken<'_>]) -> bool {
     if tokens.is_empty() {
         return false;
     }
@@ -643,10 +846,11 @@ pub(crate) fn is_preceded_by_card_mention_marker(before_quote: &str) -> bool {
 
 /// Disambiguates a quoted entity `"X"` using `LeftmostLongest` gazetteer lookup and
 /// `winnow` contextual token lookahead.
-fn classify_quoted_entity(
+fn classify_quoted_entity_with_tokens(
     inner: &str,
     before_quote: &str,
-    after_quote: &str,
+    before_tokens: &[SpannedToken<'_>],
+    after_tokens: &[SpannedToken<'_>],
     ner: &NerEngine,
     index: Option<&CardIndex>,
 ) -> EntitySpan {
@@ -698,10 +902,11 @@ fn classify_quoted_entity(
     //    Note: if `before_quote` is a card-mention marker (`lists the card "Elemental HERO Neos" in its text`)
     //    and `trimmed_inner` resolves to a known card, it MUST be classified as `EntitySpan::Card` (Step 4),
     //    not `EntitySpan::Archetype`!
-    if let Some(category_suffix) = detect_archetype_context_with_card_check(
+    if let Some(category_suffix) = detect_archetype_context_with_tokens(
         trimmed_inner,
         before_quote,
-        after_quote,
+        before_tokens,
+        after_tokens,
         resolved_card.is_some(),
     ) {
         let setcode = index
@@ -797,9 +1002,26 @@ pub(crate) fn detect_archetype_context_with_card_check(
     after_quote: &str,
     is_known_card: bool,
 ) -> Option<String> {
+    let before_tokens = tokenize_psct(before_quote);
+    let after_tokens = tokenize_psct(after_quote);
+    detect_archetype_context_with_tokens(
+        inner,
+        before_quote,
+        &before_tokens,
+        &after_tokens,
+        is_known_card,
+    )
+}
+
+pub(crate) fn detect_archetype_context_with_tokens(
+    inner: &str,
+    before_quote: &str,
+    before_tokens: &[SpannedToken<'_>],
+    after_tokens: &[SpannedToken<'_>],
+    is_known_card: bool,
+) -> Option<String> {
     // 1. Post-nominal `"Fur Hire"` (e.g., `1 monster "Fur Hire"`, `cards "Fur Hire"`)
     if inner.eq_ignore_ascii_case("fur hire") {
-        let before_tokens = tokenize_psct(before_quote);
         if let Some(last_tok) = before_tokens.last() {
             if let Token::HeadCategory(cat) = last_tok.tok {
                 let suffix = match last_tok.is_plural_head() {
@@ -811,18 +1033,20 @@ pub(crate) fn detect_archetype_context_with_card_check(
         }
     }
 
-    let after_tokens = tokenize_psct(after_quote);
-    let preceded_by_mention = is_preceded_by_card_mention_marker(before_quote);
+    let preceded_by_mention = is_preceded_by_card_mention_marker_tokens(before_tokens);
     if !preceded_by_mention {
-        if let Some(cat) = detect_archetype_category_suffix_tokens(&after_tokens, is_known_card) {
+        if let Some(cat) = detect_archetype_category_suffix_tokens(after_tokens, is_known_card) {
             return Some(cat);
         }
-        if has_name_containment_suffix_tokens(&after_tokens, is_known_card) {
-            return Some(infer_category_from_before_quote(before_quote));
+        if has_name_containment_suffix_tokens(after_tokens, is_known_card) {
+            return Some(infer_category_from_before_tokens(before_tokens));
         }
-        if let Some(cat) =
-            detect_parenthetical_archetype_list(before_quote, &after_tokens, is_known_card)
-        {
+        if let Some(cat) = detect_parenthetical_archetype_list(
+            before_quote,
+            before_tokens,
+            after_tokens,
+            is_known_card,
+        ) {
             return Some(cat);
         }
     }
@@ -837,7 +1061,7 @@ pub(crate) fn detect_archetype_context_with_card_check(
             })
         )
     {
-        return Some(infer_category_from_before_quote(before_quote));
+        return Some(infer_category_from_before_tokens(before_tokens));
     }
 
     None
@@ -847,6 +1071,7 @@ pub(crate) fn detect_archetype_context_with_card_check(
 /// `1 monster from your Deck to your hand ("True Draco", "True King", "Dracoslayer" Pendulum, or "Dracoverlord" Pendulum)`
 fn detect_parenthetical_archetype_list(
     before_quote: &str,
+    before_tokens: &[SpannedToken<'_>],
     after_tokens: &[SpannedToken<'_>],
     is_known_card: bool,
 ) -> Option<String> {
@@ -854,7 +1079,10 @@ fn detect_parenthetical_archetype_list(
     if before_quote[open_paren_pos + 1..].contains(')') {
         return None;
     }
-    let inside_before_tokens = tokenize_psct(&before_quote[open_paren_pos + 1..]);
+    let inside_before_tokens = slice_tokens_in_span(
+        before_tokens,
+        Span::new(open_paren_pos + 1, before_quote.len()),
+    );
     if inside_before_tokens.iter().any(|t| {
         !matches!(
             t.tok,
@@ -888,8 +1116,7 @@ fn detect_parenthetical_archetype_list(
         return None;
     }
 
-    let before_paren = &before_quote[..open_paren_pos];
-    let before_paren_tokens = tokenize_psct(before_paren);
+    let before_paren_tokens = slice_tokens_in_span(before_tokens, Span::new(0, open_paren_pos));
     for tok in before_paren_tokens.iter().rev() {
         if matches!(
             tok.tok,
@@ -1145,8 +1372,7 @@ fn has_name_containment_suffix_tokens(tokens: &[SpannedToken<'_>], is_known_card
     )
 }
 
-fn infer_category_from_before_quote(before_quote: &str) -> String {
-    let tokens = tokenize_psct(before_quote);
+fn infer_category_from_before_tokens(tokens: &[SpannedToken<'_>]) -> String {
     for (idx, tok) in tokens.iter().enumerate().rev() {
         if let Token::HeadCategory(cat) = tok.tok {
             if idx > 0 {

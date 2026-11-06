@@ -1,0 +1,28 @@
+# Oracle Compliance Executive Summary (Cohort: `{{ cohort_label }}`)
+## Headline Total Compliance KPIs
+1. **Overall Feasible Bit Compliance**: **{{ overall_feasible_pct }}%** (`{{ overall_feasible_bps }} bps` | `{{ total_tp_bits }}/{{ total_feasible_bits }}` feasible bits | `{{ total_actionable_fn_bits }}` Actionable FNs | Raw CDB Bit Recall: `{{ raw_cdb_recall_pct }}%` across `{{ total_cdb_bits }}` CDB bits, `{{ total_uncorroborated_cdb_bits }}` uncorroborated noise)
+2. **Full-Card Oracle Compliance**: **{{ full_card_pct }}%** (`{{ cohort_cards_zero_actionable_fn }}/{{ cohort_cards_with_cdb_tags }}` CDB-tagged `{{ cohort_label }}` cards with `0` Actionable FNs | `{{ cohort_total_cards_zero_actionable_fn }}/{{ cohort_evaluated_cards }}` all evaluated cohort cards)
+3. **Cross-Pass Internal Sync Rate**: **{{ cross_pass_sync_pct }}%** (`{{ cross_pass_zero_gap_cards }}/{{ cross_pass_checked }}` cards with `0` cross-pass gaps | Clause->Gist: `{{ cross_pass_clause_gaps }}` [wm `{{ cross_pass_clause_wm }}`], Cost->Callout: `{{ cross_pass_cost_gaps }}` [wm `{{ cross_pass_cost_wm }}`], Step->Gist: `{{ cross_pass_step_gaps }}` [wm `{{ cross_pass_step_wm }}`])
+4. **Structural & Prompt Conformance**: **{{ structural_conformance_pct }}%** (`{{ structural_total_passing }}/{{ structural_total_checked }}` checks passing | ExtraDeck gaps: `{{ structural_extra_deck_gaps }}/{{ structural_extra_deck_checked }}` [wm `{{ structural_extra_deck_wm }}`], Pendulum: `{{ structural_pendulum_gaps }}/{{ structural_pendulum_checked }}` [wm `{{ structural_pendulum_wm }}`], SPSUMMON: `{{ structural_spsummon_gaps }}/{{ structural_spsummon_checked }}` [wm `{{ structural_spsummon_wm }}`], Prompts: `{{ structural_prompt_gaps }}/{{ structural_prompt_checked }}` [wm `{{ structural_prompt_wm }}`])
+5. **Cohort Distribution**: `ModernPsct`: `{{ modern_cnt }}` ({{ modern_pct }}%) | `EarlyPsct`: `{{ early_cnt }}` ({{ early_pct }}%) | `LegacyPrePsct`: `{{ legacy_cnt }}` ({{ legacy_pct }}%) | Total: `{{ total_corpus_cards }}`
+
+## Pass-Attributed Actionable FNs & Coarse Families
+- **By Compiler Pass**: {{ pass_summary_line }}
+- **Coarse Families**: {{ family_summary_line }}
+
+## Category Bit Compliance ({{ bit_table_subtitle }})
+| !system | Category Bit | TP (min WM) | Act FN (max WM) | Uncorrob Noise | Feasible Recall | Status |
+| :--- | :--- | ---: | ---: | ---: | ---: | :--- |
+{% for row in bit_rows -%}
+| `{{ row.sys_id }}` | {{ row.name }} (`{{ row.hex_mask }}`) | {{ row.tp }} ({{ row.min_tp }}) | **{{ row.act_fn }}** ({{ row.max_fn }}) | {{ row.uncorrob }} | {{ row.recall_pct }}% (`{{ row.recall_bps }} bps`) | {{ row.status }} |
+{% endfor -%}
+{% if !tighten_hints.is_empty() %}
+## Ratchet Tighten Hints
+{% for hint in tighten_hints -%}
+- `{{ hint }}`
+{% endfor -%}
+{% endif %}
+## Top Highest-ROI Next Targets
+{% for target in top_targets -%}
+- **{{ target.title }}** (`{{ target.card_count }}` card(s)): {{ target.detail }}
+{% endfor -%}

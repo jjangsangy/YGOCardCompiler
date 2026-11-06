@@ -18,6 +18,7 @@ winnow.workspace = true
 [dev-dependencies]
 proptest.workspace = true
 insta.workspace = true
+oracle-report = { path = "../oracle-report" }
 
 [[test]]
 name = "golden_rulings"

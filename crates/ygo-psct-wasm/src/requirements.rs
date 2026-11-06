@@ -358,7 +358,7 @@ pub fn build_resolved_requirements(
     let mut named_cards: Vec<CardSummary> = Vec::new();
     let mut seen_named_card_ids: HashSet<u32> = HashSet::new();
 
-    for block in doc.pendulum_blocks.iter().chain(doc.monster_blocks.iter()) {
+    for block in doc.all_blocks() {
         let mut block_entities = Vec::new();
         block.collect_entities(&mut block_entities);
         for ann in block_entities {
@@ -443,7 +443,7 @@ pub fn build_resolved_requirements(
     }
 
     // 2. Collect Cost/Target and Resolution queries from NumberedEffect sentences and bullets
-    for block in doc.pendulum_blocks.iter().chain(doc.monster_blocks.iter()) {
+    for block in doc.all_blocks() {
         if let Block::NumberedEffect {
             sentences,
             bullets,
@@ -472,7 +472,7 @@ pub fn build_resolved_requirements(
                         cost.span.slice(&doc.raw_text),
                         intro_ctx,
                         "Cost/Target Filter",
-                        "Evaluated via composable CardQuery AST on Cost/Target clause (`;`).",
+                        "Cards matching this effect's cost or target requirement.",
                         card.id,
                         false,
                         index,
@@ -494,7 +494,7 @@ pub fn build_resolved_requirements(
                         sub.span.slice(&doc.raw_text),
                         &combined_prefix,
                         "Resolution Filter",
-                        "Evaluated via composable CardQuery AST on Resolution sub-clause (enforces category, stat, MentionsCard, and Except rules).",
+                        "Cards matching this effect's resolution requirement.",
                         card.id,
                         false,
                         index,
@@ -509,25 +509,16 @@ pub fn build_resolved_requirements(
     }
 
     // 3. Collect Condition, Extra Deck MaterialLine, SummonCondition, and InherentSummon queries
-    for block in doc.pendulum_blocks.iter().chain(doc.monster_blocks.iter()) {
+    for block in doc.all_blocks() {
         match block {
-            Block::NumberedEffect {
-                sentences,
-                bullets,
-                trailing_sentences,
-                ..
-            } => {
-                for sent in sentences
-                    .iter()
-                    .chain(bullets.iter().flat_map(|b| b.all_sentences()))
-                    .chain(trailing_sentences.iter())
-                {
+            Block::NumberedEffect { .. } => {
+                for sent in block.all_sentences() {
                     if let Some(cond) = &sent.condition {
                         record_clause_queries(
                             cond.span.slice(&doc.raw_text),
                             "",
                             "Condition Filter",
-                            "Evaluated via composable CardQuery AST on Condition clause (`:`).",
+                            "Cards matching this effect's activation condition.",
                             card.id,
                             false,
                             index,
@@ -544,7 +535,7 @@ pub fn build_resolved_requirements(
                     span.slice(&doc.raw_text),
                     "",
                     "Material Filter",
-                    "Evaluated via composable CardQuery AST on Extra Deck material line.",
+                    "Cards matching this monster's summoning material requirement.",
                     card.id,
                     true,
                     index,
@@ -559,7 +550,7 @@ pub fn build_resolved_requirements(
                     span.slice(&doc.raw_text),
                     "",
                     "Summon Filter",
-                    "Evaluated via composable CardQuery AST on Summon Condition / Procedure.",
+                    "Cards matching this monster's summoning condition or procedure.",
                     card.id,
                     false,
                     index,
@@ -574,7 +565,7 @@ pub fn build_resolved_requirements(
                     span.slice(&doc.raw_text),
                     "",
                     "Condition Filter",
-                    "Evaluated via composable CardQuery AST on Condition / Restriction clause.",
+                    "Cards matching this card's condition or restriction.",
                     card.id,
                     false,
                     index,
@@ -589,7 +580,7 @@ pub fn build_resolved_requirements(
     }
 
     // 4. Collect remaining Archetype entity groups
-    for block in doc.pendulum_blocks.iter().chain(doc.monster_blocks.iter()) {
+    for block in doc.all_blocks() {
         let mut block_entities = Vec::new();
         block.collect_entities(&mut block_entities);
         for ann in block_entities {
@@ -733,7 +724,7 @@ pub fn build_resolved_requirements(
     }
 
     // 5. Ensure any remaining `EntitySpan::Requirement` spans annotated in the card text are present
-    for block in doc.pendulum_blocks.iter().chain(doc.monster_blocks.iter()) {
+    for block in doc.all_blocks() {
         let mut block_entities = Vec::new();
         block.collect_entities(&mut block_entities);
         for ann in block_entities {
@@ -756,9 +747,7 @@ pub fn build_resolved_requirements(
                         seen_queries.push(query.clone());
                         out.push(ResolvedRequirementSet {
                             label: full_label,
-                            rule_note:
-                                "Evaluated via composable CardQuery AST on card text requirement."
-                                    .to_string(),
+                            rule_note: "Cards matching this card text requirement.".to_string(),
                             query: query.clone(),
                             cards: matches,
                         });

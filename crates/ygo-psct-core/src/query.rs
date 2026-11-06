@@ -1,7 +1,6 @@
 use crate::db::CardIndex;
 use crate::lexer::{
-    tokenize_psct, ActionVerbToken, HeadCategory, LevelKind, ProtectionMap, SpannedToken,
-    SubTypeToken, Token,
+    tokenize_psct, ActionVerbToken, HeadCategory, LevelKind, SpannedToken, SubTypeToken, Token,
 };
 use crate::ner::{
     detect_archetype_context_with_card_check, is_counter_entity_name, is_token_entity_name,
@@ -133,7 +132,7 @@ impl CardSortField {
             CardSortField::Def => "DEF",
             CardSortField::LevelRankLink => "Level / Rank / Link",
             CardSortField::Scale => "Pendulum Scale",
-            CardSortField::Centrality => "PSCT Centrality",
+            CardSortField::Centrality => "Card Mentions",
         }
     }
 
@@ -2137,11 +2136,11 @@ fn wrap_with_exclusion(query: CardQuery, excluded: CardQuery) -> CardQuery {
 /// Maps an archetype category suffix (e.g., `"monster"`, `"monsters"`, `"Spell/Trap"`, `"Spells/Traps"`)
 /// to its corresponding `CardCategoryFilter` by tokenizing with `logos` and dispatching via `resolve_category_filter`.
 pub fn category_filter_from_suffix(suffix: &str) -> Option<CardCategoryFilter> {
-    let tokens = tokenize_psct(suffix);
+    use logos::Logos;
     let mut sub_type = None;
     let mut head_cat = None;
-    for t in &tokens {
-        match t.tok {
+    for tok in Token::lexer(suffix).flatten() {
+        match tok {
             Token::SubType(st) if sub_type.is_none() => sub_type = Some(st),
             Token::HeadCategory(hc) => head_cat = Some(hc),
             _ => {}
@@ -2168,12 +2167,16 @@ pub fn format_archetype_label(name: &str, category_suffix: &str) -> String {
 pub fn decompose_composite_subtype_race_archetype(
     name: &str,
 ) -> Option<(SubTypeToken, CardCategoryFilter, Race)> {
-    let tokens = tokenize_psct(name);
-    if let [first, second] = tokens.as_slice() {
-        if let (Token::SubType(st), Token::Race(race)) = (first.tok, second.tok) {
-            if let Some(cat) = resolve_category_filter(Some(st), HeadCategory::Monster) {
-                return Some((st, cat, race));
-            }
+    use logos::Logos;
+    let mut lex = Token::lexer(name);
+    let first = lex.next()?.ok()?;
+    let second = lex.next()?.ok()?;
+    if lex.next().is_some() {
+        return None;
+    }
+    if let (Token::SubType(st), Token::Race(race)) = (first, second) {
+        if let Some(cat) = resolve_category_filter(Some(st), HeadCategory::Monster) {
+            return Some((st, cat, race));
         }
     }
     None
@@ -2181,18 +2184,20 @@ pub fn decompose_composite_subtype_race_archetype(
 
 /// Constructs a `CardQuery` for an archetype and its optional category suffix.
 pub fn build_archetype_query(name: &str, setcode: Option<u16>, category_suffix: &str) -> CardQuery {
+    use logos::Logos;
     let base = CardQuery::Archetype {
         name: name.to_string(),
         setcode,
     };
-    let tokens = tokenize_psct(category_suffix);
-    let is_non_tuner = tokens
-        .iter()
-        .any(|t| t.tok == Token::HeadCategory(HeadCategory::NonTuner));
+    let mut is_non_tuner = false;
     let mut sub_type = None;
     let mut head_cat = None;
-    for t in &tokens {
-        match t.tok {
+    for tok in Token::lexer(category_suffix).flatten() {
+        match tok {
+            Token::HeadCategory(HeadCategory::NonTuner) => {
+                is_non_tuner = true;
+                head_cat = Some(HeadCategory::NonTuner);
+            }
             Token::SubType(st) if sub_type.is_none() => sub_type = Some(st),
             Token::HeadCategory(hc) => head_cat = Some(hc),
             _ => {}
@@ -4359,6 +4364,26 @@ pub fn extract_queries_from_clause_with_context(
         .collect()
 }
 
+/// Extracts `(label, query)` tuples from `clause_text` using pre-sliced clause `tokens` and `quoted_regions` (`DC-G15`).
+pub fn extract_queries_from_clause_with_tokens(
+    clause_text: &str,
+    tokens: &[SpannedToken<'_>],
+    quoted_regions: &[crate::lexer::QuotedRegion],
+    sentence_prefix: &str,
+    index: &CardIndex,
+) -> Vec<(String, CardQuery)> {
+    extract_queries_from_clause_with_anchor_info_tokens(
+        clause_text,
+        tokens,
+        quoted_regions,
+        sentence_prefix,
+        index,
+    )
+    .into_iter()
+    .map(|(l, q, _)| (l, q))
+    .collect()
+}
+
 /// Extracts `(label, query, is_anchored_or_disjoined)` tuples from `clause_text`.
 /// `is_anchored_or_disjoined` is `true` for `MentionsCard`, `Archetype`, and constrained unquoted
 /// requirements that are disjoined (`or` / `and/or`) with an anchored requirement in the same NP or clause.
@@ -4367,14 +4392,38 @@ pub fn extract_queries_from_clause_with_anchor_info(
     sentence_prefix: &str,
     index: &CardIndex,
 ) -> Vec<(String, CardQuery, bool)> {
+    let all_tokens = tokenize_psct(clause_text);
+    let mut tokens = Vec::with_capacity(all_tokens.len());
+    let mut quoted_regions = Vec::new();
+    crate::lexer::populate_relative_clause_tokens_and_quotes(
+        clause_text,
+        &all_tokens,
+        Span::new(0, clause_text.len()),
+        &mut tokens,
+        &mut quoted_regions,
+    );
+    extract_queries_from_clause_with_anchor_info_tokens(
+        clause_text,
+        &tokens,
+        &quoted_regions,
+        sentence_prefix,
+        index,
+    )
+}
+
+pub fn extract_queries_from_clause_with_anchor_info_tokens(
+    clause_text: &str,
+    tokens: &[SpannedToken<'_>],
+    quoted_regions: &[crate::lexer::QuotedRegion],
+    sentence_prefix: &str,
+    index: &CardIndex,
+) -> Vec<(String, CardQuery, bool)> {
     let mut results: Vec<(String, CardQuery, bool)> = Vec::new();
-    let tokens = tokenize_psct(clause_text);
-    let map = ProtectionMap::build(clause_text);
 
     // 1. Extract "that mentions \"X\"" / "that specifically lists [the card] \"X\"" requirements using `logos` + `winnow`
     let mut mention_results = Vec::new();
     extract_mentions_queries(
-        &tokens,
+        tokens,
         clause_text,
         sentence_prefix,
         index,
@@ -4385,16 +4434,16 @@ pub fn extract_queries_from_clause_with_anchor_info(
     }
 
     // Scan all compositional `CardRequirementNP` phrases in the token stream
-    let mut nps = scan_clause_nps(&tokens);
+    let mut nps = scan_clause_nps(tokens);
     if nps.is_empty() && contains_ignore_ascii_case(sentence_prefix, "following monsters") {
-        if let Some(bullet_np) = parse_headless_monster_bullet_np(&tokens) {
+        if let Some(bullet_np) = parse_headless_monster_bullet_np(tokens) {
             nps.push(bullet_np);
         }
     }
 
     // 2. Extract quoted archetype requirements, enriching them with any pre/post modifiers from their enclosing `CardRequirementNP`
     let mut folded_single_arch_nps = Vec::new();
-    for q in map.quoted_regions() {
+    for q in quoted_regions {
         let inner = q.inner.slice(clause_text).trim();
         if inner.is_empty() {
             continue;
@@ -4414,10 +4463,30 @@ pub fn extract_queries_from_clause_with_anchor_info(
         }
         let before_quote = &clause_text[..q.outer.start];
         let after_quote = &clause_text[q.outer.end..];
-        let archetype_ctx = detect_archetype_context_with_card_check(
+        let has_quote_parity_mismatch = tokens.iter().any(|t| {
+            (t.span.start < q.outer.start && t.span.end > q.outer.start)
+                || (t.span.start < q.outer.end && t.span.end > q.outer.end)
+        });
+        let owned_before_toks;
+        let owned_after_toks;
+        let (before_tokens, after_tokens) = if has_quote_parity_mismatch {
+            owned_before_toks = tokenize_psct(before_quote);
+            owned_after_toks = tokenize_psct(after_quote);
+            (owned_before_toks.as_slice(), owned_after_toks.as_slice())
+        } else {
+            (
+                crate::lexer::slice_tokens_in_span(tokens, Span::new(0, q.outer.start)),
+                crate::lexer::slice_tokens_in_span(
+                    tokens,
+                    Span::new(q.outer.end, clause_text.len()),
+                ),
+            )
+        };
+        let archetype_ctx = crate::ner::detect_archetype_context_with_tokens(
             inner,
             before_quote,
-            after_quote,
+            before_tokens,
+            after_tokens,
             is_known_card,
         );
         if crate::db::is_negative_or_excluded_card_reference(clause_text, q.outer)
@@ -4436,11 +4505,11 @@ pub fn extract_queries_from_clause_with_anchor_info(
                     .iter()
                     .any(|item| matches!(item, NPItem::Quoted(_, sp) if *sp == q.outer))
             });
-            if enclosing_np.is_some_and(|np| is_np_prohibited_or_effect_reference(np, &tokens)) {
+            if enclosing_np.is_some_and(|np| is_np_prohibited_or_effect_reference(np, tokens)) {
                 continue;
             }
             let is_in_its_text = !is_known_card
-                && tokenize_psct(after_quote)
+                && after_tokens
                     .first()
                     .is_some_and(|t| t.tok == Token::InItsText);
             let (label, final_query) = match enclosing_np {
@@ -4454,7 +4523,7 @@ pub fn extract_queries_from_clause_with_anchor_info(
                         np.build_compound_archetype_query(inner, setcode, &category_suffix, index);
                     if np.except_names.is_empty() && !matches!(final_q, CardQuery::Or(..)) {
                         let base_q = final_q.clone();
-                        final_q = attach_except_clause(final_q, after_quote, index);
+                        final_q = attach_except_clause_with_tokens(final_q, after_tokens, index);
                         if final_q == base_q && !sentence_prefix.is_empty() {
                             final_q =
                                 attach_bullet_intro_except_clause(final_q, sentence_prefix, index);
@@ -4492,7 +4561,8 @@ pub fn extract_queries_from_clause_with_anchor_info(
                     } else {
                         build_archetype_query(inner, setcode, &category_suffix)
                     };
-                    let mut final_q = attach_except_clause(base_query.clone(), after_quote, index);
+                    let mut final_q =
+                        attach_except_clause_with_tokens(base_query.clone(), after_tokens, index);
                     if final_q == base_query && !sentence_prefix.is_empty() {
                         final_q =
                             attach_bullet_intro_except_clause(final_q, sentence_prefix, index);
@@ -4516,8 +4586,7 @@ pub fn extract_queries_from_clause_with_anchor_info(
             }
         } else if is_known_card {
             if let Some(card_id) = index.lookup_card_id_by_name(inner) {
-                let after_tokens = tokenize_psct(after_quote);
-                let mut stat_slice = after_tokens.as_slice();
+                let mut stat_slice = after_tokens;
                 if let Ok((post_stats, post_stats_is_or)) =
                     parse_post_stat_clause.parse_next(&mut stat_slice)
                 {
@@ -4563,8 +4632,8 @@ pub fn extract_queries_from_clause_with_anchor_info(
     //    and any unquoted disjunct branches inside mixed NPs (e.g., `1 "Elemental HERO", "Neo-Spacian", or Level 10 monster`
     //    or `"Red-Eyes Black Dragon" or 1 Dragon Effect Monster`)
     for np in &nps {
-        if is_np_followed_by_mentions_clause(np, &tokens)
-            || is_np_prohibited_or_effect_reference(np, &tokens)
+        if is_np_followed_by_mentions_clause(np, tokens)
+            || is_np_prohibited_or_effect_reference(np, tokens)
         {
             continue;
         }
@@ -4575,7 +4644,7 @@ pub fn extract_queries_from_clause_with_anchor_info(
         if !has_quoted && np.has_constraining_filter() {
             if let Some((label, q)) = np.build_unquoted_query(index) {
                 let is_disjoined_with_anchor = np.has_specific_disjunct_constraint()
-                    && is_np_disjoined_with_anchor(np, &tokens);
+                    && is_np_disjoined_with_anchor(np, tokens);
                 if !results.iter().any(|(l, _, _)| l == &label) {
                     results.push((label, q, is_disjoined_with_anchor));
                 }
@@ -4660,6 +4729,7 @@ pub(crate) fn is_np_prohibited_or_effect_reference(
                     | NPItem::NonAttr(_)
                     | NPItem::Race(_)
                     | NPItem::NonRace(_)
+                    | NPItem::NonSubType(_)
                     | NPItem::Quoted(..)
             )
         });
@@ -4906,7 +4976,25 @@ fn is_np_disjoined_with_anchor(np: &ParsedRequirementNP<'_>, tokens: &[SpannedTo
 /// Parses an Extra Deck `MaterialLine` (`"Dark Magician" + 1 Dragon monster`, `2 Level 4 monsters`,
 /// `2+ Effect Monsters`, etc.) into a composable `CardQuery` across `+`-separated material slots.
 pub fn extract_material_line_query(line_text: &str, index: &CardIndex) -> Option<CardQuery> {
-    let tokens = tokenize_psct(line_text);
+    let all_tokens = tokenize_psct(line_text);
+    let mut tokens = Vec::with_capacity(all_tokens.len());
+    let mut quoted_regions = Vec::new();
+    crate::lexer::populate_relative_clause_tokens_and_quotes(
+        line_text,
+        &all_tokens,
+        Span::new(0, line_text.len()),
+        &mut tokens,
+        &mut quoted_regions,
+    );
+    extract_material_line_query_with_tokens(line_text, &tokens, &quoted_regions, index)
+}
+
+pub fn extract_material_line_query_with_tokens(
+    line_text: &str,
+    tokens: &[SpannedToken<'_>],
+    quoted_regions: &[crate::lexer::QuotedRegion],
+    index: &CardIndex,
+) -> Option<CardQuery> {
     if tokens.is_empty() {
         return None;
     }
@@ -4974,7 +5062,7 @@ pub fn extract_material_line_query(line_text: &str, index: &CardIndex) -> Option
     }
 
     match operand_queries.len() {
-        0 => extract_queries_from_clause(line_text, index)
+        0 => extract_queries_from_clause_with_tokens(line_text, tokens, quoted_regions, "", index)
             .into_iter()
             .map(|(_, q)| q)
             .next(),
@@ -4990,6 +5078,12 @@ fn extract_mentions_queries(
     index: &CardIndex,
     results: &mut Vec<(String, CardQuery)>,
 ) {
+    if !tokens
+        .iter()
+        .any(|t| matches!(t.tok, Token::InItsText | Token::MentionsMarker))
+    {
+        return;
+    }
     let prefix_tokens = if sentence_prefix.is_empty() {
         Vec::new()
     } else {
@@ -5735,6 +5829,14 @@ fn attach_bullet_intro_except_clause(
 
 fn attach_except_clause(base: CardQuery, after_text: &str, index: &CardIndex) -> CardQuery {
     let tokens = tokenize_psct(after_text);
+    attach_except_clause_with_tokens(base, &tokens, index)
+}
+
+fn attach_except_clause_with_tokens(
+    base: CardQuery,
+    tokens: &[SpannedToken<'_>],
+    index: &CardIndex,
+) -> CardQuery {
     for (idx, tok) in tokens.iter().enumerate() {
         if !tok.in_paren
             && matches!(
@@ -5745,7 +5847,7 @@ fn attach_except_clause(base: CardQuery, after_text: &str, index: &CardIndex) ->
             break;
         }
         if tok.tok == Token::Except {
-            if is_prohibition_except(&tokens, idx) {
+            if is_prohibition_except(tokens, idx) {
                 continue;
             }
             // Do not attach an unparenthesized `, except ...` across a comma that started a new

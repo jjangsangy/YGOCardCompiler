@@ -60,6 +60,72 @@ cp -rf source dest          # NOT: cp -r source dest
 - **Terminal Timeouts**: Always pass a generous timeout (e.g., `timeout_ms: 300000`) when invoking `cargo nextest`, `cargo check`, or `cargo clippy` so incremental Rust compilation and linking are never killed mid-build.
 - **Keep Tests Fast**: Never write `#[test]` functions that loop over all 14,139 cards in debug mode or repeatedly deserialize `web/public/data/cards-index.bin` without `OnceLock` caching.
 
+## Mandatory Pre-Commit Checks (`.git/hooks/pre-commit`)
+
+- **Always run the pre-commit checks before completing any work**: Agents **must** execute `.git/hooks/pre-commit` (or all of its constituent commands below) and ensure 100% pass with zero warnings or errors before finishing a task or handoff:
+  ```bash
+  # Run the full pre-commit hook script from the repository root
+  .git/hooks/pre-commit
+
+  # Exact commands executed by .git/hooks/pre-commit:
+  cargo fmt --all -- --check
+  cargo clippy --workspace --all-targets -- -D warnings
+  cargo clippy --workspace --target wasm32-unknown-unknown -- -D warnings
+  biome lint --error-on-warnings .
+  (cd web && bunx tsc --noEmit)
+  ```
+
+## Oracle Compliance Reporting & Ratchet Workflow (`oracle-report`)
+
+The compiler's 32-bit CDB `EngineCategory` oracle, Cross-Pass internal sync invariants, and Structural/Prompt checks are shared between `tests/oracle_corpus.rs` and the dedicated `oracle-report` crate (`crates/oracle-report/src/{lib,main,watermarks,cdb,masks,evaluator,render}.rs` and Askama templates in `crates/oracle-report/templates/`). Normal `cargo nextest` runs enforce ratchet watermarks in memory and **never** write report files to disk.
+
+When improving compiler compliance or diagnosing oracle regressions, **always follow this context-window-safe workflow**:
+
+1. **Start with the Executive Summary & Pattern Clusters (Never Dump All Cards)**:
+   ```bash
+   # Print ~35-line executive summary (5 Headline KPIs, Pass 1..4 FN counts, non-zero FN bits, and top ROI targets)
+   cargo run --release --bin oracle-report -- --summary
+
+   # Include all 32 EngineCategory bits in the summary table
+   cargo run --release --bin oracle-report -- --summary --all-bits
+
+   # Group remaining Actionable FNs and Cross-Pass/Structural gaps into high-leverage pattern clusters
+   cargo run --release --bin oracle-report -- --cluster
+   ```
+2. **Pull Surgical Card Work-Slices (`--pass`, `--bit`, `--gap`, `--limit`)**:
+   - Always bound output with `--limit <N>` (default `10`) so card descriptions and multi-pass AST summaries do not flood your context window:
+   ```bash
+   # Inspect Actionable FNs attributed to a specific compiler pass (1 | 2 | 3a | 3b | 4) and category bit
+   cargo run --release --bin oracle-report -- --pass 3b --bit SEND_TO_DECK --limit 5
+   cargo run --release --bin oracle-report -- --pass 2 --bit 1117 --limit 5
+
+   # Inspect Cross-Pass internal sync gaps or Structural/Prompt gaps (clause | cost | step | extra-deck | pendulum | spsummon | prompt | all)
+   cargo run --release --bin oracle-report -- --gap step --limit 5
+   cargo run --release --bin oracle-report -- --gap cost --limit 5
+
+   # Evaluate an alternate PsctCohort (modern | early | legacy | all) or audit uncorroborated CDB noise tags
+   cargo run --release --bin oracle-report -- --cohort early --summary
+   cargo run --release --bin oracle-report -- --bit DESTROY_HAND --include-uncorroborated --limit 5
+   ```
+3. **Verify Fixes & Tighten Ratchet Watermarks**:
+   - After fixing a compiler pattern in `splitter.rs` (Pass 1), `parser.rs` (Pass 2), `ner.rs`/`query.rs` (Pass 3A), `visualizer.rs` (Pass 3B), or `gist.rs` (Pass 4), run `cargo nextest`:
+   ```bash
+   cargo nextest run -p ygo-psct-core --cargo-quiet --status-level fail --final-status-level fail -E 'binary(oracle_corpus)'
+   ```
+   - When `oracle-report --summary` or `cargo nextest` reports a `[RATCHET TIGHTEN HINT]`, generate calibrated Rust watermark tables and update `crates/oracle-report/src/watermarks.rs`:
+   ```bash
+   cargo run --release -p oracle-report -- --print-updated-watermarks
+   ```
+4. **Generate Customizable Human HTML Dashboards (`--html <PATH>`)**:
+   - To produce a self-contained single-file interactive HTML dashboard (with inline CSS/JS, KPI progress bars, sortable 32-bit + coarse-family matrix, pattern cluster cards, and expandable side-by-side Card Diff Inspector rows):
+   ```bash
+   # Default ModernPsct interactive HTML report
+   cargo run --release --bin oracle-report -- --html target/oracle-report/index.html
+
+   # Customized HTML report (e.g., all cohorts + uncorroborated CDB noise tags + custom card cap)
+   cargo run --release --bin oracle-report -- --cohort all --include-uncorroborated --max-cards 800 --html target/oracle-report/full-audit.html
+   ```
+
 ## Web Tooling (`bun`), CLI Tools (`cli-web-search`, `agent-browser`), & Filesystem Boundaries
 
 - **`node` and `npm` do NOT exist on this system**: You cannot run `node`, `npm`, or `npx`. Always use `bun` and `bunx` (e.g., `bun run build`, `bunx vite`) for all frontend package management, scripts, and builds.

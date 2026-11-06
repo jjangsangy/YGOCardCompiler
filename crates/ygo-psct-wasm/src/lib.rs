@@ -459,61 +459,59 @@ mod tests {
                 ann.entity
             );
         }
+    }
 
-        // 3. Full 14,139-card corpus invariant: every non-Normal-Monster card in the demo corpus
-        //    and representative complex corpus cards has zero unresolved EntitySpan::Card { id: 0 } entities,
-        //    and selecting any entity on multi-reference cards opens a non-empty Related Cards entry at index 0.
-        if let Some(full_index) = CardIndex::try_cached_full_corpus_index() {
-            assert!(full_index.cards().len() > 14000);
+    fn verify_corpus_selectable_entities_open_related_cards(full_index: &CardIndex) {
+        let index = CardIndex::builtin_demo_index();
+        assert!(full_index.cards().len() > 14000);
 
-            let mut unresolved_effect_cards = Vec::new();
-            for card in index.cards() {
-                if card.card_type.contains(CardType::NORMAL) && !card.card_type.is_pendulum() {
-                    continue;
-                }
-                let doc = compile_card(card, Some(full_index));
-                for ann in doc.all_entities() {
-                    if let ygo_psct_core::types::EntitySpan::Card { id: 0, name } = &ann.entity {
-                        unresolved_effect_cards.push((card.id, card.name.clone(), name.clone()));
-                    }
+        let mut unresolved_effect_cards = Vec::new();
+        for card in index.cards() {
+            if card.card_type.contains(CardType::NORMAL) && !card.card_type.is_pendulum() {
+                continue;
+            }
+            let doc = compile_card(card, Some(full_index));
+            for ann in doc.all_entities() {
+                if let ygo_psct_core::types::EntitySpan::Card { id: 0, name } = &ann.entity {
+                    unresolved_effect_cards.push((card.id, card.name.clone(), name.clone()));
                 }
             }
+        }
+        assert!(
+            unresolved_effect_cards.is_empty(),
+            "Found unresolved EntitySpan::Card {{ id: 0 }} in effect cards: {:?}",
+            &unresolved_effect_cards[..unresolved_effect_cards.len().min(20)]
+        );
+
+        // Check representative complex cards in the full 14k corpus
+        for &cid in &[
+            76794549u32, // Astrograph Sorcerer
+            23020408,    // Soul Servant
+            47222536,    // Dark Magical Circle
+            1784686,     // The Eye of Timaeus
+            92714517,    // Big Welcome Labrynth
+            23893227,    // Cyber Dragon Core
+            92731385,    // Tearlaments Kitkallos
+        ] {
+            let c = full_index.get_card(cid).expect("card in full index");
+            let doc = compile_card(c, Some(full_index));
+            for ann in doc.all_entities() {
+                if let ygo_psct_core::types::EntitySpan::Card { id: 0, name } = &ann.entity {
+                    panic!(
+                        "Unresolved EntitySpan::Card {{ id: 0, name: {name} }} on {} ({})",
+                        c.name, c.id
+                    );
+                }
+            }
+            let reqs = build_resolved_requirements(c, &doc, full_index);
+            assert!(!reqs.is_empty());
+            let expanded = expand_requirements_for_drawer(c.id, &reqs, None, full_index);
             assert!(
-                unresolved_effect_cards.is_empty(),
-                "Found unresolved EntitySpan::Card {{ id: 0 }} in effect cards: {:?}",
-                &unresolved_effect_cards[..unresolved_effect_cards.len().min(20)]
+                !expanded.is_empty() && !expanded[0].cards.is_empty(),
+                "Card {} ({}) failed to open non-empty Related Cards entry",
+                c.name,
+                c.id
             );
-
-            // Check representative complex cards in the full 14k corpus
-            for &cid in &[
-                76794549u32, // Astrograph Sorcerer
-                23020408,    // Soul Servant
-                47222536,    // Dark Magical Circle
-                1784686,     // The Eye of Timaeus
-                92714517,    // Big Welcome Labrynth
-                23893227,    // Cyber Dragon Core
-                92731385,    // Tearlaments Kitkallos
-            ] {
-                let c = full_index.get_card(cid).expect("card in full index");
-                let doc = compile_card(c, Some(full_index));
-                for ann in doc.all_entities() {
-                    if let ygo_psct_core::types::EntitySpan::Card { id: 0, name } = &ann.entity {
-                        panic!(
-                            "Unresolved EntitySpan::Card {{ id: 0, name: {name} }} on {} ({})",
-                            c.name, c.id
-                        );
-                    }
-                }
-                let reqs = build_resolved_requirements(c, &doc, full_index);
-                assert!(!reqs.is_empty());
-                let expanded = expand_requirements_for_drawer(c.id, &reqs, None, full_index);
-                assert!(
-                    !expanded.is_empty() && !expanded[0].cards.is_empty(),
-                    "Card {} ({}) failed to open non-empty Related Cards entry",
-                    c.name,
-                    c.id
-                );
-            }
         }
     }
 
@@ -532,6 +530,11 @@ mod tests {
     fn dark_magician_girl_and_mentions_cards_related_groups_invariants() {
         let demo_index = CardIndex::builtin_demo_index();
         let full_index_opt = CardIndex::try_cached_full_corpus_index();
+        #[cfg(not(target_arch = "wasm32"))]
+        assert!(
+            full_index_opt.is_some(),
+            "Full corpus index (web/public/data/cards-index.bin) must be present on host test runs"
+        );
 
         for index in std::iter::once(&demo_index).chain(full_index_opt) {
             // 1. Dark Magician Girl (`38033121`):
@@ -997,6 +1000,28 @@ mod tests {
                 check_card_invariants(card, full_index);
             }
 
+            let corpus_checks: &[fn(&CardIndex)] = &[
+                verify_corpus_selectable_entities_open_related_cards,
+                crate::components::requirement_drawer::tests::verify_full_corpus_related_cards_and_archetype_submenus,
+                verify_related_groups_defects_6_through_10_and_search_filters,
+                verify_related_groups_defects_11_through_16,
+                verify_related_groups_round_2_defects,
+                verify_related_groups_round_3_defects,
+                verify_related_groups_rounds_4_through_6_defects,
+                verify_related_groups_rounds_7_and_8_defects,
+                verify_related_groups_rounds_9_and_10_defects,
+                verify_filter_panel_capabilities_and_facets,
+            ];
+            std::thread::scope(|s| {
+                for &check in corpus_checks {
+                    s.spawn(move || check(full_index));
+                }
+            });
+        }
+    }
+
+    fn verify_related_groups_defects_6_through_10_and_search_filters(full_index: &CardIndex) {
+        {
             // Defect 6: Real `* Counter` cards (e.g. Assault Counter `76407432` on Assault Lich `86098176`)
             // and suppression of 0-card Token/Counter groups
             if let Some(lich) = full_index.get_card(86098176) {
@@ -1375,7 +1400,11 @@ mod tests {
                     );
                 }
             }
+        }
+    }
 
+    fn verify_related_groups_defects_11_through_16(full_index: &CardIndex) {
+        {
             // Defect 11: Tesea (`except a Normal Spell`), Royal Straight (`all of`), Scrap Synchron (`"Warrior" Synchro Monsters`)
             if let Some(tesea) = full_index.get_card(54092240) {
                 let doc = compile_card(tesea, Some(full_index));
@@ -1779,7 +1808,11 @@ mod tests {
                 .is_none()
             );
             assert_eq!(full_index.cards().len(), 14139);
+        }
+    }
 
+    fn verify_related_groups_round_2_defects(full_index: &CardIndex) {
+        {
             // Round 2 Defect 1: Eternal Sunshine (`28903523`) must not fabricate a self-mention group from its OPT restriction
             if let Some(es) = full_index.get_card(28903523) {
                 let doc = compile_card(es, Some(full_index));
@@ -2160,7 +2193,11 @@ mod tests {
                     );
                 }
             }
+        }
+    }
 
+    fn verify_related_groups_round_3_defects(full_index: &CardIndex) {
+        {
             // Round 3 Defect 1: `LevelKind` enforcement (`Level` excludes Xyz & Link)
             for (cid, group_title) in [
                 (84013237u32, "Level 4 Monsters"),
@@ -2439,7 +2476,11 @@ mod tests {
                     }
                 }
             }
+        }
+    }
 
+    fn verify_related_groups_rounds_4_through_6_defects(full_index: &CardIndex) {
+        {
             // Round 4 Defect 1: Normal/Continuous Spell/Trap, Ritual/Pendulum/Normal/Fusion/Synchro/Xyz/Link Monster, and Tuner groups
             if let Some(thrust) = full_index.get_card(35269904) {
                 let doc = compile_card(thrust, Some(full_index));
@@ -2925,7 +2966,11 @@ mod tests {
                 );
                 assert!(q_group.cards.iter().all(|c| c.atk == -2));
             }
+        }
+    }
 
+    fn verify_related_groups_rounds_7_and_8_defects(full_index: &CardIndex) {
+        {
             // Round 7 Defect 1: In CorpusCategoryFilter::All, CardType::NORMAL matches only Normal Monsters (722 cards, 0 Spells/Traps),
             // and CardType::NORMAL | CardType::EFFECT matches only Normal or Effect Monsters (0 Spells/Traps)
             {
@@ -3303,7 +3348,11 @@ mod tests {
                     "Summoned Skull CardSummary must match 'Archfiend' archetype via its packed setcode"
                 );
             }
+        }
+    }
 
+    fn verify_related_groups_rounds_9_and_10_defects(full_index: &CardIndex) {
+        {
             // Round 9 Defect 1: Passive OPT, turn-lock, multi-word except, negative control, self-uniqueness, and name-change self-references
             for self_leak_cid in [
                 14198496u32, // Mystic Piper
@@ -3645,7 +3694,11 @@ mod tests {
                 assert_eq!(ritual_filter.active_facet_count(), 0);
                 assert_eq!(ritual_filter.total_active_filter_count(), 1);
             }
+        }
+    }
 
+    fn verify_filter_panel_capabilities_and_facets(full_index: &CardIndex) {
+        {
             // Comprehensive 14k corpus verification for all primary categories, Spell/Trap subtypes,
             // Monster Frames, Monster Abilities, Scale, and ATK/DEF filters
             {

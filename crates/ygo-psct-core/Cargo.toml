@@ -5,6 +5,10 @@ edition.workspace = true
 license.workspace = true
 description = "Pure-Rust Yu-Gi-Oh! PSCT compiler, NER disambiguator, requirement query engine, mechanic visualizer, and SVG card renderer"
 
+[lib]
+test = false
+doctest = false
+
 [dependencies]
 aho-corasick.workspace = true
 bincode.workspace = true
@@ -15,19 +19,6 @@ serde.workspace = true
 serde_json.workspace = true
 winnow.workspace = true
 
-[dev-dependencies]
-proptest.workspace = true
-insta.workspace = true
-oracle-report = { path = "../oracle-report" }
-
 [[test]]
 name = "golden_rulings"
 path = "../../tests/golden_rulings.rs"
-
-[[test]]
-name = "oracle_corpus"
-path = "../../tests/oracle_corpus.rs"
-
-[[test]]
-name = "visual_similarity"
-path = "../../tests/visual_similarity.rs"

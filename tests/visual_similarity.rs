@@ -309,12 +309,8 @@ fn missing_icon_img_score(report: &ygo_psct_core::svg_card::VisualAuditReport) -
     report.property_icon_ssim.unwrap_or(1.0)
 }
 
-#[test]
-fn stratified_random_sample_across_14000_card_corpus_validates_all_frames_and_icons() {
+pub fn verify_stratified_random_sample_across_14000_card_corpus(index: &CardIndex) {
     let root = repo_root();
-    let Some(index) = CardIndex::try_cached_full_corpus_index() else {
-        return;
-    };
     assert!(index.cards().len() >= 13500);
 
     // Deterministic xorshift64 PRNG to sample 240 random cards across all frames & subtypes

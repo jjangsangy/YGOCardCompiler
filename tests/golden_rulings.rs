@@ -1,3 +1,8 @@
+mod archetype_tests;
+mod core_unit_tests;
+mod gist_tests;
+mod visual_similarity;
+
 use ygo_psct_core::db::CardIndex;
 use ygo_psct_core::query::{CardCategoryFilter, CardQuery, CmpOp, StatKind};
 use ygo_psct_core::svg_card::{compute_card_svg_layout, ArtworkViewport};
@@ -456,11 +461,7 @@ fn astrograph_sorcerer_conjoined_dragon_archetypes_and_card_references() {
     assert_eq!(rep_archetypes, vec!["Dark Magician"]);
 }
 
-#[test]
-fn compositional_and_disjunctive_query_invariants_across_report_edge_cases() {
-    let index = CardIndex::try_cached_full_corpus_index()
-        .expect("web/public/data/cards-index.bin must exist");
-
+pub(crate) fn verify_compositional_and_disjunctive_query_invariants(index: &CardIndex) {
     // 1. A.I.'s Show (`54374642`): `While you control a Link-3 or higher "@Ignister" monster`
     //    Must preserve `Link >= 3` conjoined with `Archetype("@Ignister")`.
     let ais_show_clause = r#"While you control a Link-3 or higher "@Ignister" monster"#;

@@ -1,0 +1,2421 @@
+pub mod lexer_tests {
+    use ygo_psct_core::lexer::*;
+
+    #[test]
+    fn protects_punctuation_inside_quotes_and_parens() {
+        let text = r#"If "D.D. Crow" or "Number 39: Utopia" is in your GY (Quick Effect): Target 1 "B.E.S. Big Core"; destroy it."#;
+        let map = ProtectionMap::build(text);
+
+        // The colon in "Number 39: Utopia" must be protected
+        let utopia_colon = text.find("39:").unwrap() + 2;
+        assert!(map.is_protected(utopia_colon));
+
+        // The top-level colon after (Quick Effect) must NOT be protected
+        let top_colon = find_top_level_byte(text, &map, b':').unwrap();
+        assert_eq!(&text[top_colon..top_colon + 1], ":");
+        assert!(top_colon > utopia_colon);
+
+        // The top-level semicolon must NOT be protected
+        let top_semi = find_top_level_byte(text, &map, b';').unwrap();
+        assert_eq!(&text[top_semi..top_semi + 1], ";");
+    }
+
+    #[test]
+    fn logos_lexer_handles_doubled_and_embedded_card_name_quotes() {
+        let k9 = r#"You can only activate 1 ""A Case for K9"" per turn."#;
+        let map_k9 = ProtectionMap::build(k9);
+        assert_eq!(map_k9.quoted_regions().len(), 1);
+        assert_eq!(
+            map_k9.quoted_regions()[0].inner.slice(k9),
+            r#""A Case for K9""#
+        );
+
+        let regulus = r#"You can only use each effect of "Therion "King" Regulus" once per turn."#;
+        let map_reg = ProtectionMap::build(regulus);
+        assert_eq!(map_reg.quoted_regions().len(), 1);
+        assert_eq!(
+            map_reg.quoted_regions()[0].inner.slice(regulus),
+            r#"Therion "King" Regulus"#
+        );
+
+        let maxx_c = r#"You can only use this effect of "Maxx "C"" once per turn."#;
+        let map_maxx = ProtectionMap::build(maxx_c);
+        assert_eq!(map_maxx.quoted_regions().len(), 1);
+        assert_eq!(
+            map_maxx.quoted_regions()[0].inner.slice(maxx_c),
+            r#"Maxx "C""#
+        );
+
+        let tokens = tokenize_psct(regulus);
+        let quoted_tok = tokens.iter().find(|t| t.tok == Token::Quoted).unwrap();
+        assert_eq!(quoted_tok.unquoted_inner(), r#"Therion "King" Regulus"#);
+    }
+}
+
+pub mod splitter_tests {
+    use ygo_psct_core::splitter::*;
+    use ygo_psct_core::types::{Block, CardType, RestrictionKind};
+
+    #[test]
+    fn splits_periods_inside_quotes_without_false_breaks() {
+        let text = r#"If "D.D. Crow" or "B.E.S. Big Core" is on the field: You can add 1 "U.A. Stadium" from your Deck to your hand. You can only use this effect of "D.D. Test" once per turn."#;
+        let (_, blocks) = split_card_text(text, Some(CardType::MONSTER | CardType::EFFECT));
+        assert_eq!(blocks.len(), 2);
+        assert!(matches!(blocks[0], Block::NumberedEffect { index: 1, .. }));
+        assert!(matches!(
+            blocks[1],
+            Block::RestrictionBlock {
+                kind: RestrictionKind::HardOncePerTurnUse,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn distinguishes_inherent_vs_activated_summon() {
+        let cyber_dragon =
+            "If only your opponent controls a monster, you can Special Summon this card (from your hand).";
+        let (_, blocks) = split_card_text(cyber_dragon, Some(CardType::MONSTER | CardType::EFFECT));
+        assert_eq!(blocks.len(), 1);
+        assert!(matches!(blocks[0], Block::InherentSummon { .. }));
+    }
+
+    #[test]
+    fn groups_continuation_sentences_and_bullets() {
+        let text = "Activate 1 of these effects;\n● Special Summon 1 monster from your GY. Its effects are negated.\n● Draw 1 card.";
+        let (_, blocks) = split_card_text(text, Some(CardType::SPELL));
+        assert_eq!(blocks.len(), 1);
+        if let Block::NumberedEffect { index, bullets, .. } = &blocks[0] {
+            assert_eq!(*index, 1);
+            assert_eq!(bullets.len(), 2);
+        } else {
+            panic!("Expected NumberedEffect");
+        }
+    }
+
+    #[test]
+    fn classifies_restrictions_and_footnotes_on_fenrir_ash_branded_prosperity() {
+        // 1. Kashtira Fenrir: InherentSummon + OPT RestrictionBlock + ① + ②
+        let fenrir = "If you control no monsters, you can Special Summon this card (from your hand). You can only use each of the following effects of \"Kashtira Fenrir\" once per turn. During your Main Phase: You can add 1 \"Kashtira\" monster from your Deck to your hand. When this card declares an attack, or if your opponent activates a monster effect (except during the Damage Step): You can target 1 face-up card your opponent controls; banish it, face-down.";
+        let (_, fenrir_blocks) =
+            split_card_text(fenrir, Some(CardType::MONSTER | CardType::EFFECT));
+        assert_eq!(fenrir_blocks.len(), 4);
+        assert!(matches!(fenrir_blocks[0], Block::InherentSummon { .. }));
+        assert!(matches!(
+            fenrir_blocks[1],
+            Block::RestrictionBlock {
+                kind: RestrictionKind::HardOncePerTurnUse,
+                ..
+            }
+        ));
+        assert!(matches!(
+            fenrir_blocks[2],
+            Block::NumberedEffect { index: 1, .. }
+        ));
+        assert!(matches!(
+            fenrir_blocks[3],
+            Block::NumberedEffect { index: 2, .. }
+        ));
+
+        // 2. Ash Blossom & Joyous Spring: ① with 3 bullets + OPT RestrictionBlock + TriviaGap + FlavorOrReminder footnote
+        let ash = "When a card or effect is activated that includes any of these effects (Quick Effect): You can discard this card; negate that effect.\n● Add a card(s) from the Deck to the hand.\n● Special Summon a Monster Card(s) from the Deck.\n● Send a card(s) from the Deck to the GY.\nYou can only use this effect of \"Ash Blossom & Joyous Spring\" once per turn.\n\n* The above text is unofficial and describes the card's functionality in the OCG.";
+        let (_, ash_blocks) = split_card_text(
+            ash,
+            Some(CardType::MONSTER | CardType::EFFECT | CardType::TUNER),
+        );
+        let ash_numbered: Vec<_> = ash_blocks
+            .iter()
+            .filter(|b| matches!(b, Block::NumberedEffect { .. }))
+            .collect();
+        assert_eq!(ash_numbered.len(), 1);
+        assert!(matches!(
+            ash_blocks.last(),
+            Some(Block::FlavorOrReminder { .. })
+        ));
+
+        // 3. Branded Fusion: ① + turn-wide lock RestrictionBlock + OPT RestrictionBlock
+        let branded = "Fusion Summon 1 Fusion Monster that mentions \"Fallen of Albaz\" as material from your Extra Deck, using 2 monsters from your hand, Deck, or field as Fusion Material. You cannot Special Summon monsters from the Extra Deck, except Fusion Monsters, the turn you activate this card. You can only activate 1 \"Branded Fusion\" per turn.";
+        let (_, branded_blocks) = split_card_text(branded, Some(CardType::SPELL));
+        assert_eq!(branded_blocks.len(), 3);
+        assert!(matches!(
+            branded_blocks[0],
+            Block::NumberedEffect { index: 1, .. }
+        ));
+        assert!(matches!(
+            branded_blocks[1],
+            Block::RestrictionBlock {
+                kind: RestrictionKind::OtherRestriction,
+                ..
+            }
+        ));
+        assert!(matches!(
+            branded_blocks[2],
+            Block::RestrictionBlock {
+                kind: RestrictionKind::HardOncePerTurnActivate,
+                ..
+            }
+        ));
+
+        // 4. Pot of Prosperity: ① + OPT RestrictionBlock + turn-wide draw lock RestrictionBlock
+        let prosperity = "Banish 3 or 6 cards of your choice from your Extra Deck, face-down; for the rest of this turn after this card resolves, any damage your opponent takes is halved, also excavate cards from the top of your Deck equal to the number of cards banished, add 1 excavated card to your hand, place the rest on the bottom of your Deck in any order. You can only activate 1 \"Pot of Prosperity\" per turn. You cannot draw cards by card effects the turn you activate this card.";
+        let (_, prosp_blocks) = split_card_text(prosperity, Some(CardType::SPELL));
+        assert_eq!(prosp_blocks.len(), 3);
+        assert!(matches!(
+            prosp_blocks[0],
+            Block::NumberedEffect { index: 1, .. }
+        ));
+        assert!(matches!(
+            prosp_blocks[1],
+            Block::RestrictionBlock {
+                kind: RestrictionKind::HardOncePerTurnActivate,
+                ..
+            }
+        ));
+        assert!(matches!(
+            prosp_blocks[2],
+            Block::RestrictionBlock {
+                kind: RestrictionKind::OtherRestriction,
+                ..
+            }
+        ));
+
+        // 5. Qliphort Scout (Pendulum Normal Monster): Pendulum box has ① NumberedEffect,
+        //    Monster box with "C:\\sophia\\zefra.exe" flavor text has zero NumberedEffect blocks
+        let qliphort_scout = "[ Pendulum Effect ]\nOnce per turn: You can pay 800 LP; add 1 \"Qli\" card from your Deck to your hand, except \"Qliphort Scout\".\n----------------------------------------\n[ Flavor Text ]\nBooting up in Replica Mode…\nAn error has occurred when executing C:\\sophia\\zefra.exe\nUnknown publisher.\nAllow C:\\tierra\\qliphort.exe ? <Y/N>...[Y]\nBooting in Autonomy Mode…";
+        let (pend_blocks, monster_blocks) = split_card_text(
+            qliphort_scout,
+            Some(CardType::MONSTER | CardType::NORMAL | CardType::PENDULUM),
+        );
+        assert!(pend_blocks
+            .iter()
+            .any(|b| matches!(b, Block::NumberedEffect { index: 1, .. })));
+        assert!(!monster_blocks
+            .iter()
+            .any(|b| matches!(b, Block::NumberedEffect { .. })));
+        assert!(monster_blocks
+            .iter()
+            .filter(|b| !matches!(b, Block::HeaderMarker { .. } | Block::TriviaGap { .. }))
+            .all(|b| matches!(b, Block::FlavorOrReminder { .. })));
+    }
+}
+
+pub mod parser_tests {
+    use ygo_psct_core::parser::*;
+    use ygo_psct_core::types::{ConjunctionKind, Span};
+
+    #[test]
+    fn parses_condition_cost_and_conjunctions_losslessly() {
+        let text = r#"If this card is Normal or Special Summoned: You can discard 1 card; destroy 1 card on the field, and if you do, draw 1 card, then banish 1 card from your GY."#;
+        let sent = parse_sentence(text, Span::new(0, text.len()));
+        assert!(sent.condition.is_some());
+        assert!(sent.cost_or_target.is_some());
+        assert_eq!(sent.resolution.sub_clauses.len(), 3);
+        assert_eq!(sent.resolution.sub_clauses[0].leading_conjunction, None);
+        assert_eq!(
+            sent.resolution.sub_clauses[1]
+                .leading_conjunction
+                .as_ref()
+                .unwrap()
+                .kind,
+            ConjunctionKind::AndIfYouDo
+        );
+        assert_eq!(
+            sent.resolution.sub_clauses[2]
+                .leading_conjunction
+                .as_ref()
+                .unwrap()
+                .kind,
+            ConjunctionKind::Then
+        );
+
+        // Verify lossless leaf reconstruction
+        let mut leaves = Vec::new();
+        sent.collect_leaf_spans(&mut leaves);
+        let reconstructed: String = leaves.iter().map(|s| s.slice(text)).collect();
+        assert_eq!(reconstructed, text);
+    }
+
+    #[test]
+    fn parses_rokket_loader_and_clause_queries_across_condition_cost_and_resolution() {
+        use ygo_psct_core::compile_card_text;
+        use ygo_psct_core::db::CardIndex;
+        use ygo_psct_core::lexer::LevelKind;
+        use ygo_psct_core::query::{CardCategoryFilter, CardQuery, CmpOp};
+        use ygo_psct_core::types::{Attribute, Block, Race};
+
+        let index = CardIndex::builtin_demo_index();
+        let rokket_loader_text = "If this card is Normal or Special Summoned: You can add 1 Level 7 DARK Dragon monster from your Deck to your hand, also you cannot Special Summon from the Extra Deck for the rest of this turn, except DARK monsters. You can target 1 face-up monster on the field and declare 1 Attribute; that monster becomes that Attribute until the end of this turn. You can only use each effect of \"Rokket Loader\" once per turn.";
+        let doc = compile_card_text(rokket_loader_text, None, Some(&index));
+        assert_eq!(doc.reconstruct(), rokket_loader_text);
+
+        let Block::NumberedEffect { sentences, .. } = &doc.monster_blocks[0] else {
+            panic!("Expected NumberedEffect on Rokket Loader");
+        };
+        let sent = &sentences[0];
+        assert_eq!(sent.resolution.sub_clauses.len(), 2);
+        let expected_lv7_dark_dragon = CardQuery::And(vec![
+            CardQuery::LevelRankLink {
+                kind: LevelKind::Level,
+                op: CmpOp::Eq,
+                value: 7,
+            },
+            CardQuery::Attribute(Attribute::DARK.bits()),
+            CardQuery::Race(Race::DRAGON.bits()),
+            CardQuery::Category(CardCategoryFilter::Monster),
+        ]);
+        assert!(
+            sent.all_queries().contains(&&expected_lv7_dark_dragon),
+            "Rokket Loader parsed sentence must include Level 7 DARK Dragon monster query"
+        );
+    }
+}
+
+pub mod ner_tests {
+    use ygo_psct_core::db::CardIndex;
+    use ygo_psct_core::ner::*;
+    use ygo_psct_core::types::{EntitySpan, Span};
+
+    #[test]
+    fn longest_match_prefers_toon_dark_magician_girl() {
+        let ner = NerEngine::new(vec![
+            GazetteerEntry {
+                canonical_name: "Toon".to_string(),
+                card_id: None,
+                setcode: Some(0x62),
+                is_counter: false,
+            },
+            GazetteerEntry {
+                canonical_name: "Dark Magician".to_string(),
+                card_id: Some(46986414),
+                setcode: Some(0x10a2),
+                is_counter: false,
+            },
+            GazetteerEntry {
+                canonical_name: "Dark Magician Girl".to_string(),
+                card_id: Some(38033121),
+                setcode: Some(0x20a2),
+                is_counter: false,
+            },
+            GazetteerEntry {
+                canonical_name: "Toon Dark Magician Girl".to_string(),
+                card_id: Some(90960358),
+                setcode: Some(0x62),
+                is_counter: false,
+            },
+        ]);
+
+        let hits =
+            ner.find_longest_matches("Special Summon 1 Toon Dark Magician Girl from your hand");
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].1.canonical_name, "Toon Dark Magician Girl");
+        assert_eq!(hits[0].1.card_id, Some(90960358));
+    }
+
+    #[test]
+    fn disambiguates_eye_of_timaeus_archetype_vs_card() {
+        let ner = NerEngine::new(vec![GazetteerEntry {
+            canonical_name: "Dark Magician".to_string(),
+            card_id: Some(46986414),
+            setcode: Some(0x10a2),
+            is_counter: false,
+        }]);
+
+        let timaeus = r#"Target 1 "Dark Magician" monster you control"#;
+        let leaves = annotate_clause_span(timaeus, Span::new(0, timaeus.len()), &ner, None);
+        let entities: Vec<_> = leaves
+            .iter()
+            .filter(|l| !matches!(l.entity, EntitySpan::PlainText))
+            .collect();
+        assert_eq!(entities.len(), 1);
+        assert!(matches!(
+            &entities[0].entity,
+            EntitySpan::Archetype { name, .. } if name == "Dark Magician"
+        ));
+
+        let circle = r#"Add 1 "Dark Magician" from your Deck to your hand"#;
+        let leaves2 = annotate_clause_span(circle, Span::new(0, circle.len()), &ner, None);
+        let entities2: Vec<_> = leaves2
+            .iter()
+            .filter(|l| !matches!(l.entity, EntitySpan::PlainText))
+            .collect();
+        assert_eq!(entities2.len(), 1);
+        assert!(matches!(
+            &entities2[0].entity,
+            EntitySpan::Card { id: 46986414, name } if name == "Dark Magician"
+        ));
+    }
+
+    #[test]
+    fn winnow_archetype_grammar_handles_compositional_modifiers_and_in_its_text_card_mentions() {
+        // 1. Compositional post-quote modifiers: `"Number" Dragon Xyz Monster`, `"Amazoness" Warrior monster`, `"Qli" Tributes`
+        assert_eq!(
+            detect_archetype_category_suffix(" Dragon Xyz Monster from your Extra Deck", false),
+            Some("Xyz Monster".to_string())
+        );
+        assert_eq!(
+            detect_archetype_category_suffix(" Warrior monster in your GY", false),
+            Some("monster".to_string())
+        );
+        assert_eq!(
+            detect_archetype_category_suffix(" or \"Shiranui\" Synchro or Link Monster", false),
+            Some("monster".to_string())
+        );
+        assert_eq!(
+            detect_archetype_category_suffix(" Tributes to Normal Summon", false),
+            Some("monsters".to_string())
+        );
+        assert_eq!(
+            detect_archetype_category_suffix(" / \"Fire Formation\" cards", false),
+            Some("cards".to_string())
+        );
+        assert_eq!(
+            detect_archetype_category_suffix(" and/or 1 \"Constellar\" card", false),
+            Some("card".to_string())
+        );
+        assert_eq!(
+            detect_archetype_category_suffix(" or 1 \"Branded\" Spell/Trap", true),
+            None
+        );
+        assert_eq!(
+            detect_archetype_category_suffix(
+                " or Level 4 or higher Machine-Type \"Morphtronic\" monster",
+                true
+            ),
+            None
+        );
+
+        // 2. `"specifically lists the card 'X' in its text"` must classify as EntitySpan::Card, NOT Archetype!
+        let ner = NerEngine::new(vec![GazetteerEntry {
+            canonical_name: "Elemental HERO Neos".to_string(),
+            card_id: Some(89943723),
+            setcode: Some(0x3008),
+            is_counter: false,
+        }]);
+        let brave_neos = r#"Add 1 Spell/Trap that specifically lists the card "Elemental HERO Neos" in its text from your Deck to your hand."#;
+        let leaves = annotate_clause_span(brave_neos, Span::new(0, brave_neos.len()), &ner, None);
+        let card_entities: Vec<_> = leaves
+            .iter()
+            .filter(|l| matches!(l.entity, EntitySpan::Card { id: 89943723, .. }))
+            .collect();
+        assert_eq!(card_entities.len(), 1);
+    }
+
+    #[test]
+    fn lookup_single_card_id_and_annotate_clause_do_not_initialize_full_automaton() {
+        let index = CardIndex::builtin_demo_index();
+        let ner = index.ner();
+        assert!(
+            !ner.is_automaton_initialized(),
+            "CardIndex construction must not eagerly initialize full AhoCorasick automaton"
+        );
+
+        // 1. Exact card lookups (case-insensitive) resolve in O(1) without building the automaton
+        assert_eq!(
+            lookup_single_card_id("Dark Magician", ner, Some(&index)),
+            Some(46986414)
+        );
+        assert_eq!(
+            lookup_single_card_id("dark magician", ner, Some(&index)),
+            Some(46986414)
+        );
+        assert_eq!(
+            lookup_single_card_id("DARK MAGICIAN GIRL", ner, None),
+            Some(38033121)
+        );
+        assert!(!ner.is_automaton_initialized());
+
+        // 2. Non-exact / archetype / substring misses return None without building the automaton
+        for miss in [
+            "Labrynth",
+            "Tearlaments",
+            "Dark Magician monster",
+            "Nonexistent Card Name",
+            "Special Summon 1 Dark Magician",
+        ] {
+            assert_eq!(lookup_single_card_id(miss, ner, Some(&index)), None);
+            assert_eq!(lookup_single_card_id(miss, ner, None), None);
+        }
+        assert!(
+            !ner.is_automaton_initialized(),
+            "lookup_single_card_id misses must never trigger lazy AhoCorasick compilation"
+        );
+
+        // 3. Full clause annotation with quoted archetypes and cards also keeps the automaton uninitialized
+        let clause = r#"Special Summon 1 "Labrynth" monster from your hand or Deck, then add 1 "Dark Magician" from your GY to your hand."#;
+        let leaves = annotate_clause_span(clause, Span::new(0, clause.len()), ner, Some(&index));
+        assert!(leaves.iter().any(
+            |l| matches!(&l.entity, EntitySpan::Archetype { name, .. } if name == "Labrynth")
+        ));
+        assert!(leaves.iter().any(
+            |l| matches!(&l.entity, EntitySpan::Card { id: 46986414, name } if name == "Dark Magician")
+        ));
+        assert!(!ner.is_automaton_initialized());
+    }
+}
+
+pub mod visualizer_tests {
+    use ygo_psct_core::types::ConjunctionKind;
+    use ygo_psct_core::visualizer::*;
+
+    #[test]
+    fn twin_twisters_cost_vs_dark_world_dealings_effect_discard() {
+        let twin_cost = "Discard 1 card, then target up to 2 Spells/Traps on the field";
+        let steps = extract_steps_from_clause(twin_cost, StepTiming::Cost, None, None);
+        assert_eq!(steps.len(), 1);
+        assert_eq!(steps[0].timing, StepTiming::Cost);
+        assert_eq!(steps[0].move_reason, Some(MoveReason::Discard));
+        assert_eq!(steps[0].from_zones, vec![DuelZone::Hand]);
+        assert_eq!(steps[0].to_zone, Some(DuelZone::GY));
+
+        let dwd_res2 = "each player discards 1 card.";
+        let steps2 = extract_steps_from_clause(
+            dwd_res2,
+            StepTiming::Resolution,
+            Some(ConjunctionKind::Then),
+            None,
+        );
+        assert_eq!(steps2.len(), 1);
+        assert_eq!(steps2[0].timing, StepTiming::Resolution);
+        assert_eq!(steps2[0].conjunction, Some(ConjunctionKind::Then));
+        assert_eq!(steps2[0].move_reason, Some(MoveReason::Discard));
+    }
+
+    #[test]
+    fn infers_accurate_zones_for_branded_fusion_and_tearlaments_kitkallos() {
+        // Branded Fusion: SpecialSummon from ExtraDeck only (ignoring "using 2 monsters from your hand, Deck, or field")
+        let branded = "Fusion Summon 1 Fusion Monster that mentions \"Fallen of Albaz\" as material from your Extra Deck, using 2 monsters from your hand, Deck, or field as Fusion Material.";
+        let branded_steps = extract_steps_from_clause(branded, StepTiming::Resolution, None, None);
+        assert_eq!(branded_steps.len(), 1);
+        assert_eq!(
+            branded_steps[0].move_reason,
+            Some(MoveReason::SpecialSummon)
+        );
+        assert_eq!(branded_steps[0].from_zones, vec![DuelZone::ExtraDeck]);
+        assert_eq!(branded_steps[0].to_zone, Some(DuelZone::MonsterZone));
+
+        // Tearlaments Kitkallos Effect ②: Special Summon from Hand or GY -> MonsterZone, then send targeted monster from MonsterZone -> GY
+        let kit_ss = "Special Summon 1 \"Tearlaments\" monster from your hand or GY";
+        let kit_ss_steps = extract_steps_from_clause(kit_ss, StepTiming::Resolution, None, None);
+        assert_eq!(kit_ss_steps.len(), 1);
+        assert_eq!(
+            kit_ss_steps[0].from_zones,
+            vec![DuelZone::Hand, DuelZone::GY]
+        );
+        assert_eq!(kit_ss_steps[0].to_zone, Some(DuelZone::MonsterZone));
+
+        let kit_send = "send the targeted monster to the GY.";
+        let kit_send_steps = extract_steps_from_clause(
+            kit_send,
+            StepTiming::Resolution,
+            Some(ConjunctionKind::AndIfYouDo),
+            None,
+        );
+        assert_eq!(kit_send_steps.len(), 1);
+        assert_eq!(kit_send_steps[0].from_zones, vec![DuelZone::MonsterZone]);
+        assert_eq!(kit_send_steps[0].to_zone, Some(DuelZone::GY));
+    }
+}
+
+pub mod svg_card_tests {
+    use ygo_psct_core::db::CardIndex;
+    use ygo_psct_core::svg_card::*;
+
+    #[test]
+    fn lore_typography_maintains_screen_readable_font_sizes_across_all_lengths() {
+        // Short Normal Monster flavor text (e.g. Dark Magician, 51 chars)
+        let (dm_px, dm_lh) = compute_lore_typography(51, true);
+        assert!(
+            dm_px >= 32.0,
+            "Expected >= 32px for short monster flavor text, got {dm_px}"
+        );
+        assert!(dm_lh >= 1.24);
+
+        // Medium Normal Monster flavor text (e.g. Blue-Eyes White Dragon, 150 chars)
+        let (bewd_px, bewd_lh) = compute_lore_typography(150, true);
+        assert!(
+            bewd_px >= 29.5,
+            "Expected >= 29.5px for medium monster flavor text, got {bewd_px}"
+        );
+        assert!(bewd_lh >= 1.22);
+
+        // Long Effect Monster text (e.g. Relinquished / Nirvana High Paladin / Dragoon, 450+ chars)
+        let (long_px, long_lh) = compute_lore_typography(550, true);
+        assert!(
+            long_px >= 26.5,
+            "Expected >= 26.5px minimum SVG font size for long monster text so it remains readable and scrolls, got {long_px}"
+        );
+        assert!(long_lh >= 1.20);
+
+        // Spells and Traps
+        let (short_spell_px, _) = compute_lore_typography(100, false);
+        let (long_spell_px, _) = compute_lore_typography(620, false);
+        assert!(short_spell_px >= 31.0);
+        assert!(long_spell_px >= 26.5);
+
+        // Verify across builtin demo index
+        let index = CardIndex::builtin_demo_index();
+        for card in index.cards() {
+            let layout = compute_card_svg_layout(card);
+            assert!(
+                layout.lore_box.font_size_px >= 26.5,
+                "Card {} (#{}) lore_box.font_size_px too small: {}",
+                card.name,
+                card.id,
+                layout.lore_box.font_size_px
+            );
+        }
+    }
+}
+
+pub mod fuzzy_tests {
+    use ygo_psct_core::db::CardIndex;
+    use ygo_psct_core::fuzzy::*;
+
+    const TORTURE_QUERIES: &[(&str, &str)] = &[
+        // Exact / ambiguous base
+        ("dark magician", "Dark Magician"),
+        ("utopia", "Number 39: Utopia"),
+        // Missing / joined punctuation
+        ("sp little knight", "S:P Little Knight"),
+        ("dd crow", "D.D. Crow"),
+        ("ddd wave high king caesar", "D/D/D Wave High King Caesar"),
+        ("blue eyes white dragon", "Blue-Eyes White Dragon"),
+        ("blueeyes white dragon", "Blue-Eyes White Dragon"),
+        ("magicians rod", "Magician's Rod"),
+        ("magician's souls", "Magicians' Souls"),
+        ("evil twin ki sikil", "Evil★Twin Ki-sikil"),
+        ("eviltwin kisikil", "Evil★Twin Ki-sikil"),
+        ("maliss p march hare", "Maliss <P> March Hare"),
+        ("k9 00 lupis", "K9-ØØ Lupis"),
+        // Typos & transpositions
+        ("barone de fluer", "Baronne de Fleur"),
+        ("tearlament kitkalos", "Tearlaments Kitkallos"),
+        ("solem judgement", "Solemn Judgment"),
+        ("infinte impermanance", "Infinite Impermanence"),
+        ("pot of prospertiy", "Pot of Prosperity"),
+        // Incomplete / dropped / reordered / initialisms
+        ("ash blos", "Ash Blossom & Joyous Spring"),
+        ("chaos max", "Blue-Eyes Chaos MAX Dragon"),
+        ("aa zeus", "Divine Arsenal AA-ZEUS - Sky Thunder"),
+        ("blue eyes dragon", "Blue-Eyes White Dragon"),
+        ("fleur baronne", "Baronne de Fleur"),
+        ("bewd", "Blue-Eyes White Dragon"),
+        ("dmg", "Dark Magician Girl"),
+    ];
+
+    #[test]
+    fn torture_queries_rank_top_1_on_candidate_set() {
+        let candidate_names = [
+            "Dark Magician",
+            "Dark Magician Girl",
+            "Toon Dark Magician",
+            "Skilled Dark Magician",
+            "Number 39: Utopia",
+            "Number 39: Utopia Double",
+            "Number 39: Utopia Rising",
+            "Number S39: Utopia the Lightning",
+            "S:P Little Knight",
+            "I:P Masquerena",
+            "D.D. Crow",
+            "D.D. Warrior Lady",
+            "D/D/D Wave High King Caesar",
+            "D/D/D Wave King Caesar",
+            "Blue-Eyes White Dragon",
+            "Blue-Eyes Alternative White Dragon",
+            "Blue-Eyes Jet Dragon",
+            "Blue-Eyes Chaos MAX Dragon",
+            "Magician's Rod",
+            "Magicians' Souls",
+            "Evil★Twin Ki-sikil",
+            "Evil★Twin Lil-la",
+            "Evil★Twins Ki-sikil & Lil-la",
+            "Maliss <P> March Hare",
+            "Maliss <P> White Rabbit",
+            "K9-ØØ Lupis",
+            "Baronne de Fleur",
+            "Chevalier de Fleur",
+            "Tearlaments Kitkallos",
+            "Tearlaments Reinoheart",
+            "Solemn Judgment",
+            "Solemn Warning",
+            "Infinite Impermanence",
+            "Pot of Prosperity",
+            "Pot of Desires",
+            "Ash Blossom & Joyous Spring",
+            "Divine Arsenal AA-ZEUS - Sky Thunder",
+        ];
+
+        let entries: Vec<(&str, SearchEntry)> = candidate_names
+            .iter()
+            .map(|&name| {
+                let mentions = match name {
+                    "Dark Magician" => 40,
+                    "Blue-Eyes White Dragon" => 35,
+                    "Number 39: Utopia" => 20,
+                    _ => 0,
+                };
+                (name, SearchEntry::new(name, mentions))
+            })
+            .collect();
+
+        for &(query_str, expected_top) in TORTURE_QUERIES {
+            let pq = PreparedQuery::new(query_str);
+            let mut scored: Vec<(i32, &str)> = entries
+                .iter()
+                .filter_map(|(name, entry)| entry.score(&pq).map(|s| (s, *name)))
+                .collect();
+            scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(b.1)));
+            assert!(
+                !scored.is_empty(),
+                "Query '{query_str}' returned no matches"
+            );
+            assert_eq!(
+                scored[0].1,
+                expected_top,
+                "Query '{query_str}' expected Top-1 '{expected_top}', got '{}' (top 3: {:?})",
+                scored[0].1,
+                &scored[..scored.len().min(3)]
+            );
+        }
+    }
+
+    pub fn verify_torture_queries_against_full_14k_corpus(index: &CardIndex) {
+        for &(query_str, expected_top) in TORTURE_QUERIES.iter().step_by(5) {
+            let (total, results) = index.search_cards_by_name(query_str, None, 5);
+            assert!(total > 0, "Query '{query_str}' returned 0 results");
+            assert_eq!(
+                results[0].name, expected_top,
+                "Full corpus query '{query_str}' expected Top-1 '{expected_top}', got '{}'",
+                results[0].name
+            );
+        }
+
+        // Verify description-only words do NOT match cards whose names do not match
+        let (_, excavate_hits) = index.search_cards_by_name("excavate", None, 20);
+        assert!(
+            !excavate_hits.iter().any(|c| c.name == "Pot of Prosperity"),
+            "Description-only word 'excavate' must not match 'Pot of Prosperity' in name-only search"
+        );
+    }
+
+    #[test]
+    fn packed_search_entry_and_ordered_query_preserve_tokens_and_cutoff_invariants() {
+        let entry = SearchEntry::new("Blue-Eyes White Dragon", 35);
+        assert_eq!(entry.spaced(), "blue eyes white dragon");
+        assert_eq!(entry.initials(), "bewd");
+        let collected_tokens: Vec<&str> = entry.tokens().collect();
+        assert_eq!(
+            collected_tokens,
+            vec!["blue", "eyes", "white", "dragon", "blueeyes"]
+        );
+
+        // Multi-word queries with short exact/prefix tokens (`qlen <= 2`, `max_dist == 0`) must evaluate
+        // the `max_dist == 0` tokens before fuzzy OSA tokens (`max_dist > 0`), while preserving `query.spaced`.
+        let pq_short_last = PreparedQuery::new("dark m");
+        assert_eq!(pq_short_last.spaced, "dark m");
+        assert_eq!(pq_short_last.tokens[0].0, "m");
+        assert_eq!(pq_short_last.tokens[1].0, "dark");
+
+        let pq_two_char_last = PreparedQuery::new("magician da");
+        assert_eq!(pq_two_char_last.spaced, "magician da");
+        assert_eq!(pq_two_char_last.tokens[0].0, "da");
+        assert_eq!(pq_two_char_last.tokens[1].0, "magician");
+
+        // Verify score parity across prefix + fuzzy combinations where earlier card tokens hit `best >= 205` or `best >= 110`
+        let dm = SearchEntry::new("Dark Magician", 40);
+        let dmg = SearchEntry::new("Dark Magician Girl", 10);
+        assert!(dm.score(&pq_short_last).unwrap() > dmg.score(&pq_short_last).unwrap());
+        assert!(dm.score(&pq_two_char_last).is_some());
+    }
+}
+
+pub mod yugilife_tests {
+    use ygo_psct_core::yugilife::*;
+
+    #[test]
+    fn yugilife_polynomial_color_grading_evaluates_all_series_10_presets() {
+        let base_effect_orange = [190u8, 100, 40];
+        assert_eq!(
+            apply_yugilife_polynomial_rgb(
+                base_effect_orange,
+                YugilifePresetName::EffectFrameIdentityS10
+            ),
+            base_effect_orange
+        );
+
+        let normal_yellow =
+            apply_yugilife_polynomial_rgb(base_effect_orange, YugilifePresetName::NormalFrameS10);
+        let spell_teal =
+            apply_yugilife_polynomial_rgb(base_effect_orange, YugilifePresetName::SpellFrameS10);
+        let trap_magenta =
+            apply_yugilife_polynomial_rgb(base_effect_orange, YugilifePresetName::TrapFrameS10);
+        let fusion_purple =
+            apply_yugilife_polynomial_rgb(base_effect_orange, YugilifePresetName::FusionFrameS10);
+        let synchro_white =
+            apply_yugilife_polynomial_rgb(base_effect_orange, YugilifePresetName::SynchroFrameS10);
+        let ritual_blue =
+            apply_yugilife_polynomial_rgb(base_effect_orange, YugilifePresetName::RitualFrameS10);
+        let token_grey =
+            apply_yugilife_polynomial_rgb(base_effect_orange, YugilifePresetName::TokenFrameS10);
+
+        // Verify distinct chromatic identities produced by yugilife's Series 10 polynomials
+        assert_ne!(normal_yellow, base_effect_orange);
+        assert!(
+            spell_teal[1] > spell_teal[0],
+            "Spell frame must shift toward teal/green"
+        );
+        assert!(
+            trap_magenta[0] > trap_magenta[1],
+            "Trap frame must shift toward magenta"
+        );
+        assert!(
+            fusion_purple[2] > base_effect_orange[2],
+            "Fusion frame must increase blue channel"
+        );
+        assert!(
+            synchro_white[0] > 170 && synchro_white[1] > 160,
+            "Synchro frame must be bright silver-white"
+        );
+        assert!(
+            ritual_blue[2] > ritual_blue[0],
+            "Ritual frame must shift toward blue"
+        );
+        assert_ne!(token_grey, base_effect_orange);
+    }
+
+    #[test]
+    fn yugilife_generated_svg_data_uris_cover_all_12_frames_and_sprites() {
+        let assets = yugilife_assets();
+        for uri in [
+            &assets.frame_normal,
+            &assets.frame_effect,
+            &assets.frame_ritual,
+            &assets.frame_fusion,
+            &assets.frame_synchro,
+            &assets.frame_xyz,
+            &assets.frame_pendulum_normal,
+            &assets.frame_pendulum_effect,
+            &assets.frame_link,
+            &assets.frame_token,
+            &assets.frame_spell,
+            &assets.frame_trap,
+        ] {
+            assert!(uri.starts_with("data:image/svg+xml;utf8,"));
+            assert!(uri.contains("data-yugilife-series='10'"));
+        }
+
+        // Verify all 9 attribute/spell/trap orb Data URIs preserve intact UTF-8 kanji without Latin-1 mojibake
+        for (orb_uri, expected_kanji) in [
+            (&assets.orb_spell, "魔"),
+            (&assets.orb_trap, "罠"),
+            (&assets.orb_dark, "闇"),
+            (&assets.orb_light, "光"),
+            (&assets.orb_earth, "地"),
+            (&assets.orb_water, "水"),
+            (&assets.orb_fire, "炎"),
+            (&assets.orb_wind, "風"),
+            (&assets.orb_divine, "神"),
+        ] {
+            assert!(
+                orb_uri.contains(expected_kanji),
+                "Expected orb Data URI to contain intact UTF-8 kanji '{expected_kanji}', got {orb_uri}"
+            );
+            assert!(
+                !orb_uri.contains('ç') && !orb_uri.contains('é'),
+                "Orb Data URI must not contain Latin-1 mojibake: {orb_uri}"
+            );
+        }
+    }
+}
+
+pub mod db_tests {
+    use ygo_psct_core::db::*;
+    use ygo_psct_core::fuzzy::PreparedQuery;
+    use ygo_psct_core::query::CardSearchFilter;
+
+    #[test]
+    fn bincode_snapshot_enforces_version_header_and_rejects_stale_v1_bytes() {
+        let index = CardIndex::builtin_demo_index();
+        let mut bytes = index.to_bincode_bytes().expect("serialize v3 snapshot");
+        assert!(bytes.len() > 64);
+        assert_eq!(
+            u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]),
+            CARD_INDEX_SNAPSHOT_VERSION
+        );
+        assert_eq!(CARD_INDEX_SNAPSHOT_VERSION, 3);
+
+        let restored = CardIndex::from_bincode_bytes(&bytes).expect("deserialize v3 snapshot");
+        assert_eq!(restored.cards(), index.cards());
+        assert_eq!(restored.archetypes(), index.archetypes());
+        assert_eq!(
+            restored.archetype_registry().resolved_archetypes(),
+            index.archetype_registry().resolved_archetypes()
+        );
+
+        // Simulating a stale v1 or v2 cached IndexedDB blob must immediately fail
+        for stale_ver in [1u32, 2u32] {
+            bytes[0..4].copy_from_slice(&stale_ver.to_le_bytes());
+            assert!(
+                CardIndex::from_bincode_bytes(&bytes).is_err(),
+                "from_bincode_bytes must reject stale v{stale_ver} snapshot header"
+            );
+        }
+
+        // Truncated bytes must also fail cleanly
+        assert!(CardIndex::from_bincode_bytes(&[3, 0]).is_err());
+    }
+
+    #[test]
+    fn from_snapshot_handles_mismatched_column_lengths_and_invalid_utf8_boundaries_without_panicking(
+    ) {
+        let index = CardIndex::builtin_demo_index();
+        let mut snap = index.to_snapshot();
+        // Truncate one column and corrupt UTF-8 slice boundaries with a multi-byte character
+        snap.atks.truncate(2);
+        snap.names_utf8 = "①②③".to_string(); // 3-byte UTF-8 chars
+        snap.name_lengths = vec![1, 2]; // mid-codepoint byte offsets
+        snap.descs_utf8 = "★".to_string();
+        snap.desc_lengths = vec![200, 500]; // out-of-bounds byte offsets
+
+        let recovered = CardIndex::from_snapshot(snap);
+        assert_eq!(recovered.cards().len(), 2);
+        assert_eq!(recovered.cards()[0].name, "");
+        assert_eq!(recovered.cards()[0].desc, "");
+    }
+
+    #[test]
+    fn card_sort_metrics_and_score_card_fuzzy_use_precomputed_index_tables() {
+        let mut index = CardIndex::builtin_demo_index();
+        index.set_popularity_ranks(&[(46986414, 5), (89631139, 12)]);
+
+        let (dm_pop, dm_cent, dm_rel) = index.card_sort_metrics(46986414);
+        assert_eq!(dm_pop, index.card_popularity_score(46986414));
+        assert_eq!(dm_cent, index.card_centrality_score(46986414));
+        assert_eq!(dm_rel, 34);
+
+        let q = PreparedQuery::new("dark magician");
+        let dm_score = index
+            .score_card_fuzzy(46986414, "Dark Magician", &q)
+            .expect("Dark Magician matches fuzzy query");
+        let dmg_score = index
+            .score_card_fuzzy(38033121, "Dark Magician Girl", &q)
+            .expect("Dark Magician Girl matches fuzzy query");
+        assert!(dm_score > dmg_score);
+    }
+
+    #[test]
+    fn popularity_score_uses_pure_pop_ranks_without_centrality_mixing_and_falls_back_when_unranked()
+    {
+        let mut index = CardIndex::builtin_demo_index();
+        // Before loading popularity ranks, unranked cards fall back to PSCT centrality
+        let dm_cent = index.card_centrality_score(46986414) as u64;
+        assert!(dm_cent > 0);
+        assert_eq!(index.card_popularity_score(46986414), dm_cent);
+
+        // Once pop_ranks are set, ranked cards use pure `(100_000 - rank) * 100_000_000` with zero centrality mixed in
+        index.set_popularity_ranks(&[(86066372, 1), (46986414, 2), (89631139, 5)]);
+        assert_eq!(
+            index.card_popularity_score(86066372),
+            (100_000 - 1) * 100_000_000
+        );
+        assert_eq!(
+            index.card_popularity_score(46986414),
+            (100_000 - 2) * 100_000_000
+        );
+        assert_eq!(
+            index.card_popularity_score(89631139),
+            (100_000 - 5) * 100_000_000
+        );
+        // Unranked cards still fall back to centrality_scores
+        assert_eq!(index.card_pop_rank(38033121), None);
+        assert_eq!(
+            index.card_popularity_score(38033121),
+            index.card_centrality_score(38033121) as u64
+        );
+    }
+
+    #[test]
+    fn rc_make_mut_popularity_sidecar_mutates_in_place_without_deep_cloning() {
+        use std::rc::Rc;
+
+        let mut idx_rc = Rc::new(CardIndex::builtin_demo_index());
+        assert_eq!(Rc::strong_count(&idx_rc), 1);
+        let rc_ptr_before = Rc::as_ptr(&idx_rc);
+        let cards_ptr_before = idx_rc.cards().as_ptr();
+
+        let sidecar = encode_popularity_sidecar(&[(46986414, 1), (89631139, 2)]);
+        let updated_sidecar = Rc::make_mut(&mut idx_rc)
+            .apply_popularity_sidecar_bytes(&sidecar)
+            .expect("apply sidecar in place");
+        assert_eq!(updated_sidecar, 2);
+
+        assert_eq!(
+            Rc::as_ptr(&idx_rc),
+            rc_ptr_before,
+            "Rc::make_mut with strong_count == 1 must mutate CardIndex in place without reallocating Rc"
+        );
+        assert_eq!(
+            idx_rc.cards().as_ptr(),
+            cards_ptr_before,
+            "Rc::make_mut with strong_count == 1 must not deep-clone cards vector"
+        );
+    }
+
+    #[test]
+    fn fuzzy_entries_are_lazily_initialized_only_on_non_empty_fuzzy_queries() {
+        let index = CardIndex::builtin_demo_index();
+        assert!(
+            !index.is_fuzzy_entries_initialized(),
+            "builtin_demo_index must not eagerly build fuzzy_entries during mount"
+        );
+
+        let snap_bytes = index.to_bincode_bytes().expect("serialize snapshot");
+        let from_snap = CardIndex::from_bincode_bytes(&snap_bytes).expect("deserialize snapshot");
+        assert!(
+            !from_snap.is_fuzzy_entries_initialized(),
+            "from_snapshot must not eagerly build fuzzy_entries during cold load"
+        );
+
+        // Empty-query filtering and sorting must NOT initialize fuzzy_entries
+        let (total_all, top_all) = from_snap.filter_cards("", &CardSearchFilter::default(), 10);
+        assert!(total_all >= 18);
+        assert_eq!(top_all.len(), 10);
+        assert!(
+            !from_snap.is_fuzzy_entries_initialized(),
+            "Empty search queries must not initialize fuzzy_entries"
+        );
+
+        // Non-empty fuzzy query initializes fuzzy_entries on demand and returns ranked results
+        let (total_dm, top_dm) =
+            from_snap.filter_cards("dark magician", &CardSearchFilter::default(), 5);
+        assert!(from_snap.is_fuzzy_entries_initialized());
+        assert!(total_dm >= 2);
+        assert_eq!(top_dm[0].id, 46986414);
+
+        // Background pre-warming explicitly initializes fuzzy_entries ahead of the first keystroke
+        let warm_snap = CardIndex::from_bincode_bytes(&snap_bytes).expect("deserialize snapshot");
+        assert!(!warm_snap.is_fuzzy_entries_initialized());
+        warm_snap.warm_fuzzy_entries();
+        assert!(warm_snap.is_fuzzy_entries_initialized());
+    }
+
+    #[test]
+    fn shared_lookup_table_and_ner_pipeline_preserves_deduplication_and_setcodes() {
+        let cards = vec![
+            CardData {
+                id: 46986414,
+                alias: 0,
+                conditional_alias: None,
+                name: "Dark Magician".to_string(),
+                card_type: CardType::MONSTER,
+                atk: 2500,
+                def: 2100,
+                level: 7,
+                race: Race::SPELLCASTER,
+                attribute: Attribute::DARK,
+                setcode: 0x10a2,
+                desc: "The ultimate wizard.".to_string(),
+                art: None,
+                release_date: 1,
+            },
+            // Duplicate card name (e.g. alternate artwork / duplicate entry) must preserve first card_id
+            CardData {
+                id: 46986415,
+                alias: 46986414,
+                conditional_alias: None,
+                name: "Dark Magician".to_string(),
+                card_type: CardType::MONSTER,
+                atk: 2500,
+                def: 2100,
+                level: 7,
+                race: Race::SPELLCASTER,
+                attribute: Attribute::DARK,
+                setcode: 0x10a2,
+                desc: "The ultimate wizard.".to_string(),
+                art: None,
+                release_date: 2,
+            },
+        ];
+        let archetypes = vec![
+            ArchetypeEntry {
+                setcode: 0x10a2,
+                name: "Dark Magician".to_string(),
+            },
+            ArchetypeEntry {
+                setcode: 0x05a2,
+                name: "Dark Magician".to_string(),
+            },
+            ArchetypeEntry {
+                setcode: 0x017e,
+                name: "Labrynth".to_string(),
+            },
+        ];
+
+        let (by_id, name_to_id, archetype_by_name, _, ner) =
+            build_lookup_tables(&cards, &archetypes);
+        assert_eq!(by_id.get(&46986414), Some(&0));
+        assert_eq!(by_id.get(&46986415), Some(&1));
+        assert_eq!(name_to_id.get("dark magician"), Some(&46986414));
+        assert_eq!(archetype_by_name.get("dark magician"), Some(&0x10a2));
+
+        let dm_entry = ner
+            .lookup_exact("DARK MAGICIAN")
+            .expect("Dark Magician in NER gazetteer");
+        assert_eq!(dm_entry.card_id, Some(46986414));
+        assert_eq!(dm_entry.setcode, Some(0x10a2));
+
+        let lab_entry = ner
+            .lookup_exact("labrynth")
+            .expect("Labrynth in NER gazetteer");
+        assert_eq!(lab_entry.card_id, None);
+        assert_eq!(lab_entry.setcode, Some(0x017e));
+    }
+}
+
+pub mod rate_limiter_tests {
+    use ygo_psct_core::rate_limiter::*;
+
+    #[test]
+    fn rate_limiter_throttles_bursts_to_at_most_15_cards_per_second() {
+        let mut limiter = ArtworkRateLimiter::default();
+        let card_ids: Vec<u32> = (1..=45).map(|i| 10000000 + i).collect();
+        let schedule = limiter.schedule_burst(&card_ids, 0);
+
+        assert_eq!(schedule.len(), 45);
+        assert!(limiter.max_observed_in_window() <= 15);
+
+        // Verify that in EVERY 1000ms sliding window `[t_start, t_start + 1000)`, at most 15 requests occur
+        for &(_, t_start) in &schedule {
+            let count_in_1s_window = schedule
+                .iter()
+                .filter(|&&(_, t)| t >= t_start && t < t_start + 1000)
+                .count();
+            assert!(
+                count_in_1s_window <= 15,
+                "Rate limit violated: {count_in_1s_window} requests in 1s window starting at {t_start}ms"
+            );
+        }
+
+        // Verify minimum spacing >= 67ms between consecutive requests
+        for pair in schedule.windows(2) {
+            let delta = pair[1].1 - pair[0].1;
+            assert!(
+                delta >= MIN_REQUEST_SPACING_MS,
+                "Expected >= {}ms between requests, got {}ms",
+                MIN_REQUEST_SPACING_MS,
+                delta
+            );
+        }
+    }
+
+    #[test]
+    fn rate_limiter_cancels_queued_requests_on_navigation_or_page_change() {
+        let mut limiter = ArtworkRateLimiter::default();
+        for cid in 1..=10 {
+            assert!(limiter.enqueue(cid, "similar-page-1", 100));
+        }
+        assert_eq!(limiter.pending_count(), 10);
+
+        // First request at t=100ms is dispatched immediately
+        let first_batch = limiter.drain_ready(100);
+        assert_eq!(first_batch.len(), 1);
+        assert_eq!(first_batch[0].card_id, 1);
+        assert_eq!(limiter.pending_count(), 9);
+
+        // User navigates to page 2 at t=110ms -> cancel all remaining "similar-page-1" requests
+        let cancelled = limiter.cancel_context("similar-page-1");
+        assert_eq!(cancelled, 9);
+        assert_eq!(limiter.pending_count(), 0);
+        assert_eq!(limiter.total_cancelled(), 9);
+    }
+
+    #[test]
+    fn pagination_enforces_hard_20_card_limit_and_section_budgets() {
+        let cards: Vec<u32> = (1..=600).collect();
+
+        // Even if caller asks for page_size = 500, paginate_items clamps to MAX_PAGE_DOWNLOAD_CARDS (256)
+        let page0 = paginate_items(&cards, 0, 500);
+        assert_eq!(page0.page_size, MAX_PAGE_DOWNLOAD_CARDS);
+        assert_eq!(page0.items.len(), 256);
+        assert_eq!(page0.total_pages, 3);
+        assert!(!page0.has_prev);
+        assert!(page0.has_next);
+
+        let page2 = paginate_items(&cards, 2, MAX_PAGE_DOWNLOAD_CARDS);
+        assert_eq!(page2.items.len(), 88);
+        assert_eq!(page2.display_start, 513);
+        assert_eq!(page2.display_end, 600);
+        assert!(page2.has_prev);
+        assert!(!page2.has_next);
+
+        // Explorer modal page size (30) paginates cleanly into 30-card pages
+        let explorer_p0 = paginate_items(&cards, 0, EXPLORER_MODAL_PAGE_SIZE);
+        assert_eq!(explorer_p0.page_size, 30);
+        assert_eq!(explorer_p0.items.len(), 30);
+        assert_eq!(explorer_p0.total_pages, 20);
+
+        // Up to 6 active sections in the Related & Similar Cards drawer each receive a full 24 cards/page
+        for num_sections in 1..=6 {
+            let per_sec = compute_section_page_size(num_sections, MAX_DRAWER_TOTAL_CARDS);
+            assert_eq!(per_sec, DEFAULT_SIMILAR_CARDS_PAGE_SIZE);
+            assert_eq!(per_sec, 24);
+        }
+
+        // Multi-section budget calculation keeps total drawer cards <= 144 (so 1 hero + 144 drawer = 145 <= 256)
+        for num_sections in 1..=8 {
+            let per_sec = compute_section_page_size(num_sections, MAX_DRAWER_TOTAL_CARDS);
+            assert!(per_sec * num_sections <= MAX_DRAWER_TOTAL_CARDS);
+            assert!(per_sec * num_sections < MAX_PAGE_DOWNLOAD_CARDS);
+        }
+    }
+
+    #[test]
+    fn cached_cards_bypass_rate_limiter_with_zero_wait_even_when_window_is_saturated() {
+        let mut limiter = ArtworkRateLimiter::default();
+
+        // Pre-cache Odd-Eyes Pendulum Dragon (#16178681) and Dark Magician (#46986414)
+        limiter.mark_cached(16178681);
+        limiter.mark_cached(46986414);
+        assert!(limiter.is_cached(16178681));
+        assert!(limiter.is_cached(46986414));
+
+        // Saturate the 1-second window with 15 actual network requests (1000..1015)
+        let network_ids: Vec<u32> = (1..=15).map(|i| 50000000 + i).collect();
+        let net_schedule = limiter.schedule_burst(&network_ids, 0);
+        assert_eq!(net_schedule.len(), 15);
+        let saturated_time_ms = net_schedule.last().unwrap().1; // 14 * 67 = 938ms
+        assert_eq!(limiter.active_in_window(saturated_time_ms), 15);
+        assert_eq!(limiter.total_dispatched(), 15);
+
+        // An uncached 16th network card at `saturated_time_ms` MUST wait for the 1000ms window to open
+        let uncached_wait_ms = limiter.wait_ms_for_card(89631139, saturated_time_ms);
+        assert!(
+            uncached_wait_ms > 0,
+            "Uncached card must be rate-limited when 15 requests are in the active 1s window"
+        );
+        assert_eq!(
+            limiter.try_acquire_for_card(89631139, saturated_time_ms),
+            Err(uncached_wait_ms)
+        );
+
+        // Meanwhile, cached cards MUST return wait_ms == 0 and resolve immediately at `saturated_time_ms`
+        // without consuming any rate-limiter window slots or advancing total_dispatched!
+        assert_eq!(limiter.wait_ms_for_card(16178681, saturated_time_ms), 0);
+        assert_eq!(limiter.wait_ms_for_card(46986414, saturated_time_ms), 0);
+        assert_eq!(
+            limiter.try_acquire_for_card(16178681, saturated_time_ms),
+            Ok(true)
+        );
+        assert_eq!(
+            limiter.try_acquire_for_card(46986414, saturated_time_ms),
+            Ok(true)
+        );
+        assert!(!limiter.enqueue(16178681, "hero-stage", saturated_time_ms));
+        assert_eq!(limiter.pending_count(), 0);
+        assert_eq!(limiter.total_dispatched(), 15);
+        assert_eq!(limiter.active_in_window(saturated_time_ms), 15);
+        assert_eq!(limiter.total_cache_hits(), 3);
+
+        // Re-requesting all 15 now-cached network cards in a burst at `saturated_time_ms`
+        // resolves every single one at `saturated_time_ms` (0ms wait) and consumes 0 network slots!
+        let cached_burst = limiter.schedule_burst(&network_ids, saturated_time_ms);
+        assert_eq!(cached_burst.len(), 15);
+        for &(cid, dispatch_ms) in &cached_burst {
+            assert_eq!(
+                dispatch_ms, saturated_time_ms,
+                "Cached card {cid} should resolve immediately with 0ms wait"
+            );
+        }
+        assert_eq!(limiter.total_dispatched(), 15);
+        assert_eq!(limiter.total_cache_hits(), 3 + 15);
+    }
+
+    #[test]
+    fn grid_tiling_invariants_hold_across_all_viewport_and_container_dimensions() {
+        // 1. Verify exact CSS Grid column math (`repeat(auto-fill, minmax(156px, 1fr))` with `gap: 14.4px`)
+        let min_w = CARD_GRID_MIN_TILE_WIDTH_PX;
+        let gap = CARD_GRID_GAP_PX;
+        for expected_cols in 1..=12usize {
+            let exact_min_width =
+                (expected_cols as f64) * min_w + ((expected_cols - 1) as f64) * gap;
+            assert_eq!(
+                compute_grid_columns(exact_min_width, min_w, gap),
+                expected_cols,
+                "Exact boundary width {exact_min_width}px must fit {expected_cols} columns"
+            );
+            if expected_cols > 1 {
+                assert_eq!(
+                    compute_grid_columns(exact_min_width - 0.5, min_w, gap),
+                    expected_cols - 1,
+                    "Just below boundary width ({:.1}px) must fit {} columns",
+                    exact_min_width - 0.5,
+                    expected_cols - 1
+                );
+            }
+        }
+
+        // 2. Degenerate / non-positive / non-finite dimensions safely clamp to >= 1
+        for bad_dim in [-500.0, 0.0, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            let cols = compute_grid_columns(bad_dim, min_w, gap);
+            let rows = compute_grid_rows(bad_dim, CARD_GRID_ROW_HEIGHT_PX, gap);
+            assert!((1..=MAX_PAGE_DOWNLOAD_CARDS).contains(&cols));
+            assert!((1..=MAX_PAGE_DOWNLOAD_CARDS).contains(&rows));
+            let tiling = compute_explorer_grid_tiling(bad_dim, bad_dim);
+            assert!(tiling.cols >= 1);
+            assert!(tiling.rows >= 1);
+            assert_eq!(tiling.per_page, tiling.cols * tiling.rows);
+            assert_eq!(tiling.per_page % tiling.cols, 0);
+        }
+
+        // 3. Sweep across mobile, tablet, laptop, desktop, and ultrawide container dimensions
+        let widths = [
+            120.0, 280.0, 326.4, 375.0, 480.0, 496.8, 667.2, 768.0, 837.6, 874.0, 1008.0, 1178.4,
+            1225.0, 1440.0, 1920.0, 2560.0, 3840.0,
+        ];
+        let heights = [
+            180.0, 360.0, 520.0, 667.0, 768.0, 800.0, 900.0, 1080.0, 1440.0,
+        ];
+        for &w in &widths {
+            for &h in &heights {
+                let generic = compute_grid_tiling(
+                    w,
+                    h,
+                    CARD_GRID_MIN_TILE_WIDTH_PX,
+                    CARD_GRID_ROW_HEIGHT_PX,
+                    CARD_GRID_GAP_PX,
+                );
+                assert!(generic.cols >= 1);
+                assert!(generic.rows >= 1);
+                assert_eq!(generic.per_page, generic.cols * generic.rows);
+                assert_eq!(generic.per_page % generic.cols, 0);
+                assert!(generic.per_page <= MAX_PAGE_DOWNLOAD_CARDS);
+
+                let explorer = compute_explorer_grid_tiling(w, h);
+                assert!(explorer.cols >= 1);
+                assert!(explorer.rows >= 1);
+                assert_eq!(explorer.per_page, explorer.cols * explorer.rows);
+                assert_eq!(explorer.per_page % explorer.cols, 0);
+                assert!(explorer.per_page <= MAX_PAGE_DOWNLOAD_CARDS);
+                if explorer.rows > 1 {
+                    let required_h = (explorer.rows as f64) * CARD_GRID_ROW_HEIGHT_PX
+                        + ((explorer.rows - 1) as f64) * CARD_GRID_GAP_PX;
+                    assert!(
+                        required_h <= h + 1e-6,
+                        "Explorer grid with {} rows requires {:.1}px but container height is {:.1}px",
+                        explorer.rows,
+                        required_h,
+                        h
+                    );
+                }
+            }
+
+            // Drawer section tiling across 1..=20 sections must always be an exact multiple of `cols`
+            for sections in 1..=20 {
+                let drawer = compute_drawer_section_tiling(w, sections, MAX_DRAWER_TOTAL_CARDS);
+                assert!(drawer.cols >= 1);
+                assert!(drawer.rows >= 1);
+                assert_eq!(drawer.per_page, drawer.cols * drawer.rows);
+                assert_eq!(drawer.per_page % drawer.cols, 0);
+                assert!(drawer.per_page <= MAX_PAGE_DOWNLOAD_CARDS);
+            }
+        }
+    }
+
+    #[test]
+    fn retiling_preserves_anchor_place_and_survives_back_and_forth_resizes() {
+        let total_items = 500usize;
+        let cards: Vec<u32> = (1..=total_items as u32).collect();
+
+        // 1. Invariant: for any anchor_idx and new_per_page, new_page * new_per_page <= anchor_idx < (new_page + 1) * new_per_page
+        for anchor_idx in [0usize, 1, 5, 19, 20, 27, 28, 35, 56, 99, 143, 255, 499] {
+            for cols in 1..=8usize {
+                for rows in 1..=6usize {
+                    let new_per_page = cols * rows;
+                    let new_page = compute_retiled_page(anchor_idx, new_per_page, total_items);
+                    let page_start = new_page * new_per_page;
+                    let page_end = (new_page + 1) * new_per_page;
+                    assert!(
+                        page_start <= anchor_idx && anchor_idx < page_end,
+                        "Anchor {anchor_idx} must fall within page {new_page} [{page_start}..{page_end}) for per_page={new_per_page}"
+                    );
+                    let slice = paginate_items(&cards, new_page, new_per_page);
+                    let anchor_card_id = cards[anchor_idx];
+                    assert!(
+                        slice.items.contains(&anchor_card_id),
+                        "Paginated slice on retiled page {new_page} must contain the anchor card #{anchor_card_id}"
+                    );
+                }
+            }
+        }
+
+        // 2. Back-and-forth resize sequence (wide -> medium -> narrow -> mobile -> wide)
+        // Start on a wide 7x4=28 grid, navigate to page 2 (0-based, anchor_idx = 56, card #57)
+        let mut state = TiledPaginationState::new(28);
+        assert_eq!(state.navigate_to_page(2, total_items), 2);
+        assert_eq!(state.anchor_idx, 56);
+
+        // Resize to 5x4=20 -> lands on page 2 (indices 40..60, containing 56), anchor_idx stays 56
+        assert_eq!(state.retile(20, total_items), 2);
+        assert_eq!(state.anchor_idx, 56);
+        assert!(state.page * state.per_page <= 56 && 56 < (state.page + 1) * state.per_page);
+
+        // Resize to 4x3=12 -> lands on page 4 (indices 48..60, containing 56), anchor_idx stays 56
+        assert_eq!(state.retile(12, total_items), 4);
+        assert_eq!(state.anchor_idx, 56);
+        assert!(state.page * state.per_page <= 56 && 56 < (state.page + 1) * state.per_page);
+
+        // Resize to 2x3=6 (mobile) -> lands on page 9 (indices 54..60, containing 56), anchor_idx stays 56
+        assert_eq!(state.retile(6, total_items), 9);
+        assert_eq!(state.anchor_idx, 56);
+        assert!(state.page * state.per_page <= 56 && 56 < (state.page + 1) * state.per_page);
+
+        // Resize back to wide 7x4=28 -> returns to exact original page 2 (indices 56..84)!
+        assert_eq!(state.retile(28, total_items), 2);
+        assert_eq!(state.anchor_idx, 56);
+
+        // Explicit navigation on narrow 4x3=12 updates anchor_idx to the new page start
+        assert_eq!(state.retile(12, total_items), 4);
+        assert_eq!(state.navigate_to_page(5, total_items), 5);
+        assert_eq!(state.anchor_idx, 60);
+        assert_eq!(state.retile(28, total_items), 2); // 60 / 28 == 2 (indices 56..84)
+
+        // Filter/search reset intentionally resets both page and anchor_idx to 0
+        state.reset();
+        assert_eq!(state.page, 0);
+        assert_eq!(state.anchor_idx, 0);
+
+        // 3. Out-of-bounds and empty result set boundary conditions
+        assert_eq!(compute_retiled_page(100, 20, 0), 0);
+        assert_eq!(compute_retiled_page(999, 20, 45), 2); // clamped to 44 -> page 2 (40..45)
+        let (clamped_page, clamped_anchor) = retile_page_from_current(10, 28, 12, 50);
+        assert_eq!(clamped_anchor, 49);
+        assert_eq!(clamped_page, 4); // 49 / 12 == 4 (indices 48..50)
+    }
+
+    #[test]
+    fn dynamic_per_page_pagination_fills_all_non_final_pages_and_bounds_final_page() {
+        let cards: Vec<u32> = (1..=95).collect();
+        for cols in 1..=7usize {
+            for rows in 1..=5usize {
+                let tiling = GridTiling::new(cols, rows);
+                let per_page = tiling.per_page;
+                let total_pages = cards.len().div_ceil(per_page);
+
+                for page in 0..total_pages {
+                    let slice = paginate_items(&cards, page, per_page);
+                    assert_eq!(slice.page, page);
+                    assert_eq!(slice.page_size, per_page);
+                    assert_eq!(slice.total_pages, total_pages);
+                    assert_eq!(slice.has_prev, page > 0);
+                    assert_eq!(slice.has_next, page + 1 < total_pages);
+
+                    if page + 1 < total_pages {
+                        // Every non-final page MUST have exactly `per_page` cards (`cols * rows`),
+                        // so every row has `cols` cards with zero partially-filled last row!
+                        assert_eq!(slice.items.len(), per_page);
+                        assert_eq!(slice.items.len() % tiling.cols, 0);
+                    } else {
+                        // Final page has the remaining 1..=per_page items
+                        let expected_rem = cards.len() - page * per_page;
+                        assert_eq!(slice.items.len(), expected_rem);
+                        assert!(!slice.items.is_empty() && slice.items.len() <= per_page);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn section_tiling_caps_rows_on_narrow_screens_and_prevents_row_explosion() {
+        // 1. Verify exact CSS Grid column math across both responsive mobile breakpoints:
+        //    - Compact tablet & mobile landscape (`<= 860px` or `max-height: 520px`): `minmax(112px, 1fr)` with `gap: 8.0px`
+        //    - Small mobile portrait (`<= 480px`): `minmax(98px, 1fr)` with `gap: 6.4px`
+        for &(min_w, gap) in &[
+            (
+                COMPACT_CARD_GRID_MIN_TILE_WIDTH_PX,
+                COMPACT_CARD_GRID_GAP_PX,
+            ),
+            (
+                SMALL_MOBILE_CARD_GRID_MIN_TILE_WIDTH_PX,
+                SMALL_MOBILE_CARD_GRID_GAP_PX,
+            ),
+        ] {
+            for expected_cols in 1..=8usize {
+                let exact_min_w =
+                    (expected_cols as f64) * min_w + ((expected_cols - 1) as f64) * gap;
+                assert_eq!(compute_grid_columns(exact_min_w, min_w, gap), expected_cols);
+                if expected_cols > 1 {
+                    assert_eq!(
+                        compute_grid_columns(exact_min_w - 0.5, min_w, gap),
+                        expected_cols - 1
+                    );
+                }
+            }
+        }
+
+        // Standard 360px..430px portrait phone drawer widths (311.2px..381.2px) must fit 3 card columns per row
+        for phone_drawer_w in [311.2, 326.2, 341.2, 365.2, 381.2] {
+            let cols = compute_grid_columns(
+                phone_drawer_w,
+                SMALL_MOBILE_CARD_GRID_MIN_TILE_WIDTH_PX,
+                SMALL_MOBILE_CARD_GRID_GAP_PX,
+            );
+            assert_eq!(
+                cols, 3,
+                "Portrait phone drawer width {phone_drawer_w}px must fit 3 columns under small-mobile grid rules"
+            );
+        }
+
+        // Landscape mobile widths (`667px..844px` -> `600px..780px` inner width) must fit 5..6 card columns per row
+        for (landscape_w, expected_cols) in [(600.0, 5usize), (625.0, 5), (712.0, 6), (802.0, 6)] {
+            let cols = compute_grid_columns(
+                landscape_w,
+                COMPACT_CARD_GRID_MIN_TILE_WIDTH_PX,
+                COMPACT_CARD_GRID_GAP_PX,
+            );
+            assert_eq!(
+                cols, expected_cols,
+                "Landscape mobile width {landscape_w}px must fit {expected_cols} columns under compact grid rules"
+            );
+        }
+
+        // 2. Across 1..=6 columns and 1..=6 active sections, rows per section is capped at 4
+        let expected_for_cols = [
+            (1usize, 4usize, 4usize),
+            (2, 4, 8),
+            (3, 4, 12),
+            (4, 4, 16),
+            (5, 4, 20),
+            (6, 4, 24),
+        ];
+        for &(cols, exp_rows, exp_per_page) in &expected_for_cols {
+            for active_sections in 1..=6usize {
+                let tiling =
+                    compute_tiled_section_page_size(cols, active_sections, MAX_DRAWER_TOTAL_CARDS);
+                assert_eq!(tiling.cols, cols);
+                assert_eq!(tiling.rows, exp_rows);
+                assert_eq!(tiling.per_page, exp_per_page);
+                assert!(tiling.rows <= MAX_SECTION_GRID_ROWS);
+                assert_eq!(tiling.per_page % tiling.cols, 0);
+                assert!(active_sections * tiling.per_page <= MAX_DRAWER_TOTAL_CARDS);
+            }
+        }
+
+        // 3. Across all column counts (1..=12) and section counts (1..=20), invariants hold
+        for cols in 1..=12usize {
+            for active_sections in 1..=20usize {
+                let tiling =
+                    compute_tiled_section_page_size(cols, active_sections, MAX_DRAWER_TOTAL_CARDS);
+                assert_eq!(tiling.cols, cols);
+                assert!((1..=MAX_SECTION_GRID_ROWS).contains(&tiling.rows));
+                assert_eq!(tiling.per_page, tiling.cols * tiling.rows);
+                assert_eq!(tiling.per_page % tiling.cols, 0);
+                if active_sections * cols <= MAX_DRAWER_TOTAL_CARDS {
+                    assert!(
+                        active_sections * tiling.per_page <= MAX_DRAWER_TOTAL_CARDS,
+                        "cols={cols}, sections={active_sections}: total cards {} exceeded budget {}",
+                        active_sections * tiling.per_page,
+                        MAX_DRAWER_TOTAL_CARDS
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn unmounted_explorer_width_fallback_matches_mounted_dom_column_counts_across_viewports() {
+        // Verifies that the pre-mount / hidden `#card-list` fallback formula in `measureGridLayoutMetrics()`
+        // resolves to the exact same `cols` and `GridTiling` as the mounted `#card-list` DOM element,
+        // and that all `rows` card tiles plus gaps always fit inside the available height without clipping.
+        let cases = [
+            (1920.0, 1080.0, 7usize, 4usize),
+            (1440.0, 900.0, 7, 3),
+            (1280.0, 800.0, 7, 2),
+            (940.0, 800.0, 5, 2),
+            (844.0, 390.0, 6, 3),
+            (667.0, 375.0, 5, 3),
+            (568.0, 320.0, 4, 2),
+            (768.0, 1024.0, 5, 6),
+            (768.0, 600.0, 5, 3),
+            (600.0, 550.0, 4, 3),
+            (390.0, 844.0, 3, 5),
+            (375.0, 667.0, 3, 4),
+            (320.0, 568.0, 2, 3),
+        ];
+
+        for &(vw, vh, expected_cols, expected_rows) in &cases {
+            for &scrollbar_w in &[0.0f64, 15.0f64] {
+                let client_w = if vw <= 860.0 || vh <= 520.0 {
+                    vw
+                } else {
+                    vw - scrollbar_w
+                };
+                let is_short_overlay = vh <= 520.0;
+                let is_narrow_mobile = vw <= 400.0;
+                let is_mobile_overlay = vw <= 680.0;
+                let is_compact_overlay =
+                    is_short_overlay || is_mobile_overlay || vh <= 720.0 || vw <= 860.0;
+                let raw_explorer_w = if is_short_overlay {
+                    client_w - 42.0
+                } else if is_narrow_mobile {
+                    client_w - 30.8
+                } else if is_mobile_overlay {
+                    client_w - 38.8
+                } else {
+                    let dialog_outer_w = 1280.0f64.min(vw * 0.96).min((client_w - 48.0).max(200.0));
+                    dialog_outer_w - 34.0
+                };
+                let fallback_explorer_w = resolve_responsive_grid_width(raw_explorer_w, vw, vh);
+                let chrome_h: f64 = if is_short_overlay {
+                    93.0
+                } else if vw <= 480.0 {
+                    130.4
+                } else if is_mobile_overlay {
+                    135.2
+                } else if is_compact_overlay {
+                    126.0
+                } else {
+                    225.0
+                };
+                let raw_avail_h = vh - chrome_h;
+                let fallback_explorer_h = resolve_responsive_grid_height(raw_avail_h, vw, vh);
+                let tiling = compute_explorer_grid_tiling(fallback_explorer_w, fallback_explorer_h);
+                assert_eq!(
+                    tiling.cols, expected_cols,
+                    "Viewport {vw}x{vh} (scrollbar {scrollbar_w}px, raw width {raw_explorer_w:.1}px) must resolve to {expected_cols} cols"
+                );
+                assert_eq!(
+                    tiling.rows, expected_rows,
+                    "Viewport {vw}x{vh} (raw height {raw_avail_h:.1}px) must resolve to {expected_rows} rows"
+                );
+                assert_eq!(tiling.per_page, expected_cols * expected_rows);
+                assert!(
+                    tiling.per_page >= 6,
+                    "Viewport {vw}x{vh} must never degrade to 3 cards per page (got {})",
+                    tiling.per_page
+                );
+
+                // Verify that `tiling.rows` actually fits inside `raw_avail_h` under responsive tile metrics
+                let (_min_w, row_h, gap) = responsive_grid_tile_metrics(vw, vh);
+                let actual_grid_h = (tiling.rows as f64) * row_h + ((tiling.rows - 1) as f64) * gap;
+                assert!(
+                    actual_grid_h <= raw_avail_h + 1e-6,
+                    "Viewport {vw}x{vh}: {} rows ({actual_grid_h:.1}px) must fit inside available height ({raw_avail_h:.1}px)",
+                    tiling.rows
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn auto_height_dialog_budget_fits_viewport_across_collapsed_and_expanded_filter_states() {
+        // Verifies that across desktop, tablet, mobile landscape, and mobile portrait viewports:
+        // 1. `compute_explorer_grid_tiling` fits complete unclipped rows inside `max_dialog_h - chrome`
+        //    both when filters are collapsed and when `Monsters` sub-facets are expanded.
+        // 2. Landscape mobile (`844x390`, `667x375`) fits 3 rows (`18` and `15` cards) when collapsed
+        //    and 2 rows (`12` and `10` cards) when expanded; `568x320` fits 2 rows (`8` cards) collapsed
+        //    and 1 row (`4` cards) expanded; `320x568` fits 3 rows (`6` cards) collapsed and 2 rows (`4` cards) expanded.
+        // 3. Toggling filters open -> closed preserves `anchor_idx` without losing the user's place.
+        let viewports: [(f64, f64, f64, f64, usize, usize, usize); 9] = [
+            // (vw, vh, collapsed_chrome, expanded_chrome, expected_cols, expected_collapsed_rows, expected_expanded_rows)
+            (1920.0, 1080.0, 130.6, 185.4, 7usize, 4usize, 4usize),
+            (1440.0, 900.0, 130.6, 185.4, 7, 3, 3),
+            (1280.0, 800.0, 130.6, 214.6, 7, 2, 2),
+            (844.0, 390.0, 81.8, 152.0, 6, 3, 2),
+            (667.0, 375.0, 81.8, 172.0, 5, 3, 2),
+            (568.0, 320.0, 81.8, 172.0, 4, 2, 1),
+            (390.0, 844.0, 119.2, 248.0, 3, 5, 4),
+            (375.0, 667.0, 119.2, 248.0, 3, 4, 3),
+            (320.0, 568.0, 119.2, 241.0, 2, 3, 2),
+        ];
+
+        for &(
+            vw,
+            vh,
+            collapsed_chrome,
+            expanded_chrome,
+            exp_cols,
+            exp_collapsed_rows,
+            exp_expanded_rows,
+        ) in &viewports
+        {
+            let is_short = vh <= 520.0;
+            let is_narrow = vw <= 400.0;
+            let is_mobile = vw <= 680.0;
+            let is_compact = is_short || is_mobile || vh <= 720.0 || vw <= 860.0;
+            let max_dialog_h = vh
+                - if is_short || is_narrow {
+                    11.2
+                } else if is_mobile {
+                    16.0
+                } else if is_compact {
+                    24.0
+                } else {
+                    94.4
+                };
+            let raw_explorer_w = if is_short {
+                vw - 42.0
+            } else if is_narrow {
+                vw - 30.8
+            } else if is_mobile {
+                vw - 38.8
+            } else {
+                let dialog_outer_w = 1280.0f64.min(vw * 0.96).min((vw - 48.0).max(200.0));
+                dialog_outer_w - 34.0
+            };
+            let explorer_w = resolve_responsive_grid_width(raw_explorer_w, vw, vh);
+            let (_min_w, row_h, gap) = responsive_grid_tile_metrics(vw, vh);
+
+            let raw_collapsed_h = max_dialog_h - collapsed_chrome;
+            let avail_collapsed_h = resolve_responsive_grid_height(raw_collapsed_h, vw, vh);
+            let collapsed_tiling = compute_explorer_grid_tiling(explorer_w, avail_collapsed_h);
+            assert_eq!(collapsed_tiling.cols, exp_cols);
+            assert_eq!(collapsed_tiling.rows, exp_collapsed_rows);
+            let collapsed_req_h =
+                (collapsed_tiling.rows as f64) * row_h + ((collapsed_tiling.rows - 1) as f64) * gap;
+            assert!(
+                collapsed_req_h <= raw_collapsed_h + 1e-6,
+                "{vw}x{vh} collapsed: {collapsed_req_h:.1}px > {raw_collapsed_h:.1}px"
+            );
+
+            let raw_expanded_h = max_dialog_h - expanded_chrome;
+            let avail_expanded_h = resolve_responsive_grid_height(raw_expanded_h, vw, vh);
+            let expanded_tiling = compute_explorer_grid_tiling(explorer_w, avail_expanded_h);
+            assert_eq!(expanded_tiling.cols, exp_cols);
+            assert_eq!(expanded_tiling.rows, exp_expanded_rows);
+            let expanded_req_h =
+                (expanded_tiling.rows as f64) * row_h + ((expanded_tiling.rows - 1) as f64) * gap;
+            assert!(
+                expanded_req_h <= raw_expanded_h + 1e-6,
+                "{vw}x{vh} expanded: {expanded_req_h:.1}px > {raw_expanded_h:.1}px"
+            );
+
+            // Verify toggling filters open -> closed preserves anchor_idx
+            let total_items = 14139usize;
+            let mut pag = TiledPaginationState::new(collapsed_tiling.per_page);
+            pag.navigate_to_page(3, total_items);
+            let anchor = pag.anchor_idx;
+            pag.retile(expanded_tiling.per_page, total_items);
+            assert_eq!(pag.anchor_idx, anchor);
+            assert!(pag.page * pag.per_page <= anchor && anchor < (pag.page + 1) * pag.per_page);
+            pag.retile(collapsed_tiling.per_page, total_items);
+            assert_eq!(pag.anchor_idx, anchor);
+            assert_eq!(pag.page, 3);
+        }
+    }
+}
+
+pub mod query_tests {
+    use ygo_psct_core::db::CardIndex;
+    use ygo_psct_core::lexer::LevelKind;
+    use ygo_psct_core::query::*;
+    use ygo_psct_core::types::{Attribute, CardData, CardType, Race};
+
+    #[test]
+    fn winnow_extracts_compound_archetype_stat_and_disjunctive_queries() {
+        let index = CardIndex::builtin_demo_index();
+
+        // 1. Compound Archetype + Race + SubType (`"Number" Dragon Xyz Monster`)
+        let numeron = r#"Special Summon 1 "Number" Dragon Xyz Monster from your Extra Deck"#;
+        let num_queries = extract_queries_from_clause(numeron, &index);
+        assert_eq!(num_queries.len(), 1);
+        assert_eq!(
+            num_queries[0].1,
+            CardQuery::And(vec![
+                CardQuery::Archetype {
+                    name: "Number".to_string(),
+                    setcode: Some(0x48),
+                },
+                CardQuery::Race(Race::DRAGON.bits()),
+                CardQuery::Category(CardCategoryFilter::XyzMonster),
+            ])
+        );
+
+        // 2. Pre-quote Level + Archetype (`1 Level 4 or lower "Dark Magician" monster`)
+        let pre_level =
+            r#"Special Summon 1 Level 4 or lower "Dark Magician" monster from your Deck"#;
+        let pre_queries = extract_queries_from_clause(pre_level, &index);
+        assert_eq!(pre_queries.len(), 1);
+        assert_eq!(
+            pre_queries[0].1,
+            CardQuery::And(vec![
+                CardQuery::LevelRankLink {
+                    kind: LevelKind::Level,
+                    op: CmpOp::Le,
+                    value: 4,
+                },
+                CardQuery::Archetype {
+                    name: "Dark Magician".to_string(),
+                    setcode: Some(0x10a2),
+                },
+                CardQuery::Category(CardCategoryFilter::Monster),
+            ])
+        );
+
+        // 3. Post-head Stat requirement (`1 Pendulum Monster with 1500 or less ATK`)
+        let odd_eyes = "add 1 Pendulum Monster with 1500 or less ATK from your Deck to your hand";
+        let stat_queries = extract_queries_from_clause(odd_eyes, &index);
+        assert_eq!(stat_queries.len(), 1);
+        assert_eq!(
+            stat_queries[0].1,
+            CardQuery::And(vec![
+                CardQuery::Stat {
+                    kind: StatKind::Atk,
+                    op: CmpOp::Le,
+                    value: 1500,
+                },
+                CardQuery::Category(CardCategoryFilter::PendulumMonster),
+            ])
+        );
+
+        // 4. Disjunctive Attributes & Races (`1 LIGHT or DARK Dragon or Spellcaster monster`)
+        let chaos = "add 1 LIGHT or DARK Dragon or Spellcaster monster from your Deck to your hand";
+        let chaos_queries = extract_queries_from_clause(chaos, &index);
+        assert_eq!(chaos_queries.len(), 1);
+        assert_eq!(
+            chaos_queries[0].1,
+            CardQuery::And(vec![
+                CardQuery::Attribute((Attribute::LIGHT | Attribute::DARK).bits()),
+                CardQuery::Race((Race::DRAGON | Race::SPELLCASTER).bits()),
+                CardQuery::Category(CardCategoryFilter::Monster),
+            ])
+        );
+    }
+
+    fn query_contains_mentions(q: &CardQuery) -> bool {
+        match q {
+            CardQuery::MentionsCard(_) => true,
+            CardQuery::And(items) | CardQuery::Or(items) => {
+                items.iter().any(query_contains_mentions)
+            }
+            CardQuery::Except(base, _) => query_contains_mentions(base),
+            _ => false,
+        }
+    }
+
+    #[test]
+    fn extract_queries_never_fabricates_mentions_card_without_mentions_marker() {
+        let index = CardIndex::builtin_demo_index();
+
+        // Dark Magician Girl (`38033121`) references "Dark Magician" and "Magician of Black Chaos",
+        // but does NOT ask for cards that mention them.
+        let dmg = index.get_card(38033121).expect("Dark Magician Girl");
+        let dmg_queries = extract_queries_from_clause(&dmg.desc, &index);
+        assert!(
+            dmg_queries.is_empty(),
+            "Dark Magician Girl must not extract any MentionsCard or Archetype clause query, got {dmg_queries:?}"
+        );
+
+        // Magician's Rod (`7084129`) explicitly asks for `1 Spell/Trap ... that mentions "Dark Magician"`
+        let rod = index.get_card(7084129).expect("Magician's Rod");
+        let rod_queries = extract_queries_from_clause(&rod.desc, &index);
+        assert!(rod_queries.iter().any(|(label, q)| {
+            label == "Spell/Trap that mentions \"Dark Magician\""
+                && *q
+                    == CardQuery::And(vec![
+                        CardQuery::Category(CardCategoryFilter::SpellOrTrap),
+                        CardQuery::MentionsCard(46986414),
+                    ])
+        }));
+
+        // Dark Magic Inheritance (`41735184`) explicitly asks for `1 Spell/Trap ... that specifically lists the card "Dark Magician" or "Dark Magician Girl" in its text, except "Dark Magic Inheritance"`
+        let dmi = index.get_card(41735184).expect("Dark Magic Inheritance");
+        let dmi_queries = extract_queries_from_clause(&dmi.desc, &index);
+        assert_eq!(dmi_queries.len(), 2);
+        assert_eq!(
+            dmi_queries[0].0,
+            "Spell/Trap that mentions \"Dark Magician\""
+        );
+        assert_eq!(
+            dmi_queries[1].0,
+            "Spell/Trap that mentions \"Dark Magician Girl\""
+        );
+
+        // Elemental HERO Brave Neos (`64655485`) explicitly asks for `1 Spell/Trap ... that specifically lists the card "Elemental HERO Neos" in its text`
+        let brave_neos = index.get_card(64655485).expect("Elemental HERO Brave Neos");
+        let bn_queries = extract_queries_from_clause(&brave_neos.desc, &index);
+        assert!(bn_queries.iter().any(|(label, q)| {
+            label == "Spell/Trap that mentions \"Elemental HERO Neos\""
+                && *q
+                    == CardQuery::And(vec![
+                        CardQuery::Category(CardCategoryFilter::SpellOrTrap),
+                        CardQuery::MentionsCard(89943723),
+                    ])
+        }));
+
+        // Corpus-wide invariant on builtin_demo_index: any card whose extracted queries contain `MentionsCard`
+        // must have a mentions-marker (`mention` / `list` / `in its text`) in its description.
+        for card in index.cards() {
+            let extracted = extract_queries_from_clause(&card.desc, &index);
+            let has_mentions_q = extracted.iter().any(|(_, q)| query_contains_mentions(q));
+            if has_mentions_q {
+                let lower = card.desc.to_ascii_lowercase();
+                assert!(
+                    lower.contains("mention")
+                        || lower.contains("list")
+                        || lower.contains("in its text"),
+                    "Card {} ({}) produced a MentionsCard query without a mentions-marker in text: {:?}",
+                    card.id,
+                    card.name,
+                    extracted
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn card_search_filter_state_transitions_prevent_invalid_combinations() {
+        let index = CardIndex::builtin_demo_index();
+
+        // 0. Default `All` state keeps category-specific facet rows collapsed
+        let default_filter = CardSearchFilter::default();
+        assert!(!default_filter.shows_monster_facets());
+        assert!(!default_filter.shows_spell_subtypes());
+        assert!(!default_filter.shows_trap_subtypes());
+
+        // 1. Selecting Spells clears Trap subtypes and all Monster-only facets
+        let mut f = CardSearchFilter::default();
+        f.toggle_attribute(Attribute::DARK);
+        f.toggle_race(Race::DRAGON);
+        f.toggle_card_type(CardType::SYNCHRO);
+        f.set_level_rank_link(Some(8));
+        f.set_scale(Some(4));
+        f.set_min_atk(Some(2500));
+        f.set_max_atk(Some(3000));
+        f.set_min_def(Some(2000));
+        f.set_max_def(Some(2500));
+        f.sub_categories.push(CardCategoryFilter::ContinuousTrap);
+        f.sub_categories.push(CardCategoryFilter::QuickPlaySpell);
+        f.sanitize_for_category(CorpusCategoryFilter::Spell);
+        assert_eq!(f.category, CorpusCategoryFilter::Spell);
+        assert!(!f.has_monster_facets());
+        assert!(!f.shows_monster_facets());
+        assert!(f.shows_spell_subtypes());
+        assert!(!f.shows_trap_subtypes());
+        assert_eq!(f.sub_categories, vec![CardCategoryFilter::QuickPlaySpell]);
+
+        // 2. Selecting Traps clears Spell subtypes and all Monster-only facets
+        f.toggle_attribute(Attribute::LIGHT);
+        f.sub_categories.push(CardCategoryFilter::NormalSpell);
+        f.sub_categories.push(CardCategoryFilter::CounterTrap);
+        f.sanitize_for_category(CorpusCategoryFilter::Trap);
+        assert_eq!(f.category, CorpusCategoryFilter::Trap);
+        assert!(!f.has_monster_facets());
+        assert!(!f.shows_monster_facets());
+        assert!(!f.shows_spell_subtypes());
+        assert!(f.shows_trap_subtypes());
+        assert_eq!(f.sub_categories, vec![CardCategoryFilter::CounterTrap]);
+
+        // 3. Selecting a Spell subtype automatically transitions category to Spells and clears Trap/Monster facets
+        let mut f_spell_sub = CardSearchFilter::default();
+        f_spell_sub.toggle_attribute(Attribute::DARK);
+        f_spell_sub.toggle_race(Race::SPELLCASTER);
+        f_spell_sub.set_level_rank_link(Some(7));
+        assert_eq!(f_spell_sub.category, CorpusCategoryFilter::Monster);
+        f_spell_sub.toggle_sub_category(CardCategoryFilter::QuickPlaySpell);
+        assert_eq!(f_spell_sub.category, CorpusCategoryFilter::Spell);
+        assert!(!f_spell_sub.has_monster_facets());
+        assert_eq!(
+            f_spell_sub.sub_categories,
+            vec![CardCategoryFilter::QuickPlaySpell]
+        );
+        let (qp_cnt, _) = index.filter_cards("", &f_spell_sub, 50);
+        assert!(qp_cnt > 0);
+
+        // 4. Selecting a Trap subtype automatically transitions category to Traps and clears Spell/Monster facets
+        f_spell_sub.toggle_sub_category(CardCategoryFilter::ContinuousTrap);
+        assert_eq!(f_spell_sub.category, CorpusCategoryFilter::Trap);
+        assert!(!f_spell_sub.has_monster_facets());
+        assert_eq!(
+            f_spell_sub.sub_categories,
+            vec![CardCategoryFilter::ContinuousTrap]
+        );
+
+        // 5. Selecting any Monster-only facet (Attribute, Race, Frame, Ability, Lv/Rk/Link, Scale, ATK, DEF)
+        // clears Spell/Trap subtypes and transitions category to Monsters
+        for action in 0..8 {
+            let mut m = CardSearchFilter::default();
+            m.toggle_sub_category(CardCategoryFilter::ContinuousTrap);
+            assert_eq!(m.category, CorpusCategoryFilter::Trap);
+            assert!(!m.sub_categories.is_empty());
+
+            match action {
+                0 => m.toggle_attribute(Attribute::DARK),
+                1 => m.set_race(Some(Race::DRAGON)),
+                2 => m.toggle_card_type(CardType::SYNCHRO),
+                3 => m.toggle_card_type(CardType::TUNER),
+                4 => m.set_level_rank_link(Some(4)),
+                5 => m.set_scale(Some(4)),
+                6 => m.set_min_atk(Some(1500)),
+                _ => m.set_min_def(Some(1000)),
+            }
+            assert_eq!(
+                m.category,
+                CorpusCategoryFilter::Monster,
+                "Monster facet action {action} must transition category to Monster"
+            );
+            assert!(
+                m.sub_categories.is_empty(),
+                "Monster facet action {action} must clear Spell/Trap sub_categories"
+            );
+            assert!(m.shows_monster_facets());
+            assert!(!m.shows_spell_subtypes());
+            assert!(!m.shows_trap_subtypes());
+        }
+
+        // 6. Intra-monster rules: ExtraDeck scopes visible frames and strips incompatible frames/abilities;
+        // LINK/XYZ strip all abilities; NORMAL/SYNCHRO only allow TUNER;
+        // LINK hides DEF & Scale and bounds Link Rating to 1..=6
+        let mut ed = CardSearchFilter::default();
+        ed.toggle_card_type(CardType::RITUAL);
+        ed.toggle_card_type(CardType::FUSION);
+        ed.toggle_card_type(CardType::FLIP);
+        ed.sanitize_for_category(CorpusCategoryFilter::ExtraDeck);
+        assert_eq!(ed.card_type_mask, CardType::FUSION);
+        assert_eq!(
+            ed.visible_monster_frame_options(),
+            CardSearchFilter::EXTRA_DECK_FRAME_OPTIONS
+        );
+        assert_eq!(
+            ed.visible_monster_ability_options(),
+            CardSearchFilter::TUNER_ONLY_ABILITY_OPTIONS
+        );
+
+        let mut link_filter = CardSearchFilter::default();
+        link_filter.set_scale(Some(4));
+        link_filter.set_min_def(Some(2000));
+        link_filter.set_ability(Some(CardType::TUNER));
+        link_filter.set_level_rank_link(Some(8));
+        link_filter.set_frame(Some(CardType::LINK));
+        assert_eq!(link_filter.card_type_mask, CardType::LINK);
+        assert!(link_filter.visible_monster_ability_options().is_empty());
+        assert!(!link_filter.shows_scale_input());
+        assert!(!link_filter.shows_def_inputs());
+        assert_eq!(link_filter.scale, None);
+        assert_eq!(link_filter.min_def, None);
+        assert_eq!(link_filter.level_rank_link, None);
+        assert_eq!(link_filter.level_rank_link_bounds(), (1, 6));
+        link_filter.set_level_rank_link(Some(0));
+        assert_eq!(link_filter.level_rank_link, None);
+        link_filter.set_level_rank_link(Some(2));
+        assert_eq!(link_filter.level_rank_link, Some(2));
+
+        // 7. Effect + Fusion in Monster Frame unions both frames
+        let mut effect_or_fusion = CardSearchFilter::default();
+        effect_or_fusion.toggle_card_type(CardType::EFFECT);
+        effect_or_fusion.toggle_card_type(CardType::FUSION);
+        let (ef_cnt, ef_cards) = index.filter_cards("", &effect_or_fusion, 100);
+        assert!(ef_cnt > 10);
+        assert!(ef_cards
+            .iter()
+            .any(|c| c.card_type.contains(CardType::EFFECT)
+                && !c.card_type.contains(CardType::FUSION)));
+
+        // 8. Transient min_atk > max_atk while typing does not yield 0 results
+        let mut typing_atk = CardSearchFilter::default();
+        typing_atk.set_min_atk(Some(2500));
+        typing_atk.set_max_atk(Some(3));
+        let (atk_cnt, _) = index.filter_cards("", &typing_atk, 50);
+        assert!(atk_cnt > 0);
+    }
+
+    #[test]
+    fn all_eight_sort_fields_and_boundary_conditions_work_in_both_directions() {
+        use ygo_psct_core::db::{
+            decode_popularity_sidecar, encode_popularity_sidecar, ArchetypeEntry, CardIndex,
+        };
+        use ygo_psct_core::types::{
+            min_nonzero_release_days, parse_iso_date_days_since_1999, LinkMarkers,
+            PRERELEASE_DATE_DAYS,
+        };
+
+        // Verify ISO date parsing and min_nonzero_release_days
+        let d_1999 = parse_iso_date_days_since_1999("1999-02-04T00:00:00.000Z").unwrap();
+        let d_2002 = parse_iso_date_days_since_1999("2002-03-08T00:00:00.000Z").unwrap();
+        let d_2022 = parse_iso_date_days_since_1999("2022-01-19T06:00:00.000Z").unwrap();
+        assert!(d_1999 < d_2002 && d_2002 < d_2022);
+        assert_eq!(
+            min_nonzero_release_days(
+                Some("2002-03-08T00:00:00.000Z"),
+                Some("1999-02-04T00:00:00.000Z"),
+                Some("2022-01-19T06:00:00.000Z"),
+            ),
+            Some(d_1999)
+        );
+
+        // Verify default direction per sort field and toggle behavior
+        assert_eq!(
+            CardSortField::Popularity.default_direction(),
+            SortDirection::Desc
+        );
+        assert_eq!(
+            CardSortField::ReleaseDate.default_direction(),
+            SortDirection::Desc
+        );
+        assert_eq!(CardSortField::Name.default_direction(), SortDirection::Asc);
+        assert_eq!(CardSortField::Atk.default_direction(), SortDirection::Desc);
+        assert_eq!(CardSortField::Def.default_direction(), SortDirection::Desc);
+        assert_eq!(
+            CardSortField::LevelRankLink.default_direction(),
+            SortDirection::Desc
+        );
+        assert_eq!(
+            CardSortField::Scale.default_direction(),
+            SortDirection::Desc
+        );
+        assert_eq!(
+            CardSortField::Centrality.default_direction(),
+            SortDirection::Desc
+        );
+
+        let mut f_sort = CardSearchFilter::default();
+        assert!(!f_sort.has_explicit_sort());
+        assert_eq!(
+            f_sort.effective_sort(),
+            (CardSortField::Popularity, SortDirection::Desc)
+        );
+        f_sort.set_sort_field(CardSortField::Name);
+        assert!(f_sort.has_explicit_sort());
+        assert_eq!(
+            f_sort.effective_sort(),
+            (CardSortField::Name, SortDirection::Asc)
+        );
+        f_sort.toggle_sort_direction();
+        assert_eq!(
+            f_sort.effective_sort(),
+            (CardSortField::Name, SortDirection::Desc)
+        );
+
+        // Build a synthetic corpus covering all boundary conditions:
+        // - High-ATK / High-DEF monster ("Alpha Boss Dragon", 3000 ATK / 2500 DEF, Lv 8, 2002)
+        // - Zero-ATK / Zero-DEF monster mentioning Alpha ("Beta Support Mage", 0 ATK / 0 DEF, Lv 1, 2020)
+        // - Question-mark `?` ATK/DEF monster ("Gamma Mystery Avatar", -2 ATK / -2 DEF, Lv 10, 2010)
+        // - Link Monster with Link Marker bitmask in `def` ("Delta Link Knight", 1600 ATK, def=bitmask, Link-2, 2023)
+        // - Pendulum Scale 0 monster ("Epsilon Gate Zero", 0 ATK / 0 DEF, Lv 7, Scale 0, 2017)
+        // - Pendulum Scale 8 monster ("Zeta Pendulum Magician", 1500 ATK / 1200 DEF, Lv 4, Scale 8, 2016)
+        // - 9-digit pre-release Spell mentioning Alpha ("Eta Spoiler Spell", id=101305001, release_date=0)
+        // - Classic Trap ("Theta Counter Trap", 1999)
+        let cards = vec![
+            CardData {
+                id: 10001,
+                alias: 0,
+                conditional_alias: None,
+                name: "Alpha Boss Dragon".to_string(),
+                card_type: CardType::MONSTER | CardType::NORMAL,
+                atk: 3000,
+                def: 2500,
+                level: 8,
+                race: Race::DRAGON,
+                attribute: Attribute::LIGHT,
+                setcode: 0,
+                desc: "A legendary boss dragon.".to_string(),
+                art: None,
+                release_date: d_2002,
+            },
+            CardData {
+                id: 10002,
+                alias: 0,
+                conditional_alias: None,
+                name: "Beta Support Mage".to_string(),
+                card_type: CardType::MONSTER | CardType::EFFECT,
+                atk: 0,
+                def: 0,
+                level: 1,
+                race: Race::SPELLCASTER,
+                attribute: Attribute::DARK,
+                setcode: 0,
+                desc: "Special Summon 1 \"Alpha Boss Dragon\" from your hand or GY.".to_string(),
+                art: None,
+                release_date: 7500,
+            },
+            CardData {
+                id: 10003,
+                alias: 0,
+                conditional_alias: None,
+                name: "Gamma Mystery Avatar".to_string(),
+                card_type: CardType::MONSTER | CardType::EFFECT,
+                atk: -2,
+                def: -2,
+                level: 10,
+                race: Race::FIEND,
+                attribute: Attribute::DARK,
+                setcode: 0,
+                desc: "This card's ATK/DEF become the highest ATK on the field + 100.".to_string(),
+                art: None,
+                release_date: 4000,
+            },
+            CardData {
+                id: 10004,
+                alias: 0,
+                conditional_alias: None,
+                name: "Delta Link Knight".to_string(),
+                card_type: CardType::MONSTER | CardType::LINK | CardType::EFFECT,
+                atk: 1600,
+                def: (LinkMarkers::TOP | LinkMarkers::BOTTOM_LEFT | LinkMarkers::BOTTOM_RIGHT)
+                    .bits() as i32,
+                level: 2,
+                race: Race::WARRIOR,
+                attribute: Attribute::DARK,
+                setcode: 0,
+                desc: "2 Effect Monsters".to_string(),
+                art: None,
+                release_date: 8900,
+            },
+            CardData {
+                id: 10005,
+                alias: 0,
+                conditional_alias: None,
+                name: "Epsilon Gate Zero".to_string(),
+                card_type: CardType::MONSTER | CardType::PENDULUM | CardType::EFFECT,
+                atk: 0,
+                def: 0,
+                level: 7, // Scale 0 in bits 16..32
+                race: Race::FIEND,
+                attribute: Attribute::DARK,
+                setcode: 0,
+                desc: "Pendulum Scale 0 monster.".to_string(),
+                art: None,
+                release_date: 6600,
+            },
+            CardData {
+                id: 10006,
+                alias: 0,
+                conditional_alias: None,
+                name: "Zeta Pendulum Magician".to_string(),
+                card_type: CardType::MONSTER | CardType::PENDULUM | CardType::EFFECT,
+                atk: 1500,
+                def: 1200,
+                level: 4 | (8 << 24) | (8 << 16),
+                race: Race::SPELLCASTER,
+                attribute: Attribute::LIGHT,
+                setcode: 0,
+                desc: "Pendulum Scale 8 monster.".to_string(),
+                art: None,
+                release_date: 6200,
+            },
+            CardData {
+                id: 101305001,
+                alias: 0,
+                conditional_alias: None,
+                name: "Eta Spoiler Spell".to_string(),
+                card_type: CardType::SPELL | CardType::QUICKPLAY,
+                atk: 0,
+                def: 0,
+                level: 0,
+                race: Race::empty(),
+                attribute: Attribute::empty(),
+                setcode: 0,
+                desc: "Add 1 \"Alpha Boss Dragon\" from your Deck to your hand.".to_string(),
+                art: None,
+                release_date: 0, // 9-digit pre-release ID -> treated as PRERELEASE_DATE_DAYS
+            },
+            CardData {
+                id: 10008,
+                alias: 0,
+                conditional_alias: None,
+                name: "Theta Counter Trap".to_string(),
+                card_type: CardType::TRAP | CardType::COUNTER,
+                atk: 0,
+                def: 0,
+                level: 0,
+                race: Race::empty(),
+                attribute: Attribute::empty(),
+                setcode: 0,
+                desc: "When a Spell/Trap is activated: Negate the activation.".to_string(),
+                art: None,
+                release_date: d_1999,
+            },
+        ];
+
+        let mut idx = CardIndex::from_cards_and_archetypes(cards, Vec::<ArchetypeEntry>::new());
+
+        // 1. Centrality sort (Desc & Asc):
+        // Alpha Boss Dragon (10001) is mentioned by 2 cards (Beta & Eta) -> centrality = 200
+        // Beta (10002) and Eta (101305001) each mention 1 card -> centrality = 1
+        // All other cards have 0 mentions -> centrality = 0
+        assert_eq!(idx.card_centrality_score(10001), 200);
+        assert_eq!(idx.card_centrality_score(10002), 1);
+        assert_eq!(idx.card_centrality_score(101305001), 1);
+        assert_eq!(idx.card_centrality_score(10004), 0);
+
+        let mut filter = CardSearchFilter::default();
+        filter.set_sort_field(CardSortField::Centrality);
+        let (_, cent_desc) = idx.filter_cards("", &filter, 20);
+        assert_eq!(cent_desc[0].id, 10001);
+        assert!(cent_desc[1].id == 10002 || cent_desc[1].id == 101305001);
+
+        filter.toggle_sort_direction();
+        let (_, cent_asc) = idx.filter_cards("", &filter, 20);
+        assert_eq!(cent_asc.last().unwrap().id, 10001);
+
+        // 2. Popularity (popularity.bin sidecar + centrality fallback when unranked):
+        // Before popularity.bin is loaded, Popularity falls back to PSCT centrality, so 10001 is #1
+        let default_filter = CardSearchFilter::default();
+        let (_, pop_fallback) = idx.filter_cards("", &default_filter, 20);
+        assert_eq!(pop_fallback[0].id, 10001);
+
+        // Encode and decode popularity.bin sidecar with Delta Link Knight (#1), Theta Counter Trap (#2), and Eta Spoiler Spell (#3)
+        let sidecar_bytes = encode_popularity_sidecar(&[(10004, 1), (10008, 2), (101305001, 3)]);
+        let decoded_pairs = decode_popularity_sidecar(&sidecar_bytes).expect("decode sidecar");
+        assert_eq!(decoded_pairs, vec![(10004, 1), (10008, 2), (101305001, 3)]);
+        idx.apply_popularity_sidecar_bytes(&sidecar_bytes)
+            .expect("apply sidecar");
+        assert_eq!(idx.card_pop_rank(10004), Some(1));
+        assert_eq!(idx.card_pop_rank(10008), Some(2));
+        assert_eq!(idx.card_pop_rank(101305001), Some(3));
+        assert_eq!(idx.card_pop_rank(10001), None);
+
+        let (_, pop_desc) = idx.filter_cards("", &default_filter, 20);
+        // Order: #1 Delta (rank 1) -> #2 Theta (rank 2) -> #3 Eta (rank 3) -> #4 Alpha (centrality fallback when unranked)
+        assert_eq!(pop_desc[0].id, 10004);
+        assert_eq!(pop_desc[1].id, 10008);
+        assert_eq!(pop_desc[2].id, 101305001);
+        assert_eq!(pop_desc[3].id, 10001);
+
+        let mut pop_asc_filter = CardSearchFilter::default();
+        pop_asc_filter.set_sort_field(CardSortField::Popularity);
+        pop_asc_filter.toggle_sort_direction();
+        let (_, pop_asc) = idx.filter_cards("", &pop_asc_filter, 20);
+        assert_eq!(pop_asc.last().unwrap().id, 10004);
+
+        // 3. ReleaseDate sort (Desc & Asc) including 9-digit pre-release ID (101305001):
+        let mut rel_filter = CardSearchFilter::default();
+        rel_filter.set_sort_field(CardSortField::ReleaseDate);
+        let (_, rel_desc) = idx.filter_cards("", &rel_filter, 20);
+        assert_eq!(
+            rel_desc[0].id, 101305001,
+            "9-digit pre-release card must sort as newest in ReleaseDate Desc"
+        );
+        assert_eq!(
+            rel_desc[0].effective_release_date(),
+            Some(PRERELEASE_DATE_DAYS)
+        );
+        assert_eq!(rel_desc[1].id, 10004); // 8900
+        assert_eq!(rel_desc.last().unwrap().id, 10008); // d_1999
+
+        rel_filter.toggle_sort_direction();
+        let (_, rel_asc) = idx.filter_cards("", &rel_filter, 20);
+        assert_eq!(
+            rel_asc[0].id, 10008,
+            "1999 card must sort as oldest in ReleaseDate Asc"
+        );
+        assert_eq!(rel_asc[1].id, 10001); // d_2002
+        assert_eq!(rel_asc.last().unwrap().id, 101305001);
+
+        // 4. Name sort (Asc A-Z & Desc Z-A):
+        let mut name_filter = CardSearchFilter::default();
+        name_filter.set_sort_field(CardSortField::Name);
+        let (_, name_asc) = idx.filter_cards("", &name_filter, 20);
+        assert_eq!(name_asc[0].name, "Alpha Boss Dragon");
+        assert_eq!(name_asc.last().unwrap().name, "Zeta Pendulum Magician");
+
+        name_filter.toggle_sort_direction();
+        let (_, name_desc) = idx.filter_cards("", &name_filter, 20);
+        assert_eq!(name_desc[0].name, "Zeta Pendulum Magician");
+        assert_eq!(name_desc.last().unwrap().name, "Alpha Boss Dragon");
+
+        // 5. ATK sort (Desc & Asc):
+        // Monsters with numeric ATK >= 0 first, then `?` ATK (-2), then Spells/Traps last in BOTH directions!
+        let mut atk_filter = CardSearchFilter::default();
+        atk_filter.set_sort_field(CardSortField::Atk);
+        let (_, atk_desc) = idx.filter_cards("", &atk_filter, 20);
+        assert_eq!(atk_desc[0].id, 10001); // 3000 ATK
+        assert_eq!(atk_desc[1].id, 10004); // 1600 ATK
+        assert_eq!(atk_desc[2].id, 10006); // 1500 ATK
+                                           // Next two are 0 ATK monsters (10002, 10005), then `?` ATK monster (10003), then Spells/Traps (10008, 101305001)
+        assert_eq!(atk_desc[5].id, 10003); // ? ATK (-2)
+        assert!(!atk_desc[6].card_type.is_monster());
+        assert!(!atk_desc[7].card_type.is_monster());
+
+        atk_filter.toggle_sort_direction();
+        let (_, atk_asc) = idx.filter_cards("", &atk_filter, 20);
+        // In Asc (Low-High), 0 ATK monsters come first (NOT Spells/Traps or -2 `?` ATK!), then 1500, 1600, 3000, then `?` ATK, then Spells/Traps last
+        assert_eq!(atk_asc[0].atk, 0);
+        assert!(atk_asc[0].card_type.is_monster());
+        assert_eq!(atk_asc[1].atk, 0);
+        assert!(atk_asc[1].card_type.is_monster());
+        assert_eq!(atk_asc[4].id, 10001); // 3000 ATK
+        assert_eq!(atk_asc[5].id, 10003); // ? ATK (-2)
+        assert!(!atk_asc[6].card_type.is_monster());
+        assert!(!atk_asc[7].card_type.is_monster());
+
+        // 6. DEF sort (Desc & Asc):
+        // Non-Link monsters with numeric DEF >= 0 first, then `?` DEF (-2), then Link monsters (no DEF) and Spells/Traps last!
+        let mut def_filter = CardSearchFilter::default();
+        def_filter.set_sort_field(CardSortField::Def);
+        let (_, def_desc) = idx.filter_cards("", &def_filter, 20);
+        assert_eq!(def_desc[0].id, 10001); // 2500 DEF
+        assert_eq!(def_desc[1].id, 10006); // 1200 DEF
+        assert_eq!(def_desc[4].id, 10003); // ? DEF (-2)
+        assert_eq!(
+            def_desc[5].id, 10004,
+            "Link monster must sort after non-Link monsters in DEF sort"
+        );
+        assert!(!def_desc[6].card_type.is_monster());
+        assert!(!def_desc[7].card_type.is_monster());
+
+        def_filter.toggle_sort_direction();
+        let (_, def_asc) = idx.filter_cards("", &def_filter, 20);
+        assert_eq!(def_asc[0].def, 0);
+        assert!(
+            def_asc[0].card_type.is_monster() && !def_asc[0].card_type.contains(CardType::LINK)
+        );
+        assert_eq!(def_asc[3].id, 10001); // 2500 DEF
+        assert_eq!(def_asc[4].id, 10003); // ? DEF (-2)
+        assert_eq!(def_asc[5].id, 10004); // Link monster
+        assert!(!def_asc[6].card_type.is_monster());
+        assert!(!def_asc[7].card_type.is_monster());
+
+        // 7. LevelRankLink sort (Desc & Asc):
+        // Monsters sorted by Level/Rank/Link rating first; Spells/Traps always sort last!
+        let mut lv_filter = CardSearchFilter::default();
+        lv_filter.set_sort_field(CardSortField::LevelRankLink);
+        let (_, lv_desc) = idx.filter_cards("", &lv_filter, 20);
+        assert_eq!(lv_desc[0].id, 10003); // Lv 10
+        assert_eq!(lv_desc[1].id, 10001); // Lv 8
+        assert_eq!(lv_desc[5].id, 10002); // Lv 1
+        assert!(!lv_desc[6].card_type.is_monster());
+        assert!(!lv_desc[7].card_type.is_monster());
+
+        lv_filter.toggle_sort_direction();
+        let (_, lv_asc) = idx.filter_cards("", &lv_filter, 20);
+        assert_eq!(lv_asc[0].id, 10002); // Lv 1
+        assert_eq!(lv_asc[1].id, 10004); // Link-2
+        assert_eq!(lv_asc[5].id, 10003); // Lv 10
+        assert!(!lv_asc[6].card_type.is_monster());
+        assert!(!lv_asc[7].card_type.is_monster());
+
+        // 8. Scale sort (Desc & Asc):
+        // Pendulum monsters (including Scale 0!) always sort before non-Pendulum monsters and Spells/Traps!
+        let mut scale_filter = CardSearchFilter::default();
+        scale_filter.set_sort_field(CardSortField::Scale);
+        let (_, scale_desc) = idx.filter_cards("", &scale_filter, 20);
+        assert_eq!(scale_desc[0].id, 10006); // Scale 8 Pendulum
+        assert_eq!(scale_desc[1].id, 10005); // Scale 0 Pendulum
+        assert!(scale_desc[2..].iter().all(|c| !c.card_type.is_pendulum()));
+
+        scale_filter.toggle_sort_direction();
+        let (_, scale_asc) = idx.filter_cards("", &scale_filter, 20);
+        assert_eq!(
+            scale_asc[0].id, 10005,
+            "Scale 0 Pendulum monster must be #1 in Scale Asc sort"
+        );
+        assert_eq!(scale_asc[1].id, 10006); // Scale 8 Pendulum
+        assert!(scale_asc[2..].iter().all(|c| !c.card_type.is_pendulum()));
+
+        // 9. Search + Sort interaction:
+        // When query is non-empty and user has NOT explicitly set sort, fuzzy relevance wins
+        // (with composite popularity tie-breaking for equal fuzzy scores).
+        // When user explicitly sets sort (e.g. Atk Asc), matching fuzzy results are ordered by Atk Asc!
+        let mut explicit_atk_asc = CardSearchFilter::default();
+        explicit_atk_asc.set_sort_field(CardSortField::Atk);
+        explicit_atk_asc.toggle_sort_direction(); // Asc
+        let (q_cnt, q_explicit) = idx.filter_cards("a", &explicit_atk_asc, 20);
+        assert!(q_cnt >= 2);
+        // Among monsters matching "a" ("Alpha Boss Dragon" 3000 ATK, "Gamma Mystery Avatar" ? ATK),
+        // Alpha (numeric 3000 ATK) comes before Gamma (? ATK)
+        let alpha_pos = q_explicit.iter().position(|c| c.id == 10001).unwrap();
+        let gamma_pos = q_explicit.iter().position(|c| c.id == 10003).unwrap();
+        assert!(alpha_pos < gamma_pos);
+    }
+}

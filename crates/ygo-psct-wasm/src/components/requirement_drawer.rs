@@ -1664,7 +1664,7 @@ pub fn ArchetypeMembershipView(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use std::collections::HashMap;
     use ygo_psct_core::db::CardIndex;
@@ -2079,16 +2079,13 @@ mod tests {
         assert_eq!(oldest[0].name, "Dark Magician");
     }
 
-    #[test]
-    fn full_corpus_related_cards_and_archetype_submenus_populate_and_sort_across_all_fields() {
+    pub(crate) fn verify_full_corpus_related_cards_and_archetype_submenus(full_index: &CardIndex) {
         use crate::build_resolved_requirements;
         use ygo_psct_core::compile_card;
         use ygo_psct_core::query::SortDirection;
 
         let root = CardIndex::workspace_root();
-        let mut index = CardIndex::try_cached_full_corpus_index()
-            .expect("deserialize full cards-index.bin")
-            .clone();
+        let mut index = full_index.clone();
         assert!(
             index.cards().len() >= 14000,
             "Expected >= 14000 cards in cards-index.bin, got {}",

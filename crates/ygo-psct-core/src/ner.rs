@@ -950,7 +950,8 @@ fn classify_quoted_entity_with_tokens(
     }
 }
 
-fn lookup_single_card_id(
+#[doc(hidden)]
+pub fn lookup_single_card_id(
     candidate: &str,
     ner: &NerEngine,
     index: Option<&CardIndex>,
@@ -1335,8 +1336,8 @@ const fn format_canonical_category_suffix(
 /// Checks whether the text immediately after a closing quote `"` starts with an archetype
 /// category noun phrase (`monster`, `Dragon Xyz Monster`, `Warrior monster`, `Spell/Trap`, etc.)
 /// or a conjoined list of quoted archetypes (`"A", "B", and/or "C" <classifier>`) using `winnow`.
-#[cfg(test)]
-fn detect_archetype_category_suffix(after_quote: &str, is_known_card: bool) -> Option<String> {
+#[doc(hidden)]
+pub fn detect_archetype_category_suffix(after_quote: &str, is_known_card: bool) -> Option<String> {
     let tokens = tokenize_psct(after_quote);
     detect_archetype_category_suffix_tokens(&tokens, is_known_card)
 }
@@ -1389,186 +1390,4 @@ fn infer_category_from_before_tokens(tokens: &[SpannedToken<'_>]) -> String {
         }
     }
     "card".to_string()
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn longest_match_prefers_toon_dark_magician_girl() {
-        let ner = NerEngine::new(vec![
-            GazetteerEntry {
-                canonical_name: "Toon".to_string(),
-                card_id: None,
-                setcode: Some(0x62),
-                is_counter: false,
-            },
-            GazetteerEntry {
-                canonical_name: "Dark Magician".to_string(),
-                card_id: Some(46986414),
-                setcode: Some(0x10a2),
-                is_counter: false,
-            },
-            GazetteerEntry {
-                canonical_name: "Dark Magician Girl".to_string(),
-                card_id: Some(38033121),
-                setcode: Some(0x20a2),
-                is_counter: false,
-            },
-            GazetteerEntry {
-                canonical_name: "Toon Dark Magician Girl".to_string(),
-                card_id: Some(90960358),
-                setcode: Some(0x62),
-                is_counter: false,
-            },
-        ]);
-
-        let hits =
-            ner.find_longest_matches("Special Summon 1 Toon Dark Magician Girl from your hand");
-        assert_eq!(hits.len(), 1);
-        assert_eq!(hits[0].1.canonical_name, "Toon Dark Magician Girl");
-        assert_eq!(hits[0].1.card_id, Some(90960358));
-    }
-
-    #[test]
-    fn disambiguates_eye_of_timaeus_archetype_vs_card() {
-        let ner = NerEngine::new(vec![GazetteerEntry {
-            canonical_name: "Dark Magician".to_string(),
-            card_id: Some(46986414),
-            setcode: Some(0x10a2),
-            is_counter: false,
-        }]);
-
-        let timaeus = r#"Target 1 "Dark Magician" monster you control"#;
-        let leaves = annotate_clause_span(timaeus, Span::new(0, timaeus.len()), &ner, None);
-        let entities: Vec<_> = leaves
-            .iter()
-            .filter(|l| !matches!(l.entity, EntitySpan::PlainText))
-            .collect();
-        assert_eq!(entities.len(), 1);
-        assert!(matches!(
-            &entities[0].entity,
-            EntitySpan::Archetype { name, .. } if name == "Dark Magician"
-        ));
-
-        let circle = r#"Add 1 "Dark Magician" from your Deck to your hand"#;
-        let leaves2 = annotate_clause_span(circle, Span::new(0, circle.len()), &ner, None);
-        let entities2: Vec<_> = leaves2
-            .iter()
-            .filter(|l| !matches!(l.entity, EntitySpan::PlainText))
-            .collect();
-        assert_eq!(entities2.len(), 1);
-        assert!(matches!(
-            &entities2[0].entity,
-            EntitySpan::Card { id: 46986414, name } if name == "Dark Magician"
-        ));
-    }
-
-    #[test]
-    fn winnow_archetype_grammar_handles_compositional_modifiers_and_in_its_text_card_mentions() {
-        // 1. Compositional post-quote modifiers: `"Number" Dragon Xyz Monster`, `"Amazoness" Warrior monster`, `"Qli" Tributes`
-        assert_eq!(
-            detect_archetype_category_suffix(" Dragon Xyz Monster from your Extra Deck", false),
-            Some("Xyz Monster".to_string())
-        );
-        assert_eq!(
-            detect_archetype_category_suffix(" Warrior monster in your GY", false),
-            Some("monster".to_string())
-        );
-        assert_eq!(
-            detect_archetype_category_suffix(" or \"Shiranui\" Synchro or Link Monster", false),
-            Some("monster".to_string())
-        );
-        assert_eq!(
-            detect_archetype_category_suffix(" Tributes to Normal Summon", false),
-            Some("monsters".to_string())
-        );
-        assert_eq!(
-            detect_archetype_category_suffix(" / \"Fire Formation\" cards", false),
-            Some("cards".to_string())
-        );
-        assert_eq!(
-            detect_archetype_category_suffix(" and/or 1 \"Constellar\" card", false),
-            Some("card".to_string())
-        );
-        assert_eq!(
-            detect_archetype_category_suffix(" or 1 \"Branded\" Spell/Trap", true),
-            None
-        );
-        assert_eq!(
-            detect_archetype_category_suffix(
-                " or Level 4 or higher Machine-Type \"Morphtronic\" monster",
-                true
-            ),
-            None
-        );
-
-        // 2. `"specifically lists the card 'X' in its text"` must classify as EntitySpan::Card, NOT Archetype!
-        let ner = NerEngine::new(vec![GazetteerEntry {
-            canonical_name: "Elemental HERO Neos".to_string(),
-            card_id: Some(89943723),
-            setcode: Some(0x3008),
-            is_counter: false,
-        }]);
-        let brave_neos = r#"Add 1 Spell/Trap that specifically lists the card "Elemental HERO Neos" in its text from your Deck to your hand."#;
-        let leaves = annotate_clause_span(brave_neos, Span::new(0, brave_neos.len()), &ner, None);
-        let card_entities: Vec<_> = leaves
-            .iter()
-            .filter(|l| matches!(l.entity, EntitySpan::Card { id: 89943723, .. }))
-            .collect();
-        assert_eq!(card_entities.len(), 1);
-    }
-
-    #[test]
-    fn lookup_single_card_id_and_annotate_clause_do_not_initialize_full_automaton() {
-        let index = CardIndex::builtin_demo_index();
-        let ner = index.ner();
-        assert!(
-            !ner.is_automaton_initialized(),
-            "CardIndex construction must not eagerly initialize full AhoCorasick automaton"
-        );
-
-        // 1. Exact card lookups (case-insensitive) resolve in O(1) without building the automaton
-        assert_eq!(
-            lookup_single_card_id("Dark Magician", ner, Some(&index)),
-            Some(46986414)
-        );
-        assert_eq!(
-            lookup_single_card_id("dark magician", ner, Some(&index)),
-            Some(46986414)
-        );
-        assert_eq!(
-            lookup_single_card_id("DARK MAGICIAN GIRL", ner, None),
-            Some(38033121)
-        );
-        assert!(!ner.is_automaton_initialized());
-
-        // 2. Non-exact / archetype / substring misses return None without building the automaton
-        for miss in [
-            "Labrynth",
-            "Tearlaments",
-            "Dark Magician monster",
-            "Nonexistent Card Name",
-            "Special Summon 1 Dark Magician",
-        ] {
-            assert_eq!(lookup_single_card_id(miss, ner, Some(&index)), None);
-            assert_eq!(lookup_single_card_id(miss, ner, None), None);
-        }
-        assert!(
-            !ner.is_automaton_initialized(),
-            "lookup_single_card_id misses must never trigger lazy AhoCorasick compilation"
-        );
-
-        // 3. Full clause annotation with quoted archetypes and cards also keeps the automaton uninitialized
-        let clause = r#"Special Summon 1 "Labrynth" monster from your hand or Deck, then add 1 "Dark Magician" from your GY to your hand."#;
-        let leaves = annotate_clause_span(clause, Span::new(0, clause.len()), ner, Some(&index));
-        assert!(leaves.iter().any(
-            |l| matches!(&l.entity, EntitySpan::Archetype { name, .. } if name == "Labrynth")
-        ));
-        assert!(leaves.iter().any(
-            |l| matches!(&l.entity, EntitySpan::Card { id: 46986414, name } if name == "Dark Magician")
-        ));
-        assert!(!ner.is_automaton_initialized());
-    }
 }

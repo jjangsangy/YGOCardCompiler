@@ -3482,6 +3482,68 @@ fn find_passive_main_verb(tokens: &[SpannedToken<'_>], participle: &str) -> Opti
 }
 
 /// Extracts one or more `VisualStep` transitions from a clause snippet using `logos` tokens.
+fn is_active_verb_at_token(
+    tokens: &[SpannedToken<'_>],
+    idx: usize,
+    target: ActionVerbToken,
+) -> bool {
+    let t = &tokens[idx];
+    if t.in_paren || is_negated_token_window(tokens, idx) {
+        return false;
+    }
+    match target {
+        ActionVerbToken::Tribute => is_active_tribute_verb_at(tokens, idx),
+        ActionVerbToken::Draw => {
+            t.tok == Token::ActionVerb(ActionVerbToken::Draw)
+                && !tokens.get(idx + 1).is_some_and(|n| n.is_word("phase"))
+                && !tokens
+                    .get(idx.wrapping_sub(1))
+                    .is_some_and(|p| p.is_any_word(&["normal", "your", "their", "its", "a", "the"]))
+                && !(idx >= 2
+                    && tokens[idx - 1].is_any_word(&["you", "they", "opponent", "player", "owner"])
+                    && tokens[idx.saturating_sub(4)..idx - 1].iter().any(|pt| {
+                        !pt.in_paren && pt.is_any_word(&["card", "cards", "what", "which"])
+                    }))
+        }
+        ActionVerbToken::Banish => {
+            if t.tok != Token::ActionVerb(ActionVerbToken::Banish) {
+                return false;
+            }
+            if t.slice
+                .get(..7)
+                .is_some_and(|p| p.eq_ignore_ascii_case("removed"))
+            {
+                let prev_is_aux = idx >= 1 && tokens[idx - 1].is_any_word(&["is", "are"]);
+                let has_rel_or_cond = (0..idx).any(|p| {
+                    let pt = &tokens[p];
+                    !pt.in_paren
+                        && ((pt.tok == Token::That
+                            && tokens
+                                .get(p + 1)
+                                .is_some_and(|n| n.is_any_word(&["is", "are", "was", "were"])))
+                            || pt.is_any_word(&["if", "when", "while", "which", "who"]))
+                });
+                return prev_is_aux && !has_rel_or_cond;
+            }
+            true
+        }
+        _ => t.tok == Token::ActionVerb(target),
+    }
+}
+
+#[inline]
+fn find_active_verb_in_tokens(
+    tokens: &[SpannedToken<'_>],
+    target: ActionVerbToken,
+) -> Option<usize> {
+    (0..tokens.len()).find(|&idx| is_active_verb_at_token(tokens, idx, target))
+}
+
+#[inline]
+fn has_active_verb_in_tokens(tokens: &[SpannedToken<'_>], target: ActionVerbToken) -> bool {
+    find_active_verb_in_tokens(tokens, target).is_some()
+}
+
 pub fn extract_steps_from_clause(
     clause_text: &str,
     timing: StepTiming,
@@ -3655,54 +3717,11 @@ pub(crate) fn extract_steps_from_clause_with_tokens(
     }
 
     let is_active_verb_at = |idx: usize, target: ActionVerbToken| -> bool {
-        let t = &tokens[idx];
-        if t.in_paren || is_negated_token_window(tokens, idx) {
-            return false;
-        }
-        match target {
-            ActionVerbToken::Tribute => is_active_tribute_verb_at(tokens, idx),
-            ActionVerbToken::Draw => {
-                t.tok == Token::ActionVerb(ActionVerbToken::Draw)
-                    && !tokens.get(idx + 1).is_some_and(|n| n.is_word("phase"))
-                    && !tokens.get(idx.wrapping_sub(1)).is_some_and(|p| {
-                        p.is_any_word(&["normal", "your", "their", "its", "a", "the"])
-                    })
-                    && !(idx >= 2
-                        && tokens[idx - 1]
-                            .is_any_word(&["you", "they", "opponent", "player", "owner"])
-                        && tokens[idx.saturating_sub(4)..idx - 1].iter().any(|pt| {
-                            !pt.in_paren && pt.is_any_word(&["card", "cards", "what", "which"])
-                        }))
-            }
-            ActionVerbToken::Banish => {
-                if t.tok != Token::ActionVerb(ActionVerbToken::Banish) {
-                    return false;
-                }
-                if t.slice
-                    .get(..7)
-                    .is_some_and(|p| p.eq_ignore_ascii_case("removed"))
-                {
-                    let prev_is_aux = idx >= 1 && tokens[idx - 1].is_any_word(&["is", "are"]);
-                    let has_rel_or_cond = (0..idx).any(|p| {
-                        let pt = &tokens[p];
-                        !pt.in_paren
-                            && ((pt.tok == Token::That
-                                && tokens
-                                    .get(p + 1)
-                                    .is_some_and(|n| n.is_any_word(&["is", "are", "was", "were"])))
-                                || pt.is_any_word(&["if", "when", "while", "which", "who"]))
-                    });
-                    return prev_is_aux && !has_rel_or_cond;
-                }
-                true
-            }
-            _ => t.tok == Token::ActionVerb(target),
-        }
+        is_active_verb_at_token(tokens, idx, target)
     };
 
-    let find_active_verb = |target: ActionVerbToken| -> Option<usize> {
-        (0..tokens.len()).find(|&idx| is_active_verb_at(idx, target))
-    };
+    let find_active_verb =
+        |target: ActionVerbToken| -> Option<usize> { find_active_verb_in_tokens(tokens, target) };
 
     let find_active_verbs = |target: ActionVerbToken| -> Vec<usize> {
         let mut out = Vec::new();
@@ -3728,7 +3747,8 @@ pub(crate) fn extract_steps_from_clause_with_tokens(
         out
     };
 
-    let has_active_verb = |target: ActionVerbToken| -> bool { find_active_verb(target).is_some() };
+    let has_active_verb =
+        |target: ActionVerbToken| -> bool { has_active_verb_in_tokens(tokens, target) };
 
     let has_zone = |zone: DuelZone| -> bool {
         tokens
@@ -4587,6 +4607,40 @@ pub(crate) fn extract_steps_from_clause_with_tokens(
         }
     }
 
+    append_secondary_clause_action_specs(
+        tokens,
+        body_tokens,
+        &view,
+        timing,
+        is_counter_clause,
+        &mut specs,
+    );
+
+    materialize_clause_action_steps(
+        specs,
+        full_tokens,
+        body_tokens,
+        tokens,
+        timing,
+        conjunction,
+        subject,
+        attached_query,
+    )
+}
+
+fn append_secondary_clause_action_specs(
+    tokens: &[SpannedToken<'_>],
+    body_tokens: &[SpannedToken<'_>],
+    view: &ClauseTokenView<'_>,
+    timing: StepTiming,
+    is_counter_clause: bool,
+    specs: &mut Vec<(usize, ClauseActionSpec)>,
+) {
+    let find_active_verb =
+        |target: ActionVerbToken| -> Option<usize> { find_active_verb_in_tokens(tokens, target) };
+    let has_active_verb =
+        |target: ActionVerbToken| -> bool { has_active_verb_in_tokens(tokens, target) };
+
     let is_active_flip_verb_at = |idx: usize| -> bool {
         let t = &tokens[idx];
         if t.in_paren || is_negated_token_window(tokens, idx) {
@@ -5323,7 +5377,19 @@ pub(crate) fn extract_steps_from_clause_with_tokens(
             }
         }
     }
+}
 
+#[allow(clippy::too_many_arguments)]
+fn materialize_clause_action_steps(
+    mut specs: Vec<(usize, ClauseActionSpec)>,
+    full_tokens: &[SpannedToken<'_>],
+    body_tokens: &[SpannedToken<'_>],
+    tokens: &[SpannedToken<'_>],
+    timing: StepTiming,
+    conjunction: Option<ConjunctionKind>,
+    subject: String,
+    attached_query: Option<CardQuery>,
+) -> Vec<VisualStep> {
     specs.sort_by_key(|&(pos, _)| pos);
 
     let specs_len = specs.len();
@@ -5992,67 +6058,4 @@ fn extract_subject_label(clause_text: &str, tokens: &[SpannedToken<'_>]) -> Stri
         _ => clause_text,
     };
     clause_slice.trim().trim_end_matches('.').to_string()
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn twin_twisters_cost_vs_dark_world_dealings_effect_discard() {
-        let twin_cost = "Discard 1 card, then target up to 2 Spells/Traps on the field";
-        let steps = extract_steps_from_clause(twin_cost, StepTiming::Cost, None, None);
-        assert_eq!(steps.len(), 1);
-        assert_eq!(steps[0].timing, StepTiming::Cost);
-        assert_eq!(steps[0].move_reason, Some(MoveReason::Discard));
-        assert_eq!(steps[0].from_zones, vec![DuelZone::Hand]);
-        assert_eq!(steps[0].to_zone, Some(DuelZone::GY));
-
-        let dwd_res2 = "each player discards 1 card.";
-        let steps2 = extract_steps_from_clause(
-            dwd_res2,
-            StepTiming::Resolution,
-            Some(ConjunctionKind::Then),
-            None,
-        );
-        assert_eq!(steps2.len(), 1);
-        assert_eq!(steps2[0].timing, StepTiming::Resolution);
-        assert_eq!(steps2[0].conjunction, Some(ConjunctionKind::Then));
-        assert_eq!(steps2[0].move_reason, Some(MoveReason::Discard));
-    }
-
-    #[test]
-    fn infers_accurate_zones_for_branded_fusion_and_tearlaments_kitkallos() {
-        // Branded Fusion: SpecialSummon from ExtraDeck only (ignoring "using 2 monsters from your hand, Deck, or field")
-        let branded = "Fusion Summon 1 Fusion Monster that mentions \"Fallen of Albaz\" as material from your Extra Deck, using 2 monsters from your hand, Deck, or field as Fusion Material.";
-        let branded_steps = extract_steps_from_clause(branded, StepTiming::Resolution, None, None);
-        assert_eq!(branded_steps.len(), 1);
-        assert_eq!(
-            branded_steps[0].move_reason,
-            Some(MoveReason::SpecialSummon)
-        );
-        assert_eq!(branded_steps[0].from_zones, vec![DuelZone::ExtraDeck]);
-        assert_eq!(branded_steps[0].to_zone, Some(DuelZone::MonsterZone));
-
-        // Tearlaments Kitkallos Effect ②: Special Summon from Hand or GY -> MonsterZone, then send targeted monster from MonsterZone -> GY
-        let kit_ss = "Special Summon 1 \"Tearlaments\" monster from your hand or GY";
-        let kit_ss_steps = extract_steps_from_clause(kit_ss, StepTiming::Resolution, None, None);
-        assert_eq!(kit_ss_steps.len(), 1);
-        assert_eq!(
-            kit_ss_steps[0].from_zones,
-            vec![DuelZone::Hand, DuelZone::GY]
-        );
-        assert_eq!(kit_ss_steps[0].to_zone, Some(DuelZone::MonsterZone));
-
-        let kit_send = "send the targeted monster to the GY.";
-        let kit_send_steps = extract_steps_from_clause(
-            kit_send,
-            StepTiming::Resolution,
-            Some(ConjunctionKind::AndIfYouDo),
-            None,
-        );
-        assert_eq!(kit_send_steps.len(), 1);
-        assert_eq!(kit_send_steps[0].from_zones, vec![DuelZone::MonsterZone]);
-        assert_eq!(kit_send_steps[0].to_zone, Some(DuelZone::GY));
-    }
 }

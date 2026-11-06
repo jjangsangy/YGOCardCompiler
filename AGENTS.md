@@ -70,7 +70,7 @@ cp -rf source dest          # NOT: cp -r source dest
   # Exact commands executed by .git/hooks/pre-commit:
   cargo fmt --all -- --check
   cargo clippy --workspace --all-targets -- -D warnings
-  cargo clippy --workspace --target wasm32-unknown-unknown -- -D warnings
+  cargo clippy -p ygo-psct-wasm --target wasm32-unknown-unknown -- -D warnings
   biome lint --error-on-warnings .
   (cd web && bunx tsc --noEmit)
   ```
@@ -110,7 +110,7 @@ When improving compiler compliance or diagnosing oracle regressions, **always fo
 3. **Verify Fixes & Tighten Ratchet Watermarks**:
    - After fixing a compiler pattern in `splitter.rs` (Pass 1), `parser.rs` (Pass 2), `ner.rs`/`query.rs` (Pass 3A), `visualizer.rs` (Pass 3B), or `gist.rs` (Pass 4), run `cargo nextest`:
    ```bash
-   cargo nextest run -p ygo-psct-core --cargo-quiet --status-level fail --final-status-level fail -E 'binary(oracle_corpus)'
+   cargo nextest run -p oracle-report --cargo-quiet --status-level fail --final-status-level fail -E 'binary(oracle_corpus)'
    ```
    - When `oracle-report --summary` or `cargo nextest` reports a `[RATCHET TIGHTEN HINT]`, generate calibrated Rust watermark tables and update `crates/oracle-report/src/watermarks.rs`:
    ```bash

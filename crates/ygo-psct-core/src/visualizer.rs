@@ -179,34 +179,15 @@ impl DuelZone {
             DuelZone::XyzMaterial => "XyzMaterial",
         }
     }
+}
 
-    pub const fn coords(self) -> (i32, i32) {
-        match self {
-            DuelZone::Field => (67, 62),
-            DuelZone::MonsterZone => (238, 62),
-            DuelZone::XyzMaterial => (414, 62),
-            DuelZone::Banished => (528, 62),
-            DuelZone::ExtraDeck => (67, 160),
-            DuelZone::SpellTrapZone => (238, 160),
-            DuelZone::GY => (414, 160),
-            DuelZone::Deck => (528, 160),
-            DuelZone::Hand => (295, 265),
-        }
-    }
-
-    pub const fn baseline_count(self) -> i32 {
-        match self {
-            DuelZone::Deck => 35,
-            DuelZone::Hand => 5,
-            DuelZone::ExtraDeck => 15,
-            DuelZone::MonsterZone => 2,
-            DuelZone::SpellTrapZone => 2,
-            DuelZone::GY => 3,
-            DuelZone::Banished => 0,
-            DuelZone::Field => 1,
-            DuelZone::XyzMaterial => 2,
-        }
-    }
+/// Returns `true` if any step in `steps` uses `DuelZone::XyzMaterial` as a source or destination.
+#[inline]
+pub fn is_xyz_material_active(steps: &[VisualStep]) -> bool {
+    steps.iter().any(|step| {
+        step.to_zone == Some(DuelZone::XyzMaterial)
+            || step.from_zones.contains(&DuelZone::XyzMaterial)
+    })
 }
 
 impl StepTiming {
@@ -391,6 +372,10 @@ pub struct VisualStep {
     pub is_face_down: bool,
     #[serde(default)]
     pub is_board_wipe: bool,
+    #[serde(default)]
+    pub from_controller: TargetController,
+    #[serde(default)]
+    pub to_controller: TargetController,
     #[serde(default)]
     pub affected_controller: TargetController,
     #[serde(default)]
@@ -721,6 +706,8 @@ fn extract_inherent_summon_steps(
         paren_from_zones.push(DuelZone::GY);
     }
 
+    let clause_sem =
+        crate::query::resolve_clause_location_semantics(full_tokens, full_tokens, true);
     let has_summon_step = steps.iter().any(|s| {
         matches!(
             s.move_reason,
@@ -735,6 +722,12 @@ fn extract_inherent_summon_steps(
                 Some(MoveReason::SpecialSummon | MoveReason::NormalSummon)
             ) {
                 s.targets_self = true;
+                s.from_controller = TargetController::SelfControl;
+                if !s.to_controller.is_specified()
+                    && clause_sem.explicit_to_controller.is_specified()
+                {
+                    s.to_controller = clause_sem.explicit_to_controller;
+                }
                 if !paren_from_zones.is_empty() {
                     s.from_zones = paren_from_zones.clone();
                 } else if summons_from_gy_or_banished
@@ -743,15 +736,55 @@ fn extract_inherent_summon_steps(
                 {
                     s.from_zones.push(DuelZone::GY);
                 }
+                if s.from_zones.len() > 1 {
+                    s.is_disjunctive = true;
+                }
+            } else if s.move_reason == Some(MoveReason::Tribute)
+                && s.from_controller == TargetController::OpponentControl
+            {
+                s.affected_controller = TargetController::OpponentControl;
+                s.is_removal = true;
             }
+            let step_to = s.to_controller;
+            crate::query::finalize_step_controllers(
+                s,
+                clause_sem.actor,
+                step_to,
+                clause_sem.dest_inherits_source_owner,
+            );
         }
     } else {
+        for s in &mut steps {
+            if s.move_reason == Some(MoveReason::Tribute)
+                && s.from_controller == TargetController::OpponentControl
+            {
+                s.affected_controller = TargetController::OpponentControl;
+                s.is_removal = true;
+            }
+            let step_to = s.to_controller;
+            crate::query::finalize_step_controllers(
+                s,
+                clause_sem.actor,
+                step_to,
+                clause_sem.dest_inherits_source_owner,
+            );
+        }
         let from_zones = if !paren_from_zones.is_empty() {
             paren_from_zones
         } else if summons_from_gy_or_banished {
             vec![DuelZone::GY]
         } else {
             vec![DuelZone::Hand]
+        };
+        let is_disjunctive = from_zones.len() > 1;
+        let to_controller = if clause_sem.explicit_to_controller.is_specified() {
+            if clause_sem.explicit_to_controller == TargetController::SelfCard {
+                TargetController::SelfControl
+            } else {
+                clause_sem.explicit_to_controller
+            }
+        } else {
+            TargetController::SelfControl
         };
         steps.push(VisualStep {
             timing: StepTiming::Resolution,
@@ -769,6 +802,8 @@ fn extract_inherent_summon_steps(
             uses_opponent_field_as_material: false,
             is_face_down: false,
             is_board_wipe: false,
+            from_controller: TargetController::SelfControl,
+            to_controller,
             affected_controller: TargetController::SelfControl,
             item_class: AffectedItemClass::Monster,
             negate_scope: NegateScope::None,
@@ -776,7 +811,7 @@ fn extract_inherent_summon_steps(
             negates_activation: false,
             is_self_summon_drawback: false,
             is_removal: false,
-            is_disjunctive: false,
+            is_disjunctive,
             is_plural_anaphora: false,
             sub_detail: SubActionDetail::None,
         });
@@ -789,10 +824,12 @@ struct InheritedSentenceContext {
     targets: bool,
     target_gy_or_banished: bool,
     is_gy_self: bool,
+    opp_context: bool,
     target_zones: Vec<DuelZone>,
     target_item_class: AffectedItemClass,
     target_controller: TargetController,
     anaphoric_source_zones: Vec<DuelZone>,
+    anaphoric_pool_controller: TargetController,
 }
 
 fn enrich_sentence_steps_with_context(
@@ -859,6 +896,24 @@ fn enrich_sentence_steps_with_context(
         }
 
         for step in &mut cost.visual_steps {
+            if step.from_zones.len() > 1
+                && cost_tokens_slice
+                    .iter()
+                    .any(|t| !t.in_paren && matches!(t.tok, Token::Or | Token::AndOr))
+            {
+                step.is_disjunctive = true;
+            }
+            if step.timing == StepTiming::Target && cost_target_controller != TargetController::Any
+            {
+                if step.affected_controller == TargetController::Any {
+                    step.affected_controller = cost_target_controller;
+                }
+                if !step.from_controller.is_specified()
+                    || step.from_controller == TargetController::AllOnField
+                {
+                    step.from_controller = cost_target_controller;
+                }
+            }
             if step.timing == StepTiming::Cost {
                 match step.move_reason {
                     Some(MoveReason::Send) => {
@@ -882,11 +937,20 @@ fn enrich_sentence_steps_with_context(
                         ]) =>
                     {
                         step.affected_controller = TargetController::OpponentControl;
+                        step.from_controller = TargetController::OpponentControl;
+                        step.to_controller = TargetController::OpponentControl;
                         step.is_removal = true;
                     }
                     _ => {}
                 }
             }
+            let step_to = step.to_controller;
+            crate::query::finalize_step_controllers(
+                step,
+                crate::types::ClauseActor::You,
+                step_to,
+                false,
+            );
         }
     }
 
@@ -915,6 +979,7 @@ fn enrich_sentence_steps_with_context(
         ]);
 
     let mut anaphoric_source_zones = inherited.anaphoric_source_zones.clone();
+    let mut anaphoric_pool_controller = inherited.anaphoric_pool_controller;
     if anaphoric_source_zones.is_empty()
         && sent
             .cost_or_target
@@ -922,6 +987,7 @@ fn enrich_sentence_steps_with_context(
             .is_some_and(|c| c.reveals_for_cost && c.target_zones.is_empty())
     {
         anaphoric_source_zones = vec![DuelZone::Hand];
+        anaphoric_pool_controller = TargetController::SelfControl;
     }
     if anaphoric_source_zones.is_empty() && !sent_targets {
         if let Some(cond) = effective_cond {
@@ -935,9 +1001,41 @@ fn enrich_sentence_steps_with_context(
                 &["sends", "it", "to", "the", "graveyard"],
             ]) {
                 anaphoric_source_zones = vec![DuelZone::GY];
+                anaphoric_pool_controller = TargetController::SelfControl;
             }
         }
     }
+
+    let (cond_is_opp_context, cond_is_monster_on_field) = effective_cond
+        .map(|cond| {
+            let c_toks = slice_tokens_in_span(all_tokens, cond.span);
+            let c_view = ClauseTokenView::from_tokens(c_toks);
+            let is_opp = cond.is_opponent_trigger
+                || cond.trigger_kind == crate::types::TriggerKind::ActivationResponse
+                || sent_negates
+                || c_view.has_any_seq(&[
+                    &["opponent's", "monster"],
+                    &["opponent's", "monsters"],
+                    &["opponent's", "card"],
+                    &["opponent's", "cards"],
+                    &["opponent", "controls"],
+                    &["is", "activated"],
+                    &["are", "activated"],
+                ]);
+            let is_mon_field = c_view.has_any_word(&["summons", "summoned"])
+                || ((cond.context_item_class == AffectedItemClass::Monster
+                    || c_view.has_any_word(&["monster", "monsters"]))
+                    && !c_view.has_any_word(&["hand", "gy", "graveyard"])
+                    && (c_view.has_any_word(&[
+                        "controls", "field", "attack", "attacks", "battling", "battles",
+                    ]) || c_view.has_seq(&["monster", "effect"])));
+            (
+                is_opp && (!cond.is_gy_or_banished_self || sent_negates),
+                is_mon_field,
+            )
+        })
+        .unwrap_or((sent_negates, false));
+    let mut sentence_opp_context = cond_is_opp_context || inherited.opp_context;
 
     for sub in &mut sent.resolution.sub_clauses {
         let sub_tokens = slice_tokens_in_span(all_tokens, sub.body_span());
@@ -955,42 +1053,88 @@ fn enrich_sentence_steps_with_context(
             sub.polarity = ClausePolarity::ActiveAction;
         }
 
-        let sub_establishes_pool = !sent_targets
-            || sub_view.has_any_word(&[
-                "reveal",
-                "revealed",
-                "look",
-                "excavate",
-                "excavated",
-                "choose",
-                "chooses",
-            ])
-            || sub.visual_steps.iter().any(|s| {
-                s.action == ActionKind::RevealOrLook || s.move_reason == Some(MoveReason::Excavate)
-            });
+        let sub_establishes_pool = sub_view.has_any_word(&[
+            "reveal",
+            "revealed",
+            "look",
+            "excavate",
+            "excavated",
+            "choose",
+            "chooses",
+        ]) || sub.visual_steps.iter().any(|s| {
+            s.action == ActionKind::RevealOrLook
+                || s.move_reason == Some(MoveReason::Excavate)
+                || (s.move_reason == Some(MoveReason::AddToHand)
+                    && sub_view.has_seq(&["from", "your", "deck"]))
+        });
 
         if sub_establishes_pool {
-            if sub_view.has_seq(&["from", "your", "hand"]) {
+            let explicit_pool_ctrl = sub.location_semantics.explicit_from_controller;
+            if sub_view.has_any_seq(&[
+                &["from", "your", "hand"],
+                &["in", "your", "hand"],
+                &["at", "your", "opponent's", "hand"],
+                &["in", "your", "opponent's", "hand"],
+                &["from", "your", "opponent's", "hand"],
+                &["in", "their", "hand"],
+                &["from", "their", "hand"],
+            ]) || sub.visual_steps.iter().any(|s| {
+                s.action == ActionKind::RevealOrLook && s.from_zones == vec![DuelZone::Hand]
+            }) {
                 anaphoric_source_zones = vec![DuelZone::Hand];
+                anaphoric_pool_controller = if explicit_pool_ctrl.is_specified() {
+                    explicit_pool_ctrl
+                } else {
+                    TargetController::SelfControl
+                };
             } else if sub_view.has_any_seq(&[
                 &["from", "your", "extra", "deck"],
+                &["in", "your", "extra", "deck"],
                 &["opponent's", "extra", "deck"],
                 &["their", "extra", "deck"],
+                &["either", "player's", "extra", "deck"],
             ]) || sub.visual_steps.iter().any(|s| {
                 s.action == ActionKind::RevealOrLook && s.from_zones.contains(&DuelZone::ExtraDeck)
             }) {
                 anaphoric_source_zones = vec![DuelZone::ExtraDeck];
+                anaphoric_pool_controller = if explicit_pool_ctrl.is_specified() {
+                    explicit_pool_ctrl
+                } else if sub_view.has_any_seq(&[
+                    &["opponent's", "extra", "deck"],
+                    &["their", "extra", "deck"],
+                ]) || sub.visual_steps.iter().any(|s| {
+                    s.action == ActionKind::RevealOrLook
+                        && s.from_controller == TargetController::OpponentControl
+                }) {
+                    TargetController::OpponentControl
+                } else {
+                    TargetController::SelfControl
+                };
             } else if sub_view.has_any_seq(&[
                 &["from", "your", "deck"],
                 &["of", "your", "deck"],
                 &["from", "their", "deck"],
                 &["in", "their", "deck"],
+                &["of", "your", "opponent's", "deck"],
+                &["from", "your", "opponent's", "deck"],
             ]) || sub.visual_steps.iter().any(|s| {
                 s.move_reason == Some(MoveReason::Excavate)
                     || (s.action == ActionKind::RevealOrLook
                         && s.from_zones.contains(&DuelZone::Deck))
             }) {
                 anaphoric_source_zones = vec![DuelZone::Deck];
+                anaphoric_pool_controller = if explicit_pool_ctrl.is_specified() {
+                    explicit_pool_ctrl
+                } else if sub_view.has_any_seq(&[
+                    &["from", "their", "deck"],
+                    &["in", "their", "deck"],
+                    &["of", "your", "opponent's", "deck"],
+                    &["from", "your", "opponent's", "deck"],
+                ]) {
+                    TargetController::OpponentControl
+                } else {
+                    TargetController::SelfControl
+                };
             } else if sub_view.has_any_seq(&[
                 &["from", "your", "gy"],
                 &["from", "your", "graveyard"],
@@ -998,13 +1142,7 @@ fn enrich_sentence_steps_with_context(
                 &["are", "in", "your", "graveyard"],
             ]) {
                 anaphoric_source_zones = vec![DuelZone::GY];
-            } else if anaphoric_source_zones.is_empty()
-                && sub
-                    .visual_steps
-                    .iter()
-                    .any(|s| s.move_reason == Some(MoveReason::Draw))
-            {
-                anaphoric_source_zones = vec![DuelZone::Hand];
+                anaphoric_pool_controller = TargetController::SelfControl;
             }
         }
 
@@ -1122,6 +1260,7 @@ fn enrich_sentence_steps_with_context(
             &["return", "this", "card"],
             &["send", "this", "card"],
             &["shuffle", "this", "card"],
+            &["place", "this", "card"],
             &["destroy", "this", "monster"],
             &["banish", "this", "monster"],
             &["send", "this", "monster"],
@@ -1149,6 +1288,7 @@ fn enrich_sentence_steps_with_context(
                 &["send", "it"],
                 &["return", "it"],
                 &["shuffle", "it"],
+                &["place", "it"],
             ])))
             && !sub_view.has_any_word(&["opponent", "opponent's", "all"])
             && !sub_view.has_any_seq(&[
@@ -1163,6 +1303,7 @@ fn enrich_sentence_steps_with_context(
                 !w[0].in_paren && w[0].tok == Token::AllKw && matches!(w[1].tok, Token::Number(_))
             })
             || (sent_targets && sub_view.has_seq(&["your", "monster"]))
+            || (!sub_view.has_self_ref() && sub_view.has_seq(&["by", "this", "effect"]))
             || sub_view.has_any_seq(&[
                 &["that", "target"],
                 &["that", "targeted"],
@@ -1235,7 +1376,9 @@ fn enrich_sentence_steps_with_context(
             && sent_targets
             && matches!(
                 cost_target_controller,
-                TargetController::OpponentControl | TargetController::AllOnField
+                TargetController::OpponentControl
+                    | TargetController::AllOnField
+                    | TargetController::Either
             );
 
         let explicit_own_anaphoric_target = action_view.has_any_seq(&[
@@ -1285,7 +1428,31 @@ fn enrich_sentence_steps_with_context(
 
         let only_own_cards = sub_only_own_cards || cost_only_own_cards;
 
+        if (is_anaphoric
+            || sub.location_semantics.is_anaphoric_object
+            || sub_view.has_any_word(&["its", "their"]))
+            && !is_self_summon_cleanup
+            && !sub_only_own_cards
+            && !sub
+                .location_semantics
+                .explicit_from_controller
+                .is_specified()
+        {
+            if cost_target_controller.is_specified() {
+                sub.location_semantics.explicit_from_controller = cost_target_controller;
+            } else if anaphoric_pool_controller.is_specified() {
+                sub.location_semantics.explicit_from_controller = anaphoric_pool_controller;
+            } else if sentence_opp_context {
+                sub.location_semantics.explicit_from_controller = TargetController::OpponentControl;
+            }
+        }
+
         let sub_steps_len = sub.visual_steps.len();
+        let sub_has_copy_effect = sub_steps_len > 1
+            && sub.visual_steps.first().is_some_and(|s| {
+                s.action == ActionKind::CopyOrChangeProperty
+                    && s.sub_detail == SubActionDetail::CopyEffect
+            });
         if sub
             .visual_steps
             .iter()
@@ -1294,12 +1461,14 @@ fn enrich_sentence_steps_with_context(
             sub.is_deck_search = false;
             sub.is_grave_banish_recovery = false;
         }
-        for step in &mut sub.visual_steps {
+        for (step_idx, step) in sub.visual_steps.iter_mut().enumerate() {
             if step.timing != StepTiming::Resolution {
                 continue;
             }
+            let is_inner_quote_step = sub_has_copy_effect && step_idx > 0;
 
-            if is_pure_self_disposition
+            if !is_inner_quote_step
+                && is_pure_self_disposition
                 && matches!(
                     step.move_reason,
                     Some(
@@ -1316,6 +1485,40 @@ fn enrich_sentence_steps_with_context(
                     && step.from_zones == vec![DuelZone::Field, DuelZone::GY]
                 {
                     step.from_zones = vec![DuelZone::Field];
+                }
+            }
+
+            if !is_inner_quote_step && step.targets_self {
+                let explicit_sub_sources = infer_source_zones(sub_tokens, &[]);
+                if explicit_sub_sources.is_empty()
+                    && step.from_zones == vec![DuelZone::Hand, DuelZone::Deck, DuelZone::GY]
+                {
+                    let cond_slice = effective_cond
+                        .map(|c| slice_tokens_in_span(all_tokens, c.span))
+                        .unwrap_or(&[]);
+                    let lead_cond_len = sub_tokens.len().saturating_sub(action_tokens.len());
+                    let lead_cond_slice = &sub_tokens[..lead_cond_len];
+                    let has_cond_zone = |z: DuelZone| -> bool {
+                        cond_slice
+                            .iter()
+                            .any(|t| !t.in_paren && t.tok == Token::Zone(z))
+                            || lead_cond_slice
+                                .iter()
+                                .any(|t| !t.in_paren && t.tok == Token::Zone(z))
+                    };
+                    if has_cond_zone(DuelZone::MonsterZone) {
+                        step.from_zones = vec![DuelZone::MonsterZone];
+                    } else if is_gy_self || has_cond_zone(DuelZone::GY) {
+                        step.from_zones = vec![DuelZone::GY];
+                    } else if has_cond_zone(DuelZone::ExtraDeck) {
+                        step.from_zones = vec![DuelZone::ExtraDeck];
+                    } else if has_cond_zone(DuelZone::Banished) {
+                        step.from_zones = vec![DuelZone::Banished];
+                    } else if has_cond_zone(DuelZone::SpellTrapZone) {
+                        step.from_zones = vec![DuelZone::SpellTrapZone];
+                    } else {
+                        step.from_zones = vec![DuelZone::Field];
+                    }
                 }
             }
 
@@ -1336,8 +1539,10 @@ fn enrich_sentence_steps_with_context(
                 }
             }
 
-            if is_anaphoric
-                && infer_source_zones(sub_tokens, &[]).is_empty()
+            let explicit_sub_sources = infer_source_zones(sub_tokens, &[]);
+            if !is_inner_quote_step
+                && is_anaphoric
+                && explicit_sub_sources.is_empty()
                 && !step.targets_self
                 && !step.summon_mechanic.is_extra_deck_summon()
                 && !(step.move_reason == Some(MoveReason::Equip)
@@ -1357,8 +1562,7 @@ fn enrich_sentence_steps_with_context(
                     )
                 )
             {
-                let has_explicit_deck_or_ed = step
-                    .from_zones
+                let has_explicit_deck_or_ed = explicit_sub_sources
                     .iter()
                     .any(|z| matches!(z, DuelZone::Deck | DuelZone::ExtraDeck));
                 let refers_to_chosen_pool =
@@ -1367,6 +1571,7 @@ fn enrich_sentence_steps_with_context(
                     && (refers_to_chosen_pool
                         || step.from_zones.is_empty()
                         || step.from_zones == vec![DuelZone::Hand, DuelZone::Field]
+                        || step.from_zones == vec![DuelZone::Hand, DuelZone::Deck, DuelZone::GY]
                         || step.from_zones == vec![DuelZone::Hand]
                         || (step.from_zones == vec![DuelZone::Field]
                             && !sub_view.has_any_word(&["field", "controls"]))
@@ -1461,13 +1666,48 @@ fn enrich_sentence_steps_with_context(
                             sent.cost_or_target.as_ref(),
                         );
                     }
+                    if !step.is_self_summon_drawback && step.from_zones == vec![DuelZone::Field] {
+                        let inferred = infer_source_zones(sub_tokens, &[]);
+                        if !inferred.is_empty() {
+                            step.from_zones = inferred;
+                        } else if (is_anaphoric || sub_view.has_any_word(&["its", "their"]))
+                            && !cost_target_zones.is_empty()
+                        {
+                            step.from_zones = cost_target_zones.clone();
+                        } else if cond_is_monster_on_field
+                            && step.item_class == AffectedItemClass::Monster
+                        {
+                            step.from_zones = vec![DuelZone::MonsterZone];
+                        }
+                    }
+                    if !step.is_self_summon_drawback
+                        && !is_self_summon_cleanup
+                        && !sub_only_own_cards
+                        && (!step.from_controller.is_specified()
+                            || (step.from_controller == TargetController::AllOnField
+                                && !has_generic_on_the_field))
+                        && (sentence_opp_context
+                            || cost_target_controller == TargetController::OpponentControl
+                            || anaphoric_pool_controller == TargetController::OpponentControl)
+                    {
+                        step.from_controller = TargetController::OpponentControl;
+                    }
                 }
                 ActionKind::Move => {
                     let Some(reason) = step.move_reason else {
                         continue;
                     };
 
-                    if reason == MoveReason::Send
+                    if !is_inner_quote_step
+                        && reason == MoveReason::Send
+                        && !matches!(
+                            step.from_controller,
+                            TargetController::OpponentControl | TargetController::Either
+                        )
+                        && !matches!(
+                            anaphoric_pool_controller,
+                            TargetController::OpponentControl | TargetController::Either
+                        )
                         && (step.from_zones.iter().any(|z| {
                             matches!(z, DuelZone::Hand | DuelZone::Deck | DuelZone::ExtraDeck)
                         }) || sub_view.has_any_seq(&[
@@ -1521,58 +1761,50 @@ fn enrich_sentence_steps_with_context(
 
                     match reason {
                         MoveReason::Draw => {
-                            if sub_view.has_any_seq(&[
-                                &["each", "player", "draws"],
-                                &["both", "players", "draw"],
-                                &["each", "player", "can", "draw"],
-                            ]) {
-                                step.affected_controller = TargetController::AllOnField;
-                            } else if sub_view.has_any_seq(&[
-                                &["your", "opponent", "draws"],
-                                &["opponent", "can", "draw"],
-                                &["opponent", "draws"],
-                                &["its", "owner", "draws"],
-                                &["their", "owner", "draws"],
-                                &["its", "owner", "can", "draw"],
-                                &["their", "owner", "can", "draw"],
-                                &["that", "player", "draws"],
-                                &["the", "player", "that"],
-                                &["the", "player", "who"],
-                            ]) {
-                                step.affected_controller = TargetController::OpponentControl;
-                            } else {
-                                step.affected_controller = TargetController::SelfControl;
+                            if !is_inner_quote_step {
+                                if sub.location_semantics.actor == crate::types::ClauseActor::Both
+                                    || step.from_controller.is_either_or_both()
+                                {
+                                    step.affected_controller = TargetController::AllOnField;
+                                    step.from_controller = TargetController::AllOnField;
+                                    step.to_controller = TargetController::AllOnField;
+                                } else if sub.location_semantics.actor
+                                    == crate::types::ClauseActor::Opponent
+                                    || step.from_controller == TargetController::OpponentControl
+                                {
+                                    step.affected_controller = TargetController::OpponentControl;
+                                    step.from_controller = TargetController::OpponentControl;
+                                    step.to_controller = TargetController::OpponentControl;
+                                } else {
+                                    step.affected_controller = TargetController::SelfControl;
+                                }
                             }
                         }
                         MoveReason::AddToHand => {
-                            let is_opp_add_to_hand =
-                                sub_view.has_seq(&["to", "your", "opponent's", "hand"])
-                                    || (!sub_view.has_seq(&["to", "your", "hand"])
-                                        && !sub_view.has_any_seq(&[
-                                            &["effect", "becomes"],
-                                            &["effects", "become"],
-                                        ])
-                                        && sub_view.has_any_seq(&[
-                                            &["to", "their", "hand"],
-                                            &["to", "the", "hand"],
-                                            &["to", "its", "owner's", "hand"],
-                                            &["to", "their", "owner's", "hand"],
-                                        ])
-                                        && sub_view.has_any_seq(&[
-                                            &["opponent", "can", "add"],
-                                            &["opponent", "adds"],
-                                            &["opponent", "may", "add"],
-                                            &["owner", "adds"],
-                                            &["owner", "can", "add"],
-                                        ]));
+                            let is_opp_add_to_hand = !is_inner_quote_step
+                                && (step.to_controller == TargetController::OpponentControl
+                                    || step.affected_controller
+                                        == TargetController::OpponentControl
+                                    || (sub.location_semantics.actor
+                                        == crate::types::ClauseActor::Opponent
+                                        && step.to_controller != TargetController::SelfControl
+                                        && sub.location_semantics.explicit_to_controller
+                                            != TargetController::SelfControl));
                             if is_opp_add_to_hand {
                                 step.affected_controller = TargetController::OpponentControl;
+                                if step.targets_self && is_gy_self && step.from_zones.is_empty() {
+                                    step.from_zones.push(DuelZone::GY);
+                                }
                                 if step.from_zones.is_empty() {
                                     let inferred_sources = infer_source_zones(sub_tokens, &[]);
                                     if !inferred_sources.is_empty() {
                                         step.from_zones = inferred_sources;
-                                    } else if !anaphoric_source_zones.is_empty() {
+                                    } else if !anaphoric_source_zones.is_empty()
+                                        && !step.targets_self
+                                    {
                                         step.from_zones = anaphoric_source_zones.clone();
+                                    } else if target_gy_or_banished && !step.targets_self {
+                                        step.from_zones.push(DuelZone::GY);
                                     } else {
                                         step.from_zones.push(DuelZone::Deck);
                                     }
@@ -1589,14 +1821,42 @@ fn enrich_sentence_steps_with_context(
                                 }
                                 if step.from_zones.is_empty() {
                                     let inferred_sources = infer_source_zones(sub_tokens, &[]);
+                                    let lead_cond_len =
+                                        sub_tokens.len().saturating_sub(action_tokens.len());
+                                    let lead_cond_view =
+                                        ClauseTokenView::from_tokens(&sub_tokens[..lead_cond_len]);
+                                    let eff_cond_view = effective_cond.map(|c| {
+                                        ClauseTokenView::from_tokens(slice_tokens_in_span(
+                                            all_tokens, c.span,
+                                        ))
+                                    });
                                     if !inferred_sources.is_empty() {
                                         step.from_zones = inferred_sources;
                                     } else if !anaphoric_source_zones.is_empty()
                                         && !step.targets_self
                                     {
                                         step.from_zones = anaphoric_source_zones.clone();
-                                    } else if target_gy_or_banished && !step.targets_self {
+                                    } else if (target_gy_or_banished && !step.targets_self)
+                                        || (is_anaphoric
+                                            && (lead_cond_view.has_any_seq(&[
+                                                &["in", "your", "gy"],
+                                                &["in", "your", "graveyard"],
+                                            ]) || eff_cond_view.as_ref().is_some_and(|cv| {
+                                                cv.has_any_seq(&[
+                                                    &["to", "your", "gy"],
+                                                    &["to", "your", "graveyard"],
+                                                    &["in", "your", "gy"],
+                                                    &["in", "your", "graveyard"],
+                                                ])
+                                            })))
+                                    {
                                         step.from_zones.push(DuelZone::GY);
+                                    } else if is_anaphoric
+                                        && eff_cond_view.as_ref().is_some_and(|cv| {
+                                            cv.has_seq(&["to", "your", "extra", "deck"])
+                                        })
+                                    {
+                                        step.from_zones.push(DuelZone::ExtraDeck);
                                     } else if !sub_view.has_zone(DuelZone::ExtraDeck) {
                                         step.from_zones.push(DuelZone::Deck);
                                     }
@@ -1604,7 +1864,8 @@ fn enrich_sentence_steps_with_context(
                                 let has_gy_or_ban = (step.from_zones.contains(&DuelZone::GY)
                                     || step.from_zones.contains(&DuelZone::Banished))
                                     && !sub_view.has_seq(&["number", "of", "cards", "banished"]);
-                                let has_ed_source = step.from_zones.contains(&DuelZone::ExtraDeck);
+                                let has_ed_source = step.from_zones.contains(&DuelZone::ExtraDeck)
+                                    || step.from_zones.contains(&DuelZone::XyzMaterial);
                                 let has_deck = step.from_zones.contains(&DuelZone::Deck)
                                     || (res_mentions_main_deck
                                         && step.from_zones.is_empty()
@@ -1842,17 +2103,18 @@ fn enrich_sentence_steps_with_context(
                     }
                 }
                 ActionKind::DamageLP => {
-                    if sub_view.has_any_seq(&[&["both", "players"], &["each", "player"]]) {
+                    if sub.location_semantics.actor == crate::types::ClauseActor::Both
+                        || sub
+                            .location_semantics
+                            .explicit_to_controller
+                            .is_either_or_both()
+                        || step.affected_controller.is_either_or_both()
+                    {
                         step.affected_controller = TargetController::AllOnField;
-                    } else if sub_view.has_any_seq(&[&["you", "take"], &["you", "also", "take"]])
-                        || (sub_view.has_word("take")
-                            && !sub_view.has_verb(ActionVerbToken::Inflict)
-                            && !sub_view.has_any_seq(&[
-                                &["opponent", "takes"],
-                                &["opponent", "take"],
-                                &["player", "takes"],
-                                &["controller", "takes"],
-                            ]))
+                    } else if sub.location_semantics.actor == crate::types::ClauseActor::Opponent {
+                        step.affected_controller = TargetController::OpponentControl;
+                    } else if sub_view.has_any_word(&["take", "lose"])
+                        && !sub_view.has_verb(ActionVerbToken::Inflict)
                     {
                         step.affected_controller = TargetController::SelfControl;
                         if sent_view.starts_with_seq(&["during", "the", "end", "phase"])
@@ -1865,19 +2127,14 @@ fn enrich_sentence_steps_with_context(
                     }
                 }
                 ActionKind::RecoverLP => {
-                    if (sub_view.has_any_word(&["opponent", "opponent's"])
-                        && !sub_view.has_any_seq(&[&["both", "players"], &["each", "player"]]))
-                        || sub_view.has_any_seq(&[
-                            &["its", "owner", "gains"],
-                            &["their", "owner", "gains"],
-                            &["that", "player", "gains"],
-                            &["the", "player", "that"],
-                            &["the", "player", "who"],
-                        ])
-                    {
-                        step.affected_controller = TargetController::OpponentControl;
-                    } else {
-                        step.affected_controller = TargetController::SelfControl;
+                    if !is_inner_quote_step {
+                        step.affected_controller = match sub.location_semantics.actor {
+                            crate::types::ClauseActor::Both => TargetController::AllOnField,
+                            crate::types::ClauseActor::Opponent => {
+                                TargetController::OpponentControl
+                            }
+                            crate::types::ClauseActor::You => TargetController::SelfControl,
+                        };
                     }
                 }
                 ActionKind::ChangeStat
@@ -1916,6 +2173,101 @@ fn enrich_sentence_steps_with_context(
             {
                 step.is_board_wipe = true;
             }
+            let sub_sem = sub.location_semantics;
+            let step_is_anaphoric = is_anaphoric
+                || sub_sem.is_anaphoric_object
+                || sub_view.has_any_word(&["its", "their"]);
+            if !is_inner_quote_step
+                && step_is_anaphoric
+                && !step.targets_self
+                && !step.is_self_summon_drawback
+                && !is_self_summon_cleanup
+                && !sub_only_own_cards
+                && (!step.from_controller.is_specified()
+                    || (step.from_controller == TargetController::AllOnField
+                        && !has_generic_on_the_field
+                        && (matches!(
+                            cost_target_controller,
+                            TargetController::OpponentControl
+                                | TargetController::SelfControl
+                                | TargetController::Either
+                        ) || sentence_opp_context)))
+            {
+                let prefers_pool = anaphoric_pool_controller.is_specified()
+                    && (!sent_targets
+                        || sub_view.has_any_seq(&[
+                            &["the", "chosen"],
+                            &["that", "chosen"],
+                            &["from", "it"],
+                            &["from", "them"],
+                        ]));
+                if prefers_pool {
+                    step.from_controller = anaphoric_pool_controller;
+                } else if cost_target_controller.is_specified() {
+                    step.from_controller = cost_target_controller;
+                } else if anaphoric_pool_controller.is_specified() {
+                    step.from_controller = anaphoric_pool_controller;
+                } else if sentence_opp_context {
+                    step.from_controller = TargetController::OpponentControl;
+                }
+                if cond_is_monster_on_field
+                    && !sent_targets
+                    && step.item_class == AffectedItemClass::Monster
+                    && step.from_zones == vec![DuelZone::Field]
+                    && matches!(
+                        step.action,
+                        ActionKind::Move
+                            | ActionKind::ChangePosition
+                            | ActionKind::ChangeStat
+                            | ActionKind::Negate
+                    )
+                {
+                    step.from_zones = vec![DuelZone::MonsterZone];
+                }
+            }
+            if step.is_self_summon_drawback || is_self_summon_cleanup {
+                step.from_controller = TargetController::SelfControl;
+            }
+            if !is_inner_quote_step {
+                let step_explicit_to = if step.to_controller.is_specified() {
+                    step.to_controller
+                } else if sub_steps_len == 1 {
+                    sub_sem.explicit_to_controller
+                } else {
+                    TargetController::Any
+                };
+                crate::query::finalize_step_controllers(
+                    step,
+                    sub_sem.actor,
+                    step_explicit_to,
+                    sub_sem.dest_inherits_source_owner,
+                );
+            }
+            if step.from_controller == TargetController::OpponentControl
+                && matches!(
+                    step.action,
+                    ActionKind::Move
+                        | ActionKind::ChangePosition
+                        | ActionKind::ChangeStat
+                        | ActionKind::ChangeControl
+                        | ActionKind::Negate
+                )
+                && step.move_reason != Some(MoveReason::Draw)
+            {
+                sentence_opp_context = true;
+            }
+            if sub_steps_len == 1
+                && step.from_zones.len() > 1
+                && (sub_tokens
+                    .iter()
+                    .any(|t| !t.in_paren && matches!(t.tok, Token::Or | Token::AndOr))
+                    || (is_anaphoric
+                        && cost_tokens_slice
+                            .iter()
+                            .any(|t| !t.in_paren && matches!(t.tok, Token::Or | Token::AndOr))))
+            {
+                step.is_disjunctive = true;
+            }
         }
         if !sub.visual_steps.is_empty()
             && sub.visual_steps.iter().any(|s| !s.is_self_summon_drawback)
@@ -1931,6 +2283,7 @@ fn enrich_sentence_steps_with_context(
     inherited.targets |= sent_targets;
     inherited.target_gy_or_banished |= target_gy_or_banished;
     inherited.is_gy_self |= is_gy_self;
+    inherited.opp_context |= sentence_opp_context;
     if !cost_target_zones.is_empty() {
         inherited.target_zones = cost_target_zones;
     }
@@ -1942,6 +2295,9 @@ fn enrich_sentence_steps_with_context(
     }
     if !anaphoric_source_zones.is_empty() {
         inherited.anaphoric_source_zones = anaphoric_source_zones;
+    }
+    if anaphoric_pool_controller.is_specified() {
+        inherited.anaphoric_pool_controller = anaphoric_pool_controller;
     }
 }
 
@@ -2776,6 +3132,25 @@ impl ClauseActionSpec {
             ),
         };
 
+        let is_extra_summon = matches!(
+            self,
+            Self::SpecialSummon {
+                is_extra_summon: true,
+                ..
+            }
+        );
+        let (from_controller, to_controller, affected_controller) =
+            crate::query::resolve_step_controllers(
+                tokens,
+                full_tokens,
+                effective_timing,
+                action,
+                move_reason,
+                &from_zones,
+                targets_self,
+                is_extra_summon,
+            );
+
         VisualStep {
             timing: effective_timing,
             conjunction,
@@ -2792,7 +3167,9 @@ impl ClauseActionSpec {
             uses_opponent_field_as_material,
             is_face_down,
             is_board_wipe: false,
-            affected_controller: TargetController::Any,
+            from_controller,
+            to_controller,
+            affected_controller,
             item_class,
             negate_scope: NegateScope::None,
             negates_summon,
@@ -3669,9 +4046,16 @@ pub(crate) fn extract_steps_from_clause_with_tokens(
                             attached_query.clone(),
                         );
                         if !inner_steps.is_empty() {
+                            let inner_sem = crate::query::resolve_clause_location_semantics(
+                                &inner_tokens,
+                                &inner_tokens,
+                                true,
+                            );
                             for ist in &mut inner_steps {
                                 if ist.move_reason == Some(MoveReason::AddToHand) {
                                     ist.affected_controller = TargetController::SelfControl;
+                                    ist.from_controller = TargetController::SelfControl;
+                                    ist.to_controller = TargetController::SelfControl;
                                     if ist.from_zones.is_empty() {
                                         if inner_tokens
                                             .iter()
@@ -3690,6 +4074,18 @@ pub(crate) fn extract_steps_from_clause_with_tokens(
                                             ist.from_zones.push(DuelZone::Deck);
                                         }
                                     }
+                                } else {
+                                    let ist_to = if ist.to_controller.is_specified() {
+                                        ist.to_controller
+                                    } else {
+                                        inner_sem.explicit_to_controller
+                                    };
+                                    crate::query::finalize_step_controllers(
+                                        ist,
+                                        inner_sem.actor,
+                                        ist_to,
+                                        inner_sem.dest_inherits_source_owner,
+                                    );
                                 }
                             }
                             let mut out = Vec::with_capacity(1 + inner_steps.len());
@@ -4646,8 +5042,11 @@ fn append_secondary_clause_action_specs(
         if t.in_paren || is_negated_token_window(tokens, idx) {
             return false;
         }
-        if t.is_any_word(&["flips", "flipped"]) {
+        if t.is_word("flips") {
             return true;
+        }
+        if t.is_word("flipped") {
+            return find_passive_main_verb(tokens, "flipped") == Some(idx);
         }
         if !t.is_word("flip") {
             return false;
@@ -4686,9 +5085,32 @@ fn append_secondary_clause_action_specs(
         ]) || matches!(next.tok, Token::AllKw | Token::UpToKw | Token::Number(_))
     };
 
+    let is_passive_changed_verb_at = |idx: usize| -> bool {
+        let t = &tokens[idx];
+        if t.in_paren || !t.is_word("changed") || is_negated_token_window(tokens, idx) {
+            return false;
+        }
+        if find_passive_main_verb(tokens, "changed") == Some(idx) {
+            return true;
+        }
+        let win_start = idx.saturating_sub(6);
+        let has_have_aux = tokens[win_start..idx]
+            .iter()
+            .any(|pt| !pt.in_paren && pt.is_any_word(&["has", "have", "be"]));
+        let in_subord = tokens[..idx].iter().any(|pt| {
+            !pt.in_paren
+                && (pt.tok == Token::That
+                    || pt.is_any_word(&[
+                        "if", "when", "while", "unless", "until", "before", "after", "which", "who",
+                    ]))
+        });
+        has_have_aux && !in_subord
+    };
+
     let pos_verb_idx = tokens.iter().enumerate().find_map(|(idx, t)| {
         (!t.in_paren
-            && (t.is_any_word(&["change", "changes", "changed", "switch", "switches"])
+            && (t.is_any_word(&["change", "changes", "switch", "switches"])
+                || is_passive_changed_verb_at(idx)
                 || is_active_flip_verb_at(idx))
             && !is_negated_token_window(tokens, idx))
         .then_some(idx)
@@ -5393,29 +5815,46 @@ fn materialize_clause_action_steps(
     specs.sort_by_key(|&(pos, _)| pos);
 
     let specs_len = specs.len();
-    let shared_prefix_zones = if specs_len > 1 {
+    let (shared_prefix_zones, shared_prefix_controller) = if specs_len > 1 {
         let first_pos = specs[0].0;
         let pre_zones = infer_source_zones(&tokens[..first_pos], &[]);
         if !pre_zones.is_empty() {
-            pre_zones
+            let pre_sem =
+                crate::query::resolve_clause_location_semantics(&tokens[..first_pos], tokens, true);
+            (pre_zones, pre_sem.explicit_from_controller)
         } else if matches!(
             specs[0].1,
             ClauseActionSpec::RevealOrLook { .. } | ClauseActionSpec::Excavate
         ) {
-            let second_pos = specs[1].0;
-            infer_source_zones(&tokens[..second_pos], &[])
+            let second_pos = crate::query::bound_verb_arg_end(tokens, first_pos, specs[1].0);
+            let pre_sem = crate::query::resolve_clause_location_semantics(
+                &tokens[..second_pos],
+                tokens,
+                true,
+            );
+            (
+                infer_source_zones(&tokens[..second_pos], &[]),
+                pre_sem.explicit_from_controller,
+            )
         } else {
-            Vec::new()
+            (Vec::new(), TargetController::Any)
         }
     } else {
-        Vec::new()
+        (Vec::new(), TargetController::Any)
     };
 
-    let mut out_steps = Vec::with_capacity(specs_len);
+    let mut out_steps: Vec<VisualStep> = Vec::with_capacity(specs_len);
     for (i, &(pos, spec)) in specs.iter().enumerate() {
         let next_pos = specs.get(i + 1).map(|&(np, _)| np).unwrap_or(tokens.len());
         let seg_start = if i == 0 { 0 } else { pos };
-        let verb_tokens = if specs_len > 1 && seg_start < next_pos {
+        let ctrl_end = if specs_len > 1 {
+            crate::query::bound_verb_arg_end(tokens, pos, next_pos)
+        } else {
+            next_pos
+        };
+        let verb_tokens = if specs_len > 1 && seg_start < ctrl_end {
+            &tokens[seg_start..ctrl_end]
+        } else if specs_len > 1 && seg_start < next_pos {
             &tokens[seg_start..next_pos]
         } else {
             tokens
@@ -5437,9 +5876,12 @@ fn materialize_clause_action_steps(
                                 && w[0].tok == Token::Comma
                                 && matches!(w[1].tok, Token::Or | Token::AndOr)
                         }))
-                    || tokens[..pos]
+                    || (tokens[prev_pos..pos]
                         .iter()
-                        .any(|t| !t.in_paren && t.is_word("either")))
+                        .any(|t| !t.in_paren && matches!(t.tok, Token::Or | Token::AndOr))
+                        && tokens[..pos]
+                            .iter()
+                            .any(|t| !t.in_paren && t.is_word("either"))))
         };
         let mut st = spec.into_visual_step(
             body_tokens,
@@ -5470,19 +5912,41 @@ fn materialize_clause_action_steps(
                     | ClauseActionSpec::PlaceOnDeck
                     | ClauseActionSpec::Equip
                     | ClauseActionSpec::Banish { .. }
+                    | ClauseActionSpec::ShuffleIntoDeck
+                    | ClauseActionSpec::ReturnToHand
+                    | ClauseActionSpec::Destroy
             )
             && infer_source_zones(verb_tokens, &[]).is_empty()
         {
             if !shared_prefix_zones.is_empty() {
                 st.from_zones = shared_prefix_zones.clone();
+                if !st.from_controller.is_specified() && shared_prefix_controller.is_specified() {
+                    st.from_controller = shared_prefix_controller;
+                }
             } else if is_disjunctive {
-                let prior_zones = infer_source_zones(&tokens[..pos], &[]);
+                let bound_end = crate::query::bound_verb_arg_end(tokens, specs[0].0, pos);
+                let mut prior_zones = infer_source_zones(&tokens[..bound_end], &[]);
+                if prior_zones.is_empty() && bound_end < pos {
+                    prior_zones = infer_source_zones(&tokens[..pos], &[]);
+                }
                 if !prior_zones.is_empty() {
                     st.from_zones = prior_zones;
+                    if !st.from_controller.is_specified() {
+                        if let Some(first_st) = out_steps.first() {
+                            if first_st.from_controller.is_specified() {
+                                st.from_controller = first_st.from_controller;
+                            }
+                        }
+                    }
                 }
             }
         }
-        st.is_disjunctive = is_disjunctive;
+        let has_disjunctive_sources = specs_len == 1
+            && st.from_zones.len() > 1
+            && body_tokens
+                .iter()
+                .any(|t| !t.in_paren && matches!(t.tok, Token::Or | Token::AndOr));
+        st.is_disjunctive = is_disjunctive || has_disjunctive_sources;
         out_steps.push(st);
     }
 
@@ -5865,6 +6329,18 @@ pub(crate) fn infer_source_zones(
                 && !tokens[idx + 3..]
                     .iter()
                     .any(|ft| !ft.in_paren && ft.is_word("from")))
+            || (idx > 0
+                && !tok.in_paren
+                && tok.is_word("if")
+                && ((tokens.get(idx + 1).is_some_and(|n| n.is_word("you"))
+                    && tokens
+                        .get(idx + 2)
+                        .is_some_and(|n2| n2.is_any_word(&["have", "control"])))
+                    || (tokens.get(idx + 1).is_some_and(|n| n.is_word("your"))
+                        && tokens.get(idx + 2).is_some_and(|n2| n2.is_word("opponent"))
+                        && tokens
+                            .get(idx + 3)
+                            .is_some_and(|n3| n3.is_any_word(&["has", "controls"])))))
         {
             break;
         }
@@ -5905,7 +6381,49 @@ pub(crate) fn infer_source_zones(
             let next_is_top_or_bottom = tokens[idx + 1..tokens.len().min(idx + 3)]
                 .iter()
                 .any(|n| n.is_any_word(&["top", "bottom"]));
-            if next_is_top_or_bottom {
+            let is_place_or_summon_dest = !next_is_top_or_bottom
+                && tokens[..idx].iter().any(|pt| {
+                    !pt.in_paren
+                        && (matches!(
+                            pt.tok,
+                            Token::ActionVerb(
+                                ActionVerbToken::Place
+                                    | ActionVerbToken::SpecialSummon
+                                    | ActionVerbToken::NormalSummon
+                                    | ActionVerbToken::Set
+                            )
+                        ) || pt.is_any_word(&[
+                            "place",
+                            "places",
+                            "placed",
+                            "put",
+                            "puts",
+                            "set",
+                            "sets",
+                            "activate",
+                            "activates",
+                        ]))
+                })
+                && (idx > 0 && tokens[idx - 1].is_any_word(&["face-up", "face-down"])
+                    || tokens[idx + 1..tokens.len().min(idx + 5)].iter().any(|nt| {
+                        nt.is_any_word(&[
+                            "your",
+                            "their",
+                            "either",
+                            "both",
+                            "opponent's",
+                            "owner's",
+                        ])
+                    }))
+                && tokens[idx + 1..tokens.len().min(idx + 6)].iter().any(|nt| {
+                    matches!(
+                        nt.tok,
+                        Token::Zone(
+                            DuelZone::Field | DuelZone::SpellTrapZone | DuelZone::MonsterZone
+                        ) | Token::SubType(SubTypeToken::Field)
+                    ) || nt.is_any_word(&["field", "zone", "zones"])
+                });
+            if next_is_top_or_bottom || is_place_or_summon_dest {
                 in_dest_prep = true;
                 in_source_prep = false;
             } else {
@@ -5914,10 +6432,7 @@ pub(crate) fn infer_source_zones(
             }
             continue;
         }
-        if tok.slice.eq_ignore_ascii_case("to")
-            || tok.slice.eq_ignore_ascii_case("into")
-            || tok.slice.eq_ignore_ascii_case("onto")
-        {
+        if crate::query::is_destination_to_transition(tokens, idx) {
             in_dest_prep = true;
             in_source_prep = false;
             continue;
@@ -5993,7 +6508,15 @@ pub(crate) fn infer_source_zones(
             let has_monster_head = tokens[..idx]
                 .iter()
                 .any(|p| p.tok == Token::HeadCategory(HeadCategory::Monster));
-            if has_monster_head {
+            let has_st_head = tokens[..idx].iter().any(|p| {
+                matches!(
+                    p.tok,
+                    Token::HeadCategory(HeadCategory::Spell | HeadCategory::Trap)
+                )
+            });
+            if has_st_head && !has_monster_head {
+                has_st_zone = true;
+            } else if has_monster_head {
                 has_monster_zone = true;
             } else {
                 has_field = true;
@@ -6058,4 +6581,114 @@ fn extract_subject_label(clause_text: &str, tokens: &[SpannedToken<'_>]) -> Stri
         _ => clause_text,
     };
     clause_slice.trim().trim_end_matches('.').to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::compile_card_text;
+    use crate::types::{Block, CardType};
+
+    #[test]
+    fn test_quaking_mirror_force_preserves_opponent_control_and_suppresses_bogus_self_flip() {
+        let text = "When an opponent's monster declares an attack: Change all your opponent's Attack Position monsters to face-down Defense Position. Monsters changed to face-down Defense Position by this effect cannot change their battle positions.";
+        let doc = compile_card_text(text, Some(CardType::TRAP), None);
+        let steps = doc.all_visual_steps();
+
+        let res_steps: Vec<&VisualStep> = steps
+            .iter()
+            .copied()
+            .filter(|s| s.timing == StepTiming::Resolution)
+            .collect();
+        assert_eq!(
+            res_steps.len(),
+            1,
+            "Quaking Mirror Force should produce exactly 1 active resolution step, got: {res_steps:?}"
+        );
+
+        let step1 = res_steps[0];
+        assert_eq!(step1.action, ActionKind::ChangePosition);
+        assert_eq!(step1.sub_detail, SubActionDetail::FlipFaceDown);
+        assert_eq!(step1.from_zones, vec![DuelZone::MonsterZone]);
+        assert_eq!(step1.from_controller, TargetController::OpponentControl);
+        assert_eq!(step1.affected_controller, TargetController::OpponentControl);
+
+        assert!(
+            steps.iter().all(|s| {
+                s.from_controller != TargetController::SelfControl
+                    && s.affected_controller != TargetController::SelfControl
+            }),
+            "No step on Quaking Mirror Force should target SelfControl: {steps:?}"
+        );
+
+        let Block::NumberedEffect { sentences, .. } = &doc.monster_blocks[0] else {
+            panic!("Expected NumberedEffect block");
+        };
+        assert_eq!(sentences.len(), 2);
+        let sent2_sub = &sentences[1].resolution.sub_clauses[0];
+        assert_eq!(sent2_sub.polarity, ClausePolarity::Prohibition);
+        assert!(sent2_sub.is_floodgate);
+        assert!(sent2_sub.visual_steps.is_empty());
+        assert_eq!(
+            sent2_sub.location_semantics.explicit_from_controller,
+            TargetController::OpponentControl
+        );
+    }
+
+    #[test]
+    fn test_cross_sentence_by_this_effect_inherits_opponent_controller() {
+        let text = "When an opponent's monster declares an attack: Change all your opponent's Attack Position monsters to Defense Position. Monsters changed to Defense Position by this effect are destroyed during the End Phase.";
+        let doc = compile_card_text(text, Some(CardType::TRAP), None);
+        let res_steps: Vec<&VisualStep> = doc
+            .all_visual_steps()
+            .into_iter()
+            .filter(|s| s.timing == StepTiming::Resolution)
+            .collect();
+        assert_eq!(res_steps.len(), 2);
+        assert_eq!(
+            res_steps[0].from_controller,
+            TargetController::OpponentControl
+        );
+        assert_eq!(res_steps[1].move_reason, Some(MoveReason::Destroy));
+        assert_eq!(
+            res_steps[1].from_controller,
+            TargetController::OpponentControl
+        );
+        assert_eq!(
+            res_steps[1].affected_controller,
+            TargetController::OpponentControl
+        );
+    }
+
+    #[test]
+    fn test_snake_eye_place_in_zone_and_triple_tactics_thrust_source_zones() {
+        // Sinful Spoils of Subversion - Snake-Eye (#24081957):
+        // Step 2 (PlaceInZone) must inherit [DuelZone::Field] from Target 1 face-up monster on the field,
+        // never retaining the 3-zone default fallback [Hand, Deck, GY].
+        let snake_eye = compile_card_text(
+            "Target 1 face-up monster on the field; place it face-up in its owner's Spell & Trap Zone as a Continuous Spell. You can only activate 1 \"Sinful Spoils of Subversion - Snake-Eye\" per turn.",
+            Some(CardType::SPELL),
+            None,
+        );
+        let se_steps = snake_eye.all_visual_steps();
+        assert_eq!(se_steps.len(), 2);
+        assert_eq!(se_steps[0].from_zones, vec![DuelZone::MonsterZone]);
+        assert_eq!(se_steps[1].from_zones, vec![DuelZone::Field]);
+        assert_eq!(se_steps[1].to_zone, Some(DuelZone::SpellTrapZone));
+
+        // Triple Tactics Thrust (#35269904):
+        // Inline conditional "or if your opponent controls a monster" must not inject DuelZone::Field
+        // or DuelZone::MonsterZone into Step 1 (Set) or Step 2 (AddToHand).
+        let thrust = compile_card_text(
+            "If your opponent has activated a monster effect during this turn: Set 1 Normal Spell/Trap directly from your Deck, except \"Triple Tactics Thrust\", or if your opponent controls a monster, you can add it to your hand instead. That Set card cannot be activated during this turn. You can only activate 1 \"Triple Tactics Thrust\" per turn.",
+            Some(CardType::SPELL),
+            None,
+        );
+        let thrust_steps = thrust.all_visual_steps();
+        assert_eq!(thrust_steps.len(), 2);
+        assert_eq!(thrust_steps[0].from_zones, vec![DuelZone::Deck]);
+        assert_eq!(thrust_steps[0].to_zone, Some(DuelZone::SpellTrapZone));
+        assert_eq!(thrust_steps[1].from_zones, vec![DuelZone::Deck]);
+        assert_eq!(thrust_steps[1].to_zone, Some(DuelZone::Hand));
+    }
 }

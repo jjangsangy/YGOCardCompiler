@@ -429,7 +429,7 @@ fn board_breakers_removal_and_advantage_cards_emit_accurate_gist() {
         assert!(cbtg.callouts.contains(&RulingCallout::Targets));
         assert_eq!(
             cbtg.recipes[0].summary,
-            "Target in GY -> Banish from GY + Negate monster effects"
+            "Target in opponent's GY -> Banish from opponent's GY + Negate monster effects"
         );
     }
 
@@ -703,7 +703,7 @@ fn board_breakers_removal_and_advantage_cards_emit_accurate_gist() {
         assert_eq!(mag.recipes[0].window, RecipeWindow::QuickEffect);
         assert_eq!(
             mag.recipes[0].summary,
-            "Target in GY -> Banish from GY + Special Summon self"
+            "Target in either GY -> Banish from either GY + Special Summon self"
         );
         assert_eq!(mag.recipes[1].window, RecipeWindow::OnSummon);
         assert_eq!(mag.recipes[1].summary, "Search from Deck / Recover from GY");
@@ -2435,7 +2435,7 @@ fn defect_classes_dcc1_through_dcc14_verified() {
     assert_eq!(aau_gist.recipes.len(), 1);
     assert_eq!(
         aau_gist.recipes[0].summary,
-        "Pay LP + Target in GY -> Special Summon from GY + Equip to monster"
+        "Pay LP + Target in opponent's GY -> Special Summon from opponent's GY + Equip to monster"
     );
 
     // DC-C8 & DC-C14: Target-before-Cost & Counter NER (`Apocavities`, `Wollow, Founder of the Drudge Dragons`)
@@ -2470,7 +2470,7 @@ fn defect_classes_dcc1_through_dcc14_verified() {
     }));
     assert_eq!(
         wollow_gist.recipes[0].summary,
-        "Target in GY + Detach 1 -> Shuffle into Deck / Special Summon from GY"
+        "Target in opponent's GY + Detach 1 -> Shuffle into Deck / Special Summon from opponent's GY"
     );
 
     // DC-C9: Modal/Bullet summarization & no false CopyEffect (`Runick Destruction`, `Daigusto Emeral`, `Branded in Red`)
@@ -4093,4 +4093,664 @@ fn defect_classes_dcf1_through_dcf14_verified() {
     assert!(!token_stat_gist
         .role_mask
         .contains(TacticalRoleTag::LevelRankModulation));
+}
+
+#[test]
+fn compiler_location_and_controller_semantics_verified_across_modern_psct() {
+    use ygo_psct_core::types::ClauseActor;
+    use ygo_psct_core::visualizer::DuelZone;
+
+    let idx = load_corpus_index();
+
+    // 1. Time Thief Redoer: attach top card of opponent's Deck to this card as material
+    // (`from_controller = OpponentControl`, `to_controller = SelfControl`)
+    let (_, _, redoer_steps, redoer_gist) = gist_from_card(
+        55285840,
+        "Time Thief Redoer",
+        CardType::MONSTER | CardType::XYZ | CardType::EFFECT,
+        "2 Level 4 monsters\nOnce per turn, during the Standby Phase: You can attach the top card of your opponent's Deck to this card as material.",
+        idx,
+    );
+    let redoer_attach = redoer_steps
+        .iter()
+        .find(|s| s.move_reason == Some(MoveReason::Attach))
+        .expect("Time Thief Redoer attach step");
+    assert_eq!(redoer_attach.from_zones, vec![DuelZone::Deck]);
+    assert_eq!(redoer_attach.to_zone, Some(DuelZone::XyzMaterial));
+    assert_eq!(
+        redoer_attach.from_controller,
+        TargetController::OpponentControl
+    );
+    assert_eq!(redoer_attach.to_controller, TargetController::SelfControl);
+    assert_eq!(
+        redoer_gist.recipes[0].summary,
+        "Attach from opponent's Deck as material"
+    );
+
+    // 2. Sky Striker Mecha - Shark Cannon:
+    // Target 1 monster in your opponent's GY -> Banish (Opp GY -> Opp Banished) / Special Summon (Opp GY -> Player MZ)
+    let (_, _, shark_steps, _) = gist_from_card(
+        51227866,
+        "Sky Striker Mecha - Shark Cannon",
+        CardType::SPELL | CardType::QUICKPLAY,
+        "If you control no monsters in your Main Monster Zone: Target 1 monster in your opponent's GY; banish that monster, or, if you have 3 or more Spells in your GY, you can Special Summon that monster to your field instead, but it cannot attack.",
+        idx,
+    );
+    let shark_banish = shark_steps
+        .iter()
+        .find(|s| s.move_reason == Some(MoveReason::Banish))
+        .expect("Shark Cannon banish step");
+    assert_eq!(shark_banish.from_zones, vec![DuelZone::GY]);
+    assert_eq!(
+        shark_banish.from_controller,
+        TargetController::OpponentControl
+    );
+    assert_eq!(
+        shark_banish.to_controller,
+        TargetController::OpponentControl
+    );
+    let shark_ss = shark_steps
+        .iter()
+        .find(|s| s.move_reason == Some(MoveReason::SpecialSummon))
+        .expect("Shark Cannon SpecialSummon step");
+    assert_eq!(shark_ss.from_zones, vec![DuelZone::GY]);
+    assert_eq!(shark_ss.from_controller, TargetController::OpponentControl);
+    assert_eq!(shark_ss.to_controller, TargetController::SelfControl);
+
+    // 3. Gameciel, the Sea Turtle Kaiju & Lava Golem:
+    // Tribute 1/2 monsters they control (Opp MZ -> Opp GY) + Special Summon self (Player Hand -> Opp MZ)
+    let (_, _, gameciel_steps, _) = gist_from_card(
+        55063751,
+        "Gameciel, the Sea Turtle Kaiju",
+        CardType::MONSTER | CardType::EFFECT,
+        "You can Special Summon this card (from your hand) to your opponent's field in Attack Position, by Tributing 1 monster they control.",
+        idx,
+    );
+    let gameciel_ss = gameciel_steps
+        .iter()
+        .find(|s| s.move_reason == Some(MoveReason::SpecialSummon))
+        .expect("Gameciel SpecialSummon step");
+    assert_eq!(gameciel_ss.from_controller, TargetController::SelfControl);
+    assert_eq!(gameciel_ss.to_controller, TargetController::OpponentControl);
+    let gameciel_trib = gameciel_steps
+        .iter()
+        .find(|s| s.move_reason == Some(MoveReason::Tribute))
+        .expect("Gameciel Tribute step");
+    assert_eq!(
+        gameciel_trib.from_controller,
+        TargetController::OpponentControl
+    );
+    assert_eq!(
+        gameciel_trib.to_controller,
+        TargetController::OpponentControl
+    );
+
+    // 4. Kashtira Unicorn: look at opponent's Extra Deck + banish 1 monster from it, face-down
+    let (_, _, unicorn_steps, unicorn_gist) = gist_from_card(
+        68304193,
+        "Kashtira Unicorn",
+        CardType::MONSTER | CardType::EFFECT,
+        "When this card declares an attack, or if your opponent activates a monster effect (except during the Damage Step): You can look at your opponent's Extra Deck, and if you do, banish 1 monster from it, face-down.",
+        idx,
+    );
+    let unicorn_look = unicorn_steps
+        .iter()
+        .find(|s| s.action == ActionKind::RevealOrLook)
+        .expect("Kashtira Unicorn look step");
+    assert_eq!(
+        unicorn_look.from_controller,
+        TargetController::OpponentControl
+    );
+    let unicorn_banish = unicorn_steps
+        .iter()
+        .find(|s| s.move_reason == Some(MoveReason::Banish))
+        .expect("Kashtira Unicorn banish step");
+    assert_eq!(unicorn_banish.from_zones, vec![DuelZone::ExtraDeck]);
+    assert_eq!(
+        unicorn_banish.from_controller,
+        TargetController::OpponentControl
+    );
+    assert_eq!(
+        unicorn_banish.to_controller,
+        TargetController::OpponentControl
+    );
+    assert_eq!(
+        unicorn_gist.recipes[0].summary,
+        "Inspect opponent's Extra Deck + Banish face-down"
+    );
+
+    // 5. Evenly Matched & Hand Destruction: grammatical actor resolution (`ClauseActor::Opponent` & `ClauseActor::Both`)
+    let (_, evenly_doc, evenly_steps, _) = gist_from_card(
+        15693423,
+        "Evenly Matched",
+        CardType::TRAP,
+        "At the end of the Battle Phase, if your opponent controls more cards than you do: You can make your opponent banish cards from their field face-down so they control the same number of cards as you do.",
+        idx,
+    );
+    let evenly_sub = &evenly_doc
+        .all_sentences()
+        .next()
+        .unwrap()
+        .resolution
+        .sub_clauses[0];
+    assert_eq!(evenly_sub.location_semantics.actor, ClauseActor::Opponent);
+    assert!(evenly_sub.location_semantics.has_causative_make_opponent);
+    assert_eq!(
+        evenly_steps[0].from_controller,
+        TargetController::OpponentControl
+    );
+    assert_eq!(
+        evenly_steps[0].to_controller,
+        TargetController::OpponentControl
+    );
+
+    let (_, hd_doc, hd_steps, hd_gist) = gist_from_card(
+        74519184,
+        "Hand Destruction",
+        CardType::SPELL | CardType::QUICKPLAY,
+        "Each player sends 2 cards from their hand to the GY, then draws 2 cards.",
+        idx,
+    );
+    let hd_subs = &hd_doc
+        .all_sentences()
+        .next()
+        .unwrap()
+        .resolution
+        .sub_clauses;
+    assert_eq!(hd_subs[0].location_semantics.actor, ClauseActor::Both);
+    assert_eq!(hd_subs[1].location_semantics.actor, ClauseActor::Both);
+    assert!(hd_steps[0].from_controller.is_either_or_both());
+    assert!(hd_steps[0].to_controller.is_either_or_both());
+    assert!(hd_steps[1].from_controller.is_either_or_both());
+    assert!(hd_steps[1].to_controller.is_either_or_both());
+    assert_eq!(
+        hd_gist.recipes[0].summary,
+        "Send from either hand to GY, then Each player draws 2"
+    );
+
+    // 6. Defect 1: Subject-NP recognizer across intervening modifiers ("with a hand") & adverbs ("randomly")
+    // plus copy-effect inner quote preservation (`Artifact Durendal`, `Grapha, Dragon Overlord of Dark World`, `Dark World Brainwashing`)
+    let (_, durendal_doc, durendal_steps, _) = gist_from_card(
+        69840739,
+        "Artifact Durendal",
+        CardType::MONSTER | CardType::XYZ | CardType::EFFECT,
+        "2 Level 5 monsters\nOnce per turn, during either player's turn, you can activate 1 of these effects.\n● When a monster effect is activated on the field, OR when a Normal Spell/Trap Card is activated: You can detach 1 Xyz Material from this card; the activated effect becomes \"Destroy 1 Spell/Trap Card your opponent controls\".\n● You can detach 1 Xyz Material from this card; each player with a hand shuffles their entire hand into the Deck, then draws the same number of cards they shuffled into the Deck.",
+        idx,
+    );
+    let Block::NumberedEffect { bullets, .. } = &durendal_doc.monster_blocks[1] else {
+        panic!("Expected NumberedEffect with bullets on Artifact Durendal");
+    };
+    let bullet2_subs = &bullets[1].sentence.resolution.sub_clauses;
+    assert_eq!(bullet2_subs[0].location_semantics.actor, ClauseActor::Both);
+    assert_eq!(bullet2_subs[1].location_semantics.actor, ClauseActor::Both);
+    let durendal_draw = durendal_steps
+        .iter()
+        .find(|s| s.move_reason == Some(MoveReason::Draw))
+        .expect("Artifact Durendal Draw step");
+    assert!(durendal_draw.from_controller.is_either_or_both());
+    assert!(durendal_draw.to_controller.is_either_or_both());
+
+    let (_, grapha_doc, grapha_steps, _) = gist_from_card(
+        39552584,
+        "Grapha, Dragon Overlord of Dark World",
+        CardType::MONSTER | CardType::FUSION | CardType::EFFECT,
+        "\"Grapha, Dragon Lord of Dark World\" + 1 DARK monster\nWhen your opponent activates a Monster Card's effect, or a Normal Spell/Trap Card, while you have a card(s) in your hand (Quick Effect): You can activate this effect; the activated effect becomes \"Your opponent discards 1 card\", then each player with a hand discards 1 card.",
+        idx,
+    );
+    let grapha_subs = &grapha_doc
+        .all_sentences()
+        .next()
+        .unwrap()
+        .resolution
+        .sub_clauses;
+    assert_eq!(grapha_subs[1].location_semantics.actor, ClauseActor::Both);
+    assert!(grapha_steps
+        .last()
+        .unwrap()
+        .from_controller
+        .is_either_or_both());
+
+    let (_, _, brainwashing_steps, _) = gist_from_card(
+        10131855,
+        "Dark World Brainwashing",
+        CardType::TRAP | CardType::CONTINUOUS,
+        "When your opponent activates a monster effect, if you have 3 or more cards in your hand: You can target 1 \"Dark World\" monster on the field; return that target to the hand, and if you do, the activated effect becomes \"Your opponent randomly discards 1 card\".",
+        idx,
+    );
+    let bw_discard = brainwashing_steps
+        .iter()
+        .find(|s| s.move_reason == Some(MoveReason::Discard))
+        .expect("Dark World Brainwashing inner discard step");
+    assert_eq!(
+        bw_discard.from_controller,
+        TargetController::OpponentControl
+    );
+    assert_eq!(bw_discard.to_controller, TargetController::OpponentControl);
+
+    // 7. Defect 2: `ActionKind::RecoverLP` controller derived from `sub.location_semantics.actor`
+    // (`Ghost Sister & Spooky Dogwood`, `Live☆Twin Ki-sikil`, `Neo-Spacian Air Hummingbird`, `Amabie`, `Lunalight Crimson Fox`)
+    for (id, name, desc) in [
+        (
+            60643553u32,
+            "Ghost Sister & Spooky Dogwood",
+            "During either player's turn (Quick Effect): You can discard this card; apply this effect this turn. Each time your opponent Special Summons an Effect Monster(s) during the Main Phase or Battle Phase, you gain LP equal to that monster's ATK.",
+        ),
+        (
+            36326160,
+            "Live☆Twin Ki-sikil",
+            "Each time your opponent's monster declares an attack, you gain 500 LP.",
+        ),
+        (
+            54959865,
+            "Neo-Spacian Air Hummingbird",
+            "Once per turn: You can gain 500 LP for each card in your opponent's hand.",
+        ),
+    ] {
+        let (_, _, steps, gist) = gist_from_card(
+            id,
+            name,
+            CardType::MONSTER | CardType::EFFECT,
+            desc,
+            idx,
+        );
+        let lp_step = steps
+            .iter()
+            .find(|s| s.action == ActionKind::RecoverLP)
+            .expect("RecoverLP step");
+        assert_eq!(
+            lp_step.affected_controller,
+            TargetController::SelfControl,
+            "{name} RecoverLP must be SelfControl"
+        );
+        assert!(
+            gist.role_mask.contains(TacticalRoleTag::LpGain),
+            "{name} must emit TacticalRoleTag::LpGain"
+        );
+        assert!(
+            !gist.recipes.iter().any(|r| r.summary.contains("Opponent gains LP")),
+            "{name} must not emit 'Opponent gains LP'"
+        );
+    }
+
+    let (_, _, amabie_steps, amabie_gist) = gist_from_card(
+        2139640,
+        "Amabie",
+        CardType::MONSTER | CardType::EFFECT,
+        "At the start of your Main Phase 1: You can reveal this card in your hand; each player gains 300 LP.",
+        idx,
+    );
+    let amabie_lp = amabie_steps
+        .iter()
+        .find(|s| s.action == ActionKind::RecoverLP)
+        .expect("Amabie RecoverLP step");
+    assert!(amabie_lp.affected_controller.is_either_or_both());
+    assert!(amabie_gist.recipes[0]
+        .summary
+        .contains("Each player gains LP"));
+
+    // 8. Defect 3: `"opponent's Attack Position monsters"` preserves `TargetController::OpponentControl`
+    // (`Mirror Force`, `Drowning Mirror Force`, `Storming Mirror Force`, `Quaking Mirror Force`)
+    for (id, name, desc) in [
+        (
+            44095762u32,
+            "Mirror Force",
+            "When an opponent's monster declares an attack: Destroy all your opponent's Attack Position monsters.",
+        ),
+        (
+            47475363,
+            "Drowning Mirror Force",
+            "When an opponent's monster declares a direct attack: Shuffle all your opponent's Attack Position monsters into the Deck.",
+        ),
+        (
+            5650082,
+            "Storming Mirror Force",
+            "When an opponent's monster declares an attack: Return all your opponent's Attack Position monsters to the hand.",
+        ),
+        (
+            40838625,
+            "Quaking Mirror Force",
+            "When an opponent's monster declares an attack: Change all your opponent's Attack Position monsters to face-down Defense Position. Monsters changed to face-down Defense Position by this effect cannot change their battle positions.",
+        ),
+    ] {
+        let (_, _, steps, _) = gist_from_card(id, name, CardType::TRAP, desc, idx);
+        assert_eq!(
+            steps[0].from_controller,
+            TargetController::OpponentControl,
+            "{name} from_controller must be OpponentControl"
+        );
+        assert_eq!(
+            steps[0].affected_controller,
+            TargetController::OpponentControl,
+            "{name} affected_controller must be OpponentControl"
+        );
+        if steps[0].to_zone.is_some() {
+            assert_eq!(
+                steps[0].to_controller,
+                TargetController::OpponentControl,
+                "{name} to_controller must be OpponentControl"
+            );
+        }
+    }
+
+    // 9. Defect 4: Anaphoric and self-referential `PlaceInZone` & `PlaceOnDeck` inherit target/condition source zones
+    // (`Sinful Spoils of Subversion - Snake-Eye`, `Snake-Eyes Flamberge Dragon`, `Startling Stare of the Snake-Eyes`,
+    // `Back to Square One`, `Crystal Beast Sapphire Pegasus`)
+    let (_, _, subversion_steps, _) = gist_from_card(
+        24081957,
+        "Sinful Spoils of Subversion - Snake-Eye",
+        CardType::SPELL,
+        "Target 1 face-up monster your opponent controls; place it face-up in its owner's Spell & Trap Zone as a Continuous Spell.",
+        idx,
+    );
+    let subversion_place = subversion_steps
+        .iter()
+        .find(|s| s.sub_detail == SubActionDetail::PlaceInSpellTrapZone)
+        .expect("Subversion PlaceInSpellTrapZone step");
+    assert_eq!(subversion_place.from_zones, vec![DuelZone::MonsterZone]);
+    assert_eq!(
+        subversion_place.from_controller,
+        TargetController::OpponentControl
+    );
+    assert_eq!(
+        subversion_place.to_controller,
+        TargetController::OpponentControl
+    );
+
+    let (_, _, flamberge_steps, _) = gist_from_card(
+        48452496,
+        "Snake-Eyes Flamberge Dragon",
+        CardType::MONSTER | CardType::EFFECT,
+        "You can target 1 monster on the field or in either GY; place it face-up in its owner's Spell & Trap Zone as a Continuous Spell.",
+        idx,
+    );
+    let flamberge_place = flamberge_steps
+        .iter()
+        .find(|s| s.sub_detail == SubActionDetail::PlaceInSpellTrapZone)
+        .expect("Flamberge PlaceInSpellTrapZone step");
+    assert_eq!(
+        flamberge_place.from_zones,
+        vec![DuelZone::GY, DuelZone::Field]
+    );
+    assert_eq!(flamberge_place.from_controller, TargetController::Either);
+
+    let (_, _, stare_steps, _) = gist_from_card(
+        74906081,
+        "Startling Stare of the Snake-Eyes",
+        CardType::TRAP,
+        "Place 1 face-up monster your opponent controls face-up in its owner's Spell & Trap Zone as a Continuous Spell.",
+        idx,
+    );
+    assert_eq!(stare_steps[0].from_zones, vec![DuelZone::MonsterZone]);
+    assert_eq!(
+        stare_steps[0].from_controller,
+        TargetController::OpponentControl
+    );
+    assert_eq!(
+        stare_steps[0].to_controller,
+        TargetController::OpponentControl
+    );
+
+    let (_, _, square_one_steps, _) = gist_from_card(
+        47453433,
+        "Back to Square One",
+        CardType::SPELL,
+        "Discard 1 card, then target 1 monster on the field; place that target on the top of the Deck.",
+        idx,
+    );
+    let sq_place = square_one_steps
+        .iter()
+        .find(|s| s.sub_detail == SubActionDetail::PlaceOnTopOrBottomOfDeck)
+        .expect("Back to Square One PlaceOnDeck step");
+    assert_eq!(sq_place.from_zones, vec![DuelZone::Field]);
+
+    let (_, _, pegasus_steps, _) = gist_from_card(
+        7093411,
+        "Crystal Beast Sapphire Pegasus",
+        CardType::MONSTER | CardType::EFFECT,
+        "If this face-up card is destroyed in a Monster Zone, you can place it face-up in your Spell & Trap Zone as a Continuous Spell, instead of sending it to the GY.",
+        idx,
+    );
+    assert_eq!(pegasus_steps[0].from_zones, vec![DuelZone::MonsterZone]);
+    assert!(pegasus_steps[0].targets_self);
+
+    // 10. Defects 5 & 6: `SpecialSummon`/`Draw` do not corrupt subsequent `Destroy` source zones, and
+    // trigger/activation-response `Negate` + anaphoric follow-ups inherit `OpponentControl`
+    // (`PSY-Framegear Gamma`, `Dark Bribe`, `Instant Fusion`, `Solemn Strike`, `Bottomless Trap Hole`,
+    // `Draco Berserker of the Tenyi`, `Forbidden Droplet`)
+    let (_, _, gamma_steps, _) = gist_from_card(
+        38814750,
+        "PSY-Framegear Gamma",
+        CardType::MONSTER | CardType::TUNER | CardType::EFFECT,
+        "Cannot be Normal Summoned/Set. Must be Special Summoned by a card effect. When your opponent activates a monster effect while you control no monsters (Quick Effect): You can Special Summon both this card from your hand and 1 \"PSY-Frame Driver\" from your hand, Deck, or GY, and if you do, negate that activation, and if you do that, destroy that monster. During the End Phase, banish the face-up monsters Special Summoned by this effect.",
+        idx,
+    );
+    let gamma_negate = gamma_steps
+        .iter()
+        .find(|s| s.action == ActionKind::Negate)
+        .expect("Gamma Negate step");
+    assert_eq!(
+        gamma_negate.from_controller,
+        TargetController::OpponentControl
+    );
+    let gamma_destroy = gamma_steps
+        .iter()
+        .find(|s| s.move_reason == Some(MoveReason::Destroy))
+        .expect("Gamma Destroy step");
+    assert_eq!(gamma_destroy.from_zones, vec![DuelZone::MonsterZone]);
+    assert_eq!(
+        gamma_destroy.from_controller,
+        TargetController::OpponentControl
+    );
+    assert_eq!(
+        gamma_destroy.to_controller,
+        TargetController::OpponentControl
+    );
+
+    let (_, _, bribe_steps, _) = gist_from_card(
+        77538567,
+        "Dark Bribe",
+        CardType::TRAP | CardType::COUNTER,
+        "When your opponent activates a Spell/Trap Card: Your opponent draws 1 card, also negate the Spell/Trap activation, and if you do, destroy it.",
+        idx,
+    );
+    let bribe_destroy = bribe_steps
+        .iter()
+        .find(|s| s.move_reason == Some(MoveReason::Destroy))
+        .expect("Dark Bribe Destroy step");
+    assert_eq!(bribe_destroy.from_zones, vec![DuelZone::Field]);
+    assert_eq!(
+        bribe_destroy.from_controller,
+        TargetController::OpponentControl
+    );
+
+    let (_, _, instant_steps, _) = gist_from_card(
+        1845204,
+        "Instant Fusion",
+        CardType::SPELL,
+        "Pay 1000 LP; Special Summon 1 Level 5 or lower Fusion Monster from your Extra Deck, but it cannot attack, also it is destroyed during the End Phase. (This Special Summon is treated as a Fusion Summon.) You can only activate 1 \"Instant Fusion\" per turn.",
+        idx,
+    );
+    let instant_destroy = instant_steps
+        .iter()
+        .find(|s| s.move_reason == Some(MoveReason::Destroy))
+        .expect("Instant Fusion End Phase Destroy step");
+    assert_eq!(instant_destroy.from_zones, vec![DuelZone::Field]);
+
+    let (_, _, bth_steps, _) = gist_from_card(
+        29401950,
+        "Bottomless Trap Hole",
+        CardType::TRAP,
+        "When your opponent Summons a monster(s) with 1500 or more ATK: Destroy that monster(s) with 1500 or more ATK, and if you do, banish it.",
+        idx,
+    );
+    for st in &bth_steps {
+        assert_eq!(st.from_zones, vec![DuelZone::MonsterZone]);
+        assert_eq!(st.from_controller, TargetController::OpponentControl);
+        assert_eq!(st.to_controller, TargetController::OpponentControl);
+    }
+
+    let (_, _, tenyi_steps, _) = gist_from_card(
+        5041348,
+        "Draco Berserker of the Tenyi",
+        CardType::MONSTER | CardType::SYNCHRO | CardType::EFFECT,
+        "1 Tuner + 1+ non-Tuner monsters\nWhen your opponent activates a monster effect (Quick Effect): You can banish it.",
+        idx,
+    );
+    assert_eq!(
+        tenyi_steps[0].from_controller,
+        TargetController::OpponentControl
+    );
+
+    let (_, _, droplet_steps, _) = gist_from_card(
+        24299458,
+        "Forbidden Droplet",
+        CardType::SPELL | CardType::QUICKPLAY,
+        "Send any number of other cards from your hand and/or field to the GY; choose that many Effect Monsters your opponent controls, and until the end of this turn, their ATK is halved, also their effects are negated.",
+        idx,
+    );
+    let droplet_negate = droplet_steps
+        .iter()
+        .find(|s| s.action == ActionKind::Negate)
+        .expect("Forbidden Droplet Negate step");
+    assert_eq!(
+        droplet_negate.from_controller,
+        TargetController::OpponentControl
+    );
+
+    // 11. Defect 7: Prepositional state machine (`infer_source_zones`), multi-verb bounds, and comparison tails
+    // (`Mimighoul Armor`, `Dreaming Nemleria`, `Primite Imperial Dragon`, `Harpie's Feather Duster`)
+    let (_, _, armor_steps, _) = gist_from_card(
+        11677278,
+        "Mimighoul Armor",
+        CardType::MONSTER | CardType::FLIP | CardType::EFFECT,
+        "During your Main Phase: You can Special Summon this card from your hand to your opponent's field in face-down Defense Position, or if your opponent controls a monster, you can Special Summon this card face-up on your field.",
+        idx,
+    );
+    assert_eq!(armor_steps.len(), 2);
+    assert_eq!(armor_steps[0].from_zones, vec![DuelZone::Hand]);
+    assert_eq!(
+        armor_steps[0].to_controller,
+        TargetController::OpponentControl
+    );
+    assert_eq!(armor_steps[1].from_zones, vec![DuelZone::Hand]);
+    assert_eq!(armor_steps[1].to_controller, TargetController::SelfControl);
+
+    let (_, _, nemleria_steps, _) = gist_from_card(
+        70155677,
+        "Dreaming Nemleria",
+        CardType::MONSTER | CardType::PENDULUM | CardType::EFFECT,
+        "Cannot be Normal Summoned/Set. Must be Special Summoned (from your face-up Extra Deck) by having no cards in your Extra Deck, except \"Dreaming Nemleria\". If this card is Special Summoned: For every 3 cards banished face-down, you can banish up to 1 card your opponent controls and/or in their GY, face-down, then shuffle cards from your face-down banished cards into the Deck equal to the number of cards banished by this effect.",
+        idx,
+    );
+    let nemleria_banish = nemleria_steps
+        .iter()
+        .find(|s| s.move_reason == Some(MoveReason::Banish))
+        .expect("Dreaming Nemleria Banish step");
+    assert_eq!(
+        nemleria_banish.from_controller,
+        TargetController::OpponentControl
+    );
+    let nemleria_shuffle = nemleria_steps
+        .iter()
+        .find(|s| s.sub_detail == SubActionDetail::ShuffleIntoDeck)
+        .expect("Dreaming Nemleria Shuffle step");
+    assert_eq!(nemleria_shuffle.from_zones, vec![DuelZone::Banished]);
+    assert_eq!(
+        nemleria_shuffle.from_controller,
+        TargetController::SelfControl
+    );
+
+    let (_, _, primite_steps, _) = gist_from_card(
+        81418467,
+        "Primite Imperial Dragon",
+        CardType::MONSTER | CardType::EFFECT,
+        "If this card is Tribute Summoned: You can apply these effects in sequence.\n● Negate the effects of all face-up monsters your opponent currently controls.\n● Banish all monsters your opponent controls with the same Type and/or Attribute as any Normal Monster in your GY.",
+        idx,
+    );
+    let primite_banish = primite_steps
+        .iter()
+        .find(|s| s.move_reason == Some(MoveReason::Banish))
+        .expect("Primite Imperial Dragon Banish step");
+    assert_eq!(
+        primite_banish.from_controller,
+        TargetController::OpponentControl
+    );
+
+    let (_, _, hfd_steps, _) = gist_from_card(
+        18144506,
+        "Harpie's Feather Duster",
+        CardType::SPELL,
+        "Destroy all Spells and Traps your opponent controls.",
+        idx,
+    );
+    assert_eq!(hfd_steps[0].from_zones, vec![DuelZone::SpellTrapZone]);
+    assert_eq!(
+        hfd_steps[0].from_controller,
+        TargetController::OpponentControl
+    );
+
+    // 12. Defect 8: `gist.rs` emits `"opponent's <Zone>"` and `"either <Zone>"` across Target, Banish, Send, SpecialSummon, etc.
+    // (`Ally of Justice Cycle Reader`, `Mimighoul Charm`, `Aussa the Earth Charmer, Immovable`,
+    // `Assault on GHQ`, `Branded in Central Dogmatika`)
+    let (_, _, _, cycle_gist) = gist_from_card(
+        8233522,
+        "Ally of Justice Cycle Reader",
+        CardType::MONSTER | CardType::TUNER | CardType::EFFECT,
+        "During either player's turn: You can discard this card to the Graveyard, then target up to 2 LIGHT monsters in your opponent's Graveyard; banish those targets.",
+        idx,
+    );
+    assert_eq!(
+        cycle_gist.recipes[0].summary,
+        "Discard this card + Target Up to 2 in opponent's GY -> Banish from opponent's GY"
+    );
+
+    let (_, _, _, charm_gist) = gist_from_card(
+        55733143,
+        "Mimighoul Charm",
+        CardType::SPELL | CardType::CONTINUOUS,
+        "Once per Chain, during the Main Phase, if a \"Mimighoul\" monster your opponent controls is flipped face-up: You can randomly choose 1 face-down card in your opponent's Extra Deck, and if it is a monster that can be Special Summoned, Special Summon it to your field, but it cannot activate its effects this turn. If it wasn't, or couldn't be Special Summoned, banish that card.",
+        idx,
+    );
+    assert!(charm_gist.recipes[0]
+        .summary
+        .contains("Special Summon from opponent's Extra Deck"));
+    assert!(charm_gist.recipes[0]
+        .summary
+        .contains("Banish from opponent's Extra Deck"));
+
+    let (_, _, _, aussa_gist) = gist_from_card(
+        97661969,
+        "Aussa the Earth Charmer, Immovable",
+        CardType::MONSTER | CardType::LINK | CardType::EFFECT,
+        "2 monsters, including an EARTH monster\nYou can target 1 EARTH monster in your opponent's GY; Special Summon it to your zone this card points to.",
+        idx,
+    );
+    assert_eq!(
+        aussa_gist.recipes[0].summary,
+        "Target in opponent's GY -> Special Summon from opponent's GY"
+    );
+
+    let (_, _, _, ghq_gist) = gist_from_card(
+        62633180,
+        "Assault on GHQ",
+        CardType::TRAP,
+        "Target 1 monster you control; destroy it, then send 2 cards from the top of your opponent's Deck to the GY.",
+        idx,
+    );
+    assert_eq!(
+        ghq_gist.recipes[0].summary,
+        "Target on field -> Destroy 1, then Mill from opponent's Deck to GY"
+    );
+
+    let (_, _, _, central_gist) = gist_from_card(
+        14220547,
+        "Branded in Central Dogmatika",
+        CardType::SPELL | CardType::CONTINUOUS,
+        "If you Ritual or Fusion Summon a monster(s) using only 1 monster on the field as material: You can look at either player's Extra Deck and send 1 monster from it to the GY.",
+        idx,
+    );
+    assert_eq!(
+        central_gist.recipes[0].summary,
+        "Inspect either Extra Deck + Send from either Extra Deck to GY"
+    );
 }

@@ -1215,6 +1215,64 @@ pub enum TargetController {
     AllOnField,
 }
 
+#[allow(non_upper_case_globals)]
+impl TargetController {
+    pub const Opponent: Self = Self::OpponentControl;
+    pub const You: Self = Self::SelfControl;
+    pub const Player: Self = Self::SelfControl;
+
+    #[inline]
+    pub const fn is_player(self) -> bool {
+        matches!(self, Self::SelfControl | Self::SelfCard)
+    }
+
+    #[inline]
+    pub const fn is_opponent(self) -> bool {
+        matches!(self, Self::OpponentControl)
+    }
+
+    #[inline]
+    pub const fn is_either_or_both(self) -> bool {
+        matches!(self, Self::Either | Self::AllOnField)
+    }
+
+    #[inline]
+    pub const fn is_specified(self) -> bool {
+        !matches!(self, Self::Any)
+    }
+}
+
+/// Grammatical actor (subject) executing the main verb(s) of a clause or sub-clause.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+pub enum ClauseActor {
+    #[default]
+    You,
+    Opponent,
+    Both,
+}
+
+impl ClauseActor {
+    #[inline]
+    pub const fn default_controller(self) -> TargetController {
+        match self {
+            Self::You => TargetController::SelfControl,
+            Self::Opponent => TargetController::OpponentControl,
+            Self::Both => TargetController::Either,
+        }
+    }
+}
+
+/// Compiler-resolved location and controller semantics for a clause or sub-clause.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct ClauseLocationSemantics {
+    pub actor: ClauseActor,
+    pub has_causative_make_opponent: bool,
+    pub explicit_from_controller: TargetController,
+    pub explicit_to_controller: TargetController,
+    pub dest_inherits_source_owner: bool,
+    pub is_anaphoric_object: bool,
+}
+
 /// Grammatical card/item class affected or referenced by a clause.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 pub enum AffectedItemClass {
@@ -1589,6 +1647,8 @@ pub struct ResolutionSubClause {
     pub is_material_extension: bool,
     #[serde(default)]
     pub ignores_summon_conditions: bool,
+    #[serde(default)]
+    pub location_semantics: ClauseLocationSemantics,
     #[serde(default)]
     pub summary_label: String,
 }

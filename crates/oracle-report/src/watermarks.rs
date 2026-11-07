@@ -412,9 +412,9 @@ pub const FINE_BIT_WATERMARKS: [CategoryWatermark; 32] = [
     CategoryWatermark {
         category: EngineCategory::SEND_TO_HAND,
         name: "Send to Hand (!system 1105)",
-        min_tp: 715,
-        max_actionable_fn: 5,
-        min_recall_bps: 9930,
+        min_tp: 713,
+        max_actionable_fn: 3,
+        min_recall_bps: 9958,
     },
     CategoryWatermark {
         category: EngineCategory::SEND_TO_DECK,
@@ -604,7 +604,7 @@ pub const PASS_ACTIONABLE_FN_WATERMARKS: [(DiagnosticPass, usize); 5] = [
     (DiagnosticPass::Pass1Splitter, 0),
     (DiagnosticPass::Pass2Parser, 4),
     (DiagnosticPass::Pass3aNerQuery, 151),
-    (DiagnosticPass::Pass3bVisualizer, 56),
+    (DiagnosticPass::Pass3bVisualizer, 54),
     (DiagnosticPass::Pass4Gist, 0),
 ];
 

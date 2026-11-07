@@ -2008,6 +2008,7 @@ fn WorkspaceRouteContent(
                             active_step_range: ctx.active_step_range,
                             active_query: ctx.active_query,
                             is_playing: ctx.is_playing,
+                            is_visible: show_board_pane,
                             card_index: Some(ctx.card_index),
                             div {}
                         }

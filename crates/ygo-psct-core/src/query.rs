@@ -5,8 +5,13 @@ use crate::lexer::{
 use crate::ner::{
     detect_archetype_context_with_card_check, is_counter_entity_name, is_token_entity_name,
 };
-use crate::types::{Attribute, CardData, CardType, Race, Span};
-use crate::visualizer::DuelZone;
+use crate::types::{
+    Attribute, CardData, CardType, ClauseActor, ClauseLocationSemantics, Race, Span,
+    TargetController,
+};
+use crate::visualizer::{
+    ActionKind, DuelZone, MoveReason, StepTiming, SubActionDetail, VisualStep,
+};
 use serde::{Deserialize, Serialize};
 use std::fmt;
 use winnow::combinator::{alt, opt, repeat};
@@ -5973,4 +5978,1393 @@ fn attach_except_clause_with_tokens(
         }
     }
     base
+}
+
+// =============================================================================
+// COMPILER LOCATION & CONTROLLER RESOLUTION (`ClauseLocationSemantics`)
+// =============================================================================
+
+/// Bounds the argument slice `[pos..next_pos]` of a verb in a multi-verb clause so that
+/// subordinate conditions (`if`, `when`, `while`, `unless`, `so`) or new clause subjects
+/// (`you`, `your opponent`, `each player`, `both players`) preceding the next verb do not
+/// leak into the earlier verb's source/destination controller scan.
+pub fn bound_verb_arg_end(tokens: &[SpannedToken<'_>], pos: usize, next_pos: usize) -> usize {
+    let raw_end = next_pos.min(tokens.len());
+    if pos + 1 >= raw_end {
+        return raw_end;
+    }
+    for idx in (pos + 1)..raw_end {
+        let t = &tokens[idx];
+        if t.in_paren {
+            continue;
+        }
+        if t.is_any_word(&["if", "when", "while", "unless", "so"])
+            && !tokens[idx - 1].is_any_word(&["even", "and"])
+        {
+            let mut end = idx;
+            while end > pos + 1
+                && !tokens[end - 1].in_paren
+                && (tokens[end - 1].tok == Token::Comma
+                    || matches!(tokens[end - 1].tok, Token::Or | Token::And | Token::AndOr))
+            {
+                end -= 1;
+            }
+            return end;
+        }
+        if matches!(t.tok, Token::Or | Token::And | Token::AndOr) {
+            if let Some(nt) = tokens.get(idx + 1) {
+                if !nt.in_paren
+                    && (nt.is_any_word(&["you", "each", "both", "neither"])
+                        || (nt.is_word("your")
+                            && tokens
+                                .get(idx + 2)
+                                .is_some_and(|n2| n2.is_any_word(&["opponent", "opponent's"]))))
+                {
+                    let mut end = idx;
+                    if end > pos + 1
+                        && !tokens[end - 1].in_paren
+                        && tokens[end - 1].tok == Token::Comma
+                    {
+                        end -= 1;
+                    }
+                    return end;
+                }
+            }
+        }
+    }
+    raw_end
+}
+
+/// Returns `true` when the leading verb/subject of `tokens` uses a 3rd-person singular verb
+/// (`"draws"`, `"discards"`, `"sends"`, `"banishes"`, `"shuffles"`, `"returns"`, `"adds"`,
+/// `"tributes"`, `"chooses"`, `"takes"`, `"gains"`, `"loses"`) or anaphoric player subject
+/// (`"they"`, `"that player"`, `"its owner"`), indicating subject ellipsis from the preceding
+/// sub-clause's `ClauseActor::Opponent` or `ClauseActor::Both` (e.g. *Hand Destruction*:
+/// `"Each player sends 2 cards from their hand to the GY, then draws 2 cards."`).
+pub fn starts_with_third_person_verb(tokens: &[SpannedToken<'_>]) -> bool {
+    let slice = crate::visualizer::skip_leading_condition_clause(tokens);
+    let mut non_paren = slice.iter().filter(|t| !t.in_paren);
+    let Some(mut first) = non_paren.next() else {
+        return false;
+    };
+    if first.is_any_word(&["randomly", "immediately", "also"]) {
+        let Some(next_tok) = non_paren.next() else {
+            return false;
+        };
+        first = next_tok;
+    }
+    first.is_any_word(&[
+        "draws",
+        "discards",
+        "sends",
+        "banishes",
+        "shuffles",
+        "returns",
+        "adds",
+        "tributes",
+        "chooses",
+        "selects",
+        "reveals",
+        "excavates",
+        "looks",
+        "gains",
+        "loses",
+        "takes",
+        "places",
+        "sets",
+        "they",
+    ]) || (first.is_any_word(&["that", "its", "their"])
+        && slice
+            .get(1)
+            .is_some_and(|n| n.is_any_word(&["player", "owner", "controller"])))
+}
+
+fn strip_leading_timing_and_condition<'a>(
+    tokens: &'a [SpannedToken<'a>],
+) -> &'a [SpannedToken<'a>] {
+    let mut slice = crate::visualizer::skip_leading_condition_clause(tokens);
+    if slice
+        .first()
+        .is_some_and(|t| !t.in_paren && t.is_any_word(&["during", "at", "once", "for"]))
+    {
+        let is_timing_or_for_each = !slice[0].is_word("for")
+            || slice
+                .get(1)
+                .is_some_and(|n| n.is_any_word(&["each", "every"]));
+        if is_timing_or_for_each {
+            if let Some(comma_idx) = slice[..slice.len().min(14)]
+                .iter()
+                .position(|t| !t.in_paren && t.tok == Token::Comma)
+            {
+                if comma_idx + 1 < slice.len() {
+                    slice =
+                        crate::visualizer::skip_leading_condition_clause(&slice[comma_idx + 1..]);
+                }
+            }
+        }
+    }
+    slice
+}
+
+fn is_actor_verb_follower(tok: &SpannedToken<'_>) -> bool {
+    matches!(tok.tok, Token::ActionVerb(_))
+        || tok.is_any_word(&[
+            "can",
+            "cannot",
+            "can't",
+            "may",
+            "must",
+            "will",
+            "also",
+            "then",
+            "immediately",
+            "draws",
+            "draw",
+            "discards",
+            "discard",
+            "sends",
+            "send",
+            "banishes",
+            "banish",
+            "shuffles",
+            "shuffle",
+            "returns",
+            "return",
+            "adds",
+            "add",
+            "tributes",
+            "tribute",
+            "chooses",
+            "choose",
+            "selects",
+            "select",
+            "reveals",
+            "reveal",
+            "excavates",
+            "excavate",
+            "looks",
+            "look",
+            "gains",
+            "gain",
+            "loses",
+            "lose",
+            "takes",
+            "take",
+            "places",
+            "place",
+            "sets",
+            "set",
+            "special",
+            "normal",
+            "inflicts",
+            "inflict",
+            "applies",
+            "apply",
+            "activates",
+            "activate",
+            "declares",
+            "declare",
+            "destroys",
+            "destroy",
+        ])
+}
+
+fn match_subject_np_before_verb(
+    slice: &[SpannedToken<'_>],
+    idx: usize,
+) -> Option<(ClauseActor, usize)> {
+    let t = slice.get(idx)?;
+    if t.in_paren {
+        return None;
+    }
+    if idx > 0 {
+        let prev = &slice[idx - 1];
+        if !prev.in_paren
+            && prev.is_any_word(&[
+                "to", "from", "of", "by", "with", "for", "against", "than", "as", "attack",
+                "attacks", "damage", "inflict", "inflicts", "except", "in", "on", "into", "onto",
+                "at",
+            ])
+        {
+            return None;
+        }
+    }
+
+    let (actor, mut cur) = if t.is_word("you") {
+        (ClauseActor::You, idx + 1)
+    } else {
+        let n1 = slice.get(idx + 1).filter(|n| !n.in_paren)?;
+        if t.is_any_word(&["each", "both", "either", "neither"])
+            && n1.is_any_word(&["player", "players"])
+        {
+            (ClauseActor::Both, idx + 2)
+        } else if (t.is_any_word(&["your", "the"]) && n1.is_word("opponent"))
+            || (t.is_any_word(&["its", "their"]) && n1.is_any_word(&["owner", "controller"]))
+            || (t.is_word("that") && n1.is_any_word(&["player", "owner", "controller"]))
+        {
+            (ClauseActor::Opponent, idx + 2)
+        } else if t.is_word("that")
+            && n1.is_any_word(&["card's", "monster's"])
+            && slice
+                .get(idx + 2)
+                .is_some_and(|n2| !n2.in_paren && n2.is_any_word(&["owner", "controller"]))
+        {
+            (ClauseActor::Opponent, idx + 3)
+        } else if t.is_word("the")
+            && n1.is_any_word(&["player", "owner", "controller"])
+            && slice
+                .get(idx + 2)
+                .is_some_and(|n2| !n2.in_paren && n2.is_any_word(&["who", "that"]))
+        {
+            (ClauseActor::Opponent, idx + 2)
+        } else {
+            return None;
+        }
+    };
+
+    while cur < slice.len() {
+        let ct = &slice[cur];
+        if ct.in_paren {
+            cur += 1;
+            continue;
+        }
+        if ct.is_word("with")
+            && slice.get(cur + 1).is_some_and(|n1| n1.is_word("a"))
+            && slice.get(cur + 2).is_some_and(|n2| n2.is_word("hand"))
+        {
+            cur += 3;
+            continue;
+        }
+        if ct.is_any_word(&["who", "that"]) {
+            let mut rel = cur + 1;
+            if rel < slice.len()
+                && slice[rel].is_any_word(&[
+                    "was", "were", "is", "are", "has", "have", "had", "did", "does", "can",
+                    "could", "would", "special", "normal", "flip",
+                ])
+            {
+                rel += 1;
+            }
+            if rel < slice.len() {
+                rel += 1;
+            }
+            let limit = slice.len().min(rel + 6);
+            for (k_off, tk) in slice[rel..limit].iter().enumerate() {
+                if tk.in_paren {
+                    continue;
+                }
+                if matches!(tk.tok, Token::Comma | Token::Semicolon | Token::Colon) {
+                    break;
+                }
+                if is_actor_verb_follower(tk) {
+                    return Some((actor, rel + k_off));
+                }
+            }
+            return None;
+        }
+        if ct.is_any_word(&[
+            "randomly",
+            "immediately",
+            "also",
+            "then",
+            "first",
+            "currently",
+        ]) {
+            cur += 1;
+            continue;
+        }
+        break;
+    }
+
+    if slice.get(cur).is_some_and(is_actor_verb_follower) {
+        Some((actor, cur))
+    } else {
+        None
+    }
+}
+
+/// Resolves the grammatical subject (`ClauseActor`) and whether the clause uses causative
+/// `"make your opponent <verb>"`.
+pub fn resolve_clause_actor(
+    tokens: &[SpannedToken<'_>],
+    full_tokens: &[SpannedToken<'_>],
+) -> (ClauseActor, bool) {
+    let slice = strip_leading_timing_and_condition(tokens);
+
+    // 1. Check causative `"make your opponent"` / `"make each player"` / `"make both players"`
+    for idx in 0..slice.len().saturating_sub(2) {
+        let t = &slice[idx];
+        if t.in_paren || !t.is_any_word(&["make", "makes"]) {
+            continue;
+        }
+        let n1 = &slice[idx + 1];
+        let n2 = &slice[idx + 2];
+        if n1.is_word("your") && n2.is_word("opponent") {
+            return (ClauseActor::Opponent, true);
+        }
+        if (n1.is_word("each") && n2.is_word("player"))
+            || (n1.is_word("both") && n2.is_word("players"))
+        {
+            return (ClauseActor::Both, false);
+        }
+    }
+
+    // 2. Scan subject window before the main verb in `slice`
+    let scan_limit = slice.len().min(12);
+    for idx in 0..scan_limit {
+        let t = &slice[idx];
+        if t.in_paren {
+            continue;
+        }
+        if let Some((actor, _)) = match_subject_np_before_verb(slice, idx) {
+            return (actor, false);
+        }
+        if matches!(t.tok, Token::ActionVerb(_)) {
+            break;
+        }
+    }
+
+    // 3. If `tokens` is a sub-slice starting at an `ActionVerb` inside `full_tokens` (e.g. second verb
+    //    in `"..., or your opponent can Special Summon..."`), check the tokens immediately preceding `tokens[0]`,
+    //    stopping at any coordinating conjunction (`and`/`or`/`then`) or clause delimiter.
+    if let Some(first_tok) = tokens.first() {
+        if let Some(full_pos) = full_tokens
+            .iter()
+            .position(|ft| ft.span.start == first_tok.span.start)
+        {
+            if full_pos >= 2 {
+                let min_start = full_pos.saturating_sub(6);
+                let mut pre_start = full_pos;
+                while pre_start > min_start {
+                    let prev = &full_tokens[pre_start - 1];
+                    if !prev.in_paren
+                        && (matches!(
+                            prev.tok,
+                            Token::And
+                                | Token::Or
+                                | Token::AndOr
+                                | Token::Comma
+                                | Token::Semicolon
+                                | Token::Colon
+                        ) || prev.is_any_word(&["and", "or", "then", "also", "otherwise"]))
+                    {
+                        break;
+                    }
+                    pre_start -= 1;
+                }
+                for idx in pre_start..full_pos {
+                    if let Some((actor, _)) = match_subject_np_before_verb(full_tokens, idx) {
+                        if actor != ClauseActor::You {
+                            return (actor, false);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    (ClauseActor::You, false)
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+struct PhraseControllerSignals {
+    player: bool,
+    opp: bool,
+    either: bool,
+    self_card: bool,
+    generic_field: bool,
+    inherits_owner: bool,
+}
+
+impl PhraseControllerSignals {
+    #[inline]
+    const fn resolve(self, allow_generic_field: bool) -> TargetController {
+        if self.either || (self.player && self.opp) {
+            TargetController::Either
+        } else if self.opp {
+            TargetController::OpponentControl
+        } else if self.player {
+            TargetController::SelfControl
+        } else if self.self_card {
+            TargetController::SelfCard
+        } else if allow_generic_field && self.generic_field {
+            TargetController::AllOnField
+        } else {
+            TargetController::Any
+        }
+    }
+}
+
+fn is_opponent_non_card_noun(tokens: &[SpannedToken<'_>], opp_idx: usize) -> bool {
+    let Some(next) = tokens.get(opp_idx + 1) else {
+        return false;
+    };
+    if next.is_word("attack")
+        && tokens
+            .get(opp_idx + 2)
+            .is_some_and(|n2| n2.is_any_word(&["position", "positions"]))
+    {
+        return false;
+    }
+    if next.is_any_word(&[
+        "turn",
+        "lp",
+        "life",
+        "effect",
+        "effects",
+        "activation",
+        "activations",
+        "attack",
+        "attacks",
+        "direct",
+    ]) {
+        return true;
+    }
+    if next.is_any_word(&["card", "monster", "spell", "trap", "spell/trap"])
+        && tokens
+            .get(opp_idx + 2)
+            .is_some_and(|n2| n2.is_any_word(&["effect", "effects", "activation"]))
+    {
+        return true;
+    }
+    false
+}
+
+fn clause_mentions_opponent_card_or_zone(full_tokens: &[SpannedToken<'_>]) -> bool {
+    for (idx, t) in full_tokens.iter().enumerate() {
+        if t.in_paren {
+            continue;
+        }
+        if t.is_word("opponent") {
+            let prev_is_non_zone = idx > 0
+                && full_tokens[idx - 1].is_any_word(&["damage", "inflict", "attack", "attacks"]);
+            if !prev_is_non_zone {
+                return true;
+            }
+        } else if t.is_word("opponent's") && !is_opponent_non_card_noun(full_tokens, idx) {
+            return true;
+        }
+    }
+    false
+}
+
+pub(crate) fn is_destination_to_transition(tokens: &[SpannedToken<'_>], idx: usize) -> bool {
+    let tok = &tokens[idx];
+    if tok.is_any_word(&["into", "onto"]) {
+        return true;
+    }
+    if !tok.is_word("to") {
+        return false;
+    }
+    if idx > 0 {
+        let prev = &tokens[idx - 1];
+        if prev.tok == Token::UpToKw
+            || prev.is_any_word(&[
+                "up",
+                "equal",
+                "equals",
+                "according",
+                "prior",
+                "due",
+                "next",
+                "adjacent",
+                "points",
+                "pointed",
+                "attached",
+                "equipped",
+                "relocated",
+                "addition",
+                "response",
+                "able",
+                "unable",
+                "compared",
+                "immune",
+                "unaffected",
+            ])
+        {
+            return false;
+        }
+    }
+    let Some(next) = tokens.get(idx + 1) else {
+        return false;
+    };
+    if matches!(next.tok, Token::ActionVerb(_))
+        || next.is_any_word(&[
+            "activate",
+            "summon",
+            "destroy",
+            "banish",
+            "send",
+            "add",
+            "draw",
+            "shuffle",
+            "return",
+            "target",
+            "negate",
+            "equip",
+            "attach",
+            "detach",
+            "tribute",
+            "discard",
+            "pay",
+            "make",
+            "change",
+            "increase",
+            "decrease",
+            "reduce",
+            "double",
+            "halve",
+            "gain",
+            "lose",
+            "inflict",
+            "take",
+            "prevent",
+            "attack",
+            "declare",
+            "reveal",
+            "excavate",
+            "look",
+            "place",
+            "set",
+            "put",
+            "move",
+            "switch",
+            "shift",
+            "give",
+            "choose",
+            "select",
+            "apply",
+            "copy",
+            "treat",
+            "become",
+            "be",
+            "have",
+            "use",
+            "control",
+            "see",
+            "win",
+            "skip",
+            "end",
+            "continue",
+            "conduct",
+            "perform",
+            "proceed",
+            "face-up",
+            "face-down",
+            "defense",
+            "battle",
+            "0",
+        ])
+    {
+        return false;
+    }
+    if let Token::Number(n) = next.tok {
+        if n == 0 {
+            return false;
+        }
+        // Exclude `"to <N>"` when preceded within 3 tokens by Level/Rank/Scale/ATK/DEF
+        let pre_start = idx.saturating_sub(3);
+        if tokens[pre_start..idx].iter().any(|pt| {
+            matches!(pt.tok, Token::LevelRankLinkKw(_) | Token::StatKw(_))
+                || pt.is_any_word(&[
+                    "level", "levels", "rank", "ranks", "scale", "scales", "atk", "def",
+                ])
+        }) {
+            return false;
+        }
+    }
+    true
+}
+
+fn bound_trailing_subordinate_clauses<'a>(
+    tokens: &'a [SpannedToken<'a>],
+) -> &'a [SpannedToken<'a>] {
+    let has_later_from_or_to = |after_idx: usize| -> bool {
+        tokens[after_idx..]
+            .iter()
+            .any(|ft| !ft.in_paren && ft.is_any_word(&["from", "to", "into", "onto"]))
+    };
+    for (idx, t) in tokens.iter().enumerate() {
+        if t.in_paren || idx == 0 {
+            continue;
+        }
+        if (t.is_word("for") && tokens.get(idx + 1).is_some_and(|n| n.is_word("each")))
+            || (t.is_word("equal") && tokens.get(idx + 1).is_some_and(|n| n.is_word("to")))
+            || t.is_word("equals")
+            || (t.tok == Token::UpToKw
+                && tokens.get(idx + 1).is_some_and(|n| n.is_word("the"))
+                && tokens.get(idx + 2).is_some_and(|n| n.is_word("number")))
+            || t.is_any_word(&["until", "unless"])
+            || (t.is_word("so")
+                && tokens
+                    .get(idx + 1)
+                    .is_some_and(|n| n.is_any_word(&["they", "that", "you", "each", "both"])))
+            || (t.is_any_word(&["if", "when", "while"])
+                && !tokens[idx - 1].is_any_word(&["even", "and"]))
+            || (t.is_word("but")
+                && tokens.get(idx + 1).is_some_and(|n1| n1.is_word("not"))
+                && tokens.get(idx + 2).is_some_and(|n2| n2.is_word("more")))
+            || (t.is_word("than") && !has_later_from_or_to(idx + 1))
+            || (t.is_word("with")
+                && !has_later_from_or_to(idx + 1)
+                && tokens.get(idx + 1).is_some_and(|n1| {
+                    (n1.is_word("the") && tokens.get(idx + 2).is_some_and(|n2| n2.is_word("same")))
+                        || n1.is_any_word(&[
+                            "equal",
+                            "lower",
+                            "higher",
+                            "less",
+                            "greater",
+                            "different",
+                        ])
+                        || (n1.is_any_word(&["a", "an"])
+                            && tokens.get(idx + 2).is_some_and(|n2| {
+                                n2.is_any_word(&[
+                                    "equal",
+                                    "lower",
+                                    "higher",
+                                    "less",
+                                    "greater",
+                                    "different",
+                                ])
+                            }))
+                }))
+        {
+            return &tokens[..idx];
+        }
+    }
+    tokens
+}
+
+/// Resolves phrase-scoped source controller, destination controller, grammatical actor,
+/// owner-inheritance flag, and anaphoric object flag for a clause or verb slice.
+pub fn resolve_clause_location_semantics(
+    tokens: &[SpannedToken<'_>],
+    full_tokens: &[SpannedToken<'_>],
+    allow_source_default_field: bool,
+) -> ClauseLocationSemantics {
+    let (actor, has_causative_make_opponent) = resolve_clause_actor(tokens, full_tokens);
+    let clause_mentions_opponent = clause_mentions_opponent_card_or_zone(full_tokens);
+
+    let stripped = strip_leading_timing_and_condition(tokens);
+    let scan_tokens = bound_trailing_subordinate_clauses(stripped);
+
+    let mut src_signals = PhraseControllerSignals::default();
+    let mut dst_signals = PhraseControllerSignals::default();
+    let mut in_dest_prep = false;
+
+    // 1. Scan `(from ...)` parentheticals in `tokens` (e.g. `(from your hand)`, `(from your Extra Deck)`)
+    let mut in_paren_from = false;
+    for (idx, t) in tokens.iter().enumerate() {
+        if t.in_paren {
+            if t.is_word("from") {
+                in_paren_from = true;
+            } else if in_paren_from {
+                if t.is_word("either") {
+                    src_signals.either = true;
+                } else if t.is_any_word(&["opponent", "opponent's"]) {
+                    src_signals.opp = true;
+                } else if t.is_word("your")
+                    && !tokens
+                        .get(idx + 1)
+                        .is_some_and(|n| n.is_any_word(&["opponent", "opponent's"]))
+                {
+                    src_signals.player = true;
+                }
+            }
+        } else {
+            in_paren_from = false;
+        }
+    }
+
+    // Check if `scan_tokens` has any explicit `"to"` / `"into"` / `"onto"` / `"on top/bottom of"`
+    let has_later_to_prep = |from_idx: usize| -> bool {
+        (from_idx..scan_tokens.len()).any(|k| {
+            !scan_tokens[k].in_paren
+                && (is_destination_to_transition(scan_tokens, k)
+                    || (scan_tokens[k].is_word("on")
+                        && scan_tokens
+                            .get(k + 1)
+                            .is_some_and(|n| n.is_any_word(&["top", "bottom"]))
+                        && scan_tokens.get(k + 2).is_some_and(|n| n.is_word("of"))))
+        })
+    };
+
+    // 2. Scan top-level tokens in `scan_tokens`
+    let mut is_anaphoric_object = false;
+    for (idx, t) in scan_tokens.iter().enumerate() {
+        if t.in_paren {
+            continue;
+        }
+
+        // Preposition state transitions
+        if is_destination_to_transition(scan_tokens, idx)
+            || (t.is_word("on")
+                && scan_tokens
+                    .get(idx + 1)
+                    .is_some_and(|n| n.is_any_word(&["top", "bottom"]))
+                && scan_tokens.get(idx + 2).is_some_and(|n| n.is_word("of")))
+        {
+            in_dest_prep = true;
+        } else if t.is_any_word(&["from", "at"]) {
+            in_dest_prep = false;
+        } else if t.is_any_word(&["in", "on"]) {
+            let is_position_phrase = scan_tokens.get(idx + 1).is_some_and(|n| {
+                n.is_any_word(&["face-up", "face-down", "attack", "defense", "battle"])
+            });
+            if !is_position_phrase {
+                let preceded_by_place_verb = scan_tokens[..idx].iter().any(|pt| {
+                    !pt.in_paren
+                        && (matches!(
+                            pt.tok,
+                            Token::ActionVerb(ActionVerbToken::Place | ActionVerbToken::Set)
+                        ) || pt.is_any_word(&[
+                            "place",
+                            "places",
+                            "placed",
+                            "put",
+                            "puts",
+                            "set",
+                            "sets",
+                            "activate",
+                            "activates",
+                        ]))
+                });
+                let followed_by_field_or_st_zone = scan_tokens
+                    [idx + 1..scan_tokens.len().min(idx + 6)]
+                    .iter()
+                    .any(|nt| {
+                        matches!(
+                            nt.tok,
+                            Token::Zone(
+                                DuelZone::Field | DuelZone::SpellTrapZone | DuelZone::MonsterZone
+                            )
+                        ) || nt.is_any_word(&["pendulum", "zone", "zones", "field"])
+                    });
+                if preceded_by_place_verb
+                    && followed_by_field_or_st_zone
+                    && !has_later_to_prep(idx + 1)
+                {
+                    in_dest_prep = true;
+                }
+            }
+        }
+
+        // Detect anaphoric object references
+        if !in_dest_prep
+            && (t.is_any_word(&["it", "them", "both", "revealed", "excavated"])
+                || (t.tok == Token::That
+                    && scan_tokens.get(idx + 1).is_some_and(|n| {
+                        n.is_any_word(&[
+                            "target",
+                            "targeted",
+                            "monster",
+                            "card",
+                            "chosen",
+                            "destroyed",
+                        ])
+                    }))
+                || (t.is_word("those")
+                    && scan_tokens.get(idx + 1).is_some_and(|n| {
+                        n.is_any_word(&["targets", "targeted", "monsters", "cards"])
+                    }))
+                || (t.is_word("the")
+                    && scan_tokens.get(idx + 1).is_some_and(|n| {
+                        n.is_any_word(&["targeted", "chosen", "rest", "remaining", "other"])
+                    }))
+                || (t.is_word("by")
+                    && scan_tokens.get(idx + 1).is_some_and(|n| n.is_word("this"))
+                    && scan_tokens
+                        .get(idx + 2)
+                        .is_some_and(|n| n.is_word("effect")))
+                || (matches!(t.tok, Token::Number(1))
+                    && scan_tokens.get(idx + 1).is_some_and(|n| n.is_word("of"))
+                    && scan_tokens
+                        .get(idx + 2)
+                        .is_some_and(|n| n.is_any_word(&["them", "those"]))))
+        {
+            is_anaphoric_object = true;
+        }
+
+        let sig = if in_dest_prep {
+            &mut dst_signals
+        } else {
+            &mut src_signals
+        };
+
+        // `Either` / `Both` signals
+        if (t.is_word("either")
+            && !(idx > 0 && scan_tokens[idx - 1].is_word("during"))
+            && scan_tokens.get(idx + 1).is_some_and(|n| {
+                matches!(n.tok, Token::Zone(_))
+                    || n.is_any_word(&[
+                        "field",
+                        "side",
+                        "gy",
+                        "graveyard",
+                        "hand",
+                        "deck",
+                        "extra",
+                        "player's",
+                        "banished",
+                        "monster",
+                        "spell",
+                    ])
+            }))
+            || (t.is_word("both")
+                && scan_tokens.get(idx + 1).is_some_and(|n| {
+                    n.is_any_word(&[
+                        "players'",
+                        "fields",
+                        "gys",
+                        "graveyards",
+                        "hands",
+                        "decks",
+                        "sides",
+                    ])
+                }))
+            || (t.is_word("each")
+                && !(idx > 0 && scan_tokens[idx - 1].is_word("for"))
+                && scan_tokens.get(idx + 1).is_some_and(|n| {
+                    n.is_any_word(&["player's", "gy", "graveyard", "field", "side"])
+                }))
+            || (t.is_word("the")
+                && scan_tokens
+                    .get(idx + 1)
+                    .is_some_and(|n| n.is_any_word(&["gys", "graveyards", "fields"])))
+        {
+            sig.either = true;
+        }
+
+        // `Opponent` signals
+        if (t.is_word("opponent")
+            && (scan_tokens
+                .get(idx + 1)
+                .is_some_and(|n| n.is_word("controls"))
+                || (scan_tokens
+                    .get(idx + 1)
+                    .is_some_and(|n| n.is_word("currently"))
+                    && scan_tokens
+                        .get(idx + 2)
+                        .is_some_and(|n| n.is_word("controls")))))
+            || (t.is_word("opponent's") && !is_opponent_non_card_noun(scan_tokens, idx))
+            || (t.is_word("attacking")
+                && scan_tokens
+                    .get(idx + 1)
+                    .is_some_and(|n| n.is_any_word(&["monster", "monsters"]))
+                && !(idx > 0 && scan_tokens[idx - 1].is_word("your")))
+        {
+            sig.opp = true;
+        } else if t.is_word("they")
+            && scan_tokens
+                .get(idx + 1)
+                .is_some_and(|n| n.is_any_word(&["control", "controlled"]))
+        {
+            if actor == ClauseActor::Both {
+                sig.either = true;
+            } else if actor == ClauseActor::Opponent || clause_mentions_opponent {
+                sig.opp = true;
+            }
+        } else if t.is_word("their")
+            && (1..=3).any(|offset| {
+                let Some(cand) = scan_tokens.get(idx + offset) else {
+                    return false;
+                };
+                if cand.in_paren {
+                    return false;
+                }
+                let intervening_ok = (1..offset).all(|k| {
+                    let m = &scan_tokens[idx + k];
+                    !m.in_paren
+                        && !matches!(
+                            m.tok,
+                            Token::Comma
+                                | Token::Semicolon
+                                | Token::Colon
+                                | Token::ActionVerb(_)
+                                | Token::And
+                                | Token::Or
+                                | Token::AndOr
+                        )
+                        && !m.is_any_word(&[
+                            "effect",
+                            "effects",
+                            "activation",
+                            "turn",
+                            "turns",
+                            "phase",
+                            "lp",
+                            "life",
+                            "atk",
+                            "def",
+                            "level",
+                            "rank",
+                            "damage",
+                            "battle",
+                            "to",
+                            "from",
+                            "in",
+                            "on",
+                            "of",
+                            "by",
+                            "with",
+                            "is",
+                            "are",
+                            "was",
+                            "were",
+                        ])
+                });
+                intervening_ok
+                    && (matches!(cand.tok, Token::Zone(_) | Token::HeadCategory(_))
+                        || cand.is_any_word(&[
+                            "hand",
+                            "deck",
+                            "extra",
+                            "gy",
+                            "graveyard",
+                            "field",
+                            "monster",
+                            "monsters",
+                            "card",
+                            "cards",
+                            "spell",
+                            "trap",
+                            "banished",
+                            "side",
+                            "possession",
+                        ]))
+            })
+        {
+            if actor == ClauseActor::Both {
+                sig.either = true;
+            } else if actor == ClauseActor::Opponent
+                || (clause_mentions_opponent && !sig.player && !in_dest_prep)
+                || (clause_mentions_opponent && in_dest_prep)
+            {
+                sig.opp = true;
+            }
+        }
+
+        // `Player` signals
+        if t.is_word("you")
+            && (scan_tokens
+                .get(idx + 1)
+                .is_some_and(|n| n.is_any_word(&["control", "controlled", "drew"]))
+                || (scan_tokens
+                    .get(idx + 1)
+                    .is_some_and(|n| n.is_word("currently"))
+                    && scan_tokens
+                        .get(idx + 2)
+                        .is_some_and(|n| n.is_word("control"))))
+        {
+            sig.player = true;
+        } else if t.is_word("your") {
+            let next_opt = scan_tokens.get(idx + 1);
+            let is_opp = next_opt.is_some_and(|n| n.is_any_word(&["opponent", "opponent's"]));
+            let is_non_zone = next_opt.is_some_and(|n| {
+                n.is_any_word(&[
+                    "turn",
+                    "lp",
+                    "life",
+                    "effect",
+                    "effects",
+                    "activation",
+                    "phase",
+                    "normal",
+                ])
+            }) || scan_tokens
+                .get(idx + 2)
+                .is_some_and(|n2| n2.is_any_word(&["phase", "phases"]));
+            if !is_opp && !is_non_zone {
+                sig.player = true;
+            }
+        } else if t.is_word("this")
+            && scan_tokens.get(idx + 1).is_some_and(|n| {
+                n.is_any_word(&[
+                    "card", "monster", "spell", "trap", "card's", "synchro", "xyz", "fusion",
+                    "link", "ritual", "pendulum", "tuner",
+                ])
+            })
+        {
+            let preceded_by_modifier = idx > 0
+                && scan_tokens[idx - 1].is_any_word(&["except", "other", "than", "in", "by"]);
+            let followed_by_points_to = scan_tokens
+                .get(idx + 2)
+                .is_some_and(|n2| n2.is_any_word(&["points", "pointed"]));
+            if !preceded_by_modifier && !followed_by_points_to {
+                if in_dest_prep {
+                    sig.player = true;
+                } else {
+                    sig.self_card = true;
+                    if scan_tokens
+                        .get(idx + 2)
+                        .is_some_and(|n2| n2.tok == Token::And)
+                        || (idx > 0 && scan_tokens[idx - 1].is_word("both"))
+                    {
+                        sig.player = true;
+                    }
+                }
+            }
+        }
+
+        // Unqualified `"on the field"` / `"from the field"` in source phrase
+        if !in_dest_prep
+            && t.is_any_word(&["on", "from"])
+            && scan_tokens.get(idx + 1).is_some_and(|n| n.is_word("the"))
+            && scan_tokens.get(idx + 2).is_some_and(|n| n.is_word("field"))
+        {
+            let is_self_on_field = idx >= 2
+                && (scan_tokens[idx - 1].is_word("card's")
+                    || (scan_tokens[idx - 1].is_word("is")
+                        && scan_tokens[idx - 2].is_any_word(&["card", "monster"])));
+            if !is_self_on_field {
+                sig.generic_field = true;
+            }
+        }
+
+        // Destination owner-inheriting definite articles (`"to the hand/Deck/Extra Deck/GY"`, `"to its owner's ..."`)
+        if in_dest_prep
+            && (t.is_any_word(&["owner's", "owners'"])
+                || (t.is_word("the")
+                    && scan_tokens.get(idx + 1).is_some_and(|n| {
+                        matches!(
+                            n.tok,
+                            Token::Zone(
+                                DuelZone::Hand
+                                    | DuelZone::Deck
+                                    | DuelZone::ExtraDeck
+                                    | DuelZone::GY
+                            )
+                        ) || n.is_any_word(&["hand", "deck", "extra", "gy", "graveyard"])
+                    })))
+        {
+            sig.inherits_owner = true;
+        }
+    }
+
+    ClauseLocationSemantics {
+        actor,
+        has_causative_make_opponent,
+        explicit_from_controller: src_signals.resolve(allow_source_default_field),
+        explicit_to_controller: dst_signals.resolve(false),
+        dest_inherits_source_owner: dst_signals.inherits_owner,
+        is_anaphoric_object,
+    }
+}
+
+/// Resolves initial `(from_controller, to_controller, affected_controller)` for a `VisualStep`
+/// during Pass 3B step construction (`into_visual_step`).
+#[allow(clippy::too_many_arguments)]
+pub fn resolve_step_controllers(
+    tokens: &[SpannedToken<'_>],
+    full_tokens: &[SpannedToken<'_>],
+    timing: StepTiming,
+    action: ActionKind,
+    move_reason: Option<MoveReason>,
+    from_zones: &[DuelZone],
+    targets_self: bool,
+    is_extra_summon: bool,
+) -> (TargetController, TargetController, TargetController) {
+    let bounded_tokens = if move_reason == Some(MoveReason::SpecialSummon) || is_extra_summon {
+        let mat_boundary = tokens
+            .iter()
+            .enumerate()
+            .position(|(idx, t)| {
+                !t.in_paren
+                    && (t.tok == Token::Using
+                        || t.is_word("including")
+                        || (t.is_word("by")
+                            && tokens.get(idx + 1).is_some_and(|n| {
+                                n.is_any_word(&[
+                                    "banishing",
+                                    "shuffling",
+                                    "returning",
+                                    "sending",
+                                    "tributing",
+                                ])
+                            })))
+            })
+            .unwrap_or(tokens.len());
+        &tokens[..mat_boundary]
+    } else {
+        tokens
+    };
+
+    let allow_default_field = matches!(timing, StepTiming::Target)
+        || matches!(
+            move_reason,
+            Some(
+                MoveReason::Destroy
+                    | MoveReason::Banish
+                    | MoveReason::Return
+                    | MoveReason::Send
+                    | MoveReason::Tribute
+                    | MoveReason::Attach
+                    | MoveReason::Equip
+            )
+        )
+        || matches!(
+            action,
+            ActionKind::Negate
+                | ActionKind::ChangePosition
+                | ActionKind::ChangeStat
+                | ActionKind::ChangeLevelRankScale
+        );
+
+    let sem = resolve_clause_location_semantics(bounded_tokens, full_tokens, allow_default_field);
+
+    let from_controller = if targets_self {
+        if sem.explicit_from_controller == TargetController::OpponentControl {
+            TargetController::OpponentControl
+        } else {
+            TargetController::SelfControl
+        }
+    } else if sem.explicit_from_controller.is_specified() {
+        if sem.explicit_from_controller == TargetController::SelfCard {
+            TargetController::SelfControl
+        } else {
+            sem.explicit_from_controller
+        }
+    } else if timing == StepTiming::Cost {
+        TargetController::SelfControl
+    } else if timing == StepTiming::Target {
+        if from_zones.iter().all(|z| {
+            matches!(
+                z,
+                DuelZone::Field | DuelZone::MonsterZone | DuelZone::SpellTrapZone
+            )
+        }) {
+            TargetController::AllOnField
+        } else {
+            TargetController::Any
+        }
+    } else if matches!(
+        move_reason,
+        Some(
+            MoveReason::Draw
+                | MoveReason::Discard
+                | MoveReason::Excavate
+                | MoveReason::NormalSummon
+        )
+    ) {
+        sem.actor.default_controller()
+    } else if move_reason == Some(MoveReason::Detach) {
+        TargetController::SelfControl
+    } else {
+        TargetController::Any
+    };
+
+    let to_controller = if sem.explicit_to_controller.is_specified() {
+        if sem.explicit_to_controller == TargetController::SelfCard {
+            TargetController::SelfControl
+        } else {
+            sem.explicit_to_controller
+        }
+    } else {
+        TargetController::Any
+    };
+
+    let affected_controller = match timing {
+        StepTiming::Cost => {
+            if from_controller == TargetController::OpponentControl {
+                TargetController::OpponentControl
+            } else {
+                TargetController::Any
+            }
+        }
+        StepTiming::Target => from_controller,
+        StepTiming::Condition | StepTiming::Resolution => {
+            if action == ActionKind::RecoverLP {
+                match sem.actor {
+                    ClauseActor::Both => TargetController::AllOnField,
+                    ClauseActor::Opponent => TargetController::OpponentControl,
+                    ClauseActor::You => TargetController::Any,
+                }
+            } else if move_reason == Some(MoveReason::AddToHand)
+                && (to_controller == TargetController::OpponentControl
+                    || (sem.actor == ClauseActor::Opponent
+                        && to_controller != TargetController::SelfControl))
+            {
+                TargetController::OpponentControl
+            } else {
+                TargetController::Any
+            }
+        }
+    };
+
+    (from_controller, to_controller, affected_controller)
+}
+
+/// Finalizes `from_controller`, `to_controller`, and `affected_controller` on `step`
+/// after cross-clause target and pool anaphora inheritance has completed.
+pub fn finalize_step_controllers(
+    step: &mut VisualStep,
+    actor: ClauseActor,
+    explicit_to_controller: TargetController,
+    dest_inherits_source_owner: bool,
+) {
+    // 1. Finalize `step.from_controller`
+    if !step.from_controller.is_specified() {
+        if step.targets_self {
+            step.from_controller = TargetController::SelfControl;
+        } else if step.timing == StepTiming::Cost {
+            step.from_controller = if step.affected_controller == TargetController::OpponentControl
+            {
+                TargetController::OpponentControl
+            } else {
+                TargetController::SelfControl
+            };
+        } else if step.action == ActionKind::ChangeControl {
+            step.from_controller = match step.sub_detail {
+                SubActionDetail::GiveControl => TargetController::SelfControl,
+                SubActionDetail::SwitchControl => TargetController::Either,
+                _ => TargetController::OpponentControl,
+            };
+        } else if step.affected_controller.is_specified()
+            && !matches!(step.action, ActionKind::DamageLP | ActionKind::RecoverLP)
+            && !matches!(
+                step.move_reason,
+                Some(MoveReason::Draw | MoveReason::AddToHand | MoveReason::SpecialSummon)
+            )
+        {
+            step.from_controller = if step.affected_controller == TargetController::SelfCard {
+                TargetController::SelfControl
+            } else {
+                step.affected_controller
+            };
+        } else if step.is_board_wipe {
+            step.from_controller = TargetController::AllOnField;
+        } else if matches!(
+            step.move_reason,
+            Some(
+                MoveReason::SpecialSummon
+                    | MoveReason::NormalSummon
+                    | MoveReason::Draw
+                    | MoveReason::Discard
+                    | MoveReason::Excavate
+                    | MoveReason::AddToHand
+            )
+        ) {
+            step.from_controller = actor.default_controller();
+        } else if step.move_reason == Some(MoveReason::Detach) {
+            step.from_controller = TargetController::SelfControl;
+        } else if !step.from_zones.is_empty()
+            && step
+                .from_zones
+                .iter()
+                .all(|z| matches!(z, DuelZone::Hand | DuelZone::Deck | DuelZone::ExtraDeck))
+        {
+            step.from_controller = actor.default_controller();
+        } else {
+            step.from_controller = TargetController::SelfControl;
+        }
+    } else if step.from_controller == TargetController::SelfCard {
+        step.from_controller = TargetController::SelfControl;
+    } else if actor != ClauseActor::You
+        && step.from_controller == TargetController::SelfControl
+        && matches!(
+            step.move_reason,
+            Some(MoveReason::Draw | MoveReason::Discard | MoveReason::Excavate)
+        )
+    {
+        step.from_controller = actor.default_controller();
+    }
+
+    // 2. Finalize `step.to_controller`
+    if step.action == ActionKind::ChangeControl {
+        step.to_controller = match step.sub_detail {
+            SubActionDetail::GiveControl => TargetController::OpponentControl,
+            SubActionDetail::SwitchControl => TargetController::Either,
+            _ => TargetController::SelfControl,
+        };
+    } else if step.to_zone.is_none() {
+        step.to_controller = TargetController::Any;
+    } else if explicit_to_controller.is_specified() {
+        step.to_controller = if explicit_to_controller == TargetController::SelfCard {
+            TargetController::SelfControl
+        } else {
+            explicit_to_controller
+        };
+    } else if !step.to_controller.is_specified() {
+        step.to_controller = match step.move_reason {
+            Some(MoveReason::SpecialSummon | MoveReason::NormalSummon) => {
+                actor.default_controller()
+            }
+            Some(MoveReason::Set) => {
+                if step.from_controller.is_player() {
+                    TargetController::SelfControl
+                } else if step.from_zones.iter().all(|z| {
+                    matches!(
+                        z,
+                        DuelZone::Field | DuelZone::MonsterZone | DuelZone::SpellTrapZone
+                    )
+                }) {
+                    step.from_controller
+                } else {
+                    actor.default_controller()
+                }
+            }
+            Some(MoveReason::Attach | MoveReason::Equip) => TargetController::SelfControl,
+            _ if step.to_zone == Some(DuelZone::XyzMaterial) => TargetController::SelfControl,
+            Some(MoveReason::Draw | MoveReason::AddToHand) => {
+                if step.affected_controller == TargetController::OpponentControl {
+                    TargetController::OpponentControl
+                } else if step.affected_controller.is_either_or_both() {
+                    TargetController::Either
+                } else {
+                    actor.default_controller()
+                }
+            }
+            Some(
+                MoveReason::Destroy
+                | MoveReason::Banish
+                | MoveReason::Return
+                | MoveReason::Tribute
+                | MoveReason::Discard
+                | MoveReason::Detach,
+            ) => step.from_controller,
+            Some(MoveReason::Send) => {
+                if matches!(
+                    step.to_zone,
+                    Some(DuelZone::GY | DuelZone::Deck | DuelZone::ExtraDeck)
+                ) || dest_inherits_source_owner
+                    || step.is_removal
+                {
+                    step.from_controller
+                } else {
+                    actor.default_controller()
+                }
+            }
+            _ => step.from_controller,
+        };
+    } else if step.to_controller == TargetController::SelfCard {
+        step.to_controller = TargetController::SelfControl;
+    }
+
+    // 3. Synchronize `step.affected_controller` when unspecified
+    if step.action == ActionKind::RecoverLP && !step.affected_controller.is_specified() {
+        step.affected_controller = match actor {
+            ClauseActor::Both => TargetController::AllOnField,
+            ClauseActor::Opponent => TargetController::OpponentControl,
+            ClauseActor::You => TargetController::SelfControl,
+        };
+    } else if step.affected_controller == TargetController::Any
+        && !matches!(step.action, ActionKind::DamageLP | ActionKind::RecoverLP)
+        && !matches!(
+            step.move_reason,
+            Some(MoveReason::Draw | MoveReason::AddToHand)
+        )
+    {
+        if step.from_controller == TargetController::OpponentControl
+            && (step.to_zone.is_none()
+                || step.to_controller == TargetController::OpponentControl
+                || step.move_reason == Some(MoveReason::Attach))
+        {
+            step.affected_controller = TargetController::OpponentControl;
+        } else if step.from_controller.is_either_or_both()
+            && (step.to_zone.is_none() || step.to_controller.is_either_or_both())
+        {
+            step.affected_controller = step.from_controller;
+        }
+    }
 }

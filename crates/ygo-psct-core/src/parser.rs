@@ -4,9 +4,10 @@ use crate::lexer::{
     SpannedToken, Token,
 };
 use crate::types::{
-    AffectedItemClass, AnnotatedSpan, ClausePolarity, ConditionClause, ConjunctionKind,
-    ConjunctionToken, CostOrTargetClause, EntitySpan, NegateScope, OptScope, ParsedSentence,
-    ResolutionClause, ResolutionSubClause, Span, TargetController, TriggerKind,
+    AffectedItemClass, AnnotatedSpan, ClauseActor, ClauseLocationSemantics, ClausePolarity,
+    ConditionClause, ConjunctionKind, ConjunctionToken, CostOrTargetClause, EntitySpan,
+    NegateScope, OptScope, ParsedSentence, ResolutionClause, ResolutionSubClause, Span,
+    TargetController, TriggerKind,
 };
 use crate::visualizer::DuelZone;
 
@@ -674,25 +675,11 @@ fn build_cost_or_target_clause(
         target_zones = crate::visualizer::infer_source_zones(bounded_target, &[DuelZone::Field]);
     }
 
-    let target_controller = if target_view.has_any_word(&["opponent", "opponent's"]) {
-        TargetController::OpponentControl
-    } else if target_view.has_any_seq(&[&["on", "the", "field"], &["either", "gy"]]) {
-        TargetController::AllOnField
-    } else if target_view.has_any_seq(&[
-        &["you", "control"],
-        &["cards", "you", "control"],
-        &["in", "your", "gy"],
-        &["from", "your", "gy"],
-        &["in", "your", "graveyard"],
-        &["from", "your", "graveyard"],
-        &["in", "your", "pendulum", "zone"],
-        &["in", "your", "pendulum", "zones"],
-        &["in", "your", "spell"],
-        &["your", "banished"],
-    ]) {
-        TargetController::SelfControl
-    } else {
-        TargetController::Any
+    let target_sem =
+        crate::query::resolve_clause_location_semantics(bounded_target, cost_tokens, true);
+    let target_controller = match target_sem.explicit_from_controller {
+        TargetController::SelfCard => TargetController::SelfControl,
+        other => other,
     };
 
     let has_st = target_view.has_any_word(&["spell", "spells", "trap", "traps"])
@@ -973,6 +960,7 @@ fn default_sub_clause(
         is_extra_normal_summon: false,
         is_material_extension: false,
         ignores_summon_conditions: false,
+        location_semantics: ClauseLocationSemantics::default(),
         summary_label: format_clause_summary_label(body_span.slice(raw_text), 28),
     }
 }
@@ -1007,6 +995,7 @@ fn enrich_resolution_semantics(
         && (res_view.has_any_seq(&[&["opponent", "controls"], &["all", "face-up"]])
             || res_view.has_word("choose"));
 
+    let mut prev_sub_actor = ClauseActor::You;
     for sub in &mut resolution.sub_clauses {
         let body_span = sub.body_span();
         let rel_body = Span::new(
@@ -1014,6 +1003,16 @@ fn enrich_resolution_semantics(
             body_span.end.saturating_sub(token_base),
         );
         let sub_tokens = slice_tokens_in_span(res_tokens, rel_body);
+        let mut loc_sem =
+            crate::query::resolve_clause_location_semantics(sub_tokens, res_tokens, true);
+        if loc_sem.actor == ClauseActor::You
+            && prev_sub_actor != ClauseActor::You
+            && crate::query::starts_with_third_person_verb(sub_tokens)
+        {
+            loc_sem.actor = prev_sub_actor;
+        }
+        prev_sub_actor = loc_sem.actor;
+        sub.location_semantics = loc_sem;
         let sub_view = ClauseTokenView::from_tokens(sub_tokens);
         let sub_has_cannot =
             sub_view.has_word("cannot") || sub_view.has_seq(&["neither", "player", "can"]);

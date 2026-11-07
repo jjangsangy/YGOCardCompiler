@@ -309,120 +309,60 @@ pub enum Token {
     Number(u32),
 
     // --- Monster Attributes (with optional legacy `-Attribute` suffix) ---
-    #[regex(r"(?i)non-light(-attribute)?", |_| Attribute::LIGHT, priority = 15)]
-    #[regex(r"(?i)non-dark(-attribute)?", |_| Attribute::DARK, priority = 15)]
-    #[regex(r"(?i)non-earth(-attribute)?", |_| Attribute::EARTH, priority = 15)]
-    #[regex(r"(?i)non-water(-attribute)?", |_| Attribute::WATER, priority = 15)]
-    #[regex(r"(?i)non-fire(-attribute)?", |_| Attribute::FIRE, priority = 15)]
-    #[regex(r"(?i)non-wind(-attribute)?", |_| Attribute::WIND, priority = 15)]
-    #[regex(r"(?i)non-divine(-attribute)?", |_| Attribute::DIVINE, priority = 15)]
+    #[regex(
+        r"(?i)non-(light|dark|earth|water|fire|wind|divine)(-attribute)?",
+        |lex| parse_attribute(&lex.slice()[4..]),
+        priority = 15
+    )]
     NonAttribute(Attribute),
 
-    #[regex(r"(?i)light(-attribute)?", |_| Attribute::LIGHT, priority = 10)]
-    #[regex(r"(?i)dark(-attribute)?", |_| Attribute::DARK, priority = 10)]
-    #[regex(r"(?i)earth(-attribute)?", |_| Attribute::EARTH, priority = 10)]
-    #[regex(r"(?i)water(-attribute)?", |_| Attribute::WATER, priority = 10)]
-    #[regex(r"(?i)fire(-attribute)?", |_| Attribute::FIRE, priority = 10)]
-    #[regex(r"(?i)wind(-attribute)?", |_| Attribute::WIND, priority = 10)]
-    #[regex(r"(?i)divine(-attribute)?", |_| Attribute::DIVINE, priority = 10)]
+    #[regex(
+        r"(?i)(light|dark|earth|water|fire|wind|divine)(-attribute)?",
+        |lex| parse_attribute(lex.slice()),
+        priority = 10
+    )]
     Attribute(Attribute),
 
     // --- Monster Races / Types (with optional legacy `-Type` suffix) ---
-    #[regex(r"(?i)non-spellcasters?(-type)?", |_| Race::SPELLCASTER, priority = 15)]
-    #[regex(r"(?i)non-dragons?(-type)?", |_| Race::DRAGON, priority = 15)]
-    #[regex(r"(?i)non-warriors?(-type)?", |_| Race::WARRIOR, priority = 15)]
-    #[regex(r"(?i)non-fiends?(-type)?", |_| Race::FIEND, priority = 15)]
-    #[regex(r"(?i)non-fair(y|ies)(-type)?", |_| Race::FAIRY, priority = 15)]
-    #[regex(r"(?i)non-zombies?(-type)?", |_| Race::ZOMBIE, priority = 15)]
-    #[regex(r"(?i)non-machines?(-type)?", |_| Race::MACHINE, priority = 15)]
-    #[regex(r"(?i)non-cyberses?(-type)?", |_| Race::CYBERSE, priority = 15)]
-    #[regex(r"(?i)non-winged[ \t]+beasts?(-type)?", |_| Race::WINGEDBEAST, priority = 16)]
-    #[regex(r"(?i)non-beast-warriors?(-type)?", |_| Race::BEASTWARRIOR, priority = 16)]
-    #[regex(r"(?i)non-sea[ \t]+serpents?(-type)?", |_| Race::SEASERPENT, priority = 16)]
-    #[regex(r"(?i)non-divine-beasts?(-type)?", |_| Race::DIVINE, priority = 16)]
-    #[regex(r"(?i)non-creator[ \t]+gods?(-type)?", |_| Race::CREATORGOD, priority = 16)]
-    #[regex(r"(?i)non-dinosaurs?(-type)?", |_| Race::DINOSAUR, priority = 15)]
-    #[regex(r"(?i)non-psychics?(-type)?", |_| Race::PSYCHIC, priority = 15)]
-    #[regex(r"(?i)non-wyrms?(-type)?", |_| Race::WYRM, priority = 15)]
-    #[regex(r"(?i)non-illusions?(-type)?", |_| Race::ILLUSION, priority = 15)]
-    #[regex(r"(?i)non-thunders?(-type)?", |_| Race::THUNDER, priority = 15)]
-    #[regex(r"(?i)non-plants?(-type)?", |_| Race::PLANT, priority = 15)]
-    #[regex(r"(?i)non-insects?(-type)?", |_| Race::INSECT, priority = 15)]
-    #[regex(r"(?i)non-aquas?(-type)?", |_| Race::AQUA, priority = 15)]
-    #[regex(r"(?i)non-pyros?(-type)?", |_| Race::PYRO, priority = 15)]
-    #[regex(r"(?i)non-rocks?(-type)?", |_| Race::ROCK, priority = 15)]
-    #[regex(r"(?i)non-reptiles?(-type)?", |_| Race::REPTILE, priority = 15)]
-    #[regex(r"(?i)non-fish(es)?(-type)?", |_| Race::FISH, priority = 15)]
-    #[regex(r"(?i)non-beasts?(-type)?", |_| Race::BEAST, priority = 15)]
+    #[regex(
+        r"(?i)non-(spellcasters?|dragons?|warriors?|fiends?|fair(y|ies)|zombies?|machines?|cyberses?|dinosaurs?|psychics?|wyrms?|illusions?|thunders?|plants?|insects?|aquas?|pyros?|rocks?|reptiles?|fish(es)?|beasts?)(-type)?",
+        |lex| parse_race(&lex.slice()[4..]),
+        priority = 15
+    )]
+    #[regex(
+        r"(?i)non-(winged[ \t]+beasts?|beast-warriors?|sea[ \t]+serpents?|divine-beasts?|creator[ \t]+gods?)(-type)?",
+        |lex| parse_race(&lex.slice()[4..]),
+        priority = 16
+    )]
     NonRace(Race),
 
-    #[regex(r"(?i)spellcasters?(-type)?", |_| Race::SPELLCASTER, priority = 11)]
-    #[regex(r"(?i)dragons?(-type)?", |_| Race::DRAGON, priority = 11)]
-    #[regex(r"(?i)warriors?(-type)?", |_| Race::WARRIOR, priority = 11)]
-    #[regex(r"(?i)fiends?(-type)?", |_| Race::FIEND, priority = 11)]
-    #[regex(r"(?i)fair(y|ies)(-type)?", |_| Race::FAIRY, priority = 11)]
-    #[regex(r"(?i)zombies?(-type)?", |_| Race::ZOMBIE, priority = 11)]
-    #[regex(r"(?i)machines?(-type)?", |_| Race::MACHINE, priority = 11)]
-    #[regex(r"(?i)cyberses?(-type)?", |_| Race::CYBERSE, priority = 11)]
-    #[regex(r"(?i)winged[ \t]+beasts?(-type)?", |_| Race::WINGEDBEAST, priority = 14)]
-    #[regex(r"(?i)beast-warriors?(-type)?", |_| Race::BEASTWARRIOR, priority = 14)]
-    #[regex(r"(?i)sea[ \t]+serpents?(-type)?", |_| Race::SEASERPENT, priority = 14)]
-    #[regex(r"(?i)divine-beasts?(-type)?", |_| Race::DIVINE, priority = 14)]
-    #[regex(r"(?i)creator[ \t]+gods?(-type)?", |_| Race::CREATORGOD, priority = 14)]
-    #[regex(r"(?i)dinosaurs?(-type)?", |_| Race::DINOSAUR, priority = 11)]
-    #[regex(r"(?i)psychics?(-type)?", |_| Race::PSYCHIC, priority = 11)]
-    #[regex(r"(?i)wyrms?(-type)?", |_| Race::WYRM, priority = 11)]
-    #[regex(r"(?i)illusions?(-type)?", |_| Race::ILLUSION, priority = 11)]
-    #[regex(r"(?i)thunders?(-type)?", |_| Race::THUNDER, priority = 11)]
-    #[regex(r"(?i)plants?(-type)?", |_| Race::PLANT, priority = 11)]
-    #[regex(r"(?i)insects?(-type)?", |_| Race::INSECT, priority = 11)]
-    #[regex(r"(?i)aquas?(-type)?", |_| Race::AQUA, priority = 11)]
-    #[regex(r"(?i)pyros?(-type)?", |_| Race::PYRO, priority = 11)]
-    #[regex(r"(?i)rocks?(-type)?", |_| Race::ROCK, priority = 11)]
-    #[regex(r"(?i)reptiles?(-type)?", |_| Race::REPTILE, priority = 11)]
-    #[regex(r"(?i)fish(es)?(-type)?", |_| Race::FISH, priority = 11)]
-    #[regex(r"(?i)beasts?(-type)?", |_| Race::BEAST, priority = 11)]
+    #[regex(
+        r"(?i)(spellcasters?|dragons?|warriors?|fiends?|fair(y|ies)|zombies?|machines?|cyberses?|dinosaurs?|psychics?|wyrms?|illusions?|thunders?|plants?|insects?|aquas?|pyros?|rocks?|reptiles?|fish(es)?|beasts?)(-type)?",
+        |lex| parse_race(lex.slice()),
+        priority = 11
+    )]
+    #[regex(
+        r"(?i)(winged[ \t]+beasts?|beast-warriors?|sea[ \t]+serpents?|divine-beasts?|creator[ \t]+gods?)(-type)?",
+        |lex| parse_race(lex.slice()),
+        priority = 14
+    )]
     Race(Race),
 
     // --- Card Sub-Types ---
-    #[regex(r"(?i)non-fusion", |_| SubTypeToken::Fusion, priority = 15)]
-    #[regex(r"(?i)non-synchro", |_| SubTypeToken::Synchro, priority = 15)]
-    #[regex(r"(?i)non-xyz", |_| SubTypeToken::Xyz, priority = 15)]
-    #[regex(r"(?i)non-link", |_| SubTypeToken::Link, priority = 15)]
-    #[regex(r"(?i)non-pendulum", |_| SubTypeToken::Pendulum, priority = 15)]
-    #[regex(r"(?i)non-ritual", |_| SubTypeToken::Ritual, priority = 15)]
-    #[regex(r"(?i)non-normal", |_| SubTypeToken::Normal, priority = 15)]
-    #[regex(r"(?i)non-effect", |_| SubTypeToken::Effect, priority = 15)]
-    #[regex(r"(?i)non-spirit", |_| SubTypeToken::Spirit, priority = 15)]
-    #[regex(r"(?i)non-gemini", |_| SubTypeToken::Gemini, priority = 15)]
-    #[regex(r"(?i)non-union", |_| SubTypeToken::Union, priority = 15)]
-    #[regex(r"(?i)non-flip", |_| SubTypeToken::Flip, priority = 15)]
-    #[regex(r"(?i)non-toon", |_| SubTypeToken::Toon, priority = 15)]
+    #[regex(
+        r"(?i)non-(fusion|synchro|xyz|link|pendulum|ritual|normal|effect|spirit|gemini|union|flip|toon|continuous|equip|field|counter)",
+        |lex| parse_subtype(&lex.slice()[4..]),
+        priority = 15
+    )]
     #[regex(r"(?i)non-quick-play", |_| SubTypeToken::QuickPlay, priority = 16)]
-    #[regex(r"(?i)non-continuous", |_| SubTypeToken::Continuous, priority = 15)]
-    #[regex(r"(?i)non-equip", |_| SubTypeToken::Equip, priority = 15)]
-    #[regex(r"(?i)non-field", |_| SubTypeToken::Field, priority = 15)]
-    #[regex(r"(?i)non-counter", |_| SubTypeToken::Counter, priority = 15)]
     NonSubType(SubTypeToken),
 
-    #[regex(r"(?i)fusion", |_| SubTypeToken::Fusion, priority = 10)]
-    #[regex(r"(?i)synchro", |_| SubTypeToken::Synchro, priority = 10)]
-    #[regex(r"(?i)xyz", |_| SubTypeToken::Xyz, priority = 10)]
-    #[regex(r"(?i)link", |_| SubTypeToken::Link, priority = 10)]
-    #[regex(r"(?i)pendulum", |_| SubTypeToken::Pendulum, priority = 10)]
-    #[regex(r"(?i)ritual", |_| SubTypeToken::Ritual, priority = 10)]
-    #[regex(r"(?i)normal", |_| SubTypeToken::Normal, priority = 10)]
-    #[regex(r"(?i)effect", |_| SubTypeToken::Effect, priority = 10)]
-    #[regex(r"(?i)spirit", |_| SubTypeToken::Spirit, priority = 10)]
-    #[regex(r"(?i)gemini", |_| SubTypeToken::Gemini, priority = 10)]
-    #[regex(r"(?i)union", |_| SubTypeToken::Union, priority = 10)]
-    #[regex(r"(?i)flip", |_| SubTypeToken::Flip, priority = 10)]
-    #[regex(r"(?i)toon", |_| SubTypeToken::Toon, priority = 10)]
+    #[regex(
+        r"(?i)(fusion|synchro|xyz|link|pendulum|ritual|normal|effect|spirit|gemini|union|flip|toon|continuous|equip|field|counter)",
+        |lex| parse_subtype(lex.slice()),
+        priority = 10
+    )]
     #[regex(r"(?i)quick-play", |_| SubTypeToken::QuickPlay, priority = 12)]
-    #[regex(r"(?i)continuous", |_| SubTypeToken::Continuous, priority = 10)]
-    #[regex(r"(?i)equip", |_| SubTypeToken::Equip, priority = 10)]
-    #[regex(r"(?i)field", |_| SubTypeToken::Field, priority = 10)]
-    #[regex(r"(?i)counter", |_| SubTypeToken::Counter, priority = 10)]
     SubType(SubTypeToken),
 
     // --- Head Category Nouns ---
@@ -541,8 +481,153 @@ pub enum Token {
     ActionVerb(ActionVerbToken),
 
     // --- Catch-all Word ---
-    #[regex(r#"[^\s:;.,/+()●"?*]+"#, priority = 1)]
+    #[regex(r#"[\x21-\x7E&&[^:;.,/+()"?*]]+"#, lex_word_tail, priority = 1)]
+    #[regex(r"[^\x00-\x7F●]", lex_word_tail, priority = 1)]
     Word,
+}
+
+#[inline]
+fn lex_word_tail(lex: &mut logos::Lexer<Token>) {
+    let rem = lex.remainder();
+    if rem.as_bytes().first().is_some_and(|&b| {
+        b >= 0x80
+            || !matches!(
+                b,
+                b' ' | b'\t'
+                    | b'\r'
+                    | b'\n'
+                    | b':'
+                    | b';'
+                    | b'.'
+                    | b','
+                    | b'/'
+                    | b'+'
+                    | b'('
+                    | b')'
+                    | b'"'
+                    | b'?'
+                    | b'*'
+            )
+    }) {
+        let extra: usize = rem
+            .chars()
+            .take_while(|&c| {
+                !c.is_whitespace()
+                    && !matches!(
+                        c,
+                        ':' | ';' | '.' | ',' | '/' | '+' | '(' | ')' | '●' | '"' | '?' | '*'
+                    )
+            })
+            .map(char::len_utf8)
+            .sum();
+        if extra > 0 {
+            lex.bump(extra);
+        }
+    }
+}
+
+#[inline]
+fn parse_attribute(s: &str) -> Attribute {
+    match s.as_bytes()[0].to_ascii_lowercase() {
+        b'l' => Attribute::LIGHT,
+        b'd' => {
+            if s.as_bytes()[1].eq_ignore_ascii_case(&b'a') {
+                Attribute::DARK
+            } else {
+                Attribute::DIVINE
+            }
+        }
+        b'e' => Attribute::EARTH,
+        b'w' => {
+            if s.as_bytes()[1].eq_ignore_ascii_case(&b'a') {
+                Attribute::WATER
+            } else {
+                Attribute::WIND
+            }
+        }
+        _ => Attribute::FIRE,
+    }
+}
+
+#[inline]
+fn parse_race(s: &str) -> Race {
+    let b = s.as_bytes();
+    match (b[0].to_ascii_lowercase(), b[1].to_ascii_lowercase()) {
+        (b's', b'p') => Race::SPELLCASTER,
+        (b's', _) => Race::SEASERPENT,
+        (b'd', b'r') => Race::DRAGON,
+        (b'd', b'i') => {
+            if b[2].eq_ignore_ascii_case(&b'v') {
+                Race::DIVINE
+            } else {
+                Race::DINOSAUR
+            }
+        }
+        (b'w', b'a') => Race::WARRIOR,
+        (b'w', b'i') => Race::WINGEDBEAST,
+        (b'w', _) => Race::WYRM,
+        (b'f', b'i') => {
+            if b[2].eq_ignore_ascii_case(&b'e') {
+                Race::FIEND
+            } else {
+                Race::FISH
+            }
+        }
+        (b'f', _) => Race::FAIRY,
+        (b'z', _) => Race::ZOMBIE,
+        (b'm', _) => Race::MACHINE,
+        (b'c', b'y') => Race::CYBERSE,
+        (b'c', _) => Race::CREATORGOD,
+        (b'b', _) => {
+            if s.as_bytes()
+                .get(6)
+                .is_some_and(|b| b.eq_ignore_ascii_case(&b'w'))
+            {
+                Race::BEASTWARRIOR
+            } else {
+                Race::BEAST
+            }
+        }
+        (b'p', b's') => Race::PSYCHIC,
+        (b'p', b'l') => Race::PLANT,
+        (b'p', _) => Race::PYRO,
+        (b'i', b'l') => Race::ILLUSION,
+        (b'i', _) => Race::INSECT,
+        (b't', _) => Race::THUNDER,
+        (b'a', _) => Race::AQUA,
+        (b'r', b'o') => Race::ROCK,
+        _ => Race::REPTILE,
+    }
+}
+
+#[inline]
+fn parse_subtype(s: &str) -> SubTypeToken {
+    let b = s.as_bytes();
+    match (b[0].to_ascii_lowercase(), b[1].to_ascii_lowercase()) {
+        (b'f', b'u') => SubTypeToken::Fusion,
+        (b'f', b'l') => SubTypeToken::Flip,
+        (b'f', _) => SubTypeToken::Field,
+        (b's', b'y') => SubTypeToken::Synchro,
+        (b's', _) => SubTypeToken::Spirit,
+        (b'x', _) => SubTypeToken::Xyz,
+        (b'l', _) => SubTypeToken::Link,
+        (b'p', _) => SubTypeToken::Pendulum,
+        (b'r', _) => SubTypeToken::Ritual,
+        (b'n', _) => SubTypeToken::Normal,
+        (b'e', b'f') => SubTypeToken::Effect,
+        (b'e', _) => SubTypeToken::Equip,
+        (b'g', _) => SubTypeToken::Gemini,
+        (b'u', _) => SubTypeToken::Union,
+        (b't', _) => SubTypeToken::Toon,
+        (b'c', b'o') => {
+            if b[2].eq_ignore_ascii_case(&b'n') {
+                SubTypeToken::Continuous
+            } else {
+                SubTypeToken::Counter
+            }
+        }
+        _ => SubTypeToken::QuickPlay,
+    }
 }
 
 fn lex_quoted_span(lex: &mut logos::Lexer<Token>) -> bool {

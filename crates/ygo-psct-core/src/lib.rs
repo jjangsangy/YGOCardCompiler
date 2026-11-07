@@ -15,7 +15,7 @@ pub mod visual_audit;
 pub mod visualizer;
 pub mod yugilife;
 #[cfg(not(target_arch = "wasm32"))]
-pub mod yugilife_s10_data;
+mod yugilife_s10_data;
 
 use crate::db::CardIndex;
 use crate::lexer::tokenize_psct;

@@ -17,6 +17,10 @@
 /data/*.conf
 /data/*.json
 /data/art/
+/data/card-scripts/
+
+# Local Lua AST oracle validation workspace and scratch artifacts
+/lua-validation/
 /web/node_modules/
 /web/dist/
 /web/public/data/*.pack

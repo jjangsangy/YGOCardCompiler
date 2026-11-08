@@ -647,7 +647,8 @@ fn build_cost_or_target_clause(
         }
         None => cost_tokens,
     };
-    let top_target = crate::visualizer::top_level_action_tokens(target_slice);
+    let initial_chunk = crate::chunker::chunk_sub_clause_in_context(target_slice, cost_tokens);
+    let top_target = initial_chunk.top_level_action_tokens(target_slice);
     let qual_bound = top_target
         .iter()
         .enumerate()
@@ -669,14 +670,21 @@ fn build_cost_or_target_clause(
         .unwrap_or(top_target.len());
     let bounded_target = &top_target[..qual_bound];
     let target_view = ClauseTokenView::from_tokens(bounded_target);
+    let owned_target_chunk;
+    let target_chunk = if bounded_target.len() == target_slice.len() {
+        &initial_chunk
+    } else {
+        owned_target_chunk =
+            crate::chunker::chunk_sub_clause_in_context(bounded_target, cost_tokens);
+        &owned_target_chunk
+    };
 
     let mut target_zones = Vec::new();
     if targets {
-        target_zones = crate::visualizer::infer_source_zones(bounded_target, &[DuelZone::Field]);
+        target_zones = target_chunk.infer_source_zones(bounded_target, &[DuelZone::Field]);
     }
 
-    let target_sem =
-        crate::query::resolve_clause_location_semantics(bounded_target, cost_tokens, true);
+    let target_sem = target_chunk.resolve_location_semantics(bounded_target, cost_tokens, true);
     let target_controller = match target_sem.explicit_from_controller {
         TargetController::SelfCard => TargetController::SelfControl,
         other => other,
@@ -1003,9 +1011,9 @@ fn enrich_resolution_semantics(
             body_span.end.saturating_sub(token_base),
         );
         let sub_tokens = slice_tokens_in_span(res_tokens, rel_body);
-        let mut loc_sem =
-            crate::query::resolve_clause_location_semantics(sub_tokens, res_tokens, true);
-        if loc_sem.actor == ClauseActor::You
+        let sub_chunk = crate::chunker::chunk_sub_clause_in_context(sub_tokens, res_tokens);
+        let mut loc_sem = sub_chunk.resolve_location_semantics(sub_tokens, res_tokens, true);
+        if (loc_sem.actor == ClauseActor::You || prev_sub_actor == ClauseActor::Both)
             && prev_sub_actor != ClauseActor::You
             && crate::query::starts_with_third_person_verb(sub_tokens)
         {
@@ -1029,7 +1037,8 @@ fn enrich_resolution_semantics(
             Some(pos) if pos > 0 => ClauseTokenView::from_tokens(&sub_tokens[..pos]),
             _ => ClauseTokenView::from_tokens(sub_tokens),
         };
-        let main_has_cannot = main_view.has_word("cannot")
+        let main_has_cannot = sub_chunk.has_main_prohibition()
+            || main_view.has_word("cannot")
             || main_view.has_seq(&["neither", "player", "can"])
             || (main_view.has_seq(&["you", "can", "only"])
                 && !main_view.has_any_seq(&[
@@ -1325,7 +1334,7 @@ fn enrich_resolution_semantics(
             && sub_view.has_seq(&["to", "your", "hand"])
             && !sub_view.has_seq(&["to", "your", "opponent's", "hand"])
         {
-            let inferred_sources = crate::visualizer::infer_source_zones(sub_tokens, &[]);
+            let inferred_sources = sub_chunk.infer_source_zones(sub_tokens, &[]);
             let has_gy_or_ban = (inferred_sources.contains(&DuelZone::GY)
                 || inferred_sources.contains(&DuelZone::Banished))
                 && !sub_view.has_seq(&["number", "of", "cards", "banished"]);

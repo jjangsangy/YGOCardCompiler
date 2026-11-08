@@ -1220,6 +1220,7 @@ impl TargetController {
     pub const Opponent: Self = Self::OpponentControl;
     pub const You: Self = Self::SelfControl;
     pub const Player: Self = Self::SelfControl;
+    pub const Both: Self = Self::Either;
 
     #[inline]
     pub const fn is_player(self) -> bool {

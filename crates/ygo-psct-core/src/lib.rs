@@ -1,4 +1,5 @@
 pub mod archetype;
+pub mod chunker;
 pub mod db;
 pub mod fuzzy;
 pub mod gist;

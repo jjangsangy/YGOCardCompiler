@@ -9,7 +9,7 @@ use crate::components::card_hover_preview::{
     clear_hover_card_signal, show_hover_card_signal, CardHoverPreviewView, HoveredCardState,
 };
 use crate::components::card_svg::CardSvgView;
-use crate::components::card_tile::{CardTileVariant, CardTileView};
+use crate::components::card_tile::{CardListLoadingView, CardTileVariant, CardTileView};
 use crate::components::duel_board::DuelBoardView;
 use crate::components::filter_panel::CardFilterPanelView;
 use crate::components::psct_inspector::PsctInspectorView;
@@ -21,6 +21,7 @@ use crate::components::{
     resolve_highlighted_step_range, resolve_ui_orb_asset_url, resolve_ui_property_badge,
     ActiveRequirementQuery,
 };
+use crate::search_debounce::{SearchDebounceState, SEARCH_DEBOUNCE_MS};
 use crate::{build_resolved_requirements, CardSummary};
 use dioxus::prelude::*;
 use std::fmt;
@@ -508,6 +509,7 @@ struct AppContext {
     active_query: Signal<Option<ActiveRequirementQuery>>,
     is_playing: Signal<bool>,
     drawer_cols: Signal<usize>,
+    popularity_epoch: Signal<usize>,
 }
 
 /// Root Dioxus application mounting the declarative `Router::<Route>`.
@@ -593,6 +595,9 @@ pub fn AppShell() -> Element {
     let initial_overlay_open = current_route.is_browse_open();
     let initial_requested_page = current_route.browse_page();
     let initial_q = current_route.search_query().to_string();
+    let mut explorer_search_debounce = use_signal(|| {
+        SearchDebounceState::new(initial_overlay_open, &initial_q, initial_requested_page)
+    });
     let mut explorer_pagination_ctrl = use_signal(|| {
         let mut ctrl = ExplorerPaginationController::new(
             initial_overlay_open,
@@ -642,6 +647,7 @@ pub fn AppShell() -> Element {
         active_query,
         is_playing,
         drawer_cols: drawer_cols_sig,
+        popularity_epoch,
     });
 
     // Register global hover preview show/dismiss and screen-size grid tiling callbacks once on mount
@@ -751,9 +757,25 @@ pub fn AppShell() -> Element {
     });
 
     let idx_rc = (ctx.card_index)();
-    let q = current_route.search_query().to_string();
+    let route_q = current_route.search_query();
     let overlay_is_open = current_route.is_browse_open();
     let requested_page = current_route.browse_page();
+    if explorer_search_debounce
+        .peek()
+        .needs_route_sync(overlay_is_open, route_q, requested_page)
+    {
+        explorer_search_debounce
+            .write()
+            .sync_from_route(overlay_is_open, route_q, requested_page);
+    }
+    let (draft_q, q, is_search_pending) = {
+        let deb = explorer_search_debounce.read();
+        (
+            deb.draft_query().to_string(),
+            deb.committed_query().to_string(),
+            deb.is_pending(),
+        )
+    };
     match ExplorerFocusController::sync_rc(&explorer_focus_ctrl, overlay_is_open) {
         ExplorerFocusAction::FocusSearchInput => {
             focus_explorer_search_input();
@@ -780,7 +802,7 @@ pub fn AppShell() -> Element {
     let has_explorer_sort = active_explorer_filter.has_explicit_sort();
     let (explorer_sort_field, explorer_sort_dir) = active_explorer_filter.effective_sort();
 
-    // Immediately dismiss any active hover preview when route, modal, page, tab, filter, or sort state changes
+    // Immediately dismiss any active hover preview when route, modal, page, tab, filter, sort, or search pending state changes
     let last_hover_route_state = use_hook(|| {
         Rc::new(std::cell::RefCell::new((
             overlay_is_open,
@@ -788,6 +810,7 @@ pub fn AppShell() -> Element {
             current_card_id,
             current_tab,
             q.clone(),
+            is_search_pending,
             explorer_facet_count,
             explorer_sort_field,
             explorer_sort_dir,
@@ -800,6 +823,7 @@ pub fn AppShell() -> Element {
         current_card_id,
         current_tab,
         q.clone(),
+        is_search_pending,
         explorer_facet_count,
         explorer_sort_field,
         explorer_sort_dir,
@@ -813,6 +837,12 @@ pub fn AppShell() -> Element {
     let pop_ep = popularity_epoch();
     let matched_ids: Rc<[u32]> = if !overlay_is_open {
         empty_ids.clone()
+    } else if is_search_pending {
+        explorer_filtered_ids
+            .borrow()
+            .as_ref()
+            .map(|c| c.ids.clone())
+            .unwrap_or_else(|| empty_ids.clone())
     } else {
         let index_ptr = Rc::as_ptr(&idx_rc);
         let index_len = idx_rc.cards().len();
@@ -861,7 +891,9 @@ pub fn AppShell() -> Element {
         )))
     });
 
-    let filter_or_query_changed = {
+    let filter_or_query_changed = if is_search_pending {
+        false
+    } else {
         let prev = last_explorer_filter.borrow();
         prev.0 != q || prev.1 != active_explorer_filter
     };
@@ -871,14 +903,18 @@ pub fn AppShell() -> Element {
 
     let prev_ctrl = *explorer_pagination_ctrl.peek();
     let mut ctrl = prev_ctrl;
-    let replace_route_page = ctrl.sync(
-        overlay_is_open,
-        requested_page,
-        explorer_page_size,
-        total_filtered_count,
-        is_full_index_loaded,
-        filter_or_query_changed,
-    );
+    let replace_route_page = if is_search_pending {
+        None
+    } else {
+        ctrl.sync(
+            overlay_is_open,
+            requested_page,
+            explorer_page_size,
+            total_filtered_count,
+            is_full_index_loaded,
+            filter_or_query_changed,
+        )
+    };
     if ctrl != prev_ctrl {
         *explorer_pagination_ctrl.write() = ctrl;
         save_browse_session_state(
@@ -908,11 +944,15 @@ pub fn AppShell() -> Element {
     let explorer_anchor_idx = pag_state.anchor_idx;
     let explorer_page_slice =
         paginate_items(&matched_ids, explorer_effective_page, explorer_page_size);
-    let filtered_cards: Vec<CardSummary> = explorer_page_slice
-        .items
-        .iter()
-        .filter_map(|&cid| idx_for_memo.get_card(cid).map(CardSummary::from))
-        .collect();
+    let filtered_cards: Vec<CardSummary> = if is_search_pending {
+        Vec::new()
+    } else {
+        explorer_page_slice
+            .items
+            .iter()
+            .filter_map(|&cid| idx_for_memo.get_card(cid).map(CardSummary::from))
+            .collect()
+    };
     let explorer_cur_page = explorer_page_slice.page;
     let explorer_total_pages = explorer_page_slice.total_pages;
     let explorer_has_prev = explorer_page_slice.has_prev;
@@ -953,10 +993,20 @@ pub fn AppShell() -> Element {
     let q_for_grid_key_nav = q.clone();
     let mut reset_browse_page = move || {
         explorer_pagination_ctrl.write().reset(explorer_page_size);
-        let cur = router().current::<Route>();
-        let cur_q = cur.search_query().to_string();
+        let flushed = if explorer_search_debounce.peek().is_pending() {
+            explorer_search_debounce.write().flush_now()
+        } else {
+            None
+        };
+        let cur_q = flushed.unwrap_or_else(|| {
+            explorer_search_debounce
+                .peek()
+                .committed_query()
+                .to_string()
+        });
         save_browse_session_state(&cur_q, 0, explorer_page_size, 0);
-        if requested_page > 0 {
+        let cur_route = router().current::<Route>();
+        if requested_page > 0 || cur_route.search_query() != cur_q {
             nav.replace(Route::Browse { q: cur_q, page: 0 });
         }
     };
@@ -990,7 +1040,7 @@ pub fn AppShell() -> Element {
                             autocorrect: "off",
                             autocapitalize: "off",
                             spellcheck: "false",
-                            value: "{q}",
+                            value: "{draft_q}",
                             onmousedown: move |evt| {
                                 evt.prevent_default();
                             },
@@ -1012,20 +1062,66 @@ pub fn AppShell() -> Element {
                                 }
                                 focus_explorer_search_input();
                             },
+                            onkeydown: move |evt| {
+                                if evt.key() == Key::Enter {
+                                    evt.prevent_default();
+                                    let flushed = explorer_search_debounce.write().flush_now();
+                                    let committed = flushed.unwrap_or_else(|| {
+                                        explorer_search_debounce
+                                            .peek()
+                                            .committed_query()
+                                            .to_string()
+                                    });
+                                    explorer_pagination_ctrl.write().reset(explorer_page_size);
+                                    save_browse_session_state(&committed, 0, explorer_page_size, 0);
+                                    let target = Route::Browse {
+                                        q: committed,
+                                        page: 0,
+                                    };
+                                    if !overlay_is_open && !is_browser_currently_on_browse_path() {
+                                        nav.push(target);
+                                    } else {
+                                        nav.replace(target);
+                                    }
+                                    focus_explorer_search_input();
+                                }
+                            },
                             oninput: move |evt| {
                                 let new_q = evt.value();
-                                explorer_pagination_ctrl.write().reset(explorer_page_size);
-                                save_browse_session_state(&new_q, 0, explorer_page_size, 0);
-                                let target = Route::Browse {
-                                    q: new_q,
-                                    page: 0,
-                                };
+                                let token_opt = explorer_search_debounce.write().edit(&new_q);
                                 if !overlay_is_open && !is_browser_currently_on_browse_path() {
-                                    nav.push(target);
-                                } else {
-                                    nav.replace(target);
+                                    let seed_q = explorer_search_debounce
+                                        .peek()
+                                        .committed_query()
+                                        .to_string();
+                                    nav.push(Route::Browse {
+                                        q: seed_q,
+                                        page: remembered_browse_page,
+                                    });
                                 }
                                 focus_explorer_search_input();
+                                if let Some(token) = token_opt {
+                                    spawn(async move {
+                                        sleep_ms(SEARCH_DEBOUNCE_MS).await;
+                                        if !explorer_search_debounce.peek().can_commit(token) {
+                                            return;
+                                        }
+                                        let committed_opt = explorer_search_debounce
+                                            .write()
+                                            .commit_if_current(token);
+                                        if let Some(committed) = committed_opt {
+                                            let page_sz = explorer_tiling_sig.peek().per_page;
+                                            explorer_pagination_ctrl.write().reset(page_sz);
+                                            save_browse_session_state(&committed, 0, page_sz, 0);
+                                            if router().current::<Route>().is_browse_open() {
+                                                nav.replace(Route::Browse {
+                                                    q: committed,
+                                                    page: 0,
+                                                });
+                                            }
+                                        }
+                                    });
+                                }
                             },
                         }
                     }
@@ -1097,15 +1193,52 @@ pub fn AppShell() -> Element {
                                 autocorrect: "off",
                                 autocapitalize: "off",
                                 spellcheck: "false",
-                                value: "{q}",
+                                value: "{draft_q}",
+                                onkeydown: move |evt| {
+                                    if evt.key() == Key::Enter {
+                                        evt.prevent_default();
+                                        let committed_opt =
+                                            explorer_search_debounce.write().flush_now();
+                                        if let Some(committed) = committed_opt {
+                                            explorer_pagination_ctrl.write().reset(explorer_page_size);
+                                            save_browse_session_state(
+                                                &committed,
+                                                0,
+                                                explorer_page_size,
+                                                0,
+                                            );
+                                            nav.replace(Route::Browse {
+                                                q: committed,
+                                                page: 0,
+                                            });
+                                        }
+                                    }
+                                },
                                 oninput: move |evt| {
                                     let new_q = evt.value();
-                                    explorer_pagination_ctrl.write().reset(explorer_page_size);
-                                    save_browse_session_state(&new_q, 0, explorer_page_size, 0);
-                                    nav.replace(Route::Browse {
-                                        q: new_q,
-                                        page: 0,
-                                    });
+                                    let token_opt = explorer_search_debounce.write().edit(&new_q);
+                                    if let Some(token) = token_opt {
+                                        spawn(async move {
+                                            sleep_ms(SEARCH_DEBOUNCE_MS).await;
+                                            if !explorer_search_debounce.peek().can_commit(token) {
+                                                return;
+                                            }
+                                            let committed_opt = explorer_search_debounce
+                                                .write()
+                                                .commit_if_current(token);
+                                            if let Some(committed) = committed_opt {
+                                                let page_sz = explorer_tiling_sig.peek().per_page;
+                                                explorer_pagination_ctrl.write().reset(page_sz);
+                                                save_browse_session_state(&committed, 0, page_sz, 0);
+                                                if router().current::<Route>().is_browse_open() {
+                                                    nav.replace(Route::Browse {
+                                                        q: committed,
+                                                        page: 0,
+                                                    });
+                                                }
+                                            }
+                                        });
+                                    }
                                 },
                             }
                             div { class: "mdm-sort-controls-wrap",
@@ -1170,7 +1303,11 @@ pub fn AppShell() -> Element {
                                     "Filters ▾"
                                 }
                             }
-                            if !q.is_empty() || has_active_explorer_facets || has_explorer_sort {
+                            if !draft_q.is_empty()
+                                || !q.is_empty()
+                                || has_active_explorer_facets
+                                || has_explorer_sort
+                            {
                                 Link {
                                     to: Route::Browse {
                                         q: String::new(),
@@ -1179,6 +1316,7 @@ pub fn AppShell() -> Element {
                                     id: "explorer-reset-facets-btn",
                                     class: "filter-chip mdm-reset-chip",
                                     onclick: move |_| {
+                                        explorer_search_debounce.write().set_immediate("");
                                         explorer_filter.set(CardSearchFilter::default());
                                         explorer_reset_epoch.set(explorer_reset_epoch() + 1);
                                         explorer_pagination_ctrl.write().reset(explorer_page_size);
@@ -1193,6 +1331,9 @@ pub fn AppShell() -> Element {
                             class: "similar-pagination-controls",
                             id: "explorer-pagination-controls",
                             onkeydown: move |evt| {
+                                if is_search_pending {
+                                    return;
+                                }
                                 match evt.key() {
                                     Key::ArrowLeft if explorer_cur_page > 0 => {
                                         evt.prevent_default();
@@ -1246,9 +1387,9 @@ pub fn AppShell() -> Element {
                                 id: "explorer-page-prev",
                                 class: "pagination-btn pagination-prev",
                                 "data-page-action": "prev",
-                                disabled: !explorer_has_prev,
+                                disabled: is_search_pending || !explorer_has_prev,
                                 onclick: move |_| {
-                                    if explorer_cur_page > 0 {
+                                    if !is_search_pending && explorer_cur_page > 0 {
                                         let target_page = explorer_cur_page - 1;
                                         let mut ctrl_w = explorer_pagination_ctrl.write();
                                         let nav_page = ctrl_w.navigate_explicit(
@@ -1286,9 +1427,9 @@ pub fn AppShell() -> Element {
                                 id: "explorer-page-next",
                                 class: "pagination-btn pagination-next",
                                 "data-page-action": "next",
-                                disabled: !explorer_has_next,
+                                disabled: is_search_pending || !explorer_has_next,
                                 onclick: move |_| {
-                                    if explorer_has_next {
+                                    if !is_search_pending && explorer_has_next {
                                         let target_page = explorer_cur_page + 1;
                                         let mut ctrl_w = explorer_pagination_ctrl.write();
                                         let nav_page = ctrl_w.navigate_explicit(
@@ -1334,11 +1475,15 @@ pub fn AppShell() -> Element {
                         id: "card-list",
                         role: "listbox",
                         "aria-label": "Yu-Gi-Oh! Card List",
+                        "aria-busy": "{is_search_pending}",
                         "data-grid-cols": "{explorer_tiling.cols}",
                         "data-grid-rows": "{explorer_tiling.rows}",
                         "data-page-size": "{explorer_page_size}",
                         "data-anchor-index": "{explorer_anchor_idx}",
                         onkeydown: move |evt| {
+                            if is_search_pending {
+                                return;
+                            }
                             match evt.key() {
                                 Key::ArrowLeft if explorer_cur_page > 0 => {
                                     evt.prevent_default();
@@ -1387,7 +1532,9 @@ pub fn AppShell() -> Element {
                                 _ => {}
                             }
                         },
-                        if filtered_cards.is_empty() {
+                        if is_search_pending {
+                            CardListLoadingView {}
+                        } else if filtered_cards.is_empty() {
                             div { class: "card-list-empty",
                                 if q.trim().is_empty() {
                                     "No matching cards found for this filter."
@@ -1981,6 +2128,7 @@ fn WorkspaceRouteContent(
                             search_query: q.clone(),
                             is_visible: show_matches_pane,
                             drawer_cols: Some((ctx.drawer_cols)()),
+                            popularity_epoch: (ctx.popularity_epoch)(),
                         }
                     }
 
@@ -1996,6 +2144,7 @@ fn WorkspaceRouteContent(
                             search_query: q.clone(),
                             is_visible: show_archetype_pane,
                             drawer_cols: Some((ctx.drawer_cols)()),
+                            popularity_epoch: (ctx.popularity_epoch)(),
                         }
                     }
 

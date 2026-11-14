@@ -16,6 +16,30 @@ pub enum CardTileVariant {
     Drawer,
 }
 
+/// Lightweight, layout-stable loading view rendered inside `#card-list` and `.requirement-pills`
+/// while a text search debounce is pending (`draft_query != committed_query`), unmounting
+/// `[data-artwork-url]` tiles so zero intermediate artwork fetches or DOM tile diffs run per keystroke.
+#[component]
+pub fn CardListLoadingView() -> Element {
+    rsx! {
+        div {
+            class: "card-list-loading",
+            role: "status",
+            "aria-live": "polite",
+            "aria-busy": "true",
+            "data-search-loading": "true",
+            span {
+                class: "card-list-loading-spinner",
+                "aria-hidden": "true",
+            }
+            span {
+                class: "card-list-loading-label",
+                "Searching cards..."
+            }
+        }
+    }
+}
+
 #[component]
 pub fn CardTileView(
     card: CardSummary,

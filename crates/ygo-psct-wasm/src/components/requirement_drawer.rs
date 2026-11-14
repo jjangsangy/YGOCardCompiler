@@ -1,9 +1,11 @@
 use crate::app::{Route, WorkspaceTab};
+use crate::bridge::sleep_ms;
 use crate::components::card_hover_preview::{clear_hover_card_signal, HoveredCardState};
-use crate::components::card_tile::{CardTileVariant, CardTileView};
+use crate::components::card_tile::{CardListLoadingView, CardTileVariant, CardTileView};
 use crate::components::filter_panel::{CardFilterPanelView, PoolCapabilities};
 use crate::components::ActiveRequirementQuery;
 use crate::requirements::{matches_non_archetype_constraints, sort_card_summaries_default};
+use crate::search_debounce::{SectionSearchDebounceList, SEARCH_DEBOUNCE_MS};
 use crate::{CardSummary, ResolvedRequirementSet};
 use dioxus::prelude::*;
 use std::rc::Rc;
@@ -16,7 +18,7 @@ use ygo_psct_core::query::{
 use ygo_psct_core::rate_limiter::{
     compute_grid_columns, compute_retiled_page, compute_tiled_section_page_size, paginate_items,
     CARD_GRID_GAP_PX, CARD_GRID_MIN_TILE_WIDTH_PX, DEFAULT_DRAWER_GRID_WIDTH_PX,
-    MAX_DRAWER_TOTAL_CARDS,
+    MAX_DRAWER_TOTAL_CARDS, MAX_PAGE_DOWNLOAD_CARDS,
 };
 use ygo_psct_core::types::{CardData, CardType};
 
@@ -479,10 +481,233 @@ fn vec_set<T: Default>(vec: &mut Vec<T>, idx: usize, val: T) {
     vec[idx] = val;
 }
 
+#[derive(Clone)]
+enum SectionPoolOwner {
+    RequirementSets(Rc<[ResolvedRequirementSet]>, usize),
+    SummarySlice(Rc<[CardSummary]>),
+}
+
+impl SectionPoolOwner {
+    #[inline]
+    fn ptr_eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::RequirementSets(a, a_idx), Self::RequirementSets(b, b_idx)) => {
+                a_idx == b_idx && Rc::ptr_eq(a, b)
+            }
+            (Self::SummarySlice(a), Self::SummarySlice(b)) => Rc::ptr_eq(a, b),
+            _ => false,
+        }
+    }
+
+    #[inline]
+    fn cards(&self) -> &[CardSummary] {
+        match self {
+            Self::RequirementSets(sets, idx) => {
+                sets.get(*idx).map(|s| s.cards.as_slice()).unwrap_or(&[])
+            }
+            Self::SummarySlice(cards) => cards,
+        }
+    }
+}
+
+struct CachedSectionFilteredCards {
+    pool_owner: SectionPoolOwner,
+    pool_len: usize,
+    index: Rc<CardIndex>,
+    index_len: usize,
+    popularity_epoch: usize,
+    query: String,
+    filter: CardSearchFilter,
+    matched: Rc<[CardSummary]>,
+}
+
+impl CachedSectionFilteredCards {
+    #[allow(clippy::too_many_arguments)]
+    #[inline]
+    fn matches_key(
+        &self,
+        pool_owner: &SectionPoolOwner,
+        pool_len: usize,
+        idx_rc: &Rc<CardIndex>,
+        index_len: usize,
+        popularity_epoch: usize,
+        committed_query: &str,
+        entry_filter: &CardSearchFilter,
+    ) -> bool {
+        self.pool_owner.ptr_eq(pool_owner)
+            && self.pool_len == pool_len
+            && Rc::ptr_eq(&self.index, idx_rc)
+            && self.index_len == index_len
+            && self.popularity_epoch == popularity_epoch
+            && self.query == committed_query
+            && self.filter == *entry_filter
+    }
+}
+
+struct SectionPageDisplay {
+    match_count: usize,
+    current_page: usize,
+    total_pages: usize,
+    has_prev: bool,
+    has_next: bool,
+    range_start: usize,
+    range_end: usize,
+    visible_cards: Vec<CardSummary>,
+}
+
+fn pending_pagination_metrics(
+    count: usize,
+    anchor_idx: usize,
+    section_page_size: usize,
+) -> SectionPageDisplay {
+    let page_size = section_page_size.clamp(1, MAX_PAGE_DOWNLOAD_CARDS);
+    if count == 0 {
+        return SectionPageDisplay {
+            match_count: 0,
+            current_page: 0,
+            total_pages: 1,
+            has_prev: false,
+            has_next: false,
+            range_start: 0,
+            range_end: 0,
+            visible_cards: Vec::new(),
+        };
+    }
+    let requested_page = compute_retiled_page(anchor_idx, page_size, count);
+    let total_pages = count.div_ceil(page_size);
+    let page = requested_page.min(total_pages.saturating_sub(1));
+    let start = page * page_size;
+    let end = (start + page_size).min(count);
+    SectionPageDisplay {
+        match_count: count,
+        current_page: page,
+        total_pages,
+        has_prev: false,
+        has_next: false,
+        range_start: start + 1,
+        range_end: end,
+        visible_cards: Vec::new(),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn resolve_section_page_cards(
+    pool_owner: SectionPoolOwner,
+    sec_idx: usize,
+    committed_query: &str,
+    is_search_pending: bool,
+    entry_filter: &CardSearchFilter,
+    has_entry_facets: bool,
+    has_entry_sort: bool,
+    anchor_idx: usize,
+    section_page_size: usize,
+    idx_rc: &Rc<CardIndex>,
+    popularity_epoch: usize,
+    filter_cache: &std::cell::RefCell<Vec<Option<CachedSectionFilteredCards>>>,
+) -> SectionPageDisplay {
+    let pool = pool_owner.cards();
+    let pool_len = pool.len();
+    let index_len = idx_rc.cards().len();
+    let unfiltered = committed_query.trim().is_empty() && !has_entry_facets && !has_entry_sort;
+    if is_search_pending {
+        let count = if unfiltered {
+            pool_len
+        } else {
+            filter_cache
+                .borrow()
+                .get(sec_idx)
+                .and_then(|opt| opt.as_ref())
+                .filter(|c| {
+                    c.matches_key(
+                        &pool_owner,
+                        pool_len,
+                        idx_rc,
+                        index_len,
+                        popularity_epoch,
+                        committed_query,
+                        entry_filter,
+                    )
+                })
+                .map(|c| c.matched.len())
+                .unwrap_or(pool_len)
+        };
+        return pending_pagination_metrics(count, anchor_idx, section_page_size);
+    }
+
+    if unfiltered {
+        let requested_page = compute_retiled_page(anchor_idx, section_page_size, pool_len);
+        let page_slice = paginate_items(pool, requested_page, section_page_size);
+        return SectionPageDisplay {
+            match_count: pool_len,
+            current_page: page_slice.page,
+            total_pages: page_slice.total_pages,
+            has_prev: page_slice.has_prev,
+            has_next: page_slice.has_next,
+            range_start: page_slice.display_start,
+            range_end: page_slice.display_end,
+            visible_cards: page_slice.items,
+        };
+    }
+
+    let matched: Rc<[CardSummary]> = {
+        let mut cache_borrow = filter_cache.borrow_mut();
+        if sec_idx >= cache_borrow.len() {
+            cache_borrow.resize_with(sec_idx + 1, || None);
+        }
+        if let Some(hit) = cache_borrow[sec_idx].as_ref().filter(|c| {
+            c.matches_key(
+                &pool_owner,
+                pool_len,
+                idx_rc,
+                index_len,
+                popularity_epoch,
+                committed_query,
+                entry_filter,
+            )
+        }) {
+            hit.matched.clone()
+        } else {
+            let computed: Rc<[CardSummary]> =
+                filter_similar_cards_refs(pool, committed_query, entry_filter, Some(idx_rc))
+                    .into_iter()
+                    .cloned()
+                    .collect::<Vec<CardSummary>>()
+                    .into();
+            cache_borrow[sec_idx] = Some(CachedSectionFilteredCards {
+                pool_owner,
+                pool_len,
+                index: Rc::clone(idx_rc),
+                index_len,
+                popularity_epoch,
+                query: committed_query.to_string(),
+                filter: entry_filter.clone(),
+                matched: computed.clone(),
+            });
+            computed
+        }
+    };
+
+    let count = matched.len();
+    let requested_page = compute_retiled_page(anchor_idx, section_page_size, count);
+    let page_slice = paginate_items(&matched, requested_page, section_page_size);
+    SectionPageDisplay {
+        match_count: count,
+        current_page: page_slice.page,
+        total_pages: page_slice.total_pages,
+        has_prev: page_slice.has_prev,
+        has_next: page_slice.has_next,
+        range_start: page_slice.display_start,
+        range_end: page_slice.display_end,
+        visible_cards: page_slice.items,
+    }
+}
+
 struct CachedExpandedRequirements {
     card_id: u32,
-    reqs_ptr: *const [ResolvedRequirementSet],
-    index_ptr: *const CardIndex,
+    reqs: Rc<[ResolvedRequirementSet]>,
+    index: Rc<CardIndex>,
+    index_len: usize,
+    popularity_epoch: usize,
     active_query: Option<ActiveRequirementQuery>,
     expanded: Rc<[ResolvedRequirementSet]>,
 }
@@ -496,13 +721,19 @@ pub fn RequirementDrawerView(
     search_query: String,
     is_visible: bool,
     #[props(default)] drawer_cols: Option<usize>,
+    #[props(default)] popularity_epoch: usize,
     #[props(default)] on_select_card: Option<EventHandler<u32>>,
 ) -> Element {
     let mut section_anchors = use_signal(Vec::<usize>::new);
-    let mut section_searches = use_signal(Vec::<String>::new);
+    let mut section_searches = use_signal(SectionSearchDebounceList::new);
     let mut section_filters = use_signal(Vec::<CardSearchFilter>::new);
     let mut section_filter_open = use_signal(Vec::<bool>::new);
     let mut section_reset_epochs = use_signal(Vec::<usize>::new);
+    let section_filter_cache = use_hook(|| {
+        Rc::new(std::cell::RefCell::new(Vec::<
+            Option<CachedSectionFilteredCards>,
+        >::new()))
+    });
     let last_context =
         use_hook(|| Rc::new(std::cell::RefCell::new((current_card_id, None::<String>))));
     let expanded_cache =
@@ -525,8 +756,9 @@ pub fn RequirementDrawerView(
             section_anchors.write().clear();
         }
         if !section_searches.peek().is_empty() {
-            section_searches.write().clear();
+            section_searches.write().reset_all();
         }
+        section_filter_cache.borrow_mut().clear();
         if !section_filters.peek().is_empty() {
             section_filters.write().clear();
         }
@@ -539,14 +771,15 @@ pub fn RequirementDrawerView(
     }
 
     let idx_rc = card_index();
+    let index_len = idx_rc.cards().len();
     let expanded_requirements: Rc<[ResolvedRequirementSet]> = if active_req.is_some() {
-        let reqs_ptr = Rc::as_ptr(&card_requirements);
-        let index_ptr = Rc::as_ptr(&idx_rc);
         let mut cache_borrow = expanded_cache.borrow_mut();
         let hit = cache_borrow.as_ref().and_then(|c| {
             if c.card_id == current_card_id
-                && std::ptr::eq(c.reqs_ptr, reqs_ptr)
-                && std::ptr::eq(c.index_ptr, index_ptr)
+                && Rc::ptr_eq(&c.reqs, &card_requirements)
+                && Rc::ptr_eq(&c.index, &idx_rc)
+                && c.index_len == index_len
+                && c.popularity_epoch == popularity_epoch
                 && c.active_query == active_req
             {
                 Some(c.expanded.clone())
@@ -565,16 +798,26 @@ pub fn RequirementDrawerView(
             ));
             *cache_borrow = Some(CachedExpandedRequirements {
                 card_id: current_card_id,
-                reqs_ptr,
-                index_ptr,
+                reqs: Rc::clone(&card_requirements),
+                index: Rc::clone(&idx_rc),
+                index_len,
+                popularity_epoch,
                 active_query: active_req.clone(),
                 expanded: computed.clone(),
             });
             computed
         }
     } else {
+        if expanded_cache.borrow().is_some() {
+            *expanded_cache.borrow_mut() = None;
+        }
         card_requirements
     };
+    if section_filter_cache.borrow().len() > expanded_requirements.len() {
+        section_filter_cache
+            .borrow_mut()
+            .truncate(expanded_requirements.len());
+    }
 
     let group_count = expanded_requirements.len().max(1);
     let resolved_cols = drawer_cols.unwrap_or_else(|| {
@@ -632,11 +875,14 @@ pub fn RequirementDrawerView(
                             let friendly_title = format_friendly_group_title(&set.label);
                             let tip_opt = friendly_ruling_tip(&set.query, &set.rule_note);
                             let total_unfiltered = set.cards.len();
-                            let search_val = section_searches
-                                .read()
-                                .get(set_idx)
-                                .cloned()
-                                .unwrap_or_default();
+                            let (draft_search_val, committed_search_val, is_search_pending) = {
+                                let searches = section_searches.read();
+                                (
+                                    searches.draft_query(set_idx).to_string(),
+                                    searches.committed_query(set_idx).to_string(),
+                                    searches.is_pending(set_idx),
+                                )
+                            };
                             let entry_filter = section_filters
                                 .read()
                                 .get(set_idx)
@@ -653,7 +899,7 @@ pub fn RequirementDrawerView(
                                 .unwrap_or(false);
 
                             let anchor_idx = section_anchors.read().get(set_idx).copied().unwrap_or(0);
-                            let (
+                            let SectionPageDisplay {
                                 match_count,
                                 current_page,
                                 total_pages,
@@ -662,51 +908,23 @@ pub fn RequirementDrawerView(
                                 range_start,
                                 range_end,
                                 visible_cards,
-                            ) = if search_val.trim().is_empty()
-                                && !has_entry_facets
-                                && !has_entry_sort
-                            {
-                                let count = set.cards.len();
-                                let requested_page =
-                                    compute_retiled_page(anchor_idx, section_page_size, count);
-                                let page_slice =
-                                    paginate_items(&set.cards, requested_page, section_page_size);
-                                (
-                                    count,
-                                    page_slice.page,
-                                    page_slice.total_pages,
-                                    page_slice.has_prev,
-                                    page_slice.has_next,
-                                    page_slice.display_start,
-                                    page_slice.display_end,
-                                    page_slice.items,
-                                )
-                            } else {
-                                let filtered_refs = filter_similar_cards_refs(
-                                    &set.cards,
-                                    &search_val,
-                                    &entry_filter,
-                                    Some(&idx_rc),
-                                );
-                                let count = filtered_refs.len();
-                                let requested_page =
-                                    compute_retiled_page(anchor_idx, section_page_size, count);
-                                let page_slice = paginate_items(
-                                    &filtered_refs,
-                                    requested_page,
-                                    section_page_size,
-                                );
-                                (
-                                    count,
-                                    page_slice.page,
-                                    page_slice.total_pages,
-                                    page_slice.has_prev,
-                                    page_slice.has_next,
-                                    page_slice.display_start,
-                                    page_slice.display_end,
-                                    page_slice.items.into_iter().cloned().collect(),
-                                )
-                            };
+                            } = resolve_section_page_cards(
+                                SectionPoolOwner::RequirementSets(
+                                    Rc::clone(&expanded_requirements),
+                                    set_idx,
+                                ),
+                                set_idx,
+                                &committed_search_val,
+                                is_search_pending,
+                                &entry_filter,
+                                has_entry_facets,
+                                has_entry_sort,
+                                anchor_idx,
+                                section_page_size,
+                                &idx_rc,
+                                popularity_epoch,
+                                &section_filter_cache,
+                            );
                             let count_word = if match_count == 1 { "card" } else { "cards" };
                             let total_count_word = if total_unfiltered == 1 { "card" } else { "cards" };
 
@@ -719,7 +937,7 @@ pub fn RequirementDrawerView(
                                         div { class: "requirement-set-title",
                                             "{friendly_title} "
                                             span { class: "req-match-count",
-                                                if search_val.trim().is_empty() && !has_entry_facets {
+                                                if committed_search_val.trim().is_empty() && !has_entry_facets {
                                                     "({match_count} {count_word})"
                                                 } else {
                                                     "({match_count} of {total_unfiltered} {total_count_word})"
@@ -742,19 +960,50 @@ pub fn RequirementDrawerView(
                                                 autocapitalize: "off",
                                                 spellcheck: "false",
                                                 placeholder: "Filter {friendly_title} by name...",
-                                                value: "{search_val}",
+                                                value: "{draft_search_val}",
+                                                onkeydown: move |evt| {
+                                                    if evt.key() == Key::Enter {
+                                                        evt.prevent_default();
+                                                        if section_searches.peek().is_pending(set_idx)
+                                                            && section_searches.write().flush_now(set_idx)
+                                                        {
+                                                            vec_set(&mut section_anchors.write(), set_idx, 0);
+                                                        }
+                                                    }
+                                                },
                                                 oninput: move |evt| {
                                                     let val = evt.value();
-                                                    vec_set(&mut section_searches.write(), set_idx, val);
-                                                    vec_set(&mut section_anchors.write(), set_idx, 0);
+                                                    let token_opt =
+                                                        section_searches.write().edit(set_idx, &val);
+                                                    if let Some(token) = token_opt {
+                                                        spawn(async move {
+                                                            sleep_ms(SEARCH_DEBOUNCE_MS).await;
+                                                            if !section_searches
+                                                                .peek()
+                                                                .can_commit(set_idx, token)
+                                                            {
+                                                                return;
+                                                            }
+                                                            let did_commit = section_searches
+                                                                .write()
+                                                                .commit_if_current(set_idx, token);
+                                                            if did_commit {
+                                                                vec_set(
+                                                                    &mut section_anchors.write(),
+                                                                    set_idx,
+                                                                    0,
+                                                                );
+                                                            }
+                                                        });
+                                                    }
                                                 },
                                             }
-                                            if !search_val.is_empty() {
+                                            if !draft_search_val.is_empty() || !committed_search_val.is_empty() {
                                                 button {
                                                     r#type: "button",
                                                     class: "pagination-btn similar-search-clear",
                                                     onclick: move |_| {
-                                                        vec_set(&mut section_searches.write(), set_idx, String::new());
+                                                        section_searches.write().set_immediate(set_idx, "");
                                                         vec_set(&mut section_anchors.write(), set_idx, 0);
                                                     },
                                                     "Clear"
@@ -769,6 +1018,9 @@ pub fn RequirementDrawerView(
                                                     value: "{sec_sort_field.code()}",
                                                     onchange: move |evt| {
                                                         if let Some(next_field) = CardSortField::from_code(&evt.value()) {
+                                                            if section_searches.peek().is_pending(set_idx) {
+                                                                section_searches.write().flush_now(set_idx);
+                                                            }
                                                             let mut next_f = section_filters.read().get(set_idx).cloned().unwrap_or_default();
                                                             next_f.set_sort_field(next_field);
                                                             vec_set(&mut section_filters.write(), set_idx, next_f);
@@ -791,6 +1043,9 @@ pub fn RequirementDrawerView(
                                                     "data-sort-dir": "{sec_sort_dir.code()}",
                                                     title: "Toggle ascending / descending sort order",
                                                     onclick: move |_| {
+                                                        if section_searches.peek().is_pending(set_idx) {
+                                                            section_searches.write().flush_now(set_idx);
+                                                        }
                                                         let mut next_f = section_filters.read().get(set_idx).cloned().unwrap_or_default();
                                                         next_f.toggle_sort_direction();
                                                         vec_set(&mut section_filters.write(), set_idx, next_f);
@@ -829,6 +1084,9 @@ pub fn RequirementDrawerView(
                                                     class: "filter-chip mdm-reset-chip",
                                                     "data-section-filter-reset": "{set_idx}",
                                                     onclick: move |_| {
+                                                        if section_searches.peek().is_pending(set_idx) {
+                                                            section_searches.write().flush_now(set_idx);
+                                                        }
                                                         vec_set(&mut section_filters.write(), set_idx, CardSearchFilter::default());
                                                         let next_ep = section_reset_epochs.read().get(set_idx).copied().unwrap_or(0) + 1;
                                                         vec_set(&mut section_reset_epochs.write(), set_idx, next_ep);
@@ -842,6 +1100,9 @@ pub fn RequirementDrawerView(
                                             class: "similar-pagination-controls",
                                             "data-similar-pagination": "{set_idx}",
                                             onkeydown: move |evt| {
+                                                if is_search_pending {
+                                                    return;
+                                                }
                                                 match evt.key() {
                                                     Key::ArrowLeft if current_page > 0 => {
                                                         evt.prevent_default();
@@ -866,9 +1127,9 @@ pub fn RequirementDrawerView(
                                                 r#type: "button",
                                                 class: "pagination-btn pagination-prev",
                                                 "data-page-action": "prev",
-                                                disabled: !has_prev,
+                                                disabled: is_search_pending || !has_prev,
                                                 onclick: move |_| {
-                                                    if current_page > 0 {
+                                                    if !is_search_pending && current_page > 0 {
                                                         vec_set(
                                                             &mut section_anchors.write(),
                                                             set_idx,
@@ -894,9 +1155,9 @@ pub fn RequirementDrawerView(
                                                 r#type: "button",
                                                 class: "pagination-btn pagination-next",
                                                 "data-page-action": "next",
-                                                disabled: !has_next,
+                                                disabled: is_search_pending || !has_next,
                                                 onclick: move |_| {
-                                                    if has_next {
+                                                    if !is_search_pending && has_next {
                                                         vec_set(
                                                             &mut section_anchors.write(),
                                                             set_idx,
@@ -924,6 +1185,9 @@ pub fn RequirementDrawerView(
                                                     pool_cards: Some(section_pool_cards),
                                                     reset_epoch: sec_reset_ep,
                                                     on_change: move |next_filter: CardSearchFilter| {
+                                                        if section_searches.peek().is_pending(set_idx) {
+                                                            section_searches.write().flush_now(set_idx);
+                                                        }
                                                         vec_set(&mut section_filters.write(), set_idx, next_filter);
                                                         vec_set(&mut section_anchors.write(), set_idx, 0);
                                                     },
@@ -940,11 +1204,15 @@ pub fn RequirementDrawerView(
 
                                     div {
                                         class: "requirement-pills",
+                                        "aria-busy": "{is_search_pending}",
                                         "data-grid-cols": "{section_tiling.cols}",
                                         "data-grid-rows": "{section_tiling.rows}",
                                         "data-page-size": "{section_page_size}",
                                         "data-anchor-index": "{anchor_idx}",
                                         onkeydown: move |evt| {
+                                            if is_search_pending {
+                                                return;
+                                            }
                                             match evt.key() {
                                                 Key::ArrowLeft if current_page > 0 => {
                                                     evt.prevent_default();
@@ -965,7 +1233,9 @@ pub fn RequirementDrawerView(
                                                 _ => {}
                                             }
                                         },
-                                        if visible_cards.is_empty() {
+                                        if is_search_pending {
+                                            CardListLoadingView {}
+                                        } else if visible_cards.is_empty() {
                                             span { class: "req-empty-note", "No matching cards found for this filter." }
                                         } else {
                                             for c in visible_cards {
@@ -1063,13 +1333,19 @@ pub fn ArchetypeMembershipView(
     search_query: String,
     is_visible: bool,
     #[props(default)] drawer_cols: Option<usize>,
+    #[props(default)] popularity_epoch: usize,
     #[props(default)] on_select_card: Option<EventHandler<u32>>,
 ) -> Element {
     let mut section_anchors = use_signal(Vec::<usize>::new);
-    let mut section_searches = use_signal(Vec::<String>::new);
+    let mut section_searches = use_signal(SectionSearchDebounceList::new);
     let mut section_filters = use_signal(Vec::<CardSearchFilter>::new);
     let mut section_filter_open = use_signal(Vec::<bool>::new);
     let mut section_reset_epochs = use_signal(Vec::<usize>::new);
+    let section_filter_cache = use_hook(|| {
+        Rc::new(std::cell::RefCell::new(Vec::<
+            Option<CachedSectionFilteredCards>,
+        >::new()))
+    });
     let mut focused_archetype = use_signal(|| None::<usize>);
     let last_card_context = use_hook(|| {
         Rc::new(std::cell::RefCell::new((
@@ -1096,8 +1372,9 @@ pub fn ArchetypeMembershipView(
             section_anchors.write().clear();
         }
         if !section_searches.peek().is_empty() {
-            section_searches.write().clear();
+            section_searches.write().reset_all();
         }
+        section_filter_cache.borrow_mut().clear();
         if !section_filters.peek().is_empty() {
             section_filters.write().clear();
         }
@@ -1111,6 +1388,9 @@ pub fn ArchetypeMembershipView(
 
     let idx_rc = card_index();
     let total_archetypes = archetype_sections.len();
+    if section_filter_cache.borrow().len() > total_archetypes {
+        section_filter_cache.borrow_mut().truncate(total_archetypes);
+    }
     let active_focus = focused_archetype().filter(|&idx| idx < total_archetypes);
     let visible_group_count = if active_focus.is_some() {
         1
@@ -1177,6 +1457,12 @@ pub fn ArchetypeMembershipView(
                             class: "filter-chip",
                             id: "show-all-archetypes-btn",
                             onclick: move |_| {
+                                if section_searches.peek().has_any_pending() {
+                                    let mut anchors = section_anchors.write();
+                                    section_searches.write().flush_all_pending(|idx| {
+                                        vec_set(&mut anchors, idx, 0);
+                                    });
+                                }
                                 focused_archetype.set(None);
                             },
                             "Show all {total_archetypes} archetypes"
@@ -1200,6 +1486,12 @@ pub fn ArchetypeMembershipView(
                                 },
                                 "data-archetype-chip": "all",
                                 onclick: move |_| {
+                                    if section_searches.peek().has_any_pending() {
+                                        let mut anchors = section_anchors.write();
+                                        section_searches.write().flush_all_pending(|idx| {
+                                            vec_set(&mut anchors, idx, 0);
+                                        });
+                                    }
                                     focused_archetype.set(None);
                                 },
                                 span { class: "archetype-chip-name", "All Archetypes" }
@@ -1235,6 +1527,12 @@ pub fn ArchetypeMembershipView(
                                         "data-setcode": "{setcode_attr}",
                                         onclick: move |_| {
                                             if total_archetypes > 1 {
+                                                if section_searches.peek().has_any_pending() {
+                                                    let mut anchors = section_anchors.write();
+                                                    section_searches.write().flush_all_pending(|idx| {
+                                                        vec_set(&mut anchors, idx, 0);
+                                                    });
+                                                }
                                                 if focused_archetype() == Some(chip_idx) {
                                                     focused_archetype.set(None);
                                                 } else {
@@ -1288,11 +1586,14 @@ pub fn ArchetypeMembershipView(
                                 "Support Card"
                             };
                             let total_unfiltered = arch_sec.cards.len();
-                            let search_val = section_searches
-                                .read()
-                                .get(sec_idx)
-                                .cloned()
-                                .unwrap_or_default();
+                            let (draft_search_val, committed_search_val, is_search_pending) = {
+                                let searches = section_searches.read();
+                                (
+                                    searches.draft_query(sec_idx).to_string(),
+                                    searches.committed_query(sec_idx).to_string(),
+                                    searches.is_pending(sec_idx),
+                                )
+                            };
                             let entry_filter = section_filters
                                 .read()
                                 .get(sec_idx)
@@ -1309,7 +1610,7 @@ pub fn ArchetypeMembershipView(
                                 .unwrap_or(false);
 
                             let anchor_idx = section_anchors.read().get(sec_idx).copied().unwrap_or(0);
-                            let (
+                            let SectionPageDisplay {
                                 match_count,
                                 current_page,
                                 total_pages,
@@ -1318,54 +1619,20 @@ pub fn ArchetypeMembershipView(
                                 range_start,
                                 range_end,
                                 visible_cards,
-                            ) = if search_val.trim().is_empty()
-                                && !has_entry_facets
-                                && !has_entry_sort
-                            {
-                                let count = arch_sec.cards.len();
-                                let requested_page =
-                                    compute_retiled_page(anchor_idx, section_page_size, count);
-                                let page_slice = paginate_items(
-                                    &arch_sec.cards,
-                                    requested_page,
-                                    section_page_size,
-                                );
-                                (
-                                    count,
-                                    page_slice.page,
-                                    page_slice.total_pages,
-                                    page_slice.has_prev,
-                                    page_slice.has_next,
-                                    page_slice.display_start,
-                                    page_slice.display_end,
-                                    page_slice.items,
-                                )
-                            } else {
-                                let filtered_refs = filter_similar_cards_refs(
-                                    &arch_sec.cards,
-                                    &search_val,
-                                    &entry_filter,
-                                    Some(&idx_rc),
-                                );
-                                let count = filtered_refs.len();
-                                let requested_page =
-                                    compute_retiled_page(anchor_idx, section_page_size, count);
-                                let page_slice = paginate_items(
-                                    &filtered_refs,
-                                    requested_page,
-                                    section_page_size,
-                                );
-                                (
-                                    count,
-                                    page_slice.page,
-                                    page_slice.total_pages,
-                                    page_slice.has_prev,
-                                    page_slice.has_next,
-                                    page_slice.display_start,
-                                    page_slice.display_end,
-                                    page_slice.items.into_iter().cloned().collect(),
-                                )
-                            };
+                            } = resolve_section_page_cards(
+                                SectionPoolOwner::SummarySlice(Rc::clone(&arch_sec.cards)),
+                                sec_idx,
+                                &committed_search_val,
+                                is_search_pending,
+                                &entry_filter,
+                                has_entry_facets,
+                                has_entry_sort,
+                                anchor_idx,
+                                section_page_size,
+                                &idx_rc,
+                                popularity_epoch,
+                                &section_filter_cache,
+                            );
                             let count_word = if match_count == 1 { "card" } else { "cards" };
                             let total_count_word = if total_unfiltered == 1 { "card" } else { "cards" };
 
@@ -1381,7 +1648,7 @@ pub fn ArchetypeMembershipView(
                                         div { class: "requirement-set-title",
                                             "{arch_title} "
                                             span { class: "req-match-count",
-                                                if search_val.trim().is_empty() && !has_entry_facets {
+                                                if committed_search_val.trim().is_empty() && !has_entry_facets {
                                                     "({match_count} {count_word})"
                                                 } else {
                                                     "({match_count} of {total_unfiltered} {total_count_word})"
@@ -1408,19 +1675,50 @@ pub fn ArchetypeMembershipView(
                                                 autocapitalize: "off",
                                                 spellcheck: "false",
                                                 placeholder: "Filter {arch_raw_name} cards by name...",
-                                                value: "{search_val}",
+                                                value: "{draft_search_val}",
+                                                onkeydown: move |evt| {
+                                                    if evt.key() == Key::Enter {
+                                                        evt.prevent_default();
+                                                        if section_searches.peek().is_pending(sec_idx)
+                                                            && section_searches.write().flush_now(sec_idx)
+                                                        {
+                                                            vec_set(&mut section_anchors.write(), sec_idx, 0);
+                                                        }
+                                                    }
+                                                },
                                                 oninput: move |evt| {
                                                     let val = evt.value();
-                                                    vec_set(&mut section_searches.write(), sec_idx, val);
-                                                    vec_set(&mut section_anchors.write(), sec_idx, 0);
+                                                    let token_opt =
+                                                        section_searches.write().edit(sec_idx, &val);
+                                                    if let Some(token) = token_opt {
+                                                        spawn(async move {
+                                                            sleep_ms(SEARCH_DEBOUNCE_MS).await;
+                                                            if !section_searches
+                                                                .peek()
+                                                                .can_commit(sec_idx, token)
+                                                            {
+                                                                return;
+                                                            }
+                                                            let did_commit = section_searches
+                                                                .write()
+                                                                .commit_if_current(sec_idx, token);
+                                                            if did_commit {
+                                                                vec_set(
+                                                                    &mut section_anchors.write(),
+                                                                    sec_idx,
+                                                                    0,
+                                                                );
+                                                            }
+                                                        });
+                                                    }
                                                 },
                                             }
-                                            if !search_val.is_empty() {
+                                            if !draft_search_val.is_empty() || !committed_search_val.is_empty() {
                                                 button {
                                                     r#type: "button",
                                                     class: "pagination-btn similar-search-clear",
                                                     onclick: move |_| {
-                                                        vec_set(&mut section_searches.write(), sec_idx, String::new());
+                                                        section_searches.write().set_immediate(sec_idx, "");
                                                         vec_set(&mut section_anchors.write(), sec_idx, 0);
                                                     },
                                                     "Clear"
@@ -1435,6 +1733,9 @@ pub fn ArchetypeMembershipView(
                                                     value: "{sec_sort_field.code()}",
                                                     onchange: move |evt| {
                                                         if let Some(next_field) = CardSortField::from_code(&evt.value()) {
+                                                            if section_searches.peek().is_pending(sec_idx) {
+                                                                section_searches.write().flush_now(sec_idx);
+                                                            }
                                                             let mut next_f = section_filters.read().get(sec_idx).cloned().unwrap_or_default();
                                                             next_f.set_sort_field(next_field);
                                                             vec_set(&mut section_filters.write(), sec_idx, next_f);
@@ -1457,6 +1758,9 @@ pub fn ArchetypeMembershipView(
                                                     "data-sort-dir": "{sec_sort_dir.code()}",
                                                     title: "Toggle ascending / descending sort order",
                                                     onclick: move |_| {
+                                                        if section_searches.peek().is_pending(sec_idx) {
+                                                            section_searches.write().flush_now(sec_idx);
+                                                        }
                                                         let mut next_f = section_filters.read().get(sec_idx).cloned().unwrap_or_default();
                                                         next_f.toggle_sort_direction();
                                                         vec_set(&mut section_filters.write(), sec_idx, next_f);
@@ -1495,6 +1799,9 @@ pub fn ArchetypeMembershipView(
                                                     class: "filter-chip mdm-reset-chip",
                                                     "data-archetype-filter-reset": "{sec_idx}",
                                                     onclick: move |_| {
+                                                        if section_searches.peek().is_pending(sec_idx) {
+                                                            section_searches.write().flush_now(sec_idx);
+                                                        }
                                                         vec_set(&mut section_filters.write(), sec_idx, CardSearchFilter::default());
                                                         let next_ep = section_reset_epochs.read().get(sec_idx).copied().unwrap_or(0) + 1;
                                                         vec_set(&mut section_reset_epochs.write(), sec_idx, next_ep);
@@ -1508,6 +1815,9 @@ pub fn ArchetypeMembershipView(
                                             class: "similar-pagination-controls",
                                             "data-archetype-pagination": "{sec_idx}",
                                             onkeydown: move |evt| {
+                                                if is_search_pending {
+                                                    return;
+                                                }
                                                 match evt.key() {
                                                     Key::ArrowLeft if current_page > 0 => {
                                                         evt.prevent_default();
@@ -1532,9 +1842,9 @@ pub fn ArchetypeMembershipView(
                                                 r#type: "button",
                                                 class: "pagination-btn pagination-prev",
                                                 "data-page-action": "prev",
-                                                disabled: !has_prev,
+                                                disabled: is_search_pending || !has_prev,
                                                 onclick: move |_| {
-                                                    if current_page > 0 {
+                                                    if !is_search_pending && current_page > 0 {
                                                         vec_set(
                                                             &mut section_anchors.write(),
                                                             sec_idx,
@@ -1560,9 +1870,9 @@ pub fn ArchetypeMembershipView(
                                                 r#type: "button",
                                                 class: "pagination-btn pagination-next",
                                                 "data-page-action": "next",
-                                                disabled: !has_next,
+                                                disabled: is_search_pending || !has_next,
                                                 onclick: move |_| {
-                                                    if has_next {
+                                                    if !is_search_pending && has_next {
                                                         vec_set(
                                                             &mut section_anchors.write(),
                                                             sec_idx,
@@ -1589,6 +1899,9 @@ pub fn ArchetypeMembershipView(
                                                     pool_cards: Some(arch_sec.cards.clone()),
                                                     reset_epoch: sec_reset_ep,
                                                     on_change: move |next_filter: CardSearchFilter| {
+                                                        if section_searches.peek().is_pending(sec_idx) {
+                                                            section_searches.write().flush_now(sec_idx);
+                                                        }
                                                         vec_set(&mut section_filters.write(), sec_idx, next_filter);
                                                         vec_set(&mut section_anchors.write(), sec_idx, 0);
                                                     },
@@ -1599,11 +1912,15 @@ pub fn ArchetypeMembershipView(
 
                                     div {
                                         class: "requirement-pills",
+                                        "aria-busy": "{is_search_pending}",
                                         "data-grid-cols": "{section_tiling.cols}",
                                         "data-grid-rows": "{section_tiling.rows}",
                                         "data-page-size": "{section_page_size}",
                                         "data-anchor-index": "{anchor_idx}",
                                         onkeydown: move |evt| {
+                                            if is_search_pending {
+                                                return;
+                                            }
                                             match evt.key() {
                                                 Key::ArrowLeft if current_page > 0 => {
                                                     evt.prevent_default();
@@ -1624,7 +1941,9 @@ pub fn ArchetypeMembershipView(
                                                 _ => {}
                                             }
                                         },
-                                        if visible_cards.is_empty() {
+                                        if is_search_pending {
+                                            CardListLoadingView {}
+                                        } else if visible_cards.is_empty() {
                                             span { class: "req-empty-note", "No matching cards found for this filter." }
                                         } else {
                                             for c in visible_cards {
@@ -2470,6 +2789,166 @@ pub(crate) mod tests {
             css.contains("@media (min-width: 481px) and (max-width: 1120px) and (max-height: 520px)")
                 && css.contains(".card-hover-preview.visible {\n    display: none !important;"),
             "styles.css must enable 2-column landscape layout from min-width: 481px and hide .card-hover-preview on mobile/compact viewports"
+        );
+    }
+
+    #[test]
+    fn section_filter_cache_retains_rc_against_aba_and_invalidates_on_index_or_popularity_epoch() {
+        let index = Rc::new(CardIndex::builtin_demo_index());
+        let all_summaries: Vec<CardSummary> = index.cards().iter().map(CardSummary::from).collect();
+        assert!(all_summaries.len() >= 4);
+
+        let filter_cache =
+            std::cell::RefCell::new(Vec::<Option<CachedSectionFilteredCards>>::new());
+        let default_filter = CardSearchFilter::default();
+
+        // 1. Repeated Studio-style pool replacements (`Rc<[ResolvedRequirementSet]>` and `Rc<[CardSummary]>`)
+        //    where caller drops the previous `Rc` before allocating the next one must NEVER suffer an ABA
+        //    false hit because `CachedSectionFilteredCards` retains an owning `Rc` to the active pool.
+        for window in all_summaries.windows(2).take(4) {
+            let target_name = window[0].name.clone();
+            let req_sets: Rc<[ResolvedRequirementSet]> = Rc::from(vec![ResolvedRequirementSet {
+                label: "Studio Mentions".to_string(),
+                rule_note: String::new(),
+                query: CardQuery::NamedCard(window[0].id),
+                cards: window.to_vec(),
+            }]);
+            let first = resolve_section_page_cards(
+                SectionPoolOwner::RequirementSets(Rc::clone(&req_sets), 0),
+                0,
+                &target_name,
+                false,
+                &default_filter,
+                false,
+                false,
+                0,
+                20,
+                &index,
+                0,
+                &filter_cache,
+            );
+            assert!(
+                first.visible_cards.iter().any(|c| c.id == window[0].id),
+                "expected fresh pool card {} in filtered results",
+                window[0].name
+            );
+            let cached_matched_rc = filter_cache.borrow()[0]
+                .as_ref()
+                .expect("cache slot 0 populated")
+                .matched
+                .clone();
+
+            // Repeating with the exact same `Rc` + key must hit cache (`Rc::ptr_eq` on `matched`)
+            let _second = resolve_section_page_cards(
+                SectionPoolOwner::RequirementSets(req_sets, 0),
+                0,
+                &target_name,
+                false,
+                &default_filter,
+                false,
+                false,
+                0,
+                20,
+                &index,
+                0,
+                &filter_cache,
+            );
+            let cached_after_hit = filter_cache.borrow()[0].as_ref().unwrap().matched.clone();
+            assert!(
+                Rc::ptr_eq(&cached_matched_rc, &cached_after_hit),
+                "identical Rc + query + epoch must hit CachedSectionFilteredCards"
+            );
+            // `req_sets` is dropped at end of iteration while `filter_cache` still retains its own `Rc`!
+        }
+
+        // 2. Archetype `SummarySlice` owner + `popularity_epoch` invalidation:
+        //    bumping `popularity_epoch` (e.g. after `Rc::make_mut` popularity sidecar update)
+        //    invalidates the cached slice even when `pool_owner`, `query`, and `filter` are unchanged.
+        let summary_rc: Rc<[CardSummary]> = Rc::from(all_summaries.clone());
+        let mut pop_sort_filter = CardSearchFilter::default();
+        pop_sort_filter.set_sort_field(CardSortField::Popularity);
+        pop_sort_filter.toggle_sort_direction(); // explicit sort (`has_explicit_sort() == true`)
+
+        let _ = resolve_section_page_cards(
+            SectionPoolOwner::SummarySlice(Rc::clone(&summary_rc)),
+            0,
+            "",
+            false,
+            &pop_sort_filter,
+            false,
+            true,
+            0,
+            20,
+            &index,
+            0,
+            &filter_cache,
+        );
+        let epoch0_matched = filter_cache.borrow()[0].as_ref().unwrap().matched.clone();
+
+        // Same `popularity_epoch` (0) -> cache hit
+        let _ = resolve_section_page_cards(
+            SectionPoolOwner::SummarySlice(Rc::clone(&summary_rc)),
+            0,
+            "",
+            false,
+            &pop_sort_filter,
+            false,
+            true,
+            0,
+            20,
+            &index,
+            0,
+            &filter_cache,
+        );
+        assert!(Rc::ptr_eq(
+            &epoch0_matched,
+            &filter_cache.borrow()[0].as_ref().unwrap().matched
+        ));
+
+        // Bumped `popularity_epoch` (1) -> cache miss & recomputation
+        let _ = resolve_section_page_cards(
+            SectionPoolOwner::SummarySlice(Rc::clone(&summary_rc)),
+            0,
+            "",
+            false,
+            &pop_sort_filter,
+            false,
+            true,
+            0,
+            20,
+            &index,
+            1,
+            &filter_cache,
+        );
+        let epoch1_matched = filter_cache.borrow()[0].as_ref().unwrap().matched.clone();
+        assert!(
+            !Rc::ptr_eq(&epoch0_matched, &epoch1_matched),
+            "bumping popularity_epoch must invalidate CachedSectionFilteredCards"
+        );
+
+        // Smaller `CardIndex` (`index_len` change) also invalidates cleanly
+        let smaller_index = Rc::new(CardIndex::from_cards_and_archetypes(
+            index.cards()[..2].to_vec(),
+            Vec::new(),
+        ));
+        let _ = resolve_section_page_cards(
+            SectionPoolOwner::SummarySlice(summary_rc),
+            0,
+            "",
+            false,
+            &pop_sort_filter,
+            false,
+            true,
+            0,
+            20,
+            &smaller_index,
+            1,
+            &filter_cache,
+        );
+        let smaller_idx_matched = filter_cache.borrow()[0].as_ref().unwrap().matched.clone();
+        assert!(
+            !Rc::ptr_eq(&epoch1_matched, &smaller_idx_matched),
+            "changing CardIndex / index_len must invalidate CachedSectionFilteredCards"
         );
     }
 }

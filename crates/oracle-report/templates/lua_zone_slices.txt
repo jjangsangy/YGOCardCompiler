@@ -1,0 +1,23 @@
+## Lua AST vs. Compiler Disagreement Work-Slices (Dimension: `{{ dim_code }}` — {{ dim_label }}, Showing `{{ shown }}` of `{{ total_matching }}` disagreeing card(s), `--limit {{ limit }}`)
+- **Target File Hint**: `{{ target_file_hint }}`
+
+{% for card in cards -%}
+### {{ loop.index }}. `c{{ card.card_id }}` — {{ card.card_name }} (`{{ card.cohort_label }}` | `{{ card.card_type_label }}`)
+- **Dimension (`{{ dim_code }}`)**: Lua AST=`{{ card.focus_lua }}` vs. Compiler=`{{ card.focus_comp }}`
+{% if !card.missing_fn_line.is_empty() -%}
+- **Missing in Compiler (FN)**: {{ card.missing_fn_line }}
+{% endif -%}
+{% if !card.extra_fp_line.is_empty() -%}
+- **Extra in Compiler (FP)**: {{ card.extra_fp_line }}
+{% endif -%}
+- **1. All Zones (`all`)**: Lua=`{{ card.lua_all }}` | Cmp=`{{ card.comp_all }}`
+- **2. Self Range (`self`)**: Lua=`{{ card.lua_self }}` | Cmp=`{{ card.comp_self }}`
+- **4. Aura Scope (`aura`)**: Lua=`{{ card.lua_aura }}` | Cmp=`{{ card.comp_aura }}`
+- **5a. Cost Zones (`cost`)**: Lua=`{{ card.lua_cost }}` | Cmp=`{{ card.comp_cost }}`
+- **5b/c. Target (`target` / `ctrl`)**: Lua=`{{ card.lua_target }}` (ctrl=`{{ card.lua_ctrl }}`) | Cmp=`{{ card.comp_target }}` (ctrl=`{{ card.comp_ctrl }}`)
+- **6a/b. Resolution (`from` -> `to`)**: Lua=`{{ card.lua_from }}` -> `{{ card.lua_to }}` | Cmp=`{{ card.comp_from }}` -> `{{ card.comp_to }}`
+- **6c. Directed Edges (`edges`)**: Lua=`{{ card.lua_edges }}` | Cmp=`{{ card.comp_edges }}`
+- **Card Text**:
+  > {{ card.quoted_desc }}
+
+{% endfor -%}

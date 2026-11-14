@@ -2,12 +2,14 @@ use crate::evaluator::{
     build_pattern_clusters, filter_card_records, CardComplianceRecord, OracleComplianceReport,
     PassDiagnostics, PatternCluster, ReportCliArgs,
 };
+use crate::lua_oracle::{CardZoneProfile, LuaZoneCardRecord, LuaZoneDim, LuaZoneOracleReport};
 use crate::watermarks::{
     CategoryWatermark, CohortFilter, DiagnosticPass, GapFilter, WatermarkEval,
     COARSE_FAMILY_WATERMARKS, CROSS_PASS_CLAUSE_TO_GIST_WATERMARK,
     CROSS_PASS_COST_TO_CALLOUT_WATERMARK, CROSS_PASS_STEP_TO_GIST_WATERMARK, FINE_BIT_WATERMARKS,
-    PASS_ACTIONABLE_FN_WATERMARKS, STRUCTURAL_EXTRA_DECK_WATERMARK, STRUCTURAL_PENDULUM_WATERMARK,
-    STRUCTURAL_PROMPT_WATERMARK, STRUCTURAL_SPSUMMON_WATERMARK,
+    LUA_ZONE_DIM_WATERMARKS, LUA_ZONE_ITEM_WATERMARKS, PASS_ACTIONABLE_FN_WATERMARKS,
+    STRUCTURAL_EXTRA_DECK_WATERMARK, STRUCTURAL_PENDULUM_WATERMARK, STRUCTURAL_PROMPT_WATERMARK,
+    STRUCTURAL_SPSUMMON_WATERMARK,
 };
 use askama::Template;
 use std::fs;
@@ -1276,4 +1278,756 @@ fn format_sample_list(samples: &[(u32, String)], cap: usize, code_wrap: bool) ->
         })
         .collect::<Vec<_>>()
         .join(", ")
+}
+
+// ============================================================================
+// Lua 5.4 AST 9-Dimension Zone & Controller Oracle Rendering
+// ============================================================================
+
+struct LuaSummaryDimRowView {
+    short_code: &'static str,
+    label: &'static str,
+    exact_cards: usize,
+    min_exact_wm: usize,
+    disagreed_cards: usize,
+    max_disagreed_wm: usize,
+    exact_pct: String,
+    tp: usize,
+    min_tp_wm: usize,
+    fn_count: usize,
+    max_fn_wm: usize,
+    fp: usize,
+    max_fp_wm: usize,
+    precision_sort_val: String,
+    precision_pct: String,
+    precision_bar_pct: String,
+    recall_sort_val: String,
+    recall_pct: String,
+    recall_bar_pct: String,
+    f1_sort_val: String,
+    f1_pct: String,
+    status_cls: &'static str,
+    status: &'static str,
+}
+
+struct LuaSummaryItemRowView {
+    dim_code: &'static str,
+    dim_label: &'static str,
+    item_key: &'static str,
+    tp: usize,
+    min_tp_wm: usize,
+    fn_count: usize,
+    max_fn_wm: usize,
+    fp: usize,
+    max_fp_wm: usize,
+    tn: usize,
+    precision_sort_val: String,
+    precision_pct: String,
+    precision_bar_pct: String,
+    recall_sort_val: String,
+    recall_pct: String,
+    recall_bar_pct: String,
+    f1_sort_val: String,
+    f1_pct: String,
+    acc_sort_val: String,
+    accuracy_pct: String,
+    status_cls: &'static str,
+    status: &'static str,
+}
+
+struct LuaSliceCommandView {
+    label: &'static str,
+    disagreed_cards: usize,
+    samples: String,
+    cli_hint: String,
+}
+
+#[derive(Template)]
+#[template(path = "lua_zone_summary.txt")]
+struct LuaZoneSummaryTemplate {
+    cohort_label: &'static str,
+    total_evaluated_cards: usize,
+    global_helper_count: usize,
+    exact_target_pct: String,
+    exact_target_cards: usize,
+    disagreed_target_cards: usize,
+    wm_target_disagreed: usize,
+    exact_all_zones_pct: String,
+    exact_all_zones_cards: usize,
+    disagreed_all_zones_cards: usize,
+    wm_all_zones_disagreed: usize,
+    exact_self_range_pct: String,
+    exact_self_range_cards: usize,
+    disagreed_self_range_cards: usize,
+    wm_self_range_disagreed: usize,
+    exact_cost_pct: String,
+    exact_cost_cards: usize,
+    disagreed_cost_cards: usize,
+    wm_cost_disagreed: usize,
+    exact_all_dims_pct: String,
+    exact_all_dims_cards: usize,
+    dim_rows: Vec<LuaSummaryDimRowView>,
+    item_rows: Vec<LuaSummaryItemRowView>,
+    tighten_hints: Vec<String>,
+    slice_commands: Vec<LuaSliceCommandView>,
+}
+
+fn build_lua_dim_and_item_rows(
+    report: &LuaZoneOracleReport,
+    is_modern_cohort: bool,
+) -> (
+    Vec<LuaSummaryDimRowView>,
+    Vec<LuaSummaryItemRowView>,
+    Vec<String>,
+) {
+    let mut dim_rows = Vec::with_capacity(9);
+    let mut item_rows = Vec::with_capacity(48);
+    let mut tighten_hints = Vec::new();
+
+    for (idx, wm) in LUA_ZONE_DIM_WATERMARKS.iter().enumerate() {
+        let m = report.dim_aggregate_metrics[idx];
+        let ev = wm.evaluate(
+            report.exact_dim_matches[idx],
+            report.total_evaluated_cards,
+            m.tp,
+            m.fn_count,
+            m.fp,
+            is_modern_cohort,
+        );
+        if ev.is_tightenable {
+            tighten_hints.push(format!(
+                "[RATCHET TIGHTEN HINT] Lua Dim '{}': actual (exact={}, disagreed={}, tp={}, fn={}, fp={}, rec_bps={}, prec_bps={}) improved past watermark ({}, {}, {}, {}, {}, {}, {})",
+                wm.name,
+                ev.exact_cards,
+                ev.disagreed_cards,
+                ev.tp,
+                ev.fn_count,
+                ev.fp,
+                ev.recall_bps,
+                ev.precision_bps,
+                wm.min_exact_cards,
+                wm.max_disagreed_cards,
+                wm.min_tp,
+                wm.max_fn,
+                wm.max_fp,
+                wm.min_recall_bps,
+                wm.min_precision_bps,
+            ));
+        }
+        dim_rows.push(LuaSummaryDimRowView {
+            short_code: wm.dim.short_code(),
+            label: wm.name,
+            exact_cards: ev.exact_cards,
+            min_exact_wm: wm.min_exact_cards,
+            disagreed_cards: ev.disagreed_cards,
+            max_disagreed_wm: wm.max_disagreed_cards,
+            exact_pct: format!("{:.2}", ev.exact_pct),
+            tp: ev.tp,
+            min_tp_wm: wm.min_tp,
+            fn_count: ev.fn_count,
+            max_fn_wm: wm.max_fn,
+            fp: ev.fp,
+            max_fp_wm: wm.max_fp,
+            precision_sort_val: format!("{:.4}", ev.precision_pct),
+            precision_pct: format!("{:.1}", ev.precision_pct),
+            precision_bar_pct: format!("{:.1}", ev.precision_pct.clamp(0.0, 100.0)),
+            recall_sort_val: format!("{:.4}", ev.recall_pct),
+            recall_pct: format!("{:.1}", ev.recall_pct),
+            recall_bar_pct: format!("{:.1}", ev.recall_pct.clamp(0.0, 100.0)),
+            f1_sort_val: format!("{:.4}", ev.f1_pct),
+            f1_pct: format!("{:.1}", ev.f1_pct),
+            status_cls: ev.status_cls,
+            status: ev.status_lbl,
+        });
+    }
+
+    for wm in &LUA_ZONE_ITEM_WATERMARKS {
+        let m = report.item_metrics(wm.dim, wm.item_key).unwrap_or_default();
+        let ev = wm.evaluate(m.tp, m.fn_count, m.fp, m.tn, is_modern_cohort);
+        if ev.is_tightenable {
+            tighten_hints.push(format!(
+                "[RATCHET TIGHTEN HINT] Lua Item '{}': actual (tp={}, fn={}, fp={}, rec_bps={}, prec_bps={}) improved past watermark ({}, {}, {}, {}, {})",
+                wm.label,
+                ev.tp,
+                ev.fn_count,
+                ev.fp,
+                ev.recall_bps,
+                ev.precision_bps,
+                wm.min_tp,
+                wm.max_fn,
+                wm.max_fp,
+                wm.min_recall_bps,
+                wm.min_precision_bps,
+            ));
+        }
+        item_rows.push(LuaSummaryItemRowView {
+            dim_code: wm.dim.short_code(),
+            dim_label: wm.dim.label(),
+            item_key: wm.item_key,
+            tp: ev.tp,
+            min_tp_wm: wm.min_tp,
+            fn_count: ev.fn_count,
+            max_fn_wm: wm.max_fn,
+            fp: ev.fp,
+            max_fp_wm: wm.max_fp,
+            tn: ev.tn,
+            precision_sort_val: format!("{:.4}", ev.precision_pct),
+            precision_pct: format!("{:.1}", ev.precision_pct),
+            precision_bar_pct: format!("{:.1}", ev.precision_pct.clamp(0.0, 100.0)),
+            recall_sort_val: format!("{:.4}", ev.recall_pct),
+            recall_pct: format!("{:.1}", ev.recall_pct),
+            recall_bar_pct: format!("{:.1}", ev.recall_pct.clamp(0.0, 100.0)),
+            f1_sort_val: format!("{:.4}", ev.f1_pct),
+            f1_pct: format!("{:.1}", ev.f1_pct),
+            acc_sort_val: format!("{:.4}", ev.accuracy_pct),
+            accuracy_pct: format!("{:.1}", ev.accuracy_pct),
+            status_cls: ev.status_cls,
+            status: ev.status_lbl,
+        });
+    }
+
+    (dim_rows, item_rows, tighten_hints)
+}
+
+/// Renders the Markdown executive summary for the 9-dimension Lua 5.4 AST Zone & Controller Oracle.
+pub fn render_lua_zone_summary_markdown(report: &LuaZoneOracleReport) -> String {
+    let is_modern_cohort = report.options.cohort_filter == CohortFilter::Modern;
+    let (dim_rows, item_rows, tighten_hints) =
+        build_lua_dim_and_item_rows(report, is_modern_cohort);
+
+    let mut slice_commands = Vec::new();
+    for &dim in &[
+        LuaZoneDim::TargetZones,
+        LuaZoneDim::TargetController,
+        LuaZoneDim::SelfRange,
+        LuaZoneDim::CostZones,
+        LuaZoneDim::AllZones,
+        LuaZoneDim::DirectedEdges,
+    ] {
+        let disagreed = report.filter_disagreements_by_dim(dim);
+        let samples: Vec<(u32, String)> = disagreed
+            .iter()
+            .take(3)
+            .map(|r| (r.card_id, r.card_name.clone()))
+            .collect();
+        slice_commands.push(LuaSliceCommandView {
+            label: dim.label(),
+            disagreed_cards: disagreed.len(),
+            samples: format_sample_list(&samples, 3, true),
+            cli_hint: format!(
+                "cargo run --release --bin oracle-report -- --lua-dim {} --limit 5",
+                dim.short_code()
+            ),
+        });
+    }
+
+    LuaZoneSummaryTemplate {
+        cohort_label: report.options.cohort_filter.label(),
+        total_evaluated_cards: report.total_evaluated_cards,
+        global_helper_count: report.global_helper_count,
+        exact_target_pct: format!("{:.2}", report.dim_exact_pct(LuaZoneDim::TargetZones)),
+        exact_target_cards: report.exact_dim_matches[LuaZoneDim::TargetZones as usize],
+        disagreed_target_cards: report.dim_disagreed_cards(LuaZoneDim::TargetZones),
+        wm_target_disagreed: LUA_ZONE_DIM_WATERMARKS[LuaZoneDim::TargetZones as usize]
+            .max_disagreed_cards,
+        exact_all_zones_pct: format!("{:.2}", report.dim_exact_pct(LuaZoneDim::AllZones)),
+        exact_all_zones_cards: report.exact_dim_matches[LuaZoneDim::AllZones as usize],
+        disagreed_all_zones_cards: report.dim_disagreed_cards(LuaZoneDim::AllZones),
+        wm_all_zones_disagreed: LUA_ZONE_DIM_WATERMARKS[LuaZoneDim::AllZones as usize]
+            .max_disagreed_cards,
+        exact_self_range_pct: format!("{:.2}", report.dim_exact_pct(LuaZoneDim::SelfRange)),
+        exact_self_range_cards: report.exact_dim_matches[LuaZoneDim::SelfRange as usize],
+        disagreed_self_range_cards: report.dim_disagreed_cards(LuaZoneDim::SelfRange),
+        wm_self_range_disagreed: LUA_ZONE_DIM_WATERMARKS[LuaZoneDim::SelfRange as usize]
+            .max_disagreed_cards,
+        exact_cost_pct: format!("{:.2}", report.dim_exact_pct(LuaZoneDim::CostZones)),
+        exact_cost_cards: report.exact_dim_matches[LuaZoneDim::CostZones as usize],
+        disagreed_cost_cards: report.dim_disagreed_cards(LuaZoneDim::CostZones),
+        wm_cost_disagreed: LUA_ZONE_DIM_WATERMARKS[LuaZoneDim::CostZones as usize]
+            .max_disagreed_cards,
+        exact_all_dims_pct: format!("{:.2}", report.exact_all_dims_pct()),
+        exact_all_dims_cards: report.exact_all_dims_cards,
+        dim_rows,
+        item_rows,
+        tighten_hints,
+        slice_commands,
+    }
+    .render()
+    .expect("render lua_zone_summary.txt")
+}
+
+struct LuaSliceCardView {
+    card_id: u32,
+    card_name: String,
+    cohort_label: String,
+    card_type_label: String,
+    focus_lua: String,
+    focus_comp: String,
+    missing_fn_line: String,
+    extra_fp_line: String,
+    lua_all: String,
+    comp_all: String,
+    lua_self: String,
+    comp_self: String,
+    lua_aura: String,
+    comp_aura: String,
+    lua_cost: String,
+    comp_cost: String,
+    lua_target: String,
+    comp_target: String,
+    lua_ctrl: String,
+    comp_ctrl: String,
+    lua_from: String,
+    comp_from: String,
+    lua_to: String,
+    comp_to: String,
+    lua_edges: String,
+    comp_edges: String,
+    quoted_desc: String,
+}
+
+#[derive(Template)]
+#[template(path = "lua_zone_slices.txt")]
+struct LuaZoneSlicesTemplate {
+    dim_code: &'static str,
+    dim_label: &'static str,
+    target_file_hint: &'static str,
+    shown: usize,
+    total_matching: usize,
+    limit: usize,
+    cards: Vec<LuaSliceCardView>,
+}
+
+/// Renders bounded surgical card disagreement work-slices for a specific `LuaZoneDim`.
+pub fn render_lua_zone_slices_markdown(
+    report: &LuaZoneOracleReport,
+    dim: LuaZoneDim,
+    limit: usize,
+) -> String {
+    let matching = report.filter_disagreements_by_dim(dim);
+    let shown = matching.len().min(limit);
+    let cards: Vec<LuaSliceCardView> = matching
+        .iter()
+        .take(shown)
+        .map(|rec| {
+            let lp = &rec.lua_profile;
+            let cp = &rec.compiler_profile;
+            let (fn_items, fp_items) = CardZoneProfile::diff_dimension(lp, cp, dim);
+            LuaSliceCardView {
+                card_id: rec.card_id,
+                card_name: rec.card_name.clone(),
+                cohort_label: format!("{:?}", rec.cohort),
+                card_type_label: format!("{:?}", rec.card_type),
+                focus_lua: lp.format_dimension(dim),
+                focus_comp: cp.format_dimension(dim),
+                missing_fn_line: fn_items
+                    .iter()
+                    .map(|s| format!("`{s}`"))
+                    .collect::<Vec<_>>()
+                    .join(", "),
+                extra_fp_line: fp_items
+                    .iter()
+                    .map(|s| format!("`{s}`"))
+                    .collect::<Vec<_>>()
+                    .join(", "),
+                lua_all: lp.format_dimension(LuaZoneDim::AllZones),
+                comp_all: cp.format_dimension(LuaZoneDim::AllZones),
+                lua_self: lp.format_dimension(LuaZoneDim::SelfRange),
+                comp_self: cp.format_dimension(LuaZoneDim::SelfRange),
+                lua_aura: lp.format_dimension(LuaZoneDim::AuraScope),
+                comp_aura: cp.format_dimension(LuaZoneDim::AuraScope),
+                lua_cost: lp.format_dimension(LuaZoneDim::CostZones),
+                comp_cost: cp.format_dimension(LuaZoneDim::CostZones),
+                lua_target: lp.format_dimension(LuaZoneDim::TargetZones),
+                comp_target: cp.format_dimension(LuaZoneDim::TargetZones),
+                lua_ctrl: lp.format_dimension(LuaZoneDim::TargetController),
+                comp_ctrl: cp.format_dimension(LuaZoneDim::TargetController),
+                lua_from: lp.format_dimension(LuaZoneDim::ResFrom),
+                comp_from: cp.format_dimension(LuaZoneDim::ResFrom),
+                lua_to: lp.format_dimension(LuaZoneDim::ResTo),
+                comp_to: cp.format_dimension(LuaZoneDim::ResTo),
+                lua_edges: lp.format_dimension(LuaZoneDim::DirectedEdges),
+                comp_edges: cp.format_dimension(LuaZoneDim::DirectedEdges),
+                quoted_desc: rec.desc.replace('\n', "\n  > "),
+            }
+        })
+        .collect();
+
+    LuaZoneSlicesTemplate {
+        dim_code: dim.short_code(),
+        dim_label: dim.label(),
+        target_file_hint: dim.target_file_hint(),
+        shown,
+        total_matching: matching.len(),
+        limit,
+        cards,
+    }
+    .render()
+    .expect("render lua_zone_slices.txt")
+}
+
+struct LuaWatermarkDimView {
+    ident: &'static str,
+    name: &'static str,
+    exact_cards: usize,
+    disagreed_cards: usize,
+    tp: usize,
+    fn_count: usize,
+    fp: usize,
+    recall_bps: u16,
+    precision_bps: u16,
+}
+
+struct LuaWatermarkItemView {
+    dim_ident: &'static str,
+    item_key: &'static str,
+    label: &'static str,
+    tp: usize,
+    fn_count: usize,
+    fp: usize,
+    recall_bps: u16,
+    precision_bps: u16,
+}
+
+#[derive(Template)]
+#[template(path = "lua_zone_watermarks.txt")]
+struct LuaZoneWatermarksTemplate {
+    dims: Vec<LuaWatermarkDimView>,
+    items: Vec<LuaWatermarkItemView>,
+}
+
+/// Renders calibrated Rust watermark constant arrays (`LUA_ZONE_DIM_WATERMARKS` and `LUA_ZONE_ITEM_WATERMARKS`).
+pub fn render_updated_lua_zone_watermarks_rust(report: &LuaZoneOracleReport) -> String {
+    let dims = LUA_ZONE_DIM_WATERMARKS
+        .iter()
+        .enumerate()
+        .map(|(idx, wm)| {
+            let m = report.dim_aggregate_metrics[idx];
+            let ev = wm.evaluate(
+                report.exact_dim_matches[idx],
+                report.total_evaluated_cards,
+                m.tp,
+                m.fn_count,
+                m.fp,
+                true,
+            );
+            LuaWatermarkDimView {
+                ident: wm.dim.ident(),
+                name: wm.name,
+                exact_cards: ev.exact_cards,
+                disagreed_cards: ev.disagreed_cards,
+                tp: ev.tp,
+                fn_count: ev.fn_count,
+                fp: ev.fp,
+                recall_bps: ev.recall_bps,
+                precision_bps: ev.precision_bps,
+            }
+        })
+        .collect();
+
+    let items = LUA_ZONE_ITEM_WATERMARKS
+        .iter()
+        .map(|wm| {
+            let m = report.item_metrics(wm.dim, wm.item_key).unwrap_or_default();
+            let ev = wm.evaluate(m.tp, m.fn_count, m.fp, m.tn, true);
+            LuaWatermarkItemView {
+                dim_ident: wm.dim.ident(),
+                item_key: wm.item_key,
+                label: wm.label,
+                tp: ev.tp,
+                fn_count: ev.fn_count,
+                fp: ev.fp,
+                recall_bps: ev.recall_bps,
+                precision_bps: ev.precision_bps,
+            }
+        })
+        .collect();
+
+    LuaZoneWatermarksTemplate { dims, items }
+        .render()
+        .expect("render lua_zone_watermarks.txt")
+}
+
+struct LuaHtmlDimComparisonView {
+    dim_code: &'static str,
+    lua_val: String,
+    comp_val: String,
+    badge_cls: &'static str,
+    badge_lbl: &'static str,
+}
+
+struct LuaHtmlCardRowView {
+    is_open: bool,
+    card_id: u32,
+    card_name: String,
+    cohort_name: String,
+    dims_csv: String,
+    zones_csv: String,
+    dim_zones_csv: String,
+    diff_types_csv: String,
+    search_blob: String,
+    fn_badges: Vec<String>,
+    fp_badges: Vec<String>,
+    is_exact_match: bool,
+    desc: String,
+    fn_summary_lines: Vec<String>,
+    fp_summary_lines: Vec<String>,
+    dim_comparisons: Vec<LuaHtmlDimComparisonView>,
+}
+
+#[derive(Template)]
+#[template(path = "lua_zone_report.html")]
+struct LuaZoneHtmlDashboardTemplate {
+    cohort_label: &'static str,
+    total_evaluated_cards: usize,
+    global_helper_count: usize,
+    overall_status_cls: &'static str,
+    overall_status_lbl: &'static str,
+    exact_target_pct: String,
+    exact_target_width_pct: String,
+    exact_target_cards: usize,
+    disagreed_target_cards: usize,
+    wm_target_disagreed: usize,
+    exact_all_zones_pct: String,
+    exact_all_zones_width_pct: String,
+    exact_all_zones_cards: usize,
+    disagreed_all_zones_cards: usize,
+    wm_all_zones_disagreed: usize,
+    exact_self_range_pct: String,
+    exact_self_range_width_pct: String,
+    exact_self_range_cards: usize,
+    disagreed_self_range_cards: usize,
+    wm_self_range_disagreed: usize,
+    exact_cost_pct: String,
+    exact_cost_width_pct: String,
+    exact_cost_cards: usize,
+    disagreed_cost_cards: usize,
+    wm_cost_disagreed: usize,
+    exact_all_dims_pct: String,
+    exact_all_dims_width_pct: String,
+    exact_all_dims_cards: usize,
+    dim_rows: Vec<LuaSummaryDimRowView>,
+    item_rows: Vec<LuaSummaryItemRowView>,
+    cards: Vec<LuaHtmlCardRowView>,
+}
+
+fn select_lua_html_inspector_cards<'a>(
+    report: &'a LuaZoneOracleReport,
+    args: &ReportCliArgs,
+) -> Vec<&'a LuaZoneCardRecord> {
+    let mut selected: Vec<&LuaZoneCardRecord> = if let Some(dim) = args.lua_dim_filter {
+        report.filter_disagreements_by_dim(dim)
+    } else {
+        let mut diffs: Vec<&LuaZoneCardRecord> = report
+            .card_records
+            .iter()
+            .filter(|r| !r.is_exact_match_all_dims())
+            .collect();
+        diffs.sort_by_key(|r| {
+            let p = if !r.matches_dim(LuaZoneDim::TargetZones) {
+                0u8
+            } else if !r.matches_dim(LuaZoneDim::TargetController) {
+                1u8
+            } else if !r.matches_dim(LuaZoneDim::SelfRange) {
+                2u8
+            } else if !r.matches_dim(LuaZoneDim::CostZones) {
+                3u8
+            } else {
+                4u8
+            };
+            (p, r.card_id)
+        });
+        diffs
+    };
+
+    let sample_exact_cap = 20usize;
+    let mut added_exact = 0usize;
+    for rec in &report.card_records {
+        if added_exact >= sample_exact_cap || selected.len() >= args.max_cards {
+            break;
+        }
+        if rec.is_exact_match_all_dims() && !rec.lua_profile.all_zones.is_empty() {
+            selected.push(rec);
+            added_exact += 1;
+        }
+    }
+    selected.truncate(args.max_cards);
+    selected
+}
+
+fn build_lua_html_card_row(rec: &LuaZoneCardRecord, is_open: bool) -> LuaHtmlCardRowView {
+    let lp = &rec.lua_profile;
+    let cp = &rec.compiler_profile;
+    let mut dims_vec = Vec::new();
+    let mut zones_vec: Vec<String> = Vec::new();
+    let mut dim_zones_vec: Vec<String> = Vec::new();
+    let mut has_fn = false;
+    let mut has_fp = false;
+    let mut fn_badges = Vec::new();
+    let mut fp_badges = Vec::new();
+    let mut fn_summary_lines = Vec::new();
+    let mut fp_summary_lines = Vec::new();
+    let mut dim_comparisons = Vec::with_capacity(9);
+
+    for &dim in &LuaZoneDim::ALL {
+        let code = dim.short_code();
+        let (fn_items, fp_items) = CardZoneProfile::diff_dimension(lp, cp, dim);
+        let is_match = fn_items.is_empty() && fp_items.is_empty();
+        if !is_match {
+            dims_vec.push(code);
+        }
+        if !fn_items.is_empty() {
+            has_fn = true;
+            if fn_badges.len() < 4 {
+                fn_badges.push(format!("FN {code}: {}", fn_items.join(",")));
+            }
+            fn_summary_lines.push(format!(
+                "{}: missing [{}]",
+                dim.label(),
+                fn_items.join(", ")
+            ));
+        }
+        if !fp_items.is_empty() {
+            has_fp = true;
+            if fp_badges.len() < 4 {
+                fp_badges.push(format!("FP {code}: {}", fp_items.join(",")));
+            }
+            fp_summary_lines.push(format!("{}: extra [{}]", dim.label(), fp_items.join(", ")));
+        }
+        for item in fn_items.iter().chain(fp_items.iter()) {
+            if !zones_vec.contains(item) {
+                zones_vec.push(item.clone());
+            }
+            let dz = format!("{code}:{item}");
+            if !dim_zones_vec.contains(&dz) {
+                dim_zones_vec.push(dz);
+            }
+        }
+        dim_comparisons.push(LuaHtmlDimComparisonView {
+            dim_code: code,
+            lua_val: lp.format_dimension(dim),
+            comp_val: cp.format_dimension(dim),
+            badge_cls: if is_match { "badge-ok" } else { "badge-warn" },
+            badge_lbl: if is_match { "MATCH" } else { "DIFF" },
+        });
+    }
+
+    let mut diff_types = Vec::new();
+    if has_fn {
+        diff_types.push("has-fn");
+    }
+    if has_fp {
+        diff_types.push("has-fp");
+    }
+    if !has_fn && !has_fp {
+        diff_types.push("exact");
+    }
+
+    LuaHtmlCardRowView {
+        is_open,
+        card_id: rec.card_id,
+        card_name: rec.card_name.clone(),
+        cohort_name: format!("{:?}", rec.cohort),
+        dims_csv: dims_vec.join(","),
+        zones_csv: zones_vec.join(","),
+        dim_zones_csv: dim_zones_vec.join(","),
+        diff_types_csv: diff_types.join(","),
+        search_blob: format!(
+            "c{} {} {} {}",
+            rec.card_id, rec.card_id, rec.card_name, rec.desc
+        )
+        .to_ascii_lowercase(),
+        fn_badges,
+        fp_badges,
+        is_exact_match: !has_fn && !has_fp,
+        desc: rec.desc.clone(),
+        fn_summary_lines,
+        fp_summary_lines,
+        dim_comparisons,
+    }
+}
+
+/// Renders the self-contained interactive HTML compliance dashboard for the Lua 5.4 AST 9-dimension Zone & Controller Oracle.
+pub fn render_lua_zone_html_dashboard(
+    report: &LuaZoneOracleReport,
+    args: &ReportCliArgs,
+) -> String {
+    let is_modern_cohort = report.options.cohort_filter == CohortFilter::Modern;
+    let (dim_rows, item_rows, _) = build_lua_dim_and_item_rows(report, is_modern_cohort);
+    let any_regression = dim_rows.iter().any(|r| r.status == "REGRESSION")
+        || item_rows.iter().any(|r| r.status == "REGRESSION");
+    let (overall_status_cls, overall_status_lbl) = if any_regression {
+        ("badge-err", "RATCHET REGRESSION")
+    } else if is_modern_cohort {
+        ("badge-ok", "RATCHETS PASSING")
+    } else {
+        ("badge-info", "CUSTOM COHORT")
+    };
+
+    let target_pct = report.dim_exact_pct(LuaZoneDim::TargetZones);
+    let all_zones_pct = report.dim_exact_pct(LuaZoneDim::AllZones);
+    let self_range_pct = report.dim_exact_pct(LuaZoneDim::SelfRange);
+    let cost_pct = report.dim_exact_pct(LuaZoneDim::CostZones);
+    let all_dims_pct = report.exact_all_dims_pct();
+
+    let cards: Vec<LuaHtmlCardRowView> = select_lua_html_inspector_cards(report, args)
+        .into_iter()
+        .enumerate()
+        .map(|(idx, rec)| build_lua_html_card_row(rec, idx < 3 && !rec.is_exact_match_all_dims()))
+        .collect();
+
+    LuaZoneHtmlDashboardTemplate {
+        cohort_label: report.options.cohort_filter.label(),
+        total_evaluated_cards: report.total_evaluated_cards,
+        global_helper_count: report.global_helper_count,
+        overall_status_cls,
+        overall_status_lbl,
+        exact_target_pct: format!("{target_pct:.2}"),
+        exact_target_width_pct: format!("{:.2}", target_pct.clamp(0.0, 100.0)),
+        exact_target_cards: report.exact_dim_matches[LuaZoneDim::TargetZones as usize],
+        disagreed_target_cards: report.dim_disagreed_cards(LuaZoneDim::TargetZones),
+        wm_target_disagreed: LUA_ZONE_DIM_WATERMARKS[LuaZoneDim::TargetZones as usize]
+            .max_disagreed_cards,
+        exact_all_zones_pct: format!("{all_zones_pct:.2}"),
+        exact_all_zones_width_pct: format!("{:.2}", all_zones_pct.clamp(0.0, 100.0)),
+        exact_all_zones_cards: report.exact_dim_matches[LuaZoneDim::AllZones as usize],
+        disagreed_all_zones_cards: report.dim_disagreed_cards(LuaZoneDim::AllZones),
+        wm_all_zones_disagreed: LUA_ZONE_DIM_WATERMARKS[LuaZoneDim::AllZones as usize]
+            .max_disagreed_cards,
+        exact_self_range_pct: format!("{self_range_pct:.2}"),
+        exact_self_range_width_pct: format!("{:.2}", self_range_pct.clamp(0.0, 100.0)),
+        exact_self_range_cards: report.exact_dim_matches[LuaZoneDim::SelfRange as usize],
+        disagreed_self_range_cards: report.dim_disagreed_cards(LuaZoneDim::SelfRange),
+        wm_self_range_disagreed: LUA_ZONE_DIM_WATERMARKS[LuaZoneDim::SelfRange as usize]
+            .max_disagreed_cards,
+        exact_cost_pct: format!("{cost_pct:.2}"),
+        exact_cost_width_pct: format!("{:.2}", cost_pct.clamp(0.0, 100.0)),
+        exact_cost_cards: report.exact_dim_matches[LuaZoneDim::CostZones as usize],
+        disagreed_cost_cards: report.dim_disagreed_cards(LuaZoneDim::CostZones),
+        wm_cost_disagreed: LUA_ZONE_DIM_WATERMARKS[LuaZoneDim::CostZones as usize]
+            .max_disagreed_cards,
+        exact_all_dims_pct: format!("{all_dims_pct:.2}"),
+        exact_all_dims_width_pct: format!("{:.2}", all_dims_pct.clamp(0.0, 100.0)),
+        exact_all_dims_cards: report.exact_all_dims_cards,
+        dim_rows,
+        item_rows,
+        cards,
+    }
+    .render()
+    .expect("render lua_zone_report.html")
+}
+
+/// Writes the rendered Lua 5.4 AST 9-dimension Zone & Controller HTML compliance dashboard to `path`.
+pub fn write_lua_zone_html_dashboard(
+    report: &LuaZoneOracleReport,
+    args: &ReportCliArgs,
+    path: &Path,
+) -> std::io::Result<()> {
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent)?;
+        }
+    }
+    let html = render_lua_zone_html_dashboard(report, args);
+    fs::write(path, html)
 }

@@ -1,3 +1,4 @@
+pub use crate::lua_oracle::LuaZoneDim;
 use clap::ValueEnum;
 use ygo_psct_core::query::contains_ignore_ascii_case;
 use ygo_psct_core::types::{EngineCategory, PsctCohort};
@@ -778,3 +779,837 @@ pub fn parse_bit_query(query: &str) -> Result<EngineCategory, String> {
         ))
     }
 }
+
+/// Monotonic ratchet watermark for one of the 9 `LuaZoneDim` dimensions on `ModernPsct`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LuaDimensionWatermark {
+    pub dim: LuaZoneDim,
+    pub name: &'static str,
+    pub min_exact_cards: usize,
+    pub max_disagreed_cards: usize,
+    pub min_tp: usize,
+    pub max_fn: usize,
+    pub max_fp: usize,
+    pub min_recall_bps: u16,
+    pub min_precision_bps: u16,
+}
+
+/// Evaluated metrics, regression/tighten status, and UI badge labels for a `LuaDimensionWatermark`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct LuaDimWatermarkEval {
+    pub exact_cards: usize,
+    pub total_cards: usize,
+    pub disagreed_cards: usize,
+    pub exact_bps: u16,
+    pub exact_pct: f64,
+    pub tp: usize,
+    pub fn_count: usize,
+    pub fp: usize,
+    pub recall_bps: u16,
+    pub recall_pct: f64,
+    pub precision_bps: u16,
+    pub precision_pct: f64,
+    pub f1_pct: f64,
+    pub is_regression: bool,
+    pub is_tightenable: bool,
+    pub status_cls: &'static str,
+    pub status_lbl: &'static str,
+}
+
+impl LuaDimensionWatermark {
+    #[inline]
+    pub fn evaluate(
+        &self,
+        exact_cards: usize,
+        total_cards: usize,
+        tp: usize,
+        fn_count: usize,
+        fp: usize,
+        is_modern_cohort: bool,
+    ) -> LuaDimWatermarkEval {
+        let disagreed_cards = total_cards.saturating_sub(exact_cards);
+        let exact_bps = if total_cards == 0 {
+            10_000u16
+        } else {
+            ((exact_cards as u64 * 10_000) / total_cards as u64) as u16
+        };
+        let exact_pct = if total_cards == 0 {
+            100.0
+        } else {
+            (exact_cards as f64 * 100.0) / total_cards as f64
+        };
+        let rec_denom = tp + fn_count;
+        let recall_bps = if rec_denom == 0 {
+            10_000u16
+        } else {
+            ((tp as u64 * 10_000) / rec_denom as u64) as u16
+        };
+        let recall_pct = if rec_denom == 0 {
+            100.0
+        } else {
+            (tp as f64 * 100.0) / rec_denom as f64
+        };
+        let prec_denom = tp + fp;
+        let precision_bps = if prec_denom == 0 {
+            10_000u16
+        } else {
+            ((tp as u64 * 10_000) / prec_denom as u64) as u16
+        };
+        let precision_pct = if prec_denom == 0 {
+            100.0
+        } else {
+            (tp as f64 * 100.0) / prec_denom as f64
+        };
+        let f1_pct = if precision_pct + recall_pct == 0.0 {
+            0.0
+        } else {
+            2.0 * precision_pct * recall_pct / (precision_pct + recall_pct)
+        };
+        let is_regression = is_modern_cohort
+            && (exact_cards < self.min_exact_cards
+                || disagreed_cards > self.max_disagreed_cards
+                || tp < self.min_tp
+                || fn_count > self.max_fn
+                || fp > self.max_fp
+                || recall_bps < self.min_recall_bps
+                || precision_bps < self.min_precision_bps);
+        let is_tightenable = is_modern_cohort
+            && !is_regression
+            && (exact_cards > self.min_exact_cards
+                || disagreed_cards < self.max_disagreed_cards
+                || tp > self.min_tp
+                || fn_count < self.max_fn
+                || fp < self.max_fp
+                || recall_bps > self.min_recall_bps
+                || precision_bps > self.min_precision_bps);
+        let (status_cls, status_lbl) = if is_regression {
+            ("badge-err", "REGRESSION")
+        } else if disagreed_cards == 0 {
+            ("badge-ok", "100% OK")
+        } else if is_modern_cohort {
+            ("badge-warn", "WITHIN WM")
+        } else {
+            ("badge-warn", "HAS DIFF")
+        };
+        LuaDimWatermarkEval {
+            exact_cards,
+            total_cards,
+            disagreed_cards,
+            exact_bps,
+            exact_pct,
+            tp,
+            fn_count,
+            fp,
+            recall_bps,
+            recall_pct,
+            precision_bps,
+            precision_pct,
+            f1_pct,
+            is_regression,
+            is_tightenable,
+            status_cls,
+            status_lbl,
+        }
+    }
+}
+
+/// Monotonic ratchet watermark for an individual zone or controller within a `LuaZoneDim` on `ModernPsct`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LuaItemWatermark {
+    pub dim: LuaZoneDim,
+    pub item_key: &'static str,
+    pub label: &'static str,
+    pub min_tp: usize,
+    pub max_fn: usize,
+    pub max_fp: usize,
+    pub min_recall_bps: u16,
+    pub min_precision_bps: u16,
+}
+
+/// Evaluated metrics, regression/tighten status, and UI badge labels for a `LuaItemWatermark`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct LuaItemWatermarkEval {
+    pub tp: usize,
+    pub fn_count: usize,
+    pub fp: usize,
+    pub tn: usize,
+    pub recall_bps: u16,
+    pub recall_pct: f64,
+    pub precision_bps: u16,
+    pub precision_pct: f64,
+    pub f1_pct: f64,
+    pub accuracy_pct: f64,
+    pub is_regression: bool,
+    pub is_tightenable: bool,
+    pub status_cls: &'static str,
+    pub status_lbl: &'static str,
+}
+
+impl LuaItemWatermark {
+    #[inline]
+    pub fn evaluate(
+        &self,
+        tp: usize,
+        fn_count: usize,
+        fp: usize,
+        tn: usize,
+        is_modern_cohort: bool,
+    ) -> LuaItemWatermarkEval {
+        let rec_denom = tp + fn_count;
+        let recall_bps = if rec_denom == 0 {
+            10_000u16
+        } else {
+            ((tp as u64 * 10_000) / rec_denom as u64) as u16
+        };
+        let recall_pct = if rec_denom == 0 {
+            100.0
+        } else {
+            (tp as f64 * 100.0) / rec_denom as f64
+        };
+        let prec_denom = tp + fp;
+        let precision_bps = if prec_denom == 0 {
+            10_000u16
+        } else {
+            ((tp as u64 * 10_000) / prec_denom as u64) as u16
+        };
+        let precision_pct = if prec_denom == 0 {
+            100.0
+        } else {
+            (tp as f64 * 100.0) / prec_denom as f64
+        };
+        let f1_pct = if precision_pct + recall_pct == 0.0 {
+            0.0
+        } else {
+            2.0 * precision_pct * recall_pct / (precision_pct + recall_pct)
+        };
+        let total = tp + fn_count + fp + tn;
+        let accuracy_pct = if total == 0 {
+            100.0
+        } else {
+            ((tp + tn) as f64 * 100.0) / total as f64
+        };
+        let is_regression = is_modern_cohort
+            && (tp < self.min_tp
+                || fn_count > self.max_fn
+                || fp > self.max_fp
+                || recall_bps < self.min_recall_bps
+                || precision_bps < self.min_precision_bps);
+        let is_tightenable = is_modern_cohort
+            && !is_regression
+            && (tp > self.min_tp
+                || fn_count < self.max_fn
+                || fp < self.max_fp
+                || recall_bps > self.min_recall_bps
+                || precision_bps > self.min_precision_bps);
+        let (status_cls, status_lbl) = if is_regression {
+            ("badge-err", "REGRESSION")
+        } else if fn_count == 0 && fp == 0 {
+            ("badge-ok", "100% OK")
+        } else if is_modern_cohort {
+            ("badge-warn", "WITHIN WM")
+        } else {
+            ("badge-warn", "HAS DIFF")
+        };
+        LuaItemWatermarkEval {
+            tp,
+            fn_count,
+            fp,
+            tn,
+            recall_bps,
+            recall_pct,
+            precision_bps,
+            precision_pct,
+            f1_pct,
+            accuracy_pct,
+            is_regression,
+            is_tightenable,
+            status_cls,
+            status_lbl,
+        }
+    }
+}
+
+pub const LUA_ZONE_DIM_WATERMARKS: [LuaDimensionWatermark; 9] = [
+    LuaDimensionWatermark {
+        dim: LuaZoneDim::AllZones,
+        name: "1. All Zones (Any Role)",
+        min_exact_cards: 8293,
+        max_disagreed_cards: 1725,
+        min_tp: 29116,
+        max_fn: 1259,
+        max_fp: 695,
+        min_recall_bps: 9585,
+        min_precision_bps: 9766,
+    },
+    LuaDimensionWatermark {
+        dim: LuaZoneDim::SelfRange,
+        name: "2. Self Activation Range",
+        min_exact_cards: 8887,
+        max_disagreed_cards: 1131,
+        min_tp: 4056,
+        max_fn: 229,
+        max_fp: 1021,
+        min_recall_bps: 9465,
+        min_precision_bps: 7988,
+    },
+    LuaDimensionWatermark {
+        dim: LuaZoneDim::AuraScope,
+        name: "4. Aura / Floodgate Scope",
+        min_exact_cards: 8010,
+        max_disagreed_cards: 2008,
+        min_tp: 870,
+        max_fn: 1854,
+        max_fp: 345,
+        min_recall_bps: 3193,
+        min_precision_bps: 7160,
+    },
+    LuaDimensionWatermark {
+        dim: LuaZoneDim::CostZones,
+        name: "5a. Cost Zones",
+        min_exact_cards: 9535,
+        max_disagreed_cards: 483,
+        min_tp: 7026,
+        max_fn: 616,
+        max_fp: 174,
+        min_recall_bps: 9193,
+        min_precision_bps: 9758,
+    },
+    LuaDimensionWatermark {
+        dim: LuaZoneDim::TargetZones,
+        name: "5b. Target Zones",
+        min_exact_cards: 9915,
+        max_disagreed_cards: 103,
+        min_tp: 4371,
+        max_fn: 91,
+        max_fp: 58,
+        min_recall_bps: 9796,
+        min_precision_bps: 9869,
+    },
+    LuaDimensionWatermark {
+        dim: LuaZoneDim::TargetController,
+        name: "5c. Target Controller",
+        min_exact_cards: 9677,
+        max_disagreed_cards: 341,
+        min_tp: 4017,
+        max_fn: 430,
+        max_fp: 245,
+        min_recall_bps: 9033,
+        min_precision_bps: 9425,
+    },
+    LuaDimensionWatermark {
+        dim: LuaZoneDim::ResFrom,
+        name: "6a. Resolution From Zones",
+        min_exact_cards: 8479,
+        max_disagreed_cards: 1539,
+        min_tp: 15208,
+        max_fn: 846,
+        max_fp: 1161,
+        min_recall_bps: 9473,
+        min_precision_bps: 9290,
+    },
+    LuaDimensionWatermark {
+        dim: LuaZoneDim::ResTo,
+        name: "6b. Resolution To Zones",
+        min_exact_cards: 9325,
+        max_disagreed_cards: 693,
+        min_tp: 14060,
+        max_fn: 370,
+        max_fp: 345,
+        min_recall_bps: 9743,
+        min_precision_bps: 9760,
+    },
+    LuaDimensionWatermark {
+        dim: LuaZoneDim::DirectedEdges,
+        name: "6c. Directed Transitions",
+        min_exact_cards: 7954,
+        max_disagreed_cards: 2064,
+        min_tp: 20038,
+        max_fn: 1301,
+        max_fp: 1838,
+        min_recall_bps: 9390,
+        min_precision_bps: 9159,
+    },
+];
+
+pub const LUA_ZONE_ITEM_WATERMARKS: [LuaItemWatermark; 48] = [
+    LuaItemWatermark {
+        dim: LuaZoneDim::AllZones,
+        item_key: "Hand",
+        label: "AllZones::Hand",
+        min_tp: 5576,
+        max_fn: 106,
+        max_fp: 381,
+        min_recall_bps: 9813,
+        min_precision_bps: 9360,
+    },
+    LuaItemWatermark {
+        dim: LuaZoneDim::AllZones,
+        item_key: "Deck",
+        label: "AllZones::Deck",
+        min_tp: 4074,
+        max_fn: 67,
+        max_fp: 27,
+        min_recall_bps: 9838,
+        min_precision_bps: 9934,
+    },
+    LuaItemWatermark {
+        dim: LuaZoneDim::AllZones,
+        item_key: "ExtraDeck",
+        label: "AllZones::ExtraDeck",
+        min_tp: 1082,
+        max_fn: 294,
+        max_fp: 9,
+        min_recall_bps: 7863,
+        min_precision_bps: 9917,
+    },
+    LuaItemWatermark {
+        dim: LuaZoneDim::AllZones,
+        item_key: "GY",
+        label: "AllZones::GY",
+        min_tp: 6909,
+        max_fn: 184,
+        max_fp: 205,
+        min_recall_bps: 9740,
+        min_precision_bps: 9711,
+    },
+    LuaItemWatermark {
+        dim: LuaZoneDim::AllZones,
+        item_key: "Banished",
+        label: "AllZones::Banished",
+        min_tp: 2352,
+        max_fn: 109,
+        max_fp: 0,
+        min_recall_bps: 9557,
+        min_precision_bps: 10000,
+    },
+    LuaItemWatermark {
+        dim: LuaZoneDim::AllZones,
+        item_key: "OnField",
+        label: "AllZones::OnField",
+        min_tp: 8504,
+        max_fn: 449,
+        max_fp: 73,
+        min_recall_bps: 9498,
+        min_precision_bps: 9914,
+    },
+    LuaItemWatermark {
+        dim: LuaZoneDim::AllZones,
+        item_key: "XyzMaterial",
+        label: "AllZones::XyzMaterial",
+        min_tp: 619,
+        max_fn: 50,
+        max_fp: 0,
+        min_recall_bps: 9252,
+        min_precision_bps: 10000,
+    },
+    LuaItemWatermark {
+        dim: LuaZoneDim::SelfRange,
+        item_key: "Hand",
+        label: "SelfRange::Hand",
+        min_tp: 1810,
+        max_fn: 52,
+        max_fp: 631,
+        min_recall_bps: 9720,
+        min_precision_bps: 7414,
+    },
+    LuaItemWatermark {
+        dim: LuaZoneDim::SelfRange,
+        item_key: "GY",
+        label: "SelfRange::GY",
+        min_tp: 2218,
+        max_fn: 54,
+        max_fp: 384,
+        min_recall_bps: 9762,
+        min_precision_bps: 8524,
+    },
+    LuaItemWatermark {
+        dim: LuaZoneDim::SelfRange,
+        item_key: "Banished",
+        label: "SelfRange::Banished",
+        min_tp: 28,
+        max_fn: 123,
+        max_fp: 6,
+        min_recall_bps: 1854,
+        min_precision_bps: 8235,
+    },
+    LuaItemWatermark {
+        dim: LuaZoneDim::AuraScope,
+        item_key: "Hand",
+        label: "AuraScope::Hand",
+        min_tp: 1,
+        max_fn: 58,
+        max_fp: 14,
+        min_recall_bps: 169,
+        min_precision_bps: 666,
+    },
+    LuaItemWatermark {
+        dim: LuaZoneDim::AuraScope,
+        item_key: "Deck",
+        label: "AuraScope::Deck",
+        min_tp: 1,
+        max_fn: 24,
+        max_fp: 11,
+        min_recall_bps: 400,
+        min_precision_bps: 833,
+    },
+    LuaItemWatermark {
+        dim: LuaZoneDim::AuraScope,
+        item_key: "ExtraDeck",
+        label: "AuraScope::ExtraDeck",
+        min_tp: 0,
+        max_fn: 310,
+        max_fp: 2,
+        min_recall_bps: 0,
+        min_precision_bps: 0,
+    },
+    LuaItemWatermark {
+        dim: LuaZoneDim::AuraScope,
+        item_key: "GY",
+        label: "AuraScope::GY",
+        min_tp: 6,
+        max_fn: 131,
+        max_fp: 5,
+        min_recall_bps: 437,
+        min_precision_bps: 5454,
+    },
+    LuaItemWatermark {
+        dim: LuaZoneDim::AuraScope,
+        item_key: "Banished",
+        label: "AuraScope::Banished",
+        min_tp: 18,
+        max_fn: 21,
+        max_fp: 5,
+        min_recall_bps: 4615,
+        min_precision_bps: 7826,
+    },
+    LuaItemWatermark {
+        dim: LuaZoneDim::AuraScope,
+        item_key: "OnField",
+        label: "AuraScope::OnField",
+        min_tp: 844,
+        max_fn: 1310,
+        max_fp: 308,
+        min_recall_bps: 3918,
+        min_precision_bps: 7326,
+    },
+    LuaItemWatermark {
+        dim: LuaZoneDim::AuraScope,
+        item_key: "XyzMaterial",
+        label: "AuraScope::XyzMaterial",
+        min_tp: 0,
+        max_fn: 0,
+        max_fp: 0,
+        min_recall_bps: 10000,
+        min_precision_bps: 10000,
+    },
+    LuaItemWatermark {
+        dim: LuaZoneDim::CostZones,
+        item_key: "Hand",
+        label: "CostZones::Hand",
+        min_tp: 1168,
+        max_fn: 111,
+        max_fp: 54,
+        min_recall_bps: 9132,
+        min_precision_bps: 9558,
+    },
+    LuaItemWatermark {
+        dim: LuaZoneDim::CostZones,
+        item_key: "Deck",
+        label: "CostZones::Deck",
+        min_tp: 170,
+        max_fn: 23,
+        max_fp: 21,
+        min_recall_bps: 8808,
+        min_precision_bps: 8900,
+    },
+    LuaItemWatermark {
+        dim: LuaZoneDim::CostZones,
+        item_key: "ExtraDeck",
+        label: "CostZones::ExtraDeck",
+        min_tp: 69,
+        max_fn: 11,
+        max_fp: 1,
+        min_recall_bps: 8625,
+        min_precision_bps: 9857,
+    },
+    LuaItemWatermark {
+        dim: LuaZoneDim::CostZones,
+        item_key: "GY",
+        label: "CostZones::GY",
+        min_tp: 2843,
+        max_fn: 237,
+        max_fp: 27,
+        min_recall_bps: 9230,
+        min_precision_bps: 9905,
+    },
+    LuaItemWatermark {
+        dim: LuaZoneDim::CostZones,
+        item_key: "Banished",
+        label: "CostZones::Banished",
+        min_tp: 1122,
+        max_fn: 74,
+        max_fp: 0,
+        min_recall_bps: 9381,
+        min_precision_bps: 10000,
+    },
+    LuaItemWatermark {
+        dim: LuaZoneDim::CostZones,
+        item_key: "OnField",
+        label: "CostZones::OnField",
+        min_tp: 1224,
+        max_fn: 155,
+        max_fp: 71,
+        min_recall_bps: 8875,
+        min_precision_bps: 9451,
+    },
+    LuaItemWatermark {
+        dim: LuaZoneDim::CostZones,
+        item_key: "XyzMaterial",
+        label: "CostZones::XyzMaterial",
+        min_tp: 430,
+        max_fn: 5,
+        max_fp: 0,
+        min_recall_bps: 9885,
+        min_precision_bps: 10000,
+    },
+    LuaItemWatermark {
+        dim: LuaZoneDim::TargetZones,
+        item_key: "Hand",
+        label: "TargetZones::Hand",
+        min_tp: 0,
+        max_fn: 0,
+        max_fp: 2,
+        min_recall_bps: 10000,
+        min_precision_bps: 0,
+    },
+    LuaItemWatermark {
+        dim: LuaZoneDim::TargetZones,
+        item_key: "Deck",
+        label: "TargetZones::Deck",
+        min_tp: 0,
+        max_fn: 0,
+        max_fp: 1,
+        min_recall_bps: 10000,
+        min_precision_bps: 0,
+    },
+    LuaItemWatermark {
+        dim: LuaZoneDim::TargetZones,
+        item_key: "ExtraDeck",
+        label: "TargetZones::ExtraDeck",
+        min_tp: 0,
+        max_fn: 0,
+        max_fp: 0,
+        min_recall_bps: 10000,
+        min_precision_bps: 10000,
+    },
+    LuaItemWatermark {
+        dim: LuaZoneDim::TargetZones,
+        item_key: "GY",
+        label: "TargetZones::GY",
+        min_tp: 1324,
+        max_fn: 45,
+        max_fp: 2,
+        min_recall_bps: 9671,
+        min_precision_bps: 9984,
+    },
+    LuaItemWatermark {
+        dim: LuaZoneDim::TargetZones,
+        item_key: "Banished",
+        label: "TargetZones::Banished",
+        min_tp: 245,
+        max_fn: 13,
+        max_fp: 1,
+        min_recall_bps: 9496,
+        min_precision_bps: 9959,
+    },
+    LuaItemWatermark {
+        dim: LuaZoneDim::TargetZones,
+        item_key: "OnField",
+        label: "TargetZones::OnField",
+        min_tp: 2802,
+        max_fn: 33,
+        max_fp: 52,
+        min_recall_bps: 9883,
+        min_precision_bps: 9817,
+    },
+    LuaItemWatermark {
+        dim: LuaZoneDim::TargetZones,
+        item_key: "XyzMaterial",
+        label: "TargetZones::XyzMaterial",
+        min_tp: 0,
+        max_fn: 0,
+        max_fp: 0,
+        min_recall_bps: 10000,
+        min_precision_bps: 10000,
+    },
+    LuaItemWatermark {
+        dim: LuaZoneDim::TargetController,
+        item_key: "SelfControl",
+        label: "TargetController::SelfControl",
+        min_tp: 2168,
+        max_fn: 194,
+        max_fp: 43,
+        min_recall_bps: 9178,
+        min_precision_bps: 9805,
+    },
+    LuaItemWatermark {
+        dim: LuaZoneDim::TargetController,
+        item_key: "OpponentControl",
+        label: "TargetController::OpponentControl",
+        min_tp: 922,
+        max_fn: 152,
+        max_fp: 5,
+        min_recall_bps: 8584,
+        min_precision_bps: 9946,
+    },
+    LuaItemWatermark {
+        dim: LuaZoneDim::TargetController,
+        item_key: "Either",
+        label: "TargetController::Either",
+        min_tp: 927,
+        max_fn: 84,
+        max_fp: 197,
+        min_recall_bps: 9169,
+        min_precision_bps: 8247,
+    },
+    LuaItemWatermark {
+        dim: LuaZoneDim::ResFrom,
+        item_key: "Hand",
+        label: "ResFrom::Hand",
+        min_tp: 3077,
+        max_fn: 166,
+        max_fp: 547,
+        min_recall_bps: 9488,
+        min_precision_bps: 8490,
+    },
+    LuaItemWatermark {
+        dim: LuaZoneDim::ResFrom,
+        item_key: "Deck",
+        label: "ResFrom::Deck",
+        min_tp: 3689,
+        max_fn: 39,
+        max_fp: 25,
+        min_recall_bps: 9895,
+        min_precision_bps: 9932,
+    },
+    LuaItemWatermark {
+        dim: LuaZoneDim::ResFrom,
+        item_key: "ExtraDeck",
+        label: "ResFrom::ExtraDeck",
+        min_tp: 933,
+        max_fn: 43,
+        max_fp: 17,
+        min_recall_bps: 9559,
+        min_precision_bps: 9821,
+    },
+    LuaItemWatermark {
+        dim: LuaZoneDim::ResFrom,
+        item_key: "GY",
+        label: "ResFrom::GY",
+        min_tp: 2927,
+        max_fn: 180,
+        max_fp: 215,
+        min_recall_bps: 9420,
+        min_precision_bps: 9315,
+    },
+    LuaItemWatermark {
+        dim: LuaZoneDim::ResFrom,
+        item_key: "Banished",
+        label: "ResFrom::Banished",
+        min_tp: 475,
+        max_fn: 115,
+        max_fp: 12,
+        min_recall_bps: 8050,
+        min_precision_bps: 9753,
+    },
+    LuaItemWatermark {
+        dim: LuaZoneDim::ResFrom,
+        item_key: "OnField",
+        label: "ResFrom::OnField",
+        min_tp: 4006,
+        max_fn: 295,
+        max_fp: 339,
+        min_recall_bps: 9314,
+        min_precision_bps: 9219,
+    },
+    LuaItemWatermark {
+        dim: LuaZoneDim::ResFrom,
+        item_key: "XyzMaterial",
+        label: "ResFrom::XyzMaterial",
+        min_tp: 101,
+        max_fn: 8,
+        max_fp: 6,
+        min_recall_bps: 9266,
+        min_precision_bps: 9439,
+    },
+    LuaItemWatermark {
+        dim: LuaZoneDim::ResTo,
+        item_key: "Hand",
+        label: "ResTo::Hand",
+        min_tp: 3095,
+        max_fn: 11,
+        max_fp: 9,
+        min_recall_bps: 9964,
+        min_precision_bps: 9971,
+    },
+    LuaItemWatermark {
+        dim: LuaZoneDim::ResTo,
+        item_key: "Deck",
+        label: "ResTo::Deck",
+        min_tp: 688,
+        max_fn: 21,
+        max_fp: 63,
+        min_recall_bps: 9703,
+        min_precision_bps: 9161,
+    },
+    LuaItemWatermark {
+        dim: LuaZoneDim::ResTo,
+        item_key: "ExtraDeck",
+        label: "ResTo::ExtraDeck",
+        min_tp: 116,
+        max_fn: 29,
+        max_fp: 8,
+        min_recall_bps: 8000,
+        min_precision_bps: 9354,
+    },
+    LuaItemWatermark {
+        dim: LuaZoneDim::ResTo,
+        item_key: "GY",
+        label: "ResTo::GY",
+        min_tp: 3290,
+        max_fn: 170,
+        max_fp: 113,
+        min_recall_bps: 9508,
+        min_precision_bps: 9667,
+    },
+    LuaItemWatermark {
+        dim: LuaZoneDim::ResTo,
+        item_key: "Banished",
+        label: "ResTo::Banished",
+        min_tp: 1028,
+        max_fn: 33,
+        max_fp: 61,
+        min_recall_bps: 9688,
+        min_precision_bps: 9439,
+    },
+    LuaItemWatermark {
+        dim: LuaZoneDim::ResTo,
+        item_key: "OnField",
+        label: "ResTo::OnField",
+        min_tp: 5672,
+        max_fn: 59,
+        max_fp: 91,
+        min_recall_bps: 9897,
+        min_precision_bps: 9842,
+    },
+    LuaItemWatermark {
+        dim: LuaZoneDim::ResTo,
+        item_key: "XyzMaterial",
+        label: "ResTo::XyzMaterial",
+        min_tp: 171,
+        max_fn: 47,
+        max_fp: 0,
+        min_recall_bps: 7844,
+        min_precision_bps: 10000,
+    },
+];

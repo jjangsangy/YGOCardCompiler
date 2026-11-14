@@ -1,0 +1,30 @@
+pub const LUA_ZONE_DIM_WATERMARKS: [LuaDimensionWatermark; 9] = [
+{%- for d in dims %}
+    LuaDimensionWatermark {
+        dim: LuaZoneDim::{{ d.ident }},
+        name: "{{ d.name }}",
+        min_exact_cards: {{ d.exact_cards }},
+        max_disagreed_cards: {{ d.disagreed_cards }},
+        min_tp: {{ d.tp }},
+        max_fn: {{ d.fn_count }},
+        max_fp: {{ d.fp }},
+        min_recall_bps: {{ d.recall_bps }},
+        min_precision_bps: {{ d.precision_bps }},
+    },
+{%- endfor %}
+];
+
+pub const LUA_ZONE_ITEM_WATERMARKS: [LuaItemWatermark; 48] = [
+{%- for item in items %}
+    LuaItemWatermark {
+        dim: LuaZoneDim::{{ item.dim_ident }},
+        item_key: "{{ item.item_key }}",
+        label: "{{ item.label }}",
+        min_tp: {{ item.tp }},
+        max_fn: {{ item.fn_count }},
+        max_fp: {{ item.fp }},
+        min_recall_bps: {{ item.recall_bps }},
+        min_precision_bps: {{ item.precision_bps }},
+    },
+{%- endfor %}
+];

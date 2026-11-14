@@ -1,0 +1,783 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>YGOCardCompiler — Lua 5.4 AST 9-Dimension Zone &amp; Controller Oracle Report</title>
+<style>
+:root {
+  --bg-0: #0b0f19;
+  --bg-1: #111827;
+  --bg-2: #1e293b;
+  --bg-3: #334155;
+  --text-0: #f8fafc;
+  --text-1: #cbd5e1;
+  --text-2: #94a3b8;
+  --accent: #38bdf8;
+  --accent-dim: rgba(56, 189, 248, 0.15);
+  --ok: #22c55e;
+  --ok-dim: rgba(34, 197, 94, 0.16);
+  --warn: #f59e0b;
+  --warn-dim: rgba(245, 158, 11, 0.16);
+  --err: #ef4444;
+  --err-dim: rgba(239, 68, 68, 0.18);
+  --purple: #a855f7;
+  --purple-dim: rgba(168, 85, 247, 0.16);
+  --border: #263349;
+  --radius: 10px;
+}
+*, *::before, *::after { box-sizing: border-box; }
+html, body {
+  margin: 0;
+  padding: 0;
+  background: var(--bg-0);
+  color: var(--text-0);
+  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Inter, sans-serif;
+  line-height: 1.5;
+  overflow-x: hidden;
+}
+.container {
+  max-width: 1400px;
+  margin: 0 auto;
+  padding: 24px 20px 64px;
+}
+header.report-header {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  align-items: flex-start;
+  gap: 16px;
+  margin-bottom: 24px;
+  padding-bottom: 16px;
+  border-bottom: 1px solid var(--border);
+}
+.report-title {
+  margin: 0;
+  font-size: 1.65rem;
+  font-weight: 700;
+  letter-spacing: -0.02em;
+}
+.report-subtitle {
+  margin: 4px 0 0;
+  color: var(--text-2);
+  font-size: 0.92rem;
+}
+.cohort-pill-bar {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 3px 10px;
+  border-radius: 999px;
+  font-size: 0.78rem;
+  font-weight: 600;
+  white-space: nowrap;
+}
+.badge-ok { background: var(--ok-dim); color: #4ade80; border: 1px solid rgba(74, 222, 128, 0.3); }
+.badge-warn { background: var(--warn-dim); color: #fbbf24; border: 1px solid rgba(251, 191, 36, 0.3); }
+.badge-err { background: var(--err-dim); color: #f87171; border: 1px solid rgba(248, 113, 113, 0.35); }
+.badge-info { background: var(--accent-dim); color: #7dd3fc; border: 1px solid rgba(125, 211, 252, 0.3); }
+.badge-purple { background: var(--purple-dim); color: #d8b4fe; border: 1px solid rgba(216, 180, 254, 0.3); }
+
+.kpi-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(240px, 1fr));
+  gap: 14px;
+  margin-bottom: 28px;
+}
+.kpi-card {
+  background: var(--bg-1);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  padding: 16px 18px;
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+}
+.kpi-label {
+  font-size: 0.8rem;
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+  color: var(--text-2);
+  font-weight: 600;
+}
+.kpi-value {
+  font-size: 1.85rem;
+  font-weight: 800;
+  margin: 6px 0 4px;
+  color: var(--text-0);
+}
+.kpi-meta {
+  font-size: 0.82rem;
+  color: var(--text-1);
+  margin-bottom: 10px;
+}
+.progress-track {
+  width: 100%;
+  height: 8px;
+  background: var(--bg-2);
+  border-radius: 999px;
+  overflow: hidden;
+  display: flex;
+}
+.progress-fill {
+  height: 100%;
+  background: linear-gradient(90deg, #0ea5e9, #22c55e);
+}
+
+.section-header {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  align-items: center;
+  gap: 12px;
+  margin: 28px 0 12px;
+}
+.section-title {
+  margin: 0;
+  font-size: 1.2rem;
+  font-weight: 700;
+}
+.dim-pill-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+  gap: 10px;
+  margin-bottom: 24px;
+}
+.dim-pill-card {
+  background: var(--bg-1);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  padding: 12px 14px;
+  cursor: pointer;
+  transition: border-color 0.15s, background 0.15s;
+  text-align: left;
+  color: var(--text-0);
+  font: inherit;
+}
+.dim-pill-card:hover {
+  border-color: var(--accent);
+  background: var(--bg-2);
+}
+.dim-pill-title {
+  font-size: 0.82rem;
+  color: var(--text-2);
+  font-weight: 600;
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 6px;
+}
+.dim-pill-count {
+  font-size: 1.15rem;
+  font-weight: 700;
+  margin-top: 6px;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+
+.table-wrap {
+  width: 100%;
+  overflow-x: auto;
+  background: var(--bg-1);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  margin-bottom: 28px;
+}
+table.matrix-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 0.85rem;
+}
+table.matrix-table th,
+table.matrix-table td {
+  padding: 10px 12px;
+  text-align: left;
+  border-bottom: 1px solid var(--border);
+}
+table.matrix-table th {
+  background: var(--bg-2);
+  color: var(--text-1);
+  font-weight: 600;
+  cursor: pointer;
+  user-select: none;
+  white-space: nowrap;
+}
+table.matrix-table th:hover {
+  color: var(--accent);
+}
+table.matrix-table tr.matrix-row {
+  cursor: pointer;
+  transition: background 0.12s;
+}
+table.matrix-table tr.matrix-row:hover {
+  background: rgba(56, 189, 248, 0.08);
+}
+table.matrix-table td.num {
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+}
+.inline-recall-cell {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
+}
+.mini-bar {
+  width: 56px;
+  height: 6px;
+  background: var(--bg-2);
+  border-radius: 999px;
+  overflow: hidden;
+  flex-shrink: 0;
+}
+.mini-bar-fill {
+  height: 100%;
+  background: var(--ok);
+}
+
+.filter-toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px;
+  align-items: center;
+  background: var(--bg-1);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  padding: 14px 16px;
+  margin-bottom: 16px;
+}
+.filter-input, .filter-select, .filter-btn {
+  background: var(--bg-2);
+  color: var(--text-0);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  padding: 8px 12px;
+  font-size: 0.86rem;
+  font-family: inherit;
+}
+.filter-input {
+  flex: 1 1 240px;
+  min-width: 180px;
+}
+.filter-select {
+  flex: 0 1 190px;
+  min-width: 140px;
+}
+.filter-btn {
+  cursor: pointer;
+  font-weight: 600;
+  background: var(--bg-3);
+}
+.filter-btn:hover {
+  border-color: var(--accent);
+}
+.inspector-list {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+details.card-diff-row {
+  background: var(--bg-1);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  overflow: hidden;
+}
+details.card-diff-row[open] {
+  border-color: var(--accent);
+}
+summary.card-diff-summary {
+  padding: 12px 16px;
+  cursor: pointer;
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  align-items: center;
+  gap: 10px;
+  list-style: none;
+}
+summary.card-diff-summary::-webkit-details-marker { display: none; }
+.card-summary-left {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+}
+.card-id-code {
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 0.82rem;
+  color: var(--accent);
+  background: var(--bg-2);
+  padding: 2px 7px;
+  border-radius: 4px;
+}
+.card-name-title {
+  font-weight: 700;
+  font-size: 0.96rem;
+  color: var(--text-0);
+}
+.card-summary-badges {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.card-diff-body {
+  border-top: 1px solid var(--border);
+  padding: 16px;
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(320px, 1fr));
+  gap: 16px;
+  background: rgba(15, 23, 42, 0.65);
+}
+.diff-pane {
+  background: var(--bg-1);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 14px;
+  min-width: 0;
+}
+.diff-pane h4 {
+  margin: 0 0 8px;
+  font-size: 0.86rem;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: var(--accent);
+}
+.card-text-box {
+  background: var(--bg-0);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  padding: 10px 12px;
+  font-size: 0.86rem;
+  white-space: pre-wrap;
+  word-break: break-word;
+  color: var(--text-0);
+  margin-bottom: 12px;
+}
+table.profile-cmp-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 0.81rem;
+}
+table.profile-cmp-table th,
+table.profile-cmp-table td {
+  padding: 6px 8px;
+  border-bottom: 1px solid var(--border);
+  text-align: left;
+  vertical-align: top;
+  word-break: break-word;
+}
+table.profile-cmp-table th {
+  color: var(--text-2);
+  font-weight: 600;
+  background: var(--bg-2);
+}
+.kv-list {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  font-size: 0.83rem;
+}
+.kv-list li {
+  margin-bottom: 6px;
+  word-break: break-word;
+}
+.kv-key {
+  color: var(--text-2);
+  font-weight: 600;
+}
+@media (max-width: 640px) {
+  .container { padding: 14px 12px 48px; }
+  .report-title { font-size: 1.3rem; }
+  .kpi-value { font-size: 1.5rem; }
+  .filter-input, .filter-select { flex: 1 1 100%; }
+  table.matrix-table th, table.matrix-table td { padding: 8px 8px; font-size: 0.78rem; }
+}
+</style>
+</head>
+<body>
+<div class="container">
+<header class="report-header">
+  <div>
+    <h1 class="report-title">YGOCardCompiler — Lua 5.4 AST 9-Dimension Zone &amp; Controller Oracle</h1>
+    <p class="report-subtitle">Target Cohort: <strong>{{ cohort_label }}</strong> &bull; Analyzed <strong>{{ total_evaluated_cards }}</strong> EDOPro Lua scripts &bull; Loaded <strong>{{ global_helper_count }}</strong> global helper functions</p>
+  </div>
+  <div class="cohort-pill-bar">
+    <span class="badge {{ overall_status_cls }}">{{ overall_status_lbl }}</span>
+    <span class="badge badge-info">Cohort: {{ cohort_label }} ({{ total_evaluated_cards }} scripts)</span>
+  </div>
+</header>
+
+<section class="kpi-grid" id="lua-headline-kpis">
+  <div class="kpi-card" data-kpi="target-zone-match">
+    <div>
+      <div class="kpi-label">1. Exact Target-Zone Set Match</div>
+      <div class="kpi-value">{{ exact_target_pct }}%</div>
+      <div class="kpi-meta">{{ exact_target_cards }} / {{ total_evaluated_cards }} cards exact match<br>{{ disagreed_target_cards }} disagreed (max WM {{ wm_target_disagreed }})</div>
+    </div>
+    <div class="progress-track"><div class="progress-fill" style="width:{{ exact_target_width_pct }}%"></div></div>
+  </div>
+  <div class="kpi-card" data-kpi="all-zone-match">
+    <div>
+      <div class="kpi-label">2. Exact All-Zone Set Match</div>
+      <div class="kpi-value">{{ exact_all_zones_pct }}%</div>
+      <div class="kpi-meta">{{ exact_all_zones_cards }} / {{ total_evaluated_cards }} cards exact match<br>{{ disagreed_all_zones_cards }} disagreed (max WM {{ wm_all_zones_disagreed }})</div>
+    </div>
+    <div class="progress-track"><div class="progress-fill" style="width:{{ exact_all_zones_width_pct }}%"></div></div>
+  </div>
+  <div class="kpi-card" data-kpi="self-range-match">
+    <div>
+      <div class="kpi-label">3. Exact Self-Range Set Match</div>
+      <div class="kpi-value">{{ exact_self_range_pct }}%</div>
+      <div class="kpi-meta">{{ exact_self_range_cards }} / {{ total_evaluated_cards }} cards (Hand / GY / Banished)<br>{{ disagreed_self_range_cards }} disagreed (max WM {{ wm_self_range_disagreed }})</div>
+    </div>
+    <div class="progress-track"><div class="progress-fill" style="width:{{ exact_self_range_width_pct }}%"></div></div>
+  </div>
+  <div class="kpi-card" data-kpi="cost-zone-match">
+    <div>
+      <div class="kpi-label">4. Exact Cost-Zone Set Match</div>
+      <div class="kpi-value">{{ exact_cost_pct }}%</div>
+      <div class="kpi-meta">{{ exact_cost_cards }} / {{ total_evaluated_cards }} cards exact match<br>{{ disagreed_cost_cards }} disagreed (max WM {{ wm_cost_disagreed }})</div>
+    </div>
+    <div class="progress-track"><div class="progress-fill" style="width:{{ exact_cost_width_pct }}%"></div></div>
+  </div>
+  <div class="kpi-card" data-kpi="full-9dim-match">
+    <div>
+      <div class="kpi-label">5. Full 9-Dimension Exact Match</div>
+      <div class="kpi-value">{{ exact_all_dims_pct }}%</div>
+      <div class="kpi-meta">{{ exact_all_dims_cards }} / {{ total_evaluated_cards }} cards matching all 9 sets<br>{{ global_helper_count }} global library helpers cached</div>
+    </div>
+    <div class="progress-track"><div class="progress-fill" style="width:{{ exact_all_dims_width_pct }}%"></div></div>
+  </div>
+</section>
+
+<div class="section-header"><h2 class="section-title">9-Dimension Agreement &amp; Ratchet Filter Pills</h2></div>
+<div class="dim-pill-grid" id="lua-dim-pills">
+{% for d in dim_rows %}
+  <button type="button" class="dim-pill-card" data-quick-dim="{{ d.short_code }}">
+    <div class="dim-pill-title"><span>{{ d.label }}</span><code>--lua-dim {{ d.short_code }}</code></div>
+    <div class="dim-pill-count">
+      <span>{{ d.exact_pct }}%</span>
+      <span class="badge {{ d.status_cls }}">{{ d.disagreed_cards }} diff / WM {{ d.max_disagreed_wm }}</span>
+    </div>
+  </button>
+{% endfor %}
+</div>
+
+<div class="section-header"><h2 class="section-title">9-Dimension Aggregate Compliance &amp; Ratchet Matrix</h2></div>
+<div class="table-wrap">
+<table class="matrix-table" id="lua-dim-matrix">
+  <thead>
+    <tr>
+      <th data-sort-col="0" data-sort-type="text">--lua-dim</th>
+      <th data-sort-col="1" data-sort-type="text">Dimension</th>
+      <th data-sort-col="2" data-sort-type="num" style="text-align:right">Exact Cards (min WM)</th>
+      <th data-sort-col="3" data-sort-type="num" style="text-align:right">Disagreed (max WM)</th>
+      <th data-sort-col="4" data-sort-type="num" style="text-align:right">TP (min WM)</th>
+      <th data-sort-col="5" data-sort-type="num" style="text-align:right">FN (max WM)</th>
+      <th data-sort-col="6" data-sort-type="num" style="text-align:right">FP (max WM)</th>
+      <th data-sort-col="7" data-sort-type="num" style="text-align:right">Precision %</th>
+      <th data-sort-col="8" data-sort-type="num" style="text-align:right">Recall %</th>
+      <th data-sort-col="9" data-sort-type="num" style="text-align:right">F1 %</th>
+      <th data-sort-col="10" data-sort-type="text">Status</th>
+    </tr>
+  </thead>
+  <tbody>
+  {% for row in dim_rows %}
+    <tr class="matrix-row" data-matrix-dim="{{ row.short_code }}" data-matrix-zone="">
+      <td data-val="{{ row.short_code }}"><code>{{ row.short_code }}</code></td>
+      <td data-val="{{ row.label }}"><strong>{{ row.label }}</strong></td>
+      <td class="num" data-val="{{ row.exact_cards }}">{{ row.exact_cards }} <span style="color:var(--text-2)">({{ row.min_exact_wm }})</span></td>
+      <td class="num" data-val="{{ row.disagreed_cards }}"><strong>{{ row.disagreed_cards }}</strong> <span style="color:var(--text-2)">({{ row.max_disagreed_wm }})</span></td>
+      <td class="num" data-val="{{ row.tp }}">{{ row.tp }} <span style="color:var(--text-2)">({{ row.min_tp_wm }})</span></td>
+      <td class="num" data-val="{{ row.fn_count }}"><strong>{{ row.fn_count }}</strong> <span style="color:var(--text-2)">({{ row.max_fn_wm }})</span></td>
+      <td class="num" data-val="{{ row.fp }}"><strong>{{ row.fp }}</strong> <span style="color:var(--text-2)">({{ row.max_fp_wm }})</span></td>
+      <td class="num" data-val="{{ row.precision_sort_val }}"><div class="inline-recall-cell"><span>{{ row.precision_pct }}%</span><div class="mini-bar"><div class="mini-bar-fill" style="width:{{ row.precision_bar_pct }}%"></div></div></div></td>
+      <td class="num" data-val="{{ row.recall_sort_val }}"><div class="inline-recall-cell"><span>{{ row.recall_pct }}%</span><div class="mini-bar"><div class="mini-bar-fill" style="width:{{ row.recall_bar_pct }}%"></div></div></div></td>
+      <td class="num" data-val="{{ row.f1_sort_val }}">{{ row.f1_pct }}%</td>
+      <td data-val="{{ row.status }}"><span class="badge {{ row.status_cls }}">{{ row.status }}</span></td>
+    </tr>
+  {% endfor %}
+  </tbody>
+</table>
+</div>
+
+<div class="section-header"><h2 class="section-title">Per-Zone &amp; Controller Granular Compliance Matrix</h2></div>
+<div class="table-wrap">
+<table class="matrix-table" id="lua-zone-matrix">
+  <thead>
+    <tr>
+      <th data-sort-col="0" data-sort-type="text">Dimension</th>
+      <th data-sort-col="1" data-sort-type="text">Zone / Controller</th>
+      <th data-sort-col="2" data-sort-type="num" style="text-align:right">TP (min WM)</th>
+      <th data-sort-col="3" data-sort-type="num" style="text-align:right">FN (max WM)</th>
+      <th data-sort-col="4" data-sort-type="num" style="text-align:right">FP (max WM)</th>
+      <th data-sort-col="5" data-sort-type="num" style="text-align:right">TN</th>
+      <th data-sort-col="6" data-sort-type="num" style="text-align:right">Precision %</th>
+      <th data-sort-col="7" data-sort-type="num" style="text-align:right">Recall %</th>
+      <th data-sort-col="8" data-sort-type="num" style="text-align:right">F1 %</th>
+      <th data-sort-col="9" data-sort-type="num" style="text-align:right">Accuracy %</th>
+      <th data-sort-col="10" data-sort-type="text">Status</th>
+    </tr>
+  </thead>
+  <tbody>
+  {% for row in item_rows %}
+    <tr class="matrix-row" data-matrix-dim="{{ row.dim_code }}" data-matrix-zone="{{ row.item_key }}">
+      <td data-val="{{ row.dim_code }}"><code>{{ row.dim_code }}</code> ({{ row.dim_label }})</td>
+      <td data-val="{{ row.item_key }}"><strong>{{ row.item_key }}</strong></td>
+      <td class="num" data-val="{{ row.tp }}">{{ row.tp }} <span style="color:var(--text-2)">({{ row.min_tp_wm }})</span></td>
+      <td class="num" data-val="{{ row.fn_count }}"><strong>{{ row.fn_count }}</strong> <span style="color:var(--text-2)">({{ row.max_fn_wm }})</span></td>
+      <td class="num" data-val="{{ row.fp }}"><strong>{{ row.fp }}</strong> <span style="color:var(--text-2)">({{ row.max_fp_wm }})</span></td>
+      <td class="num" data-val="{{ row.tn }}">{{ row.tn }}</td>
+      <td class="num" data-val="{{ row.precision_sort_val }}"><div class="inline-recall-cell"><span>{{ row.precision_pct }}%</span><div class="mini-bar"><div class="mini-bar-fill" style="width:{{ row.precision_bar_pct }}%"></div></div></div></td>
+      <td class="num" data-val="{{ row.recall_sort_val }}"><div class="inline-recall-cell"><span>{{ row.recall_pct }}%</span><div class="mini-bar"><div class="mini-bar-fill" style="width:{{ row.recall_bar_pct }}%"></div></div></div></td>
+      <td class="num" data-val="{{ row.f1_sort_val }}">{{ row.f1_pct }}%</td>
+      <td class="num" data-val="{{ row.acc_sort_val }}">{{ row.accuracy_pct }}%</td>
+      <td data-val="{{ row.status }}"><span class="badge {{ row.status_cls }}">{{ row.status }}</span></td>
+    </tr>
+  {% endfor %}
+  </tbody>
+</table>
+</div>
+
+<div class="section-header">
+  <h2 class="section-title">Side-by-Side Lua AST vs. Compiler Card Diff Inspector</h2>
+  <span class="badge badge-info" id="inspector-count">Showing cards</span>
+</div>
+<div class="filter-toolbar" id="inspector-toolbar">
+  <input type="search" id="search-input" class="filter-input" placeholder="Search by Card ID, Name, or PSCT Text..." aria-label="Search cards">
+  <select id="filter-dim" class="filter-select" aria-label="Filter by Dimension">
+    <option value="">All 9 Dimensions</option>
+    {% for d in dim_rows %}
+    <option value="{{ d.short_code }}">--lua-dim {{ d.short_code }} ({{ d.label }})</option>
+    {% endfor %}
+  </select>
+  <select id="filter-zone" class="filter-select" aria-label="Filter by Zone or Controller">
+    <option value="">All Zones &amp; Controllers</option>
+    <option value="Hand">Zone: Hand</option>
+    <option value="Deck">Zone: Deck</option>
+    <option value="ExtraDeck">Zone: ExtraDeck</option>
+    <option value="GY">Zone: GY</option>
+    <option value="Banished">Zone: Banished</option>
+    <option value="OnField">Zone: OnField</option>
+    <option value="XyzMaterial">Zone: XyzMaterial</option>
+    <option value="SelfControl">Controller: SelfControl</option>
+    <option value="OpponentControl">Controller: OpponentControl</option>
+    <option value="Either">Controller: Either</option>
+  </select>
+  <select id="filter-diff-type" class="filter-select" aria-label="Filter by Disagreement Type">
+    <option value="">All Disagreement Types</option>
+    <option value="has-fn">Missing in Compiler (FN)</option>
+    <option value="has-fp">Extra in Compiler (FP)</option>
+    <option value="exact">100% Exact Match</option>
+  </select>
+  <button type="button" id="reset-filters-btn" class="filter-btn">Reset Filters</button>
+</div>
+<div class="inspector-list" id="inspector-list">
+{% for card in cards %}
+<details class="card-diff-row" data-open="{{ card.is_open }}" data-card-id="{{ card.card_id }}" data-dims="{{ card.dims_csv }}" data-zones="{{ card.zones_csv }}" data-dim-zones="{{ card.dim_zones_csv }}" data-diff-types="{{ card.diff_types_csv }}" data-search="{{ card.search_blob }}">
+  <summary class="card-diff-summary">
+    <div class="card-summary-left">
+      <span class="card-id-code">c{{ card.card_id }}</span>
+      <span class="card-name-title">{{ card.card_name }}</span>
+      <span class="badge badge-info">{{ card.cohort_name }}</span>
+    </div>
+    <div class="card-summary-badges">
+      {% for badge in card.fn_badges %}
+      <span class="badge badge-err">{{ badge }}</span>
+      {% endfor %}
+      {% for badge in card.fp_badges %}
+      <span class="badge badge-purple">{{ badge }}</span>
+      {% endfor %}
+      {% if card.is_exact_match %}
+      <span class="badge badge-ok">100% 9-Dim Match</span>
+      {% endif %}
+    </div>
+  </summary>
+  <div class="card-diff-body">
+    <div class="diff-pane">
+      <h4>Card PSCT Text &amp; Disagreement Summary</h4>
+      <div class="card-text-box">{{ card.desc }}</div>
+      <ul class="kv-list">
+        {% if !card.fn_summary_lines.is_empty() %}
+        <li><span class="kv-key">Missing in Compiler (FN):</span>
+          <ul class="kv-list" style="padding-left:14px;margin-top:4px">
+            {% for line in card.fn_summary_lines %}
+            <li><span class="badge badge-err">FN</span> {{ line }}</li>
+            {% endfor %}
+          </ul>
+        </li>
+        {% endif %}
+        {% if !card.fp_summary_lines.is_empty() %}
+        <li><span class="kv-key">Extra in Compiler (FP):</span>
+          <ul class="kv-list" style="padding-left:14px;margin-top:4px">
+            {% for line in card.fp_summary_lines %}
+            <li><span class="badge badge-purple">FP</span> {{ line }}</li>
+            {% endfor %}
+          </ul>
+        </li>
+        {% endif %}
+        {% if card.is_exact_match %}
+        <li><span class="badge badge-ok">Exact Agreement</span> All 9 zone, controller, and directed transition sets match between EDOPro Lua AST and <code>ygo-psct-core</code>.</li>
+        {% endif %}
+      </ul>
+    </div>
+    <div class="diff-pane">
+      <h4>9-Dimension Profile Comparison (Lua 5.4 AST vs. Compiler)</h4>
+      <table class="profile-cmp-table">
+        <thead>
+          <tr>
+            <th>Dimension</th>
+            <th>Lua 5.4 AST</th>
+            <th>Compiler (ygo-psct-core)</th>
+            <th>Status</th>
+          </tr>
+        </thead>
+        <tbody>
+          {% for cmp in card.dim_comparisons %}
+          <tr>
+            <td><code>{{ cmp.dim_code }}</code></td>
+            <td><code>{{ cmp.lua_val }}</code></td>
+            <td><code>{{ cmp.comp_val }}</code></td>
+            <td><span class="badge {{ cmp.badge_cls }}">{{ cmp.badge_lbl }}</span></td>
+          </tr>
+          {% endfor %}
+        </tbody>
+      </table>
+    </div>
+  </div>
+</details>
+{% endfor %}
+</div>
+</div>
+<script>
+(() => {
+  const searchInput = document.getElementById('search-input');
+  const filterDim = document.getElementById('filter-dim');
+  const filterZone = document.getElementById('filter-zone');
+  const filterDiffType = document.getElementById('filter-diff-type');
+  const resetBtn = document.getElementById('reset-filters-btn');
+  const inspectorCount = document.getElementById('inspector-count');
+  const rows = Array.from(document.querySelectorAll('details.card-diff-row'));
+
+  for (const row of rows) {
+    if (row.dataset.open === 'true') {
+      row.open = true;
+    }
+  }
+
+  function applyFilters() {
+    const q = (searchInput.value || '').trim().toLowerCase();
+    const dimVal = filterDim.value;
+    const zoneVal = filterZone.value;
+    const diffTypeVal = filterDiffType.value;
+    let visible = 0;
+
+    for (const row of rows) {
+      let ok = true;
+      if (q && !(row.dataset.search || '').includes(q)) ok = false;
+      if (ok && dimVal && zoneVal) {
+        const dzList = (row.dataset.dimZones || '').split(',').filter(Boolean);
+        if (!dzList.includes(`${dimVal}:${zoneVal}`)) ok = false;
+      } else {
+        if (ok && dimVal) {
+          const dList = (row.dataset.dims || '').split(',').filter(Boolean);
+          if (!dList.includes(dimVal)) ok = false;
+        }
+        if (ok && zoneVal) {
+          const zList = (row.dataset.zones || '').split(',').filter(Boolean);
+          if (!zList.includes(zoneVal)) ok = false;
+        }
+      }
+      if (ok && diffTypeVal) {
+        const dtList = (row.dataset.diffTypes || '').split(',').filter(Boolean);
+        if (!dtList.includes(diffTypeVal)) ok = false;
+      }
+      row.style.display = ok ? '' : 'none';
+      if (ok) visible++;
+    }
+    inspectorCount.textContent = `Showing ${visible} of ${rows.length} card(s)`;
+  }
+
+  searchInput.addEventListener('input', applyFilters);
+  filterDim.addEventListener('change', applyFilters);
+  filterZone.addEventListener('change', applyFilters);
+  filterDiffType.addEventListener('change', applyFilters);
+  resetBtn.addEventListener('click', () => {
+    searchInput.value = '';
+    filterDim.value = '';
+    filterZone.value = '';
+    filterDiffType.value = '';
+    applyFilters();
+  });
+
+  document.querySelectorAll('[data-quick-dim]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      filterDim.value = btn.getAttribute('data-quick-dim') || '';
+      filterZone.value = '';
+      filterDiffType.value = '';
+      applyFilters();
+      document.getElementById('inspector-toolbar').scrollIntoView({ behavior: 'smooth' });
+    });
+  });
+
+  document.querySelectorAll('tr.matrix-row').forEach((tr) => {
+    tr.addEventListener('click', () => {
+      const d = tr.getAttribute('data-matrix-dim') || '';
+      const z = tr.getAttribute('data-matrix-zone') || '';
+      filterDim.value = d;
+      filterZone.value = z;
+      filterDiffType.value = '';
+      applyFilters();
+      document.getElementById('inspector-toolbar').scrollIntoView({ behavior: 'smooth' });
+    });
+  });
+
+  function makeSortable(tableId) {
+    const tbl = document.getElementById(tableId);
+    if (!tbl) return;
+    const headers = tbl.querySelectorAll('th[data-sort-col]');
+    let currentCol = -1;
+    let asc = true;
+    headers.forEach((th) => {
+      th.addEventListener('click', () => {
+        const col = parseInt(th.getAttribute('data-sort-col'), 10);
+        const type = th.getAttribute('data-sort-type') || 'text';
+        if (currentCol === col) {
+          asc = !asc;
+        } else {
+          currentCol = col;
+          asc = (type === 'text');
+        }
+        const tbody = tbl.querySelector('tbody');
+        const trs = Array.from(tbody.querySelectorAll('tr'));
+        trs.sort((a, b) => {
+          const av = a.children[col].getAttribute('data-val') || '';
+          const bv = b.children[col].getAttribute('data-val') || '';
+          let cmp = 0;
+          if (type === 'num') {
+            cmp = parseFloat(av) - parseFloat(bv);
+          } else {
+            cmp = av.localeCompare(bv);
+          }
+          return asc ? cmp : -cmp;
+        });
+        trs.forEach((r) => { tbody.appendChild(r); });
+      });
+    });
+  }
+
+  makeSortable('lua-dim-matrix');
+  makeSortable('lua-zone-matrix');
+  applyFilters();
+})();
+</script>
+</body>
+</html>

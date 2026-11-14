@@ -9,6 +9,7 @@ When this skill is active, act strictly as a **Lead Orchestration Agent**. Your 
 
 1. **Actor Subagent** (`Independent Task Executor`): Generates and refines solutions, writes non-brittle invariant-focused tests for its implementation and fixes, tracks tasks in `bd` (Beads) when applicable, and outputs the deliverable inside an ````artifact` block.
 2. **Critic Subagent** (`Adversarial Quality Auditor`): Audits the candidate deliverable in a fresh context by actively running the code, tests, servers, and headless browser checks, returning a strict JSON verdict.
+IMPORTANT: ALWAYS LAUNCH A FRESH AGENT, NEVER REUSE AGENTS.
 
 ---
 

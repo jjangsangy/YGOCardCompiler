@@ -1,0 +1,31 @@
+# Lua 5.4 AST 9-Dimension Zone & Controller Oracle Summary (Cohort: `{{ cohort_label }}`)
+## Headline Agreement KPIs (`N = {{ total_evaluated_cards }}` `{{ cohort_label }}` Scripts | `{{ global_helper_count }}` Global Library Helpers)
+1. **Exact Target-Zone Set Match (`target`)**: **{{ exact_target_pct }}%** (`{{ exact_target_cards }}/{{ total_evaluated_cards }}` cards | `{{ disagreed_target_cards }}` disagreed, max WM `{{ wm_target_disagreed }}`)
+2. **Exact All-Zone Set Match (`all`)**: **{{ exact_all_zones_pct }}%** (`{{ exact_all_zones_cards }}/{{ total_evaluated_cards }}` cards | `{{ disagreed_all_zones_cards }}` disagreed, max WM `{{ wm_all_zones_disagreed }}`)
+3. **Exact Self-Range Set Match (`self`)**: **{{ exact_self_range_pct }}%** (`{{ exact_self_range_cards }}/{{ total_evaluated_cards }}` cards | `{{ disagreed_self_range_cards }}` disagreed, max WM `{{ wm_self_range_disagreed }}`)
+4. **Exact Cost-Zone Set Match (`cost`)**: **{{ exact_cost_pct }}%** (`{{ exact_cost_cards }}/{{ total_evaluated_cards }}` cards | `{{ disagreed_cost_cards }}` disagreed, max WM `{{ wm_cost_disagreed }}`)
+5. **Full 9-Dimension Exact Card Match**: **{{ exact_all_dims_pct }}%** (`{{ exact_all_dims_cards }}/{{ total_evaluated_cards }}` cards matching all 9 zone/controller/transition sets)
+
+## 9-Dimension Agreement & Ratchet Matrix
+| `--lua-dim` | Dimension | Exact Cards (min WM) | Disagreed (max WM) | TP (min WM) | FN (max WM) | FP (max WM) | Precision | Recall | F1 | Status |
+| :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | :--- |
+{% for row in dim_rows -%}
+| `{{ row.short_code }}` | {{ row.label }} | {{ row.exact_cards }} ({{ row.min_exact_wm }}) | **{{ row.disagreed_cards }}** ({{ row.max_disagreed_wm }}) | {{ row.tp }} ({{ row.min_tp_wm }}) | **{{ row.fn_count }}** ({{ row.max_fn_wm }}) | **{{ row.fp }}** ({{ row.max_fp_wm }}) | {{ row.precision_pct }}% | {{ row.recall_pct }}% | {{ row.f1_pct }}% | {{ row.status }} |
+{% endfor -%}
+
+## Per-Zone & Controller Breakdown (Explicit + Implicit Roles)
+| Dimension | Zone / Controller | TP (min WM) | FN (max WM) | FP (max WM) | TN | Precision | Recall | F1 | Acc% | Status |
+| :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | :--- |
+{% for row in item_rows -%}
+| `{{ row.dim_code }}` | `{{ row.item_key }}` | {{ row.tp }} ({{ row.min_tp_wm }}) | **{{ row.fn_count }}** ({{ row.max_fn_wm }}) | **{{ row.fp }}** ({{ row.max_fp_wm }}) | {{ row.tn }} | {{ row.precision_pct }}% | {{ row.recall_pct }}% | {{ row.f1_pct }}% | {{ row.accuracy_pct }}% | {{ row.status }} |
+{% endfor -%}
+{% if !tighten_hints.is_empty() %}
+## Ratchet Tighten Hints
+{% for hint in tighten_hints -%}
+- `{{ hint }}`
+{% endfor -%}
+{% endif %}
+## Surgical Disagreement Inspection Commands
+{% for cmd in slice_commands -%}
+- **{{ cmd.label }}** (`{{ cmd.disagreed_cards }}` disagreed card(s), samples [{{ cmd.samples }}]): `{{ cmd.cli_hint }}`
+{% endfor -%}

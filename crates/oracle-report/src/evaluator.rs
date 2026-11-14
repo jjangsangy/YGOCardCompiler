@@ -1,4 +1,7 @@
 use crate::cdb::CdbOracleEntry;
+pub use crate::lua_oracle::{
+    default_lua_scripts_dir, evaluate_lua_zone_oracle_report, LuaZoneDim, LuaZoneOracleReport,
+};
 use crate::masks::{
     attribute_diagnostic_pass, extract_card_oracle_masks, is_category_lexically_feasible,
     CardOracleMasks, RELATED_CATEGORY_BITS,
@@ -191,6 +194,18 @@ pub struct ReportCliArgs {
     /// Write a self-contained interactive HTML report to the given path
     #[arg(long = "html")]
     pub html_path: Option<PathBuf>,
+
+    /// Run the 9-dimension full_moon Lua AST vs. ygo-psct-core Zone & Controller Oracle
+    #[arg(long)]
+    pub lua_zone: bool,
+
+    /// Slice Lua AST vs. Compiler zone disagreements by dimension (all | self | aura | cost | target | ctrl | from | to | edges)
+    #[arg(long = "lua-dim", value_enum)]
+    pub lua_dim_filter: Option<LuaZoneDim>,
+
+    /// Path to the cloned ProjectIgnis/CardScripts directory (defaults to data/card-scripts)
+    #[arg(long = "lua-dir")]
+    pub lua_scripts_dir: Option<PathBuf>,
 }
 
 impl Default for ReportCliArgs {
@@ -208,6 +223,9 @@ impl Default for ReportCliArgs {
             max_cards: 400,
             print_updated_watermarks: false,
             html_path: None,
+            lua_zone: false,
+            lua_dim_filter: None,
+            lua_scripts_dir: None,
         }
     }
 }
@@ -219,6 +237,16 @@ impl ReportCliArgs {
         T: Into<std::ffi::OsString> + Clone,
     {
         <Self as Parser>::try_parse_from(args)
+    }
+
+    pub fn is_lua_zone_mode(&self) -> bool {
+        self.lua_zone || self.lua_dim_filter.is_some()
+    }
+
+    pub fn resolved_lua_scripts_dir(&self) -> PathBuf {
+        self.lua_scripts_dir
+            .clone()
+            .unwrap_or_else(default_lua_scripts_dir)
     }
 
     pub fn has_explicit_slice_query(&self) -> bool {

@@ -17,9 +17,17 @@ use crate::watermarks::{
 use clap::Parser;
 use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
+use std::sync::Mutex;
+use ygo_psct_core::chunker::{chunk_sub_clause, ModifierKind, ObliqueRole};
 use ygo_psct_core::compile_card;
 use ygo_psct_core::db::CardIndex;
 use ygo_psct_core::gist::{extract_card_gist, CardGist, RulingCallout, TacticalRoleTag};
+use ygo_psct_core::lexer::{tokenize_psct, Token};
+use ygo_psct_core::query::{
+    extract_material_line_query, extract_queries_from_clause_with_scope_and_role,
+    for_each_quote_aware_sentence_segment, matches_category, select_bullet_intro_sentence,
+    CardCategoryFilter, CardQuery, DeckZoneScope, PreparedCardQuery,
+};
 use ygo_psct_core::types::{
     AffectedItemClass, Block, CardData, CardDocument, CardType, ClausePolarity, EngineCategory,
     NegateScope, OptScope, PsctCohort, ResolutionSubClause, RestrictionKind, SummonMechanic,
@@ -1875,6 +1883,1243 @@ impl PerCardAccum {
     }
 }
 
+struct DeckQueryLegalityChecker<'a> {
+    index: &'a CardIndex,
+    extra_cards: Vec<&'a CardData>,
+    main_cards: Vec<&'a CardData>,
+    cache: Mutex<HashMap<CardQuery, (bool, bool, bool, bool)>>,
+}
+
+fn query_any_category(q: &CardQuery, pred: impl Fn(CardCategoryFilter) -> bool + Copy) -> bool {
+    match q {
+        CardQuery::Category(cat) => pred(*cat),
+        CardQuery::And(v) | CardQuery::Or(v) => v.iter().any(|c| query_any_category(c, pred)),
+        CardQuery::Except(base, _) => query_any_category(base, pred),
+        _ => false,
+    }
+}
+
+fn query_all_branches_category(
+    q: &CardQuery,
+    pred: impl Fn(CardCategoryFilter) -> bool + Copy,
+) -> bool {
+    match q {
+        CardQuery::Category(cat) => pred(*cat),
+        CardQuery::And(v) => v.iter().any(|c| query_all_branches_category(c, pred)),
+        CardQuery::Or(v) => !v.is_empty() && v.iter().all(|c| query_all_branches_category(c, pred)),
+        CardQuery::Except(base, _) => query_all_branches_category(base, pred),
+        _ => false,
+    }
+}
+
+fn query_has_pendulum_cat(q: &CardQuery) -> bool {
+    query_any_category(q, |c| c == CardCategoryFilter::PendulumMonster)
+}
+
+fn query_is_explicit_ed_cat(q: &CardQuery) -> bool {
+    query_any_category(q, |c| {
+        matches!(
+            c,
+            CardCategoryFilter::FusionMonster
+                | CardCategoryFilter::SynchroMonster
+                | CardCategoryFilter::XyzMonster
+                | CardCategoryFilter::LinkMonster
+        )
+    })
+}
+
+fn query_is_explicit_md_cat(q: &CardQuery) -> bool {
+    query_any_category(q, |c| {
+        matches_category(CardType::SPELL, c)
+            || matches_category(CardType::TRAP, c)
+            || matches!(
+                c,
+                CardCategoryFilter::RitualMonster | CardCategoryFilter::NormalMonster
+            )
+    })
+}
+
+use ygo_psct_core::visualizer::{deck_zone_scope_for_visual_step, is_visual_step_cost_to_hand};
+
+impl<'a> DeckQueryLegalityChecker<'a> {
+    fn new(index: &'a CardIndex) -> Self {
+        let (extra_cards, main_cards): (Vec<&CardData>, Vec<&CardData>) = index
+            .cards()
+            .iter()
+            .partition(|c| c.card_type.is_extra_deck());
+        Self {
+            index,
+            extra_cards,
+            main_cards,
+            cache: Mutex::new(HashMap::new()),
+        }
+    }
+
+    fn eval_flags(&self, q: &CardQuery) -> (bool, bool, bool, bool) {
+        if let Some(&hit) = self.cache.lock().unwrap().get(q) {
+            return hit;
+        }
+        let prep = PreparedCardQuery::prepare(q, self.index);
+        let any_ed = self.extra_cards.iter().any(|c| prep.matches(c, self.index));
+        let any_md = self.main_cards.iter().any(|c| prep.matches(c, self.index));
+        let any_np_md = self
+            .main_cards
+            .iter()
+            .any(|c| !c.card_type.is_pendulum() && prep.matches(c, self.index));
+        let any_np = any_np_md
+            || self
+                .extra_cards
+                .iter()
+                .any(|c| !c.card_type.is_pendulum() && prep.matches(c, self.index));
+        let flags = (any_ed, any_md, any_np_md, any_np);
+        self.cache.lock().unwrap().insert(q.clone(), flags);
+        flags
+    }
+
+    fn assert_intrinsic_query(&self, card: &CardData, q: &CardQuery, ctx: &str) {
+        if matches!(q, CardQuery::NamedCard(_)) {
+            return;
+        }
+        if query_all_branches_category(q, |c| {
+            matches!(
+                c,
+                CardCategoryFilter::MainDeckMonster | CardCategoryFilter::MainDeckCard
+            )
+        }) {
+            let (any_ed, ..) = self.eval_flags(q);
+            assert!(
+                !any_ed,
+                "{} ({}) Main-Deck category query leaked Extra Deck: {q:?} | {ctx}",
+                card.name, card.id
+            );
+        } else if query_all_branches_category(q, |c| c == CardCategoryFilter::ExtraDeckMonster) {
+            let (_, any_md, ..) = self.eval_flags(q);
+            assert!(
+                !any_md,
+                "{} ({}) Extra-Deck category query leaked Main Deck: {q:?} | {ctx}",
+                card.name, card.id
+            );
+        }
+    }
+
+    fn assert_scoped_query(&self, card: &CardData, q: &CardQuery, scope: DeckZoneScope, ctx: &str) {
+        self.assert_intrinsic_query(card, q, ctx);
+        if matches!(q, CardQuery::NamedCard(_)) || scope == DeckZoneScope::Any {
+            return;
+        }
+        let (any_ed, any_md, any_np_md, any_np) = self.eval_flags(q);
+        let bad = match scope {
+            DeckZoneScope::MainDeckOnly => any_ed,
+            DeckZoneScope::ExtraDeckOnly => any_np_md,
+            DeckZoneScope::FaceDownExtraDeckOnly => any_md,
+            DeckZoneScope::FaceUpExtraDeckOnly => any_np,
+            DeckZoneScope::Any => false,
+        };
+        assert!(
+            !bad,
+            "{} ({}) scope={scope:?} query={q:?} violated Deck/Extra Deck legality | {ctx}",
+            card.name, card.id
+        );
+    }
+
+    fn check_clause_queries(
+        &self,
+        card: &CardData,
+        clause_slice: &str,
+        sentence_prefix: &str,
+        is_cost: bool,
+        expected_compiled: Option<&[CardQuery]>,
+    ) {
+        let extracted = extract_queries_from_clause_with_scope_and_role(
+            clause_slice,
+            sentence_prefix,
+            is_cost,
+            self.index,
+        );
+        if let Some(compiled_qs) = expected_compiled {
+            assert_eq!(
+                extracted.len(),
+                compiled_qs.len(),
+                "{} ({}) compiled vs. scoped query count mismatch on {clause_slice:?}",
+                card.name,
+                card.id
+            );
+            for ((_lbl, eq, _, _), cq) in extracted.iter().zip(compiled_qs.iter()) {
+                assert_eq!(
+                    eq, cq,
+                    "{} ({}) compiled vs. scoped query AST mismatch on {clause_slice:?}",
+                    card.name, card.id
+                );
+            }
+        }
+        for (_lbl, q, _, scope) in &extracted {
+            self.assert_scoped_query(card, q, *scope, clause_slice);
+        }
+        self.verify_independent_clause_legality(card, clause_slice, sentence_prefix, is_cost);
+    }
+
+    fn detect_pure_special_summoned_from_extra_deck(
+        toks: &[ygo_psct_core::lexer::SpannedToken<'_>],
+    ) -> bool {
+        use ygo_psct_core::lexer::ActionVerbToken;
+        let head_count = toks
+            .iter()
+            .filter(|t| !t.in_paren && matches!(t.tok, Token::HeadCategory(_)))
+            .count();
+        if head_count != 1 {
+            return false;
+        }
+        for i in 0..toks.len() {
+            let t = &toks[i];
+            if t.in_paren
+                || t.tok != Token::ActionVerb(ActionVerbToken::SpecialSummon)
+                || !t.slice.to_ascii_lowercase().ends_with("summoned")
+            {
+                continue;
+            }
+            if i > 0
+                && toks[i - 1].is_any_word(&[
+                    "not", "never", "cannot", "can't", "wasn't", "weren't", "isn't", "aren't",
+                    "except", "or",
+                ])
+            {
+                return false;
+            }
+            if toks[..i]
+                .iter()
+                .any(|pt| !pt.in_paren && matches!(pt.tok, Token::Except))
+            {
+                return false;
+            }
+            let tail = &toks[(i + 1)..];
+            let Some(from_rel) = tail
+                .iter()
+                .take(3)
+                .position(|ft| !ft.in_paren && ft.slice.eq_ignore_ascii_case("from"))
+            else {
+                continue;
+            };
+            let mut saw_extra = false;
+            let mut saw_other = false;
+            for zt in &tail[(from_rel + 1)..] {
+                if zt.in_paren {
+                    continue;
+                }
+                if matches!(
+                    zt.tok,
+                    Token::Colon
+                        | Token::Semicolon
+                        | Token::Period
+                        | Token::Comma
+                        | Token::Conjunction(_)
+                        | Token::ActionVerb(_)
+                        | Token::HeadCategory(_)
+                ) || zt
+                    .is_any_word(&["is", "are", "was", "were", "can", "cannot", "gains", "gain"])
+                {
+                    break;
+                }
+                if zt.slice.eq_ignore_ascii_case("main") {
+                    saw_other = true;
+                } else if let Token::Zone(z) = zt.tok {
+                    if z == DuelZone::ExtraDeck {
+                        saw_extra = true;
+                    } else {
+                        saw_other = true;
+                    }
+                }
+            }
+            if saw_extra && !saw_other {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn prefix_pure_look_at_pool_scope(
+        prefix_toks: &[ygo_psct_core::lexer::SpannedToken<'_>],
+    ) -> DeckZoneScope {
+        let mut look_at_pos = None;
+        for i in (0..prefix_toks.len().saturating_sub(1)).rev() {
+            if !prefix_toks[i].in_paren
+                && prefix_toks[i].is_any_word(&["look", "looks", "looking", "looked"])
+                && !prefix_toks[i + 1].in_paren
+                && prefix_toks[i + 1].slice.eq_ignore_ascii_case("at")
+            {
+                look_at_pos = Some(i + 2);
+                break;
+            }
+        }
+        let Some(start) = look_at_pos else {
+            return DeckZoneScope::Any;
+        };
+        let mut saw_extra = false;
+        let mut saw_main = false;
+        let mut saw_other = false;
+        for t in &prefix_toks[start..] {
+            if t.in_paren {
+                continue;
+            }
+            if matches!(
+                t.tok,
+                Token::Colon
+                    | Token::Semicolon
+                    | Token::Period
+                    | Token::Comma
+                    | Token::Conjunction(_)
+            ) {
+                break;
+            }
+            if matches!(t.tok, Token::HeadCategory(_)) {
+                return DeckZoneScope::Any;
+            }
+            if let Token::Zone(z) = t.tok {
+                match z {
+                    DuelZone::ExtraDeck => saw_extra = true,
+                    DuelZone::Deck | DuelZone::Hand => saw_main = true,
+                    _ => saw_other = true,
+                }
+            }
+        }
+        if saw_extra && !saw_main && !saw_other {
+            DeckZoneScope::ExtraDeckOnly
+        } else if saw_main && !saw_extra && !saw_other {
+            DeckZoneScope::MainDeckOnly
+        } else {
+            DeckZoneScope::Any
+        }
+    }
+
+    fn verify_independent_clause_legality(
+        &self,
+        card: &CardData,
+        clause_slice: &str,
+        sentence_prefix: &str,
+        is_cost: bool,
+    ) {
+        use ygo_psct_core::lexer::ActionVerbToken;
+        let toks = tokenize_psct(clause_slice);
+        if toks.is_empty() {
+            return;
+        }
+        let chunk = chunk_sub_clause(&toks);
+        let prefix_toks = tokenize_psct(sentence_prefix);
+        let prefix_has_pure_main_reveal = {
+            let mut rev_idx = None;
+            for (k, t) in prefix_toks.iter().enumerate().rev() {
+                if !t.in_paren && t.tok == Token::ActionVerb(ActionVerbToken::Reveal) {
+                    rev_idx = Some(k);
+                    break;
+                }
+            }
+            rev_idx.is_some_and(|start| {
+                let mut main_z = false;
+                let mut other_z = false;
+                for t in &prefix_toks[(start + 1)..] {
+                    if t.in_paren {
+                        continue;
+                    }
+                    if matches!(
+                        t.tok,
+                        Token::Colon | Token::Semicolon | Token::Period | Token::Conjunction(_)
+                    ) {
+                        break;
+                    }
+                    if let Token::Zone(z) = t.tok {
+                        if matches!(z, DuelZone::Hand | DuelZone::Deck) {
+                            main_z = true;
+                        } else {
+                            other_z = true;
+                        }
+                    }
+                }
+                main_z && !other_z
+            })
+        };
+        let prefix_has_pure_draw_or_excavate_it = {
+            let mut anchor = None;
+            for (k, t) in prefix_toks.iter().enumerate().rev() {
+                if t.in_paren {
+                    continue;
+                }
+                if matches!(
+                    t.tok,
+                    Token::ActionVerb(ActionVerbToken::Draw | ActionVerbToken::Excavate)
+                ) {
+                    anchor = Some(k);
+                    break;
+                }
+                if matches!(t.tok, Token::HeadCategory(_))
+                    || t.is_any_word(&["target", "targets", "control", "controls"])
+                {
+                    break;
+                }
+                if let Token::Zone(z) = t.tok {
+                    if !matches!(z, DuelZone::Deck | DuelZone::Hand) {
+                        break;
+                    }
+                }
+            }
+            anchor.is_some_and(|idx| {
+                prefix_toks[idx..].iter().all(|t| {
+                    t.in_paren
+                        || !matches!(t.tok, Token::Zone(z) if !matches!(z, DuelZone::Deck | DuelZone::Hand))
+                })
+            })
+        };
+        for cond_sp in &chunk.leading_conditions {
+            let cond_toks = cond_sp.span.slice(&toks);
+            let (Some(first_t), Some(last_t)) = (cond_toks.first(), cond_toks.last()) else {
+                continue;
+            };
+            let cond_str = &clause_slice[first_t.span.start..last_t.span.end];
+            let is_active_past = |i: usize, word: &str| {
+                !cond_toks[i].in_paren
+                    && cond_toks[i].slice.eq_ignore_ascii_case(word)
+                    && i > 0
+                    && !cond_toks[i - 1].is_any_word(&[
+                        "is", "are", "was", "were", "be", "been", "being", "the", "that", "those",
+                        "not", "never", "cannot", "can't", "didn't", "haven't", "hasn't",
+                    ])
+            };
+            let has_added = (0..cond_toks.len()).any(|i| is_active_past(i, "added"));
+            let has_revealed = (0..cond_toks.len()).any(|i| is_active_past(i, "revealed"));
+            let has_extra_zone = cond_toks
+                .iter()
+                .any(|t| !t.in_paren && t.tok == Token::Zone(DuelZone::ExtraDeck))
+                || prefix_toks
+                    .iter()
+                    .any(|t| !t.in_paren && t.tok == Token::Zone(DuelZone::ExtraDeck));
+            let cond_has_non_main_zone = cond_toks.iter().any(|t| {
+                !t.in_paren
+                    && matches!(t.tok, Token::Zone(z) if !matches!(z, DuelZone::Hand | DuelZone::Deck))
+            });
+            let is_copular_if_it = cond_toks.len() >= 4
+                && cond_toks[0].slice.eq_ignore_ascii_case("if")
+                && cond_toks[1].slice.eq_ignore_ascii_case("it")
+                && cond_toks[2].is_any_word(&["is", "was"])
+                && !cond_toks[3].is_any_word(&["not", "never"]);
+            if (has_added && !has_extra_zone)
+                || (has_revealed && prefix_has_pure_main_reveal && !cond_has_non_main_zone)
+                || (is_copular_if_it
+                    && prefix_has_pure_draw_or_excavate_it
+                    && !cond_has_non_main_zone)
+            {
+                for (_lbl, q, _, _) in extract_queries_from_clause_with_scope_and_role(
+                    cond_str,
+                    sentence_prefix,
+                    is_cost,
+                    self.index,
+                ) {
+                    self.assert_scoped_query(card, &q, DeckZoneScope::MainDeckOnly, cond_str);
+                }
+            } else if Self::detect_pure_special_summoned_from_extra_deck(cond_toks) {
+                for (_lbl, q, _, _) in extract_queries_from_clause_with_scope_and_role(
+                    cond_str,
+                    sentence_prefix,
+                    is_cost,
+                    self.index,
+                ) {
+                    self.assert_scoped_query(card, &q, DeckZoneScope::ExtraDeckOnly, cond_str);
+                }
+            }
+        }
+
+        if chunk.subject.is_passive_or_nominal_subject {
+            if let Some(h_sp) = chunk.subject.head_span {
+                let s_start = h_sp.start as usize;
+                let s_end = chunk
+                    .subject
+                    .modifiers
+                    .last()
+                    .map_or(h_sp.end as usize, |m| m.span.end as usize)
+                    .min(toks.len());
+                let subj_all = &toks[s_start.min(s_end)..s_end];
+                let cut = subj_all
+                    .iter()
+                    .position(|t| {
+                        !t.in_paren
+                            && (matches!(t.tok, Token::Using)
+                                || t.is_any_word(&["by", "with", "including"]))
+                    })
+                    .unwrap_or(subj_all.len());
+                let subj_pre = &subj_all[..cut];
+                if let (Some(ft), Some(lt)) = (subj_pre.first(), subj_pre.last()) {
+                    let subj_str = &clause_slice[ft.span.start..lt.span.end];
+                    let head_positions: Vec<usize> = subj_pre
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(i, t)| {
+                            (!t.in_paren && matches!(t.tok, Token::HeadCategory(_))).then_some(i)
+                        })
+                        .collect();
+                    let has_coord_conj = subj_pre.iter().any(|t| {
+                        !t.in_paren
+                            && matches!(t.tok, Token::Or | Token::And | Token::AndOr | Token::Slash)
+                    });
+                    let has_neg = subj_pre.iter().any(|t| {
+                        !t.in_paren
+                            && (matches!(t.tok, Token::Except)
+                                || t.is_any_word(&[
+                                    "not", "never", "wasn't", "weren't", "isn't", "aren't",
+                                ]))
+                    });
+                    if head_positions.len() == 1 && !has_coord_conj && !has_neg {
+                        let head_idx = head_positions[0];
+                        let has_passive_extra_summon = subj_pre[(head_idx + 1)..].iter().any(|t| {
+                            !t.in_paren
+                                && t.tok == Token::ActionVerb(ActionVerbToken::ExtraSummon)
+                                && t.slice.to_ascii_lowercase().ends_with("summoned")
+                        });
+                        if has_passive_extra_summon {
+                            for (_lbl, q, _, _) in extract_queries_from_clause_with_scope_and_role(
+                                subj_str,
+                                sentence_prefix,
+                                is_cost,
+                                self.index,
+                            ) {
+                                self.assert_scoped_query(
+                                    card,
+                                    &q,
+                                    DeckZoneScope::FaceDownExtraDeckOnly,
+                                    subj_str,
+                                );
+                            }
+                        } else if Self::detect_pure_special_summoned_from_extra_deck(subj_pre) {
+                            for (_lbl, q, _, _) in extract_queries_from_clause_with_scope_and_role(
+                                subj_str,
+                                sentence_prefix,
+                                is_cost,
+                                self.index,
+                            ) {
+                                self.assert_scoped_query(
+                                    card,
+                                    &q,
+                                    DeckZoneScope::ExtraDeckOnly,
+                                    subj_str,
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        let look_at_pool_scope = Self::prefix_pure_look_at_pool_scope(&prefix_toks);
+        for pf in &chunk.predicates {
+            if let Some(ref ic_sp) = pf.inline_condition {
+                let ic_toks = ic_sp.span.slice(&toks);
+                if let (Some(ft), Some(lt)) = (ic_toks.first(), ic_toks.last()) {
+                    if Self::detect_pure_special_summoned_from_extra_deck(ic_toks) {
+                        let ic_str = &clause_slice[ft.span.start..lt.span.end];
+                        for (_lbl, q, _, _) in extract_queries_from_clause_with_scope_and_role(
+                            ic_str,
+                            sentence_prefix,
+                            is_cost,
+                            self.index,
+                        ) {
+                            self.assert_scoped_query(
+                                card,
+                                &q,
+                                DeckZoneScope::ExtraDeckOnly,
+                                ic_str,
+                            );
+                        }
+                    }
+                }
+            }
+
+            if pf.verb.polarity != ygo_psct_core::chunker::ClausePolarity::Affirmative
+                || pf.verb.is_infinitive_purpose
+                || pf.inline_subject.is_some()
+            {
+                continue;
+            }
+            let Some(obj) = pf.object.as_ref() else {
+                continue;
+            };
+            if obj.anaphora.is_anaphoric() || obj.relative_controller.is_some() {
+                continue;
+            }
+
+            let verb_toks = pf.verb.span.slice(&toks);
+            let is_pure_active_extra_summon = verb_toks.iter().any(|t| {
+                !t.in_paren
+                    && t.tok == Token::ActionVerb(ActionVerbToken::ExtraSummon)
+                    && !t.slice.to_ascii_lowercase().ends_with("summoned")
+            }) && !verb_toks.iter().any(|t| {
+                !t.in_paren
+                    && (matches!(t.tok, Token::Or | Token::And | Token::AndOr | Token::Slash)
+                        || t.is_any_word(&["is", "are", "was", "were", "be", "been", "being"]))
+            });
+            if is_pure_active_extra_summon {
+                let pf_start = (pf.verb.span.start as usize).min(toks.len());
+                let pf_end = pf
+                    .inline_condition
+                    .as_ref()
+                    .map(|s| s.span.start.min(pf.frame_span.end) as usize)
+                    .unwrap_or(pf.frame_span.end as usize)
+                    .min(toks.len())
+                    .max(pf_start);
+                let pf_slice = &toks[pf_start..pf_end];
+                let cut = pf_slice
+                    .iter()
+                    .position(|t| {
+                        !t.in_paren
+                            && (matches!(t.tok, Token::Using)
+                                || t.is_any_word(&[
+                                    "including",
+                                    "by",
+                                    "with",
+                                    "to",
+                                    "in",
+                                    "on",
+                                    "whose",
+                                    "equal",
+                                ]))
+                    })
+                    .unwrap_or(pf_slice.len());
+                let pre_using = &pf_slice[..cut];
+                let has_paren_verb = pre_using
+                    .iter()
+                    .any(|t| t.in_paren && matches!(t.tok, Token::ActionVerb(_)));
+                if !has_paren_verb {
+                    if let (Some(ft), Some(lt)) = (pre_using.first(), pre_using.last()) {
+                        let sum_str = &clause_slice[ft.span.start..lt.span.end];
+                        for (_lbl, q, _, _) in extract_queries_from_clause_with_scope_and_role(
+                            sum_str,
+                            sentence_prefix,
+                            is_cost,
+                            self.index,
+                        ) {
+                            self.assert_scoped_query(
+                                card,
+                                &q,
+                                DeckZoneScope::FaceDownExtraDeckOnly,
+                                sum_str,
+                            );
+                        }
+                    }
+                }
+            }
+
+            let has_passive_be_or_by_before_obj =
+                toks[(pf.verb.span.start as usize).min(toks.len())
+                    ..(obj.span.start as usize).min(toks.len())]
+                    .iter()
+                    .any(|t| !t.in_paren && t.is_any_word(&["be", "by"]));
+            let obj_head_end = (obj.span.end as usize).min(toks.len());
+            let post_obj_has_secondary_np =
+                toks[obj_head_end..(pf.frame_span.end as usize).min(toks.len())]
+                    .iter()
+                    .enumerate()
+                    .any(|(rel_i, t)| {
+                        if t.in_paren {
+                            return false;
+                        }
+                        let abs_i = obj_head_end + rel_i;
+                        let in_except = obj.modifiers.iter().any(|m| {
+                            m.kind == ModifierKind::ExclusionExcept && m.span.contains(abs_i)
+                        }) || (abs_i > 0 && toks[abs_i - 1].tok == Token::Except);
+                        if in_except {
+                            return false;
+                        }
+                        if matches!(t.tok, Token::HeadCategory(_)) {
+                            return true;
+                        }
+                        if t.tok == Token::Quoted {
+                            let prev_non_paren = (0..abs_i)
+                                .rev()
+                                .find(|&k| !toks[k].in_paren)
+                                .map(|k| &toks[k]);
+                            return !prev_non_paren.is_some_and(|pt| {
+                                matches!(pt.tok, Token::MentionsMarker | Token::Except)
+                            });
+                        }
+                        false
+                    });
+            if has_passive_be_or_by_before_obj
+                || post_obj_has_secondary_np
+                || pf.inline_condition.is_some()
+                || chunk.subject.is_passive_or_nominal_subject
+                || chunk.subject.head_span.is_some()
+                || obj.modifiers.iter().any(|m| {
+                    m.kind == ModifierKind::IncludingClause
+                        || (m.kind != ModifierKind::ExclusionExcept
+                            && m.kind != ModifierKind::ParticipialPassive
+                            && m.span
+                                .slice(&toks)
+                                .iter()
+                                .any(|t| matches!(t.tok, Token::HeadCategory(_) | Token::Quoted)))
+                })
+                || pf.obliques.iter().any(|o| {
+                    matches!(o.role, ObliqueRole::ScalarOrComparison)
+                        || (!o.role.is_source()
+                            && o.span
+                                .slice(&toks)
+                                .iter()
+                                .any(|t| matches!(t.tok, Token::HeadCategory(_) | Token::Quoted)))
+                })
+                || pf.frame_span.slice(&toks).iter().any(|t| {
+                    (t.in_paren && matches!(t.tok, Token::ActionVerb(_)))
+                        || (!t.in_paren && matches!(t.tok, Token::Using))
+                })
+            {
+                continue;
+            }
+
+            let pf_toks = pf.frame_span.slice(&toks);
+            let (Some(p_ft), Some(p_lt)) = (pf_toks.first(), pf_toks.last()) else {
+                continue;
+            };
+            let pf_str = &clause_slice[p_ft.span.start..p_lt.span.end];
+            let pf_prefix: std::borrow::Cow<'_, str> = if p_ft.span.start > 0 {
+                std::borrow::Cow::Owned(format!(
+                    "{sentence_prefix} {}",
+                    &clause_slice[..p_ft.span.start]
+                ))
+            } else {
+                std::borrow::Cow::Borrowed(sentence_prefix)
+            };
+
+            let has_from_it = pf.obliques.iter().any(|o| {
+                let ot = o.span.slice(&toks);
+                ot.len() == 2
+                    && !ot[0].in_paren
+                    && ot[0].is_any_word(&["from", "in"])
+                    && !ot[1].in_paren
+                    && ot[1].slice.eq_ignore_ascii_case("it")
+            });
+            let has_explicit_src = pf
+                .obliques
+                .iter()
+                .any(|o| matches!(&o.role, ObliqueRole::Source { zones, .. } if !zones.is_empty()));
+            if has_from_it && !has_explicit_src && look_at_pool_scope != DeckZoneScope::Any {
+                for (_lbl, q, _, _) in extract_queries_from_clause_with_scope_and_role(
+                    pf_str, &pf_prefix, is_cost, self.index,
+                ) {
+                    self.assert_scoped_query(card, &q, look_at_pool_scope, pf_str);
+                }
+                continue;
+            }
+
+            if verb_toks
+                .iter()
+                .any(|t| !t.in_paren && t.tok == Token::ActionVerb(ActionVerbToken::Draw))
+            {
+                continue;
+            }
+            let mut src_zones: Vec<DuelZone> = Vec::new();
+            let mut has_all_on_field = false;
+            let mut dest_has_hand = false;
+            for o in &pf.obliques {
+                match &o.role {
+                    ObliqueRole::Source {
+                        zones, controller, ..
+                    } => {
+                        if *controller == Some(TargetController::AllOnField) {
+                            has_all_on_field = true;
+                        }
+                        src_zones.extend(zones.iter().copied());
+                    }
+                    ObliqueRole::Destination {
+                        zone: Some(DuelZone::Hand),
+                        ..
+                    } => {
+                        dest_has_hand = true;
+                    }
+                    _ => {}
+                }
+            }
+            if src_zones.is_empty() || has_all_on_field {
+                continue;
+            }
+            if src_zones
+                .iter()
+                .all(|z| matches!(z, DuelZone::Deck | DuelZone::Hand))
+            {
+                for (_lbl, q, _, _) in extract_queries_from_clause_with_scope_and_role(
+                    pf_str, &pf_prefix, is_cost, self.index,
+                ) {
+                    self.assert_scoped_query(card, &q, DeckZoneScope::MainDeckOnly, pf_str);
+                }
+            } else if src_zones.iter().all(|z| *z == DuelZone::ExtraDeck)
+                && !(is_cost && dest_has_hand)
+            {
+                for (_lbl, q, _, _) in extract_queries_from_clause_with_scope_and_role(
+                    pf_str, &pf_prefix, is_cost, self.index,
+                ) {
+                    self.assert_scoped_query(card, &q, DeckZoneScope::ExtraDeckOnly, pf_str);
+                }
+            }
+        }
+    }
+
+    fn verify_clause_visual_steps(
+        &self,
+        card: &CardData,
+        clause_slice: &str,
+        clause_queries: &[CardQuery],
+        visual_steps: &[VisualStep],
+    ) {
+        if visual_steps.is_empty() {
+            return;
+        }
+        for st in visual_steps {
+            let step_scope = deck_zone_scope_for_visual_step(st);
+            let cost_to_hand = is_visual_step_cost_to_hand(st);
+            if let Some(ref sq) = st.query {
+                if step_scope != DeckZoneScope::Any {
+                    if cost_to_hand && step_scope == DeckZoneScope::FaceUpExtraDeckOnly {
+                        self.assert_scoped_query(
+                            card,
+                            sq,
+                            DeckZoneScope::FaceUpExtraDeckOnly,
+                            clause_slice,
+                        );
+                        self.assert_scoped_query(
+                            card,
+                            sq,
+                            DeckZoneScope::MainDeckOnly,
+                            clause_slice,
+                        );
+                    } else {
+                        self.assert_scoped_query(card, sq, step_scope, clause_slice);
+                    }
+                } else {
+                    self.assert_intrinsic_query(card, sq, clause_slice);
+                }
+            }
+        }
+        if clause_queries.is_empty() || visual_steps.len() != 1 {
+            return;
+        }
+        let st = &visual_steps[0];
+        let step_scope = deck_zone_scope_for_visual_step(st);
+        let has_mechanic_scope = st.summon_mechanic.is_extra_deck_summon()
+            || st.summon_mechanic == ygo_psct_core::types::SummonMechanic::Ritual
+            || st.move_reason == Some(MoveReason::NormalSummon);
+        if !matches!(st.action, ActionKind::Move | ActionKind::RevealOrLook)
+            || st.move_reason == Some(MoveReason::Draw)
+            || st.targets_self
+            || st.from_controller == TargetController::AllOnField
+            || (!has_mechanic_scope
+                && (st.from_zones.is_empty()
+                    || !st.from_zones.iter().all(|z| {
+                        matches!(z, DuelZone::Deck | DuelZone::Hand | DuelZone::ExtraDeck)
+                    })))
+        {
+            return;
+        }
+        let sub_toks = tokenize_psct(clause_slice);
+        if sub_toks.is_empty() {
+            return;
+        }
+        let chunk = chunk_sub_clause(&sub_toks);
+        if !chunk.leading_conditions.is_empty()
+            || chunk.subject.is_passive_or_nominal_subject
+            || chunk.subject.head_span.is_some()
+            || chunk.predicates.len() != 1
+        {
+            return;
+        }
+        let pf = &chunk.predicates[0];
+        let Some(obj) = pf.object.as_ref() else {
+            return;
+        };
+        let has_explicit_source_oblique = pf
+            .obliques
+            .iter()
+            .any(|o| matches!(&o.role, ObliqueRole::Source { zones, .. } if !zones.is_empty()));
+        let has_anaphoric_zone_oblique = pf.obliques.iter().any(|o| {
+            let ot = o.span.slice(&sub_toks);
+            ot.len() == 2
+                && !ot[0].in_paren
+                && ot[0].is_any_word(&["from", "in"])
+                && !ot[1].in_paren
+                && ot[1].slice.eq_ignore_ascii_case("it")
+        });
+        let obj_head_end = (obj.span.end as usize).min(sub_toks.len());
+        let post_obj_has_secondary_np =
+            sub_toks[obj_head_end..]
+                .iter()
+                .enumerate()
+                .any(|(rel_i, t)| {
+                    if t.in_paren {
+                        return false;
+                    }
+                    let abs_i = obj_head_end + rel_i;
+                    let in_except =
+                        obj.modifiers.iter().any(|m| {
+                            m.kind == ModifierKind::ExclusionExcept && m.span.contains(abs_i)
+                        }) || (abs_i > 0 && sub_toks[abs_i - 1].tok == Token::Except);
+                    if in_except {
+                        return false;
+                    }
+                    if matches!(t.tok, Token::HeadCategory(_)) {
+                        return true;
+                    }
+                    if t.tok == Token::Quoted {
+                        let prev_non_paren = (0..abs_i)
+                            .rev()
+                            .find(|&k| !sub_toks[k].in_paren)
+                            .map(|k| &sub_toks[k]);
+                        return !prev_non_paren.is_some_and(|pt| {
+                            matches!(pt.tok, Token::MentionsMarker | Token::Except)
+                        });
+                    }
+                    false
+                });
+        if post_obj_has_secondary_np
+            || pf.inline_condition.is_some()
+            || pf.inline_subject.is_some()
+            || pf.verb.polarity != ygo_psct_core::chunker::ClausePolarity::Affirmative
+            || pf.verb.is_infinitive_purpose
+            || obj.anaphora.is_anaphoric()
+            || obj.relative_controller.is_some()
+            || (!has_explicit_source_oblique && !has_anaphoric_zone_oblique && !has_mechanic_scope)
+            || obj.modifiers.iter().any(|m| {
+                m.kind == ModifierKind::IncludingClause
+                    || (m.kind != ModifierKind::ExclusionExcept
+                        && m.kind != ModifierKind::ParticipialPassive
+                        && m.span
+                            .slice(&sub_toks)
+                            .iter()
+                            .any(|t| matches!(t.tok, Token::HeadCategory(_) | Token::Quoted)))
+            })
+            || pf.obliques.iter().any(|o| {
+                matches!(o.role, ObliqueRole::ScalarOrComparison)
+                    || (!o.role.is_source()
+                        && o.span
+                            .slice(&sub_toks)
+                            .iter()
+                            .any(|t| matches!(t.tok, Token::HeadCategory(_) | Token::Quoted)))
+            })
+            || pf.frame_span.slice(&sub_toks).iter().any(|t| {
+                (t.in_paren && matches!(t.tok, Token::ActionVerb(_)))
+                    || (!t.in_paren && matches!(t.tok, Token::Using))
+            })
+        {
+            return;
+        }
+
+        let all_main = !st.from_zones.is_empty()
+            && st
+                .from_zones
+                .iter()
+                .all(|z| matches!(z, DuelZone::Deck | DuelZone::Hand));
+        let all_extra =
+            !st.from_zones.is_empty() && st.from_zones.iter().all(|z| *z == DuelZone::ExtraDeck);
+        let each_source_oblique_pure = pf.obliques.iter().all(|o| match &o.role {
+            ObliqueRole::Source { zones, .. } if !zones.is_empty() => {
+                zones
+                    .iter()
+                    .all(|z| matches!(z, DuelZone::Deck | DuelZone::Hand))
+                    || zones.iter().all(|z| *z == DuelZone::ExtraDeck)
+            }
+            _ => true,
+        });
+        let cost_to_hand = is_visual_step_cost_to_hand(st);
+        for q in clause_queries {
+            if matches!(q, CardQuery::NamedCard(_)) {
+                continue;
+            }
+            if has_mechanic_scope || all_main || all_extra {
+                if cost_to_hand && step_scope == DeckZoneScope::FaceUpExtraDeckOnly {
+                    self.assert_scoped_query(
+                        card,
+                        q,
+                        DeckZoneScope::FaceUpExtraDeckOnly,
+                        clause_slice,
+                    );
+                    self.assert_scoped_query(card, q, DeckZoneScope::MainDeckOnly, clause_slice);
+                } else {
+                    self.assert_scoped_query(card, q, step_scope, clause_slice);
+                }
+            } else if each_source_oblique_pure
+                && !matches!(q, CardQuery::Or(_))
+                && !query_is_explicit_ed_cat(q)
+                && !query_is_explicit_md_cat(q)
+            {
+                let (any_ed, _, any_np_md, _) = self.eval_flags(q);
+                assert!(
+                    !(any_ed && any_np_md),
+                    "{} ({}) multi-NP closed-deck VisualStep query leaked both Main & Extra Deck: {q:?} | {clause_slice}",
+                    card.name, card.id
+                );
+            }
+        }
+    }
+
+    fn verify_card(&self, card: &CardData, doc: &CardDocument, steps: &[VisualStep]) {
+        if card.card_type.contains(CardType::NORMAL)
+            && !card.card_type.is_pendulum()
+            && !card.card_type.contains(CardType::EFFECT)
+        {
+            return;
+        }
+        let raw = &doc.raw_text;
+        for block in doc.all_blocks() {
+            match block {
+                Block::NumberedEffect {
+                    sentences,
+                    bullets,
+                    trailing_sentences,
+                    ..
+                } => {
+                    let b_intro = select_bullet_intro_sentence(
+                        raw,
+                        sentences,
+                        bullets.first().map(|b| b.span.start),
+                    );
+                    if !b_intro.is_empty() {
+                        assert!(
+                            !tokenize_psct(b_intro)
+                                .iter()
+                                .any(|t| !t.in_paren && t.tok == Token::YouCanOnly),
+                            "{} ({}): HOPT selected as bullet intro {b_intro:?}",
+                            card.name,
+                            card.id
+                        );
+                    }
+                    if !bullets.is_empty() && raw.bytes().filter(|&b| b == b'"').count() % 2 == 0 {
+                        assert_eq!(
+                            b_intro.bytes().filter(|&b| b == b'"').count() % 2,
+                            0,
+                            "{} ({}): unbalanced quotes in bullet intro {b_intro:?}",
+                            card.name,
+                            card.id
+                        );
+                    }
+                    for (is_b, sent) in sentences
+                        .iter()
+                        .map(|s| (false, s))
+                        .chain(
+                            bullets
+                                .iter()
+                                .flat_map(|b| b.all_sentences())
+                                .map(|s| (true, s)),
+                        )
+                        .chain(trailing_sentences.iter().map(|s| (false, s)))
+                    {
+                        if let Some(cond) = &sent.condition {
+                            for q in &cond.queries {
+                                self.assert_intrinsic_query(card, q, cond.span.slice(raw));
+                            }
+                            if !cond.queries.is_empty() {
+                                let cond_ctx = if is_b && !b_intro.is_empty() {
+                                    b_intro
+                                } else {
+                                    ""
+                                };
+                                self.check_clause_queries(
+                                    card,
+                                    cond.span.slice(raw),
+                                    cond_ctx,
+                                    false,
+                                    Some(&cond.queries),
+                                );
+                            }
+                        }
+                        if let Some(cost) = &sent.cost_or_target {
+                            let c_slice = cost.span.slice(raw);
+                            for q in &cost.queries {
+                                self.assert_intrinsic_query(card, q, c_slice);
+                            }
+                            if !cost.visual_steps.is_empty()
+                                && cost.visual_steps.iter().all(is_visual_step_cost_to_hand)
+                            {
+                                for q in &cost.queries {
+                                    if !matches!(q, CardQuery::NamedCard(_)) {
+                                        let (any_ed, ..) = self.eval_flags(q);
+                                        assert!(
+                                            !any_ed,
+                                            "{} ({}) cost-to-hand query leaked Extra Deck: {q:?} | {c_slice}",
+                                            card.name,
+                                            card.id
+                                        );
+                                    }
+                                }
+                            }
+                            if !cost.queries.is_empty() {
+                                let p_end = cost.span.start.clamp(sent.span.start, raw.len());
+                                let local_p = &raw[sent.span.start..p_end];
+                                let cost_ctx: std::borrow::Cow<'_, str> =
+                                    if is_b && !b_intro.is_empty() {
+                                        std::borrow::Cow::Owned(format!("{b_intro} {local_p}"))
+                                    } else {
+                                        std::borrow::Cow::Borrowed(local_p)
+                                    };
+                                self.check_clause_queries(
+                                    card,
+                                    c_slice,
+                                    &cost_ctx,
+                                    true,
+                                    Some(&cost.queries),
+                                );
+                            }
+                            self.verify_clause_visual_steps(
+                                card,
+                                c_slice,
+                                &cost.queries,
+                                &cost.visual_steps,
+                            );
+                        }
+                        for sub in &sent.resolution.sub_clauses {
+                            let body_slice = sub.body_span().slice(raw);
+                            for q in &sub.queries {
+                                self.assert_intrinsic_query(card, q, body_slice);
+                            }
+                            if !sub.queries.is_empty() {
+                                let p_end = sub.body_span().start.clamp(sent.span.start, raw.len());
+                                let local_p = &raw[sent.span.start..p_end];
+                                let sub_ctx: std::borrow::Cow<'_, str> =
+                                    if is_b && !b_intro.is_empty() {
+                                        std::borrow::Cow::Owned(format!("{b_intro} {local_p}"))
+                                    } else {
+                                        std::borrow::Cow::Borrowed(local_p)
+                                    };
+                                self.check_clause_queries(
+                                    card,
+                                    body_slice,
+                                    &sub_ctx,
+                                    false,
+                                    Some(&sub.queries),
+                                );
+                            }
+                            if sub.polarity == ClausePolarity::ActiveAction {
+                                self.verify_clause_visual_steps(
+                                    card,
+                                    body_slice,
+                                    &sub.queries,
+                                    &sub.visual_steps,
+                                );
+                            }
+                        }
+                    }
+                }
+                Block::MaterialLine { span, query, .. } => {
+                    let line = span.slice(raw);
+                    if let Some(mq) = query {
+                        self.assert_intrinsic_query(card, mq, line);
+                    }
+                    let m_toks = tokenize_psct(line);
+                    for slot_toks in m_toks.split(|t| !t.in_paren && t.tok == Token::Plus) {
+                        let (Some(f_tok), Some(l_tok)) = (slot_toks.first(), slot_toks.last())
+                        else {
+                            continue;
+                        };
+                        let slot_str = &line[f_tok.span.start..l_tok.span.end];
+                        self.check_clause_queries(card, slot_str, "", false, None);
+                        let slot_chunk = chunk_sub_clause(slot_toks);
+                        let slot_loc = slot_chunk.resolve_location_semantics(slot_toks, &[], true);
+                        let slot_zones = slot_chunk.infer_source_zones(slot_toks, &[]);
+                        if !slot_zones.is_empty()
+                            && slot_loc.explicit_from_controller != TargetController::AllOnField
+                        {
+                            if let Some(slot_mq) = extract_material_line_query(slot_str, self.index)
+                            {
+                                if slot_zones
+                                    .iter()
+                                    .all(|z| matches!(z, DuelZone::Hand | DuelZone::Deck))
+                                {
+                                    self.assert_scoped_query(
+                                        card,
+                                        &slot_mq,
+                                        DeckZoneScope::MainDeckOnly,
+                                        slot_str,
+                                    );
+                                } else if slot_zones.iter().all(|z| *z == DuelZone::ExtraDeck) {
+                                    self.assert_scoped_query(
+                                        card,
+                                        &slot_mq,
+                                        DeckZoneScope::ExtraDeckOnly,
+                                        slot_str,
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+                Block::SummonCondition { span, .. }
+                | Block::InherentSummon { span, .. }
+                | Block::RestrictionBlock { span, .. } => {
+                    let block_slice = span.slice(raw);
+                    for_each_quote_aware_sentence_segment(block_slice, |s_start, s_end, _| {
+                        let s_trim = block_slice[s_start..s_end].trim();
+                        if !s_trim.is_empty() {
+                            self.check_clause_queries(card, s_trim, "", false, None);
+                        }
+                        false
+                    });
+                }
+                _ => {}
+            }
+        }
+
+        for st in steps {
+            let step_scope = deck_zone_scope_for_visual_step(st);
+            let is_cost = st.timing == StepTiming::Cost;
+            let is_cost_to_hand = is_visual_step_cost_to_hand(st);
+            if let Some(ref sq) = st.query {
+                if step_scope != DeckZoneScope::Any {
+                    if is_cost_to_hand && step_scope == DeckZoneScope::FaceUpExtraDeckOnly {
+                        self.assert_scoped_query(
+                            card,
+                            sq,
+                            DeckZoneScope::FaceUpExtraDeckOnly,
+                            &st.subject_label,
+                        );
+                        self.assert_scoped_query(
+                            card,
+                            sq,
+                            DeckZoneScope::MainDeckOnly,
+                            &st.subject_label,
+                        );
+                    } else {
+                        self.assert_scoped_query(card, sq, step_scope, &st.subject_label);
+                    }
+                } else {
+                    self.assert_intrinsic_query(card, sq, &st.subject_label);
+                }
+            }
+            if step_scope != DeckZoneScope::Any
+                && !st.subject_label.is_empty()
+                && !st.subject_label.eq_ignore_ascii_case("this card")
+            {
+                for (_lbl, raw_q, _, _) in extract_queries_from_clause_with_scope_and_role(
+                    &st.subject_label,
+                    "",
+                    is_cost,
+                    self.index,
+                ) {
+                    if matches!(raw_q, CardQuery::NamedCard(_)) {
+                        continue;
+                    }
+                    let scoped_q = ygo_psct_core::query::apply_zone_scope_and_dest_to_query(
+                        raw_q.clone(),
+                        step_scope,
+                        is_cost_to_hand,
+                        Some(self.index),
+                    );
+                    let eff_scope =
+                        if is_cost_to_hand && step_scope == DeckZoneScope::FaceUpExtraDeckOnly {
+                            DeckZoneScope::MainDeckOnly
+                        } else if step_scope == DeckZoneScope::ExtraDeckOnly
+                            && !query_has_pendulum_cat(&raw_q)
+                            && query_has_pendulum_cat(&scoped_q)
+                        {
+                            DeckZoneScope::FaceUpExtraDeckOnly
+                        } else {
+                            step_scope
+                        };
+                    self.assert_scoped_query(card, &scoped_q, eff_scope, &st.subject_label);
+                }
+            }
+        }
+    }
+}
+
 /// Evaluates the full card corpus in parallel against the 32-bit CDB oracle and cross-pass/structural invariants.
 pub fn evaluate_corpus_oracle_report(
     index: &CardIndex,
@@ -1882,6 +3127,7 @@ pub fn evaluate_corpus_oracle_report(
     options: &ReportEvalOptions,
 ) -> OracleComplianceReport {
     let cards = index.cards();
+    let legality_checker = DeckQueryLegalityChecker::new(index);
     let threads = std::thread::available_parallelism()
         .map(|n| n.get())
         .unwrap_or(4)
@@ -1889,13 +3135,16 @@ pub fn evaluate_corpus_oracle_report(
     let chunk_size = cards.len().div_ceil(threads).max(1);
 
     let mut total = std::thread::scope(|s| {
+        let checker_ref = &legality_checker;
         let handles: Vec<_> = cards
             .chunks(chunk_size)
             .map(|chunk| {
                 s.spawn(move || {
                     chunk
                         .iter()
-                        .map(|card| evaluate_single_card(card, index, cdb_oracle, options))
+                        .map(|card| {
+                            evaluate_single_card(card, index, cdb_oracle, options, checker_ref)
+                        })
                         .fold(PerCardAccum::default(), PerCardAccum::merge)
                 })
             })
@@ -2148,6 +3397,7 @@ fn evaluate_single_card(
     index: &CardIndex,
     cdb_oracle: &HashMap<u32, CdbOracleEntry>,
     options: &ReportEvalOptions,
+    legality_checker: &DeckQueryLegalityChecker<'_>,
 ) -> PerCardAccum {
     let mut acc = PerCardAccum::default();
     if card.has_persisted_psct_cohort() {
@@ -2159,6 +3409,7 @@ fn evaluate_single_card(
     let doc = compile_card(card, Some(index));
     let steps_ref = doc.all_visual_steps();
     let steps: Vec<VisualStep> = steps_ref.iter().map(|s| (*s).clone()).collect();
+    legality_checker.verify_card(card, &doc, &steps);
     let gist = extract_card_gist(card, &doc, &steps);
 
     acc.record_variant_coverage(&steps, &gist);

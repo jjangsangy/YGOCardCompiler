@@ -1,4 +1,4 @@
-use crate::components::psct_inspector::AnnotatedTextSliceView;
+use crate::components::psct_inspector::{deck_zone_scope_for_visual_step, AnnotatedTextSliceView};
 use crate::components::{resolve_highlighted_step_range, ActiveRequirementQuery};
 use dioxus::prelude::*;
 use std::collections::{HashMap, HashSet};
@@ -1231,6 +1231,8 @@ pub fn DuelBoardView(
     is_playing: Signal<bool>,
     #[props(default = true)] is_visible: bool,
     #[props(default)] card_index: Option<Signal<Rc<CardIndex>>>,
+    #[props(default)] card_id: u32,
+    #[props(default)] card_name: String,
     children: Element,
 ) -> Element {
     if !is_visible {
@@ -2136,6 +2138,11 @@ pub fn DuelBoardView(
                                                     text: step.subject_label.clone(),
                                                     card_index: idx_sig,
                                                     active_query,
+                                                    card_id,
+                                                    card_name: card_name.clone(),
+                                                    step_zone_scope: deck_zone_scope_for_visual_step(step),
+                                                    step_is_cost_to_hand: ygo_psct_core::visualizer::is_visual_step_cost_to_hand(step),
+                                                    step_query: step.query.clone(),
                                                 }
                                             } else {
                                                 "{step.subject_label}"

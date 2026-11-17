@@ -47,6 +47,14 @@ cp -rf source dest          # NOT: cp -r source dest
 - `apt-get` - use `-y` flag
 - `brew` - use `HOMEBREW_NO_AUTO_UPDATE=1` env var
 
+**Forbidden Shell Heredoc File Writes (`cat <<EOF`)**:
+- **Never use `cat <<'EOF' > ...` or `cat <<EOF > ...` heredoc patterns** in terminal commands to create or overwrite files (e.g., `cat <<'EOF' > Cargo.toml`). Always use dedicated file tools (`write_file`, `edit_file`, `create_directory`) instead of shell heredoc redirection.
+
+## Language Understanding & Forbidden Brittle `contains` Patterns
+
+- **Never Write Brittle Keyword-Presence (`contains`) Heuristics**: Code in both `crates/` and `tests/` must **never** use `.contains(...)` / `!lower.contains(...)` chains—or any pattern in the same category (unanchored keyword-bag checks, substring exclusion sieves over sentences/clauses, or scanning a whole sentence for a word and hoping it carries a specific role)—to infer meaning, clause roles, or domain constraints.
+- **Text Matching vs. Language Understanding**: Text matching in general is *not* forbidden (for example, lexing bounded tokens at a cursor, matching exact syntax delimiters, or user text-search filtering). What is strictly forbidden is treating language as a flat bag of substrings and hoping that the presence or absence of certain keywords somewhere inside a sentence means a specific thing. Natural language and PSCT are nuanced: meaning depends on syntactic structure, clause boundaries, verb-argument attachment, negation, modifiers, and scope. Always model and test language through structured lexing, grammatical relationships, and AST representations rather than keyword-presence assumptions.
+
 ## Rust Testing (`cargo nextest`)
 
 - **Always use `cargo nextest` instead of `cargo test`**, configured so that only failures/errors are propagated to stdout/stderr (preventing passing-test output from flooding the context window):
@@ -77,7 +85,7 @@ cp -rf source dest          # NOT: cp -r source dest
 
 ## Oracle Compliance Reporting & Ratchet Workflow (`oracle-report`)
 
-The compiler's 32-bit CDB `EngineCategory` oracle, Cross-Pass internal sync invariants, and Structural/Prompt checks are shared between `tests/oracle_corpus.rs` and the dedicated `oracle-report` crate (`crates/oracle-report/src/{lib,main,watermarks,cdb,masks,evaluator,render}.rs` and Askama templates in `crates/oracle-report/templates/`). Normal `cargo nextest` runs enforce ratchet watermarks in memory and **never** write report files to disk.
+The compiler's 32-bit CDB `EngineCategory` oracle, Cross-Pass internal sync invariants, and Structural/Prompt checks are shared between `tests/oracle_corpus.rs` and the dedicated `oracle-report` crate (`crates/oracle-report/src/{lib,main,watermarks,cdb,lua_oracle,masks,evaluator,render}.rs` and Askama templates in `crates/oracle-report/templates/`). Normal `cargo nextest` runs enforce ratchet watermarks in memory and **never** write report files to disk.
 
 When improving compiler compliance or diagnosing oracle regressions, **always follow this context-window-safe workflow**:
 
@@ -126,6 +134,52 @@ When improving compiler compliance or diagnosing oracle regressions, **always fo
    cargo run --release --bin oracle-report -- --cohort all --include-uncorroborated --max-cards 800 --html target/oracle-report/full-audit.html
    ```
 
+## Lua 5.4 AST Zone & Controller Oracle (`oracle-report --lua-zone`)
+
+Alongside the CDB bit oracle, `oracle-report` includes a 9-dimension Lua 5.4 AST Zone & Controller Oracle (`crates/oracle-report/src/lua_oracle.rs` and `crates/oracle-report/templates/lua_zone_*.{txt,html}`) that parses official EDOPro card scripts (`ProjectIgnis/CardScripts` via `full_moon`) plus global library helpers (`utility.lua`, `proc_*.lua`, etc.) and compares extracted zone, controller, and directed transition sets against `ygo-psct-core` across 9 dimensions (`LUA_ZONE_DIM_WATERMARKS`) and 48 per-item ratchets (`LUA_ZONE_ITEM_WATERMARKS`).
+
+**Prerequisite (`data/card-scripts`)**: By default, `oracle-report` loads scripts from `data/card-scripts` (requiring `data/card-scripts/official`), or accepts `--lua-dir <PATH>`. Because `data/card-scripts/` is gitignored, clone it once if missing locally:
+```bash
+git clone --depth 1 https://github.com/ProjectIgnis/CardScripts.git data/card-scripts
+```
+
+When diagnosing zone, controller, or visual-transition disagreements against Lua scripts, **follow the same context-window-safe workflow**:
+
+1. **Start with the 9-Dimension Executive Summary (Never Dump All Cards)**:
+   ```bash
+   # Print the 9-dimension & 48-item ratchet matrix summary (ModernPsct default)
+   cargo run --release --bin oracle-report -- --lua-zone
+
+   # Evaluate an alternate PsctCohort (modern | early | legacy | all) or custom scripts path
+   cargo run --release --bin oracle-report -- --lua-zone --cohort early
+   cargo run --release --bin oracle-report -- --lua-zone --lua-dir data/card-scripts
+   ```
+2. **Pull Surgical Disagreement Work-Slices (`--lua-dim`, `--limit`)**:
+   - Passing `--lua-dim <DIM>` automatically enables Lua Zone mode and prints only the disagreeing cards for that dimension (combine with `--summary` to print both). Always bound output with `--limit <N>` (default `10`):
+   - Supported dimensions: `all` (All Zones), `self` (Self Activation Range), `aura` (Aura / Floodgate Scope), `cost` (Cost Zones), `target` (Target Zones), `ctrl` (Target Controller), `from` (Resolution From Zones), `to` (Resolution To Zones), `edges` (Directed Transitions).
+   ```bash
+   # Inspect disagreeing cards for a specific dimension with target-file hints
+   cargo run --release --bin oracle-report -- --lua-dim target --limit 5
+   cargo run --release --bin oracle-report -- --lua-dim edges --limit 5
+   ```
+3. **Verify Fixes & Tighten Lua Ratchet Watermarks**:
+   - Run the Lua 5.4 AST unit, normalization, corpus-slice, and watermark tests in `tests/oracle_corpus.rs`:
+   ```bash
+   cargo nextest run -p oracle-report --cargo-quiet --status-level fail --final-status-level fail -E 'binary(oracle_corpus) & test(lua54)'
+   ```
+   - When `oracle-report --lua-zone` or `cargo nextest` reports a `[RATCHET TIGHTEN HINT]`, generate calibrated `LUA_ZONE_DIM_WATERMARKS` and `LUA_ZONE_ITEM_WATERMARKS` tables for `crates/oracle-report/src/watermarks.rs` (note: `--print-updated-watermarks` without `--lua-zone` prints both CDB and Lua Zone watermarks when `data/card-scripts/official` exists):
+   ```bash
+   cargo run --release -p oracle-report -- --lua-zone --print-updated-watermarks
+   ```
+4. **Generate Interactive Lua Zone HTML Dashboards (`--lua-zone --html <PATH>`)**:
+   ```bash
+   # Default ModernPsct interactive Lua Zone & Controller HTML dashboard
+   cargo run --release --bin oracle-report -- --lua-zone --html target/oracle-report/lua-zone.html
+
+   # Dimension-focused or custom-cohort HTML dashboard
+   cargo run --release --bin oracle-report -- --lua-zone --lua-dim target --max-cards 800 --html target/oracle-report/lua-target.html
+   ```
+
 ## Web Tooling (`bun`), CLI Tools (`cli-web-search`, `agent-browser`), & Filesystem Boundaries
 
 - **`node` and `npm` do NOT exist on this system**: You cannot run `node`, `npm`, or `npx`. Always use `bun` and `bunx` (e.g., `bun run build`, `bunx vite`) for all frontend package management, scripts, and builds.
@@ -136,7 +190,7 @@ When improving compiler compliance or diagnosing oracle regressions, **always fo
 
 ## External & Generated Data Assets (`data/`)
 
-- **Do NOT manually edit files in `data/`** (`data/cards.cdb`, `data/strings.conf`, `data/strings-delta.conf`, etc.). These are external upstream files fetched from ProjectIgnis/EDOPro (`ProjectIgnis/BabelCDB`, `ProjectIgnis/Distribution`, `ProjectIgnis/DeltaBagooska`) and are strictly off-limits for hand editing. Any data normalization or reconciliation must be implemented in Rust ingestion code (`crates/ygo-psct-core` / `crates/sync-assets`).
+- **Do NOT manually edit files in `data/`** (`data/cards.cdb`, `data/strings.conf`, `data/strings-delta.conf`, `data/card-scripts/`, etc.). These are external upstream files fetched from ProjectIgnis/EDOPro (`ProjectIgnis/BabelCDB`, `ProjectIgnis/Distribution`, `ProjectIgnis/DeltaBagooska`, `ProjectIgnis/CardScripts`) and are strictly off-limits for hand editing. Any data normalization or reconciliation must be implemented in Rust ingestion or oracle code (`crates/ygo-psct-core` / `crates/sync-assets` / `crates/oracle-report`).
 - **Do NOT hand-edit generated assets in `web/public/data/`** (`cards-index.bin`, `manifest.json`, `art-*.pack`). Always regenerate them via `cargo run --release -p sync-assets`.
 
 <!-- BEGIN BEADS INTEGRATION v:1 profile:minimal hash:1105d646 -->

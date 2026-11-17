@@ -261,7 +261,7 @@ pub mod parser_tests {
             },
             CardQuery::Attribute(Attribute::DARK.bits()),
             CardQuery::Race(Race::DRAGON.bits()),
-            CardQuery::Category(CardCategoryFilter::Monster),
+            CardQuery::Category(CardCategoryFilter::MainDeckMonster),
         ]);
         assert!(
             sent.all_queries().contains(&&expected_lv7_dark_dragon),
@@ -1748,7 +1748,7 @@ pub mod query_tests {
                     name: "Dark Magician".to_string(),
                     setcode: Some(0x10a2),
                 },
-                CardQuery::Category(CardCategoryFilter::Monster),
+                CardQuery::Category(CardCategoryFilter::MainDeckMonster),
             ])
         );
 
@@ -1765,6 +1765,7 @@ pub mod query_tests {
                     value: 1500,
                 },
                 CardQuery::Category(CardCategoryFilter::PendulumMonster),
+                CardQuery::Category(CardCategoryFilter::MainDeckMonster),
             ])
         );
 
@@ -1777,7 +1778,7 @@ pub mod query_tests {
             CardQuery::And(vec![
                 CardQuery::Attribute((Attribute::LIGHT | Attribute::DARK).bits()),
                 CardQuery::Race((Race::DRAGON | Race::SPELLCASTER).bits()),
-                CardQuery::Category(CardCategoryFilter::Monster),
+                CardQuery::Category(CardCategoryFilter::MainDeckMonster),
             ])
         );
     }
@@ -1978,7 +1979,7 @@ pub mod query_tests {
         );
         assert_eq!(
             ed.visible_monster_ability_options(),
-            CardSearchFilter::TUNER_ONLY_ABILITY_OPTIONS
+            CardSearchFilter::TUNER_TOON_ABILITY_OPTIONS
         );
 
         let mut link_filter = CardSearchFilter::default();
@@ -2417,5 +2418,512 @@ pub mod query_tests {
         let alpha_pos = q_explicit.iter().position(|c| c.id == 10001).unwrap();
         let gamma_pos = q_explicit.iter().position(|c| c.id == 10003).unwrap();
         assert!(alpha_pos < gamma_pos);
+    }
+
+    #[test]
+    fn main_deck_vs_extra_deck_query_primitives_modifiers_and_master_rule_boundaries() {
+        use ygo_psct_core::db::CardIndex;
+        use ygo_psct_core::query::{
+            extract_queries_from_clause_with_scope_and_role, has_bullet_intro_marker,
+            matches_category, select_bullet_intro_sentence, CardCategoryFilter as CCF, CardQuery,
+            CardSearchFilter, CorpusCategoryFilter as Corp, DeckZoneScope as DZS,
+        };
+        use ygo_psct_core::splitter::split_card_text;
+        use ygo_psct_core::types::{Attribute, Block, CardType};
+        let m = CardType::MONSTER;
+        let e = CardType::EFFECT;
+
+        for (ct, md_m, ed_m, md_c) in [
+            (m | CardType::NORMAL, true, false, true),
+            (m | e, true, false, true),
+            (m | CardType::RITUAL | e, true, false, true),
+            (m | e | CardType::PENDULUM, true, false, true),
+            (
+                m | CardType::SYNCHRO | e | CardType::PENDULUM,
+                false,
+                true,
+                false,
+            ),
+            (m | CardType::FUSION | e, false, true, false),
+            (m | CardType::XYZ | e, false, true, false),
+            (m | CardType::LINK | e, false, true, false),
+            (CardType::SPELL, false, false, true),
+            (CardType::TRAP, false, false, true),
+        ] {
+            assert_eq!(ct.is_main_deck_monster(), md_m);
+            assert_eq!(matches_category(ct, CCF::MainDeckMonster), md_m);
+            assert_eq!(matches_category(ct, CCF::ExtraDeckMonster), ed_m);
+            assert_eq!(matches_category(ct, CCF::MainDeckCard), md_c);
+        }
+
+        let demo = CardIndex::builtin_demo_index();
+        let extract = |cl: &str, pre: bool| {
+            extract_queries_from_clause_with_scope_and_role(cl, "", pre, &demo)
+        };
+        fn has_cat(q: &CardQuery, target: CCF) -> bool {
+            match q {
+                CardQuery::Category(cat) => *cat == target,
+                CardQuery::And(v) | CardQuery::Or(v) => v.iter().any(|c| has_cat(c, target)),
+                CardQuery::Except(base, _) => has_cat(base, target),
+                _ => false,
+            }
+        }
+
+        assert!(extract("excavate the top 5 cards of your Main Deck", false).is_empty());
+
+        for (cl, pre, exp_sc, req_c, forb_c) in [
+            ("Special Summon 1 Extra Deck monster from your GY", false, DZS::FaceDownExtraDeckOnly, Some(CCF::ExtraDeckMonster), None),
+            ("Add 1 of your Main Deck monsters from your GY to your hand", false, DZS::MainDeckOnly, Some(CCF::MainDeckMonster), None),
+            ("Destroy 1 non-Extra Deck monster on the field", false, DZS::MainDeckOnly, Some(CCF::MainDeckMonster), None),
+            ("You can return 1 Dragon monster you control to the hand", true, DZS::MainDeckOnly, Some(CCF::MainDeckMonster), None),
+            ("You can shuffle 1 Dragon monster from your GY into the Deck", true, DZS::Any, Some(CCF::Monster), Some(CCF::MainDeckMonster)),
+            ("You can shuffle 1 Dragon monster from your GY into the Main Deck", true, DZS::MainDeckOnly, Some(CCF::MainDeckMonster), None),
+            ("Must be Special Summoned (from your hand) by shuffling 3 of your banished Insect monsters into the Main Deck", false, DZS::MainDeckOnly, Some(CCF::MainDeckMonster), None),
+            ("Place 1 of your \"Dark Magician\" cards that is banished or in your GY on the bottom of your Main Deck", false, DZS::MainDeckOnly, Some(CCF::MainDeckCard), None),
+            ("shuffle 1 face-up Spellcaster Pendulum Monster from your Extra Deck into your Main Deck", false, DZS::FaceUpExtraDeckOnly, Some(CCF::MainDeckMonster), Some(CCF::ExtraDeckMonster)),
+            ("place 1 banished \"Dark Magician\" monster on the bottom of your Deck", false, DZS::Any, Some(CCF::Monster), Some(CCF::MainDeckMonster)),
+            ("place 1 of your banished Dragon monsters on the bottom of the Deck", false, DZS::Any, Some(CCF::Monster), Some(CCF::MainDeckMonster)),
+            ("place 1 Dragon monster in your Extra Deck on top of your Deck", false, DZS::ExtraDeckOnly, Some(CCF::ExtraDeckMonster), Some(CCF::MainDeckMonster)),
+            ("You can target 1 other Cyberse monster you control that began the Duel in the Main Deck", true, DZS::MainDeckOnly, Some(CCF::MainDeckMonster), None),
+            ("You can target 1 monster you control that began the Duel in the Extra Deck", true, DZS::FaceDownExtraDeckOnly, Some(CCF::ExtraDeckMonster), None),
+            ("return 1 Dragon monster on the field to the hand", false, DZS::Any, Some(CCF::Monster), Some(CCF::MainDeckMonster)),
+            ("Add 1 Pendulum Monster from your Extra Deck to your hand", false, DZS::ExtraDeckOnly, Some(CCF::PendulumMonster), Some(CCF::ExtraDeckMonster)),
+            ("Special Summon 1 Pendulum Monster from the face-down Extra Deck", false, DZS::FaceDownExtraDeckOnly, Some(CCF::ExtraDeckMonster), None),
+            ("Discard 1 Level 8 monster", true, DZS::MainDeckOnly, Some(CCF::MainDeckMonster), None),
+            ("When your opponent Normal or Tribute Summons a Level 4 monster", false, DZS::MainDeckOnly, Some(CCF::MainDeckMonster), None),
+            ("When a \"Dark Magician\" monster is Tribute Summoned face-up by Tributing this card", false, DZS::MainDeckOnly, Some(CCF::MainDeckMonster), None),
+            ("Return 1 face-up Tribute Summoned \"Dark Magician\" monster you control to the Deck", false, DZS::MainDeckOnly, Some(CCF::MainDeckMonster), None),
+            ("When a Level 4 monster is Normal Summoned or Special Summoned", false, DZS::Any, Some(CCF::Monster), Some(CCF::MainDeckMonster)),
+            ("When a Level 4 monster is Normal Summoned or Flip Summoned", false, DZS::Any, Some(CCF::Monster), Some(CCF::MainDeckMonster)),
+            ("3 Level 10 monsters that cannot be Normal Summoned/Set", false, DZS::Any, Some(CCF::Monster), Some(CCF::MainDeckMonster)),
+            ("when your \"Dark Magician\" monster Special Summoned from the Extra Deck inflicts battle damage", false, DZS::ExtraDeckOnly, Some(CCF::ExtraDeckMonster), None),
+            ("When you Flip Summon a Level 4 monster", false, DZS::Any, Some(CCF::Monster), Some(CCF::MainDeckMonster)),
+            ("When your opponent Special or Normal Summons a \"Dark Magician\" monster", false, DZS::Any, Some(CCF::Monster), Some(CCF::MainDeckMonster)),
+            ("Special Summon 1 \"Dark Magician\" monster from your hand, except \"Dark Magician\", ignoring its Summoning conditions, or, if your opponent controls a monster, you can Special Summon from your GY instead", false, DZS::Any, Some(CCF::Monster), Some(CCF::MainDeckMonster)),
+            ("Place 1 \"Dark Magician\" Pendulum Monster from your Deck in your Pendulum Zone", false, DZS::MainDeckOnly, Some(CCF::MainDeckMonster), None),
+            ("Special Summon 1 excavated Level 4 or lower non-Tuner Rock monster", false, DZS::MainDeckOnly, Some(CCF::MainDeckMonster), None),
+            ("When you draw a Fairy monster(s) (except during the Damage Step)", false, DZS::MainDeckOnly, Some(CCF::MainDeckMonster), None),
+            ("if you discarded a \"Dark Magician\" card, you can choose 1 opponent's unused Monster Zone", false, DZS::MainDeckOnly, Some(CCF::MainDeckCard), None),
+            ("You can return this card equipped to a \"Dark Magician\" monster to your hand", true, DZS::Any, Some(CCF::Monster), Some(CCF::MainDeckMonster)),
+            ("Special Summon 1 non-\"Dark Magician\" Spellcaster monster from your Deck", false, DZS::MainDeckOnly, Some(CCF::MainDeckMonster), None),
+            ("If a \"Dark Magician\" monster is sent from your hand, field, or GY to the GY", false, DZS::Any, Some(CCF::Monster), Some(CCF::MainDeckMonster)),
+            ("If a \"Dark Magician\" monster is sent from your Extra Deck, field, or GY to the GY", false, DZS::Any, Some(CCF::Monster), Some(CCF::ExtraDeckMonster)),
+        ] {
+            let hit = extract(cl, pre)
+                .into_iter()
+                .find(|(_, q, _, _)| !matches!(q, CardQuery::NamedCard(_)))
+                .unwrap_or_else(|| panic!("no query extracted for: {cl}"));
+            assert_eq!(hit.3, exp_sc, "{cl}");
+            assert!(
+                req_c.is_none_or(|rc| has_cat(&hit.1, rc))
+                    && forb_c.is_none_or(|fc| !has_cat(&hit.1, fc)),
+                "{cl}: {hit:?}"
+            );
+        }
+
+        let bashilisk_like = extract(
+            "shuffle 1 face-up Spellcaster Pendulum Monster from your Extra Deck into your Main Deck",
+            false,
+        );
+        assert!(bashilisk_like.iter().any(|(_, q, _, _)| {
+            has_cat(q, CCF::PendulumMonster) && has_cat(q, CCF::MainDeckMonster)
+        }));
+
+        for (prefix, cl, target_lbl, exp_sc, req_c) in [
+            (
+                "You can return 1 \"Dark Magician\" monster you control to the hand; ",
+                "its Level becomes the Level of that \"Dark Magician\" monster",
+                "\"Dark Magician\" monster",
+                DZS::MainDeckOnly,
+                Some(CCF::MainDeckMonster),
+            ),
+            (
+                "When a \"Dark Magician\" monster is destroyed: ",
+                "Special Summon 1 \"Dark Magician\" monster from your Deck with a Level less than or equal to that \"Dark Magician\" monster in the GY",
+                "\"Dark Magician\" monster",
+                DZS::Any,
+                Some(CCF::Monster),
+            ),
+            (
+                "Excavate the top 5 cards of your Deck, then ",
+                "Special Summon 1 \"Dark Magician\" monster among them",
+                "\"Dark Magician\" monster",
+                DZS::MainDeckOnly,
+                Some(CCF::MainDeckMonster),
+            ),
+            (
+                "Target 1 monster; ",
+                "place it on top of the Deck, and if it is a \"Dark Magician\" monster, draw 1 card",
+                "\"Dark Magician\" monster",
+                DZS::Any,
+                Some(CCF::Monster),
+            ),
+            (
+                "Place 1 card on top of the Deck, and ",
+                "if it is a \"Dark Magician\" monster, draw 1 card",
+                "\"Dark Magician\" monster",
+                DZS::Any,
+                Some(CCF::Monster),
+            ),
+            (
+                "Target 2 cards on the field; place them on the bottom of your Deck, and ",
+                "if a \"Dark Magician\" monster is among them, draw 1 card",
+                "\"Dark Magician\" monster",
+                DZS::Any,
+                Some(CCF::Monster),
+            ),
+            (
+                "",
+                "Target 1 Special Summoned \"Blue-Eyes\" monster or 1 Tribute Summoned \"Dark Magician\" monster you control",
+                "\"Blue-Eyes\" monster",
+                DZS::Any,
+                Some(CCF::Monster),
+            ),
+            (
+                "",
+                "Target 1 Special Summoned \"Blue-Eyes\" monster or 1 Tribute Summoned \"Dark Magician\" monster you control",
+                "\"Dark Magician\" monster",
+                DZS::MainDeckOnly,
+                Some(CCF::MainDeckMonster),
+            ),
+            (
+                "",
+                "Target 1 Tribute Summoned \"Dark Magician\" monster and 1 \"Blue-Eyes\" monster you control",
+                "\"Blue-Eyes\" monster",
+                DZS::Any,
+                Some(CCF::Monster),
+            ),
+            (
+                "",
+                "If a \"Blue-Eyes\" monster or a \"Dark Magician\" monster is Tribute Summoned",
+                "\"Blue-Eyes\" monster",
+                DZS::MainDeckOnly,
+                Some(CCF::MainDeckMonster),
+            ),
+            (
+                "",
+                "If a Special Summoned \"Blue-Eyes\" monster or a \"Dark Magician\" monster is Tribute Summoned",
+                "\"Blue-Eyes\" monster",
+                DZS::Any,
+                Some(CCF::Monster),
+            ),
+            (
+                "Reveal 1 card in your Extra Deck, and ",
+                "if you revealed a \"HERO\" monster, draw 1 card",
+                "\"HERO\" monster",
+                DZS::ExtraDeckOnly,
+                Some(CCF::ExtraDeckMonster),
+            ),
+            (
+                "Reveal 1 \"HERO\" monster in your Extra Deck, then ",
+                "send that revealed \"HERO\" monster to the GY",
+                "\"HERO\" monster",
+                DZS::ExtraDeckOnly,
+                Some(CCF::ExtraDeckMonster),
+            ),
+            (
+                "Reveal 1 \"Blue-Eyes\" monster in your hand, then ",
+                "Special Summon that revealed \"Blue-Eyes\" monster",
+                "\"Blue-Eyes\" monster",
+                DZS::MainDeckOnly,
+                Some(CCF::MainDeckMonster),
+            ),
+        ] {
+            let qs = extract_queries_from_clause_with_scope_and_role(cl, prefix, false, &demo);
+            assert!(
+                qs.iter().any(|(lbl, q, _, sc)| {
+                    lbl == target_lbl && *sc == exp_sc && req_c.is_none_or(|rc| has_cat(q, rc))
+                }),
+                "{prefix} | {cl} -> {qs:?}"
+            );
+        }
+
+        let non_dm = extract(
+            "Special Summon 1 non-\"Dark Magician\" Spellcaster monster from your Deck",
+            false,
+        );
+        assert_eq!(non_dm.len(), 1);
+        assert_eq!(non_dm[0].0, "non-\"Dark Magician\" Spellcaster monster");
+        let dm_arch_q = CardQuery::Archetype {
+            name: "Dark Magician".to_string(),
+            setcode: demo.lookup_archetype_setcode("Dark Magician"),
+        };
+        let non_dm_hits = demo.evaluate_query(&non_dm[0].1);
+        assert!(
+            non_dm_hits.iter().any(|c| c.id == 7084129)
+                && non_dm_hits.iter().all(|c| {
+                    c.card_type.is_main_deck_monster()
+                        && c.race == Race::SPELLCASTER
+                        && !dm_arch_q.matches(c, &demo)
+                })
+        );
+        assert!(
+            extract(
+                "if you sent a non-\"Dark Magician\" monster to the GY",
+                false
+            )
+            .is_empty()
+                && !ygo_psct_core::query::query_has_specific_anchor(&CardQuery::Except(
+                    Box::new(CardQuery::Category(CCF::Monster)),
+                    Box::new(dm_arch_q),
+                ))
+        );
+
+        let repl_instead = extract(
+            "Add 1 \"Dark Magician\" monster from your Deck to your hand, or if you control a Synchro Monster, you can add 1 Spellcaster monster instead",
+            false,
+        );
+        let repl_sc = repl_instead
+            .iter()
+            .find(|(lbl, _, _, _)| lbl == "Spellcaster monster")
+            .unwrap();
+        assert!(repl_sc.3 == DZS::MainDeckOnly && has_cat(&repl_sc.1, CCF::MainDeckMonster));
+
+        assert!(!has_bullet_intro_marker(
+            "You can only use each of the following effects of \"Test\" once per turn."
+        ));
+        assert!(has_bullet_intro_marker(
+            "If this card is Special Summoned: You can activate 1 of these effects;"
+        ));
+        let hopt_plus_these = "You can only use each of the following effects of \"Test\" once per turn. If this card is destroyed: For each card in a Field Zone, you can apply 1 of these effects. (If both, apply them in sequence.)\n● Destroy 1 card on the field.\n● Draw 1 card.";
+        let (_, blocks) = split_card_text(hopt_plus_these, Some(m | e));
+        let (sentences, bullets) = blocks
+            .iter()
+            .find_map(|b| match b {
+                Block::NumberedEffect {
+                    sentences, bullets, ..
+                } if !bullets.is_empty() => Some((sentences, bullets)),
+                _ => None,
+            })
+            .expect("expected NumberedEffect block with bullets");
+        assert_eq!(
+            select_bullet_intro_sentence(
+                hopt_plus_these,
+                sentences,
+                bullets.first().map(|b| b.span.start),
+            ),
+            "If this card is destroyed: For each card in a Field Zone, you can apply 1 of these effects."
+        );
+
+        assert_eq!(
+            (Corp::MainDeckMonster.code(), Corp::MainDeckMonster.label()),
+            ("MAINDECK", "Main Deck")
+        );
+        let mut f = CardSearchFilter::default();
+        f.set_level_rank_link(Some(0));
+        f.toggle_card_type(CardType::XYZ);
+        f.sanitize_for_category(Corp::MainDeckMonster);
+        assert!(
+            f.category == Corp::MainDeckMonster
+                && f.card_type_mask.is_empty()
+                && f.level_rank_link.is_none()
+                && f.level_rank_link_bounds() == (1, 12)
+                && f.level_rank_link_label() == "Level:"
+                && f.visible_monster_frame_options() == CardSearchFilter::MAIN_DECK_FRAME_OPTIONS
+        );
+        f.toggle_attribute(Attribute::DARK);
+        f.set_frame(Some(CardType::FUSION));
+        assert!(
+            f.category == Corp::Monster
+                && f.card_type_mask == CardType::FUSION
+                && f.attribute_mask == Attribute::DARK
+        );
+    }
+}
+
+pub fn verify_representative_deck_zone_and_non_archetype_cards(
+    index: &ygo_psct_core::db::CardIndex,
+) {
+    use ygo_psct_core::query::{
+        extract_queries_from_clause_with_scope_and_role, select_bullet_intro_sentence,
+        CardCategoryFilter as CCF, CardQuery,
+    };
+    use ygo_psct_core::splitter::split_card_text;
+    use ygo_psct_core::types::{Block, CardData};
+
+    fn query_any_cat(q: &CardQuery, pred: impl Fn(CCF) -> bool + Copy) -> bool {
+        match q {
+            CardQuery::Category(cat) => pred(*cat),
+            CardQuery::And(v) | CardQuery::Or(v) => v.iter().any(|c| query_any_cat(c, pred)),
+            CardQuery::Except(base, _) => query_any_cat(base, pred),
+            _ => false,
+        }
+    }
+    let has_c = |q: &CardQuery, t: CCF| query_any_cat(q, |c| c == t);
+
+    let card_qs = |cid: u32| -> Vec<CardQuery> {
+        let card = index.get_card(cid).unwrap();
+        let doc = ygo_psct_core::compile_card(card, Some(index));
+        doc.all_blocks()
+            .flat_map(|b| match b {
+                Block::SummonCondition { span, .. } | Block::InherentSummon { span, .. } => {
+                    let mut qs = Vec::new();
+                    let bs = span.slice(&card.desc);
+                    ygo_psct_core::query::for_each_quote_aware_sentence_segment(
+                        bs,
+                        |s_start, s_end, _| {
+                            qs.extend(
+                                extract_queries_from_clause_with_scope_and_role(
+                                    bs[s_start..s_end].trim(),
+                                    "",
+                                    false,
+                                    index,
+                                )
+                                .into_iter()
+                                .map(|(_, q, _, _)| q),
+                            );
+                            false
+                        },
+                    );
+                    qs
+                }
+                _ => b
+                    .all_sentences()
+                    .flat_map(|s| s.all_queries().into_iter().cloned())
+                    .collect(),
+            })
+            .collect()
+    };
+
+    let is_ed = |c: &&CardData| c.card_type.is_extra_deck();
+    for cid in [26202165u32, 2295440, 32807846, 23076639, 58143852, 93437091] {
+        let qs: Vec<_> = card_qs(cid)
+            .into_iter()
+            .filter(|q| !matches!(q, CardQuery::NamedCard(_)))
+            .collect();
+        assert!(!qs.is_empty(), "{cid}");
+        for q in &qs {
+            let hits = index.evaluate_query(q);
+            assert!(
+                !hits.is_empty() && hits.iter().all(|c| !is_ed(c)),
+                "{cid}: {q:?}"
+            );
+        }
+    }
+
+    // Minerva, the Athenian Lightsworn (18843291): Deck mill scopes to MainDeckMonster while GY banish stays open
+    let minerva_qs = card_qs(18843291);
+    assert!(
+        minerva_qs
+            .iter()
+            .any(|q| has_c(q, CCF::MainDeckMonster)
+                && index.evaluate_query(q).iter().all(|c| !is_ed(c)))
+            && minerva_qs
+                .iter()
+                .any(|q| has_c(q, CCF::Monster) && index.evaluate_query(q).iter().any(is_ed))
+    );
+
+    // Granguignol (24915933): multi-NP Deck ("Dogmatika") + Extra Deck ("Despia") in one sub-clause
+    let gran_qs = card_qs(24915933);
+    assert!(
+        gran_qs
+            .iter()
+            .any(|q| has_c(q, CCF::MainDeckMonster)
+                && index.evaluate_query(q).iter().all(|c| !is_ed(c)))
+            && gran_qs
+                .iter()
+                .any(|q| has_c(q, CCF::ExtraDeckMonster)
+                    && index.evaluate_query(q).iter().all(is_ed))
+    );
+
+    // non-"Archetype" requirement extraction (Farewelcome Labrynth, Labrynth Set-Up, Magistus Theurgy)
+    for (cid, excluded_arch, expect_ed) in [
+        (32785578u32, "Labrynth", false),
+        (69895264u32, "Labrynth", false),
+        (7548747u32, "Magistus", true),
+    ] {
+        let ex_q = card_qs(cid)
+            .into_iter()
+            .find(|q| {
+                matches!(
+                    q,
+                    CardQuery::Except(_, ex) if matches!(ex.as_ref(), CardQuery::Archetype { .. })
+                )
+            })
+            .unwrap_or_else(|| panic!("{cid} missing non-\"{excluded_arch}\" CardQuery::Except"));
+        let excl_arch_q = CardQuery::Archetype {
+            name: excluded_arch.to_string(),
+            setcode: index.lookup_archetype_setcode(excluded_arch),
+        };
+        let hits = index.evaluate_query(&ex_q);
+        assert!(
+            !hits.is_empty()
+                && hits.iter().all(|c| {
+                    c.card_type.is_extra_deck() == expect_ed && !excl_arch_q.matches(c, index)
+                }),
+            "{cid}: {ex_q:?}"
+        );
+    }
+
+    let sentinel_hits = index.evaluate_query(
+        card_qs(39015)
+            .iter()
+            .find(|q| matches!(q, CardQuery::Except(..) | CardQuery::And(..)))
+            .unwrap(),
+    );
+    assert!(!sentinel_hits.is_empty() && sentinel_hits.iter().all(|c| !is_ed(c)));
+    for cid in [87871125u32, 4206964, 91098230] {
+        assert!(card_qs(cid)
+            .iter()
+            .all(|q| !has_c(q, CCF::MainDeckMonster) && !has_c(q, CCF::MainDeckCard)));
+    }
+
+    let magnum_mq = ygo_psct_core::compile_card(index.get_card(43227).unwrap(), Some(index))
+        .all_blocks()
+        .find_map(|b| match b {
+            Block::MaterialLine { query: Some(q), .. } => Some(q.clone()),
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(
+        magnum_mq,
+        CardQuery::Or(vec![
+            CardQuery::Category(CCF::ExtraDeckMonster),
+            CardQuery::Category(CCF::MainDeckMonster),
+        ])
+    );
+
+    for cid in [16893370u32, 17209452, 49451215, 897409] {
+        let card = index.get_card(cid).unwrap();
+        let (_, blocks) = split_card_text(&card.desc, Some(card.card_type));
+        assert!(
+            blocks.iter().any(|b| matches!(
+                b,
+                Block::NumberedEffect { sentences, bullets, .. }
+                    if !bullets.is_empty()
+                        && !select_bullet_intro_sentence(
+                            &card.desc,
+                            sentences,
+                            bullets.first().map(|mb| mb.span.start),
+                        )
+                        .is_empty()
+            )),
+            "{cid} expected non-empty bullet intro"
+        );
+    }
+
+    for (cat, scope) in [
+        (
+            CCF::LinkMonster,
+            ygo_psct_core::query::DeckZoneScope::MainDeckOnly,
+        ),
+        (
+            CCF::RitualMonster,
+            ygo_psct_core::query::DeckZoneScope::ExtraDeckOnly,
+        ),
+        (
+            CCF::RitualMonster,
+            ygo_psct_core::query::DeckZoneScope::FaceDownExtraDeckOnly,
+        ),
+    ] {
+        let q = ygo_psct_core::query::apply_zone_scope_to_query(
+            CardQuery::Category(cat),
+            scope,
+            Some(index),
+        );
+        assert!(
+            index.evaluate_query(&q).is_empty(),
+            "{cat:?} + {scope:?}: {q:?}"
+        );
     }
 }

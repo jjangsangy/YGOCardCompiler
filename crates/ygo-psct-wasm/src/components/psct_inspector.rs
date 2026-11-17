@@ -7,8 +7,7 @@ use std::rc::Rc;
 use ygo_psct_core::db::CardIndex;
 use ygo_psct_core::ner::annotate_clause_span;
 use ygo_psct_core::query::{
-    build_archetype_query, format_archetype_label, resolve_archetype_compound_label_in_text,
-    CardQuery,
+    build_archetype_query, format_archetype_label, resolve_archetype_scoped_in_text, CardQuery,
 };
 use ygo_psct_core::svg_card::ocg_circled_number;
 use ygo_psct_core::types::{
@@ -1209,6 +1208,357 @@ pub fn active_query_for_entity(entity: &EntitySpan) -> Option<ActiveRequirementQ
     }
 }
 
+pub use ygo_psct_core::visualizer::deck_zone_scope_for_visual_step;
+
+pub(crate) fn select_step_query_for_archetype(
+    sq: &CardQuery,
+    arch_name: &str,
+    target_setcode: Option<u16>,
+) -> Option<CardQuery> {
+    select_step_query_for_archetype_with_scope(
+        sq,
+        arch_name,
+        target_setcode,
+        ygo_psct_core::query::DeckZoneScope::Any,
+        false,
+    )
+}
+
+fn select_step_query_for_archetype_with_scope(
+    sq: &CardQuery,
+    arch_name: &str,
+    target_setcode: Option<u16>,
+    step_zone_scope: ygo_psct_core::query::DeckZoneScope,
+    step_is_cost_to_hand: bool,
+) -> Option<CardQuery> {
+    use ygo_psct_core::query::query_deck_origin_contradicts_scope;
+
+    match sq {
+        CardQuery::Or(branches) => branches
+            .iter()
+            .find(|b| {
+                crate::components::requirement_drawer::query_mentions_archetype_or_setcode(
+                    b,
+                    arch_name,
+                    target_setcode,
+                ) && !query_deck_origin_contradicts_scope(b, step_zone_scope, step_is_cost_to_hand)
+            })
+            .cloned(),
+        _ if crate::components::requirement_drawer::query_mentions_archetype_or_setcode(
+            sq,
+            arch_name,
+            target_setcode,
+        ) && !query_deck_origin_contradicts_scope(
+            sq,
+            step_zone_scope,
+            step_is_cost_to_hand,
+        ) =>
+        {
+            Some(sq.clone())
+        }
+        _ => None,
+    }
+}
+
+fn candidate_matches_requirement_leaf(
+    b: &CardQuery,
+    scoped_leaf: &CardQuery,
+    leaf_query: &CardQuery,
+) -> bool {
+    if b == scoped_leaf || b == leaf_query {
+        return true;
+    }
+    if let CardQuery::Except(base, ex) = b {
+        if !ygo_psct_core::query::query_is_archetype_exclusion(ex) {
+            return candidate_matches_requirement_leaf(base, scoped_leaf, leaf_query);
+        }
+    }
+    false
+}
+
+pub(crate) fn select_step_query_for_requirement(
+    sq: &CardQuery,
+    leaf_query: &CardQuery,
+    step_zone_scope: ygo_psct_core::query::DeckZoneScope,
+    step_is_cost_to_hand: bool,
+    index: Option<&CardIndex>,
+) -> Option<CardQuery> {
+    use ygo_psct_core::query::{
+        apply_zone_scope_and_dest_to_query, query_deck_origin_contradicts_scope,
+    };
+
+    let scoped_leaf = apply_zone_scope_and_dest_to_query(
+        leaf_query.clone(),
+        step_zone_scope,
+        step_is_cost_to_hand,
+        index,
+    );
+    if !query_deck_origin_contradicts_scope(sq, step_zone_scope, step_is_cost_to_hand)
+        && candidate_matches_requirement_leaf(sq, &scoped_leaf, leaf_query)
+    {
+        return Some(sq.clone());
+    }
+    match sq {
+        CardQuery::Or(branches) => branches
+            .iter()
+            .find(|b| {
+                !query_deck_origin_contradicts_scope(b, step_zone_scope, step_is_cost_to_hand)
+                    && candidate_matches_requirement_leaf(b, &scoped_leaf, leaf_query)
+            })
+            .cloned(),
+        _ => None,
+    }
+}
+
+fn infer_generic_label_suffix_from_query(q: &CardQuery) -> Option<&'static str> {
+    use ygo_psct_core::query::CardCategoryFilter;
+    match q {
+        CardQuery::Category(cat) => match cat {
+            CardCategoryFilter::MainDeckCard => None,
+            CardCategoryFilter::SpellOrTrap => Some("Spell/Trap"),
+            CardCategoryFilter::Spell
+            | CardCategoryFilter::NormalSpell
+            | CardCategoryFilter::QuickPlaySpell
+            | CardCategoryFilter::ContinuousSpell
+            | CardCategoryFilter::EquipSpell
+            | CardCategoryFilter::FieldSpell
+            | CardCategoryFilter::RitualSpell => Some("Spell"),
+            CardCategoryFilter::Trap
+            | CardCategoryFilter::NormalTrap
+            | CardCategoryFilter::ContinuousTrap
+            | CardCategoryFilter::CounterTrap => Some("Trap"),
+            _ => Some("monster"),
+        },
+        CardQuery::LevelRankLink { .. }
+        | CardQuery::Attribute(_)
+        | CardQuery::Race(_)
+        | CardQuery::Stat { .. } => Some("monster"),
+        CardQuery::And(children) => children
+            .iter()
+            .find_map(infer_generic_label_suffix_from_query),
+        CardQuery::Or(children) if !children.is_empty() => {
+            let first = infer_generic_label_suffix_from_query(&children[0])?;
+            children[1..]
+                .iter()
+                .all(|c| infer_generic_label_suffix_from_query(c) == Some(first))
+                .then_some(first)
+        }
+        CardQuery::Except(base, _) => infer_generic_label_suffix_from_query(base),
+        _ => None,
+    }
+}
+
+fn extract_matching_archetype_setcode(q: &CardQuery, target_name: &str) -> Option<u16> {
+    match q {
+        CardQuery::Archetype { name, setcode } if name.eq_ignore_ascii_case(target_name) => {
+            *setcode
+        }
+        CardQuery::And(children) | CardQuery::Or(children) => children
+            .iter()
+            .find_map(|c| extract_matching_archetype_setcode(c, target_name)),
+        CardQuery::Except(base, _) => extract_matching_archetype_setcode(base, target_name),
+        _ => None,
+    }
+}
+
+/// Resolves the `ActiveRequirementQuery` for a selectable `EntitySpan` inside a `VisualStep`
+/// (preserving `step_query` and `step_zone_scope` when `step.subject_label` stripped modifiers or zones).
+pub fn active_query_for_entity_in_text_with_step_context(
+    entity: &EntitySpan,
+    raw_text: &str,
+    span: Span,
+    step_zone_scope: ygo_psct_core::query::DeckZoneScope,
+    step_query: Option<&CardQuery>,
+    index: Option<&CardIndex>,
+) -> Option<ActiveRequirementQuery> {
+    active_query_for_entity_in_text_with_step_context_and_cost(
+        entity,
+        raw_text,
+        span,
+        step_zone_scope,
+        false,
+        step_query,
+        index,
+    )
+}
+
+pub fn active_query_for_entity_in_text_with_step_context_and_cost(
+    entity: &EntitySpan,
+    raw_text: &str,
+    span: Span,
+    step_zone_scope: ygo_psct_core::query::DeckZoneScope,
+    step_is_cost_to_hand: bool,
+    step_query: Option<&CardQuery>,
+    index: Option<&CardIndex>,
+) -> Option<ActiveRequirementQuery> {
+    use ygo_psct_core::query::{apply_zone_scope_and_dest_to_query, DeckZoneScope};
+
+    if step_zone_scope == DeckZoneScope::Any && !step_is_cost_to_hand && step_query.is_none() {
+        return active_query_for_entity_in_text(entity, raw_text, span, index);
+    }
+
+    match entity {
+        EntitySpan::Card { name, .. } => {
+            if let Some(matched_sq) = step_query.and_then(|sq| {
+                select_step_query_for_archetype_with_scope(
+                    sq,
+                    name,
+                    None,
+                    step_zone_scope,
+                    step_is_cost_to_hand,
+                )
+            }) {
+                let scoped_q = apply_zone_scope_and_dest_to_query(
+                    matched_sq,
+                    step_zone_scope,
+                    step_is_cost_to_hand,
+                    index,
+                );
+                let suffix = infer_generic_label_suffix_from_query(&scoped_q).unwrap_or("card");
+                return Some(ActiveRequirementQuery {
+                    label: format_archetype_label(name, suffix),
+                    rule_note: format!(
+                        "Archetype match. Does NOT count as specifically mentioning the card \"{name}\"."
+                    ),
+                    query: scoped_q,
+                });
+            }
+            active_query_for_entity_in_text(entity, raw_text, span, index)
+        }
+        EntitySpan::Archetype {
+            name,
+            setcode,
+            category_suffix,
+        } => {
+            let is_generic_suffix = category_suffix.is_empty()
+                || category_suffix.eq_ignore_ascii_case("card")
+                || category_suffix.eq_ignore_ascii_case("cards");
+            let mut active = active_query_for_entity(entity)?;
+            if let Some((scoped_lbl, scoped_q)) = resolve_archetype_scoped_in_text(
+                raw_text,
+                span,
+                name,
+                *setcode,
+                category_suffix,
+                index,
+            ) {
+                active.label = scoped_lbl;
+                active.query = scoped_q;
+            }
+            if let Some(matched_sq) = step_query.and_then(|sq| {
+                select_step_query_for_archetype_with_scope(
+                    sq,
+                    name,
+                    *setcode,
+                    step_zone_scope,
+                    step_is_cost_to_hand,
+                )
+            }) {
+                active.query = apply_zone_scope_and_dest_to_query(
+                    matched_sq,
+                    step_zone_scope,
+                    step_is_cost_to_hand,
+                    index,
+                );
+            } else if step_query.is_none_or(|sq| {
+                crate::components::requirement_drawer::query_mentions_archetype_or_setcode(
+                    sq, name, *setcode,
+                )
+            })
+                && !ygo_psct_core::query::is_requirement_span_bound_to_non_deck_or_adjunct_with_role(
+                    raw_text,
+                    span,
+                    step_is_cost_to_hand,
+                )
+                && !ygo_psct_core::query::query_deck_origin_contradicts_scope(
+                    &active.query,
+                    step_zone_scope,
+                    step_is_cost_to_hand,
+                )
+            {
+                active.query = apply_zone_scope_and_dest_to_query(
+                    active.query,
+                    step_zone_scope,
+                    step_is_cost_to_hand,
+                    index,
+                );
+            }
+            if is_generic_suffix && active.label == format_archetype_label(name, category_suffix) {
+                if let Some(inferred_suffix) = infer_generic_label_suffix_from_query(&active.query)
+                {
+                    active.label = format_archetype_label(name, inferred_suffix);
+                }
+            }
+            Some(active)
+        }
+        EntitySpan::Requirement { .. } => {
+            let mut active = active_query_for_entity(entity)?;
+            if let Some(matched_sq) = step_query.and_then(|sq| {
+                select_step_query_for_requirement(
+                    sq,
+                    &active.query,
+                    step_zone_scope,
+                    step_is_cost_to_hand,
+                    index,
+                )
+            }) {
+                active.query = apply_zone_scope_and_dest_to_query(
+                    matched_sq,
+                    step_zone_scope,
+                    step_is_cost_to_hand,
+                    index,
+                );
+            } else if step_query.is_none()
+                && !ygo_psct_core::query::is_requirement_span_bound_to_non_deck_or_adjunct_with_role(
+                    raw_text,
+                    span,
+                    step_is_cost_to_hand,
+                )
+                && !ygo_psct_core::query::query_deck_origin_contradicts_scope(
+                    &active.query,
+                    step_zone_scope,
+                    step_is_cost_to_hand,
+                )
+            {
+                active.query = apply_zone_scope_and_dest_to_query(
+                    active.query,
+                    step_zone_scope,
+                    step_is_cost_to_hand,
+                    index,
+                );
+            }
+            Some(active)
+        }
+        _ => active_query_for_entity_in_text(entity, raw_text, span, index),
+    }
+}
+
+/// Resolves the `ActiveRequirementQuery` for a selectable `EntitySpan` at `span` in `raw_text`,
+/// preserving compound modifiers, `DeckZoneScope` (`MainDeckMonster` / `ExtraDeckMonster`), and
+/// same-card scope disambiguation suffixes (`" (Main Deck)"` / `" (Extra Deck)"`).
+pub fn active_query_for_entity_in_text(
+    entity: &EntitySpan,
+    raw_text: &str,
+    span: Span,
+    index: Option<&CardIndex>,
+) -> Option<ActiveRequirementQuery> {
+    let mut active = active_query_for_entity(entity)?;
+    if let EntitySpan::Archetype {
+        name,
+        setcode,
+        category_suffix,
+    } = entity
+    {
+        if let Some((scoped_label, scoped_query)) =
+            resolve_archetype_scoped_in_text(raw_text, span, name, *setcode, category_suffix, index)
+        {
+            active.label = scoped_label;
+            active.query = scoped_query;
+        }
+    }
+    Some(active)
+}
+
 #[component]
 pub fn PsctLeavesView(
     raw_text: String,
@@ -1216,8 +1566,14 @@ pub fn PsctLeavesView(
     active_query: Signal<Option<ActiveRequirementQuery>>,
     #[props(default)] card_id: u32,
     #[props(default)] card_name: String,
+    #[props(default)] step_zone_scope: ygo_psct_core::query::DeckZoneScope,
+    #[props(default)] step_is_cost_to_hand: bool,
+    #[props(default)] step_query: Option<CardQuery>,
 ) -> Element {
     let hovered_card = try_use_context::<Signal<Option<HoveredCardState>>>();
+    let card_index_ctx = try_use_context::<crate::app::AppContext>().map(|ctx| ctx.card_index);
+    let raw_rc: Rc<str> = Rc::from(raw_text.as_str());
+    let step_query_rc: Option<Rc<CardQuery>> = step_query.map(Rc::new);
     rsx! {
         for (leaf_idx , leaf) in leaves.into_iter().enumerate() {
             {
@@ -1288,12 +1644,9 @@ pub fn PsctLeavesView(
                     } => {
                         let code = setcode.unwrap_or(0);
                         let code_hex = format!("0x{code:04x}");
-                        let compound_label_opt = resolve_archetype_compound_label_in_text(
-                            &raw_text,
-                            leaf.span,
-                            &name,
-                            &category_suffix,
-                        );
+                        let raw_for_click = Rc::clone(&raw_rc);
+                        let step_q_for_click = step_query_rc.clone();
+                        let leaf_span = leaf.span;
                         rsx! {
                             span {
                                 key: "leaf-{leaf_idx}",
@@ -1305,10 +1658,16 @@ pub fn PsctLeavesView(
                                 title: "Click to view all \"{name}\" {category_suffix}",
                                 onclick: move |evt| {
                                     evt.stop_propagation();
-                                    if let Some(mut q) = active_query_for_entity(&entity_for_click) {
-                                        if let Some(ref compound_lbl) = compound_label_opt {
-                                            q.label = compound_lbl.clone();
-                                        }
+                                    let idx_rc = card_index_ctx.map(|sig| sig());
+                                    if let Some(q) = active_query_for_entity_in_text_with_step_context_and_cost(
+                                        &entity_for_click,
+                                        &raw_for_click,
+                                        leaf_span,
+                                        step_zone_scope,
+                                        step_is_cost_to_hand,
+                                        step_q_for_click.as_deref(),
+                                        idx_rc.as_deref(),
+                                    ) {
                                         active_query.set(Some(q));
                                     }
                                 },
@@ -1340,9 +1699,10 @@ pub fn PsctLeavesView(
                             }
                         }
                     }
-                    EntitySpan::Requirement { label, query } => {
-                        let req_label = label.clone();
-                        let req_query = query.clone();
+                    EntitySpan::Requirement { label, .. } => {
+                        let raw_for_click = Rc::clone(&raw_rc);
+                        let step_q_for_click = step_query_rc.clone();
+                        let leaf_span = leaf.span;
                         rsx! {
                             span {
                                 key: "leaf-{leaf_idx}",
@@ -1351,11 +1711,18 @@ pub fn PsctLeavesView(
                                 "data-label": "{label}",
                                 onclick: move |evt| {
                                     evt.stop_propagation();
-                                    active_query.set(Some(ActiveRequirementQuery {
-                                        label: req_label.clone(),
-                                        rule_note: "Cards that match this requirement.".to_string(),
-                                        query: req_query.clone(),
-                                    }));
+                                    let idx_rc = card_index_ctx.map(|sig| sig());
+                                    if let Some(q) = active_query_for_entity_in_text_with_step_context_and_cost(
+                                        &entity_for_click,
+                                        &raw_for_click,
+                                        leaf_span,
+                                        step_zone_scope,
+                                        step_is_cost_to_hand,
+                                        step_q_for_click.as_deref(),
+                                        idx_rc.as_deref(),
+                                    ) {
+                                        active_query.set(Some(q));
+                                    }
                                 },
                                 "{text}"
                             }
@@ -1375,6 +1742,97 @@ pub fn PsctLeavesView(
     }
 }
 
+/// Annotates `text` for a `VisualStep` subject slice, upgrading `EntitySpan::Card` leaves
+/// back to `EntitySpan::Archetype` when `step_query` compiled that quoted name as an archetype
+/// (e.g., `"Code Talker"` shortened from `"1 \"Code Talker\" monster"`).
+fn is_bare_extra_deck_monster_category_query(q: &CardQuery) -> bool {
+    use ygo_psct_core::query::CardCategoryFilter;
+    let is_specific_ed = |cat: &CardCategoryFilter| {
+        matches!(
+            cat,
+            CardCategoryFilter::FusionMonster
+                | CardCategoryFilter::SynchroMonster
+                | CardCategoryFilter::XyzMonster
+                | CardCategoryFilter::LinkMonster
+        )
+    };
+    match q {
+        CardQuery::Category(cat) => is_specific_ed(cat),
+        CardQuery::And(items) => {
+            items
+                .iter()
+                .any(|it| matches!(it, CardQuery::Category(c) if is_specific_ed(c)))
+                && items.iter().all(|it| {
+                    matches!(
+                        it,
+                        CardQuery::Category(c)
+                            if is_specific_ed(c)
+                                || matches!(
+                                    c,
+                                    CardCategoryFilter::Monster
+                                        | CardCategoryFilter::ExtraDeckMonster
+                                )
+                    )
+                })
+        }
+        _ => false,
+    }
+}
+
+pub fn annotate_step_subject_leaves(
+    text: &str,
+    step_query: Option<&CardQuery>,
+    index: &CardIndex,
+) -> Vec<AnnotatedSpan> {
+    use ygo_psct_core::lexer::{tokenize_psct, ActionVerbToken, Token};
+
+    let mut leaves = annotate_clause_span(text, Span::new(0, text.len()), index.ner(), Some(index));
+    if let Some(sq) = step_query {
+        for leaf in &mut leaves {
+            if let EntitySpan::Card { ref name, .. } = leaf.entity {
+                if let Some(matched_sq) = select_step_query_for_archetype(sq, name, None) {
+                    let setcode = extract_matching_archetype_setcode(&matched_sq, name)
+                        .or_else(|| index.lookup_archetype_setcode(name));
+                    leaf.entity = EntitySpan::Archetype {
+                        name: name.clone(),
+                        setcode,
+                        category_suffix: "card".to_string(),
+                    };
+                }
+            }
+        }
+    } else {
+        let mut cached_toks = None;
+        for leaf in &mut leaves {
+            let is_bare_extra_summon_cat = matches!(
+                &leaf.entity,
+                EntitySpan::Requirement { query, .. }
+                    if is_bare_extra_deck_monster_category_query(query)
+            );
+            if is_bare_extra_summon_cat {
+                let toks = cached_toks.get_or_insert_with(|| tokenize_psct(text));
+                let cut = toks.partition_point(|t| t.span.end <= leaf.span.start);
+                let mut pre = toks[..cut].iter().rev();
+                let prev = loop {
+                    match pre.next() {
+                        Some(t)
+                            if matches!(t.tok, Token::Number(_))
+                                || t.is_any_word(&["a", "an", "the"]) =>
+                        {
+                            continue;
+                        }
+                        other => break other,
+                    }
+                };
+                if prev.is_some_and(|t| t.tok == Token::ActionVerb(ActionVerbToken::ExtraSummon)) {
+                    leaf.entity = EntitySpan::PlainText;
+                }
+            }
+        }
+    }
+    leaves
+}
+
 /// Renders an arbitrary card/clause text snippet with annotated selectable entity spans (`PsctLeavesView`).
 #[component]
 pub fn AnnotatedTextSliceView(
@@ -1383,9 +1841,12 @@ pub fn AnnotatedTextSliceView(
     active_query: Signal<Option<ActiveRequirementQuery>>,
     #[props(default)] card_id: u32,
     #[props(default)] card_name: String,
+    #[props(default)] step_zone_scope: ygo_psct_core::query::DeckZoneScope,
+    #[props(default)] step_is_cost_to_hand: bool,
+    #[props(default)] step_query: Option<CardQuery>,
 ) -> Element {
     let idx_rc = card_index();
-    let leaves = annotate_clause_span(&text, Span::new(0, text.len()), idx_rc.ner(), Some(&idx_rc));
+    let leaves = annotate_step_subject_leaves(&text, step_query.as_ref(), &idx_rc);
     rsx! {
         PsctLeavesView {
             raw_text: text,
@@ -1393,6 +1854,9 @@ pub fn AnnotatedTextSliceView(
             active_query,
             card_id,
             card_name,
+            step_zone_scope,
+            step_is_cost_to_hand,
+            step_query,
         }
     }
 }

@@ -328,31 +328,102 @@ mod tests {
         ));
 
         // 2. Tearlaments Kitkallos deduplicates identical Archetype queries between clause and entity pass
-        let kit_card = CardData {
-            id: 92731385,
-            alias: 0,
-            conditional_alias: None,
-            name: "Tearlaments Kitkallos".to_string(),
-            card_type: CardType::MONSTER | CardType::FUSION | CardType::EFFECT,
-            atk: 2300,
-            def: 1200,
-            level: 5,
-            race: Race::AQUA,
-            attribute: Attribute::DARK,
-            setcode: 0,
-            desc: "1 \"Tearlaments\" monster + 1 Aqua monster\nIf this card is Special Summoned: You can take 1 \"Tearlaments\" card from your Deck, and either add it to your hand or send it to the GY. You can target 1 monster you control; Special Summon 1 \"Tearlaments\" monster from your hand or GY, and if you do, send the targeted monster to the GY. If this card is sent to the GY by card effect: You can send the top 5 cards of your Deck to the GY. You can only use each effect of \"Tearlaments Kitkallos\" once per turn.".to_string(),
-            art: None,
-            release_date: 0,
+        let mock = |id, name: &str, ct, race, sc, desc: &str| {
+            let mut c = index.cards()[0].clone();
+            c.id = id;
+            c.name = name.into();
+            c.card_type = ct;
+            c.race = race;
+            c.setcode = sc;
+            c.desc = desc.into();
+            c
         };
-        let kit_doc = compile_card(&kit_card, Some(&index));
-        let kit_reqs = build_resolved_requirements(&kit_card, &kit_doc, &index);
-        assert_eq!(kit_reqs.len(), 3);
-        assert_eq!(kit_reqs[0].label, "Resolution Filter: \"Tearlaments\" card");
-        assert_eq!(
-            kit_reqs[1].label,
-            "Resolution Filter: \"Tearlaments\" monster"
+        let m = CardType::MONSTER;
+        let kit_card = mock(
+            92731385,
+            "Tearlaments Kitkallos",
+            m | CardType::FUSION | CardType::EFFECT,
+            Race::AQUA,
+            0x181,
+            "1 \"Tearlaments\" monster + 1 Aqua monster\nIf this card is Special Summoned: You can take 1 \"Tearlaments\" card from your Deck, and either add it to your hand or send it to the GY. You can target 1 monster you control; Special Summon 1 \"Tearlaments\" monster from your hand or GY, and if you do, send the targeted monster to the GY. If this card is sent to the GY by card effect: You can send the top 5 cards of your Deck to the GY. You can only use each effect of \"Tearlaments Kitkallos\" once per turn.",
         );
-        assert_eq!(kit_reqs[2].label, "Material Filter: Aqua monster");
+        let kit_pool = vec![
+            kit_card.clone(),
+            mock(
+                73956664,
+                "Tearlaments Reinoheart",
+                m | CardType::EFFECT,
+                Race::WARRIOR,
+                0x181,
+                "",
+            ),
+            mock(
+                28226490,
+                "Tearlaments Kaleido-Heart",
+                m | CardType::FUSION | CardType::EFFECT,
+                Race::FIEND,
+                0x181,
+                "",
+            ),
+            mock(
+                14957440,
+                "Tearlaments Sulliek",
+                CardType::TRAP | CardType::CONTINUOUS,
+                Race::empty(),
+                0x181,
+                "",
+            ),
+            mock(
+                85639257,
+                "Aqua Madoor",
+                m | CardType::NORMAL,
+                Race::AQUA,
+                0,
+                "",
+            ),
+        ];
+        let kit_idx = CardIndex::from_cards_and_archetypes(
+            kit_pool,
+            vec![ygo_psct_core::archetype::ArchetypeEntry {
+                setcode: 0x181,
+                name: "Tearlaments".into(),
+            }],
+        );
+        let kit_reqs = build_resolved_requirements(
+            &kit_card,
+            &compile_card(&kit_card, Some(&kit_idx)),
+            &kit_idx,
+        );
+        let deck_tearl = kit_reqs
+            .iter()
+            .find(|r| r.label == "Resolution Filter: \"Tearlaments\" card")
+            .unwrap();
+        assert!(
+            deck_tearl.cards.iter().any(|c| c.id == 73956664)
+                && deck_tearl.cards.iter().any(|c| c.id == 14957440)
+        );
+        assert!(deck_tearl
+            .cards
+            .iter()
+            .all(|c| !CardType::from_bits_retain(c.card_type_bits).is_extra_deck()));
+        let hg_tearl = kit_reqs
+            .iter()
+            .find(|r| r.label == "Resolution Filter: \"Tearlaments\" monster")
+            .unwrap();
+        assert!(
+            hg_tearl.cards.iter().any(|c| c.id == 73956664)
+                && hg_tearl.cards.iter().any(|c| c.id == 28226490)
+        );
+        assert_eq!(
+            kit_reqs
+                .iter()
+                .filter(|r| format_friendly_group_title(&r.label) == "\"Tearlaments\" Monsters")
+                .count(),
+            1
+        );
+        assert!(kit_reqs
+            .iter()
+            .any(|r| r.label == "Material Filter: Aqua monster"));
 
         // 3. Category-scoped MentionsCard query includes category in label and suppresses redundant un-scoped MentionsCard
         let circle = index.get_card(47222536).expect("Dark Magical Circle");
@@ -1012,6 +1083,7 @@ mod tests {
                 verify_related_groups_rounds_7_and_8_defects,
                 verify_related_groups_rounds_9_and_10_defects,
                 verify_filter_panel_capabilities_and_facets,
+                verify_main_deck_vs_extra_deck_related_groups_pills_sandbox_and_filter_panel,
             ];
             std::thread::scope(|s| {
                 for &check in corpus_checks {
@@ -2960,12 +3032,26 @@ mod tests {
                             == "Level 10 non-DARK Monsters with ? ATK"
                     })
                     .expect("Thunderspeed Summon must have ? ATK group");
+                let mut expected_ids: Vec<u32> = full_index
+                    .cards()
+                    .iter()
+                    .filter(|c| {
+                        !c.card_type.contains(CardType::TOKEN)
+                            && c.card_type.is_main_deck_monster()
+                            && c.level_or_rank() == 10
+                            && !c.attribute.contains(ygo_psct_core::types::Attribute::DARK)
+                            && c.atk == -2
+                    })
+                    .map(|c| c.id)
+                    .collect();
+                expected_ids.sort_unstable();
+                let mut actual_ids: Vec<u32> = q_group.cards.iter().map(|c| c.id).collect();
+                actual_ids.sort_unstable();
+                assert!(!actual_ids.is_empty());
                 assert_eq!(
-                    q_group.cards.len(),
-                    12,
-                    "Thunderspeed Summon ? ATK group should match 12 cards"
+                    actual_ids, expected_ids,
+                    "Thunderspeed Summon ? ATK group from Deck must match the exact dynamic set of Main Deck Level 10 non-DARK ? ATK monsters"
                 );
-                assert!(q_group.cards.iter().all(|c| c.atk == -2));
             }
         }
     }
@@ -3630,8 +3716,9 @@ mod tests {
                     .collect();
                 assert!(
                     titles.contains(&"\"Fur Hire\" Monsters".to_string())
-                        && titles.contains(&"\"Fur Hire\" Cards".to_string()),
-                    "Fandora, the Flying Fighting Furtress (26162470) must include both '\"Fur Hire\" Monsters' and '\"Fur Hire\" Cards', got {titles:?}"
+                        && titles.contains(&"\"Fur Hire\" Monsters (Main Deck)".to_string())
+                        && !titles.contains(&"\"Fur Hire\" Cards".to_string()),
+                    "Fandora, the Flying Fighting Furtress (26162470) must include field and Main Deck '\"Fur Hire\" Monsters' without leaking self-treatment '\"Fur Hire\" Cards', got {titles:?}"
                 );
             }
             if let Some(utopic_future) = full_index.get_card(65305468) {
@@ -3886,6 +3973,1007 @@ mod tests {
                 assert_eq!(dmg_shs.category, CorpusCategoryFilter::All);
                 let (shs_cnt, _) = full_index.filter_cards("", &dmg_shs, 100);
                 assert_eq!(shs_cnt, 47);
+            }
+        }
+    }
+
+    fn verify_main_deck_vs_extra_deck_related_groups_pills_sandbox_and_filter_panel(
+        full_index: &CardIndex,
+    ) {
+        use crate::components::filter_panel::PoolCapabilities;
+        use crate::components::psct_inspector::{
+            active_query_for_entity_in_text, active_query_for_entity_in_text_with_step_context,
+            active_query_for_entity_in_text_with_step_context_and_cost,
+            annotate_step_subject_leaves, deck_zone_scope_for_visual_step,
+        };
+        use crate::requirements::{
+            query_deck_scope_suffix, query_references_archetype, strip_deck_scope_suffix,
+        };
+        use ygo_psct_core::query::{CardCategoryFilter, DeckZoneScope};
+        use ygo_psct_core::types::{EntitySpan, Race};
+        type Corp = CorpusCategoryFilter;
+
+        let is_ed = |c: &CardSummary| CardType::from_bits_retain(c.card_type_bits).is_extra_deck();
+        let is_pend = |c: &CardSummary| CardType::from_bits_retain(c.card_type_bits).is_pendulum();
+        let pool_satisfies_scope = |pool: &[CardSummary], sc: DeckZoneScope, c2h: bool| match sc {
+            DeckZoneScope::Any => true,
+            DeckZoneScope::MainDeckOnly => pool.iter().all(|c| !is_ed(c)),
+            DeckZoneScope::FaceDownExtraDeckOnly => pool.iter().all(is_ed),
+            DeckZoneScope::FaceUpExtraDeckOnly => {
+                pool.iter().all(|c| is_pend(c) && (!c2h || !is_ed(c)))
+            }
+            DeckZoneScope::ExtraDeckOnly => pool.iter().all(|c| is_ed(c) || is_pend(c)),
+        };
+
+        let audit_card_sync = |cid: u32| -> (
+            ygo_psct_core::types::CardDocument,
+            Vec<ResolvedRequirementSet>,
+            usize,
+        ) {
+            let card = full_index.get_card(cid).unwrap();
+            let doc = compile_card(card, Some(full_index));
+            let reqs = build_resolved_requirements(card, &doc, full_index);
+            for r in &reqs {
+                let t = format_friendly_group_title(&r.label);
+                let qs = query_deck_scope_suffix(&r.query);
+                assert!(
+                    !(t.ends_with(" (Main Deck)") || qs == " (Main Deck)")
+                        || r.cards.iter().all(|c| !is_ed(c)),
+                    "{cid} Main Deck leak: {t:?}"
+                );
+                assert!(
+                    !(t.ends_with(" (Extra Deck)") || qs == " (Extra Deck)")
+                        || r.cards.iter().all(is_ed),
+                    "{cid} Extra Deck leak: {t:?}"
+                );
+                assert!(
+                    !t.ends_with(" (Face-up Extra Deck)") || r.cards.iter().all(is_pend),
+                    "{cid} Face-up Extra Deck leak: {t:?}"
+                );
+                let base_t = strip_deck_scope_suffix(&t);
+                if base_t != t
+                    && !matches!(
+                        &r.query,
+                        CardQuery::Category(
+                            CardCategoryFilter::MainDeckMonster
+                                | CardCategoryFilter::ExtraDeckMonster
+                                | CardCategoryFilter::MainDeckCard
+                        )
+                    )
+                {
+                    assert!(
+                        reqs.iter().any(|o| {
+                            o.label != r.label
+                                && strip_deck_scope_suffix(&format_friendly_group_title(&o.label))
+                                    == base_t
+                        }),
+                        "{cid} orphan disambiguated group {t:?}"
+                    );
+                }
+            }
+            for ann in doc.all_entities() {
+                if !matches!(
+                    ann.entity,
+                    EntitySpan::Archetype { .. } | EntitySpan::Requirement { .. }
+                ) {
+                    continue;
+                }
+                let is_self = matches!(
+                    &ann.entity,
+                    EntitySpan::Archetype { name, .. } if name.eq_ignore_ascii_case(&card.name)
+                );
+                if ygo_psct_core::db::is_negative_or_excluded_card_reference(
+                    &doc.raw_text,
+                    ann.span,
+                ) || (is_self
+                    && ygo_psct_core::db::is_restriction_self_reference(&doc.raw_text, ann.span))
+                {
+                    continue;
+                }
+                if let Some(act) = active_query_for_entity_in_text(
+                    &ann.entity,
+                    &doc.raw_text,
+                    ann.span,
+                    Some(full_index),
+                ) {
+                    let act_base =
+                        strip_deck_scope_suffix(&format_friendly_group_title(&act.label))
+                            .to_string();
+                    if reqs.iter().any(|r| {
+                        let rf = format_friendly_group_title(&r.label);
+                        let rb = strip_deck_scope_suffix(&rf);
+                        rb == act_base
+                            || rb
+                                .strip_prefix(&act_base)
+                                .is_some_and(|s| s.starts_with(" (except "))
+                    }) {
+                        let exp =
+                            expand_requirements_for_drawer(card.id, &reqs, Some(&act), full_index);
+                        assert!(
+                            exp.first().is_some_and(|h| !h.cards.is_empty())
+                                && exp.len() == reqs.len(),
+                            "{cid}"
+                        );
+                        if full_index.has_any_match(&act.query) {
+                            let head = exp.first().unwrap();
+                            let act_scope = query_deck_scope_suffix(&act.query);
+                            if act_scope == " (Main Deck)" {
+                                assert!(
+                                    head.cards.iter().all(|c| !is_ed(c)),
+                                    "{cid} inline Main Deck leak: {act:?}"
+                                );
+                            } else if act_scope == " (Extra Deck)" {
+                                assert!(
+                                    head.cards.iter().all(|c| is_ed(c) || is_pend(c)),
+                                    "{cid} inline Extra Deck leak: {act:?}"
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+            let mut step_promos = 0usize;
+            for step in doc.all_visual_steps() {
+                let sc = deck_zone_scope_for_visual_step(step);
+                let c2h = ygo_psct_core::visualizer::is_visual_step_cost_to_hand(step);
+                if let Some(ref sq) = step.query {
+                    if sc != DeckZoneScope::Any && !matches!(sq, CardQuery::NamedCard(_)) {
+                        let sq_cards: Vec<CardSummary> = full_index
+                            .evaluate_query(sq)
+                            .into_iter()
+                            .map(CardSummary::from)
+                            .collect();
+                        assert!(
+                            pool_satisfies_scope(&sq_cards, sc, c2h),
+                            "{cid} step query {sq:?} violated {sc:?}"
+                        );
+                    }
+                }
+                for leaf in annotate_step_subject_leaves(
+                    &step.subject_label,
+                    step.query.as_ref(),
+                    full_index,
+                ) {
+                    if matches!(
+                        &leaf.entity,
+                        EntitySpan::Archetype { name, .. }
+                            if name.eq_ignore_ascii_case(&card.name)
+                                || ygo_psct_core::db::is_negative_or_excluded_card_reference(
+                                    &step.subject_label,
+                                    leaf.span,
+                                )
+                    ) {
+                        continue;
+                    }
+                    let Some(act) = active_query_for_entity_in_text_with_step_context_and_cost(
+                        &leaf.entity,
+                        &step.subject_label,
+                        leaf.span,
+                        sc,
+                        c2h,
+                        step.query.as_ref(),
+                        Some(full_index),
+                    ) else {
+                        continue;
+                    };
+                    let exp =
+                        expand_requirements_for_drawer(card.id, &reqs, Some(&act), full_index);
+                    if full_index.has_any_match(&act.query) {
+                        let head = exp.first().unwrap();
+                        let act_scope = query_deck_scope_suffix(&act.query);
+                        if act_scope == " (Main Deck)" {
+                            assert!(
+                                head.cards.iter().all(|c| !is_ed(c)),
+                                "{cid} step promoted Extra Deck cards for Main Deck query {act:?}"
+                            );
+                        } else if act_scope == " (Extra Deck)" {
+                            assert!(
+                                head.cards.iter().all(|c| {
+                                    is_ed(c)
+                                        || (sc != DeckZoneScope::FaceDownExtraDeckOnly
+                                            && is_pend(c))
+                                }),
+                                "{cid} step promoted non-Extra-Deck cards for Extra Deck query {act:?}"
+                            );
+                        }
+                    }
+                    match &leaf.entity {
+                        EntitySpan::Archetype { name, setcode, .. } => {
+                            let act_scope = query_deck_scope_suffix(&act.query);
+                            let has_compatible_arch = reqs.iter().any(|r| {
+                                crate::components::requirement_drawer::query_mentions_archetype_or_setcode(
+                                    &r.query, name, *setcode,
+                                ) && (act_scope.is_empty()
+                                    || (act_scope == " (Main Deck)"
+                                        && r.cards.iter().all(|c| !is_ed(c)))
+                                    || (act_scope == " (Extra Deck)"
+                                        && r.cards.iter().all(|c| {
+                                            is_ed(c)
+                                                || (sc != DeckZoneScope::FaceDownExtraDeckOnly
+                                                    && is_pend(c))
+                                        })))
+                            });
+                            if has_compatible_arch
+                                && !matches!(act.query, CardQuery::Except(..))
+                                && full_index.has_any_match(&act.query)
+                            {
+                                assert_eq!(exp.len(), reqs.len(), "{cid} duplicate step group");
+                            }
+                            if let Some(head) = exp.first() {
+                                if step.query.is_some()
+                                    && reqs.iter().any(|r| r.label == head.label)
+                                {
+                                    step_promos += 1;
+                                }
+                            }
+                        }
+                        EntitySpan::Requirement {
+                            query: leaf_query, ..
+                        } => {
+                            assert!(
+                                full_index
+                                    .evaluate_query(&act.query)
+                                    .into_iter()
+                                    .all(|c| leaf_query.matches(c, full_index)),
+                                "{cid} step hijacked requirement leaf"
+                            );
+                            if step.query.is_some() {
+                                step_promos += 1;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            (doc, reqs, step_promos)
+        };
+
+        // 1. Main-Deck-only equivalence classes: destination, duel-origin, cost-to-hand, and past-tense `added` / `revealed`
+        for cid in [
+            35419032u32,
+            80959027,
+            53116300,
+            18616294,
+            71771004,
+            50073633,
+            71203602,
+        ] {
+            let (_, reqs, _) = audit_card_sync(cid);
+            let non_named: Vec<_> = reqs
+                .iter()
+                .filter(|r| {
+                    !r.label.starts_with("Material Filter:")
+                        && !matches!(r.query, CardQuery::NamedCard(_) | CardQuery::Or(_))
+                })
+                .collect();
+            assert!(
+                !non_named.is_empty()
+                    && non_named.iter().all(|r| r.cards.iter().all(|c| !is_ed(c))),
+                "{cid} leaked Extra Deck cards: {reqs:?}"
+            );
+        }
+
+        // 2. Scope collision, Pendulum fallback, multi-step/Cost/Target step promotion, and `non-"Archetype"` equivalence table
+        let (_, quem_reqs, _) = audit_card_sync(45883110);
+        assert!(
+            quem_reqs.iter().any(|r| {
+                !matches!(r.query, CardQuery::NamedCard(_)) && r.cards.iter().all(|c| !is_ed(c))
+            }) && quem_reqs.iter().any(|r| r.cards.iter().any(is_ed))
+        );
+        for (cid, expected_title, expect_ed, check_self_excl) in [
+            (30286474u32, "\"Gouki\" Monsters (Main Deck)", false, false),
+            (75215744u32, "\"Gunkan\" Monsters", true, false),
+            (21293424u32, "\"Gunkan\" Monsters", true, false),
+            (97769122u32, "\"Number\" Monsters", true, false),
+            (897409u32, "\"Number\" Monsters", true, false),
+            (
+                80570228u32,
+                "\"Six Samurai\" Monsters (Extra Deck)",
+                true,
+                false,
+            ),
+            (
+                16968936u32,
+                "\"Six Samurai\" Monsters (Extra Deck)",
+                true,
+                false,
+            ),
+            (62481203u32, "\"Trickstar\" Monsters", true, false),
+            (77913594u32, "\"Exosister\" Cards", false, true),
+            (
+                50596425u32,
+                "\"Nekroz\" Monsters (Face-up Extra Deck)",
+                false,
+                false,
+            ),
+            (98229575u32, "\"U.A.\" Monsters", false, true),
+            (32785578u32, "non-\"Labrynth\" Normal Traps", false, false),
+            (
+                7548747u32,
+                "non-\"Magistus\" Fusion or Synchro or Xyz or Link Monsters",
+                true,
+                false,
+            ),
+        ] {
+            let (doc, reqs, _) = audit_card_sync(cid);
+            let grp = reqs
+                .iter()
+                .find(|r| {
+                    if cid == 75215744 {
+                        query_references_archetype(&r.query, "Gunkan")
+                    } else if cid == 21293424 {
+                        query_references_archetype(&r.query, "Gunkan")
+                            && r.cards
+                                .iter()
+                                .any(|c| CardType::from_bits_retain(c.card_type_bits).is_monster())
+                    } else if cid == 77913594 {
+                        query_references_archetype(&r.query, "Exosister")
+                            && r.cards.iter().all(|c| !is_ed(c))
+                    } else {
+                        format_friendly_group_title(&r.label) == expected_title
+                    }
+                })
+                .unwrap_or_else(|| panic!("{cid}: missing {expected_title}"));
+            assert!(
+                !grp.cards.is_empty()
+                    && grp.cards.iter().all(|c| {
+                        is_ed(c) == expect_ed
+                            && (!check_self_excl || c.id != cid)
+                            && (cid != 50596425 || is_pend(c))
+                            && (!matches!(cid, 80570228 | 16968936)
+                                || CardType::from_bits_retain(c.card_type_bits)
+                                    .intersects(CardType::SYNCHRO))
+                    }),
+                "{cid}"
+            );
+            if check_self_excl {
+                assert!(
+                    doc.all_visual_steps().into_iter().all(|st| {
+                        st.query.as_ref().is_none_or(|sq| {
+                            full_index.evaluate_query(sq).iter().all(|c| c.id != cid)
+                        })
+                    }),
+                    "{cid} VisualStep.query retained self"
+                );
+            }
+        }
+        for (cid, arch_hint) in [
+            (20934852u32, "Marincess"),
+            (94207108u32, "Marincess"),
+            (15635751u32, "Artorigus"),
+            (40164421u32, "Lightsworn"),
+            (36492575u32, "Marincess"),
+            (58083496u32, "Odd-Eyes"),
+            (30998403u32, "D/D"),
+            (52553471u32, "Elemental HERO"),
+        ] {
+            let (doc, _, _) = audit_card_sync(cid);
+            let has_ed_step = doc.all_visual_steps().into_iter().any(|st| {
+                let sc = deck_zone_scope_for_visual_step(st);
+                let c2h = ygo_psct_core::visualizer::is_visual_step_cost_to_hand(st);
+                st.query.as_ref().is_some_and(|sq| {
+                    full_index
+                        .evaluate_query(sq)
+                        .iter()
+                        .any(|c| c.card_type.is_extra_deck())
+                }) || annotate_step_subject_leaves(&st.subject_label, st.query.as_ref(), full_index)
+                    .into_iter()
+                    .filter_map(|lf| {
+                        matches!(&lf.entity, EntitySpan::Archetype { name, .. } if name.eq_ignore_ascii_case(arch_hint))
+                            .then(|| {
+                                active_query_for_entity_in_text_with_step_context_and_cost(
+                                    &lf.entity,
+                                    &st.subject_label,
+                                    lf.span,
+                                    sc,
+                                    c2h,
+                                    st.query.as_ref(),
+                                    Some(full_index),
+                                )
+                            })
+                            .flatten()
+                    })
+                    .any(|act| {
+                        full_index
+                            .evaluate_query(&act.query)
+                            .iter()
+                            .any(|c| c.card_type.is_extra_deck())
+                    })
+            });
+            assert!(has_ed_step, "{cid} lost Extra Deck step matches");
+        }
+        for cid in [58083496u32, 30998403] {
+            let card = full_index.get_card(cid).unwrap();
+            let doc = compile_card(card, Some(full_index));
+            let pend_step = doc
+                .all_visual_steps()
+                .into_iter()
+                .find(|st| st.summon_mechanic == ygo_psct_core::types::SummonMechanic::Pendulum)
+                .unwrap();
+            assert_eq!(
+                pend_step.from_zones,
+                vec![
+                    ygo_psct_core::visualizer::DuelZone::Hand,
+                    ygo_psct_core::visualizer::DuelZone::ExtraDeck,
+                ]
+            );
+            assert_eq!(
+                deck_zone_scope_for_visual_step(pend_step),
+                DeckZoneScope::Any
+            );
+        }
+        let over_fusion_doc =
+            compile_card(full_index.get_card(52553471).unwrap(), Some(full_index));
+        let reveal_step = over_fusion_doc
+            .all_visual_steps()
+            .into_iter()
+            .find(|st| st.action == ygo_psct_core::visualizer::ActionKind::RevealOrLook)
+            .unwrap();
+        assert_eq!(
+            reveal_step.from_zones,
+            vec![
+                ygo_psct_core::visualizer::DuelZone::Hand,
+                ygo_psct_core::visualizer::DuelZone::Deck,
+                ygo_psct_core::visualizer::DuelZone::ExtraDeck,
+            ]
+        );
+        assert_eq!(
+            deck_zone_scope_for_visual_step(reveal_step),
+            DeckZoneScope::Any
+        );
+
+        // Bare quoted summon object (`Test Tiger` `92373006`) + drawer promotion against mixed-only groups
+        let (tiger_doc, tiger_reqs, tiger_promos) = audit_card_sync(92373006);
+        assert!(tiger_promos > 0);
+        let gb_md_grp = tiger_reqs
+            .iter()
+            .find(|r| {
+                query_references_archetype(&r.query, "Gladiator Beast")
+                    && r.cards.iter().all(|c| !is_ed(c))
+            })
+            .unwrap();
+        assert!(gb_md_grp
+            .cards
+            .iter()
+            .all(|c| CardType::from_bits_retain(c.card_type_bits).is_main_deck_monster()));
+        assert!(tiger_doc.all_visual_steps().into_iter().any(|st| {
+            st.move_reason == Some(ygo_psct_core::visualizer::MoveReason::SpecialSummon)
+                && st.query.as_ref().is_some_and(|sq| {
+                    let hits = full_index.evaluate_query(sq);
+                    !hits.is_empty() && hits.iter().all(|c| c.card_type.is_main_deck_monster())
+                })
+        }));
+        let gb_sc = full_index.lookup_archetype_setcode("Gladiator Beast");
+        let unscoped_gb_query = CardQuery::And(vec![
+            CardQuery::Archetype {
+                name: "Gladiator Beast".to_string(),
+                setcode: gb_sc,
+            },
+            CardQuery::Category(CardCategoryFilter::Monster),
+        ]);
+        let mixed_only_reqs = vec![ResolvedRequirementSet {
+            label: "\"Gladiator Beast\" monster".to_string(),
+            query: unscoped_gb_query,
+            cards: full_index
+                .evaluate_query(&CardQuery::And(vec![
+                    CardQuery::Archetype {
+                        name: "Gladiator Beast".to_string(),
+                        setcode: gb_sc,
+                    },
+                    CardQuery::Category(CardCategoryFilter::Monster),
+                ]))
+                .into_iter()
+                .map(CardSummary::from)
+                .collect(),
+            rule_note: String::new(),
+        }];
+        let scoped_gb_act = crate::components::ActiveRequirementQuery {
+            label: "\"Gladiator Beast\" monster (Main Deck)".to_string(),
+            rule_note: String::new(),
+            query: CardQuery::And(vec![
+                CardQuery::Archetype {
+                    name: "Gladiator Beast".to_string(),
+                    setcode: gb_sc,
+                },
+                CardQuery::Category(CardCategoryFilter::MainDeckMonster),
+            ]),
+        };
+        let scoped_gb_exp = expand_requirements_for_drawer(
+            92373006,
+            &mixed_only_reqs,
+            Some(&scoped_gb_act),
+            full_index,
+        );
+        assert!(scoped_gb_exp
+            .first()
+            .is_some_and(|h| !h.cards.is_empty() && h.cards.iter().all(|c| !is_ed(c))));
+
+        // Adjunct, condition, scalar-count, and `mentions`/`lists ... as material` NPs preserve unscoped pools
+        for (cid, adjunct_arch, expect_main_and_ed) in [
+            (21057444u32, "Marincess", true),
+            (51196805u32, "Ghostrick", true),
+            (77913594u32, "Exosister", false),
+            (25148255u32, "Synchron", true),
+            (75047173u32, "HERO", true),
+            (30875635u32, "Elemental HERO", true),
+            (15313433u32, "Infernity", true),
+        ] {
+            let (adj_doc, adj_reqs, _) = audit_card_sync(cid);
+            if expect_main_and_ed {
+                assert!(
+                    adj_reqs.iter().any(|r| {
+                        query_references_archetype(&r.query, adjunct_arch)
+                            && r.cards.iter().any(|c| !is_ed(c))
+                            && r.cards.iter().any(is_ed)
+                    }),
+                    "{cid} lost mixed Main+Extra Deck pool for {adjunct_arch}"
+                );
+                assert!(
+                    adj_doc.all_visual_steps().into_iter().all(|st| {
+                        st.query.as_ref().is_none_or(|sq| {
+                            !query_references_archetype(sq, adjunct_arch) || {
+                                let hits = full_index.evaluate_query(sq);
+                                hits.iter().any(|c| !c.card_type.is_extra_deck())
+                                    && hits.iter().any(|c| c.card_type.is_extra_deck())
+                            }
+                        })
+                    }),
+                    "{cid} VisualStep.query over-scoped adjunct {adjunct_arch}"
+                );
+            }
+        }
+        let (gagaga_doc, gagaga_reqs, _) = audit_card_sync(12908094);
+        let xyz_step = gagaga_doc
+            .all_visual_steps()
+            .into_iter()
+            .find(|st| st.summon_mechanic == ygo_psct_core::types::SummonMechanic::Xyz)
+            .unwrap();
+        assert!(full_index
+            .evaluate_query(xyz_step.query.as_ref().unwrap())
+            .iter()
+            .all(|c| c.id != 12908094));
+        let dododo_xyz_ann = gagaga_doc
+            .all_entities()
+            .into_iter()
+            .rev()
+            .find(
+                |ann| matches!(&ann.entity, EntitySpan::Archetype { name, .. } if name == "Dododo"),
+            )
+            .unwrap();
+        let dododo_act = active_query_for_entity_in_text(
+            &dododo_xyz_ann.entity,
+            &gagaga_doc.raw_text,
+            dododo_xyz_ann.span,
+            Some(full_index),
+        )
+        .unwrap();
+        let dododo_exp =
+            expand_requirements_for_drawer(12908094, &gagaga_reqs, Some(&dododo_act), full_index);
+        assert!(dododo_exp.first().is_some_and(|g| g.cards.is_empty()));
+        for cid in [3723262u32, 49094491, 53618293] {
+            let (ed_doc, _, _) = audit_card_sync(cid);
+            let has_ed_req = ed_doc.all_entities().into_iter().any(|ann| {
+                matches!(&ann.entity, EntitySpan::Requirement { query, .. } if {
+                    let hits = full_index.evaluate_query(query);
+                    !hits.is_empty() && hits.iter().all(|c| c.card_type.is_extra_deck() || c.card_type.is_pendulum())
+                })
+            });
+            assert!(
+                has_ed_req,
+                "{cid} missing Extra-Deck-scoped monster requirement"
+            );
+        }
+        for cid in [57111661u32, 14934922, 30286474] {
+            let (_, _, promos) = audit_card_sync(cid);
+            assert!(promos > 0, "{cid} expected VisualStep.query promotion");
+        }
+        let (tear_doc, tear_reqs, _) = audit_card_sync(34225426);
+        assert!(
+            tear_reqs
+                .iter()
+                .all(|r| !format_friendly_group_title(&r.label).starts_with("non-\"Tearlaments\""))
+                && tear_doc.all_entities().into_iter().all(|ann| {
+                    !matches!(
+                        &ann.entity,
+                        EntitySpan::Requirement { label, .. }
+                            if format_friendly_group_title(label).starts_with("non-\"Tearlaments\"")
+                    )
+                })
+        );
+
+        // Contradictory step_query falls back to step_zone_scope while compatible Requirement adopts step_query
+        let maliss_sc = full_index.lookup_archetype_setcode("Maliss");
+        let contradicting_sq = CardQuery::And(vec![
+            CardQuery::Archetype {
+                name: "Maliss".to_string(),
+                setcode: maliss_sc,
+            },
+            CardQuery::Category(CardCategoryFilter::MainDeckMonster),
+        ]);
+        let ignored_act = active_query_for_entity_in_text_with_step_context(
+            &EntitySpan::Archetype {
+                name: "Maliss".to_string(),
+                setcode: maliss_sc,
+                category_suffix: "card".to_string(),
+            },
+            "\"Maliss\"",
+            ygo_psct_core::types::Span::new(0, 8),
+            DeckZoneScope::ExtraDeckOnly,
+            Some(&contradicting_sq),
+            Some(full_index),
+        )
+        .unwrap();
+        assert!(full_index
+            .evaluate_query(&ignored_act.query)
+            .into_iter()
+            .all(|c| c.card_type.is_extra_deck()));
+        let req_excl_sq = CardQuery::Except(
+            Box::new(CardQuery::And(vec![
+                CardQuery::Race(Race::WARRIOR.bits()),
+                CardQuery::Category(CardCategoryFilter::MainDeckMonster),
+            ])),
+            Box::new(CardQuery::NamedCard(32807846)),
+        );
+        assert_eq!(
+            active_query_for_entity_in_text_with_step_context(
+                &EntitySpan::Requirement {
+                    label: "Warrior monster".to_string(),
+                    query: CardQuery::And(vec![
+                        CardQuery::Race(Race::WARRIOR.bits()),
+                        CardQuery::Category(CardCategoryFilter::Monster),
+                    ]),
+                },
+                "Warrior monster",
+                ygo_psct_core::types::Span::new(0, 15),
+                DeckZoneScope::MainDeckOnly,
+                Some(&req_excl_sq),
+                Some(full_index),
+            )
+            .unwrap()
+            .query,
+            req_excl_sq
+        );
+
+        // 3. `/studio` Sandbox table-driven equivalence classes
+        let make_sandbox = |desc: &str| CardData {
+            id: 0,
+            alias: 0,
+            conditional_alias: None,
+            name: "Sandbox Card".to_string(),
+            card_type: CardType::SPELL,
+            atk: 0,
+            def: 0,
+            level: 0,
+            race: Race::empty(),
+            attribute: Attribute::empty(),
+            setcode: 0,
+            desc: desc.to_string(),
+            art: None,
+            release_date: 0,
+        };
+        for (desc, mode) in [
+            (
+                "Special Summon 1 non-\"Dark Magician\" Spellcaster monster from your Deck.",
+                "main_only",
+            ),
+            (
+                "Add 1 non-\"Dark Magician\" Spellcaster monster that mentions \"Dark Magician\" from your Deck to your hand.",
+                "main_only",
+            ),
+            (
+                "You can reveal your entire hand, and if you revealed a card that mentions \"Fallen of Albaz\", draw 1 card.",
+                "main_only",
+            ),
+            (
+                "Special Summon 1 \"Heroic\" or non-\"Heroic\" Level 4 Warrior monster from your Deck.",
+                "main_only",
+            ),
+            (
+                "Reveal 1 \"Blue-Eyes\" monster in your hand, then Special Summon that revealed \"Blue-Eyes\" monster.",
+                "main_only",
+            ),
+            (
+                "Reveal 1 card in your Extra Deck, and if you revealed a \"Blue-Eyes\" monster, draw 1 card.",
+                "extra_only",
+            ),
+            (
+                "Reveal 1 \"Blue-Eyes\" monster in your Extra Deck, then send that revealed \"Blue-Eyes\" monster to the GY.",
+                "extra_only",
+            ),
+            (
+                "Target 1 Special Summoned \"Blue-Eyes\" monster or 1 Tribute Summoned \"Dark Magician\" monster you control; destroy it.",
+                "mixed",
+            ),
+            (
+                "Target 1 Tribute Summoned \"Dark Magician\" monster and 1 \"Blue-Eyes\" monster you control; destroy them.",
+                "mixed",
+            ),
+            (
+                "If a \"Dark Magician\" monster is sent from your hand, field, or GY to the GY: Draw 1 card.",
+                "mixed",
+            ),
+            (
+                "Target 1 monster; place it on top of the Deck, and if it is a \"Dark Magician\" monster, draw 1 card.",
+                "mixed",
+            ),
+            (
+                "Ritual Summon 1 \"Nekroz\" monster.",
+                "main_only",
+            ),
+            (
+                "Look at your opponent's hand, then banish 1 \"HERO\" monster from it.",
+                "main_only",
+            ),
+            (
+                "Add 1 \"Performapal\" monster that was face-up in your Extra Deck to your hand.",
+                "pendulum_only",
+            ),
+            (
+                "Xyz Summon 1 \"Gagaga\" monster.",
+                "extra_only",
+            ),
+            (
+                "Fusion Summon 1 \"HERO\" monster.",
+                "extra_only",
+            ),
+            (
+                "Special Summon 1 \"Code Talker\" monster from your Deck.",
+                "impossible",
+            ),
+            (
+                "Target 1 \"Shaddoll\" monster that was not Special Summoned from the Extra Deck; destroy it.",
+                "mixed",
+            ),
+            (
+                "If a \"HERO\" monster that was not Special Summoned from the Extra Deck attacks: Draw 1 card.",
+                "mixed",
+            ),
+            (
+                "Target 1 Level 4 monster that was not Special Summoned from the Deck; destroy it.",
+                "mixed",
+            ),
+            (
+                "Target 1 \"Dark Magician\" monster that is not in your Deck; destroy it.",
+                "mixed",
+            ),
+            (
+                "Target 1 \"Six Samurai\" monster that was not Synchro Summoned; destroy it.",
+                "mixed",
+            ),
+            (
+                "Special Summon 1 \"Monarch\" monster from your Extra Deck.",
+                "impossible",
+            ),
+            (
+                "Add 1 Link Monster from your Deck to your hand.",
+                "impossible",
+            ),
+            (
+                "Add 1 \"Sky Striker Ace\" Link Monster from your Deck to your hand.",
+                "impossible",
+            ),
+            (
+                "Special Summon 1 Ritual Monster from your Extra Deck.",
+                "impossible",
+            ),
+        ] {
+            let sb = make_sandbox(desc);
+            let sb_doc = compile_card(&sb, Some(full_index));
+            let sb_reqs = build_resolved_requirements(&sb, &sb_doc, full_index);
+            let mut sb_titles = std::collections::HashSet::new();
+            assert!(
+                sb_reqs
+                    .iter()
+                    .all(|g| sb_titles.insert(format_friendly_group_title(&g.label))),
+                "{desc:?} duplicate titles: {sb_reqs:?}"
+            );
+            let dyn_reqs: Vec<_> = sb_reqs
+                .iter()
+                .filter(|g| !matches!(g.query, CardQuery::NamedCard(_)))
+                .collect();
+            match mode {
+                "main_only" => assert!(
+                    !dyn_reqs.is_empty()
+                        && dyn_reqs
+                            .iter()
+                            .all(|g| !g.cards.is_empty() && g.cards.iter().all(|c| !is_ed(c))),
+                    "{desc:?}: {sb_reqs:?}"
+                ),
+                "extra_only" => assert!(
+                    dyn_reqs.len() == 1
+                        && !dyn_reqs[0].cards.is_empty()
+                        && dyn_reqs[0].cards.iter().all(is_ed),
+                    "{desc:?}: {sb_reqs:?}"
+                ),
+                "pendulum_only" => assert!(
+                    dyn_reqs.len() == 1
+                        && dyn_reqs
+                            .first()
+                            .is_some_and(|g| !g.cards.is_empty() && g.cards.iter().all(is_pend)),
+                    "{desc:?}: {sb_reqs:?}"
+                ),
+                "mixed" => assert!(
+                    dyn_reqs
+                        .iter()
+                        .any(|g| g.cards.iter().any(|c| !is_ed(c)) && g.cards.iter().any(is_ed)),
+                    "{desc:?}: {sb_reqs:?}"
+                ),
+                _ => assert!(sb_reqs.is_empty(), "{desc:?}: {sb_reqs:?}"),
+            }
+        }
+
+        let cmp_equip_sb = make_sandbox(
+            "Special Summon 1 monster with the same Level as a monster equipped to this card.",
+        );
+        let cmp_equip_doc = compile_card(&cmp_equip_sb, Some(full_index));
+        assert_eq!(
+            cmp_equip_doc.all_visual_steps()[0].from_zones,
+            vec![ygo_psct_core::visualizer::DuelZone::Hand]
+        );
+        for eq_cid in [20934852u32, 94207108, 2896663] {
+            let eq_doc = compile_card(full_index.get_card(eq_cid).unwrap(), Some(full_index));
+            assert!(
+                eq_doc.all_visual_steps().into_iter().any(|st| {
+                    st.move_reason == Some(ygo_psct_core::visualizer::MoveReason::SpecialSummon)
+                        && st.from_zones == vec![ygo_psct_core::visualizer::DuelZone::SpellTrapZone]
+                }),
+                "{eq_cid} expected SpellTrapZone Special Summon source"
+            );
+        }
+
+        // 4. `CardFilterPanelView` & `PoolCapabilities`: Toon Extra Deck (`71808988`), Ritual Effect/tautological frames, & 0-card setcode scoping
+        let default_f = CardSearchFilter::default();
+        let (_, gran_reqs, _) = audit_card_sync(24915933);
+        let despia_caps = PoolCapabilities::from_summaries(
+            &gran_reqs
+                .iter()
+                .find(|g| format_friendly_group_title(&g.label) == "\"Despia\" Monsters")
+                .unwrap()
+                .cards,
+        );
+        assert_eq!(
+            despia_caps.effective_monster_frame_options(&default_f),
+            vec![(CardType::FUSION, "Fusion"), (CardType::SYNCHRO, "Synchro"),]
+        );
+        assert!(despia_caps
+            .effective_monster_ability_options(&default_f)
+            .is_empty());
+
+        let (_, prep_reqs, _) = audit_card_sync(96729612);
+        let prep_caps = PoolCapabilities::from_summaries(
+            &prep_reqs
+                .iter()
+                .find(|g| {
+                    format_friendly_group_title(&g.label) == "Level 7 or lower Ritual Monsters"
+                })
+                .unwrap()
+                .cards,
+        );
+        assert!(prep_caps
+            .frame_mask
+            .contains(CardType::RITUAL | CardType::EFFECT));
+        assert_eq!(
+            prep_caps.effective_monster_frame_options(&default_f),
+            vec![
+                (CardType::EFFECT, "Effect"),
+                (CardType::PENDULUM, "Pendulum"),
+            ]
+        );
+
+        let mut browse_ed = CardSearchFilter::default();
+        browse_ed.set_ability(Some(CardType::TOON));
+        browse_ed.sanitize_for_category(Corp::ExtraDeck);
+        let browse_ed_caps = PoolCapabilities::for_filter_context(
+            Some(full_index),
+            None,
+            &browse_ed,
+            PoolCapabilities::all(),
+        );
+        browse_ed_caps.sanitize_filter(&mut browse_ed, Some(full_index), None);
+        assert_eq!(
+            browse_ed_caps.ability_mask,
+            CardType::TUNER | CardType::TOON
+        );
+        assert_eq!(
+            browse_ed_caps.effective_monster_ability_options(&browse_ed),
+            CardSearchFilter::TUNER_TOON_ABILITY_OPTIONS
+        );
+        assert_eq!(browse_ed.card_type_mask, CardType::TOON);
+        let (_, ed_toon_hits) = full_index.filter_cards("", &browse_ed, 10);
+        assert!(
+            !ed_toon_hits.is_empty() && ed_toon_hits.iter().any(|c| c.id == 71808988),
+            "ExtraDeck + Toon must return Blue-Eyes Toon Ultimate Dragon (71808988)"
+        );
+
+        let mut megalith = CardSearchFilter::default();
+        megalith.sanitize_for_category(Corp::MainDeckMonster);
+        megalith.set_frame(Some(CardType::EFFECT));
+        megalith.add_archetype("Megalith");
+        let meg_caps = PoolCapabilities::for_filter_context(
+            Some(full_index),
+            None,
+            &megalith,
+            PoolCapabilities::all(),
+        );
+        meg_caps.sanitize_filter(&mut megalith, Some(full_index), None);
+        assert!(
+            megalith.category == Corp::MainDeckMonster
+                && megalith.card_type_mask == CardType::EFFECT
+                && full_index.filter_cards("", &megalith, 1).0 > 0
+        );
+
+        for cat in [Corp::MainDeckMonster, Corp::ExtraDeck] {
+            let mut ex_f = CardSearchFilter::default();
+            ex_f.sanitize_for_category(cat);
+            ex_f.add_archetype("Exosister");
+            let ex_caps = PoolCapabilities::for_filter_context(
+                Some(full_index),
+                None,
+                &ex_f,
+                PoolCapabilities::all(),
+            );
+            assert!(
+                ex_caps.effective_monster_frame_options(&ex_f).is_empty(),
+                "Exosister /browse {cat:?} leaked tautological frame options"
+            );
+        }
+
+        let mut zero_arch_md = CardSearchFilter::default();
+        zero_arch_md.sanitize_for_category(Corp::MainDeckMonster);
+        zero_arch_md.add_archetype("Ars Magna");
+        let zero_md_caps = PoolCapabilities::for_filter_context(
+            Some(full_index),
+            None,
+            &zero_arch_md,
+            PoolCapabilities::all(),
+        );
+        assert!(!zero_md_caps
+            .frame_mask
+            .intersects(CardType::FUSION | CardType::SYNCHRO | CardType::XYZ | CardType::LINK));
+
+        for cat in [Corp::MainDeckMonster, Corp::ExtraDeck] {
+            let mut base_f = CardSearchFilter::default();
+            base_f.sanitize_for_category(cat);
+            if cat == Corp::ExtraDeck {
+                let ed_frames: Vec<CardType> = base_f
+                    .visible_monster_frame_options()
+                    .iter()
+                    .map(|&(f, _)| f)
+                    .collect();
+                assert!(
+                    !ed_frames.contains(&CardType::NORMAL)
+                        && !ed_frames.contains(&CardType::RITUAL)
+                );
+            }
+            let caps = PoolCapabilities::for_filter_context(
+                Some(full_index),
+                None,
+                &base_f,
+                PoolCapabilities::all(),
+            );
+            for &(attr, lbl) in Attribute::ALL_ATTRIBUTES {
+                if caps.attribute_mask.contains(attr) {
+                    let mut f = base_f.clone();
+                    f.set_attribute(Some(attr));
+                    assert!(full_index.filter_cards("", &f, 1).0 > 0, "{cat:?} {lbl}");
+                }
+            }
+            for &(race, lbl) in Race::ALL_RACES {
+                if caps.race_mask.contains(race) {
+                    let mut f = base_f.clone();
+                    f.set_race(Some(race));
+                    assert!(full_index.filter_cards("", &f, 1).0 > 0, "{cat:?} {lbl}");
+                }
+            }
+            for (frame, lbl) in caps.effective_monster_frame_options(&base_f) {
+                let mut f = base_f.clone();
+                f.set_frame(Some(frame));
+                assert!(full_index.filter_cards("", &f, 1).0 > 0, "{cat:?} {lbl}");
+            }
+            for (ab, lbl) in caps.effective_monster_ability_options(&base_f) {
+                let mut f = base_f.clone();
+                f.set_ability(Some(ab));
+                assert!(full_index.filter_cards("", &f, 1).0 > 0, "{cat:?} {lbl}");
             }
         }
     }

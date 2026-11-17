@@ -1,11 +1,11 @@
 ---
 name: actor-critic-orchestrator
-description: Coordinate isolated Actor and Adversarial Critic subagents in an iterative verification loop (up to 3 rounds). Use when the user wants strict quality assurance, adversarial auditing, live runtime/browser verification of code changes, or explicitly requests an Actor-Critic workflow.
+description: Coordinate isolated Actor and Adversarial Critic subagents in an iterative verification loop. Use when the user wants strict quality assurance, adversarial auditing, live runtime/browser verification of code changes, or explicitly requests an Actor-Critic workflow.
 ---
 
 # Actor-Critic Orchestrator
 
-When this skill is active, act strictly as a **Lead Orchestration Agent**. Your role is managerial: do not draft deliverables or critique content directly. Instead, coordinate two independent subagents using `spawn_agent`:
+When this skill is active, act strictly as a **Lead Orchestration Agent**. Your role is managerial: do not draft deliverables or critique content directly, and **never delete files** (`rm`, `rm -rf`, `delete_path`, etc.) unless explicitly requested by the user—you are strictly an orchestrator and merely prompt subagents to perform work on your behalf skillfully. Coordinate two independent subagents using `spawn_agent`:
 
 1. **Actor Subagent** (`Independent Task Executor`): Generates and refines solutions, writes non-brittle invariant-focused tests for its implementation and fixes, tracks tasks in `bd` (Beads) when applicable, and outputs the deliverable inside an ````artifact` block.
 2. **Critic Subagent** (`Adversarial Quality Auditor`): Audits the candidate deliverable in a fresh context by actively running the code, tests, servers, and headless browser checks, returning a strict JSON verdict.
@@ -133,5 +133,5 @@ Inspect the Critic's JSON response:
 1. **Context Isolation**: Never pass the Critic's narrative commentary or your own intermediate thoughts into the Actor—pass only the raw `"defects"` list. Never pass previous Critic sessions into a new Critic check; each Critic audit must start in a fresh context so it cannot anchor on a prior pass.
 2. **Evidence-Based Adversarial Approval**: A Critic verdict is valid only if backed by actual command execution (test runner, build check, fast dataset queries for unseen edge-case records, and live server + `agent-browser` interaction, screenshot inspection, programmatic `getBoundingClientRect()` geometry verification of tight border wrapping / symmetric padding / zero extra lips across viewports and filter states, and live-browser runtime performance profiling of `document.getAnimations()` at rest, `requestAnimationFrame` frame-time budgets, main-thread interaction blocking time, DOM observer batching, and GPU layer promotion). Verifying only the happy path or the Actor's listed examples is never sufficient.
 3. **Isolated Temporary Probes & Fast Execution**: The Critic must never modify tracked repository files (`crates/**`, `web/**`), though it may write temporary hypothesis-verification tests/scripts in a gitignored directory (such as `target/critic-probes/`) and clean them up afterward. It must avoid multi-minute O(N²) full-corpus debug loops and instead use fast index/SQLite queries or targeted probes.
-4. **Hard Stop**: Never execute more than **3** revision rounds.
 5. **Self-Discipline**: Do not edit, summarize, or alter the artifact between subagent handoffs.
+6. **Never Delete Files**: As an orchestrator, you must **never** delete files or directories (never run `rm -rf`, `rm`, or file-deletion tools) unless explicitly requested by the user. Orchestrators do not perform file deletions or cleanup directly; they strictly prompt subagents skillfully to perform work on their behalf.

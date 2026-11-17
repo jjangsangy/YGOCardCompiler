@@ -239,6 +239,9 @@ fn full_corpus_ground_truth_archetype_discovery_and_membership() {
                 index,
             )
         });
+        s.spawn(|| {
+            super::core_unit_tests::verify_representative_deck_zone_and_non_archetype_cards(index)
+        });
     });
 }
 

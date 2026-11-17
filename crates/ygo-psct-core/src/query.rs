@@ -45,6 +45,7 @@ pub enum CorpusCategoryFilter {
     #[default]
     All,
     Monster,
+    MainDeckMonster,
     Spell,
     Trap,
     ExtraDeck,
@@ -56,6 +57,7 @@ impl CorpusCategoryFilter {
         match self {
             CorpusCategoryFilter::All => "ALL",
             CorpusCategoryFilter::Monster => "MONSTER",
+            CorpusCategoryFilter::MainDeckMonster => "MAINDECK",
             CorpusCategoryFilter::Spell => "SPELL",
             CorpusCategoryFilter::Trap => "TRAP",
             CorpusCategoryFilter::ExtraDeck => "EXTRADEK",
@@ -67,6 +69,7 @@ impl CorpusCategoryFilter {
         match self {
             CorpusCategoryFilter::All => "All",
             CorpusCategoryFilter::Monster => "Monsters",
+            CorpusCategoryFilter::MainDeckMonster => "Main Deck",
             CorpusCategoryFilter::Spell => "Spells",
             CorpusCategoryFilter::Trap => "Traps",
             CorpusCategoryFilter::ExtraDeck => "Extra Deck",
@@ -79,6 +82,7 @@ impl CorpusCategoryFilter {
         match self {
             CorpusCategoryFilter::All => true,
             CorpusCategoryFilter::Monster => ct.is_monster(),
+            CorpusCategoryFilter::MainDeckMonster => ct.is_main_deck_monster(),
             CorpusCategoryFilter::Spell => ct.is_spell(),
             CorpusCategoryFilter::Trap => ct.is_trap(),
             CorpusCategoryFilter::ExtraDeck => ct.is_extra_deck(),
@@ -484,9 +488,17 @@ impl CardSearchFilter {
     pub const CATEGORY_OPTIONS: &[(CorpusCategoryFilter, &'static str)] = &[
         (CorpusCategoryFilter::All, "All"),
         (CorpusCategoryFilter::Monster, "Monsters"),
+        (CorpusCategoryFilter::MainDeckMonster, "Main Deck"),
+        (CorpusCategoryFilter::ExtraDeck, "Extra Deck"),
         (CorpusCategoryFilter::Spell, "Spells"),
         (CorpusCategoryFilter::Trap, "Traps"),
-        (CorpusCategoryFilter::ExtraDeck, "Extra Deck"),
+    ];
+
+    pub const MAIN_DECK_FRAME_OPTIONS: &[(CardType, &'static str)] = &[
+        (CardType::NORMAL, "Normal"),
+        (CardType::EFFECT, "Effect"),
+        (CardType::RITUAL, "Ritual"),
+        (CardType::PENDULUM, "Pendulum"),
     ];
 
     pub const MONSTER_FRAME_OPTIONS: &[(CardType, &'static str)] = &[
@@ -501,6 +513,7 @@ impl CardSearchFilter {
     ];
 
     pub const EXTRA_DECK_FRAME_OPTIONS: &[(CardType, &'static str)] = &[
+        (CardType::EFFECT, "Effect"),
         (CardType::FUSION, "Fusion"),
         (CardType::SYNCHRO, "Synchro"),
         (CardType::XYZ, "Xyz"),
@@ -520,6 +533,9 @@ impl CardSearchFilter {
 
     pub const TUNER_ONLY_ABILITY_OPTIONS: &[(CardType, &'static str)] =
         &[(CardType::TUNER, "Tuner")];
+
+    pub const TUNER_TOON_ABILITY_OPTIONS: &[(CardType, &'static str)] =
+        &[(CardType::TUNER, "Tuner"), (CardType::TOON, "Toon")];
 
     pub const RITUAL_ABILITY_OPTIONS: &[(CardType, &'static str)] = &[
         (CardType::TUNER, "Tuner"),
@@ -596,6 +612,7 @@ impl CardSearchFilter {
     #[inline]
     pub const fn visible_monster_frame_options(&self) -> &'static [(CardType, &'static str)] {
         match self.category {
+            CorpusCategoryFilter::MainDeckMonster => Self::MAIN_DECK_FRAME_OPTIONS,
             CorpusCategoryFilter::ExtraDeck => Self::EXTRA_DECK_FRAME_OPTIONS,
             _ => Self::MONSTER_FRAME_OPTIONS,
         }
@@ -605,7 +622,10 @@ impl CardSearchFilter {
     pub const fn allowed_abilities_for_frame(frame: CardType) -> CardType {
         match frame {
             CardType::LINK | CardType::XYZ => CardType::empty(),
-            CardType::NORMAL | CardType::SYNCHRO | CardType::FUSION => CardType::TUNER,
+            CardType::NORMAL | CardType::SYNCHRO => CardType::TUNER,
+            CardType::FUSION => {
+                CardType::from_bits_retain(CardType::TUNER.bits() | CardType::TOON.bits())
+            }
             CardType::RITUAL => CardType::from_bits_retain(
                 CardType::TUNER.bits() | CardType::FLIP.bits() | CardType::SPIRIT.bits(),
             ),
@@ -635,7 +655,7 @@ impl CardSearchFilter {
             mask
         };
         if self.category == CorpusCategoryFilter::ExtraDeck {
-            frame_allowed & CardType::TUNER
+            frame_allowed & (CardType::TUNER | CardType::TOON)
         } else {
             frame_allowed
         }
@@ -648,6 +668,8 @@ impl CardSearchFilter {
             &[]
         } else if mask == CardType::TUNER {
             Self::TUNER_ONLY_ABILITY_OPTIONS
+        } else if mask == (CardType::TUNER | CardType::TOON) {
+            Self::TUNER_TOON_ABILITY_OPTIONS
         } else if mask == (CardType::TUNER | CardType::FLIP | CardType::SPIRIT) {
             Self::RITUAL_ABILITY_OPTIONS
         } else if mask == (CardType::TUNER | CardType::FLIP | CardType::SPIRIT | CardType::SPSUMMON)
@@ -676,6 +698,7 @@ impl CardSearchFilter {
         matches!(
             self.category,
             CorpusCategoryFilter::Monster
+                | CorpusCategoryFilter::MainDeckMonster
                 | CorpusCategoryFilter::ExtraDeck
                 | CorpusCategoryFilter::Pendulum
         ) || self.has_monster_facets()
@@ -705,6 +728,7 @@ impl CardSearchFilter {
             self.category,
             CorpusCategoryFilter::All
                 | CorpusCategoryFilter::Monster
+                | CorpusCategoryFilter::MainDeckMonster
                 | CorpusCategoryFilter::ExtraDeck
                 | CorpusCategoryFilter::Pendulum
         ) {
@@ -729,6 +753,7 @@ impl CardSearchFilter {
             self.category,
             CorpusCategoryFilter::All
                 | CorpusCategoryFilter::Monster
+                | CorpusCategoryFilter::MainDeckMonster
                 | CorpusCategoryFilter::ExtraDeck
                 | CorpusCategoryFilter::Pendulum
         ) {
@@ -740,6 +765,9 @@ impl CardSearchFilter {
 
     #[inline]
     pub fn level_rank_link_bounds(&self) -> (u8, u8) {
+        if self.category == CorpusCategoryFilter::MainDeckMonster {
+            return (1, 12);
+        }
         let selected_frames = self.card_type_mask & Self::ALL_MONSTER_FRAMES;
         if selected_frames == CardType::LINK {
             (1, 6)
@@ -752,6 +780,9 @@ impl CardSearchFilter {
 
     #[inline]
     pub fn level_rank_link_label(&self) -> &'static str {
+        if self.category == CorpusCategoryFilter::MainDeckMonster {
+            return "Level:";
+        }
         let selected_frames = self.card_type_mask & Self::ALL_MONSTER_FRAMES;
         if selected_frames == CardType::LINK {
             "Link:"
@@ -1020,8 +1051,12 @@ impl CardSearchFilter {
         } else {
             self.card_type_mask.insert(flag);
             self.enter_monster_context();
-            if self.category == CorpusCategoryFilter::ExtraDeck
-                && flag.intersects(CardType::NORMAL | CardType::EFFECT | CardType::RITUAL)
+            if (self.category == CorpusCategoryFilter::ExtraDeck
+                && flag.intersects(CardType::NORMAL | CardType::RITUAL))
+                || (self.category == CorpusCategoryFilter::MainDeckMonster
+                    && flag.intersects(
+                        CardType::FUSION | CardType::SYNCHRO | CardType::XYZ | CardType::LINK,
+                    ))
             {
                 self.category = CorpusCategoryFilter::Monster;
             }
@@ -1036,8 +1071,12 @@ impl CardSearchFilter {
             if !valid_f.is_empty() {
                 self.card_type_mask.insert(valid_f);
                 self.enter_monster_context();
-                if self.category == CorpusCategoryFilter::ExtraDeck
-                    && valid_f.intersects(CardType::NORMAL | CardType::EFFECT | CardType::RITUAL)
+                if (self.category == CorpusCategoryFilter::ExtraDeck
+                    && valid_f.intersects(CardType::NORMAL | CardType::RITUAL))
+                    || (self.category == CorpusCategoryFilter::MainDeckMonster
+                        && valid_f.intersects(
+                            CardType::FUSION | CardType::SYNCHRO | CardType::XYZ | CardType::LINK,
+                        ))
                 {
                     self.category = CorpusCategoryFilter::Monster;
                 }
@@ -1173,6 +1212,15 @@ impl CardSearchFilter {
 
     /// Updates `self.category = cat` and clears any facet masks that are incompatible with `cat`.
     pub fn sanitize_for_category(&mut self, cat: CorpusCategoryFilter) {
+        const NON_MONSTER_MASK_FLAGS: CardType = CardType::from_bits_retain(
+            CardType::SPELL.bits()
+                | CardType::TRAP.bits()
+                | CardType::QUICKPLAY.bits()
+                | CardType::CONTINUOUS.bits()
+                | CardType::EQUIP.bits()
+                | CardType::FIELD.bits()
+                | CardType::COUNTER.bits(),
+        );
         self.category = cat;
         match cat {
             CorpusCategoryFilter::All => {
@@ -1191,17 +1239,30 @@ impl CardSearchFilter {
             }
             CorpusCategoryFilter::Monster => {
                 self.sub_categories.clear();
+                self.card_type_mask.remove(NON_MONSTER_MASK_FLAGS);
+                self.sanitize_intra_monster_facets();
+            }
+            CorpusCategoryFilter::MainDeckMonster => {
+                self.sub_categories.clear();
+                self.card_type_mask.remove(
+                    NON_MONSTER_MASK_FLAGS
+                        | CardType::FUSION
+                        | CardType::SYNCHRO
+                        | CardType::XYZ
+                        | CardType::LINK,
+                );
                 self.sanitize_intra_monster_facets();
             }
             CorpusCategoryFilter::ExtraDeck => {
                 self.sub_categories.clear();
                 self.card_type_mask
-                    .remove(CardType::NORMAL | CardType::EFFECT | CardType::RITUAL);
+                    .remove(NON_MONSTER_MASK_FLAGS | CardType::NORMAL | CardType::RITUAL);
                 self.sanitize_intra_monster_facets();
             }
             CorpusCategoryFilter::Pendulum => {
                 self.sub_categories.clear();
-                self.card_type_mask.remove(CardType::LINK);
+                self.card_type_mask
+                    .remove(NON_MONSTER_MASK_FLAGS | CardType::LINK);
                 self.sanitize_intra_monster_facets();
             }
         }
@@ -1558,6 +1619,9 @@ pub enum CardQuery {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum CardCategoryFilter {
     Monster,
+    MainDeckMonster,
+    ExtraDeckMonster,
+    MainDeckCard,
     NormalMonster,
     EffectMonster,
     RitualMonster,
@@ -1940,9 +2004,12 @@ impl CardQuery {
     }
 }
 
-fn matches_category(ct: CardType, cat: CardCategoryFilter) -> bool {
+pub fn matches_category(ct: CardType, cat: CardCategoryFilter) -> bool {
     match cat {
         CardCategoryFilter::Monster => ct.is_monster(),
+        CardCategoryFilter::MainDeckMonster => ct.is_main_deck_monster(),
+        CardCategoryFilter::ExtraDeckMonster => ct.is_monster() && ct.is_extra_deck(),
+        CardCategoryFilter::MainDeckCard => !ct.is_extra_deck(),
         CardCategoryFilter::NormalMonster => ct.is_monster() && ct.contains(CardType::NORMAL),
         CardCategoryFilter::EffectMonster => ct.is_monster() && ct.contains(CardType::EFFECT),
         CardCategoryFilter::RitualMonster => ct.is_monster() && ct.contains(CardType::RITUAL),
@@ -2239,6 +2306,513 @@ pub fn build_archetype_query(name: &str, setcode: Option<u16>, category_suffix: 
 // WINNOW PARSER COMBINATORS FOR `CardRequirementNP` & `MentionsPhrase`
 // =============================================================================
 
+/// Source/location deck-origin scope inferred from PSCT zone phrases or Master Rule cost legality.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum DeckZoneScope {
+    #[default]
+    Any,
+    MainDeckOnly,
+    ExtraDeckOnly,
+    FaceUpExtraDeckOnly,
+    FaceDownExtraDeckOnly,
+}
+
+impl DeckZoneScope {
+    #[inline]
+    pub const fn disambiguation_suffix(self) -> &'static str {
+        match self {
+            Self::Any => "",
+            Self::MainDeckOnly => " (Main Deck)",
+            Self::ExtraDeckOnly | Self::FaceDownExtraDeckOnly => " (Extra Deck)",
+            Self::FaceUpExtraDeckOnly => " (Face-up Extra Deck)",
+        }
+    }
+}
+
+const ZONE_DECK: u8 = 1 << 0;
+const ZONE_HAND: u8 = 1 << 1;
+const ZONE_EXTRA: u8 = 1 << 2;
+const ZONE_OTHER: u8 = 1 << 3;
+const ZONE_MAIN_DECK: u8 = 1 << 4;
+
+const SUMMON_SUBTYPE_FUSION: u8 = 1 << 0;
+const SUMMON_SUBTYPE_SYNCHRO: u8 = 1 << 1;
+const SUMMON_SUBTYPE_XYZ: u8 = 1 << 2;
+const SUMMON_SUBTYPE_LINK: u8 = 1 << 3;
+const SUMMON_SUBTYPE_RITUAL: u8 = 1 << 4;
+const SUMMON_SUBTYPE_ALL_ED: u8 =
+    SUMMON_SUBTYPE_FUSION | SUMMON_SUBTYPE_SYNCHRO | SUMMON_SUBTYPE_XYZ | SUMMON_SUBTYPE_LINK;
+
+#[inline]
+const fn summon_subtype_mask_to_scope(mask: u8) -> DeckZoneScope {
+    if mask == 0 {
+        DeckZoneScope::Any
+    } else if (mask & !SUMMON_SUBTYPE_ALL_ED) == 0 {
+        DeckZoneScope::FaceDownExtraDeckOnly
+    } else if mask == SUMMON_SUBTYPE_RITUAL {
+        DeckZoneScope::MainDeckOnly
+    } else {
+        DeckZoneScope::Any
+    }
+}
+
+fn summon_subtype_mask_to_categories(mask: u8) -> Vec<CardCategoryFilter> {
+    let mut out = Vec::new();
+    if (mask & SUMMON_SUBTYPE_FUSION) != 0 {
+        out.push(CardCategoryFilter::FusionMonster);
+    }
+    if (mask & SUMMON_SUBTYPE_SYNCHRO) != 0 {
+        out.push(CardCategoryFilter::SynchroMonster);
+    }
+    if (mask & SUMMON_SUBTYPE_XYZ) != 0 {
+        out.push(CardCategoryFilter::XyzMonster);
+    }
+    if (mask & SUMMON_SUBTYPE_LINK) != 0 {
+        out.push(CardCategoryFilter::LinkMonster);
+    }
+    if (mask & SUMMON_SUBTYPE_RITUAL) != 0 {
+        out.push(CardCategoryFilter::RitualMonster);
+    }
+    out
+}
+
+fn apply_summon_subtype_mask_to_query(query: CardQuery, mask: u8) -> CardQuery {
+    if mask == 0 {
+        return query;
+    }
+    let sum_cats = summon_subtype_mask_to_categories(mask);
+    if sum_cats.is_empty() {
+        return query;
+    }
+    let sum_filter = match sum_cats.as_slice() {
+        [single] => CardQuery::Category(*single),
+        many => CardQuery::Or(many.iter().copied().map(CardQuery::Category).collect()),
+    };
+    let is_generic_monster_or_ed_md = |cat: CardCategoryFilter| {
+        matches!(
+            cat,
+            CardCategoryFilter::Monster
+                | CardCategoryFilter::MainDeckMonster
+                | CardCategoryFilter::ExtraDeckMonster
+                | CardCategoryFilter::MainDeckCard
+        )
+    };
+    match query {
+        CardQuery::Category(cat) if is_generic_monster_or_ed_md(cat) => sum_filter,
+        CardQuery::Category(cat) => {
+            if sum_cats.as_slice() == [cat] {
+                CardQuery::Category(cat)
+            } else {
+                CardQuery::And(vec![CardQuery::Category(cat), sum_filter])
+            }
+        }
+        CardQuery::And(mut items) => {
+            let mut replaced = false;
+            for it in &mut items {
+                if let CardQuery::Category(cat) = *it {
+                    if is_generic_monster_or_ed_md(cat) {
+                        *it = sum_filter.clone();
+                        replaced = true;
+                        break;
+                    }
+                    if sum_cats.as_slice() == [cat] {
+                        replaced = true;
+                        break;
+                    }
+                }
+            }
+            if !replaced && !items.contains(&sum_filter) {
+                items.push(sum_filter);
+            }
+            CardQuery::And(items)
+        }
+        CardQuery::Except(base, ex) => CardQuery::Except(
+            Box::new(apply_summon_subtype_mask_to_query(*base, mask)),
+            ex,
+        ),
+        other => CardQuery::And(vec![other, sum_filter]),
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct ZoneScanBits {
+    pub(crate) source_bits: u8,
+    pub(crate) dest_bits: u8,
+    pub(crate) face_up_extra: bool,
+    pub(crate) face_down_extra: bool,
+    pub(crate) only_pendulum_zone: bool,
+    pub(crate) normal_or_tribute_summoned: bool,
+    pub(crate) summon_subtype_mask: u8,
+    pub(crate) post_origin: Option<DeckOriginMod>,
+}
+
+impl ZoneScanBits {
+    #[inline]
+    pub(crate) const fn merge(self, other: Self) -> Self {
+        let only_pendulum_zone = match (self.source_bits != 0, other.source_bits != 0) {
+            (false, false) => false,
+            (true, false) => self.only_pendulum_zone,
+            (false, true) => other.only_pendulum_zone,
+            (true, true) => self.only_pendulum_zone && other.only_pendulum_zone,
+        };
+        let post_origin = match self.post_origin {
+            Some(origin) => Some(origin),
+            None => other.post_origin,
+        };
+        Self {
+            source_bits: self.source_bits | other.source_bits,
+            dest_bits: self.dest_bits | other.dest_bits,
+            face_up_extra: self.face_up_extra || other.face_up_extra,
+            face_down_extra: self.face_down_extra || other.face_down_extra,
+            only_pendulum_zone,
+            normal_or_tribute_summoned: self.normal_or_tribute_summoned
+                || other.normal_or_tribute_summoned,
+            summon_subtype_mask: self.summon_subtype_mask | other.summon_subtype_mask,
+            post_origin,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn add_other_source(&mut self) {
+        self.source_bits |= ZONE_OTHER;
+        self.only_pendulum_zone = false;
+    }
+
+    #[inline]
+    pub(crate) fn add_duel_zone_source(
+        &mut self,
+        z: DuelZone,
+        slice: &str,
+        face_up: bool,
+        face_down: bool,
+    ) {
+        let is_pzone =
+            z == DuelZone::SpellTrapZone && starts_with_ignore_ascii_case(slice, "pendulum");
+        self.only_pendulum_zone = if self.source_bits == 0 {
+            is_pzone
+        } else {
+            self.only_pendulum_zone && is_pzone
+        };
+        self.source_bits |= duel_zone_bit(z);
+        if z == DuelZone::ExtraDeck {
+            if face_up {
+                self.face_up_extra = true;
+            }
+            if face_down {
+                self.face_down_extra = true;
+            }
+        }
+    }
+
+    #[inline]
+    pub(crate) const fn to_scope(self, is_cost_to_hand: bool) -> DeckZoneScope {
+        if self.summon_subtype_mask != 0 {
+            let s_scope = summon_subtype_mask_to_scope(self.summon_subtype_mask);
+            if !matches!(s_scope, DeckZoneScope::Any) {
+                return s_scope;
+            }
+        }
+        if let Some(origin) = self.post_origin {
+            return origin.to_zone_scope();
+        }
+        if self.source_bits == ZONE_EXTRA {
+            if self.face_up_extra && !self.face_down_extra {
+                DeckZoneScope::FaceUpExtraDeckOnly
+            } else if self.face_down_extra && !self.face_up_extra {
+                DeckZoneScope::FaceDownExtraDeckOnly
+            } else {
+                DeckZoneScope::ExtraDeckOnly
+            }
+        } else if self.normal_or_tribute_summoned
+            || is_cost_to_hand
+            || (self.source_bits != 0 && (self.source_bits & !(ZONE_DECK | ZONE_HAND)) == 0)
+        {
+            DeckZoneScope::MainDeckOnly
+        } else {
+            DeckZoneScope::Any
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) enum DeckOriginMod {
+    Main,
+    Extra,
+    ExtraSummoned,
+    NonExtra,
+}
+
+impl DeckOriginMod {
+    #[inline]
+    pub const fn label_prefix(self) -> &'static str {
+        match self {
+            Self::Main => "Main Deck",
+            Self::Extra | Self::ExtraSummoned => "Extra Deck",
+            Self::NonExtra => "non-Extra Deck",
+        }
+    }
+
+    #[inline]
+    pub const fn to_zone_scope(self) -> DeckZoneScope {
+        match self {
+            Self::Main | Self::NonExtra => DeckZoneScope::MainDeckOnly,
+            Self::Extra => DeckZoneScope::FaceDownExtraDeckOnly,
+            Self::ExtraSummoned => DeckZoneScope::ExtraDeckOnly,
+        }
+    }
+}
+
+#[inline]
+pub(crate) fn classify_deck_origin_token(t: &SpannedToken<'_>) -> Option<DeckOriginMod> {
+    match t.tok {
+        Token::NonExtraDeck => Some(DeckOriginMod::NonExtra),
+        Token::Zone(DuelZone::ExtraDeck) => Some(DeckOriginMod::Extra),
+        Token::Zone(DuelZone::Deck) if starts_with_ignore_ascii_case(t.slice, "main") => {
+            Some(DeckOriginMod::Main)
+        }
+        _ => None,
+    }
+}
+
+#[inline]
+const fn category_implies_main_deck(cat: CardCategoryFilter) -> bool {
+    matches!(
+        cat,
+        CardCategoryFilter::MainDeckMonster
+            | CardCategoryFilter::MainDeckCard
+            | CardCategoryFilter::NormalMonster
+            | CardCategoryFilter::RitualMonster
+            | CardCategoryFilter::GeminiMonster
+            | CardCategoryFilter::SpiritMonster
+            | CardCategoryFilter::UnionMonster
+            | CardCategoryFilter::FlipMonster
+            | CardCategoryFilter::Spell
+            | CardCategoryFilter::Trap
+            | CardCategoryFilter::SpellOrTrap
+            | CardCategoryFilter::NormalSpell
+            | CardCategoryFilter::QuickPlaySpell
+            | CardCategoryFilter::ContinuousSpell
+            | CardCategoryFilter::EquipSpell
+            | CardCategoryFilter::FieldSpell
+            | CardCategoryFilter::RitualSpell
+            | CardCategoryFilter::NormalTrap
+            | CardCategoryFilter::ContinuousTrap
+            | CardCategoryFilter::CounterTrap
+    )
+}
+
+#[inline]
+const fn category_implies_extra_deck(cat: CardCategoryFilter) -> bool {
+    matches!(
+        cat,
+        CardCategoryFilter::ExtraDeckMonster
+            | CardCategoryFilter::FusionMonster
+            | CardCategoryFilter::SynchroMonster
+            | CardCategoryFilter::XyzMonster
+            | CardCategoryFilter::LinkMonster
+    )
+}
+
+#[inline]
+const fn category_capable_of_extra_deck(cat: CardCategoryFilter) -> bool {
+    category_implies_extra_deck(cat) || matches!(cat, CardCategoryFilter::PendulumMonster)
+}
+
+/// Returns true if `q` is an excluded `CardQuery::Archetype` (or a disjunction of archetypes).
+pub fn query_is_archetype_exclusion(q: &CardQuery) -> bool {
+    match q {
+        CardQuery::Archetype { .. } => true,
+        CardQuery::Or(items) => !items.is_empty() && items.iter().all(query_is_archetype_exclusion),
+        _ => false,
+    }
+}
+
+/// Returns true if `q` carries at least one specific positive card-pool anchor (archetype, mentions,
+/// named card, level/rank/link, attribute, race, stat, or specific monster/spell/trap subtype).
+/// Excluded `CardQuery::Archetype` complements (`non-"Archetype"`) require `query_has_specific_anchor(base)`.
+pub fn query_has_specific_anchor(q: &CardQuery) -> bool {
+    match q {
+        CardQuery::Archetype { .. }
+        | CardQuery::MentionsCard(_)
+        | CardQuery::NamedCard(_)
+        | CardQuery::TextContains(_)
+        | CardQuery::LevelRankLink { .. }
+        | CardQuery::Attribute(_)
+        | CardQuery::Race(_)
+        | CardQuery::Stat { .. } => true,
+        CardQuery::Category(cat) => matches!(
+            cat,
+            CardCategoryFilter::RitualMonster
+                | CardCategoryFilter::PendulumMonster
+                | CardCategoryFilter::NormalMonster
+                | CardCategoryFilter::FusionMonster
+                | CardCategoryFilter::SynchroMonster
+                | CardCategoryFilter::XyzMonster
+                | CardCategoryFilter::LinkMonster
+                | CardCategoryFilter::Tuner
+                | CardCategoryFilter::GeminiMonster
+                | CardCategoryFilter::SpiritMonster
+                | CardCategoryFilter::UnionMonster
+                | CardCategoryFilter::FlipMonster
+                | CardCategoryFilter::ToonMonster
+                | CardCategoryFilter::NormalSpell
+                | CardCategoryFilter::QuickPlaySpell
+                | CardCategoryFilter::ContinuousSpell
+                | CardCategoryFilter::EquipSpell
+                | CardCategoryFilter::FieldSpell
+                | CardCategoryFilter::RitualSpell
+                | CardCategoryFilter::NormalTrap
+                | CardCategoryFilter::ContinuousTrap
+                | CardCategoryFilter::CounterTrap
+        ),
+        CardQuery::And(children) | CardQuery::Or(children) => {
+            children.iter().any(query_has_specific_anchor)
+        }
+        CardQuery::Except(base, excluded) => {
+            query_has_specific_anchor(base)
+                || (!query_is_archetype_exclusion(excluded)
+                    && !matches!(
+                        excluded.as_ref(),
+                        CardQuery::Category(CardCategoryFilter::Tuner)
+                    )
+                    && (query_has_specific_anchor(excluded)
+                        || matches!(
+                            excluded.as_ref(),
+                            CardQuery::Category(CardCategoryFilter::EffectMonster)
+                        )))
+        }
+    }
+}
+
+/// Returns true if `q`'s deck-origin or frame category contradicts `scope` (and optional `is_cost_to_hand`).
+pub fn query_deck_origin_contradicts_scope(
+    q: &CardQuery,
+    scope: DeckZoneScope,
+    is_cost_to_hand: bool,
+) -> bool {
+    if scope == DeckZoneScope::Any {
+        return false;
+    }
+    fn query_has_pendulum(q: &CardQuery) -> bool {
+        match q {
+            CardQuery::Category(CardCategoryFilter::PendulumMonster) => true,
+            CardQuery::And(items) => items.iter().any(query_has_pendulum),
+            CardQuery::Except(base, _) => query_has_pendulum(base),
+            _ => false,
+        }
+    }
+    fn inner(q: &CardQuery, scope: DeckZoneScope, is_cost_to_hand: bool, has_pend: bool) -> bool {
+        match q {
+            CardQuery::Category(cat) => match scope {
+                DeckZoneScope::Any => false,
+                DeckZoneScope::MainDeckOnly => category_implies_extra_deck(*cat),
+                DeckZoneScope::ExtraDeckOnly => {
+                    if matches_category(CardType::SPELL, *cat)
+                        || matches_category(CardType::TRAP, *cat)
+                        || *cat == CardCategoryFilter::MainDeckCard
+                    {
+                        true
+                    } else if has_pend {
+                        false
+                    } else {
+                        category_implies_main_deck(*cat)
+                    }
+                }
+                DeckZoneScope::FaceDownExtraDeckOnly => category_implies_main_deck(*cat),
+                DeckZoneScope::FaceUpExtraDeckOnly => {
+                    if matches_category(CardType::SPELL, *cat)
+                        || matches_category(CardType::TRAP, *cat)
+                        || matches!(
+                            cat,
+                            CardCategoryFilter::MainDeckCard | CardCategoryFilter::LinkMonster
+                        )
+                    {
+                        true
+                    } else if is_cost_to_hand {
+                        category_implies_extra_deck(*cat)
+                    } else {
+                        *cat == CardCategoryFilter::MainDeckMonster && !has_pend
+                    }
+                }
+            },
+            CardQuery::And(items) => {
+                let pend = has_pend || query_has_pendulum(q);
+                items
+                    .iter()
+                    .any(|it| inner(it, scope, is_cost_to_hand, pend))
+            }
+            CardQuery::Or(branches) => {
+                !branches.is_empty()
+                    && branches
+                        .iter()
+                        .all(|b| inner(b, scope, is_cost_to_hand, has_pend))
+            }
+            CardQuery::Except(base, _) => inner(base, scope, is_cost_to_hand, has_pend),
+            _ => false,
+        }
+    }
+    let has_pend = query_has_pendulum(q);
+    inner(q, scope, is_cost_to_hand, has_pend)
+}
+
+fn prune_contradictory_scope_branches(
+    q: CardQuery,
+    scope: DeckZoneScope,
+    is_cost_to_hand: bool,
+) -> Option<CardQuery> {
+    if scope == DeckZoneScope::Any {
+        return Some(q);
+    }
+    if query_deck_origin_contradicts_scope(&q, scope, is_cost_to_hand) {
+        return None;
+    }
+    match q {
+        CardQuery::Or(branches) => {
+            let mut kept: Vec<CardQuery> = branches
+                .into_iter()
+                .filter_map(|b| prune_contradictory_scope_branches(b, scope, is_cost_to_hand))
+                .collect();
+            match kept.len() {
+                0 => None,
+                1 => kept.pop(),
+                _ => Some(CardQuery::Or(kept)),
+            }
+        }
+        CardQuery::And(items) => {
+            let mut out = Vec::with_capacity(items.len());
+            for item in items {
+                match item {
+                    CardQuery::Or(_) => {
+                        out.push(prune_contradictory_scope_branches(
+                            item,
+                            scope,
+                            is_cost_to_hand,
+                        )?);
+                    }
+                    other => out.push(other),
+                }
+            }
+            Some(CardQuery::And(out))
+        }
+        CardQuery::Except(base, ex) => {
+            prune_contradictory_scope_branches(*base, scope, is_cost_to_hand)
+                .map(|new_base| CardQuery::Except(Box::new(new_base), ex))
+        }
+        other => Some(other),
+    }
+}
+
+#[inline]
+fn starts_with_ignore_ascii_case(s: &str, prefix: &str) -> bool {
+    s.len() >= prefix.len() && s.as_bytes()[..prefix.len()].eq_ignore_ascii_case(prefix.as_bytes())
+}
+
+#[inline]
+fn ends_with_ignore_ascii_case(s: &str, suffix: &str) -> bool {
+    s.len() >= suffix.len()
+        && s.as_bytes()[s.len() - suffix.len()..].eq_ignore_ascii_case(suffix.as_bytes())
+}
+
 #[derive(Debug, Clone)]
 pub(crate) enum NPItem<'a> {
     Level(Vec<(LevelKind, CmpOp, u8)>),
@@ -2248,9 +2822,11 @@ pub(crate) enum NPItem<'a> {
     NonRace(Race),
     SubType(SubTypeToken),
     NonSubType(SubTypeToken),
+    DeckOrigin(DeckOriginMod),
     Tuner,
     NonTuner,
     Quoted(&'a str, Span),
+    NonQuoted(&'a str, Span),
     Connector,
 }
 
@@ -2262,6 +2838,13 @@ pub(crate) struct ParsedRequirementNP<'a> {
     pub post_stats: Vec<(StatKind, CmpOp, u32)>,
     pub post_stats_is_or: bool,
     pub except_names: Vec<&'a str>,
+    pub zone_scope: DeckZoneScope,
+    pub post_origin: Option<DeckOriginMod>,
+    pub summon_subtype_mask: u8,
+    pub is_cost_to_hand: bool,
+    pub has_explicit_zone: bool,
+    pub only_pendulum_zone: bool,
+    pub mid_zone_bits: ZoneScanBits,
 }
 
 pub(crate) fn parse_level_mod<'a>(
@@ -2494,16 +3077,50 @@ fn is_modifier_token(tok: Token) -> bool {
             | Token::NonRace(_)
             | Token::SubType(_)
             | Token::NonSubType(_)
+            | Token::NonExtraDeck
             | Token::Quoted
     )
 }
 
+pub(crate) fn is_non_quoted_at_allow_paren(
+    tokens: &[SpannedToken<'_>],
+    idx: usize,
+    allow_in_paren: bool,
+) -> bool {
+    let (Some(t0), Some(t1)) = (tokens.get(idx), tokens.get(idx + 1)) else {
+        return false;
+    };
+    if t0.in_paren != t1.in_paren
+        || (!allow_in_paren && t0.in_paren)
+        || t0.tok != Token::Word
+        || !t0.slice.eq_ignore_ascii_case("non-")
+        || t1.tok != Token::Quoted
+    {
+        return false;
+    }
+    let inner = t1.unquoted_inner().trim();
+    let lower = inner.to_ascii_lowercase();
+    !inner.is_empty() && !is_token_entity_name(&lower) && !is_counter_entity_name(&lower)
+}
+
+#[inline]
+pub(crate) fn is_non_quoted_at(tokens: &[SpannedToken<'_>], idx: usize) -> bool {
+    is_non_quoted_at_allow_paren(tokens, idx, false)
+}
+
 fn is_non_structural_adj(t: &SpannedToken<'_>) -> bool {
     !t.in_paren
-        && t.tok == Token::Word
-        && (t.slice.eq_ignore_ascii_case("face-up")
-            || t.slice.eq_ignore_ascii_case("face-down")
-            || t.slice.eq_ignore_ascii_case("other"))
+        && ((t.tok == Token::Word
+            && (t.slice.eq_ignore_ascii_case("face-up")
+                || t.slice.eq_ignore_ascii_case("face-down")
+                || t.slice.eq_ignore_ascii_case("other")
+                || t.slice.eq_ignore_ascii_case("excavated")
+                || t.slice.eq_ignore_ascii_case("drawn")
+                || t.slice.eq_ignore_ascii_case("revealed")))
+            || (t.tok == Token::ActionVerb(ActionVerbToken::Discard)
+                && t.slice.eq_ignore_ascii_case("discarded"))
+            || (t.tok == Token::Zone(DuelZone::Banished)
+                && t.slice.eq_ignore_ascii_case("banished")))
 }
 
 fn consume_non_structural_adjectives<'a>(input: &mut &[SpannedToken<'a>]) {
@@ -2561,6 +3178,8 @@ fn consume_non_structural_adjectives<'a>(input: &mut &[SpannedToken<'a>]) {
             if input.get(step).is_some_and(|next| {
                 !next.in_paren
                     && (is_modifier_token(next.tok)
+                        || is_non_quoted_at(input, step)
+                        || classify_deck_origin_token(next).is_some()
                         || matches!(next.tok, Token::HeadCategory(_))
                         || is_non_structural_adj(next))
             }) {
@@ -2592,6 +3211,8 @@ fn consume_non_structural_adjectives<'a>(input: &mut &[SpannedToken<'a>]) {
             if input.get(step).is_some_and(|next| {
                 !next.in_paren
                     && (is_modifier_token(next.tok)
+                        || is_non_quoted_at(input, step)
+                        || classify_deck_origin_token(next).is_some()
                         || matches!(next.tok, Token::HeadCategory(_))
                         || is_non_structural_adj(next))
             }) {
@@ -2604,7 +3225,7 @@ fn consume_non_structural_adjectives<'a>(input: &mut &[SpannedToken<'a>]) {
 }
 
 fn parse_connector_before_modifier<'a>(input: &mut &[SpannedToken<'a>]) -> ModalResult<NPItem<'a>> {
-    // Only consume a connector (`,`, `/`, `or`, `and`, `and/or`, `through`, or count `1`)
+    // Only consume a connector (`,`, `/`, `or`, `and`, `and/or`, or `through`)
     // if another modifier token follows before the head noun
     let _ = any
         .verify(|t: &SpannedToken<'a>| {
@@ -2617,7 +3238,6 @@ fn parse_connector_before_modifier<'a>(input: &mut &[SpannedToken<'a>]) -> Modal
                         | Token::And
                         | Token::AndOr
                         | Token::Through
-                        | Token::Number(1)
                 )
         })
         .parse_next(input)?;
@@ -2638,6 +3258,8 @@ fn parse_connector_before_modifier<'a>(input: &mut &[SpannedToken<'a>]) -> Modal
         Some(next)
             if !next.in_paren
                 && (is_modifier_token(next.tok)
+                    || is_non_quoted_at(input, 0)
+                    || classify_deck_origin_token(next).is_some()
                     || matches!(
                         next.tok,
                         Token::HeadCategory(HeadCategory::Tuner | HeadCategory::NonTuner)
@@ -2653,7 +3275,7 @@ fn parse_tuner_pre_item<'a>(input: &mut &[SpannedToken<'a>]) -> ModalResult<NPIt
     let Some(first) = input.first() else {
         return Err(ErrMode::Backtrack(ContextError::new()));
     };
-    if first.in_paren || first.slice.to_ascii_lowercase().contains("monster") {
+    if first.in_paren || contains_ignore_ascii_case(first.slice, "monster") {
         return Err(ErrMode::Backtrack(ContextError::new()));
     }
     let item = match first.tok {
@@ -2664,7 +3286,10 @@ fn parse_tuner_pre_item<'a>(input: &mut &[SpannedToken<'a>]) -> ModalResult<NPIt
     match input.get(1) {
         Some(next)
             if !next.in_paren
-                && (is_modifier_token(next.tok) || matches!(next.tok, Token::HeadCategory(_))) =>
+                && (is_modifier_token(next.tok)
+                    || is_non_quoted_at(input, 1)
+                    || classify_deck_origin_token(next).is_some()
+                    || matches!(next.tok, Token::HeadCategory(_))) =>
         {
             let _ = any.parse_next(input)?;
             Ok(item)
@@ -2673,36 +3298,57 @@ fn parse_tuner_pre_item<'a>(input: &mut &[SpannedToken<'a>]) -> ModalResult<NPIt
     }
 }
 
+fn parse_non_quoted_pre_item<'a>(input: &mut &[SpannedToken<'a>]) -> ModalResult<NPItem<'a>> {
+    if !is_non_quoted_at(input, 0) {
+        return Err(ErrMode::Backtrack(ContextError::new()));
+    }
+    let quote_tok = input[1];
+    *input = &input[2..];
+    Ok(NPItem::NonQuoted(
+        quote_tok.unquoted_inner().trim(),
+        quote_tok.span,
+    ))
+}
+
 pub(crate) fn parse_np_pre_item<'a>(input: &mut &[SpannedToken<'a>]) -> ModalResult<NPItem<'a>> {
     let item = alt((
         parse_level_mod.map(NPItem::Level),
         parse_tuner_pre_item,
-        any.verify_map(|t: SpannedToken<'a>| match (!t.in_paren, t.tok) {
-            (true, Token::Attribute(a)) => Some(NPItem::Attr(a)),
-            (true, Token::NonAttribute(a)) => Some(NPItem::NonAttr(a)),
-            (true, Token::Race(r)) => Some(NPItem::Race(r)),
-            (true, Token::NonRace(r)) => Some(NPItem::NonRace(r)),
-            (true, Token::SubType(st)) => {
-                if st == SubTypeToken::Field && t.slice == "field" {
-                    None
-                } else {
-                    Some(NPItem::SubType(st))
-                }
+        parse_non_quoted_pre_item,
+        any.verify_map(|t: SpannedToken<'a>| {
+            if t.in_paren {
+                return None;
             }
-            (true, Token::NonSubType(st)) => Some(NPItem::NonSubType(st)),
-            (true, Token::Quoted) => {
-                let inner = t.unquoted_inner().trim();
-                let lower = inner.to_ascii_lowercase();
-                if inner.is_empty()
-                    || is_token_entity_name(&lower)
-                    || is_counter_entity_name(&lower)
-                {
-                    None
-                } else {
-                    Some(NPItem::Quoted(inner, t.span))
-                }
+            if let Some(origin) = classify_deck_origin_token(&t) {
+                return Some(NPItem::DeckOrigin(origin));
             }
-            _ => None,
+            match t.tok {
+                Token::Attribute(a) => Some(NPItem::Attr(a)),
+                Token::NonAttribute(a) => Some(NPItem::NonAttr(a)),
+                Token::Race(r) => Some(NPItem::Race(r)),
+                Token::NonRace(r) => Some(NPItem::NonRace(r)),
+                Token::SubType(st) => {
+                    if st == SubTypeToken::Field && t.slice == "field" {
+                        None
+                    } else {
+                        Some(NPItem::SubType(st))
+                    }
+                }
+                Token::NonSubType(st) => Some(NPItem::NonSubType(st)),
+                Token::Quoted => {
+                    let inner = t.unquoted_inner().trim();
+                    let lower = inner.to_ascii_lowercase();
+                    if inner.is_empty()
+                        || is_token_entity_name(&lower)
+                        || is_counter_entity_name(&lower)
+                    {
+                        None
+                    } else {
+                        Some(NPItem::Quoted(inner, t.span))
+                    }
+                }
+                _ => None,
+            }
         }),
         parse_connector_before_modifier,
     ))
@@ -2819,6 +3465,7 @@ pub(crate) fn parse_card_requirement_np<'a>(
     let (head_cat, _head_is_plural, head_span) = parse_head_category_token.parse_next(input)?;
 
     let mut end_offset = head_span.end;
+    let mut mid_zone_bits = ZoneScanBits::default();
     if let Some(first_tok) = input.first() {
         if !first_tok.in_paren && first_tok.tok == Token::Quoted {
             let inner = first_tok.unquoted_inner().trim();
@@ -2895,6 +3542,10 @@ pub(crate) fn parse_card_requirement_np<'a>(
                     )
                 });
             if has_race_or_attr && all_valid {
+                if lparen_idx > 0 {
+                    mid_zone_bits =
+                        mid_zone_bits.merge(scan_post_np_zones(&input[..lparen_idx], 0, 0));
+                }
                 for t in inner {
                     match t.tok {
                         Token::Race(r) => items.push(NPItem::Race(r)),
@@ -2984,6 +3635,10 @@ pub(crate) fn parse_card_requirement_np<'a>(
                         )
                     });
                     if !followed_by_noun && !extracted.is_empty() {
+                        if idx > 0 {
+                            mid_zone_bits =
+                                mid_zone_bits.merge(scan_post_np_zones(&lookahead[..idx], 0, 0));
+                        }
                         items.extend(extracted);
                         end_offset = lookahead[last_idx].span.end;
                         *input = &lookahead[last_idx + 1..];
@@ -3043,9 +3698,16 @@ pub(crate) fn parse_card_requirement_np<'a>(
     }
 
     // Check if an `except "X"` clause follows (either directly or after a short zone phrase like `from your hand or Deck in your Pendulum Zone, except "X"`)
+    let before_except = *input;
     let mut except_names = opt(parse_except_clause)
         .parse_next(input)?
         .unwrap_or_default();
+    if !except_names.is_empty() {
+        let consumed_except = before_except.len() - input.len();
+        if consumed_except > 0 {
+            end_offset = before_except[consumed_except - 1].span.end;
+        }
+    }
     if except_names.is_empty() {
         let lookahead = *input;
         for idx in 0..lookahead.len().min(14) {
@@ -3086,12 +3748,35 @@ pub(crate) fn parse_card_requirement_np<'a>(
         post_stats,
         post_stats_is_or,
         except_names,
+        zone_scope: DeckZoneScope::Any,
+        post_origin: None,
+        summon_subtype_mask: 0,
+        is_cost_to_hand: false,
+        has_explicit_zone: false,
+        only_pendulum_zone: false,
+        mid_zone_bits,
     })
 }
 
 impl<'a> ParsedRequirementNP<'a> {
+    #[inline]
+    pub fn has_explicit_deck_origin(&self) -> bool {
+        self.items
+            .iter()
+            .any(|item| matches!(item, NPItem::DeckOrigin(_)))
+    }
+
+    #[inline]
+    pub fn has_any_explicit_deck_origin(&self) -> bool {
+        self.has_explicit_deck_origin()
+            || matches!(
+                self.post_origin,
+                Some(DeckOriginMod::Main | DeckOriginMod::Extra | DeckOriginMod::NonExtra)
+            )
+    }
+
     /// Returns true if this NP has at least one constraining filter (Level/Rank/Link, Attribute, Race, Stat,
-    /// compound `Tuner`/`non-Tuner` + `SubType`, specific Monster/Spell/Trap SubType, or Quoted Archetype).
+    /// compound `Tuner`/`non-Tuner` + `SubType`, specific Monster/Spell/Trap SubType, explicit DeckOrigin, or Quoted Archetype).
     pub fn has_constraining_filter(&self) -> bool {
         let has_tuner = self.head_cat == HeadCategory::Tuner
             || self.items.iter().any(|item| matches!(item, NPItem::Tuner));
@@ -3141,6 +3826,7 @@ impl<'a> ParsedRequirementNP<'a> {
             .any(|item| matches!(item, NPItem::SubType(_) | NPItem::NonSubType(_)));
 
         !self.post_stats.is_empty()
+            || self.post_origin.is_some()
             || has_tuner
             || (has_tuner_or_nontuner && has_subtype)
             || has_specific_monster_subtype
@@ -3153,6 +3839,7 @@ impl<'a> ParsedRequirementNP<'a> {
                         | NPItem::NonAttr(_)
                         | NPItem::Race(_)
                         | NPItem::NonRace(_)
+                        | NPItem::DeckOrigin(_)
                         | NPItem::Quoted(..)
                 )
             })
@@ -3161,7 +3848,10 @@ impl<'a> ParsedRequirementNP<'a> {
     /// Returns true when an unquoted NP has a specific compound or level/stat/subtype constraint
     /// (excluding bare single-Race or single-Attribute generic monster filters like `1 Wyrm monster`).
     pub fn has_specific_disjunct_constraint(&self) -> bool {
-        if !self.post_stats.is_empty() || self.head_cat == HeadCategory::Tuner {
+        if !self.post_stats.is_empty()
+            || self.post_origin.is_some()
+            || self.head_cat == HeadCategory::Tuner
+        {
             return true;
         }
         if self.items.iter().any(|item| {
@@ -3169,6 +3859,7 @@ impl<'a> ParsedRequirementNP<'a> {
                 item,
                 NPItem::Level(..)
                     | NPItem::Tuner
+                    | NPItem::DeckOrigin(_)
                     | NPItem::SubType(
                         SubTypeToken::Fusion
                             | SubTypeToken::Synchro
@@ -3225,10 +3916,20 @@ impl<'a> ParsedRequirementNP<'a> {
         (has_subtype && attr_or_race_count >= 1) || attr_or_race_count >= 2
     }
 
-    /// Builds the `CardCategoryFilter` list for this NP's subtypes and head category.
+    /// Builds the `CardCategoryFilter` list for this NP's subtypes and head category (prior to zone-scope refinement).
     pub fn resolve_categories(&self) -> Vec<CardCategoryFilter> {
+        self.resolve_categories_from_iter(self.items.iter())
+    }
+
+    fn resolve_categories_from_iter<'b>(
+        &self,
+        items_iter: impl Iterator<Item = &'b NPItem<'a>>,
+    ) -> Vec<CardCategoryFilter>
+    where
+        'a: 'b,
+    {
         let mut sub_cats = Vec::new();
-        for item in &self.items {
+        for item in items_iter {
             if let NPItem::SubType(st) = *item {
                 if self.head_cat == HeadCategory::SpellOrTrap {
                     match st {
@@ -3265,18 +3966,39 @@ impl<'a> ParsedRequirementNP<'a> {
             }
         }
         if sub_cats.is_empty() {
-            if let Some(cat) = resolve_category_filter(None, self.head_cat) {
+            if self.summon_subtype_mask != 0
+                && matches!(
+                    self.head_cat,
+                    HeadCategory::Monster | HeadCategory::Card | HeadCategory::Tribute
+                )
+            {
+                sub_cats.extend(summon_subtype_mask_to_categories(self.summon_subtype_mask));
+            } else if let Some(cat) = resolve_category_filter(None, self.head_cat) {
                 sub_cats.push(cat);
             }
         }
         sub_cats
     }
 
+    #[inline]
+    fn effective_deck_scope(&self, explicit_origin: Option<DeckOriginMod>) -> DeckZoneScope {
+        if self.summon_subtype_mask != 0 {
+            let s_scope = summon_subtype_mask_to_scope(self.summon_subtype_mask);
+            if s_scope != DeckZoneScope::Any {
+                return s_scope;
+            }
+        }
+        match explicit_origin.or(self.post_origin) {
+            Some(origin) => origin.to_zone_scope(),
+            None => self.zone_scope,
+        }
+    }
+
     fn build_unquoted_query_from_slice(
         &self,
         slice: &[NPItem<'a>],
         include_post_stats: bool,
-        index: &CardIndex,
+        index: Option<&CardIndex>,
     ) -> Option<(String, CardQuery)> {
         let mut filters = Vec::new();
         let mut exclusions: Vec<CardQuery> = Vec::new();
@@ -3285,6 +4007,8 @@ impl<'a> ParsedRequirementNP<'a> {
         let mut has_tuner = false;
         let mut has_non_tuner = self.head_cat == HeadCategory::NonTuner;
         let mut non_subtypes: Vec<SubTypeToken> = Vec::new();
+        let mut non_quoted_archs: Vec<&'a str> = Vec::new();
+        let mut explicit_origin: Option<DeckOriginMod> = None;
         let mut attr_bits = 0u32;
         let mut attr_names = Vec::new();
         let mut non_attr_bits = 0u32;
@@ -3309,8 +4033,18 @@ impl<'a> ParsedRequirementNP<'a> {
                 NPItem::NonTuner => {
                     has_non_tuner = true;
                 }
+                NPItem::DeckOrigin(origin) if explicit_origin.is_none() => {
+                    explicit_origin = Some(*origin);
+                }
                 NPItem::NonSubType(st) if !non_subtypes.contains(st) => {
                     non_subtypes.push(*st);
+                }
+                NPItem::NonQuoted(arch, _)
+                    if !non_quoted_archs
+                        .iter()
+                        .any(|a| a.eq_ignore_ascii_case(arch)) =>
+                {
+                    non_quoted_archs.push(arch);
                 }
                 NPItem::Attr(attr) if (attr_bits & attr.bits()) == 0 => {
                     attr_bits |= attr.bits();
@@ -3370,6 +4104,17 @@ impl<'a> ParsedRequirementNP<'a> {
             }
             label_parts.push(format!("non-{}", st.display_name()));
         }
+        for &ex_arch in &non_quoted_archs {
+            let setcode = index.and_then(|idx| idx.lookup_archetype_setcode(ex_arch));
+            let ex_q = CardQuery::Archetype {
+                name: ex_arch.to_string(),
+                setcode,
+            };
+            if !exclusions.contains(&ex_q) {
+                exclusions.push(ex_q);
+            }
+            label_parts.push(format!("non-\"{ex_arch}\""));
+        }
         if non_attr_bits != 0 {
             exclusions.push(CardQuery::Attribute(non_attr_bits));
             label_parts.push(non_attr_names.join("/"));
@@ -3385,6 +4130,9 @@ impl<'a> ParsedRequirementNP<'a> {
         if race_bits != 0 {
             filters.push(CardQuery::Race(race_bits));
             label_parts.push(race_names.join("/"));
+        }
+        if let Some(origin) = explicit_origin {
+            label_parts.push(origin.label_prefix().to_string());
         }
         let mut post_stat_suffix = String::new();
         if include_post_stats && !self.post_stats.is_empty() {
@@ -3420,8 +4168,78 @@ impl<'a> ParsedRequirementNP<'a> {
             post_stat_suffix = format!(" with {}", stat_labels.join(joiner));
         }
 
-        let cats = self.resolve_categories();
-        let has_specific_cat = cats.iter().any(|c| {
+        let mut cats = self.resolve_categories();
+        if self.summon_subtype_mask != 0 {
+            let sum_cats = summon_subtype_mask_to_categories(self.summon_subtype_mask);
+            if cats.is_empty() || cats.as_slice() == [CardCategoryFilter::Monster] {
+                cats = sum_cats;
+            } else if cats != sum_cats {
+                let sum_q = match sum_cats.as_slice() {
+                    [single] => CardQuery::Category(*single),
+                    many => CardQuery::Or(many.iter().copied().map(CardQuery::Category).collect()),
+                };
+                if !filters.contains(&sum_q) {
+                    filters.push(sum_q);
+                }
+            }
+        }
+        let eff_scope = self.effective_deck_scope(explicit_origin);
+        let mut extra_scope_guards: [Option<CardCategoryFilter>; 2] = [None, None];
+
+        match eff_scope {
+            DeckZoneScope::MainDeckOnly => {
+                if cats.as_slice() == [CardCategoryFilter::Monster] {
+                    cats[0] = CardCategoryFilter::MainDeckMonster;
+                } else if cats.is_empty() {
+                    cats.push(CardCategoryFilter::MainDeckCard);
+                } else if !cats.iter().all(|&c| category_implies_main_deck(c)) {
+                    extra_scope_guards[0] = Some(CardCategoryFilter::MainDeckMonster);
+                }
+            }
+            DeckZoneScope::ExtraDeckOnly => {
+                if cats.as_slice() == [CardCategoryFilter::Monster] || cats.is_empty() {
+                    cats.clear();
+                    cats.push(CardCategoryFilter::ExtraDeckMonster);
+                } else if cats.len() == 1
+                    && !cats.iter().all(|&c| category_capable_of_extra_deck(c))
+                {
+                    extra_scope_guards[0] = Some(CardCategoryFilter::ExtraDeckMonster);
+                }
+            }
+            DeckZoneScope::FaceDownExtraDeckOnly => {
+                if cats.as_slice() == [CardCategoryFilter::Monster] || cats.is_empty() {
+                    cats.clear();
+                    cats.push(CardCategoryFilter::ExtraDeckMonster);
+                } else if !cats.iter().all(|&c| category_implies_extra_deck(c)) {
+                    extra_scope_guards[0] = Some(CardCategoryFilter::ExtraDeckMonster);
+                }
+            }
+            DeckZoneScope::FaceUpExtraDeckOnly => {
+                let is_spell_trap = !cats.is_empty()
+                    && cats.iter().all(|&c| {
+                        matches!(
+                            c,
+                            CardCategoryFilter::Spell
+                                | CardCategoryFilter::Trap
+                                | CardCategoryFilter::SpellOrTrap
+                        )
+                    });
+                if !is_spell_trap {
+                    if cats.as_slice() == [CardCategoryFilter::Monster] || cats.is_empty() {
+                        cats.clear();
+                        cats.push(CardCategoryFilter::PendulumMonster);
+                    } else if !cats.contains(&CardCategoryFilter::PendulumMonster) {
+                        extra_scope_guards[0] = Some(CardCategoryFilter::PendulumMonster);
+                    }
+                    if self.is_cost_to_hand {
+                        extra_scope_guards[1] = Some(CardCategoryFilter::MainDeckMonster);
+                    }
+                }
+            }
+            DeckZoneScope::Any => {}
+        }
+
+        let has_specific_cat_without_origin = cats.iter().any(|c| {
             matches!(
                 c,
                 CardCategoryFilter::RitualMonster
@@ -3448,19 +4266,40 @@ impl<'a> ParsedRequirementNP<'a> {
                     | CardCategoryFilter::CounterTrap
             )
         });
-        if filters.is_empty() && exclusions.is_empty() && !has_specific_cat {
+        if explicit_origin.is_none()
+            && filters.is_empty()
+            && exclusions.is_empty()
+            && !has_specific_cat_without_origin
+        {
+            if let Some(po) = self.post_origin {
+                label_parts.push(po.label_prefix().to_string());
+            }
+        }
+        let has_specific_cat = explicit_origin.is_some()
+            || self.post_origin.is_some()
+            || has_specific_cat_without_origin;
+        if filters.is_empty() && exclusions.is_empty() && !has_specific_cat && !self.is_cost_to_hand
+        {
             return None;
         }
 
         match cats.as_slice() {
             [single] => {
-                if filters.is_empty() && has_specific_cat {
+                if filters.is_empty() && has_specific_cat && self.head_cat != HeadCategory::Card {
                     let parent_cat = match self.head_cat {
                         HeadCategory::Spell => CardCategoryFilter::Spell,
                         HeadCategory::Trap => CardCategoryFilter::Trap,
                         _ => CardCategoryFilter::Monster,
                     };
-                    filters.push(CardQuery::Category(parent_cat));
+                    if parent_cat != *single
+                        && !matches!(
+                            *single,
+                            CardCategoryFilter::MainDeckMonster
+                                | CardCategoryFilter::ExtraDeckMonster
+                        )
+                    {
+                        filters.push(CardQuery::Category(parent_cat));
+                    }
                 }
                 if !filters.contains(&CardQuery::Category(*single)) {
                     filters.push(CardQuery::Category(*single));
@@ -3495,7 +4334,21 @@ impl<'a> ParsedRequirementNP<'a> {
             }
             many if !many.is_empty() => {
                 filters.push(CardQuery::Or(
-                    many.iter().copied().map(CardQuery::Category).collect(),
+                    many.iter()
+                        .copied()
+                        .map(|c| {
+                            if eff_scope == DeckZoneScope::ExtraDeckOnly
+                                && !category_capable_of_extra_deck(c)
+                            {
+                                CardQuery::And(vec![
+                                    CardQuery::Category(c),
+                                    CardQuery::Category(CardCategoryFilter::ExtraDeckMonster),
+                                ])
+                            } else {
+                                CardQuery::Category(c)
+                            }
+                        })
+                        .collect(),
                 ));
                 let mut st_names: Vec<&str> = Vec::new();
                 for item in slice {
@@ -3519,6 +4372,12 @@ impl<'a> ParsedRequirementNP<'a> {
             _ => {}
         }
 
+        for guard_cat in extra_scope_guards.into_iter().flatten() {
+            if !filters.contains(&CardQuery::Category(guard_cat)) {
+                filters.push(CardQuery::Category(guard_cat));
+            }
+        }
+
         if filters.is_empty() {
             return None;
         }
@@ -3531,10 +4390,11 @@ impl<'a> ParsedRequirementNP<'a> {
             final_query = wrap_with_exclusion(final_query, ex);
         }
         for &ex_name in &self.except_names {
-            if let Some(ex_q) = resolve_except_name_query(ex_name, index) {
+            if let Some(ex_q) = resolve_except_name_query_opt(ex_name, index) {
                 final_query = wrap_with_exclusion(final_query, ex_q);
             }
         }
+        (final_query, _) = fallback_extra_deck_only_to_pendulum(final_query, eff_scope, index);
         let base_label = label_parts.join(" ");
         let full_label = if post_stat_suffix.is_empty() {
             base_label
@@ -3546,7 +4406,7 @@ impl<'a> ParsedRequirementNP<'a> {
 
     /// Builds a `(label, CardQuery)` for an unquoted `ParsedRequirementNP`.
     pub fn build_unquoted_query(&self, index: &CardIndex) -> Option<(String, CardQuery)> {
-        self.build_unquoted_query_from_slice(&self.items, true, index)
+        self.build_unquoted_query_from_slice(&self.items, true, Some(index))
     }
 
     /// Extracts any unquoted modifier groups that are separated from quoted archetypes by a disjunctive
@@ -3554,6 +4414,13 @@ impl<'a> ParsedRequirementNP<'a> {
     /// `and/or Spellcaster` in `2 "Generaider" and/or Spellcaster monsters`, or `or Level 10` in
     /// `1 "Elemental HERO", "Neo-Spacian", or Level 10 monster`.
     pub fn build_disjunct_unquoted_queries(&self, index: &CardIndex) -> Vec<(String, CardQuery)> {
+        self.build_disjunct_unquoted_queries_opt(Some(index))
+    }
+
+    fn build_disjunct_unquoted_queries_opt(
+        &self,
+        index: Option<&CardIndex>,
+    ) -> Vec<(String, CardQuery)> {
         let mut out = Vec::new();
         let Some(first_quote_idx) = self
             .items
@@ -3569,6 +4436,54 @@ impl<'a> ParsedRequirementNP<'a> {
             .unwrap_or(first_quote_idx);
 
         // Pre-quote modifiers separated from the first quote by a trailing `Connector`
+        let seg_has_constraint = |seg: &[NPItem<'_>]| -> bool {
+            seg.iter().any(|item| match item {
+                NPItem::Level(..)
+                | NPItem::Attr(_)
+                | NPItem::NonAttr(_)
+                | NPItem::Race(_)
+                | NPItem::NonRace(_)
+                | NPItem::DeckOrigin(_)
+                | NPItem::Tuner
+                | NPItem::NonSubType(_)
+                | NPItem::NonQuoted(..) => true,
+                NPItem::SubType(st) => match self.head_cat {
+                    HeadCategory::Monster
+                    | HeadCategory::Tribute
+                    | HeadCategory::Tuner
+                    | HeadCategory::NonTuner => matches!(
+                        st,
+                        SubTypeToken::Fusion
+                            | SubTypeToken::Synchro
+                            | SubTypeToken::Xyz
+                            | SubTypeToken::Link
+                            | SubTypeToken::Pendulum
+                            | SubTypeToken::Ritual
+                            | SubTypeToken::Normal
+                            | SubTypeToken::Gemini
+                            | SubTypeToken::Spirit
+                            | SubTypeToken::Union
+                            | SubTypeToken::Flip
+                            | SubTypeToken::Toon
+                    ),
+                    HeadCategory::Spell | HeadCategory::Trap | HeadCategory::SpellOrTrap => true,
+                    HeadCategory::Card => false,
+                },
+                _ => false,
+            })
+        };
+        let push_disjunct_slice = |out: &mut Vec<(String, CardQuery)>,
+                                   slice_items: &[NPItem<'a>]| {
+            let has_non_quoted = slice_items
+                .iter()
+                .any(|item| matches!(item, NPItem::NonQuoted(..)));
+            if let Some((lbl, q)) = self.build_unquoted_query_from_slice(slice_items, false, index)
+            {
+                if !has_non_quoted || query_has_specific_anchor(&q) {
+                    out.push((lbl, q));
+                }
+            }
+        };
         let pre_slice = &self.items[..first_quote_idx];
         let conjunctive_pre = if matches!(pre_slice.last(), Some(NPItem::Connector)) {
             &[][..]
@@ -3577,20 +4492,8 @@ impl<'a> ParsedRequirementNP<'a> {
         };
         if matches!(pre_slice.last(), Some(NPItem::Connector)) {
             let seg = &pre_slice[..pre_slice.len() - 1];
-            let has_constraint = seg.iter().any(|item| {
-                matches!(
-                    item,
-                    NPItem::Level(..)
-                        | NPItem::Attr(_)
-                        | NPItem::NonAttr(_)
-                        | NPItem::Race(_)
-                        | NPItem::NonRace(_)
-                )
-            });
-            if has_constraint {
-                if let Some(q) = self.build_unquoted_query_from_slice(seg, false, index) {
-                    out.push(q);
-                }
+            if seg_has_constraint(seg) {
+                push_disjunct_slice(&mut out, seg);
             }
         }
 
@@ -3598,30 +4501,15 @@ impl<'a> ParsedRequirementNP<'a> {
         let tail_slice = &self.items[last_quote_idx + 1..];
         if matches!(tail_slice.first(), Some(NPItem::Connector)) {
             for seg in tail_slice[1..].split(|item| matches!(item, NPItem::Connector)) {
-                let has_constraint = seg.iter().any(|item| {
-                    matches!(
-                        item,
-                        NPItem::Level(..)
-                            | NPItem::Attr(_)
-                            | NPItem::NonAttr(_)
-                            | NPItem::Race(_)
-                            | NPItem::NonRace(_)
-                    )
-                });
-                if has_constraint {
+                if seg_has_constraint(seg) {
                     let seg_has_level = seg.iter().any(|item| matches!(item, NPItem::Level(..)));
                     if !conjunctive_pre.is_empty() && !seg_has_level {
                         let mut combined = Vec::with_capacity(conjunctive_pre.len() + seg.len());
                         combined.extend_from_slice(conjunctive_pre);
                         combined.extend_from_slice(seg);
-                        if let Some(q) =
-                            self.build_unquoted_query_from_slice(&combined, false, index)
-                        {
-                            out.push(q);
-                        }
-                    } else if let Some(q) = self.build_unquoted_query_from_slice(seg, false, index)
-                    {
-                        out.push(q);
+                        push_disjunct_slice(&mut out, &combined);
+                    } else {
+                        push_disjunct_slice(&mut out, seg);
                     }
                 }
             }
@@ -3641,15 +4529,25 @@ impl<'a> ParsedRequirementNP<'a> {
         category_suffix: &str,
         index: &CardIndex,
     ) -> CardQuery {
+        self.build_compound_archetype_query_opt(arch_name, setcode, category_suffix, Some(index))
+    }
+
+    pub(crate) fn build_compound_archetype_query_opt(
+        &self,
+        arch_name: &str,
+        setcode: Option<u16>,
+        category_suffix: &str,
+        index: Option<&CardIndex>,
+    ) -> CardQuery {
         let mut conjuncts = Vec::new();
         let mut exclusions: Vec<CardQuery> = Vec::new();
         let mut level_constraints: Vec<(LevelKind, CmpOp, u8)> = Vec::new();
         let mut has_tuner = false;
         let mut has_non_tuner = self.head_cat == HeadCategory::NonTuner
-            || tokenize_psct(category_suffix)
-                .iter()
-                .any(|t| t.tok == Token::HeadCategory(HeadCategory::NonTuner));
+            || contains_ignore_ascii_case(category_suffix, "non-tuner");
         let mut non_subtypes: Vec<SubTypeToken> = Vec::new();
+        let mut non_quoted_archs: Vec<&'a str> = Vec::new();
+        let mut explicit_origin: Option<DeckOriginMod> = None;
         let mut attr_bits = 0u32;
         let mut non_attr_bits = 0u32;
         let mut race_bits = 0u64;
@@ -3716,8 +4614,18 @@ impl<'a> ParsedRequirementNP<'a> {
                 }
                 NPItem::Tuner => has_tuner = true,
                 NPItem::NonTuner => has_non_tuner = true,
+                NPItem::DeckOrigin(origin) if explicit_origin.is_none() => {
+                    explicit_origin = Some(*origin);
+                }
                 NPItem::NonSubType(st) if !non_subtypes.contains(st) => {
                     non_subtypes.push(*st);
+                }
+                NPItem::NonQuoted(arch, _)
+                    if !non_quoted_archs
+                        .iter()
+                        .any(|a| a.eq_ignore_ascii_case(arch)) =>
+                {
+                    non_quoted_archs.push(arch);
                 }
                 NPItem::Attr(attr) => attr_bits |= attr.bits(),
                 NPItem::NonAttr(attr) => non_attr_bits |= attr.bits(),
@@ -3763,6 +4671,16 @@ impl<'a> ParsedRequirementNP<'a> {
                 }
             }
         }
+        for &ex_arch in &non_quoted_archs {
+            let setcode = index.and_then(|idx| idx.lookup_archetype_setcode(ex_arch));
+            let ex_q = CardQuery::Archetype {
+                name: ex_arch.to_string(),
+                setcode,
+            };
+            if !exclusions.contains(&ex_q) {
+                exclusions.push(ex_q);
+            }
+        }
         if non_attr_bits != 0 {
             exclusions.push(CardQuery::Attribute(non_attr_bits));
         }
@@ -3788,7 +4706,116 @@ impl<'a> ParsedRequirementNP<'a> {
             }
         }
 
-        let cats = self.resolve_categories();
+        let mut cats = self.resolve_categories_from_iter(
+            conjunctive_pre
+                .iter()
+                .chain(local_pre.iter())
+                .chain(conjunctive_post.iter()),
+        );
+        let has_conjunctive_subtype = conjunctive_pre
+            .iter()
+            .chain(local_pre.iter())
+            .chain(conjunctive_post.iter())
+            .any(|item| matches!(item, NPItem::SubType(_)));
+        if let Some(suf_cat) = category_filter_from_suffix(category_suffix) {
+            if cats.is_empty()
+                || (!has_conjunctive_subtype
+                    && self.summon_subtype_mask == 0
+                    && cats.as_slice() == [CardCategoryFilter::Monster]
+                    && suf_cat != CardCategoryFilter::Monster
+                    && !matches!(tail_slice.first(), Some(NPItem::Connector))
+                    && !matches!(pre_slice.last(), Some(NPItem::Connector)))
+            {
+                cats.clear();
+                cats.push(suf_cat);
+            }
+        }
+        if self.summon_subtype_mask != 0 {
+            let sum_cats = summon_subtype_mask_to_categories(self.summon_subtype_mask);
+            if cats.is_empty() || cats.as_slice() == [CardCategoryFilter::Monster] {
+                cats = sum_cats;
+            } else if cats != sum_cats {
+                let sum_q = match sum_cats.as_slice() {
+                    [single] => CardQuery::Category(*single),
+                    many => CardQuery::Or(many.iter().copied().map(CardQuery::Category).collect()),
+                };
+                if !conjuncts.contains(&sum_q) {
+                    conjuncts.push(sum_q);
+                }
+            }
+        }
+        let eff_scope = self.effective_deck_scope(explicit_origin);
+        let mut extra_scope_guards: [Option<CardCategoryFilter>; 2] = [None, None];
+        match eff_scope {
+            DeckZoneScope::MainDeckOnly => {
+                if cats.as_slice() == [CardCategoryFilter::Monster] {
+                    cats[0] = CardCategoryFilter::MainDeckMonster;
+                } else if cats.is_empty() {
+                    cats.push(CardCategoryFilter::MainDeckCard);
+                } else if !cats.iter().all(|&c| category_implies_main_deck(c)) {
+                    extra_scope_guards[0] = Some(CardCategoryFilter::MainDeckMonster);
+                }
+            }
+            DeckZoneScope::ExtraDeckOnly => {
+                if cats.as_slice() == [CardCategoryFilter::Monster] || cats.is_empty() {
+                    cats.clear();
+                    cats.push(CardCategoryFilter::ExtraDeckMonster);
+                } else if cats.len() == 1
+                    && !cats.iter().all(|&c| category_capable_of_extra_deck(c))
+                {
+                    extra_scope_guards[0] = Some(CardCategoryFilter::ExtraDeckMonster);
+                }
+            }
+            DeckZoneScope::FaceDownExtraDeckOnly => {
+                if cats.as_slice() == [CardCategoryFilter::Monster] || cats.is_empty() {
+                    cats.clear();
+                    cats.push(CardCategoryFilter::ExtraDeckMonster);
+                } else if !cats.iter().all(|&c| category_implies_extra_deck(c)) {
+                    extra_scope_guards[0] = Some(CardCategoryFilter::ExtraDeckMonster);
+                }
+            }
+            DeckZoneScope::FaceUpExtraDeckOnly => {
+                let is_spell_trap = !cats.is_empty()
+                    && cats.iter().all(|&c| {
+                        matches!(
+                            c,
+                            CardCategoryFilter::Spell
+                                | CardCategoryFilter::Trap
+                                | CardCategoryFilter::SpellOrTrap
+                        )
+                    });
+                if !is_spell_trap {
+                    if cats.as_slice() == [CardCategoryFilter::Monster] || cats.is_empty() {
+                        cats.clear();
+                        cats.push(CardCategoryFilter::PendulumMonster);
+                    } else if !cats.contains(&CardCategoryFilter::PendulumMonster) {
+                        extra_scope_guards[0] = Some(CardCategoryFilter::PendulumMonster);
+                    }
+                    if self.is_cost_to_hand {
+                        extra_scope_guards[1] = Some(CardCategoryFilter::MainDeckMonster);
+                    }
+                }
+            }
+            DeckZoneScope::Any => {
+                if self.only_pendulum_zone
+                    && explicit_origin.is_none()
+                    && (cats.is_empty() || cats.as_slice() == [CardCategoryFilter::Monster])
+                {
+                    let p_probe = CardQuery::And(vec![
+                        CardQuery::Archetype {
+                            name: arch_name.to_string(),
+                            setcode,
+                        },
+                        CardQuery::Category(CardCategoryFilter::PendulumMonster),
+                    ]);
+                    if index.is_none_or(|idx| idx.has_any_match(&p_probe)) {
+                        cats.clear();
+                        cats.push(CardCategoryFilter::PendulumMonster);
+                    }
+                }
+            }
+        }
+
         match cats.as_slice() {
             [single] => {
                 if !conjuncts.contains(&CardQuery::Category(*single)) {
@@ -3797,15 +4824,28 @@ impl<'a> ParsedRequirementNP<'a> {
             }
             many if !many.is_empty() => {
                 conjuncts.push(CardQuery::Or(
-                    many.iter().copied().map(CardQuery::Category).collect(),
+                    many.iter()
+                        .copied()
+                        .map(|c| {
+                            if eff_scope == DeckZoneScope::ExtraDeckOnly
+                                && !category_capable_of_extra_deck(c)
+                            {
+                                CardQuery::And(vec![
+                                    CardQuery::Category(c),
+                                    CardQuery::Category(CardCategoryFilter::ExtraDeckMonster),
+                                ])
+                            } else {
+                                CardQuery::Category(c)
+                            }
+                        })
+                        .collect(),
                 ));
             }
-            _ => {
-                if let Some(cat) = category_filter_from_suffix(category_suffix) {
-                    if !conjuncts.contains(&CardQuery::Category(cat)) {
-                        conjuncts.push(CardQuery::Category(cat));
-                    }
-                }
+            _ => {}
+        }
+        for guard_cat in extra_scope_guards.into_iter().flatten() {
+            if !conjuncts.contains(&CardQuery::Category(guard_cat)) {
+                conjuncts.push(CardQuery::Category(guard_cat));
             }
         }
 
@@ -3817,16 +4857,17 @@ impl<'a> ParsedRequirementNP<'a> {
             arch_query = wrap_with_exclusion(arch_query, ex);
         }
         for &ex_name in &self.except_names {
-            if let Some(ex_q) = resolve_except_name_query(ex_name, index) {
+            if let Some(ex_q) = resolve_except_name_query_opt(ex_name, index) {
                 arch_query = wrap_with_exclusion(arch_query, ex_q);
             }
         }
+        (arch_query, _) = fallback_extra_deck_only_to_pendulum(arch_query, eff_scope, index);
 
         // If this NP has a single quoted archetype disjoined with unquoted modifier groups
         // (e.g., `1 "Gravekeeper's" or EARTH Fairy monster`, `2 "Generaider" and/or Spellcaster monsters`),
         // emit a `CardQuery::Or` over the archetype branch and the unquoted disjunct branch(es).
         if quoted_count == 1 {
-            let disjuncts = self.build_disjunct_unquoted_queries(index);
+            let disjuncts = self.build_disjunct_unquoted_queries_opt(index);
             if !disjuncts.is_empty() {
                 let mut branches = Vec::with_capacity(1 + disjuncts.len());
                 branches.push(arch_query);
@@ -3850,8 +4891,10 @@ impl<'a> ParsedRequirementNP<'a> {
         let mut level_constraints: Vec<(LevelKind, CmpOp, u8)> = Vec::new();
         let mut has_tuner = false;
         let mut has_non_tuner = false;
-        let mut pre_subtypes: Vec<SubTypeToken> = Vec::new();
+        let mut all_subtypes: Vec<SubTypeToken> = Vec::new();
         let mut non_subtypes: Vec<SubTypeToken> = Vec::new();
+        let mut non_quoted_archs: Vec<&'a str> = Vec::new();
+        let mut explicit_origin: Option<DeckOriginMod> = None;
         let mut attr_bits = 0u32;
         let mut attr_names = Vec::new();
         let mut non_attr_bits = 0u32;
@@ -3913,20 +4956,21 @@ impl<'a> ParsedRequirementNP<'a> {
                 }
                 NPItem::Tuner => has_tuner = true,
                 NPItem::NonTuner => has_non_tuner = true,
-                NPItem::SubType(st)
-                    if matches!(
-                        st,
-                        SubTypeToken::Gemini
-                            | SubTypeToken::Spirit
-                            | SubTypeToken::Union
-                            | SubTypeToken::Flip
-                            | SubTypeToken::Toon
-                    ) && !pre_subtypes.contains(st) =>
-                {
-                    pre_subtypes.push(*st);
+                NPItem::DeckOrigin(origin) if explicit_origin.is_none() => {
+                    explicit_origin = Some(*origin);
+                }
+                NPItem::SubType(st) if !all_subtypes.contains(st) => {
+                    all_subtypes.push(*st);
                 }
                 NPItem::NonSubType(st) if !non_subtypes.contains(st) => {
                     non_subtypes.push(*st);
+                }
+                NPItem::NonQuoted(arch, _)
+                    if !non_quoted_archs
+                        .iter()
+                        .any(|a| a.eq_ignore_ascii_case(arch)) =>
+                {
+                    non_quoted_archs.push(arch);
                 }
                 NPItem::Attr(attr) if (attr_bits & attr.bits()) == 0 => {
                     attr_bits |= attr.bits();
@@ -3952,20 +4996,36 @@ impl<'a> ParsedRequirementNP<'a> {
         if !level_constraints.is_empty() {
             prefix_parts.push(format_level_constraints_label(&level_constraints));
         }
-        let lower_suffix = category_suffix.to_ascii_lowercase();
-        if has_tuner && !lower_suffix.contains("tuner") {
+        if has_tuner && !contains_ignore_ascii_case(category_suffix, "tuner") {
             prefix_parts.push("Tuner".to_string());
         }
-        if has_non_tuner && !lower_suffix.contains("non-tuner") {
+        if has_non_tuner && !contains_ignore_ascii_case(category_suffix, "non-tuner") {
             prefix_parts.push("non-Tuner".to_string());
         }
-        for st in &pre_subtypes {
-            if !lower_suffix.contains(&st.display_name().to_ascii_lowercase()) {
+        let single_ability_pre_subtype = match all_subtypes.as_slice() {
+            [st] if matches!(
+                st,
+                SubTypeToken::Gemini
+                    | SubTypeToken::Spirit
+                    | SubTypeToken::Union
+                    | SubTypeToken::Flip
+                    | SubTypeToken::Toon
+            ) =>
+            {
+                Some(*st)
+            }
+            _ => None,
+        };
+        if let Some(st) = single_ability_pre_subtype {
+            if !contains_ignore_ascii_case(category_suffix, st.display_name()) {
                 prefix_parts.push(st.display_name().to_string());
             }
         }
         for st in &non_subtypes {
             prefix_parts.push(format!("non-{}", st.display_name()));
+        }
+        for &ex_arch in &non_quoted_archs {
+            prefix_parts.push(format!("non-\"{ex_arch}\""));
         }
         if !non_attr_names.is_empty() {
             prefix_parts.push(non_attr_names.join("/"));
@@ -3979,8 +5039,72 @@ impl<'a> ParsedRequirementNP<'a> {
         if !race_names.is_empty() {
             prefix_parts.push(race_names.join("/"));
         }
+        if let Some(origin) = explicit_origin {
+            prefix_parts.push(origin.label_prefix().to_string());
+        }
 
-        let base_arch_label = format_archetype_label(arch_name, category_suffix);
+        let effective_cat_suffix: std::borrow::Cow<'_, str> = if single_ability_pre_subtype
+            .is_none()
+            && (!all_subtypes.is_empty()
+                && (all_subtypes.len() >= 2
+                    || !contains_ignore_ascii_case(
+                        category_suffix,
+                        all_subtypes[0].display_name(),
+                    ))) {
+            let st_joined: String = all_subtypes
+                .iter()
+                .map(|st| st.display_name())
+                .collect::<Vec<_>>()
+                .join(" or ");
+            let head_noun = if category_suffix.eq_ignore_ascii_case("monster") {
+                "Monster"
+            } else if category_suffix.eq_ignore_ascii_case("monsters") {
+                "Monsters"
+            } else if category_suffix.eq_ignore_ascii_case("spell") {
+                "Spell"
+            } else if category_suffix.eq_ignore_ascii_case("spells") {
+                "Spells"
+            } else if category_suffix.eq_ignore_ascii_case("trap") {
+                "Trap"
+            } else if category_suffix.eq_ignore_ascii_case("traps") {
+                "Traps"
+            } else if category_suffix.eq_ignore_ascii_case("spell/trap") {
+                "Spell/Trap"
+            } else if category_suffix.eq_ignore_ascii_case("spells/traps") {
+                "Spells/Traps"
+            } else if category_suffix.eq_ignore_ascii_case("tuner") {
+                "Tuner"
+            } else if category_suffix.eq_ignore_ascii_case("tuners") {
+                "Tuners"
+            } else if category_suffix.eq_ignore_ascii_case("non-tuner") {
+                "non-Tuner"
+            } else if category_suffix.eq_ignore_ascii_case("non-tuners") {
+                "non-Tuners"
+            } else if category_suffix.eq_ignore_ascii_case("card") {
+                "Card"
+            } else if category_suffix.eq_ignore_ascii_case("cards") {
+                "Cards"
+            } else {
+                category_suffix
+            };
+            if head_noun.is_empty() {
+                std::borrow::Cow::Owned(st_joined)
+            } else {
+                std::borrow::Cow::Owned(format!("{st_joined} {head_noun}"))
+            }
+        } else if self.only_pendulum_zone
+            && explicit_origin.is_none()
+            && self.zone_scope == DeckZoneScope::Any
+            && (category_suffix.eq_ignore_ascii_case("card")
+                || category_suffix.eq_ignore_ascii_case("cards")
+                || category_suffix.eq_ignore_ascii_case("monster")
+                || category_suffix.eq_ignore_ascii_case("monsters"))
+        {
+            std::borrow::Cow::Borrowed("Pendulum Monster")
+        } else {
+            std::borrow::Cow::Borrowed(category_suffix)
+        };
+        let base_arch_label = format_archetype_label(arch_name, &effective_cat_suffix);
         let mut label = if prefix_parts.is_empty() {
             base_arch_label
         } else {
@@ -4015,6 +5139,156 @@ impl<'a> ParsedRequirementNP<'a> {
 
         label
     }
+
+    pub(crate) fn format_compound_or_disjunct_archetype_label(
+        &self,
+        arch_name: &str,
+        category_suffix: &str,
+        index: Option<&CardIndex>,
+    ) -> String {
+        let base_lbl = self.format_compound_archetype_label(arch_name, category_suffix);
+        let quoted_count = self
+            .items
+            .iter()
+            .filter(|item| matches!(item, NPItem::Quoted(..)))
+            .count();
+        if quoted_count == 1 {
+            let disjuncts = self.build_disjunct_unquoted_queries_opt(index);
+            if !disjuncts.is_empty() {
+                let disj_labels: Vec<&str> = disjuncts.iter().map(|(dl, _)| dl.as_str()).collect();
+                return if base_lbl == format_archetype_label(arch_name, category_suffix) {
+                    format!("\"{}\" or {}", arch_name, disj_labels.join(" or "))
+                } else {
+                    format!("{} or {}", base_lbl, disj_labels.join(" or "))
+                };
+            }
+        }
+        base_lbl
+    }
+}
+
+fn cats_imply_fixed_deck_origin(cats: &[CardCategoryFilter], category_suffix: &str) -> bool {
+    if !cats.is_empty() {
+        return cats.iter().all(|&c| category_implies_main_deck(c))
+            || cats.iter().all(|&c| category_implies_extra_deck(c));
+    }
+    category_filter_from_suffix(category_suffix)
+        .is_some_and(|c| category_implies_main_deck(c) || category_implies_extra_deck(c))
+}
+
+fn cats_narrow_category_suffix(
+    resolved_np_cats: &[CardCategoryFilter],
+    category_suffix: &str,
+) -> bool {
+    if resolved_np_cats.is_empty() {
+        return false;
+    }
+    match category_filter_from_suffix(category_suffix) {
+        None => true,
+        Some(suf_cat) => {
+            resolved_np_cats != [suf_cat]
+                && (resolved_np_cats.len() > 1
+                    || matches!(
+                        suf_cat,
+                        CardCategoryFilter::Monster
+                            | CardCategoryFilter::Spell
+                            | CardCategoryFilter::Trap
+                            | CardCategoryFilter::SpellOrTrap
+                    ))
+        }
+    }
+}
+
+fn is_possessive_category_or_apostrophe(slice: &str) -> bool {
+    if matches!(slice, "'s" | "'S" | "'") {
+        return true;
+    }
+    let Some(stem) = slice
+        .strip_suffix("'s")
+        .or_else(|| slice.strip_suffix("'S"))
+        .or_else(|| slice.strip_suffix('\''))
+    else {
+        return false;
+    };
+    [
+        "card", "cards", "monster", "monsters", "spell", "spells", "trap", "traps", "tuner",
+        "tuners", "pendulum",
+    ]
+    .iter()
+    .any(|w| stem.eq_ignore_ascii_case(w))
+}
+
+fn is_non_np_quote_prohibited_or_effect_reference(
+    tokens: &[SpannedToken<'_>],
+    quote_span: Span,
+) -> bool {
+    let quote_in_paren = tokens
+        .iter()
+        .find(|t| t.span.start >= quote_span.start)
+        .is_some_and(|t| t.in_paren);
+    if let Some(mut k) = tokens.iter().position(|t| t.span.start >= quote_span.end) {
+        while tokens.get(k).is_some_and(|t| {
+            if t.in_paren != quote_in_paren || t.is_any_word(&["type", "types"]) {
+                return false;
+            }
+            if starts_with_ignore_ascii_case(t.slice, "effect") {
+                return tokens.get(k + 1).is_some_and(|nt| {
+                    nt.in_paren == quote_in_paren
+                        && (matches!(nt.tok, Token::HeadCategory(_))
+                            || is_possessive_category_or_apostrophe(nt.slice)
+                            || starts_with_ignore_ascii_case(nt.slice, "effect"))
+                });
+            }
+            matches!(
+                t.tok,
+                Token::SubType(_)
+                    | Token::HeadCategory(_)
+                    | Token::Attribute(_)
+                    | Token::Race(_)
+                    | Token::Slash
+            ) || is_possessive_category_or_apostrophe(t.slice)
+                || t.is_any_word(&["activated", "trigger", "ignition", "quick"])
+        }) {
+            k += 1;
+        }
+        if let Some(nt) = tokens.get(k) {
+            if nt.in_paren == quote_in_paren
+                && (starts_with_ignore_ascii_case(nt.slice, "effect")
+                    || nt.is_any_word(&["type", "types"]))
+            {
+                return true;
+            }
+        }
+    }
+    if let Some(mut pre_idx) = tokens.iter().position(|t| t.span.start >= quote_span.start) {
+        while pre_idx > 0 && tokens[pre_idx - 1].in_paren == quote_in_paren {
+            let prev = &tokens[pre_idx - 1];
+            if prev.is_any_word(&["a", "an", "the", "card", "cards"])
+                || matches!(
+                    prev.tok,
+                    Token::Quoted | Token::Comma | Token::And | Token::Or | Token::AndOr
+                )
+            {
+                pre_idx -= 1;
+            } else {
+                break;
+            }
+        }
+        if pre_idx > 0 && tokens[pre_idx - 1].in_paren == quote_in_paren {
+            if tokens[pre_idx - 1].is_any_word(&["as", "become", "becomes"]) {
+                return true;
+            }
+            if quote_in_paren
+                && tokens[pre_idx - 1].is_word("of")
+                && pre_idx >= 2
+                && tokens[pre_idx - 2].in_paren == quote_in_paren
+                && starts_with_ignore_ascii_case(tokens[pre_idx - 2].slice, "effect")
+            {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 fn format_level_constraints_label(many: &[(LevelKind, CmpOp, u8)]) -> String {
@@ -4056,38 +5330,991 @@ fn format_level_constraints_label(many: &[(LevelKind, CmpOp, u8)]) -> String {
     }
 }
 
+fn normalize_label_for_scope_collision(lbl: &str) -> String {
+    let lower = lbl.trim().to_ascii_lowercase();
+    if let Some(stem) = lower.strip_suffix(" monsters") {
+        format!("{stem} monster")
+    } else if let Some(stem) = lower.strip_suffix(" cards") {
+        format!("{stem} card")
+    } else if let Some(stem) = lower.strip_suffix(" spells/traps") {
+        format!("{stem} spell/trap")
+    } else if let Some(stem) = lower.strip_suffix(" tuners") {
+        format!("{stem} tuner")
+    } else {
+        lower
+    }
+}
+
+/// Iterates `(seg_start, seg_end, delimiter_opt)` over top-level `'.' | '\n'` sentence
+/// boundaries in `raw_text`, ignoring periods inside `"..."` quotes (resetting quote state on `\n`).
+pub fn for_each_quote_aware_sentence_segment(
+    raw_text: &str,
+    mut f: impl FnMut(usize, usize, Option<char>) -> bool,
+) -> bool {
+    let mut in_quotes = false;
+    let mut seg_start = 0usize;
+    for (idx, ch) in raw_text.char_indices() {
+        if ch == '"' {
+            in_quotes = !in_quotes;
+            continue;
+        }
+        if ch == '\n' {
+            in_quotes = false;
+            if f(seg_start, idx, Some('\n')) {
+                return true;
+            }
+            seg_start = idx + 1;
+            continue;
+        }
+        if !in_quotes && ch == '.' {
+            if f(seg_start, idx, Some('.')) {
+                return true;
+            }
+            seg_start = idx + ch.len_utf8();
+        }
+    }
+    if seg_start < raw_text.len() {
+        return f(seg_start, raw_text.len(), None);
+    }
+    false
+}
+
+pub(crate) fn enclosing_quote_aware_sentence_prefix(raw_text: &str, offset: usize) -> &str {
+    let target = offset.min(raw_text.len());
+    let mut sent_start = 0usize;
+    for_each_quote_aware_sentence_segment(raw_text, |seg_start, seg_end, _delim| {
+        if target >= seg_start && target <= seg_end {
+            sent_start = seg_start;
+            return true;
+        }
+        false
+    });
+    &raw_text[sent_start..target]
+}
+
+/// Iterates `(seg_start, seg_end, delimiter_opt)` over top-level `':' | ';' | '.' | '\n'` clause
+/// boundaries in `raw_text`, ignoring delimiters inside `"..."` quotes (resetting quote state on `\n`).
+fn for_each_quote_aware_clause_segment(
+    raw_text: &str,
+    mut f: impl FnMut(usize, usize, Option<char>) -> bool,
+) -> bool {
+    let mut in_quotes = false;
+    let mut seg_start = 0usize;
+    for (idx, ch) in raw_text.char_indices() {
+        if ch == '"' {
+            in_quotes = !in_quotes;
+            continue;
+        }
+        if ch == '\n' {
+            in_quotes = false;
+            if f(seg_start, idx, Some('\n')) {
+                return true;
+            }
+            seg_start = idx + 1;
+            continue;
+        }
+        if !in_quotes && matches!(ch, ':' | ';' | '.') {
+            if f(seg_start, idx, Some(ch)) {
+                return true;
+            }
+            seg_start = idx + ch.len_utf8();
+        }
+    }
+    if seg_start < raw_text.len() {
+        return f(seg_start, raw_text.len(), None);
+    }
+    false
+}
+
+pub(crate) fn enclosing_quote_aware_clause_bounds(
+    raw_text: &str,
+    span: Span,
+) -> (usize, usize, bool) {
+    let target = span.start.min(raw_text.len());
+    let mut found = (0usize, raw_text.len(), false);
+    for_each_quote_aware_clause_segment(raw_text, |seg_start, seg_end, delim| {
+        let contains_target = match delim {
+            Some(_) => target >= seg_start && target < seg_end,
+            None => target >= seg_start && target <= seg_end,
+        };
+        if contains_target {
+            found = (seg_start, seg_end, delim == Some(';'));
+            return true;
+        }
+        false
+    });
+    found
+}
+
+fn query_contains_pendulum_filter(q: &CardQuery) -> bool {
+    match q {
+        CardQuery::Category(CardCategoryFilter::PendulumMonster) => true,
+        CardQuery::And(items) | CardQuery::Or(items) => {
+            items.iter().any(query_contains_pendulum_filter)
+        }
+        CardQuery::Except(base, _) => query_contains_pendulum_filter(base),
+        _ => false,
+    }
+}
+
+fn replace_extra_deck_monster_with_pendulum(query: &CardQuery) -> Option<CardQuery> {
+    match query {
+        CardQuery::Category(CardCategoryFilter::ExtraDeckMonster) => {
+            Some(CardQuery::Category(CardCategoryFilter::PendulumMonster))
+        }
+        CardQuery::And(items) => {
+            let mut changed = false;
+            let mut out = Vec::with_capacity(items.len());
+            for item in items {
+                if let Some(rep) = replace_extra_deck_monster_with_pendulum(item) {
+                    changed = true;
+                    if !out.contains(&rep) {
+                        out.push(rep);
+                    }
+                } else if !out.contains(item) {
+                    out.push(item.clone());
+                }
+            }
+            changed.then(|| match out.len() {
+                1 => out.pop().unwrap(),
+                _ => CardQuery::And(out),
+            })
+        }
+        CardQuery::Or(branches) => {
+            let mut changed = false;
+            let mut out = Vec::with_capacity(branches.len());
+            for b in branches {
+                if let Some(rep) = replace_extra_deck_monster_with_pendulum(b) {
+                    changed = true;
+                    out.push(rep);
+                } else {
+                    out.push(b.clone());
+                }
+            }
+            changed.then_some(CardQuery::Or(out))
+        }
+        CardQuery::Except(base, ex) => replace_extra_deck_monster_with_pendulum(base)
+            .map(|new_base| CardQuery::Except(Box::new(new_base), ex.clone())),
+        _ => None,
+    }
+}
+
+fn fallback_extra_deck_only_to_pendulum(
+    query: CardQuery,
+    scope: DeckZoneScope,
+    index: Option<&CardIndex>,
+) -> (CardQuery, DeckZoneScope) {
+    if scope == DeckZoneScope::ExtraDeckOnly
+        && !query_deck_origin_contradicts_scope(&query, scope, false)
+    {
+        if let Some(idx) = index {
+            if !idx.has_any_match(&query) {
+                if let Some(pend_q) = replace_extra_deck_monster_with_pendulum(&query) {
+                    if idx.has_any_match(&pend_q) {
+                        return (pend_q, DeckZoneScope::FaceUpExtraDeckOnly);
+                    }
+                }
+            }
+        }
+    }
+    (query, scope)
+}
+
+/// Intermediate single-pass archetype span resolution that defers whole-card scope-collision
+/// scanning until a caller actually needs the disambiguated label.
+pub struct ConstrainedArchetypeSpan {
+    base_label: String,
+    pub query: CardQuery,
+    disambig_scope: Option<DeckZoneScope>,
+    raw_scope: DeckZoneScope,
+}
+
+impl ConstrainedArchetypeSpan {
+    pub fn into_label_and_query(
+        self,
+        raw_text: &str,
+        span: Span,
+        arch_name: &str,
+    ) -> (String, CardQuery) {
+        self.into_label_and_query_with_index(raw_text, span, arch_name, None)
+    }
+
+    pub fn into_label_and_query_with_index(
+        mut self,
+        raw_text: &str,
+        span: Span,
+        arch_name: &str,
+        index: Option<&CardIndex>,
+    ) -> (String, CardQuery) {
+        if let Some(sc) = self.disambig_scope {
+            let norm_self = normalize_label_for_scope_collision(&self.base_label);
+            if has_conflicting_archetype_scope_in_text(
+                raw_text,
+                span,
+                arch_name,
+                &norm_self,
+                sc,
+                self.raw_scope,
+                index,
+            ) {
+                self.base_label.push_str(sc.disambiguation_suffix());
+            }
+        }
+        (self.base_label, self.query)
+    }
+
+    pub fn into_label_and_query_with_precomputed(
+        mut self,
+        precomputed: &PrecomputedArchetypeClauses<'_>,
+        span: Span,
+        arch_name: &str,
+    ) -> (String, CardQuery) {
+        if let Some(sc) = self.disambig_scope {
+            let norm_self = normalize_label_for_scope_collision(&self.base_label);
+            if precomputed.has_conflicting_scope(span, arch_name, &norm_self, sc, self.raw_scope) {
+                self.base_label.push_str(sc.disambiguation_suffix());
+            }
+        }
+        (self.base_label, self.query)
+    }
+
+    pub fn raw_scope_suffix(&self) -> &'static str {
+        self.raw_scope.disambiguation_suffix()
+    }
+
+    pub fn effective_scope_suffix(&self) -> Option<&'static str> {
+        self.disambig_scope
+            .map(DeckZoneScope::disambiguation_suffix)
+    }
+
+    pub fn base_label(&self) -> &str {
+        &self.base_label
+    }
+}
+
+/// Three-state classification of a quoted archetype span within its enclosing PSCT clause.
+pub enum ArchetypeSpanResolution {
+    /// Span appears in a prohibited (`cannot ...`), self-treatment (`treated as a "X" card`),
+    /// or effect/type-reference (`"X" effect`) position rather than a card requirement NP.
+    ProhibitedOrEffectRef,
+    /// Span is an archetype mention with no additional compound, disjunctive, or pool-narrowing constraints.
+    Unconstrained,
+    /// Span carries conjunctive modifiers, `except` exclusions, disjunctive branches, or a pool-narrowing `DeckZoneScope`.
+    Constrained(ConstrainedArchetypeSpan),
+}
+
+enum SpanResolutionInner {
+    ProhibitedOrEffectRef,
+    Unconstrained(Option<(String, CardQuery)>),
+    Constrained(ConstrainedArchetypeSpan),
+}
+
+struct QuotedArchScopeSummary<'a> {
+    abs_span: Span,
+    arch_name: &'a str,
+    norm_label: String,
+    scope: DeckZoneScope,
+}
+
+struct PrecomputedQuotedClause<'a> {
+    seg_start: usize,
+    seg_end: usize,
+    has_delim: bool,
+    is_pre_semicolon: bool,
+    sent_prefix: &'a str,
+    in_bullet_line: bool,
+    bullet_scope: DeckZoneScope,
+    tokens: Vec<SpannedToken<'a>>,
+    nps: Vec<ParsedRequirementNP<'a>>,
+}
+
+/// Pre-tokenized clause and archetype NP scope table for a card's `raw_text`,
+/// avoiding `O(K * C)` clause re-tokenization and NP re-scanning across `K` archetype spans.
+pub struct PrecomputedArchetypeClauses<'a> {
+    raw_text: &'a str,
+    clauses: Vec<PrecomputedQuotedClause<'a>>,
+    quote_scopes: Vec<QuotedArchScopeSummary<'a>>,
+}
+
+impl<'a> PrecomputedArchetypeClauses<'a> {
+    pub fn new(raw_text: &'a str) -> Self {
+        Self::new_with_index(raw_text, None)
+    }
+
+    pub fn new_with_index(raw_text: &'a str, index: Option<&CardIndex>) -> Self {
+        let mut clauses = Vec::new();
+        let mut quote_scopes = Vec::new();
+        for_each_quote_aware_clause_segment(raw_text, |seg_start, seg_end, delim| {
+            let seg = &raw_text[seg_start..seg_end];
+            if !seg.as_bytes().contains(&b'"') {
+                return false;
+            }
+            let is_pre_semicolon = delim == Some(';');
+            let tokens = tokenize_psct(seg);
+            let in_bullet_line = is_offset_in_bullet_line(raw_text, seg_start);
+            let bullet_scope = if in_bullet_line {
+                find_bullet_intro_scope_in_raw_text_with_tokens(raw_text, seg_start, &tokens)
+            } else {
+                DeckZoneScope::Any
+            };
+            let sent_prefix = enclosing_quote_aware_sentence_prefix(raw_text, seg_start);
+            let mut nps =
+                scan_clause_nps_with_sentence_context(&tokens, sent_prefix, is_pre_semicolon);
+            if bullet_scope != DeckZoneScope::Any {
+                for np in &mut nps {
+                    if np.zone_scope == DeckZoneScope::Any && !np.has_explicit_zone {
+                        np.zone_scope = bullet_scope;
+                    }
+                }
+            }
+            collect_clause_quote_scopes(
+                raw_text,
+                seg,
+                seg_start,
+                is_pre_semicolon,
+                sent_prefix,
+                in_bullet_line,
+                bullet_scope,
+                &tokens,
+                &nps,
+                index,
+                &mut quote_scopes,
+            );
+            clauses.push(PrecomputedQuotedClause {
+                seg_start,
+                seg_end,
+                has_delim: delim.is_some(),
+                is_pre_semicolon,
+                sent_prefix,
+                in_bullet_line,
+                bullet_scope,
+                tokens,
+                nps,
+            });
+            false
+        });
+        Self {
+            raw_text,
+            clauses,
+            quote_scopes,
+        }
+    }
+
+    pub fn resolve_span(
+        &self,
+        span: Span,
+        arch_name: &str,
+        setcode: Option<u16>,
+        category_suffix: &str,
+        index: &CardIndex,
+    ) -> ArchetypeSpanResolution {
+        let target = span.start.min(self.raw_text.len());
+        let Some(cl) = self.clauses.iter().find(|cl| {
+            if cl.has_delim {
+                target >= cl.seg_start && target < cl.seg_end
+            } else {
+                target >= cl.seg_start && target <= cl.seg_end
+            }
+        }) else {
+            return resolve_archetype_span_in_text(
+                self.raw_text,
+                span,
+                arch_name,
+                setcode,
+                category_suffix,
+                index,
+            );
+        };
+        let clause_slice = &self.raw_text[cl.seg_start..cl.seg_end];
+        match resolve_archetype_span_in_clause(
+            clause_slice,
+            cl.seg_start,
+            cl.is_pre_semicolon,
+            cl.sent_prefix,
+            cl.in_bullet_line,
+            cl.bullet_scope,
+            &cl.tokens,
+            &cl.nps,
+            span,
+            arch_name,
+            setcode,
+            category_suffix,
+            Some(index),
+        ) {
+            SpanResolutionInner::ProhibitedOrEffectRef => {
+                ArchetypeSpanResolution::ProhibitedOrEffectRef
+            }
+            SpanResolutionInner::Unconstrained(_) => ArchetypeSpanResolution::Unconstrained,
+            SpanResolutionInner::Constrained(cs) => ArchetypeSpanResolution::Constrained(cs),
+        }
+    }
+
+    fn has_conflicting_scope(
+        &self,
+        target_span: Span,
+        arch_name: &str,
+        norm_self_label: &str,
+        self_scope: DeckZoneScope,
+        raw_self_scope: DeckZoneScope,
+    ) -> bool {
+        self.quote_scopes.iter().any(|qs| {
+            qs.abs_span != target_span
+                && qs.arch_name.eq_ignore_ascii_case(arch_name)
+                && qs.norm_label == norm_self_label
+                && qs.scope != self_scope
+                && qs.scope != raw_self_scope
+        })
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn collect_clause_quote_scopes<'a>(
+    raw_text: &'a str,
+    seg: &'a str,
+    seg_start: usize,
+    is_pre_semicolon: bool,
+    sent_prefix: &str,
+    in_bullet_line: bool,
+    bullet_scope: DeckZoneScope,
+    tokens: &[SpannedToken<'a>],
+    nps: &[ParsedRequirementNP<'a>],
+    index: Option<&CardIndex>,
+    out: &mut Vec<QuotedArchScopeSummary<'a>>,
+) {
+    for qt in tokens {
+        if qt.tok != Token::Quoted {
+            continue;
+        }
+        let q_name = qt.unquoted_inner().trim();
+        if q_name.is_empty() {
+            continue;
+        }
+        let rel_sp = qt.span;
+        let abs_sp = Span::new(seg_start + rel_sp.start, seg_start + rel_sp.end);
+        if crate::db::is_negative_or_excluded_card_reference(raw_text, abs_sp)
+            || crate::db::is_restriction_self_reference(raw_text, abs_sp)
+        {
+            continue;
+        }
+        let is_known_card = index.is_some_and(|idx| idx.lookup_card_id_by_name(q_name).is_some());
+        let detected_cat = crate::ner::detect_archetype_context_with_card_check(
+            q_name,
+            &seg[..rel_sp.start],
+            &seg[rel_sp.end..],
+            is_known_card,
+        );
+        let enclosing_np = nps.iter().find(|np| {
+            np.items
+                .iter()
+                .any(|item| matches!(item, NPItem::Quoted(_, sp) if *sp == rel_sp))
+        });
+        if let Some(np) = enclosing_np {
+            if is_np_prohibited_or_effect_reference(np, tokens) {
+                continue;
+            }
+            let cat_suf = detected_cat
+                .as_deref()
+                .unwrap_or_else(|| np.head_cat.canonical_singular());
+            if cats_imply_fixed_deck_origin(&np.resolve_categories(), cat_suf) {
+                continue;
+            }
+            let other_lbl = np.format_compound_or_disjunct_archetype_label(q_name, cat_suf, None);
+            let explicit_origin = np.items.iter().find_map(|item| match item {
+                NPItem::DeckOrigin(o) => Some(*o),
+                _ => None,
+            });
+            let other_scope = np.effective_deck_scope(explicit_origin);
+            out.push(QuotedArchScopeSummary {
+                abs_span: abs_sp,
+                arch_name: q_name,
+                norm_label: normalize_label_for_scope_collision(&other_lbl),
+                scope: other_scope,
+            });
+        } else if let Some(cat_suf) = detected_cat {
+            if is_non_np_quote_prohibited_or_effect_reference(tokens, rel_sp)
+                || cats_imply_fixed_deck_origin(&[], &cat_suf)
+            {
+                continue;
+            }
+            let other_lbl = format_archetype_label(q_name, &cat_suf);
+            let (mut other_scope, fb_explicit, _, _) = infer_non_np_quote_zone_scope_with_prefix(
+                tokens,
+                rel_sp,
+                is_pre_semicolon,
+                sent_prefix,
+            );
+            if other_scope == DeckZoneScope::Any && !fb_explicit && in_bullet_line {
+                other_scope = bullet_scope;
+            }
+            out.push(QuotedArchScopeSummary {
+                abs_span: abs_sp,
+                arch_name: q_name,
+                norm_label: normalize_label_for_scope_collision(&other_lbl),
+                scope: other_scope,
+            });
+        }
+    }
+}
+
+fn resolve_archetype_span_inner(
+    raw_text: &str,
+    span: Span,
+    arch_name: &str,
+    setcode: Option<u16>,
+    category_suffix: &str,
+    index: Option<&CardIndex>,
+) -> SpanResolutionInner {
+    let (clause_start, clause_end, is_pre_semicolon) =
+        enclosing_quote_aware_clause_bounds(raw_text, span);
+    let clause_slice = &raw_text[clause_start..clause_end];
+    let sent_prefix = enclosing_quote_aware_sentence_prefix(raw_text, clause_start);
+    let tokens = tokenize_psct(clause_slice);
+    let in_bullet_line = is_offset_in_bullet_line(raw_text, span.start);
+    let bullet_scope = if in_bullet_line {
+        find_bullet_intro_scope_in_raw_text_with_tokens(raw_text, clause_start, &tokens)
+    } else {
+        DeckZoneScope::Any
+    };
+    let mut nps = scan_clause_nps_with_sentence_context(&tokens, sent_prefix, is_pre_semicolon);
+    if bullet_scope != DeckZoneScope::Any {
+        for np in &mut nps {
+            if np.zone_scope == DeckZoneScope::Any && !np.has_explicit_zone {
+                np.zone_scope = bullet_scope;
+            }
+        }
+    }
+    resolve_archetype_span_in_clause(
+        clause_slice,
+        clause_start,
+        is_pre_semicolon,
+        sent_prefix,
+        in_bullet_line,
+        bullet_scope,
+        &tokens,
+        &nps,
+        span,
+        arch_name,
+        setcode,
+        category_suffix,
+        index,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn resolve_archetype_span_in_clause(
+    clause_slice: &str,
+    clause_start: usize,
+    is_pre_semicolon: bool,
+    sent_prefix: &str,
+    in_bullet_line: bool,
+    bullet_scope: DeckZoneScope,
+    tokens: &[SpannedToken<'_>],
+    nps: &[ParsedRequirementNP<'_>],
+    span: Span,
+    arch_name: &str,
+    setcode: Option<u16>,
+    category_suffix: &str,
+    index: Option<&CardIndex>,
+) -> SpanResolutionInner {
+    let rel_span = Span::new(
+        span.start.saturating_sub(clause_start),
+        span.end.saturating_sub(clause_start),
+    );
+    if let Some(found_np) = nps.iter().find(|np| {
+        np.items
+            .iter()
+            .any(|item| matches!(item, NPItem::Quoted(_, sp) if *sp == rel_span))
+    }) {
+        if is_np_prohibited_or_effect_reference(found_np, tokens) {
+            return SpanResolutionInner::ProhibitedOrEffectRef;
+        }
+        let mut np = found_np.clone();
+        if np.only_pendulum_zone {
+            if let Some(idx) = index {
+                let p_probe = CardQuery::And(vec![
+                    CardQuery::Archetype {
+                        name: arch_name.to_string(),
+                        setcode,
+                    },
+                    CardQuery::Category(CardCategoryFilter::PendulumMonster),
+                ]);
+                if !idx.has_any_match(&p_probe) {
+                    np.only_pendulum_zone = false;
+                }
+            }
+        }
+        let base_label =
+            np.format_compound_or_disjunct_archetype_label(arch_name, category_suffix, index);
+        let raw_scope = np.zone_scope;
+        let mut eff_scope = raw_scope;
+        let has_explicit_origin = np.has_explicit_deck_origin();
+        let resolved_np_cats = np.resolve_categories();
+        let had_explicit_pendulum = resolved_np_cats.contains(&CardCategoryFilter::PendulumMonster)
+            || category_filter_from_suffix(category_suffix)
+                == Some(CardCategoryFilter::PendulumMonster);
+        let implies_fixed_origin = cats_imply_fixed_deck_origin(&resolved_np_cats, category_suffix);
+        let after_tokens =
+            crate::lexer::slice_tokens_in_span(tokens, Span::new(rel_span.end, clause_slice.len()));
+        let mut query =
+            np.build_compound_archetype_query_opt(arch_name, setcode, category_suffix, index);
+        let mut scope_excludes_cards = true;
+        let mut has_post_except = false;
+        if let Some(idx) = index {
+            has_post_except = matches!(
+                attach_except_clause_with_tokens(CardQuery::NamedCard(0), after_tokens, idx),
+                CardQuery::Except(..)
+            );
+            if np.except_names.is_empty() && !matches!(query, CardQuery::Or(..)) && has_post_except
+            {
+                query = attach_except_clause_with_tokens(query, after_tokens, idx);
+            }
+            (query, eff_scope) = fallback_extra_deck_only_to_pendulum(query, eff_scope, Some(idx));
+            if eff_scope == DeckZoneScope::ExtraDeckOnly
+                && !had_explicit_pendulum
+                && query_contains_pendulum_filter(&query)
+            {
+                eff_scope = DeckZoneScope::FaceUpExtraDeckOnly;
+            }
+            if raw_scope != DeckZoneScope::Any && !has_explicit_origin {
+                np.post_origin = None;
+                np.summon_subtype_mask = 0;
+                np.is_cost_to_hand = false;
+                np.zone_scope = DeckZoneScope::Any;
+                let mut unscoped_q = np.build_compound_archetype_query_opt(
+                    arch_name,
+                    setcode,
+                    category_suffix,
+                    index,
+                );
+                if np.except_names.is_empty()
+                    && !matches!(unscoped_q, CardQuery::Or(..))
+                    && has_post_except
+                {
+                    unscoped_q = attach_except_clause_with_tokens(unscoped_q, after_tokens, idx);
+                }
+                if idx.has_any_match(&query) {
+                    let diff_probe =
+                        CardQuery::Except(Box::new(unscoped_q.clone()), Box::new(query.clone()));
+                    if !idx.has_any_match(&diff_probe) {
+                        scope_excludes_cards = false;
+                        query = unscoped_q;
+                    }
+                }
+            }
+        }
+        let quoted_count = np
+            .items
+            .iter()
+            .filter(|item| matches!(item, NPItem::Quoted(..)))
+            .count();
+        let has_disjunct = quoted_count == 1
+            && index.is_some_and(|idx| !np.build_disjunct_unquoted_queries(idx).is_empty());
+        let is_constrained = (eff_scope != DeckZoneScope::Any && scope_excludes_cards)
+            || has_explicit_origin
+            || cats_narrow_category_suffix(&resolved_np_cats, category_suffix)
+            || np.format_compound_archetype_label(arch_name, category_suffix)
+                != format_archetype_label(arch_name, category_suffix)
+            || !np.except_names.is_empty()
+            || has_post_except
+            || has_disjunct;
+        if !is_constrained {
+            return SpanResolutionInner::Unconstrained(Some((base_label, query)));
+        }
+        let disambig_scope = (eff_scope != DeckZoneScope::Any
+            && scope_excludes_cards
+            && !has_explicit_origin
+            && !implies_fixed_origin)
+            .then_some(eff_scope);
+        return SpanResolutionInner::Constrained(ConstrainedArchetypeSpan {
+            base_label,
+            query,
+            disambig_scope,
+            raw_scope,
+        });
+    }
+
+    if is_non_np_quote_prohibited_or_effect_reference(tokens, rel_span) {
+        return SpanResolutionInner::ProhibitedOrEffectRef;
+    }
+    let implied_summon_monster = (category_suffix.is_empty()
+        || category_suffix.eq_ignore_ascii_case("card")
+        || category_suffix.eq_ignore_ascii_case("cards"))
+        && index.is_none_or(|idx| idx.lookup_card_id_by_name(arch_name).is_none())
+        && is_bare_quote_direct_object_of_active_summon(tokens, rel_span);
+    let eff_cat_suffix = if implied_summon_monster {
+        "monster"
+    } else {
+        category_suffix
+    };
+    let (mut fallback_scope, fb_explicit, fb_cost_to_hand, fb_sum_mask) =
+        infer_non_np_quote_zone_scope_with_prefix(tokens, rel_span, is_pre_semicolon, sent_prefix);
+    if fallback_scope == DeckZoneScope::Any && !fb_explicit && in_bullet_line {
+        fallback_scope = bullet_scope;
+    }
+    if fallback_scope != DeckZoneScope::Any
+        || fb_sum_mask != 0
+        || (implied_summon_monster && !category_suffix.eq_ignore_ascii_case("monster"))
+    {
+        let caller_base_q = build_archetype_query(arch_name, setcode, category_suffix);
+        let base_q = build_archetype_query(arch_name, setcode, eff_cat_suffix);
+        let mut scoped_q = apply_zone_scope_and_dest_to_query(
+            base_q.clone(),
+            fallback_scope,
+            fb_cost_to_hand,
+            index,
+        );
+        scoped_q = apply_summon_subtype_mask_to_query(scoped_q, fb_sum_mask);
+        let eff_fb_scope = if fallback_scope == DeckZoneScope::ExtraDeckOnly
+            && !query_contains_pendulum_filter(&base_q)
+            && query_contains_pendulum_filter(&scoped_q)
+        {
+            DeckZoneScope::FaceUpExtraDeckOnly
+        } else {
+            fallback_scope
+        };
+        if let Some(idx) = index {
+            if idx.has_any_match(&scoped_q) {
+                let diff_probe =
+                    CardQuery::Except(Box::new(caller_base_q), Box::new(scoped_q.clone()));
+                if !idx.has_any_match(&diff_probe) {
+                    return SpanResolutionInner::Unconstrained(None);
+                }
+            }
+        }
+        let base_label = format_archetype_label(arch_name, eff_cat_suffix);
+        let scope_narrows_monster = eff_fb_scope != DeckZoneScope::Any
+            && index.is_none_or(|idx| {
+                if !idx.has_any_match(&scoped_q) {
+                    return true;
+                }
+                let m_diff = CardQuery::Except(Box::new(base_q), Box::new(scoped_q.clone()));
+                idx.has_any_match(&m_diff)
+            });
+        let disambig_scope = (scope_narrows_monster
+            && !cats_imply_fixed_deck_origin(&[], eff_cat_suffix))
+        .then_some(eff_fb_scope);
+        return SpanResolutionInner::Constrained(ConstrainedArchetypeSpan {
+            base_label,
+            query: scoped_q,
+            disambig_scope,
+            raw_scope: fallback_scope,
+        });
+    }
+    SpanResolutionInner::Unconstrained(None)
+}
+
+/// Classifies a quoted archetype span in a single clause tokenization pass into
+/// `ProhibitedOrEffectRef`, `Unconstrained`, or `Constrained(ConstrainedArchetypeSpan)`.
+pub fn resolve_archetype_span_in_text(
+    raw_text: &str,
+    span: Span,
+    arch_name: &str,
+    setcode: Option<u16>,
+    category_suffix: &str,
+    index: &CardIndex,
+) -> ArchetypeSpanResolution {
+    match resolve_archetype_span_inner(
+        raw_text,
+        span,
+        arch_name,
+        setcode,
+        category_suffix,
+        Some(index),
+    ) {
+        SpanResolutionInner::ProhibitedOrEffectRef => {
+            ArchetypeSpanResolution::ProhibitedOrEffectRef
+        }
+        SpanResolutionInner::Unconstrained(_) => ArchetypeSpanResolution::Unconstrained,
+        SpanResolutionInner::Constrained(cs) => ArchetypeSpanResolution::Constrained(cs),
+    }
+}
+
+/// Resolves a constrained/disjunctive archetype span in a single clause tokenization pass,
+/// returning `None` when the span is unconstrained or prohibited/excluded.
+pub fn resolve_constrained_archetype_in_text(
+    raw_text: &str,
+    span: Span,
+    arch_name: &str,
+    setcode: Option<u16>,
+    category_suffix: &str,
+    index: &CardIndex,
+) -> Option<ConstrainedArchetypeSpan> {
+    match resolve_archetype_span_in_text(raw_text, span, arch_name, setcode, category_suffix, index)
+    {
+        ArchetypeSpanResolution::Constrained(cs) => Some(cs),
+        ArchetypeSpanResolution::ProhibitedOrEffectRef | ArchetypeSpanResolution::Unconstrained => {
+            None
+        }
+    }
+}
+
+/// Resolves the enclosing `ParsedRequirementNP`'s compound/scoped `(label, CardQuery)` for a
+/// quoted archetype at `span` in `raw_text`, including same-card scope disambiguation (`" (Main Deck)"` / `" (Extra Deck)"`).
+pub fn resolve_archetype_scoped_in_text(
+    raw_text: &str,
+    span: Span,
+    arch_name: &str,
+    setcode: Option<u16>,
+    category_suffix: &str,
+    index: Option<&CardIndex>,
+) -> Option<(String, CardQuery)> {
+    match resolve_archetype_span_inner(raw_text, span, arch_name, setcode, category_suffix, index) {
+        SpanResolutionInner::ProhibitedOrEffectRef => None,
+        SpanResolutionInner::Unconstrained(pair) => pair,
+        SpanResolutionInner::Constrained(cs) => {
+            Some(cs.into_label_and_query_with_index(raw_text, span, arch_name, index))
+        }
+    }
+}
+
+fn has_conflicting_archetype_scope_in_text(
+    raw_text: &str,
+    target_span: Span,
+    arch_name: &str,
+    norm_self_label: &str,
+    self_scope: DeckZoneScope,
+    raw_self_scope: DeckZoneScope,
+    index: Option<&CardIndex>,
+) -> bool {
+    for_each_quote_aware_clause_segment(raw_text, |seg_start, seg_end, delim| {
+        check_clause_for_conflicting_arch_scope(
+            raw_text,
+            seg_start,
+            seg_end,
+            delim == Some(';'),
+            target_span,
+            arch_name,
+            norm_self_label,
+            self_scope,
+            raw_self_scope,
+            index,
+        )
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn check_clause_for_conflicting_arch_scope(
+    raw_text: &str,
+    seg_start: usize,
+    seg_end: usize,
+    is_pre_semicolon: bool,
+    target_span: Span,
+    arch_name: &str,
+    norm_self_label: &str,
+    self_scope: DeckZoneScope,
+    raw_self_scope: DeckZoneScope,
+    index: Option<&CardIndex>,
+) -> bool {
+    let seg = &raw_text[seg_start..seg_end];
+    if !contains_ignore_ascii_case(seg, arch_name) {
+        return false;
+    }
+    let tokens = tokenize_psct(seg);
+    let in_bullet_line = is_offset_in_bullet_line(raw_text, seg_start);
+    let bullet_scope = if in_bullet_line {
+        find_bullet_intro_scope_in_raw_text_with_tokens(raw_text, seg_start, &tokens)
+    } else {
+        DeckZoneScope::Any
+    };
+    let sent_prefix = enclosing_quote_aware_sentence_prefix(raw_text, seg_start);
+    let mut nps = scan_clause_nps_with_sentence_context(&tokens, sent_prefix, is_pre_semicolon);
+    if bullet_scope != DeckZoneScope::Any {
+        for np in &mut nps {
+            if np.zone_scope == DeckZoneScope::Any && !np.has_explicit_zone {
+                np.zone_scope = bullet_scope;
+            }
+        }
+    }
+    for qt in &tokens {
+        if qt.tok != Token::Quoted {
+            continue;
+        }
+        let q_name = qt.unquoted_inner().trim();
+        let rel_sp = qt.span;
+        let abs_sp = Span::new(seg_start + rel_sp.start, seg_start + rel_sp.end);
+        if abs_sp == target_span || !q_name.eq_ignore_ascii_case(arch_name) {
+            continue;
+        }
+        if crate::db::is_negative_or_excluded_card_reference(raw_text, abs_sp)
+            || crate::db::is_restriction_self_reference(raw_text, abs_sp)
+        {
+            continue;
+        }
+        let is_known_card = index.is_some_and(|idx| idx.lookup_card_id_by_name(q_name).is_some());
+        let detected_cat = crate::ner::detect_archetype_context_with_card_check(
+            q_name,
+            &seg[..rel_sp.start],
+            &seg[rel_sp.end..],
+            is_known_card,
+        );
+        let enclosing_np = nps.iter().find(|np| {
+            np.items
+                .iter()
+                .any(|item| matches!(item, NPItem::Quoted(_, sp) if *sp == rel_sp))
+        });
+        if let Some(np) = enclosing_np {
+            if is_np_prohibited_or_effect_reference(np, &tokens) {
+                continue;
+            }
+            let cat_suf = detected_cat
+                .as_deref()
+                .unwrap_or_else(|| np.head_cat.canonical_singular());
+            if cats_imply_fixed_deck_origin(&np.resolve_categories(), cat_suf) {
+                continue;
+            }
+            let other_lbl =
+                np.format_compound_or_disjunct_archetype_label(arch_name, cat_suf, None);
+            let explicit_origin = np.items.iter().find_map(|item| match item {
+                NPItem::DeckOrigin(o) => Some(*o),
+                _ => None,
+            });
+            let other_scope = np.effective_deck_scope(explicit_origin);
+            if normalize_label_for_scope_collision(&other_lbl) == norm_self_label
+                && other_scope != self_scope
+                && other_scope != raw_self_scope
+            {
+                return true;
+            }
+        } else if let Some(cat_suf) = detected_cat {
+            if is_non_np_quote_prohibited_or_effect_reference(&tokens, rel_sp)
+                || cats_imply_fixed_deck_origin(&[], &cat_suf)
+            {
+                continue;
+            }
+            let other_lbl = format_archetype_label(arch_name, &cat_suf);
+            let (mut other_scope, fb_explicit, ..) = infer_non_np_quote_zone_scope_with_prefix(
+                &tokens,
+                rel_sp,
+                is_pre_semicolon,
+                sent_prefix,
+            );
+            if other_scope == DeckZoneScope::Any && !fb_explicit && in_bullet_line {
+                other_scope = bullet_scope;
+            }
+            if normalize_label_for_scope_collision(&other_lbl) == norm_self_label
+                && other_scope != self_scope
+                && other_scope != raw_self_scope
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 /// Resolves the enclosing `ParsedRequirementNP`'s compound archetype label when the quoted
 /// archetype at `span` in `raw_text` has compound modifiers (e.g., `Level 4 or lower "Appliancer" monster`
-/// or `Level 4 "Springans" monsters`).
+/// or `Level 4 "Springans" monsters`) or same-card deck-scope collisions.
 pub fn resolve_archetype_compound_label_in_text(
     raw_text: &str,
     span: Span,
     arch_name: &str,
     category_suffix: &str,
 ) -> Option<String> {
-    let clause_start = raw_text[..span.start.min(raw_text.len())]
-        .rfind([':', ';', '.', '\n'])
-        .map(|i| i + 1)
-        .unwrap_or(0);
-    let clause_end = raw_text[span.end.min(raw_text.len())..]
-        .find([':', ';', '.', '\n'])
-        .map(|i| span.end + i)
-        .unwrap_or(raw_text.len());
-    let clause_slice = &raw_text[clause_start..clause_end];
-    let rel_span = Span::new(
-        span.start.saturating_sub(clause_start),
-        span.end.saturating_sub(clause_start),
-    );
-    let tokens = tokenize_psct(clause_slice);
-    let nps = scan_clause_nps(&tokens);
-    let np = nps.iter().find(|np| {
-        np.items
-            .iter()
-            .any(|item| matches!(item, NPItem::Quoted(_, sp) if *sp == rel_span))
-    })?;
-    let compound = np.format_compound_archetype_label(arch_name, category_suffix);
-    if compound != format_archetype_label(arch_name, category_suffix) {
-        Some(compound)
+    let (label, _) =
+        resolve_archetype_scoped_in_text(raw_text, span, arch_name, None, category_suffix, None)?;
+    if label != format_archetype_label(arch_name, category_suffix) {
+        Some(label)
     } else {
         None
     }
@@ -4095,7 +6322,7 @@ pub fn resolve_archetype_compound_label_in_text(
 
 /// Returns `true` when the quoted archetype at `span` in `raw_text` is enclosed inside a
 /// `ParsedRequirementNP` that adds conjunctive `Level/Rank/Link`, `Attribute`, `Race`, `PostStat`,
-/// `Except`, or disjunctive `or` constraints to `arch_name`.
+/// `Except`, `DeckZoneScope`, or disjunctive `or` constraints to `arch_name`.
 pub fn is_archetype_span_constrained_or_disjunctive(
     raw_text: &str,
     span: Span,
@@ -4103,46 +6330,63 @@ pub fn is_archetype_span_constrained_or_disjunctive(
     category_suffix: &str,
     index: &CardIndex,
 ) -> bool {
-    let clause_start = raw_text[..span.start.min(raw_text.len())]
-        .rfind([':', ';', '.', '\n'])
-        .map(|i| i + 1)
-        .unwrap_or(0);
-    let clause_end = raw_text[span.end.min(raw_text.len())..]
-        .find([':', ';', '.', '\n'])
-        .map(|i| span.end + i)
-        .unwrap_or(raw_text.len());
-    let clause_slice = &raw_text[clause_start..clause_end];
-    let rel_span = Span::new(
-        span.start.saturating_sub(clause_start),
-        span.end.saturating_sub(clause_start),
-    );
-    let tokens = tokenize_psct(clause_slice);
-    let nps = scan_clause_nps(&tokens);
-    let Some(np) = nps.iter().find(|np| {
-        np.items
-            .iter()
-            .any(|item| matches!(item, NPItem::Quoted(_, sp) if *sp == rel_span))
-    }) else {
+    let setcode = index.lookup_archetype_setcode(arch_name);
+    resolve_constrained_archetype_in_text(
+        raw_text,
+        span,
+        arch_name,
+        setcode,
+        category_suffix,
+        index,
+    )
+    .is_some()
+}
+
+fn has_np_head_after_deck_origin(tokens: &[SpannedToken<'_>], start: usize) -> bool {
+    let mut k = start;
+    while k < tokens.len() {
+        let t = &tokens[k];
+        if t.in_paren {
+            return false;
+        }
+        if matches!(
+            t.tok,
+            Token::HeadCategory(HeadCategory::Tuner | HeadCategory::NonTuner)
+        ) {
+            if tokens
+                .get(k + 1)
+                .is_some_and(|nt| !nt.in_paren && matches!(nt.tok, Token::HeadCategory(_)))
+            {
+                k += 1;
+                continue;
+            }
+            return true;
+        }
+        if matches!(t.tok, Token::HeadCategory(_)) {
+            return true;
+        }
+        if is_modifier_token(t.tok)
+            || is_non_quoted_at(tokens, k)
+            || is_non_structural_adj(t)
+            || classify_deck_origin_token(t).is_some()
+            || matches!(
+                t.tok,
+                Token::Number(_)
+                    | Token::CmpOp(_)
+                    | Token::Comma
+                    | Token::Or
+                    | Token::And
+                    | Token::AndOr
+                    | Token::Slash
+                    | Token::Through
+            )
+        {
+            k += 1;
+            continue;
+        }
         return false;
-    };
-    let quoted_count = np
-        .items
-        .iter()
-        .filter(|item| matches!(item, NPItem::Quoted(..)))
-        .count();
-    let has_post_except = matches!(
-        attach_except_clause(
-            CardQuery::NamedCard(0),
-            &clause_slice[rel_span.end.min(clause_slice.len())..],
-            index
-        ),
-        CardQuery::Except(..)
-    );
-    np.format_compound_archetype_label(arch_name, category_suffix)
-        != format_archetype_label(arch_name, category_suffix)
-        || !np.except_names.is_empty()
-        || has_post_except
-        || (quoted_count == 1 && !np.build_disjunct_unquoted_queries(index).is_empty())
+    }
+    false
 }
 
 fn is_excluded_start_in_tokens(tokens: &[SpannedToken<'_>], pos: usize) -> bool {
@@ -4157,18 +6401,63 @@ fn is_excluded_start_in_tokens(tokens: &[SpannedToken<'_>], pos: usize) -> bool 
             return true;
         }
         if pos > 0
-            && matches!(
-                tokens[pos - 1].slice.to_ascii_lowercase().as_str(),
-                "the" | "your" | "their" | "either" | "opponent's" | "on" | "from"
-            )
+            && tokens[pos - 1].is_any_word(&[
+                "the",
+                "your",
+                "their",
+                "either",
+                "opponent's",
+                "on",
+                "from",
+            ])
         {
             return true;
+        }
+    }
+    if matches!(
+        classify_deck_origin_token(&tokens[pos]),
+        Some(DeckOriginMod::Extra | DeckOriginMod::Main)
+    ) && pos > 0
+    {
+        let mut p = pos;
+        while p > 0
+            && tokens[p - 1].is_any_word(&[
+                "your",
+                "their",
+                "the",
+                "either",
+                "player's",
+                "opponent's",
+                "both",
+                "players'",
+                "owner's",
+                "face-up",
+                "face-down",
+            ])
+        {
+            p -= 1;
+        }
+        if p > 0 {
+            if tokens[p - 1].is_any_word(&["from", "in", "into", "to"]) {
+                return true;
+            }
+            if tokens[p - 1].slice.eq_ignore_ascii_case("of")
+                && ((p >= 2 && tokens[p - 2].is_any_word(&["top", "bottom"]))
+                    || !has_np_head_after_deck_origin(tokens, pos + 1))
+            {
+                return true;
+            }
         }
     }
     if pos == 0 {
         return false;
     }
-    if matches!(tokens[pos - 1].tok, Token::MentionsMarker | Token::Except) {
+    if matches!(tokens[pos - 1].tok, Token::MentionsMarker | Token::Except)
+        || (tokens[pos].tok == Token::Quoted
+            && tokens[pos - 1].in_paren == tokens[pos].in_paren
+            && tokens[pos - 1].tok == Token::Word
+            && tokens[pos - 1].slice.eq_ignore_ascii_case("non-"))
+    {
         return true;
     }
     if pos >= 2
@@ -4229,9 +6518,3961 @@ fn is_excluded_start_in_tokens(tokens: &[SpannedToken<'_>], pos: usize) -> bool 
     false
 }
 
-/// Scans `tokens` for all `ParsedRequirementNP` spans using `winnow`.
+#[inline]
+const fn duel_zone_bit(z: DuelZone) -> u8 {
+    match z {
+        DuelZone::Deck => ZONE_DECK,
+        DuelZone::Hand => ZONE_HAND,
+        DuelZone::ExtraDeck => ZONE_EXTRA,
+        DuelZone::MonsterZone
+        | DuelZone::SpellTrapZone
+        | DuelZone::Field
+        | DuelZone::GY
+        | DuelZone::Banished
+        | DuelZone::XyzMaterial => ZONE_OTHER,
+    }
+}
+
+#[inline]
+fn duel_zone_dest_bit(z: DuelZone, slice: &str) -> u8 {
+    if z == DuelZone::Deck && starts_with_ignore_ascii_case(slice, "main") {
+        ZONE_MAIN_DECK
+    } else {
+        duel_zone_bit(z)
+    }
+}
+
+fn is_on_top_or_bottom_of_at<'a, F>(len: usize, tok_at: F, on_idx: usize) -> bool
+where
+    F: Fn(usize) -> &'a SpannedToken<'a>,
+{
+    if on_idx >= len {
+        return false;
+    }
+    let t = tok_at(on_idx);
+    if t.in_paren || !t.slice.eq_ignore_ascii_case("on") {
+        return false;
+    }
+    let mut cur = on_idx + 1;
+    if cur < len && !tok_at(cur).in_paren && tok_at(cur).slice.eq_ignore_ascii_case("the") {
+        cur += 1;
+    }
+    if cur >= len || tok_at(cur).in_paren || !tok_at(cur).is_any_word(&["top", "bottom"]) {
+        return false;
+    }
+    cur += 1;
+    if cur < len
+        && !tok_at(cur).in_paren
+        && matches!(tok_at(cur).tok, Token::Or | Token::And | Token::AndOr)
+    {
+        let mut c2 = cur + 1;
+        if c2 < len && !tok_at(c2).in_paren && tok_at(c2).slice.eq_ignore_ascii_case("the") {
+            c2 += 1;
+        }
+        if c2 < len && !tok_at(c2).in_paren && tok_at(c2).is_any_word(&["top", "bottom"]) {
+            cur = c2 + 1;
+        }
+    }
+    cur < len && !tok_at(cur).in_paren && tok_at(cur).slice.eq_ignore_ascii_case("of")
+}
+
+#[inline]
+fn is_on_top_or_bottom_of(tokens: &[SpannedToken<'_>], on_idx: usize) -> bool {
+    is_on_top_or_bottom_of_at(tokens.len(), |i| &tokens[i], on_idx)
+}
+
+fn has_upcoming_zone_target(tokens: &[SpannedToken<'_>], start: usize) -> bool {
+    let mut k = start;
+    while k < tokens.len() && k < start + 7 {
+        let tk = &tokens[k];
+        if tk.in_paren {
+            k += 1;
+            continue;
+        }
+        if is_clause_subject_transition(tokens, k) {
+            return false;
+        }
+        if matches!(tk.tok, Token::Zone(_))
+            || (tk.tok == Token::SubType(SubTypeToken::Field)
+                && tk.slice.eq_ignore_ascii_case("field"))
+        {
+            return true;
+        }
+        if is_zone_filler_word(tk)
+            || tk.is_any_word(&[
+                "each",
+                "face-up",
+                "face-down",
+                "your",
+                "their",
+                "opponent",
+                "side",
+            ])
+        {
+            k += 1;
+            continue;
+        }
+        break;
+    }
+    false
+}
+
+fn match_that_began_duel_origin(
+    tokens: &[SpannedToken<'_>],
+    that_idx: usize,
+) -> Option<(DeckOriginMod, usize)> {
+    let t = tokens.get(that_idx)?;
+    if t.in_paren || t.tok != Token::That {
+        return None;
+    }
+    let began = tokens.get(that_idx + 1)?;
+    if began.in_paren || !began.is_any_word(&["began", "started"]) {
+        return None;
+    }
+    let mut cur = that_idx + 2;
+    if tokens
+        .get(cur)
+        .is_some_and(|tk| !tk.in_paren && tk.slice.eq_ignore_ascii_case("the"))
+        && tokens
+            .get(cur + 1)
+            .is_some_and(|tk| !tk.in_paren && tk.slice.eq_ignore_ascii_case("duel"))
+    {
+        cur += 2;
+    }
+    if !tokens
+        .get(cur)
+        .is_some_and(|tk| !tk.in_paren && tk.slice.eq_ignore_ascii_case("in"))
+    {
+        return None;
+    }
+    cur += 1;
+    while let Some(tk) = tokens.get(cur) {
+        if tk.in_paren {
+            break;
+        }
+        if let Some(origin) = classify_deck_origin_token(tk) {
+            return Some((origin, cur + 1));
+        }
+        if is_zone_filler_word(tk) || tk.slice.eq_ignore_ascii_case("its") {
+            cur += 1;
+            continue;
+        }
+        break;
+    }
+    None
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ZonePrepMode {
+    None,
+    Source,
+    Dest,
+}
+
+fn is_zone_filler_word(t: &SpannedToken<'_>) -> bool {
+    t.is_any_word(&[
+        "a",
+        "an",
+        "your",
+        "their",
+        "the",
+        "either",
+        "player's",
+        "opponent's",
+        "both",
+        "players'",
+        "owner's",
+        "top",
+        "bottom",
+        "of",
+        "currently",
+        "directly",
+    ])
+}
+
+fn is_clause_subject_transition(tokens: &[SpannedToken<'_>], k: usize) -> bool {
+    let Some(t) = tokens.get(k) else {
+        return false;
+    };
+    if t.in_paren {
+        return false;
+    }
+    let next_idx = if t.slice.eq_ignore_ascii_case("you") {
+        Some(k + 1)
+    } else if (t.is_any_word(&["your", "the"])
+        && tokens
+            .get(k + 1)
+            .is_some_and(|nt| !nt.in_paren && nt.slice.eq_ignore_ascii_case("opponent")))
+        || (t.is_any_word(&["each", "either", "both", "neither"])
+            && tokens
+                .get(k + 1)
+                .is_some_and(|nt| !nt.in_paren && nt.is_any_word(&["player", "players"])))
+    {
+        Some(k + 2)
+    } else {
+        None
+    };
+    next_idx.and_then(|ni| tokens.get(ni)).is_some_and(|vt| {
+        !vt.in_paren
+            && (matches!(vt.tok, Token::ActionVerb(_) | Token::YouCanOnly)
+                || vt.is_any_word(&[
+                    "can", "cannot", "can't", "must", "may", "will", "would", "also", "choose",
+                    "select", "take", "pick", "apply", "activate", "make", "gain",
+                ]))
+    })
+}
+
+fn is_in_conditional_antecedent(tokens: &[SpannedToken<'_>], pos: usize) -> bool {
+    let clamped = pos.min(tokens.len());
+    for k in (0..clamped).rev() {
+        let t = &tokens[k];
+        if t.in_paren {
+            continue;
+        }
+        if matches!(
+            t.tok,
+            Token::Colon | Token::Semicolon | Token::Period | Token::Conjunction(_)
+        ) {
+            return false;
+        }
+        if t.tok == Token::Comma
+            && tokens.get(k + 1).is_some_and(|nt| {
+                !nt.in_paren
+                    && (matches!(nt.tok, Token::ActionVerb(_) | Token::YouCanOnly)
+                        || is_clause_subject_transition(tokens, k + 1))
+            })
+        {
+            return false;
+        }
+        if t.is_any_word(&["if", "when", "while", "unless"]) {
+            return true;
+        }
+    }
+    false
+}
+
+fn has_upcoming_zone_phrase(tokens: &[SpannedToken<'_>], start: usize) -> bool {
+    let mut k = start;
+    while k < tokens.len() && k < start + 8 {
+        let tk = &tokens[k];
+        if tk.in_paren {
+            k += 1;
+            continue;
+        }
+        if is_clause_subject_transition(tokens, k) {
+            return false;
+        }
+        if matches!(tk.tok, Token::Zone(_))
+            || (tk.tok == Token::SubType(SubTypeToken::Field)
+                && tk.slice.eq_ignore_ascii_case("field"))
+            || tk.is_any_word(&[
+                "from",
+                "in",
+                "on",
+                "to",
+                "into",
+                "control",
+                "controls",
+                "controlled",
+            ])
+        {
+            return true;
+        }
+        if matches!(tk.tok, Token::Comma | Token::Number(_) | Token::UpToKw)
+            || is_zone_filler_word(tk)
+            || tk.is_any_word(&[
+                "each",
+                "face-up",
+                "face-down",
+                "is",
+                "are",
+                "was",
+                "were",
+                "your",
+                "their",
+                "opponent",
+                "side",
+                "they",
+                "you",
+                "different",
+                "name",
+                "names",
+            ])
+        {
+            k += 1;
+            continue;
+        }
+        break;
+    }
+    false
+}
+
+fn try_skip_conjoined_named_card(tokens: &[SpannedToken<'_>], conn_idx: usize) -> Option<usize> {
+    let mut cur = conn_idx;
+    while cur < tokens.len() {
+        let prev = cur;
+        if tokens[cur].tok == Token::Comma {
+            cur += 1;
+        }
+        if cur < tokens.len() && matches!(tokens[cur].tok, Token::Or | Token::And | Token::AndOr) {
+            cur += 1;
+        }
+        if cur == prev {
+            break;
+        }
+        while cur < tokens.len()
+            && (matches!(tokens[cur].tok, Token::Number(1))
+                || tokens[cur].is_any_word(&["a", "an", "the"]))
+        {
+            cur += 1;
+        }
+        if cur < tokens.len() && tokens[cur].tok == Token::Quoted {
+            let after_q = cur + 1;
+            let followed_by_np_tail = tokens.get(after_q).is_some_and(|nt| {
+                !nt.in_paren
+                    && (matches!(nt.tok, Token::HeadCategory(_))
+                        || is_modifier_token(nt.tok)
+                        || classify_deck_origin_token(nt).is_some())
+            });
+            if followed_by_np_tail {
+                return None;
+            }
+            cur += 1;
+        } else {
+            return None;
+        }
+    }
+    (cur > conn_idx).then_some(cur)
+}
+
+fn try_skip_summonability_that_clause(tokens: &[SpannedToken<'_>], start: usize) -> Option<usize> {
+    let mut cur = start;
+    if cur < tokens.len() && !tokens[cur].in_paren && tokens[cur].tok == Token::Comma {
+        cur += 1;
+    }
+    if cur >= tokens.len() || tokens[cur].in_paren || tokens[cur].tok != Token::That {
+        return None;
+    }
+    cur += 1;
+    if cur >= tokens.len()
+        || tokens[cur].in_paren
+        || !tokens[cur].is_any_word(&["cannot", "can't", "can"])
+    {
+        return None;
+    }
+    cur += 1;
+    if cur >= tokens.len() || tokens[cur].in_paren || !tokens[cur].slice.eq_ignore_ascii_case("be")
+    {
+        return None;
+    }
+    cur += 1;
+    if cur + 1 < tokens.len()
+        && !tokens[cur].in_paren
+        && (matches!(
+            tokens[cur].tok,
+            Token::SubType(SubTypeToken::Normal) | Token::HeadCategory(HeadCategory::Tribute)
+        ) || tokens[cur].is_any_word(&["normal", "special", "ritual", "flip"]))
+        && matches!(tokens[cur + 1].tok, Token::Or | Token::Slash)
+    {
+        cur += 2;
+    }
+    if cur >= tokens.len() || tokens[cur].in_paren {
+        return None;
+    }
+    if matches!(
+        tokens[cur].tok,
+        Token::ActionVerb(
+            ActionVerbToken::NormalSummon
+                | ActionVerbToken::SpecialSummon
+                | ActionVerbToken::ExtraSummon
+        )
+    ) {
+        cur += 1;
+        if cur < tokens.len()
+            && !tokens[cur].in_paren
+            && tokens[cur].slice.eq_ignore_ascii_case("ed")
+        {
+            cur += 1;
+        }
+    } else if cur + 1 < tokens.len()
+        && !tokens[cur + 1].in_paren
+        && (matches!(
+            tokens[cur].tok,
+            Token::HeadCategory(HeadCategory::Tribute) | Token::SubType(_)
+        ) || tokens[cur].is_any_word(&["special", "normal", "flip", "ritual"]))
+        && tokens[cur + 1].is_any_word(&["summoned", "summoned/set", "summon"])
+    {
+        cur += 2;
+    } else {
+        return None;
+    }
+    if cur + 1 < tokens.len()
+        && !tokens[cur].in_paren
+        && !tokens[cur + 1].in_paren
+        && matches!(tokens[cur].tok, Token::Slash | Token::Or)
+        && (tokens[cur + 1].tok == Token::ActionVerb(ActionVerbToken::Set)
+            || tokens[cur + 1].is_any_word(&["set", "setting"]))
+    {
+        cur += 2;
+    }
+    Some(cur)
+}
+
+fn is_nominal_action_verb_at(tokens: &[SpannedToken<'_>], k: usize) -> bool {
+    if !matches!(tokens[k].tok, Token::ActionVerb(_)) || k == 0 {
+        return false;
+    }
+    let prev = &tokens[k - 1];
+    if prev.in_paren {
+        return false;
+    }
+    prev.is_any_word(&[
+        "the", "those", "this", "a", "an", "its", "your", "their", "whose",
+    ]) || (prev.tok == Token::That
+        && (k < 2 || !matches!(tokens[k - 2].tok, Token::HeadCategory(_) | Token::Quoted)))
+        || (tokens[k].slice.eq_ignore_ascii_case("discarded")
+            && (matches!(prev.tok, Token::Number(_) | Token::UpToKw)
+                || prev.is_any_word(&["other", "any", "all", "each", "either", "both"])))
+}
+
+fn is_active_discard_verb_at(tokens: &[SpannedToken<'_>], idx: usize) -> bool {
+    let t = &tokens[idx];
+    if t.tok != Token::ActionVerb(ActionVerbToken::Discard) {
+        return false;
+    }
+    if !t.slice.eq_ignore_ascii_case("discarded") {
+        return true;
+    }
+    if idx == 0 || is_nominal_action_verb_at(tokens, idx) {
+        return false;
+    }
+    let prev = &tokens[idx - 1];
+    !prev.in_paren
+        && !matches!(
+            prev.tok,
+            Token::Number(_) | Token::UpToKw | Token::HeadCategory(_) | Token::Quoted
+        )
+        && !prev.is_any_word(&[
+            "is", "are", "was", "were", "be", "been", "being", "other", "any", "all", "each",
+            "both", "either",
+        ])
+}
+
+fn try_skip_except_or_self_clause(tokens: &[SpannedToken<'_>], idx: usize) -> Option<usize> {
+    let t = tokens.get(idx)?;
+    let is_except_lead = t.tok == Token::Except
+        || (t.tok == Token::Comma
+            && tokens.get(idx + 1).is_some_and(|nt| {
+                nt.tok == Token::Except || nt.slice.eq_ignore_ascii_case("other")
+            }))
+        || (t.slice.eq_ignore_ascii_case("other")
+            && tokens
+                .get(idx + 1)
+                .is_some_and(|nt| nt.slice.eq_ignore_ascii_case("than")));
+    if !is_except_lead {
+        return None;
+    }
+    let mut cur = idx;
+    if tokens.get(cur).is_some_and(|tk| tk.tok == Token::Comma) {
+        cur += 1;
+    }
+    let has_ex = if tokens.get(cur).is_some_and(|tk| tk.tok == Token::Except) {
+        cur += 1;
+        true
+    } else if tokens
+        .get(cur)
+        .is_some_and(|tk| tk.slice.eq_ignore_ascii_case("other"))
+        && tokens
+            .get(cur + 1)
+            .is_some_and(|tk| tk.slice.eq_ignore_ascii_case("than"))
+    {
+        cur += 2;
+        true
+    } else {
+        false
+    };
+    if has_ex
+        && tokens
+            .get(cur)
+            .is_some_and(|tk| tk.slice.eq_ignore_ascii_case("this"))
+        && tokens.get(cur + 1).is_some_and(|tk| {
+            matches!(
+                tk.tok,
+                Token::HeadCategory(HeadCategory::Card | HeadCategory::Monster)
+            )
+        })
+    {
+        return Some(cur + 2);
+    }
+    let mut ex_slice = &tokens[idx..];
+    if parse_except_clause.parse_next(&mut ex_slice).is_ok() {
+        let consumed = (tokens[idx..].len() - ex_slice.len()).max(1);
+        return Some(idx + consumed);
+    }
+    None
+}
+
+fn is_comparison_ref_np_start(tokens: &[SpannedToken<'_>], idx: usize) -> bool {
+    tokens.get(idx).is_some_and(|t| {
+        !t.in_paren
+            && (matches!(
+                t.tok,
+                Token::HeadCategory(_) | Token::Quoted | Token::Number(_) | Token::That
+            ) || t.is_any_word(&[
+                "the", "that", "those", "this", "these", "a", "an", "each", "either", "both",
+                "your", "their", "its",
+            ]))
+    })
+}
+
+fn skip_relative_modifier_to_zone_prep(tokens: &[SpannedToken<'_>], start: usize) -> usize {
+    let mut k = start;
+    let mut saw_different = false;
+    let mut in_comparison_ref = false;
+    let mut saw_comp_ref_head = false;
+    let mut saw_comp_post_participle = false;
+    while k < tokens.len() {
+        if tokens[k].in_paren {
+            k += 1;
+            continue;
+        }
+        if (matches!(tokens[k].tok, Token::ActionVerb(_)) && !is_nominal_action_verb_at(tokens, k))
+            || tokens[k].tok == Token::YouCanOnly
+            || is_clause_subject_transition(tokens, k)
+            || tokens[k].is_any_word(&[
+                "if", "when", "while", "unless", "until", "during", "after", "before", "instead",
+                "where", "cannot", "can't",
+            ])
+        {
+            return tokens.len();
+        }
+        if matches!(
+            tokens[k].tok,
+            Token::Colon | Token::Semicolon | Token::Period | Token::Conjunction(_)
+        ) || (!in_comparison_ref && matches!(tokens[k].tok, Token::Zone(_)))
+            || tokens[k].is_any_word(&["to", "into"])
+        {
+            break;
+        }
+        if tokens[k].tok == Token::Comma {
+            if tokens
+                .get(k + 1)
+                .is_some_and(|nt| !nt.in_paren && nt.slice.eq_ignore_ascii_case("but"))
+                && tokens.get(k + 2).is_some_and(|t2| {
+                    !t2.in_paren && t2.is_any_word(&["a", "an", "with", "different"])
+                })
+            {
+                saw_different = true;
+                in_comparison_ref = false;
+                saw_comp_ref_head = false;
+                saw_comp_post_participle = false;
+                k += 2;
+                continue;
+            }
+            if tokens
+                .get(k + 1)
+                .is_some_and(|nt| !nt.in_paren && nt.tok == Token::Except)
+            {
+                return k;
+            }
+            if tokens.get(k + 1).is_some_and(|nt| {
+                !nt.in_paren
+                    && (matches!(nt.tok, Token::With | Token::That)
+                        || nt.is_any_word(&[
+                            "whose",
+                            "from",
+                            "in",
+                            "on",
+                            "to",
+                            "into",
+                            "face-up",
+                            "face-down",
+                        ]))
+            }) {
+                return k + 1;
+            }
+            return tokens.len();
+        }
+        if tokens[k].is_any_word(&["from", "in", "on"])
+            && tokens.get(k + 1).is_some_and(|nt| {
+                matches!(nt.tok, Token::Zone(_))
+                    || nt.is_any_word(&["your", "their", "either", "both"])
+                    || (nt.slice.eq_ignore_ascii_case("the")
+                        && tokens[k + 2..tokens.len().min(k + 4)].iter().any(|z2| {
+                            matches!(z2.tok, Token::Zone(_))
+                                || z2.slice.eq_ignore_ascii_case("field")
+                        }))
+            })
+        {
+            let attached_to_comp_ref = in_comparison_ref
+                && (!tokens[k].slice.eq_ignore_ascii_case("from") || saw_comp_post_participle);
+            if !attached_to_comp_ref {
+                break;
+            }
+        }
+        if tokens[k].is_any_word(&["different", "other"]) {
+            saw_different = true;
+        } else if (tokens[k].is_any_word(&["than", "as"])
+            || (saw_different && tokens[k].slice.eq_ignore_ascii_case("from")))
+            && is_comparison_ref_np_start(tokens, k + 1)
+        {
+            in_comparison_ref = true;
+            saw_comp_ref_head = false;
+            saw_comp_post_participle = false;
+        } else if in_comparison_ref {
+            if matches!(tokens[k].tok, Token::HeadCategory(_))
+                || tokens[k].is_any_word(&["target", "targets", "one", "ones"])
+            {
+                saw_comp_ref_head = true;
+            } else if saw_comp_ref_head
+                && tokens[k].is_any_word(&["sent", "banished", "used", "destroyed", "tributed"])
+            {
+                saw_comp_post_participle = true;
+            }
+        }
+        k += 1;
+    }
+    k
+}
+
+fn scan_paren_zone_split(
+    inner: &[SpannedToken<'_>],
+    pre_face_up: bool,
+    pre_face_down: bool,
+) -> ZoneScanBits {
+    let mut out = ZoneScanBits::default();
+    if inner.is_empty()
+        || inner
+            .iter()
+            .any(|t| matches!(t.tok, Token::HeadCategory(_)))
+        || !matches!(inner[0].tok, Token::Number(_) | Token::UpToKw | Token::Word)
+    {
+        return out;
+    }
+    let mut mode = ZonePrepMode::None;
+    let mut saw_face_up = pre_face_up;
+    let mut saw_face_down = pre_face_down;
+    for (i, t) in inner.iter().enumerate() {
+        if t.is_any_word(&["from", "in", "on"]) {
+            if is_on_top_or_bottom_of(inner, i) {
+                mode = ZonePrepMode::Dest;
+            } else {
+                mode = ZonePrepMode::Source;
+            }
+            saw_face_up = pre_face_up;
+            saw_face_down = pre_face_down;
+        } else if t.is_any_word(&["to", "into"]) {
+            mode = ZonePrepMode::Dest;
+        } else if t.slice.eq_ignore_ascii_case("face-up") {
+            saw_face_up = true;
+        } else if t.slice.eq_ignore_ascii_case("face-down") {
+            saw_face_down = true;
+        } else if t.is_any_word(&["control", "controls", "controlled"])
+            || (t.tok == Token::SubType(SubTypeToken::Field)
+                && t.slice.eq_ignore_ascii_case("field")
+                && mode == ZonePrepMode::Source)
+        {
+            out.add_other_source();
+        } else if let Token::Zone(z) = t.tok {
+            if z == DuelZone::Banished
+                && t.slice.eq_ignore_ascii_case("banished")
+                && inner
+                    .get(i + 1)
+                    .is_some_and(|n| n.slice.eq_ignore_ascii_case("from"))
+            {
+                continue;
+            }
+            match mode {
+                ZonePrepMode::Source => {
+                    out.add_duel_zone_source(z, t.slice, saw_face_up, saw_face_down);
+                }
+                ZonePrepMode::Dest => {
+                    out.dest_bits |= duel_zone_dest_bit(z, t.slice);
+                }
+                ZonePrepMode::None => {}
+            }
+        }
+    }
+    out
+}
+
+fn scan_post_np_zones(
+    tokens: &[SpannedToken<'_>],
+    np_start_idx: usize,
+    np_end_idx: usize,
+) -> ZoneScanBits {
+    let mut res = ZoneScanBits::default();
+    let in_cond_antecedent = is_in_conditional_antecedent(tokens, np_start_idx);
+    let pre_window = &tokens[np_start_idx.saturating_sub(2)..np_end_idx.min(tokens.len())];
+    let pre_face_up = pre_window
+        .iter()
+        .any(|t| !t.in_paren && t.slice.eq_ignore_ascii_case("face-up"));
+    let pre_face_down = pre_window
+        .iter()
+        .any(|t| !t.in_paren && t.slice.eq_ignore_ascii_case("face-down"));
+
+    let mut mode = ZonePrepMode::None;
+    let mut saw_from_source = false;
+    let mut saw_coord_since_source = false;
+    let mut prep_face_up = false;
+    let mut prep_face_down = false;
+    let mut pending_face_up = false;
+    let mut pending_face_down = false;
+    let mut that_is_face_up = false;
+    let mut that_is_face_down = false;
+    let mut idx = np_end_idx;
+
+    while idx < tokens.len() {
+        let t = &tokens[idx];
+
+        if !t.in_paren && t.tok == Token::LParen {
+            if let Some(rp_rel) = tokens[idx + 1..]
+                .iter()
+                .position(|pt| !pt.in_paren && pt.tok == Token::RParen)
+            {
+                let inner = &tokens[idx + 1..idx + 1 + rp_rel];
+                let paren_bits = scan_paren_zone_split(inner, pre_face_up, pre_face_down);
+                res = res.merge(paren_bits);
+                idx += rp_rel + 2;
+                continue;
+            }
+        }
+        if t.in_paren {
+            idx += 1;
+            continue;
+        }
+
+        if res.source_bits == 0 {
+            if let Some(after_sum) = try_skip_summonability_that_clause(tokens, idx) {
+                idx = after_sum;
+                continue;
+            }
+        }
+
+        if matches!(
+            t.tok,
+            Token::Colon
+                | Token::Semicolon
+                | Token::Period
+                | Token::Conjunction(_)
+                | Token::YouCanOnly
+                | Token::Using
+                | Token::Including
+                | Token::UpToKw
+        ) {
+            break;
+        }
+        if is_clause_subject_transition(tokens, idx)
+            || is_negation_token(t)
+            || t.is_any_word(&[
+                "if", "when", "while", "unless", "until", "during", "after", "before", "instead",
+                "where",
+            ])
+        {
+            break;
+        }
+        if t.slice.eq_ignore_ascii_case("whose") {
+            if res.source_bits != 0 {
+                break;
+            }
+            idx = skip_relative_modifier_to_zone_prep(tokens, idx + 1);
+            continue;
+        }
+        if t.slice.eq_ignore_ascii_case("but") {
+            let is_diff_name = res.source_bits == 0
+                && tokens
+                    .get(idx + 1)
+                    .is_some_and(|nt| nt.is_any_word(&["a", "an", "with", "different"]));
+            if !is_diff_name {
+                break;
+            }
+        }
+        if t.slice.eq_ignore_ascii_case("by") {
+            let next_is_participle = tokens.get(idx + 1).is_some_and(|nt| {
+                matches!(nt.tok, Token::ActionVerb(_))
+                    || ends_with_ignore_ascii_case(nt.slice, "ing")
+            });
+            if next_is_participle {
+                break;
+            }
+        }
+
+        // Skip inline `, except "..."` or `, except this card` so a zone phrase either before or after `except` is preserved
+        if t.tok == Token::Except
+            || (t.tok == Token::Comma
+                && tokens.get(idx + 1).is_some_and(|nt| {
+                    nt.tok == Token::Except || nt.slice.eq_ignore_ascii_case("other")
+                }))
+            || (t.slice.eq_ignore_ascii_case("other")
+                && tokens
+                    .get(idx + 1)
+                    .is_some_and(|nt| nt.slice.eq_ignore_ascii_case("than")))
+        {
+            if let Some(mut after_ex) = try_skip_except_or_self_clause(tokens, idx) {
+                if after_ex < tokens.len()
+                    && tokens[after_ex].tok == Token::Comma
+                    && tokens
+                        .get(after_ex + 1)
+                        .is_some_and(|nt| nt.is_any_word(&["from", "in", "on", "to", "into"]))
+                {
+                    after_ex += 1;
+                }
+                idx = after_ex;
+                continue;
+            }
+            break;
+        }
+
+        // Handle `with ...`: stop at `with ...` once a source zone was already found;
+        // when `res.source_bits == 0`, consume exact `parse_post_stat_clause` or skip relative
+        // `with <comparison>` modifiers (`with a different Level than that monster`, `with less ATK than ...`,
+        // `with the same Level as ...`) up to the NP's source/dest zone preposition.
+        if t.tok == Token::With {
+            let mut stat_slice = &tokens[idx..];
+            if parse_post_stat_clause.parse_next(&mut stat_slice).is_ok() {
+                let consumed = tokens[idx..].len() - stat_slice.len();
+                idx += consumed.max(1);
+                continue;
+            }
+            if res.source_bits != 0 {
+                break;
+            }
+            idx = skip_relative_modifier_to_zone_prep(tokens, idx + 1);
+            continue;
+        }
+
+        // Handle `that/which/who ...`: allow `that began the Duel in ...`, `that is/are [face-up/face-down] in ...`,
+        // `that is/are/was/were [Normal/Tribute] Summoned`, skip `that mentions "..."`, break on negated or other `that ...`
+        if t.tok == Token::That || t.is_any_word(&["which", "who"]) {
+            if tokens.get(idx + 1).is_some_and(is_negation_token) {
+                break;
+            }
+            if let Some((origin, after_began)) = match_that_began_duel_origin(tokens, idx) {
+                res.post_origin = Some(origin);
+                idx = after_began;
+                continue;
+            }
+            if !saw_coord_since_source {
+                if let Some(after_ed_ss) =
+                    match_post_np_special_summoned_from_extra_deck(tokens, idx)
+                {
+                    res.post_origin = Some(DeckOriginMod::ExtraSummoned);
+                    idx = after_ed_ss;
+                    continue;
+                }
+            }
+            if let Some(nt) = tokens.get(idx + 1) {
+                if nt.is_any_word(&["is", "are", "was", "were"]) {
+                    if tokens.get(idx + 2).is_some_and(is_negation_token) {
+                        break;
+                    }
+                    if let Some(after_sum) =
+                        match_passive_pure_normal_or_tribute_summon(tokens, idx + 1)
+                    {
+                        res.normal_or_tribute_summoned = true;
+                        idx = after_sum;
+                        continue;
+                    }
+                    if !saw_coord_since_source {
+                        if let Some((mask, after_sum)) =
+                            match_passive_pure_summon_subtype(tokens, idx + 1)
+                        {
+                            res.summon_subtype_mask |= mask;
+                            idx = after_sum;
+                            continue;
+                        }
+                    }
+                    if let Some(ft) = tokens.get(idx + 2) {
+                        if ft.slice.eq_ignore_ascii_case("face-up") {
+                            that_is_face_up = true;
+                        } else if ft.slice.eq_ignore_ascii_case("face-down") {
+                            that_is_face_down = true;
+                        }
+                    }
+                    idx += 2;
+                    continue;
+                }
+                if tokens[idx + 1..tokens.len().min(idx + 5)]
+                    .iter()
+                    .any(|mt| mt.tok == Token::MentionsMarker)
+                {
+                    idx += 1;
+                    while idx < tokens.len()
+                        && !tokens[idx].is_any_word(&["from", "in", "on", "to", "into"])
+                        && !matches!(
+                            tokens[idx].tok,
+                            Token::Colon | Token::Semicolon | Token::Period | Token::Conjunction(_)
+                        )
+                    {
+                        idx += 1;
+                    }
+                    continue;
+                }
+                if res.source_bits == 0 && nt.is_any_word(&["has", "have", "had"]) {
+                    if tokens.get(idx + 2).is_some_and(is_negation_token) {
+                        break;
+                    }
+                    idx = skip_relative_modifier_to_zone_prep(tokens, idx + 2);
+                    continue;
+                }
+            }
+            break;
+        }
+
+        if t.is_any_word(&["is", "are", "was", "were"]) {
+            if tokens.get(idx + 1).is_some_and(is_negation_token) {
+                break;
+            }
+            if let Some(after_sum) = match_passive_pure_normal_or_tribute_summon(tokens, idx) {
+                res.normal_or_tribute_summoned = true;
+                idx = after_sum;
+                continue;
+            }
+            if !saw_coord_since_source && is_np_in_clause_subject_position(tokens, np_start_idx) {
+                if let Some(after_ed_ss) =
+                    match_post_np_special_summoned_from_extra_deck(tokens, idx)
+                {
+                    res.post_origin = Some(DeckOriginMod::ExtraSummoned);
+                    idx = after_ed_ss;
+                    continue;
+                }
+                if let Some((mask, after_sum)) = match_passive_pure_summon_subtype(tokens, idx) {
+                    res.summon_subtype_mask |= mask;
+                    idx = after_sum;
+                    continue;
+                }
+            }
+        }
+
+        // Action verbs: allow passive `is/are/be <Verb> from ...` and post-nominal past-participle
+        // `<Verb-ed> [face-up/face-down]? from <Zone>` (e.g. `Special Summoned from the Extra Deck`)
+        if matches!(t.tok, Token::ActionVerb(_)) {
+            let preceded_by_negation = (idx > np_end_idx && is_negation_token(&tokens[idx - 1]))
+                || (idx > np_end_idx + 1
+                    && tokens[idx - 1].is_any_word(&["be", "been", "being", "also"])
+                    && is_negation_token(&tokens[idx - 2]));
+            if preceded_by_negation {
+                break;
+            }
+            let is_dest_infinitive = idx > np_end_idx
+                && tokens[idx - 1].slice.eq_ignore_ascii_case("to")
+                && res.source_bits != 0;
+            if !saw_coord_since_source
+                && !is_dest_infinitive
+                && (idx == np_end_idx || (res.source_bits & !ZONE_OTHER) == 0)
+            {
+                if let Some(after_ed_ss) =
+                    match_post_np_special_summoned_from_extra_deck(tokens, idx)
+                {
+                    res.post_origin = Some(DeckOriginMod::ExtraSummoned);
+                    idx = after_ed_ss;
+                    continue;
+                }
+                let bare_mask = pure_summon_subtype_participle_mask_at(tokens, idx);
+                if bare_mask != 0 {
+                    res.summon_subtype_mask |= bare_mask;
+                    idx += 1;
+                    continue;
+                }
+            }
+            let preceded_by_be = idx > np_end_idx
+                && tokens[idx - 1]
+                    .is_any_word(&["is", "are", "was", "were", "be", "been", "being"]);
+            if preceded_by_be && !is_dest_infinitive {
+                idx += 1;
+                continue;
+            }
+            let is_participle = ends_with_ignore_ascii_case(t.slice, "ed")
+                || contains_ignore_ascii_case(t.slice, "summoned");
+            if is_participle && !is_dest_infinitive {
+                let mut f_idx = idx + 1;
+                if tokens
+                    .get(f_idx)
+                    .is_some_and(|nt| !nt.in_paren && nt.is_any_word(&["face-up", "face-down"]))
+                {
+                    f_idx += 1;
+                }
+                if tokens
+                    .get(f_idx)
+                    .is_some_and(|nt| !nt.in_paren && nt.slice.eq_ignore_ascii_case("from"))
+                    && has_upcoming_zone_target(tokens, f_idx + 1)
+                {
+                    idx += 1;
+                    continue;
+                }
+            }
+            break;
+        }
+
+        // Stop if we hit a new NP head or modifier (unless `"field"` as zone)
+        if matches!(t.tok, Token::HeadCategory(_)) {
+            break;
+        }
+        if (is_modifier_token(t.tok) || is_non_quoted_at(tokens, idx))
+            && !(t.tok == Token::SubType(SubTypeToken::Field)
+                && t.slice.eq_ignore_ascii_case("field"))
+        {
+            break;
+        }
+
+        // Handle commas and conjunctions (`or`, `and`, `and/or`, `/`)
+        if t.tok == Token::Slash {
+            saw_coord_since_source = true;
+            idx += 1;
+            continue;
+        }
+        if matches!(t.tok, Token::Comma | Token::Or | Token::And | Token::AndOr) {
+            if matches!(t.tok, Token::Or | Token::And | Token::AndOr)
+                || tokens
+                    .get(idx + 1)
+                    .is_some_and(|nt| matches!(nt.tok, Token::Or | Token::And | Token::AndOr))
+            {
+                saw_coord_since_source = true;
+            }
+            if t.tok == Token::Comma
+                && res.source_bits == 0
+                && tokens.get(idx + 1).is_some_and(|nt| {
+                    nt.tok == Token::With || nt.slice.eq_ignore_ascii_case("whose")
+                })
+            {
+                idx += 1;
+                continue;
+            }
+            if res.source_bits == 0 {
+                if let Some(after_named) = try_skip_conjoined_named_card(tokens, idx) {
+                    idx = after_named;
+                    continue;
+                }
+            }
+            let mut next_idx = idx + 1;
+            while next_idx < tokens.len()
+                && matches!(tokens[next_idx].tok, Token::Or | Token::And | Token::AndOr)
+            {
+                next_idx += 1;
+            }
+            if in_cond_antecedent && t.tok == Token::Comma {
+                if (mode == ZonePrepMode::Source && has_upcoming_zone_target(tokens, next_idx))
+                    || tokens.get(next_idx).is_some_and(|nt| {
+                        !nt.in_paren
+                            && nt.is_any_word(&[
+                                "from",
+                                "in",
+                                "on",
+                                "to",
+                                "into",
+                                "face-up",
+                                "face-down",
+                            ])
+                    })
+                {
+                    idx = next_idx;
+                    continue;
+                }
+                break;
+            }
+            if has_upcoming_zone_phrase(tokens, next_idx) {
+                idx = next_idx;
+                continue;
+            }
+            break;
+        }
+
+        if t.is_any_word(&["from", "in", "on"]) {
+            // Ignore battle-position `in [face-up/face-down] Attack/Defense Position` and `in its text`
+            let is_position_or_text = tokens[idx + 1..tokens.len().min(idx + 4)].iter().any(|nt| {
+                nt.is_any_word(&["attack", "defense", "position", "its"])
+                    || nt.tok == Token::InItsText
+            });
+            if is_position_or_text {
+                mode = ZonePrepMode::None;
+            } else if is_on_top_or_bottom_of(tokens, idx)
+                || (!t.slice.eq_ignore_ascii_case("from")
+                    && saw_from_source
+                    && !saw_coord_since_source)
+            {
+                // Placement destination (`on [the] top/bottom of ...` or after an explicit `from <Zone>` source)
+                mode = ZonePrepMode::Dest;
+                prep_face_up = false;
+                prep_face_down = false;
+            } else {
+                mode = ZonePrepMode::Source;
+                if t.slice.eq_ignore_ascii_case("from") {
+                    saw_from_source = true;
+                    saw_coord_since_source = false;
+                }
+                prep_face_up = pending_face_up;
+                prep_face_down = pending_face_down;
+            }
+            pending_face_up = false;
+            pending_face_down = false;
+            idx += 1;
+            continue;
+        }
+        if t.is_any_word(&["to", "into"]) {
+            mode = ZonePrepMode::Dest;
+            prep_face_up = false;
+            prep_face_down = false;
+            pending_face_up = false;
+            pending_face_down = false;
+            idx += 1;
+            continue;
+        }
+
+        if t.slice.eq_ignore_ascii_case("face-up") {
+            if mode == ZonePrepMode::Source {
+                prep_face_up = true;
+            } else if mode == ZonePrepMode::None
+                && tokens
+                    .get(idx + 1)
+                    .is_some_and(|nt| nt.is_any_word(&["in", "from"]) || nt.tok == Token::Or)
+            {
+                pending_face_up = true;
+            }
+            idx += 1;
+            continue;
+        }
+        if t.slice.eq_ignore_ascii_case("face-down") {
+            if mode == ZonePrepMode::Source {
+                prep_face_down = true;
+            } else if mode == ZonePrepMode::None
+                && tokens
+                    .get(idx + 1)
+                    .is_some_and(|nt| nt.is_any_word(&["in", "from"]) || nt.tok == Token::Or)
+            {
+                pending_face_down = true;
+            }
+            idx += 1;
+            continue;
+        }
+
+        if t.is_any_word(&["control", "controls", "controlled"]) && mode != ZonePrepMode::Dest {
+            res.add_other_source();
+            idx += 1;
+            continue;
+        }
+
+        if t.tok == Token::SubType(SubTypeToken::Field) && t.slice.eq_ignore_ascii_case("field") {
+            match mode {
+                ZonePrepMode::Source => res.add_other_source(),
+                ZonePrepMode::Dest => res.dest_bits |= ZONE_OTHER,
+                ZonePrepMode::None => {}
+            }
+            idx += 1;
+            continue;
+        }
+
+        if let Token::Zone(z) = t.tok {
+            if z == DuelZone::Banished
+                && t.slice.eq_ignore_ascii_case("banished")
+                && tokens
+                    .get(idx + 1)
+                    .is_some_and(|nt| nt.slice.eq_ignore_ascii_case("from"))
+            {
+                idx += 1;
+                continue;
+            }
+            match mode {
+                ZonePrepMode::Source => {
+                    saw_coord_since_source = false;
+                    res.add_duel_zone_source(
+                        z,
+                        t.slice,
+                        pre_face_up || prep_face_up || that_is_face_up,
+                        pre_face_down || prep_face_down || that_is_face_down,
+                    );
+                }
+                ZonePrepMode::Dest => {
+                    res.dest_bits |= duel_zone_dest_bit(z, t.slice);
+                }
+                ZonePrepMode::None => {
+                    if z == DuelZone::Banished
+                        && idx > np_end_idx
+                        && tokens[idx - 1].is_any_word(&["is", "are", "was", "were"])
+                    {
+                        res.add_other_source();
+                    }
+                }
+            }
+            idx += 1;
+            continue;
+        }
+
+        idx += 1;
+    }
+
+    if res.source_bits != 0 {
+        res = res.merge(scan_elided_instead_zone_bits(tokens, np_start_idx, idx));
+    }
+
+    res
+}
+
+fn scan_elided_instead_zone_bits(
+    tokens: &[SpannedToken<'_>],
+    np_start_idx: usize,
+    resume_idx: usize,
+) -> ZoneScanBits {
+    let mut out = ZoneScanBits::default();
+    if resume_idx >= tokens.len() {
+        return out;
+    }
+    let clause_end = tokens[resume_idx..]
+        .iter()
+        .position(|t| {
+            !t.in_paren
+                && matches!(
+                    t.tok,
+                    Token::Colon
+                        | Token::Semicolon
+                        | Token::Period
+                        | Token::Conjunction(_)
+                        | Token::YouCanOnly
+                )
+        })
+        .map(|rel| resume_idx + rel)
+        .unwrap_or(tokens.len());
+    let tail = &tokens[resume_idx..clause_end];
+    if !tail
+        .iter()
+        .any(|t| !t.in_paren && t.slice.eq_ignore_ascii_case("instead"))
+    {
+        return out;
+    }
+    let Some(or_rel) = tail.iter().position(|t| !t.in_paren && t.tok == Token::Or) else {
+        return out;
+    };
+    if tail[..or_rel]
+        .iter()
+        .any(|t| !t.in_paren && matches!(t.tok, Token::HeadCategory(_) | Token::Quoted))
+    {
+        return out;
+    }
+    let after_or = &tail[or_rel + 1..];
+    let Some(instead_rel) = after_or
+        .iter()
+        .position(|t| !t.in_paren && t.slice.eq_ignore_ascii_case("instead"))
+    else {
+        return out;
+    };
+    let branch = &after_or[..instead_rel];
+    let gov_verb = find_governing_verb_before_np(tokens, np_start_idx).map(|(_, v)| v);
+    let Some((v_pos, prep_pos)) = branch.iter().enumerate().find_map(|(vi, vt)| {
+        if vt.in_paren {
+            return None;
+        }
+        let Token::ActionVerb(v) = vt.tok else {
+            return None;
+        };
+        if gov_verb.is_some_and(|gv| gv != v) {
+            return None;
+        }
+        let pi_rel = branch[vi + 1..]
+            .iter()
+            .position(|pt| !pt.in_paren && pt.is_any_word(&["from", "in", "on"]))?;
+        let pi = vi + 1 + pi_rel;
+        let only_pronoun_between = branch[vi + 1..pi]
+            .iter()
+            .all(|bt| bt.in_paren || bt.is_any_word(&["it", "them", "also"]));
+        only_pronoun_between.then_some((vi, pi))
+    }) else {
+        return out;
+    };
+    let _ = v_pos;
+    let mut mode = ZonePrepMode::None;
+    let mut face_up = false;
+    let mut face_down = false;
+    let branch_slice = &branch[prep_pos..];
+    for (bi, t) in branch_slice.iter().enumerate() {
+        if t.in_paren {
+            continue;
+        }
+        if t.is_any_word(&["from", "in", "on"]) {
+            mode = if is_on_top_or_bottom_of(branch_slice, bi) {
+                ZonePrepMode::Dest
+            } else {
+                ZonePrepMode::Source
+            };
+            face_up = false;
+            face_down = false;
+        } else if t.is_any_word(&["to", "into"]) {
+            mode = ZonePrepMode::Dest;
+        } else if t.slice.eq_ignore_ascii_case("face-up") {
+            face_up = true;
+        } else if t.slice.eq_ignore_ascii_case("face-down") {
+            face_down = true;
+        } else if (t.is_any_word(&["control", "controls", "controlled"])
+            && mode != ZonePrepMode::Dest)
+            || (t.tok == Token::SubType(SubTypeToken::Field)
+                && t.slice.eq_ignore_ascii_case("field")
+                && mode == ZonePrepMode::Source)
+        {
+            out.add_other_source();
+        } else if let Token::Zone(z) = t.tok {
+            if mode == ZonePrepMode::Source {
+                out.add_duel_zone_source(z, t.slice, face_up, face_down);
+            } else if mode == ZonePrepMode::Dest {
+                out.dest_bits |= duel_zone_dest_bit(z, t.slice);
+            }
+        }
+    }
+    out
+}
+
+fn find_governing_verb_before_np(
+    tokens: &[SpannedToken<'_>],
+    np_start_idx: usize,
+) -> Option<(usize, ActionVerbToken)> {
+    let mut nearest_verb: Option<(usize, ActionVerbToken)> = None;
+    for k in (0..np_start_idx).rev() {
+        let t = &tokens[k];
+        if !t.in_paren
+            && matches!(
+                t.tok,
+                Token::Colon
+                    | Token::Semicolon
+                    | Token::Period
+                    | Token::Conjunction(_)
+                    | Token::LParen
+                    | Token::RParen
+            )
+        {
+            break;
+        }
+        if !t.in_paren && t.is_any_word(&["if", "when", "while", "unless"]) {
+            break;
+        }
+        if let Token::ActionVerb(v) = t.tok {
+            if v == ActionVerbToken::Discard && !is_active_discard_verb_at(tokens, k) {
+                continue;
+            }
+            if nearest_verb.is_none() {
+                nearest_verb = Some((k, v));
+            }
+        } else if nearest_verb.is_none() {
+            if t.is_any_word(&["select", "choose", "take", "pick"])
+                || (t.slice.eq_ignore_ascii_case("added") && is_active_past_verb_at(tokens, k))
+            {
+                nearest_verb = Some((k, ActionVerbToken::Add));
+            } else if t.slice.eq_ignore_ascii_case("revealed") && is_active_past_verb_at(tokens, k)
+            {
+                nearest_verb = Some((k, ActionVerbToken::Reveal));
+            }
+        }
+    }
+    match nearest_verb {
+        Some((_, ActionVerbToken::Target)) => None,
+        Some((idx, ActionVerbToken::Return))
+            if idx > 0
+                && !tokens[idx - 1].in_paren
+                && tokens[idx - 1].slice.eq_ignore_ascii_case("to") =>
+        {
+            None
+        }
+        other => other,
+    }
+}
+
+fn is_pre_np_passive_or_material_boundary(tokens: &[SpannedToken<'_>], idx: usize) -> bool {
+    let t = &tokens[idx];
+    if t.in_paren {
+        return false;
+    }
+    if t.slice.eq_ignore_ascii_case("by")
+        || t.is_any_word(&["sent", "destroyed", "tributed", "used"])
+    {
+        return true;
+    }
+    if t.tok == Token::Zone(DuelZone::Banished)
+        && t.slice.eq_ignore_ascii_case("banished")
+        && idx > 0
+        && tokens[idx - 1].is_any_word(&["is", "are", "was", "were", "be", "been", "being"])
+    {
+        return true;
+    }
+    if t.slice.eq_ignore_ascii_case("as")
+        && tokens
+            .get(idx + 1)
+            .is_some_and(|nt| !nt.in_paren && nt.is_any_word(&["material", "materials"]))
+    {
+        return true;
+    }
+    if t.slice.eq_ignore_ascii_case("for")
+        && tokens
+            .get(idx + 1)
+            .is_some_and(|nt| !nt.in_paren && nt.slice.eq_ignore_ascii_case("the"))
+    {
+        return true;
+    }
+    false
+}
+
+fn scan_pre_np_verb_zones(tokens: &[SpannedToken<'_>], np_start_idx: usize) -> ZoneScanBits {
+    let mut res = ZoneScanBits::default();
+    if np_start_idx == 0 {
+        return res;
+    }
+    if tokens[np_start_idx - 1].is_any_word(&["to", "into", "as", "with"]) {
+        return res;
+    }
+    let Some((verb_idx, gov_verb)) = find_governing_verb_before_np(tokens, np_start_idx) else {
+        return res;
+    };
+    let between = &tokens[verb_idx + 1..np_start_idx];
+    if between
+        .iter()
+        .any(|t| !t.in_paren && matches!(t.tok, Token::HeadCategory(_)))
+        || (verb_idx + 1..np_start_idx).any(|k| is_pre_np_passive_or_material_boundary(tokens, k))
+    {
+        return res;
+    }
+
+    let mut mode = ZonePrepMode::None;
+    let mut prep_face_up = false;
+    let mut prep_face_down = false;
+    for (i, t) in between.iter().enumerate() {
+        if t.in_paren {
+            continue;
+        }
+        if t.is_any_word(&["from", "in", "on"]) {
+            let is_pos = between[i + 1..between.len().min(i + 4)]
+                .iter()
+                .any(|nt| nt.is_any_word(&["attack", "defense", "position"]));
+            mode = if is_pos {
+                ZonePrepMode::None
+            } else if is_on_top_or_bottom_of(between, i) {
+                ZonePrepMode::Dest
+            } else {
+                ZonePrepMode::Source
+            };
+            prep_face_up = false;
+            prep_face_down = false;
+        } else if t.is_any_word(&["to", "into"]) {
+            mode = ZonePrepMode::Dest;
+            prep_face_up = false;
+            prep_face_down = false;
+        } else if t.slice.eq_ignore_ascii_case("face-up") && mode == ZonePrepMode::Source {
+            prep_face_up = true;
+        } else if t.slice.eq_ignore_ascii_case("face-down") && mode == ZonePrepMode::Source {
+            prep_face_down = true;
+        } else if (t.is_any_word(&["control", "controls", "controlled"])
+            && mode != ZonePrepMode::Dest)
+            || (t.tok == Token::SubType(SubTypeToken::Field)
+                && t.slice.eq_ignore_ascii_case("field")
+                && mode == ZonePrepMode::Source)
+        {
+            res.add_other_source();
+        } else if let Token::Zone(z) = t.tok {
+            match mode {
+                ZonePrepMode::Source => {
+                    res.add_duel_zone_source(z, t.slice, prep_face_up, prep_face_down);
+                }
+                ZonePrepMode::Dest => {
+                    res.dest_bits |= duel_zone_dest_bit(z, t.slice);
+                }
+                ZonePrepMode::None => {
+                    if z == DuelZone::Banished && t.slice.eq_ignore_ascii_case("banished") {
+                        res.add_other_source();
+                    }
+                }
+            }
+        }
+    }
+    if res.source_bits == 0 && verb_idx > 0 && gov_verb != ActionVerbToken::ExtraSummon {
+        let verb_in_cond = is_in_conditional_antecedent(tokens, verb_idx);
+        let mut saw_zone_in_pre_verb = false;
+        let mut clause_start = verb_idx;
+        while clause_start > 0 {
+            let prev_idx = clause_start - 1;
+            let pt = &tokens[prev_idx];
+            if (!pt.in_paren
+                && (matches!(
+                    pt.tok,
+                    Token::Colon
+                        | Token::Semicolon
+                        | Token::Period
+                        | Token::Conjunction(_)
+                        | Token::LParen
+                        | Token::RParen
+                        | Token::HeadCategory(_)
+                        | Token::ActionVerb(_)
+                        | Token::Quoted
+                ) || pt.is_any_word(&["if", "when", "while", "unless"])
+                    || (matches!(pt.tok, Token::Or | Token::And | Token::AndOr)
+                        && !saw_zone_in_pre_verb)))
+                || is_in_conditional_antecedent(tokens, prev_idx) != verb_in_cond
+                || is_pre_np_passive_or_material_boundary(tokens, prev_idx)
+                || (prev_idx > 0 && is_pre_np_passive_or_material_boundary(tokens, prev_idx - 1))
+            {
+                break;
+            }
+            if !pt.in_paren
+                && (matches!(pt.tok, Token::Zone(_))
+                    || (pt.tok == Token::SubType(SubTypeToken::Field)
+                        && pt.slice.eq_ignore_ascii_case("field")))
+            {
+                saw_zone_in_pre_verb = true;
+            }
+            clause_start -= 1;
+        }
+        let pre_verb = &tokens[clause_start..verb_idx];
+        let mut pre_mode = ZonePrepMode::None;
+        let mut pre_face = false;
+        let mut pre_face_down = false;
+        for (pi, t) in pre_verb.iter().enumerate() {
+            if t.in_paren {
+                continue;
+            }
+            if t.is_any_word(&["from", "in", "on"]) {
+                pre_mode = if is_on_top_or_bottom_of(pre_verb, pi) {
+                    ZonePrepMode::Dest
+                } else {
+                    ZonePrepMode::Source
+                };
+                pre_face = false;
+                pre_face_down = false;
+            } else if t.is_any_word(&["to", "into"]) {
+                pre_mode = ZonePrepMode::Dest;
+                pre_face = false;
+                pre_face_down = false;
+            } else if t.slice.eq_ignore_ascii_case("face-up") && pre_mode == ZonePrepMode::Source {
+                pre_face = true;
+            } else if t.slice.eq_ignore_ascii_case("face-down") && pre_mode == ZonePrepMode::Source
+            {
+                pre_face_down = true;
+            } else if t.tok == Token::SubType(SubTypeToken::Field)
+                && t.slice.eq_ignore_ascii_case("field")
+                && pre_mode == ZonePrepMode::Source
+            {
+                res.add_other_source();
+            } else if let Token::Zone(z) = t.tok {
+                if pre_mode == ZonePrepMode::Source {
+                    res.add_duel_zone_source(z, t.slice, pre_face, pre_face_down);
+                } else if pre_mode == ZonePrepMode::Dest {
+                    res.dest_bits |= duel_zone_dest_bit(z, t.slice);
+                }
+            }
+        }
+    }
+    res
+}
+
+fn is_non_hand_summon_coord_token(t: &SpannedToken<'_>) -> bool {
+    matches!(
+        t.tok,
+        Token::ActionVerb(ActionVerbToken::SpecialSummon | ActionVerbToken::ExtraSummon)
+            | Token::SubType(
+                SubTypeToken::Flip
+                    | SubTypeToken::Ritual
+                    | SubTypeToken::Pendulum
+                    | SubTypeToken::Fusion
+                    | SubTypeToken::Synchro
+                    | SubTypeToken::Xyz
+                    | SubTypeToken::Link
+            )
+    ) || (t.tok == Token::ActionVerb(ActionVerbToken::NormalSummon)
+        && starts_with_ignore_ascii_case(t.slice, "flip"))
+        || t.is_any_word(&[
+            "flip", "flipped", "special", "ritual", "pendulum", "fusion", "synchro", "xyz", "link",
+        ])
+}
+
+fn is_hand_summon_coord_token(t: &SpannedToken<'_>) -> bool {
+    (t.tok == Token::ActionVerb(ActionVerbToken::NormalSummon)
+        && !starts_with_ignore_ascii_case(t.slice, "flip"))
+        || t.tok == Token::SubType(SubTypeToken::Normal)
+        || t.tok == Token::HeadCategory(HeadCategory::Tribute)
+        || t.is_any_word(&["normal", "tribute", "set"])
+}
+
+#[inline]
+fn is_negation_token(t: &SpannedToken<'_>) -> bool {
+    !t.in_paren
+        && t.is_any_word(&[
+            "not", "never", "cannot", "can't", "isn't", "aren't", "wasn't", "weren't", "hasn't",
+            "haven't", "hadn't", "didn't", "doesn't", "don't",
+        ])
+}
+
+fn is_uncoordinated_pure_normal_or_tribute_at(
+    tokens: &[SpannedToken<'_>],
+    verb_idx: usize,
+) -> bool {
+    if verb_idx > 0 && !tokens[verb_idx - 1].in_paren {
+        let p1 = &tokens[verb_idx - 1];
+        if is_negation_token(p1) || starts_with_ignore_ascii_case(p1.slice, "non-") {
+            return false;
+        }
+        if verb_idx > 1
+            && !tokens[verb_idx - 2].in_paren
+            && p1.is_any_word(&["be", "been", "being"])
+            && is_negation_token(&tokens[verb_idx - 2])
+        {
+            return false;
+        }
+    }
+    let mut cur = verb_idx;
+    while cur > 0 {
+        let conn = &tokens[cur - 1];
+        if conn.in_paren
+            || !matches!(
+                conn.tok,
+                Token::Or | Token::And | Token::AndOr | Token::Slash | Token::Comma
+            )
+        {
+            break;
+        }
+        while cur > 0
+            && !tokens[cur - 1].in_paren
+            && matches!(
+                tokens[cur - 1].tok,
+                Token::Or | Token::And | Token::AndOr | Token::Slash | Token::Comma
+            )
+        {
+            cur -= 1;
+        }
+        if cur == 0 {
+            break;
+        }
+        let prev = &tokens[cur - 1];
+        if prev.in_paren {
+            break;
+        }
+        if is_non_hand_summon_coord_token(prev) {
+            return false;
+        }
+        if is_hand_summon_coord_token(prev) {
+            cur -= 1;
+            continue;
+        }
+        break;
+    }
+
+    let mut r = verb_idx + 1;
+    if r + 1 < tokens.len()
+        && !tokens[r].in_paren
+        && !tokens[r + 1].in_paren
+        && tokens[r].tok == Token::Slash
+        && (tokens[r + 1].tok == Token::ActionVerb(ActionVerbToken::Set)
+            || tokens[r + 1].slice.eq_ignore_ascii_case("set"))
+    {
+        r += 2;
+    }
+    if tokens
+        .get(r)
+        .is_some_and(|t| !t.in_paren && t.is_any_word(&["face-up", "face-down"]))
+    {
+        r += 1;
+    }
+    while r < tokens.len() {
+        let conn = &tokens[r];
+        if conn.in_paren
+            || !matches!(
+                conn.tok,
+                Token::Or | Token::And | Token::AndOr | Token::Slash | Token::Comma
+            )
+        {
+            break;
+        }
+        while r < tokens.len()
+            && !tokens[r].in_paren
+            && matches!(
+                tokens[r].tok,
+                Token::Or | Token::And | Token::AndOr | Token::Slash | Token::Comma
+            )
+        {
+            r += 1;
+        }
+        let Some(rt) = tokens.get(r) else {
+            break;
+        };
+        if rt.in_paren {
+            break;
+        }
+        if is_non_hand_summon_coord_token(rt) {
+            return false;
+        }
+        if is_hand_summon_coord_token(rt) {
+            r += 1;
+            continue;
+        }
+        break;
+    }
+    true
+}
+
+fn is_pure_active_normal_or_tribute_summon(tokens: &[SpannedToken<'_>], verb_idx: usize) -> bool {
+    let v_slice = tokens[verb_idx].slice;
+    if starts_with_ignore_ascii_case(v_slice, "flip")
+        || contains_ignore_ascii_case(v_slice, "summoned")
+        || contains_ignore_ascii_case(v_slice, "summoning")
+    {
+        return false;
+    }
+    is_uncoordinated_pure_normal_or_tribute_at(tokens, verb_idx)
+}
+
+fn is_pure_normal_or_tribute_summoned_participle_at(
+    tokens: &[SpannedToken<'_>],
+    verb_idx: usize,
+) -> bool {
+    let Some(vt) = tokens.get(verb_idx) else {
+        return false;
+    };
+    if vt.in_paren
+        || vt.tok != Token::ActionVerb(ActionVerbToken::NormalSummon)
+        || starts_with_ignore_ascii_case(vt.slice, "flip")
+        || !contains_ignore_ascii_case(vt.slice, "summoned")
+    {
+        return false;
+    }
+    is_uncoordinated_pure_normal_or_tribute_at(tokens, verb_idx)
+}
+
+fn match_passive_pure_normal_or_tribute_summon(
+    tokens: &[SpannedToken<'_>],
+    be_idx: usize,
+) -> Option<usize> {
+    let bt = tokens.get(be_idx)?;
+    if bt.in_paren || !bt.is_any_word(&["is", "are", "was", "were"]) {
+        return None;
+    }
+    if be_idx > 0 && is_negation_token(&tokens[be_idx - 1]) {
+        return None;
+    }
+    let mut cur = be_idx + 1;
+    if let Some(nt) = tokens.get(cur) {
+        if is_negation_token(nt) {
+            return None;
+        }
+        if !nt.in_paren && nt.slice.eq_ignore_ascii_case("also") {
+            cur += 1;
+        }
+    }
+    while cur + 1 < tokens.len() {
+        let t0 = &tokens[cur];
+        if !t0.in_paren
+            && (t0.tok == Token::SubType(SubTypeToken::Normal)
+                || t0.tok == Token::HeadCategory(HeadCategory::Tribute)
+                || t0.is_any_word(&["normal", "tribute"]))
+            && tokens.get(cur + 1).is_some_and(|c| {
+                !c.in_paren
+                    && matches!(
+                        c.tok,
+                        Token::Comma | Token::Or | Token::And | Token::AndOr | Token::Slash
+                    )
+            })
+        {
+            cur += 1;
+            while cur < tokens.len()
+                && !tokens[cur].in_paren
+                && matches!(
+                    tokens[cur].tok,
+                    Token::Comma | Token::Or | Token::And | Token::AndOr | Token::Slash
+                )
+            {
+                cur += 1;
+            }
+            continue;
+        }
+        break;
+    }
+    is_pure_normal_or_tribute_summoned_participle_at(tokens, cur).then_some(cur + 1)
+}
+
+fn is_np_in_clause_subject_position(tokens: &[SpannedToken<'_>], np_start_idx: usize) -> bool {
+    for k in (0..np_start_idx.min(tokens.len())).rev() {
+        let t = &tokens[k];
+        if t.in_paren {
+            continue;
+        }
+        if matches!(
+            t.tok,
+            Token::Colon | Token::Semicolon | Token::Period | Token::Conjunction(_)
+        ) {
+            break;
+        }
+        if matches!(
+            t.tok,
+            Token::With | Token::Using | Token::Including | Token::That | Token::ActionVerb(_)
+        ) || t.is_any_word(&[
+            "by", "to", "into", "from", "in", "on", "than", "as", "whose",
+        ]) {
+            return false;
+        }
+    }
+    true
+}
+
+fn match_post_np_special_summoned_from_extra_deck(
+    tokens: &[SpannedToken<'_>],
+    start_idx: usize,
+) -> Option<usize> {
+    let mut cur = start_idx;
+    let first = tokens.get(cur)?;
+    if first.in_paren {
+        return None;
+    }
+    if first.tok == Token::That || first.is_any_word(&["which", "who"]) {
+        cur += 1;
+        let be = tokens.get(cur)?;
+        if be.in_paren || !be.is_any_word(&["is", "are", "was", "were"]) {
+            return None;
+        }
+        cur += 1;
+    } else if first.is_any_word(&["is", "are", "was", "were"]) {
+        if cur > 0 && is_negation_token(&tokens[cur - 1]) {
+            return None;
+        }
+        cur += 1;
+    } else if cur > 0
+        && !tokens[cur - 1].in_paren
+        && (is_negation_token(&tokens[cur - 1]) || tokens[cur - 1].is_any_word(&["without", "be"]))
+    {
+        return None;
+    }
+    if let Some(nt) = tokens.get(cur) {
+        if is_negation_token(nt) {
+            return None;
+        }
+        if !nt.in_paren && nt.slice.eq_ignore_ascii_case("also") {
+            cur += 1;
+        }
+    }
+    let vt = tokens.get(cur)?;
+    if vt.in_paren
+        || vt.tok != Token::ActionVerb(ActionVerbToken::SpecialSummon)
+        || !starts_with_ignore_ascii_case(vt.slice, "special")
+        || !ends_with_ignore_ascii_case(vt.slice, "summoned")
+    {
+        return None;
+    }
+    if cur > start_idx
+        && matches!(
+            tokens[cur - 1].tok,
+            Token::Or | Token::And | Token::AndOr | Token::Slash | Token::Comma
+        )
+    {
+        return None;
+    }
+    cur += 1;
+    if tokens
+        .get(cur)
+        .is_some_and(|t| !t.in_paren && t.is_any_word(&["face-up", "face-down"]))
+    {
+        cur += 1;
+    }
+    if !tokens
+        .get(cur)
+        .is_some_and(|t| !t.in_paren && t.slice.eq_ignore_ascii_case("from"))
+    {
+        return None;
+    }
+    cur += 1;
+
+    let mut zone_bits = 0u8;
+    let mut saw_zone = false;
+    while cur < tokens.len() {
+        let tk = &tokens[cur];
+        if tk.in_paren {
+            cur += 1;
+            continue;
+        }
+        if let Token::Zone(z) = tk.tok {
+            zone_bits |= duel_zone_bit(z);
+            saw_zone = true;
+            cur += 1;
+            continue;
+        }
+        if tk.tok == Token::SubType(SubTypeToken::Field) && tk.slice.eq_ignore_ascii_case("field") {
+            zone_bits |= ZONE_OTHER;
+            saw_zone = true;
+            cur += 1;
+            continue;
+        }
+        if tk.slice.eq_ignore_ascii_case("main")
+            && tokens.get(cur + 1).is_some_and(|nt| {
+                !nt.in_paren
+                    && matches!(nt.tok, Token::Or | Token::And | Token::AndOr | Token::Slash)
+            })
+        {
+            zone_bits |= ZONE_DECK;
+            saw_zone = true;
+            cur += 1;
+            continue;
+        }
+        if is_zone_filler_word(tk) || tk.is_any_word(&["face-up", "face-down", "opponent", "side"])
+        {
+            cur += 1;
+            continue;
+        }
+        if saw_zone
+            && matches!(
+                tk.tok,
+                Token::Comma | Token::Or | Token::And | Token::AndOr | Token::Slash
+            )
+        {
+            let mut next_k = cur + 1;
+            while next_k < tokens.len()
+                && !tokens[next_k].in_paren
+                && (matches!(
+                    tokens[next_k].tok,
+                    Token::Or | Token::And | Token::AndOr | Token::Slash
+                ) || tokens[next_k].is_any_word(&["from", "in"]))
+            {
+                next_k += 1;
+            }
+            if has_upcoming_zone_target(tokens, next_k)
+                || tokens
+                    .get(next_k)
+                    .is_some_and(|nt| !nt.in_paren && nt.slice.eq_ignore_ascii_case("main"))
+            {
+                cur = next_k;
+                continue;
+            }
+        }
+        break;
+    }
+
+    (zone_bits == ZONE_EXTRA).then_some(cur)
+}
+
+fn classify_summon_subtype_bit(t: &SpannedToken<'_>) -> Option<u8> {
+    if t.in_paren {
+        return None;
+    }
+    match t.tok {
+        Token::ActionVerb(ActionVerbToken::ExtraSummon) => {
+            if starts_with_ignore_ascii_case(t.slice, "fusion") {
+                Some(SUMMON_SUBTYPE_FUSION)
+            } else if starts_with_ignore_ascii_case(t.slice, "synchro") {
+                Some(SUMMON_SUBTYPE_SYNCHRO)
+            } else if starts_with_ignore_ascii_case(t.slice, "xyz") {
+                Some(SUMMON_SUBTYPE_XYZ)
+            } else if starts_with_ignore_ascii_case(t.slice, "link") {
+                Some(SUMMON_SUBTYPE_LINK)
+            } else {
+                None
+            }
+        }
+        Token::ActionVerb(ActionVerbToken::SpecialSummon)
+            if starts_with_ignore_ascii_case(t.slice, "ritual") =>
+        {
+            Some(SUMMON_SUBTYPE_RITUAL)
+        }
+        Token::SubType(SubTypeToken::Fusion) => Some(SUMMON_SUBTYPE_FUSION),
+        Token::SubType(SubTypeToken::Synchro) => Some(SUMMON_SUBTYPE_SYNCHRO),
+        Token::SubType(SubTypeToken::Xyz) => Some(SUMMON_SUBTYPE_XYZ),
+        Token::SubType(SubTypeToken::Link) => Some(SUMMON_SUBTYPE_LINK),
+        Token::SubType(SubTypeToken::Ritual) => Some(SUMMON_SUBTYPE_RITUAL),
+        _ => None,
+    }
+}
+
+fn is_conflicting_non_subtype_summon_coord_token(t: &SpannedToken<'_>) -> bool {
+    matches!(
+        t.tok,
+        Token::ActionVerb(ActionVerbToken::NormalSummon)
+            | Token::SubType(SubTypeToken::Normal | SubTypeToken::Flip | SubTypeToken::Pendulum)
+            | Token::HeadCategory(HeadCategory::Tribute)
+    ) || (t.tok == Token::ActionVerb(ActionVerbToken::SpecialSummon)
+        && !starts_with_ignore_ascii_case(t.slice, "ritual"))
+        || t.is_any_word(&[
+            "normal", "tribute", "flip", "flipped", "special", "pendulum", "set",
+        ])
+}
+
+fn extract_pure_summon_subtype_mask_at(tokens: &[SpannedToken<'_>], verb_idx: usize) -> u8 {
+    let Some(vt) = tokens.get(verb_idx) else {
+        return 0;
+    };
+    let Some(mut mask) = classify_summon_subtype_bit(vt) else {
+        return 0;
+    };
+    if !matches!(
+        vt.tok,
+        Token::ActionVerb(ActionVerbToken::ExtraSummon | ActionVerbToken::SpecialSummon)
+    ) {
+        return 0;
+    }
+    if verb_idx > 0 && !tokens[verb_idx - 1].in_paren {
+        let p1 = &tokens[verb_idx - 1];
+        if is_negation_token(p1)
+            || p1.slice.eq_ignore_ascii_case("without")
+            || starts_with_ignore_ascii_case(p1.slice, "non-")
+        {
+            return 0;
+        }
+        if verb_idx > 1
+            && !tokens[verb_idx - 2].in_paren
+            && p1.is_any_word(&["be", "been", "being"])
+            && is_negation_token(&tokens[verb_idx - 2])
+        {
+            return 0;
+        }
+    }
+
+    let mut cur = verb_idx;
+    while cur > 0 {
+        let conn = &tokens[cur - 1];
+        if conn.in_paren
+            || !matches!(
+                conn.tok,
+                Token::Or | Token::And | Token::AndOr | Token::Slash | Token::Comma
+            )
+        {
+            break;
+        }
+        while cur > 0
+            && !tokens[cur - 1].in_paren
+            && matches!(
+                tokens[cur - 1].tok,
+                Token::Or | Token::And | Token::AndOr | Token::Slash | Token::Comma
+            )
+        {
+            cur -= 1;
+        }
+        if cur == 0 {
+            break;
+        }
+        let prev = &tokens[cur - 1];
+        if prev.in_paren {
+            break;
+        }
+        if is_conflicting_non_subtype_summon_coord_token(prev) {
+            return 0;
+        }
+        if let Some(bit) = classify_summon_subtype_bit(prev) {
+            mask |= bit;
+            cur -= 1;
+            continue;
+        }
+        break;
+    }
+
+    let mut r = verb_idx + 1;
+    while r < tokens.len() {
+        let conn = &tokens[r];
+        if conn.in_paren
+            || !matches!(
+                conn.tok,
+                Token::Or | Token::And | Token::AndOr | Token::Slash | Token::Comma
+            )
+        {
+            break;
+        }
+        while r < tokens.len()
+            && !tokens[r].in_paren
+            && matches!(
+                tokens[r].tok,
+                Token::Or | Token::And | Token::AndOr | Token::Slash | Token::Comma
+            )
+        {
+            r += 1;
+        }
+        let Some(rt) = tokens.get(r) else {
+            break;
+        };
+        if rt.in_paren {
+            break;
+        }
+        if is_conflicting_non_subtype_summon_coord_token(rt) {
+            return 0;
+        }
+        if let Some(bit) = classify_summon_subtype_bit(rt) {
+            if matches!(
+                rt.tok,
+                Token::ActionVerb(ActionVerbToken::ExtraSummon | ActionVerbToken::SpecialSummon)
+            ) {
+                mask |= bit;
+                r += 1;
+                continue;
+            }
+        }
+        break;
+    }
+
+    mask
+}
+
+fn pure_summon_subtype_participle_mask_at(tokens: &[SpannedToken<'_>], verb_idx: usize) -> u8 {
+    let Some(vt) = tokens.get(verb_idx) else {
+        return 0;
+    };
+    if vt.in_paren || !ends_with_ignore_ascii_case(vt.slice, "summoned") {
+        return 0;
+    }
+    extract_pure_summon_subtype_mask_at(tokens, verb_idx)
+}
+
+fn match_passive_pure_summon_subtype(
+    tokens: &[SpannedToken<'_>],
+    be_idx: usize,
+) -> Option<(u8, usize)> {
+    let bt = tokens.get(be_idx)?;
+    if bt.in_paren || !bt.is_any_word(&["is", "are", "was", "were"]) {
+        return None;
+    }
+    if be_idx > 0 && is_negation_token(&tokens[be_idx - 1]) {
+        return None;
+    }
+    let mut cur = be_idx + 1;
+    if let Some(nt) = tokens.get(cur) {
+        if is_negation_token(nt) {
+            return None;
+        }
+        if !nt.in_paren && nt.slice.eq_ignore_ascii_case("also") {
+            cur += 1;
+        }
+    }
+    while cur + 1 < tokens.len() {
+        let t0 = &tokens[cur];
+        if !t0.in_paren
+            && classify_summon_subtype_bit(t0).is_some()
+            && !matches!(t0.tok, Token::ActionVerb(_))
+            && tokens.get(cur + 1).is_some_and(|c| {
+                !c.in_paren
+                    && matches!(
+                        c.tok,
+                        Token::Comma | Token::Or | Token::And | Token::AndOr | Token::Slash
+                    )
+            })
+        {
+            cur += 1;
+            while cur < tokens.len()
+                && !tokens[cur].in_paren
+                && matches!(
+                    tokens[cur].tok,
+                    Token::Comma | Token::Or | Token::And | Token::AndOr | Token::Slash
+                )
+            {
+                cur += 1;
+            }
+            continue;
+        }
+        break;
+    }
+    let mask = pure_summon_subtype_participle_mask_at(tokens, cur);
+    (mask != 0).then_some((mask, cur + 1))
+}
+
+fn prenominal_pure_summon_subtype_mask(
+    tokens: &[SpannedToken<'_>],
+    np_start_idx: usize,
+    np_end_idx: usize,
+) -> u8 {
+    let end_clamped = np_end_idx.min(tokens.len());
+    for k in np_start_idx..end_clamped {
+        let m = pure_summon_subtype_participle_mask_at(tokens, k);
+        if m != 0 {
+            return m;
+        }
+    }
+    let mut k = np_start_idx.min(tokens.len());
+    while k > 0 {
+        let m = pure_summon_subtype_participle_mask_at(tokens, k - 1);
+        if m != 0 {
+            return if k < 2
+                || !tokens[k - 2].is_any_word(&["is", "are", "was", "were", "be", "been", "being"])
+            {
+                m
+            } else {
+                0
+            };
+        }
+        if is_prenominal_det_filler(&tokens[k - 1]) {
+            k -= 1;
+            continue;
+        }
+        break;
+    }
+    0
+}
+
+fn infer_active_summon_subtype_mask_for_np(tokens: &[SpannedToken<'_>], np_start_idx: usize) -> u8 {
+    if np_start_idx == 0
+        || tokens[np_start_idx - 1].is_any_word(&[
+            "to",
+            "into",
+            "as",
+            "with",
+            "than",
+            "for",
+            "by",
+            "using",
+            "including",
+        ])
+    {
+        return 0;
+    }
+    let Some((verb_idx, verb)) = find_governing_verb_before_np(tokens, np_start_idx) else {
+        return 0;
+    };
+    if !matches!(
+        verb,
+        ActionVerbToken::ExtraSummon | ActionVerbToken::SpecialSummon
+    ) {
+        return 0;
+    }
+    let v_slice = tokens[verb_idx].slice;
+    if ends_with_ignore_ascii_case(v_slice, "summoned")
+        || is_nominal_action_verb_at(tokens, verb_idx)
+        || (verb_idx > 0
+            && !tokens[verb_idx - 1].in_paren
+            && tokens[verb_idx - 1].is_any_word(&["for", "of", "during", "after", "before"]))
+    {
+        return 0;
+    }
+    let between = &tokens[verb_idx + 1..np_start_idx];
+    let has_non_object_boundary = between.iter().enumerate().any(|(rel, t)| {
+        !t.in_paren
+            && (matches!(t.tok, Token::Using | Token::Including | Token::With)
+                || is_clause_subject_transition(tokens, verb_idx + 1 + rel)
+                || t.is_any_word(&[
+                    "it", "them", "for", "equal", "than", "as", "to", "into", "without", "based",
+                    "by",
+                ]))
+    });
+    if has_non_object_boundary {
+        return 0;
+    }
+    let has_uncoordinated_intervening_head = between
+        .iter()
+        .rposition(|t| !t.in_paren && matches!(t.tok, Token::HeadCategory(_)))
+        .is_some_and(|last_h| {
+            let tail = &between[last_h + 1..];
+            let has_coord = tail.iter().any(|t| {
+                !t.in_paren && matches!(t.tok, Token::Or | Token::And | Token::AndOr | Token::Slash)
+            });
+            !has_coord
+                || !tail.iter().all(|t| {
+                    t.in_paren
+                        || matches!(
+                            t.tok,
+                            Token::Comma
+                                | Token::Or
+                                | Token::And
+                                | Token::AndOr
+                                | Token::Slash
+                                | Token::Number(_)
+                                | Token::UpToKw
+                        )
+                        || t.is_any_word(&[
+                            "a",
+                            "an",
+                            "the",
+                            "any",
+                            "all",
+                            "other",
+                            "face-up",
+                            "face-down",
+                        ])
+                })
+        });
+    if has_uncoordinated_intervening_head {
+        return 0;
+    }
+    extract_pure_summon_subtype_mask_at(tokens, verb_idx)
+}
+
+fn is_prenominal_det_filler(t: &SpannedToken<'_>) -> bool {
+    !t.in_paren
+        && (matches!(
+            t.tok,
+            Token::Number(_) | Token::UpToKw | Token::CountPlus(_)
+        ) || t.is_any_word(&[
+            "a",
+            "an",
+            "the",
+            "any",
+            "all",
+            "each",
+            "both",
+            "other",
+            "another",
+            "face-up",
+            "face-down",
+            "of",
+            "your",
+            "their",
+            "his",
+            "her",
+            "its",
+            "opponent's",
+            "player's",
+            "players'",
+            "owner's",
+        ]))
+}
+
+fn has_prenominal_banished_modifier(
+    tokens: &[SpannedToken<'_>],
+    np_start_idx: usize,
+    np_end_idx: usize,
+) -> bool {
+    let end_clamped = np_end_idx.min(tokens.len());
+    if np_start_idx < end_clamped
+        && tokens[np_start_idx..end_clamped].iter().any(|t| {
+            !t.in_paren
+                && t.tok == Token::Zone(DuelZone::Banished)
+                && t.slice.eq_ignore_ascii_case("banished")
+        })
+    {
+        return true;
+    }
+    let mut k = np_start_idx.min(tokens.len());
+    while k > 0 {
+        let pt = &tokens[k - 1];
+        if !pt.in_paren
+            && pt.tok == Token::Zone(DuelZone::Banished)
+            && pt.slice.eq_ignore_ascii_case("banished")
+        {
+            return k < 2
+                || !tokens[k - 2]
+                    .is_any_word(&["is", "are", "was", "were", "be", "been", "being"]);
+        }
+        if is_prenominal_det_filler(pt) {
+            k -= 1;
+            continue;
+        }
+        break;
+    }
+    false
+}
+
+fn has_prenominal_pure_normal_or_tribute_summon(
+    tokens: &[SpannedToken<'_>],
+    np_start_idx: usize,
+    np_end_idx: usize,
+) -> bool {
+    let end_clamped = np_end_idx.min(tokens.len());
+    for k in np_start_idx..end_clamped {
+        if is_pure_normal_or_tribute_summoned_participle_at(tokens, k) {
+            return true;
+        }
+    }
+    let mut k = np_start_idx.min(tokens.len());
+    while k > 0 {
+        if is_pure_normal_or_tribute_summoned_participle_at(tokens, k - 1) {
+            return k < 2
+                || !tokens[k - 2]
+                    .is_any_word(&["is", "are", "was", "were", "be", "been", "being"]);
+        }
+        if is_prenominal_det_filler(&tokens[k - 1]) {
+            k -= 1;
+            continue;
+        }
+        break;
+    }
+    false
+}
+
+fn is_conflicting_summoned_participle_at(tokens: &[SpannedToken<'_>], verb_idx: usize) -> bool {
+    let Some(vt) = tokens.get(verb_idx) else {
+        return false;
+    };
+    if vt.in_paren {
+        return false;
+    }
+    match vt.tok {
+        Token::ActionVerb(ActionVerbToken::SpecialSummon | ActionVerbToken::ExtraSummon) => {
+            ends_with_ignore_ascii_case(vt.slice, "summoned")
+        }
+        Token::ActionVerb(ActionVerbToken::NormalSummon) => {
+            (ends_with_ignore_ascii_case(vt.slice, "summoned")
+                || contains_ignore_ascii_case(vt.slice, "summoned/"))
+                && !is_pure_normal_or_tribute_summoned_participle_at(tokens, verb_idx)
+        }
+        _ => {
+            vt.slice.eq_ignore_ascii_case("summoned")
+                && verb_idx > 0
+                && !tokens[verb_idx - 1].in_paren
+                && matches!(tokens[verb_idx - 1].tok, Token::SubType(_))
+        }
+    }
+}
+
+fn has_prenominal_conflicting_summon_modifier(
+    tokens: &[SpannedToken<'_>],
+    np_start_idx: usize,
+    np_end_idx: usize,
+) -> bool {
+    let end_clamped = np_end_idx.min(tokens.len());
+    for k in np_start_idx..end_clamped {
+        if is_conflicting_summoned_participle_at(tokens, k) {
+            return true;
+        }
+    }
+    let mut k = np_start_idx.min(tokens.len());
+    while k > 0 {
+        if is_conflicting_summoned_participle_at(tokens, k - 1) {
+            return k < 2
+                || !tokens[k - 2]
+                    .is_any_word(&["is", "are", "was", "were", "be", "been", "being"]);
+        }
+        if is_prenominal_det_filler(&tokens[k - 1]) {
+            k -= 1;
+            continue;
+        }
+        break;
+    }
+    false
+}
+
+fn has_post_np_among_them(tokens: &[SpannedToken<'_>], end_idx: usize) -> bool {
+    let mut k = end_idx.min(tokens.len());
+    if tokens
+        .get(k)
+        .is_some_and(|t| !t.in_paren && t.slice.eq_ignore_ascii_case("from"))
+    {
+        k += 1;
+    }
+    tokens
+        .get(k)
+        .is_some_and(|t| !t.in_paren && t.slice.eq_ignore_ascii_case("among"))
+        && tokens
+            .get(k + 1)
+            .is_some_and(|t| !t.in_paren && t.slice.eq_ignore_ascii_case("them"))
+}
+
+fn match_if_it_is_before_np(tokens: &[SpannedToken<'_>], np_start_idx: usize) -> Option<usize> {
+    let mut p = np_start_idx;
+    while p > 0 && !tokens[p - 1].in_paren && tokens[p - 1].is_any_word(&["a", "an"]) {
+        p -= 1;
+    }
+    if p >= 3
+        && !tokens[p - 1].in_paren
+        && tokens[p - 1].is_any_word(&["is", "was"])
+        && !tokens[p - 2].in_paren
+        && tokens[p - 2].slice.eq_ignore_ascii_case("it")
+        && !tokens[p - 3].in_paren
+        && tokens[p - 3].slice.eq_ignore_ascii_case("if")
+    {
+        Some(p - 3)
+    } else {
+        None
+    }
+}
+
+fn has_post_np_from_or_in_it(tokens: &[SpannedToken<'_>], end_idx: usize) -> bool {
+    let mut idx = end_idx.min(tokens.len());
+    while idx < tokens.len() {
+        let t = &tokens[idx];
+        if t.in_paren {
+            idx += 1;
+            continue;
+        }
+        if matches!(
+            t.tok,
+            Token::Colon
+                | Token::Semicolon
+                | Token::Period
+                | Token::Conjunction(_)
+                | Token::YouCanOnly
+                | Token::HeadCategory(_)
+                | Token::ActionVerb(_)
+        ) || is_clause_subject_transition(tokens, idx)
+            || t.is_any_word(&[
+                "if", "when", "while", "unless", "until", "during", "after", "before", "instead",
+            ])
+        {
+            break;
+        }
+        if t.tok == Token::Except
+            || (t.tok == Token::Comma
+                && tokens.get(idx + 1).is_some_and(|nt| {
+                    nt.tok == Token::Except || nt.slice.eq_ignore_ascii_case("other")
+                }))
+        {
+            if let Some(after_ex) = try_skip_except_or_self_clause(tokens, idx) {
+                idx = after_ex;
+                continue;
+            }
+            break;
+        }
+        if t.tok == Token::With {
+            let mut stat_slice = &tokens[idx..];
+            if parse_post_stat_clause.parse_next(&mut stat_slice).is_ok() {
+                let consumed = tokens[idx..].len() - stat_slice.len();
+                idx += consumed.max(1);
+                continue;
+            }
+            break;
+        }
+        if t.is_any_word(&["from", "in"])
+            && tokens
+                .get(idx + 1)
+                .is_some_and(|nt| !nt.in_paren && nt.slice.eq_ignore_ascii_case("it"))
+        {
+            return true;
+        }
+        idx += 1;
+    }
+    false
+}
+
+fn resolve_zone_pool_antecedent_bits_in_slice(tokens: &[SpannedToken<'_>]) -> ZoneScanBits {
+    resolve_singular_zone_it_antecedent_bits(tokens, &[])
+}
+
+fn resolve_singular_zone_it_antecedent_bits(
+    prefix_tokens: &[SpannedToken<'_>],
+    local_before_np: &[SpannedToken<'_>],
+) -> ZoneScanBits {
+    let gov_verb_pos = local_before_np
+        .iter()
+        .rposition(|t| {
+            !t.in_paren
+                && (matches!(t.tok, Token::ActionVerb(_))
+                    || t.is_any_word(&["select", "choose", "take", "pick"]))
+        })
+        .unwrap_or(local_before_np.len());
+    let local_ante = &local_before_np[..gov_verb_pos];
+    let total_len = prefix_tokens.len() + local_ante.len();
+    if total_len == 0 {
+        return ZoneScanBits::default();
+    }
+    let tok_at = |idx: usize| -> &SpannedToken<'_> {
+        if idx < prefix_tokens.len() {
+            &prefix_tokens[idx]
+        } else {
+            &local_ante[idx - prefix_tokens.len()]
+        }
+    };
+    let is_pool_filler = |t: &SpannedToken<'_>| -> bool {
+        is_zone_filler_word(t) || t.is_any_word(&["entire", "whole", "all", "face-up", "face-down"])
+    };
+
+    for k in (0..total_len).rev() {
+        let t = tok_at(k);
+        if t.in_paren {
+            continue;
+        }
+        if matches!(t.tok, Token::HeadCategory(_)) {
+            return ZoneScanBits::default();
+        }
+        if let Token::Zone(z) = t.tok {
+            let mut p = k;
+            let mut face_up = false;
+            let mut face_down = false;
+            while p > 0 {
+                let pt = tok_at(p - 1);
+                if pt.in_paren {
+                    p -= 1;
+                    continue;
+                }
+                if pt.slice.eq_ignore_ascii_case("face-up") {
+                    face_up = true;
+                    p -= 1;
+                } else if pt.slice.eq_ignore_ascii_case("face-down") {
+                    face_down = true;
+                    p -= 1;
+                } else if is_pool_filler(pt) {
+                    p -= 1;
+                } else {
+                    break;
+                }
+            }
+            if p == 0 {
+                continue;
+            }
+            let head_v = tok_at(p - 1);
+            let is_look_at = head_v.slice.eq_ignore_ascii_case("at")
+                && p >= 2
+                && !tok_at(p - 2).in_paren
+                && tok_at(p - 2).is_any_word(&["look", "looks", "looked", "looking"]);
+            let is_reveal_or_check = !head_v.in_paren
+                && (head_v.tok == Token::ActionVerb(ActionVerbToken::Reveal)
+                    || head_v.is_any_word(&["check", "checks", "view", "views"]));
+            if is_look_at || is_reveal_or_check {
+                let mut out = ZoneScanBits::default();
+                out.add_duel_zone_source(z, t.slice, face_up, face_down);
+                return out;
+            }
+        }
+    }
+    ZoneScanBits::default()
+}
+
+fn has_drawn_or_excavated_copular_subject_before_np(
+    tokens: &[SpannedToken<'_>],
+    np_start_idx: usize,
+) -> bool {
+    let mut p = np_start_idx;
+    while p > 0 && !tokens[p - 1].in_paren && tokens[p - 1].is_any_word(&["a", "an"]) {
+        p -= 1;
+    }
+    if p == 0 || tokens[p - 1].in_paren || !tokens[p - 1].is_any_word(&["is", "are", "was", "were"])
+    {
+        return false;
+    }
+    let mut subj_end = p - 1;
+    while subj_end > 0
+        && (tokens[subj_end - 1].in_paren
+            || matches!(tokens[subj_end - 1].tok, Token::LParen | Token::RParen))
+    {
+        subj_end -= 1;
+    }
+    if subj_end < 2 {
+        return false;
+    }
+    let t1 = &tokens[subj_end - 1];
+    let t0 = &tokens[subj_end - 2];
+    !t1.in_paren
+        && !t0.in_paren
+        && ((matches!(t1.tok, Token::HeadCategory(_)) && t0.is_any_word(&["drawn", "excavated"]))
+            || (t1.is_any_word(&["drawn", "excavated"])
+                && matches!(t0.tok, Token::HeadCategory(_))))
+}
+
+fn resolve_plural_among_them_source_bits(
+    prefix_tokens: &[SpannedToken<'_>],
+    local_before: &[SpannedToken<'_>],
+) -> u8 {
+    let gov_verb_pos = local_before
+        .iter()
+        .rposition(|t| !t.in_paren && matches!(t.tok, Token::ActionVerb(_)))
+        .unwrap_or(local_before.len());
+    let local_ante = &local_before[..gov_verb_pos];
+    let total_len = prefix_tokens.len() + local_ante.len();
+    let tok_at = |idx: usize| -> &SpannedToken<'_> {
+        if idx < prefix_tokens.len() {
+            &prefix_tokens[idx]
+        } else {
+            &local_ante[idx - prefix_tokens.len()]
+        }
+    };
+    let mut saw_deck_or_hand = false;
+    let mut saw_other_or_extra = false;
+    let mut reset_pending = false;
+    let mut saw_verb_since_delim = false;
+    let mut dest_mode = false;
+    let mut in_on_top_bottom_dest = false;
+    for k in 0..total_len {
+        let t = tok_at(k);
+        if t.in_paren {
+            continue;
+        }
+        if matches!(
+            t.tok,
+            Token::Colon | Token::Semicolon | Token::Period | Token::Conjunction(_)
+        ) {
+            if saw_deck_or_hand || saw_other_or_extra {
+                reset_pending = true;
+                saw_verb_since_delim = false;
+            }
+            dest_mode = false;
+            in_on_top_bottom_dest = false;
+            continue;
+        }
+        if t.is_any_word(&["to", "into"]) {
+            dest_mode = true;
+            in_on_top_bottom_dest = false;
+        } else if t.slice.eq_ignore_ascii_case("on") {
+            if is_on_top_or_bottom_of_at(total_len, tok_at, k) {
+                dest_mode = true;
+                in_on_top_bottom_dest = true;
+            } else {
+                dest_mode = false;
+                in_on_top_bottom_dest = false;
+            }
+        } else if t.slice.eq_ignore_ascii_case("of") {
+            if in_on_top_bottom_dest {
+                in_on_top_bottom_dest = false;
+            } else {
+                dest_mode = false;
+            }
+        } else if t.is_any_word(&["from", "in"]) {
+            dest_mode = false;
+            in_on_top_bottom_dest = false;
+        } else if matches!(
+            t.tok,
+            Token::ActionVerb(ActionVerbToken::Excavate | ActionVerbToken::Draw)
+        ) {
+            if reset_pending {
+                saw_other_or_extra = false;
+                reset_pending = false;
+                saw_verb_since_delim = false;
+            }
+            saw_deck_or_hand = true;
+        } else if let Token::ActionVerb(v) = t.tok {
+            if reset_pending && v != ActionVerbToken::Reveal {
+                saw_verb_since_delim = true;
+            }
+        } else if reset_pending && saw_verb_since_delim && matches!(t.tok, Token::HeadCategory(_)) {
+            saw_deck_or_hand = false;
+            saw_other_or_extra = false;
+            reset_pending = false;
+            saw_verb_since_delim = false;
+        } else if !dest_mode
+            && (t.is_any_word(&["control", "controls", "controlled"])
+                || (t.tok == Token::SubType(SubTypeToken::Field)
+                    && t.slice.eq_ignore_ascii_case("field")))
+        {
+            if reset_pending {
+                saw_deck_or_hand = false;
+                reset_pending = false;
+                saw_verb_since_delim = false;
+            }
+            saw_other_or_extra = true;
+        } else if let Token::Zone(z) = t.tok {
+            if !dest_mode {
+                if reset_pending {
+                    saw_deck_or_hand = false;
+                    saw_other_or_extra = false;
+                    reset_pending = false;
+                    saw_verb_since_delim = false;
+                }
+                if matches!(z, DuelZone::Deck | DuelZone::Hand) {
+                    saw_deck_or_hand = true;
+                } else {
+                    saw_other_or_extra = true;
+                }
+            }
+        }
+    }
+    if saw_deck_or_hand && !saw_other_or_extra {
+        ZONE_DECK
+    } else {
+        0
+    }
+}
+
+fn resolve_singular_it_antecedent_source_bits(
+    prefix_tokens: &[SpannedToken<'_>],
+    local_before_if: &[SpannedToken<'_>],
+) -> u8 {
+    let total_len = prefix_tokens.len() + local_before_if.len();
+    if total_len == 0 {
+        return 0;
+    }
+    let tok_at = |idx: usize| -> &SpannedToken<'_> {
+        if idx < prefix_tokens.len() {
+            &prefix_tokens[idx]
+        } else {
+            &local_before_if[idx - prefix_tokens.len()]
+        }
+    };
+    let is_delim = |t: &SpannedToken<'_>| {
+        !t.in_paren
+            && matches!(
+                t.tok,
+                Token::Colon | Token::Semicolon | Token::Period | Token::Conjunction(_)
+            )
+    };
+
+    let mut anchor_idx: Option<usize> = None;
+    for k in (0..total_len).rev() {
+        let t = tok_at(k);
+        if t.in_paren {
+            continue;
+        }
+        if matches!(t.tok, Token::ActionVerb(ActionVerbToken::Draw)) {
+            return ZONE_DECK;
+        }
+        if matches!(
+            t.tok,
+            Token::HeadCategory(_) | Token::ActionVerb(ActionVerbToken::Excavate)
+        ) || t.is_any_word(&["target", "targets"])
+        {
+            anchor_idx = Some(k);
+            break;
+        }
+    }
+    let Some(anchor) = anchor_idx else {
+        return 0;
+    };
+    let mut sub_start = anchor;
+    while sub_start > 0 && !is_delim(tok_at(sub_start - 1)) {
+        sub_start -= 1;
+    }
+    let mut sub_end = anchor + 1;
+    while sub_end < total_len && !is_delim(tok_at(sub_end)) {
+        sub_end += 1;
+    }
+    let mut saw_main_src = false;
+    let mut saw_non_main_src = false;
+    let mut dest_mode = false;
+    let mut in_on_top_bottom_dest = false;
+    for k in sub_start..sub_end {
+        let t = tok_at(k);
+        if t.in_paren {
+            continue;
+        }
+        if matches!(t.tok, Token::ActionVerb(ActionVerbToken::Draw)) {
+            return ZONE_DECK;
+        }
+        if t.is_any_word(&["to", "into"]) {
+            dest_mode = true;
+            in_on_top_bottom_dest = false;
+        } else if t.slice.eq_ignore_ascii_case("on") {
+            if is_on_top_or_bottom_of_at(sub_end, tok_at, k) {
+                dest_mode = true;
+                in_on_top_bottom_dest = true;
+            } else {
+                dest_mode = false;
+                in_on_top_bottom_dest = false;
+            }
+        } else if t.slice.eq_ignore_ascii_case("of") {
+            if in_on_top_bottom_dest {
+                in_on_top_bottom_dest = false;
+            } else {
+                dest_mode = false;
+            }
+        } else if t.is_any_word(&["from", "in"]) {
+            dest_mode = false;
+            in_on_top_bottom_dest = false;
+        } else if !dest_mode
+            && (t.is_any_word(&["control", "controls", "controlled"])
+                || (t.tok == Token::SubType(SubTypeToken::Field)
+                    && t.slice.eq_ignore_ascii_case("field")))
+        {
+            saw_non_main_src = true;
+        } else if let Token::Zone(z) = t.tok {
+            if !dest_mode {
+                if matches!(z, DuelZone::Deck | DuelZone::Hand) {
+                    saw_main_src = true;
+                } else {
+                    saw_non_main_src = true;
+                }
+            }
+        }
+    }
+    if saw_main_src && !saw_non_main_src {
+        ZONE_DECK
+    } else {
+        0
+    }
+}
+
+fn is_active_past_verb_at(tokens: &[SpannedToken<'_>], idx: usize) -> bool {
+    if idx == 0 || is_nominal_action_verb_at(tokens, idx) {
+        return false;
+    }
+    let prev = &tokens[idx - 1];
+    !prev.in_paren
+        && !matches!(
+            prev.tok,
+            Token::Number(_) | Token::UpToKw | Token::HeadCategory(_) | Token::Quoted
+        )
+        && !prev.is_any_word(&[
+            "is", "are", "was", "were", "be", "been", "being", "not", "never", "cannot", "can't",
+            "didn't", "haven't", "hasn't", "other", "any", "all", "each", "both", "either",
+        ])
+}
+
+fn preceding_add_targets_only_extra_deck(
+    prefix_tokens: &[SpannedToken<'_>],
+    local_before_verb: &[SpannedToken<'_>],
+) -> bool {
+    let total_len = prefix_tokens.len() + local_before_verb.len();
+    if total_len == 0 {
+        return false;
+    }
+    let tok_at = |idx: usize| -> &SpannedToken<'_> {
+        if idx < prefix_tokens.len() {
+            &prefix_tokens[idx]
+        } else {
+            &local_before_verb[idx - prefix_tokens.len()]
+        }
+    };
+    let mut add_pos = None;
+    for k in (0..total_len).rev() {
+        let t = tok_at(k);
+        if !t.in_paren
+            && t.tok == Token::ActionVerb(ActionVerbToken::Add)
+            && !t.slice.eq_ignore_ascii_case("added")
+        {
+            add_pos = Some(k);
+            break;
+        }
+    }
+    let Some(start) = add_pos else {
+        return false;
+    };
+    let mut dest_mode = false;
+    let mut saw_extra_dest = false;
+    let mut saw_hand_dest = false;
+    for k in (start + 1)..total_len {
+        let t = tok_at(k);
+        if t.in_paren {
+            continue;
+        }
+        if matches!(
+            t.tok,
+            Token::Colon | Token::Semicolon | Token::Period | Token::Conjunction(_)
+        ) || t.is_any_word(&["if", "when", "while", "unless"])
+        {
+            break;
+        }
+        if t.is_any_word(&["to", "into"]) {
+            dest_mode = true;
+        } else if t.is_any_word(&["from", "in", "of"]) {
+            dest_mode = false;
+        } else if dest_mode {
+            if t.tok == Token::Zone(DuelZone::ExtraDeck) {
+                saw_extra_dest = true;
+            } else if t.tok == Token::Zone(DuelZone::Hand) {
+                saw_hand_dest = true;
+            }
+        }
+    }
+    saw_extra_dest && !saw_hand_dest
+}
+
+fn resolve_antecedent_reveal_source(
+    prefix_tokens: &[SpannedToken<'_>],
+    local_before_verb: &[SpannedToken<'_>],
+) -> ZoneScanBits {
+    let total_len = prefix_tokens.len() + local_before_verb.len();
+    if total_len == 0 {
+        return ZoneScanBits::default();
+    }
+    let tok_at = |idx: usize| -> &SpannedToken<'_> {
+        if idx < prefix_tokens.len() {
+            &prefix_tokens[idx]
+        } else {
+            &local_before_verb[idx - prefix_tokens.len()]
+        }
+    };
+    let mut rev_pos = None;
+    for k in (0..total_len).rev() {
+        let t = tok_at(k);
+        if !t.in_paren
+            && t.tok == Token::ActionVerb(ActionVerbToken::Reveal)
+            && !t.slice.eq_ignore_ascii_case("revealed")
+        {
+            rev_pos = Some(k);
+            break;
+        }
+    }
+    let Some(start) = rev_pos else {
+        return ZoneScanBits::default();
+    };
+    let mut scan = ZoneScanBits::default();
+    let mut dest_mode = false;
+    let mut saw_coord = false;
+    let mut face_up = false;
+    let mut face_down = false;
+    for k in (start + 1)..total_len {
+        let t = tok_at(k);
+        if t.in_paren {
+            continue;
+        }
+        if matches!(
+            t.tok,
+            Token::Colon | Token::Semicolon | Token::Period | Token::Conjunction(_) | Token::That
+        ) || t.is_any_word(&["if", "when", "while", "unless"])
+        {
+            break;
+        }
+        if matches!(t.tok, Token::Comma | Token::And | Token::Or | Token::AndOr) {
+            saw_coord = true;
+            face_up = false;
+            face_down = false;
+            continue;
+        }
+        if saw_coord && t.is_any_word(&["you", "can", "also", "your", "opponent"]) {
+            continue;
+        }
+        if saw_coord && matches!(t.tok, Token::ActionVerb(_)) {
+            break;
+        }
+        saw_coord = false;
+        if t.is_any_word(&["to", "into"]) {
+            dest_mode = true;
+            face_up = false;
+            face_down = false;
+        } else if t.is_any_word(&["from", "in", "of"]) {
+            dest_mode = false;
+        } else if !dest_mode {
+            if t.slice.eq_ignore_ascii_case("face-up") {
+                face_up = true;
+            } else if t.slice.eq_ignore_ascii_case("face-down") {
+                face_down = true;
+            } else if t.is_any_word(&["control", "controls", "controlled", "set"])
+                || (t.tok == Token::SubType(SubTypeToken::Field)
+                    && t.slice.eq_ignore_ascii_case("field"))
+                || t.tok == Token::ActionVerb(ActionVerbToken::Set)
+            {
+                scan.add_other_source();
+            } else if let Token::Zone(z) = t.tok {
+                scan.add_duel_zone_source(z, t.slice, face_up, face_down);
+                face_up = false;
+                face_down = false;
+            }
+        }
+    }
+    if scan.source_bits == ZONE_EXTRA {
+        scan
+    } else if (scan.source_bits & (ZONE_HAND | ZONE_DECK)) != 0
+        && (scan.source_bits & !(ZONE_HAND | ZONE_DECK)) == 0
+    {
+        ZoneScanBits {
+            source_bits: scan.source_bits & (ZONE_HAND | ZONE_DECK),
+            ..Default::default()
+        }
+    } else {
+        ZoneScanBits::default()
+    }
+}
+
+fn infer_implicit_verb_or_modifier_source(
+    tokens: &[SpannedToken<'_>],
+    np_start_idx: usize,
+    np_end_idx: usize,
+) -> ZoneScanBits {
+    infer_implicit_verb_or_modifier_source_with_prefix(tokens, np_start_idx, np_end_idx, &[])
+}
+
+fn infer_implicit_verb_or_modifier_source_with_prefix(
+    tokens: &[SpannedToken<'_>],
+    np_start_idx: usize,
+    np_end_idx: usize,
+    prefix_tokens: &[SpannedToken<'_>],
+) -> ZoneScanBits {
+    let from_bits = |source_bits: u8| ZoneScanBits {
+        source_bits,
+        ..Default::default()
+    };
+    let end_clamped = np_end_idx.min(tokens.len());
+    let is_deck_participle =
+        |t: &SpannedToken<'_>| !t.in_paren && t.is_any_word(&["excavated", "drawn"]);
+    let is_hand_participle = |t: &SpannedToken<'_>| {
+        !t.in_paren
+            && t.tok == Token::ActionVerb(ActionVerbToken::Discard)
+            && t.slice.eq_ignore_ascii_case("discarded")
+    };
+    let is_revealed_participle =
+        |t: &SpannedToken<'_>| !t.in_paren && t.slice.eq_ignore_ascii_case("revealed");
+    let resolve_revealed_at = |rev_tok_idx: usize| -> Option<ZoneScanBits> {
+        let post_scan = scan_post_np_zones(tokens, np_start_idx, end_clamped);
+        if (post_scan.source_bits & !(ZONE_HAND | ZONE_DECK | ZONE_EXTRA)) != 0 {
+            return None;
+        }
+        let rev_scan = resolve_antecedent_reveal_source(prefix_tokens, &tokens[..rev_tok_idx]);
+        if rev_scan.source_bits != 0
+            && (post_scan.source_bits == 0 || (post_scan.source_bits & rev_scan.source_bits) != 0)
+        {
+            Some(rev_scan)
+        } else {
+            None
+        }
+    };
+    if np_start_idx < end_clamped {
+        if tokens[np_start_idx..end_clamped]
+            .iter()
+            .any(is_deck_participle)
+        {
+            return from_bits(ZONE_DECK);
+        }
+        if tokens[np_start_idx..end_clamped]
+            .iter()
+            .any(is_hand_participle)
+        {
+            return from_bits(ZONE_HAND);
+        }
+        if let Some(rel_idx) = tokens[np_start_idx..end_clamped]
+            .iter()
+            .position(is_revealed_participle)
+        {
+            if let Some(rev_scan) = resolve_revealed_at(np_start_idx + rel_idx) {
+                return rev_scan;
+            }
+        }
+    }
+    if tokens.get(end_clamped).is_some_and(is_deck_participle) {
+        return from_bits(ZONE_DECK);
+    }
+    if np_start_idx > 0 {
+        let mut p = np_start_idx;
+        while p > 0
+            && !tokens[p - 1].in_paren
+            && (matches!(tokens[p - 1].tok, Token::Number(_) | Token::UpToKw)
+                || tokens[p - 1].is_any_word(&[
+                    "a",
+                    "an",
+                    "the",
+                    "any",
+                    "all",
+                    "other",
+                    "face-up",
+                    "face-down",
+                ]))
+        {
+            p -= 1;
+        }
+        if p > 0 {
+            if is_deck_participle(&tokens[p - 1]) {
+                return from_bits(ZONE_DECK);
+            }
+            if is_hand_participle(&tokens[p - 1]) {
+                return from_bits(ZONE_HAND);
+            }
+            if is_revealed_participle(&tokens[p - 1]) {
+                if let Some(rev_scan) = resolve_revealed_at(p - 1) {
+                    return rev_scan;
+                }
+            }
+        }
+    }
+
+    if has_post_np_among_them(tokens, end_clamped) {
+        let among_bits =
+            resolve_plural_among_them_source_bits(prefix_tokens, &tokens[..np_start_idx]);
+        if among_bits != 0 {
+            return from_bits(among_bits);
+        }
+    }
+
+    if has_post_np_from_or_in_it(tokens, end_clamped) {
+        let it_zone_scan =
+            resolve_singular_zone_it_antecedent_bits(prefix_tokens, &tokens[..np_start_idx]);
+        if it_zone_scan.source_bits != 0 {
+            return it_zone_scan;
+        }
+    }
+
+    if has_drawn_or_excavated_copular_subject_before_np(tokens, np_start_idx) {
+        return from_bits(ZONE_DECK);
+    }
+
+    if let Some(if_idx) = match_if_it_is_before_np(tokens, np_start_idx) {
+        let it_bits = resolve_singular_it_antecedent_source_bits(prefix_tokens, &tokens[..if_idx]);
+        if it_bits != 0 {
+            return from_bits(it_bits);
+        }
+    }
+
+    if np_start_idx > 0
+        && !tokens[np_start_idx - 1].is_any_word(&["to", "into", "as", "with", "than", "for", "by"])
+    {
+        if let Some((verb_idx, verb)) = find_governing_verb_before_np(tokens, np_start_idx) {
+            let between = &tokens[verb_idx + 1..np_start_idx];
+            let has_non_object_prep = between.iter().any(|t| {
+                !t.in_paren
+                    && t.is_any_word(&[
+                        "for", "equal", "than", "as", "to", "into", "without", "based", "by",
+                    ])
+            });
+            let has_uncoordinated_intervening_head = between
+                .iter()
+                .rposition(|t| !t.in_paren && matches!(t.tok, Token::HeadCategory(_)))
+                .is_some_and(|last_h| {
+                    let tail = &between[last_h + 1..];
+                    let has_coord = tail.iter().any(|t| {
+                        !t.in_paren
+                            && matches!(t.tok, Token::Or | Token::And | Token::AndOr | Token::Slash)
+                    });
+                    !has_coord
+                        || !tail.iter().all(|t| {
+                            t.in_paren
+                                || matches!(
+                                    t.tok,
+                                    Token::Comma
+                                        | Token::Or
+                                        | Token::And
+                                        | Token::AndOr
+                                        | Token::Slash
+                                        | Token::Number(_)
+                                        | Token::UpToKw
+                                )
+                                || t.is_any_word(&[
+                                    "a",
+                                    "an",
+                                    "the",
+                                    "any",
+                                    "all",
+                                    "other",
+                                    "face-up",
+                                    "face-down",
+                                    "excavated",
+                                    "drawn",
+                                    "revealed",
+                                ])
+                        })
+                });
+            if !has_non_object_prep && !has_uncoordinated_intervening_head {
+                if matches!(verb, ActionVerbToken::Excavate | ActionVerbToken::Draw)
+                    && !between
+                        .iter()
+                        .any(|t| !t.in_paren && matches!(t.tok, Token::Zone(_)))
+                {
+                    return from_bits(ZONE_DECK);
+                }
+                let is_active_hand_verb = (verb == ActionVerbToken::Discard
+                    && is_active_discard_verb_at(tokens, verb_idx))
+                    || (verb == ActionVerbToken::NormalSummon
+                        && is_pure_active_normal_or_tribute_summon(tokens, verb_idx));
+                if is_active_hand_verb {
+                    return from_bits(ZONE_HAND);
+                }
+                let no_between_zone = !between
+                    .iter()
+                    .any(|t| !t.in_paren && matches!(t.tok, Token::Zone(_)));
+                if no_between_zone && is_active_past_verb_at(tokens, verb_idx) {
+                    if verb == ActionVerbToken::Add
+                        && tokens[verb_idx].slice.eq_ignore_ascii_case("added")
+                    {
+                        let post_scan = scan_post_np_zones(tokens, np_start_idx, end_clamped);
+                        let pre_scan = scan_pre_np_verb_zones(tokens, np_start_idx);
+                        let has_extra_dest =
+                            ((post_scan.dest_bits | pre_scan.dest_bits) & ZONE_EXTRA) != 0;
+                        if !has_extra_dest
+                            && !preceding_add_targets_only_extra_deck(
+                                prefix_tokens,
+                                &tokens[..verb_idx],
+                            )
+                        {
+                            return from_bits(ZONE_HAND);
+                        }
+                    } else if verb == ActionVerbToken::Reveal
+                        && tokens[verb_idx].slice.eq_ignore_ascii_case("revealed")
+                    {
+                        if let Some(rev_scan) = resolve_revealed_at(verb_idx) {
+                            return rev_scan;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    ZoneScanBits::default()
+}
+
+fn is_np_pre_semicolon_cost_to_hand(
+    tokens: &[SpannedToken<'_>],
+    np_start_idx: usize,
+    np_end_idx: usize,
+    dest_bits: u8,
+    is_pre_semicolon_clause: bool,
+) -> bool {
+    let is_explicit_main_deck_dest =
+        (dest_bits & ZONE_MAIN_DECK) != 0 && (dest_bits & !(ZONE_MAIN_DECK | ZONE_HAND)) == 0;
+    if dest_bits != ZONE_HAND && !is_explicit_main_deck_dest {
+        return false;
+    }
+    if np_start_idx > 0
+        && tokens[np_start_idx - 1].is_any_word(&["to", "into", "as", "with", "than", "for", "by"])
+    {
+        return false;
+    }
+    let Some((verb_idx, verb)) = find_governing_verb_before_np(tokens, np_start_idx) else {
+        return false;
+    };
+    let valid_verb = matches!(
+        verb,
+        ActionVerbToken::Return
+            | ActionVerbToken::Add
+            | ActionVerbToken::Place
+            | ActionVerbToken::Send
+    ) || (is_explicit_main_deck_dest && verb == ActionVerbToken::Shuffle);
+    if !valid_verb {
+        return false;
+    }
+    let between = &tokens[verb_idx + 1..np_start_idx];
+    let is_allowed_dest_prep = |b_idx: usize| -> bool {
+        let mut cur = b_idx + 1;
+        while let Some(ft) = between.get(cur) {
+            if !ft.in_paren && (is_zone_filler_word(ft) || ft.slice.eq_ignore_ascii_case("its")) {
+                cur += 1;
+            } else {
+                break;
+            }
+        }
+        between.get(cur).is_some_and(|zt| {
+            !zt.in_paren
+                && (zt.tok == Token::Zone(DuelZone::Hand)
+                    || (zt.tok == Token::Zone(DuelZone::Deck)
+                        && (starts_with_ignore_ascii_case(zt.slice, "main")
+                            || is_explicit_main_deck_dest)))
+        })
+    };
+    let has_non_object_prep = between.iter().enumerate().any(|(b_idx, t)| {
+        !t.in_paren
+            && (t.is_any_word(&["for", "equal", "than", "as", "without", "based", "by"])
+                || (t.is_any_word(&["to", "into"]) && !is_allowed_dest_prep(b_idx)))
+    });
+    let has_uncoordinated_intervening_head = between
+        .iter()
+        .rposition(|t| !t.in_paren && matches!(t.tok, Token::HeadCategory(_)))
+        .is_some_and(|last_h| {
+            let tail = &between[last_h + 1..];
+            let has_coord = tail.iter().any(|t| {
+                !t.in_paren && matches!(t.tok, Token::Or | Token::And | Token::AndOr | Token::Slash)
+            });
+            !has_coord
+                || !tail.iter().all(|t| {
+                    t.in_paren
+                        || matches!(
+                            t.tok,
+                            Token::Comma
+                                | Token::Or
+                                | Token::And
+                                | Token::AndOr
+                                | Token::Slash
+                                | Token::Number(_)
+                                | Token::UpToKw
+                        )
+                        || t.is_any_word(&[
+                            "a",
+                            "an",
+                            "the",
+                            "any",
+                            "all",
+                            "other",
+                            "face-up",
+                            "face-down",
+                            "excavated",
+                            "drawn",
+                        ])
+                })
+        });
+    if has_non_object_prep || has_uncoordinated_intervening_head {
+        return false;
+    }
+    if is_explicit_main_deck_dest {
+        return true;
+    }
+    // Check either pre-semicolon cost clause OR `"by returning/placing ... to the hand"` summon/cost procedure
+    let is_by_gerund = verb_idx > 0
+        && tokens[verb_idx - 1].slice.eq_ignore_ascii_case("by")
+        && ends_with_ignore_ascii_case(tokens[verb_idx].slice, "ing");
+    if is_pre_semicolon_clause || is_by_gerund {
+        return true;
+    }
+    for t in &tokens[np_end_idx.min(tokens.len())..] {
+        if !t.in_paren {
+            match t.tok {
+                Token::Semicolon => return true,
+                Token::Period | Token::Colon => return false,
+                _ => {}
+            }
+        }
+    }
+    false
+}
+
+fn infer_non_np_quote_zone_scope_with_prefix(
+    tokens: &[SpannedToken<'_>],
+    quote_span: Span,
+    is_pre_semicolon_clause: bool,
+    sentence_prefix: &str,
+) -> (DeckZoneScope, bool, bool, u8) {
+    let clause_prefix_str = same_sentence_prefix_slice(sentence_prefix);
+    let prefix_tokens = if clause_prefix_str.is_empty() {
+        Vec::new()
+    } else {
+        tokenize_psct(clause_prefix_str)
+    };
+    let q_idx = tokens
+        .iter()
+        .position(|t| t.span.start >= quote_span.start)
+        .unwrap_or(0);
+    let q_end_idx = tokens
+        .iter()
+        .position(|t| t.span.start >= quote_span.end)
+        .unwrap_or(tokens.len());
+
+    // If inside `(...)` (e.g. Draco Awakening `66092596`: `add 1 monster from your Deck to your hand ("True Draco", ...)`),
+    // locate the enclosing `(` and inspect the clause's head NP / pre-paren zone phrase.
+    if tokens.get(q_idx).is_some_and(|t| t.in_paren) {
+        if let Some(lparen_idx) = (0..q_idx)
+            .rev()
+            .find(|&k| !tokens[k].in_paren && tokens[k].tok == Token::LParen)
+        {
+            let rparen_end = tokens[q_end_idx..]
+                .iter()
+                .position(|t| !t.in_paren && t.tok == Token::RParen)
+                .map(|rel| q_end_idx + rel + 1)
+                .unwrap_or(tokens.len());
+            let mut bits = scan_post_np_zones(tokens, lparen_idx, rparen_end);
+            let verb_start = find_governing_verb_before_np(tokens, lparen_idx)
+                .map(|(v_idx, _)| v_idx)
+                .unwrap_or(0);
+            let head_idx = (verb_start..lparen_idx)
+                .rev()
+                .find(|&k| !tokens[k].in_paren && matches!(tokens[k].tok, Token::HeadCategory(_)));
+            if bits.source_bits == 0 {
+                // Scan backwards before `(` up to the enclosing head category (e.g. `1 monster` in `add 1 monster from your Deck to your hand ("True Draco", ...)`)
+                let scan_from = head_idx.map(|h| h + 1).unwrap_or(verb_start);
+                bits = scan_post_np_zones(&tokens[..lparen_idx], verb_start, scan_from);
+            }
+            let cost_to_hand = is_np_pre_semicolon_cost_to_hand(
+                tokens,
+                head_idx.unwrap_or(lparen_idx),
+                rparen_end,
+                bits.dest_bits,
+                is_pre_semicolon_clause,
+            );
+            return (
+                bits.to_scope(cost_to_hand),
+                bits.source_bits != 0
+                    || bits.post_origin.is_some()
+                    || bits.normal_or_tribute_summoned
+                    || bits.summon_subtype_mask != 0
+                    || cost_to_hand,
+                cost_to_hand,
+                bits.summon_subtype_mask,
+            );
+        }
+    }
+
+    let mut bits = scan_post_np_zones(tokens, q_idx, q_end_idx);
+    if has_prenominal_banished_modifier(tokens, q_idx, q_end_idx) {
+        bits.add_other_source();
+    }
+    if has_prenominal_pure_normal_or_tribute_summon(tokens, q_idx, q_end_idx) {
+        bits.normal_or_tribute_summoned = true;
+    }
+    bits.summon_subtype_mask |= prenominal_pure_summon_subtype_mask(tokens, q_idx, q_end_idx);
+    bits.summon_subtype_mask |= infer_active_summon_subtype_mask_for_np(tokens, q_idx);
+    if bits.source_bits == 0 || bits.dest_bits == 0 {
+        let pre = scan_pre_np_verb_zones(tokens, q_idx);
+        if bits.source_bits == 0 {
+            bits.source_bits = pre.source_bits;
+            bits.only_pendulum_zone = pre.only_pendulum_zone;
+            bits.face_up_extra |= pre.face_up_extra;
+            bits.face_down_extra |= pre.face_down_extra;
+        }
+        if bits.dest_bits == 0 {
+            bits.dest_bits = pre.dest_bits;
+        }
+    }
+    if bits.source_bits == 0 {
+        bits = bits.merge(infer_implicit_verb_or_modifier_source_with_prefix(
+            tokens,
+            q_idx,
+            q_end_idx,
+            &prefix_tokens,
+        ));
+    }
+    if bits.source_bits == 0 && q_idx >= 3 {
+        if let Some(that_pos) = (1..q_idx).rev().find(|&k| {
+            !tokens[k].in_paren
+                && tokens[k].tok == Token::That
+                && tokens
+                    .get(k + 1)
+                    .is_some_and(|nt| nt.is_any_word(&["is", "are", "was", "were"]))
+                && !tokens.get(k + 2).is_some_and(is_negation_token)
+        }) {
+            let between_that_and_quote = &tokens[that_pos + 2..q_idx];
+            let only_appositive_list = between_that_and_quote.iter().all(|t| {
+                t.in_paren
+                    || matches!(
+                        t.tok,
+                        Token::Quoted
+                            | Token::HeadCategory(_)
+                            | Token::SubType(_)
+                            | Token::Comma
+                            | Token::Or
+                            | Token::And
+                            | Token::AndOr
+                    )
+                    || t.is_any_word(&["a", "an"])
+            });
+            if only_appositive_list {
+                if let Some(head_pos) = (0..that_pos).rev().find(|&k| {
+                    !tokens[k].in_paren && matches!(tokens[k].tok, Token::HeadCategory(_))
+                }) {
+                    let head_bits = scan_post_np_zones(&tokens[..that_pos], head_pos, head_pos + 1);
+                    bits.source_bits = head_bits.source_bits;
+                    bits.face_up_extra |= head_bits.face_up_extra;
+                    bits.face_down_extra |= head_bits.face_down_extra;
+                }
+            }
+        }
+    }
+    let obj_idx = if q_idx > 0
+        && tokens
+            .get(q_idx)
+            .is_some_and(|t| t.unquoted_inner().trim().eq_ignore_ascii_case("fur hire"))
+        && matches!(tokens[q_idx - 1].tok, Token::HeadCategory(_))
+    {
+        q_idx - 1
+    } else {
+        q_idx
+    };
+    let cost_to_hand = is_np_pre_semicolon_cost_to_hand(
+        tokens,
+        obj_idx,
+        q_end_idx,
+        bits.dest_bits,
+        is_pre_semicolon_clause,
+    );
+    (
+        bits.to_scope(cost_to_hand),
+        bits.source_bits != 0
+            || bits.post_origin.is_some()
+            || bits.normal_or_tribute_summoned
+            || bits.summon_subtype_mask != 0
+            || cost_to_hand,
+        cost_to_hand,
+        bits.summon_subtype_mask,
+    )
+}
+
+pub fn apply_zone_scope_and_dest_to_query(
+    query: CardQuery,
+    scope: DeckZoneScope,
+    is_cost_to_hand: bool,
+    index: Option<&CardIndex>,
+) -> CardQuery {
+    let scoped = apply_zone_scope_to_query(query, scope, index);
+    if is_cost_to_hand && scope == DeckZoneScope::FaceUpExtraDeckOnly {
+        apply_zone_scope_to_query(scoped, DeckZoneScope::MainDeckOnly, index)
+    } else {
+        scoped
+    }
+}
+
+/// Applies `scope` (`MainDeckOnly`, `ExtraDeckOnly`, `FaceUpExtraDeckOnly`, `FaceDownExtraDeckOnly`)
+/// to an extracted or inline `CardQuery`, including Master Rule Pendulum fallback for `ExtraDeckOnly`.
+pub fn apply_zone_scope_to_query(
+    query: CardQuery,
+    scope: DeckZoneScope,
+    index: Option<&CardIndex>,
+) -> CardQuery {
+    if scope == DeckZoneScope::Any {
+        return query;
+    }
+    let scoped = match query {
+        CardQuery::Category(cat) => match scope {
+            DeckZoneScope::MainDeckOnly => {
+                if category_implies_main_deck(cat) {
+                    CardQuery::Category(cat)
+                } else if cat == CardCategoryFilter::Monster {
+                    CardQuery::Category(CardCategoryFilter::MainDeckMonster)
+                } else {
+                    CardQuery::And(vec![
+                        CardQuery::Category(cat),
+                        CardQuery::Category(CardCategoryFilter::MainDeckMonster),
+                    ])
+                }
+            }
+            DeckZoneScope::ExtraDeckOnly => {
+                if category_capable_of_extra_deck(cat) {
+                    CardQuery::Category(cat)
+                } else if cat == CardCategoryFilter::Monster {
+                    CardQuery::Category(CardCategoryFilter::ExtraDeckMonster)
+                } else {
+                    CardQuery::And(vec![
+                        CardQuery::Category(cat),
+                        CardQuery::Category(CardCategoryFilter::ExtraDeckMonster),
+                    ])
+                }
+            }
+            DeckZoneScope::FaceDownExtraDeckOnly => {
+                if category_implies_extra_deck(cat) {
+                    CardQuery::Category(cat)
+                } else if cat == CardCategoryFilter::Monster {
+                    CardQuery::Category(CardCategoryFilter::ExtraDeckMonster)
+                } else {
+                    CardQuery::And(vec![
+                        CardQuery::Category(cat),
+                        CardQuery::Category(CardCategoryFilter::ExtraDeckMonster),
+                    ])
+                }
+            }
+            DeckZoneScope::FaceUpExtraDeckOnly => {
+                if cat == CardCategoryFilter::Monster {
+                    CardQuery::Category(CardCategoryFilter::PendulumMonster)
+                } else if cat == CardCategoryFilter::PendulumMonster {
+                    CardQuery::Category(cat)
+                } else {
+                    CardQuery::And(vec![
+                        CardQuery::Category(cat),
+                        CardQuery::Category(CardCategoryFilter::PendulumMonster),
+                    ])
+                }
+            }
+            DeckZoneScope::Any => CardQuery::Category(cat),
+        },
+        CardQuery::And(mut items) => {
+            let has_cat = items.iter().any(|c| matches!(c, CardQuery::Category(_)));
+            let has_or_cat = !has_cat
+                && items.iter().any(|c| {
+                    matches!(
+                        c,
+                        CardQuery::Or(sub)
+                            if !sub.is_empty()
+                                && sub.iter().all(|s| {
+                                    matches!(s, CardQuery::Category(_))
+                                        || matches!(
+                                            s,
+                                            CardQuery::And(inner)
+                                                if inner.iter().any(|ic| matches!(ic, CardQuery::Category(_)))
+                                        )
+                                })
+                    )
+                });
+            if has_cat {
+                let already_satisfies = match scope {
+                    DeckZoneScope::MainDeckOnly => items.iter().any(|it| {
+                        matches!(it, CardQuery::Category(c) if category_implies_main_deck(*c))
+                    }),
+                    DeckZoneScope::ExtraDeckOnly => items.iter().any(|it| {
+                        matches!(it, CardQuery::Category(c) if category_capable_of_extra_deck(*c))
+                    }),
+                    DeckZoneScope::FaceDownExtraDeckOnly => items.iter().any(|it| {
+                        matches!(it, CardQuery::Category(c) if category_implies_extra_deck(*c))
+                    }),
+                    DeckZoneScope::FaceUpExtraDeckOnly => items.iter().any(|it| {
+                        matches!(it, CardQuery::Category(CardCategoryFilter::PendulumMonster))
+                    }),
+                    DeckZoneScope::Any => true,
+                };
+                if already_satisfies {
+                    return fallback_extra_deck_only_to_pendulum(
+                        CardQuery::And(items),
+                        scope,
+                        index,
+                    )
+                    .0;
+                }
+                let mut extra_guard = None;
+                for item in &mut items {
+                    if let CardQuery::Category(cat) = *item {
+                        match scope {
+                            DeckZoneScope::MainDeckOnly => {
+                                if cat == CardCategoryFilter::Monster {
+                                    *item =
+                                        CardQuery::Category(CardCategoryFilter::MainDeckMonster);
+                                } else if !category_implies_main_deck(cat) {
+                                    extra_guard = Some(CardCategoryFilter::MainDeckMonster);
+                                }
+                            }
+                            DeckZoneScope::ExtraDeckOnly => {
+                                if cat == CardCategoryFilter::Monster {
+                                    *item =
+                                        CardQuery::Category(CardCategoryFilter::ExtraDeckMonster);
+                                } else if !category_capable_of_extra_deck(cat) {
+                                    extra_guard = Some(CardCategoryFilter::ExtraDeckMonster);
+                                }
+                            }
+                            DeckZoneScope::FaceDownExtraDeckOnly => {
+                                if cat == CardCategoryFilter::Monster {
+                                    *item =
+                                        CardQuery::Category(CardCategoryFilter::ExtraDeckMonster);
+                                } else if !category_implies_extra_deck(cat) {
+                                    extra_guard = Some(CardCategoryFilter::ExtraDeckMonster);
+                                }
+                            }
+                            DeckZoneScope::FaceUpExtraDeckOnly => {
+                                if cat == CardCategoryFilter::Monster {
+                                    *item =
+                                        CardQuery::Category(CardCategoryFilter::PendulumMonster);
+                                } else if cat != CardCategoryFilter::PendulumMonster {
+                                    extra_guard = Some(CardCategoryFilter::PendulumMonster);
+                                }
+                            }
+                            DeckZoneScope::Any => {}
+                        }
+                    }
+                }
+                if let Some(g) = extra_guard {
+                    if !items.contains(&CardQuery::Category(g)) {
+                        items.push(CardQuery::Category(g));
+                    }
+                }
+                CardQuery::And(items)
+            } else if has_or_cat {
+                for item in &mut items {
+                    if matches!(item, CardQuery::Or(_)) {
+                        let prev = std::mem::replace(
+                            item,
+                            CardQuery::Category(CardCategoryFilter::Monster),
+                        );
+                        *item = apply_zone_scope_to_query(prev, scope, index);
+                    }
+                }
+                CardQuery::And(items)
+            } else {
+                let guard = match scope {
+                    DeckZoneScope::MainDeckOnly => CardCategoryFilter::MainDeckCard,
+                    DeckZoneScope::ExtraDeckOnly | DeckZoneScope::FaceDownExtraDeckOnly => {
+                        CardCategoryFilter::ExtraDeckMonster
+                    }
+                    DeckZoneScope::FaceUpExtraDeckOnly => CardCategoryFilter::PendulumMonster,
+                    DeckZoneScope::Any => return CardQuery::And(items),
+                };
+                items.push(CardQuery::Category(guard));
+                CardQuery::And(items)
+            }
+        }
+        CardQuery::Or(branches) => CardQuery::Or(
+            branches
+                .into_iter()
+                .map(|b| apply_zone_scope_to_query(b, scope, index))
+                .collect(),
+        ),
+        CardQuery::Except(base, ex) => {
+            CardQuery::Except(Box::new(apply_zone_scope_to_query(*base, scope, index)), ex)
+        }
+        other => {
+            let guard = match scope {
+                DeckZoneScope::MainDeckOnly => CardCategoryFilter::MainDeckCard,
+                DeckZoneScope::ExtraDeckOnly | DeckZoneScope::FaceDownExtraDeckOnly => {
+                    CardCategoryFilter::ExtraDeckMonster
+                }
+                DeckZoneScope::FaceUpExtraDeckOnly => CardCategoryFilter::PendulumMonster,
+                DeckZoneScope::Any => return other,
+            };
+            CardQuery::And(vec![other, CardQuery::Category(guard)])
+        }
+    };
+    fallback_extra_deck_only_to_pendulum(scoped, scope, index).0
+}
+
+fn same_sentence_prefix_slice(sentence_prefix: &str) -> &str {
+    let trimmed = sentence_prefix.trim_end();
+    if trimmed.is_empty() {
+        return "";
+    }
+    let mut tail_seg = "";
+    let mut bullet_intro_seg = "";
+    for_each_quote_aware_sentence_segment(trimmed, |seg_start, seg_end, delim| {
+        let seg = &trimmed[seg_start..seg_end];
+        if delim.is_none() {
+            tail_seg = seg;
+        } else {
+            tail_seg = "";
+            if has_bullet_intro_marker(seg) {
+                bullet_intro_seg = seg;
+            } else {
+                bullet_intro_seg = "";
+            }
+        }
+        false
+    });
+    if tail_seg.is_empty() && !bullet_intro_seg.is_empty() {
+        tail_seg = bullet_intro_seg;
+    }
+    if let Some(bullet_idx) = tail_seg.rfind('●') {
+        tail_seg = &tail_seg[bullet_idx + '●'.len_utf8()..];
+    }
+    let mut after_bullet_intro = tail_seg;
+    for_each_quote_aware_clause_segment(tail_seg, |seg_start, seg_end, delim| {
+        if delim == Some(':') && has_bullet_intro_marker(&tail_seg[seg_start..seg_end]) {
+            after_bullet_intro = &tail_seg[(seg_end + 1).min(tail_seg.len())..];
+        }
+        false
+    });
+    after_bullet_intro.trim()
+}
+
+fn has_closing_instead_in_subclause(tokens: &[SpannedToken<'_>], start: usize) -> bool {
+    for t in &tokens[start.min(tokens.len())..] {
+        if t.in_paren {
+            continue;
+        }
+        if matches!(
+            t.tok,
+            Token::Colon
+                | Token::Semicolon
+                | Token::Period
+                | Token::Conjunction(_)
+                | Token::YouCanOnly
+        ) {
+            break;
+        }
+        if t.slice.eq_ignore_ascii_case("instead") {
+            return true;
+        }
+    }
+    false
+}
+
+fn is_anaphoric_backref_np(tokens: &[SpannedToken<'_>], np_start_idx: usize) -> bool {
+    let mut det_idx = np_start_idx;
+    while det_idx > 0
+        && !tokens[det_idx - 1].in_paren
+        && tokens[det_idx - 1].is_any_word(&["other", "face-up", "face-down"])
+    {
+        det_idx -= 1;
+    }
+    if det_idx == 0 || tokens[det_idx - 1].in_paren {
+        return false;
+    }
+    let det = &tokens[det_idx - 1];
+    let is_def_det = det.tok == Token::That || det.is_any_word(&["that", "the", "those"]);
+    if !is_def_det {
+        return false;
+    }
+    if det_idx >= 2
+        && !tokens[det_idx - 2].in_paren
+        && tokens[det_idx - 2].is_any_word(&["as", "than"])
+    {
+        return false;
+    }
+    true
+}
+
+fn np_item_matches_antecedent(item: &NPItem<'_>, ante: &ParsedRequirementNP<'_>) -> Option<bool> {
+    match item {
+        NPItem::Quoted(name, _) => Some(
+            ante.items
+                .iter()
+                .any(|ai| matches!(ai, NPItem::Quoted(an, _) if an.eq_ignore_ascii_case(name))),
+        ),
+        NPItem::Race(r) => Some(
+            ante.items
+                .iter()
+                .any(|ai| matches!(ai, NPItem::Race(ar) if ar == r)),
+        ),
+        NPItem::Attr(a) => Some(
+            ante.items
+                .iter()
+                .any(|ai| matches!(ai, NPItem::Attr(aa) if aa == a)),
+        ),
+        NPItem::SubType(st) => Some(
+            ante.items
+                .iter()
+                .any(|ai| matches!(ai, NPItem::SubType(ast) if ast == st)),
+        ),
+        NPItem::Level(lv) => Some(
+            ante.items
+                .iter()
+                .any(|ai| matches!(ai, NPItem::Level(alv) if alv == lv)),
+        ),
+        _ => None,
+    }
+}
+
+fn try_inherit_anaphoric_scope<'a>(
+    curr: &mut ParsedRequirementNP<'a>,
+    prefix_nps: &[ParsedRequirementNP<'_>],
+    local_nps: &[ParsedRequirementNP<'a>],
+) {
+    let heads_compatible = |ante_head: HeadCategory, curr_head: HeadCategory| {
+        ante_head == curr_head || curr_head == HeadCategory::Card || ante_head == HeadCategory::Card
+    };
+    let mut saw_key = false;
+    let mut agreed_scope: Option<DeckZoneScope> = None;
+    let mut matched_single_local_idx: Option<usize> = None;
+    let mut matched_multiple_sources = false;
+
+    for item in &curr.items {
+        if np_item_matches_antecedent(item, curr).is_none() {
+            continue;
+        }
+        saw_key = true;
+        let local_hit = local_nps.iter().enumerate().rev().find(|(_, a)| {
+            heads_compatible(a.head_cat, curr.head_cat)
+                && np_item_matches_antecedent(item, a) == Some(true)
+        });
+        let (hit_scope, local_idx_opt) = if let Some((li, la)) = local_hit {
+            (la.zone_scope, Some(li))
+        } else if let Some(pa) = prefix_nps.iter().rev().find(|a| {
+            heads_compatible(a.head_cat, curr.head_cat)
+                && np_item_matches_antecedent(item, a) == Some(true)
+        }) {
+            (pa.zone_scope, None)
+        } else {
+            return;
+        };
+
+        if hit_scope == DeckZoneScope::Any {
+            return;
+        }
+        match agreed_scope {
+            None => agreed_scope = Some(hit_scope),
+            Some(prev) if prev != hit_scope => return,
+            _ => {}
+        }
+        match (matched_single_local_idx, local_idx_opt) {
+            (_, None) => {
+                matched_multiple_sources = true;
+            }
+            (None, Some(li)) if !matched_multiple_sources => {
+                matched_single_local_idx = Some(li);
+            }
+            (Some(prev_li), Some(li)) if prev_li != li => {
+                matched_multiple_sources = true;
+                matched_single_local_idx = None;
+            }
+            _ => {}
+        }
+    }
+
+    if saw_key {
+        if let Some(sc) = agreed_scope {
+            curr.zone_scope = sc;
+            if curr.except_names.is_empty() && !matched_multiple_sources {
+                if let Some(li) = matched_single_local_idx {
+                    if !local_nps[li].except_names.is_empty() {
+                        curr.except_names = local_nps[li].except_names.clone();
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Scans `tokens` for all `ParsedRequirementNP` spans using `winnow` and attaches `DeckZoneScope`.
 pub(crate) fn scan_clause_nps<'a>(tokens: &[SpannedToken<'a>]) -> Vec<ParsedRequirementNP<'a>> {
-    let mut nps = Vec::new();
+    scan_clause_nps_with_sentence_context(tokens, "", false)
+}
+
+pub(crate) fn scan_clause_nps_with_context<'a>(
+    tokens: &[SpannedToken<'a>],
+    is_pre_semicolon_clause: bool,
+) -> Vec<ParsedRequirementNP<'a>> {
+    scan_clause_nps_with_sentence_context(tokens, "", is_pre_semicolon_clause)
+}
+
+pub(crate) fn scan_clause_nps_with_sentence_context<'a>(
+    tokens: &[SpannedToken<'a>],
+    sentence_prefix: &str,
+    is_pre_semicolon_clause: bool,
+) -> Vec<ParsedRequirementNP<'a>> {
+    let sent_prefix_str = same_sentence_prefix_slice(sentence_prefix);
+    if sent_prefix_str.is_empty() {
+        return scan_clause_nps_inner(tokens, &[], &[], is_pre_semicolon_clause);
+    }
+    let full_prefix_tokens = tokenize_psct(sent_prefix_str);
+    let mut seg_token_vecs: Vec<(Vec<SpannedToken<'_>>, bool)> = Vec::new();
+    for_each_quote_aware_clause_segment(sent_prefix_str, |seg_start, seg_end, delim| {
+        let seg = sent_prefix_str[seg_start..seg_end].trim();
+        if !seg.is_empty() {
+            let seg_is_pre_semi = match delim {
+                Some(';') => true,
+                Some(_) => false,
+                None => is_pre_semicolon_clause,
+            };
+            seg_token_vecs.push((tokenize_psct(seg), seg_is_pre_semi));
+        }
+        false
+    });
+    let mut prefix_nps: Vec<ParsedRequirementNP<'_>> = Vec::new();
+    let mut prior_prefix_tokens: Vec<SpannedToken<'_>> = Vec::new();
+    for (seg_idx, (seg_toks, seg_is_pre_semi)) in seg_token_vecs.iter().enumerate() {
+        let seg_nps = scan_clause_nps_inner(
+            seg_toks,
+            &prior_prefix_tokens,
+            &prefix_nps,
+            *seg_is_pre_semi,
+        );
+        prefix_nps.extend(seg_nps);
+        if seg_idx + 1 < seg_token_vecs.len() {
+            prior_prefix_tokens.extend_from_slice(seg_toks);
+        }
+    }
+    scan_clause_nps_inner(
+        tokens,
+        &full_prefix_tokens,
+        &prefix_nps,
+        is_pre_semicolon_clause,
+    )
+}
+
+fn scan_clause_nps_inner<'a>(
+    tokens: &[SpannedToken<'a>],
+    prefix_tokens: &[SpannedToken<'_>],
+    prefix_nps: &[ParsedRequirementNP<'_>],
+    is_pre_semicolon_clause: bool,
+) -> Vec<ParsedRequirementNP<'a>> {
+    let mut raw_nps: Vec<(usize, usize, Option<DeckZoneScope>, ParsedRequirementNP<'a>)> =
+        Vec::new();
     let mut i = 0usize;
     while i < tokens.len() {
         // Also scan appositive parenthesized requirement lists like
@@ -4241,7 +10482,8 @@ pub(crate) fn scan_clause_nps<'a>(tokens: &[SpannedToken<'a>]) -> Vec<ParsedRequ
                 .iter()
                 .position(|t| !t.in_paren && t.tok == Token::RParen)
             {
-                let inner = &tokens[i + 1..i + 1 + rparen_rel];
+                let rparen_abs = i + 1 + rparen_rel;
+                let inner = &tokens[i + 1..rparen_abs];
                 let preceded_by_as = i > 0 && tokens[i - 1].slice.eq_ignore_ascii_case("as");
                 let has_head_cat = inner
                     .iter()
@@ -4257,8 +10499,9 @@ pub(crate) fn scan_clause_nps<'a>(tokens: &[SpannedToken<'a>]) -> Vec<ParsedRequ
                             | Token::NonRace(_)
                             | Token::SubType(_)
                             | Token::NonSubType(_)
+                            | Token::NonExtraDeck
                             | Token::Quoted
-                    )
+                    ) || classify_deck_origin_token(t).is_some()
                 });
                 let has_sentence_punct_or_stat_block = inner.iter().any(|t| {
                     matches!(
@@ -4275,6 +10518,19 @@ pub(crate) fn scan_clause_nps<'a>(tokens: &[SpannedToken<'a>]) -> Vec<ParsedRequ
                     && !has_sentence_punct_or_stat_block
                     && starts_with_req_count
                 {
+                    let enclosing_scope = raw_nps
+                        .last()
+                        .map(|&(s_idx, e_idx, _, _)| {
+                            let bits = scan_post_np_zones(tokens, s_idx, e_idx);
+                            bits.to_scope(false)
+                        })
+                        .filter(|&sc| sc != DeckZoneScope::Any)
+                        .or_else(|| {
+                            let post_paren = scan_post_np_zones(tokens, i, rparen_abs + 1);
+                            let sc = post_paren.to_scope(false);
+                            (sc != DeckZoneScope::Any).then_some(sc)
+                        });
+
                     let unparen_inner: Vec<SpannedToken<'a>> = inner
                         .iter()
                         .copied()
@@ -4283,7 +10539,14 @@ pub(crate) fn scan_clause_nps<'a>(tokens: &[SpannedToken<'a>]) -> Vec<ParsedRequ
                             t
                         })
                         .collect();
-                    nps.extend(scan_clause_nps(&unparen_inner));
+                    for mut inner_np in scan_clause_nps_with_context(&unparen_inner, false) {
+                        if inner_np.zone_scope == DeckZoneScope::Any {
+                            if let Some(enc_sc) = enclosing_scope {
+                                inner_np.zone_scope = enc_sc;
+                            }
+                        }
+                        raw_nps.push((i, rparen_abs + 1, Some(inner_np.zone_scope), inner_np));
+                    }
                 }
                 i += rparen_rel + 2;
                 continue;
@@ -4297,13 +10560,514 @@ pub(crate) fn scan_clause_nps<'a>(tokens: &[SpannedToken<'a>]) -> Vec<ParsedRequ
         let mut slice = &tokens[i..];
         if let Ok(np) = parse_card_requirement_np.parse_next(&mut slice) {
             let consumed = tokens.len() - i - slice.len();
-            nps.push(np);
+            let np_end_idx = tokens[i..]
+                .iter()
+                .position(|t| t.span.start >= np.span.end)
+                .map(|rel| i + rel)
+                .unwrap_or(tokens.len());
+            raw_nps.push((i, np_end_idx, None, np));
             i += consumed.max(1);
         } else {
             i += 1;
         }
     }
-    nps
+
+    // Compute direct post-NP / mid-NP zone scans + pre-NP / implicit verb zone scans,
+    // then propagate shared zones backwards and forwards across purely conjoined NPs.
+    let mut scans: Vec<ZoneScanBits> = raw_nps
+        .iter()
+        .map(|&(s_idx, e_idx, preset, ref np)| match preset {
+            Some(_) => ZoneScanBits::default(),
+            None => {
+                let mut b = np
+                    .mid_zone_bits
+                    .merge(scan_post_np_zones(tokens, s_idx, e_idx));
+                if has_prenominal_banished_modifier(tokens, s_idx, e_idx) {
+                    b.add_other_source();
+                }
+                b.summon_subtype_mask |= infer_active_summon_subtype_mask_for_np(tokens, s_idx);
+                if b.source_bits == 0 || b.dest_bits == 0 {
+                    let pre = scan_pre_np_verb_zones(tokens, s_idx);
+                    if b.source_bits == 0 {
+                        b.source_bits = pre.source_bits;
+                        b.only_pendulum_zone = pre.only_pendulum_zone;
+                        b.face_up_extra |= pre.face_up_extra;
+                        b.face_down_extra |= pre.face_down_extra;
+                    }
+                    if b.dest_bits == 0 {
+                        b.dest_bits = pre.dest_bits;
+                    }
+                }
+                if b.source_bits == 0 {
+                    b = b.merge(infer_implicit_verb_or_modifier_source_with_prefix(
+                        tokens,
+                        s_idx,
+                        e_idx,
+                        prefix_tokens,
+                    ));
+                }
+                b
+            }
+        })
+        .collect();
+
+    let is_purely_conjoined_np_pair = |left_end: usize,
+                                       right_start: usize,
+                                       right_end: usize|
+     -> bool {
+        let mut right_core_start = right_start;
+        while right_core_start < right_end
+            && !tokens[right_core_start].in_paren
+            && matches!(
+                tokens[right_core_start].tok,
+                Token::Comma | Token::Or | Token::And | Token::AndOr | Token::Slash
+            )
+        {
+            right_core_start += 1;
+        }
+        let mut eff_end = left_end;
+        loop {
+            if eff_end < right_core_start {
+                if let Some(after_ex) =
+                    try_skip_except_or_self_clause(&tokens[..right_core_start], eff_end)
+                {
+                    eff_end = after_ex;
+                    continue;
+                }
+            }
+            if let Some(after_sum) = try_skip_summonability_that_clause(tokens, eff_end) {
+                if after_sum <= right_core_start {
+                    eff_end = after_sum;
+                    continue;
+                }
+            }
+            break;
+        }
+        if eff_end >= right_core_start {
+            return false;
+        }
+        let is_np_lead_or_conn = |t: &SpannedToken<'_>| {
+            !t.in_paren
+                && (matches!(
+                    t.tok,
+                    Token::Comma
+                        | Token::Or
+                        | Token::And
+                        | Token::AndOr
+                        | Token::Slash
+                        | Token::Number(_)
+                        | Token::UpToKw
+                ) || t.is_any_word(&[
+                    "a",
+                    "an",
+                    "the",
+                    "other",
+                    "face-up",
+                    "face-down",
+                    "excavated",
+                    "drawn",
+                    "revealed",
+                ]))
+        };
+        let mut conn_start = right_core_start;
+        while conn_start > eff_end && is_np_lead_or_conn(&tokens[conn_start - 1]) {
+            conn_start -= 1;
+        }
+        let has_coordinator = tokens[conn_start..right_core_start].iter().any(|t| {
+            matches!(
+                t.tok,
+                Token::Comma | Token::Or | Token::And | Token::AndOr | Token::Slash
+            )
+        });
+        if !has_coordinator {
+            return false;
+        }
+        if eff_end == conn_start {
+            return true;
+        }
+        let mut mod_idx = eff_end;
+        if mod_idx < conn_start && !tokens[mod_idx].in_paren && tokens[mod_idx].tok == Token::Comma
+        {
+            mod_idx += 1;
+        }
+        if mod_idx >= conn_start
+            || tokens[mod_idx].in_paren
+            || !(tokens[mod_idx].tok == Token::With
+                || tokens[mod_idx].slice.eq_ignore_ascii_case("whose"))
+        {
+            return false;
+        }
+        for k in (mod_idx + 1)..conn_start {
+            let tk = &tokens[k];
+            if tk.in_paren {
+                continue;
+            }
+            if (matches!(tk.tok, Token::ActionVerb(_)) && !is_nominal_action_verb_at(tokens, k))
+                || matches!(
+                    tk.tok,
+                    Token::Colon
+                        | Token::Semicolon
+                        | Token::Period
+                        | Token::Conjunction(_)
+                        | Token::YouCanOnly
+                        | Token::Zone(_)
+                )
+                || is_clause_subject_transition(tokens, k)
+                || (tk.tok == Token::SubType(SubTypeToken::Field)
+                    && tk.slice.eq_ignore_ascii_case("field"))
+                || tk.is_any_word(&[
+                    "if",
+                    "when",
+                    "while",
+                    "unless",
+                    "until",
+                    "during",
+                    "after",
+                    "before",
+                    "instead",
+                    "where",
+                    "cannot",
+                    "can't",
+                    "control",
+                    "controls",
+                    "controlled",
+                ])
+            {
+                return false;
+            }
+        }
+        true
+    };
+
+    for idx in (0..raw_nps.len().saturating_sub(1)).rev() {
+        if raw_nps[idx].2.is_some()
+            || (scans[idx].source_bits != 0
+                && scans[idx].dest_bits != 0
+                && scans[idx].post_origin.is_some())
+        {
+            continue;
+        }
+        for j in (idx + 1)..raw_nps.len() {
+            if raw_nps[j].2.is_some()
+                || is_in_conditional_antecedent(tokens, raw_nps[idx].0)
+                    != is_in_conditional_antecedent(tokens, raw_nps[j].0)
+            {
+                continue;
+            }
+            if (scans[j].source_bits != 0
+                || scans[j].dest_bits != 0
+                || scans[j].post_origin.is_some()
+                || scans[j].normal_or_tribute_summoned
+                || scans[j].summon_subtype_mask != 0)
+                && is_purely_conjoined_np_pair(raw_nps[idx].1, raw_nps[j].0, raw_nps[j].1)
+            {
+                if scans[idx].source_bits == 0 && scans[j].source_bits != 0 {
+                    scans[idx].source_bits = scans[j].source_bits;
+                    scans[idx].only_pendulum_zone = scans[j].only_pendulum_zone;
+                    scans[idx].face_up_extra = scans[j].face_up_extra;
+                    scans[idx].face_down_extra = scans[j].face_down_extra;
+                }
+                if scans[idx].dest_bits == 0 && scans[j].dest_bits != 0 {
+                    scans[idx].dest_bits = scans[j].dest_bits;
+                }
+                if scans[idx].post_origin.is_none() {
+                    scans[idx].post_origin = scans[j].post_origin;
+                }
+                if scans[j].normal_or_tribute_summoned
+                    && !has_prenominal_conflicting_summon_modifier(
+                        tokens,
+                        raw_nps[idx].0,
+                        raw_nps[idx].1,
+                    )
+                {
+                    scans[idx].normal_or_tribute_summoned = true;
+                }
+                if scans[idx].summon_subtype_mask == 0
+                    && scans[j].summon_subtype_mask != 0
+                    && !has_prenominal_conflicting_summon_modifier(
+                        tokens,
+                        raw_nps[idx].0,
+                        raw_nps[idx].1,
+                    )
+                {
+                    scans[idx].summon_subtype_mask = scans[j].summon_subtype_mask;
+                }
+                break;
+            }
+        }
+    }
+
+    for idx in 0..raw_nps.len().saturating_sub(1) {
+        if raw_nps[idx].2.is_some()
+            || raw_nps[idx + 1].2.is_some()
+            || is_in_conditional_antecedent(tokens, raw_nps[idx].0)
+                != is_in_conditional_antecedent(tokens, raw_nps[idx + 1].0)
+        {
+            continue;
+        }
+        if ((scans[idx + 1].source_bits == 0 && scans[idx].source_bits != 0)
+            || (scans[idx + 1].dest_bits == 0 && scans[idx].dest_bits != 0)
+            || (scans[idx + 1].post_origin.is_none() && scans[idx].post_origin.is_some())
+            || (scans[idx + 1].summon_subtype_mask == 0 && scans[idx].summon_subtype_mask != 0))
+            && is_purely_conjoined_np_pair(raw_nps[idx].1, raw_nps[idx + 1].0, raw_nps[idx + 1].1)
+        {
+            if scans[idx + 1].source_bits == 0 && scans[idx].source_bits != 0 {
+                scans[idx + 1].source_bits = scans[idx].source_bits;
+                scans[idx + 1].only_pendulum_zone = scans[idx].only_pendulum_zone;
+                scans[idx + 1].face_up_extra = scans[idx].face_up_extra;
+                scans[idx + 1].face_down_extra = scans[idx].face_down_extra;
+            }
+            if scans[idx + 1].dest_bits == 0 && scans[idx].dest_bits != 0 {
+                scans[idx + 1].dest_bits = scans[idx].dest_bits;
+            }
+            if scans[idx + 1].post_origin.is_none() {
+                scans[idx + 1].post_origin = scans[idx].post_origin;
+            }
+            if scans[idx + 1].summon_subtype_mask == 0
+                && !has_prenominal_conflicting_summon_modifier(
+                    tokens,
+                    raw_nps[idx + 1].0,
+                    raw_nps[idx + 1].1,
+                )
+            {
+                scans[idx + 1].summon_subtype_mask = scans[idx].summon_subtype_mask;
+            }
+        }
+    }
+
+    let mut out: Vec<ParsedRequirementNP<'a>> = Vec::with_capacity(raw_nps.len());
+    let mut out_bounds: Vec<(usize, usize, Option<ActionVerbToken>, bool)> =
+        Vec::with_capacity(raw_nps.len());
+    for ((s_idx, e_idx, preset, mut np), mut bits) in raw_nps.into_iter().zip(scans) {
+        let gov_verb = find_governing_verb_before_np(tokens, s_idx).map(|(_, v)| v);
+        if let Some(sc) = preset {
+            np.zone_scope = sc;
+            np.has_explicit_zone = sc != DeckZoneScope::Any;
+            out.push(np);
+            out_bounds.push((s_idx, e_idx, gov_verb, sc != DeckZoneScope::Any));
+            continue;
+        }
+        if bits.source_bits == 0 && s_idx >= 3 {
+            if let Some(that_pos) = (1..s_idx).rev().find(|&k| {
+                !tokens[k].in_paren
+                    && tokens[k].tok == Token::That
+                    && tokens
+                        .get(k + 1)
+                        .is_some_and(|nt| nt.is_any_word(&["is", "are", "was", "were"]))
+            }) {
+                let between_that_and_np = &tokens[that_pos + 2..s_idx];
+                let only_appositive_list = between_that_and_np.iter().all(|t| {
+                    t.in_paren
+                        || matches!(
+                            t.tok,
+                            Token::Quoted
+                                | Token::HeadCategory(_)
+                                | Token::SubType(_)
+                                | Token::Comma
+                                | Token::Or
+                                | Token::And
+                                | Token::AndOr
+                        )
+                        || t.is_any_word(&["a", "an"])
+                });
+                if only_appositive_list {
+                    if let Some(head_pos) = (0..that_pos).rev().find(|&k| {
+                        !tokens[k].in_paren && matches!(tokens[k].tok, Token::HeadCategory(_))
+                    }) {
+                        let head_bits =
+                            scan_post_np_zones(&tokens[..that_pos], head_pos, head_pos + 1);
+                        bits.source_bits = head_bits.source_bits;
+                        bits.only_pendulum_zone = head_bits.only_pendulum_zone;
+                        bits.face_up_extra |= head_bits.face_up_extra;
+                        bits.face_down_extra |= head_bits.face_down_extra;
+                    }
+                }
+            }
+        }
+        let has_inheritable_zone = bits.source_bits != 0
+            || bits.post_origin.is_some()
+            || bits.normal_or_tribute_summoned
+            || bits.summon_subtype_mask != 0;
+        if has_prenominal_pure_normal_or_tribute_summon(tokens, s_idx, e_idx) {
+            bits.normal_or_tribute_summoned = true;
+        }
+        bits.summon_subtype_mask |= prenominal_pure_summon_subtype_mask(tokens, s_idx, e_idx);
+        let cost_to_hand = is_np_pre_semicolon_cost_to_hand(
+            tokens,
+            s_idx,
+            e_idx,
+            bits.dest_bits,
+            is_pre_semicolon_clause,
+        );
+        np.post_origin = bits.post_origin;
+        np.summon_subtype_mask = bits.summon_subtype_mask;
+        np.is_cost_to_hand = cost_to_hand;
+        np.has_explicit_zone = bits.source_bits != 0
+            || bits.post_origin.is_some()
+            || bits.normal_or_tribute_summoned
+            || bits.summon_subtype_mask != 0
+            || cost_to_hand;
+        np.only_pendulum_zone = bits.only_pendulum_zone && bits.source_bits == ZONE_OTHER;
+        np.zone_scope = bits.to_scope(cost_to_hand);
+
+        // Inherit enclosing NP zone scope across `, including [at least] <NP>` (e.g. Beginning of Heaven and Earth `32360466`)
+        if np.zone_scope == DeckZoneScope::Any
+            && bits.source_bits == 0
+            && bits.dest_bits == 0
+            && !out.is_empty()
+        {
+            let &(prev_s_idx, prev_end, _, _) = out_bounds.last().unwrap();
+            let prev_scope = out.last().unwrap().zone_scope;
+            if prev_scope != DeckZoneScope::Any
+                && !out.last().unwrap().is_cost_to_hand
+                && is_in_conditional_antecedent(tokens, prev_s_idx)
+                    == is_in_conditional_antecedent(tokens, s_idx)
+            {
+                let mid = &tokens[prev_end..s_idx];
+                let has_including = mid.iter().any(|t| !t.in_paren && t.tok == Token::Including);
+                let no_hard_break = !mid.iter().any(|t| {
+                    !t.in_paren
+                        && (matches!(
+                            t.tok,
+                            Token::Colon | Token::Semicolon | Token::Period | Token::Conjunction(_)
+                        ) || t.is_any_word(&["if", "when", "while", "unless"]))
+                });
+                if has_including && no_hard_break {
+                    np.zone_scope = prev_scope;
+                }
+            }
+        }
+
+        let is_inheritable_zone_verb = matches!(
+            gov_verb,
+            Some(
+                ActionVerbToken::SpecialSummon
+                    | ActionVerbToken::Add
+                    | ActionVerbToken::Send
+                    | ActionVerbToken::Place
+                    | ActionVerbToken::Set
+                    | ActionVerbToken::Banish
+                    | ActionVerbToken::Reveal
+            )
+        );
+        if np.zone_scope == DeckZoneScope::Any
+            && bits.source_bits == 0
+            && bits.dest_bits == 0
+            && is_inheritable_zone_verb
+        {
+            let in_cond = is_in_conditional_antecedent(tokens, s_idx);
+            if let Some(prev_idx) = out_bounds.iter().rposition(|&(ps_idx, _, pv, _)| {
+                pv == gov_verb && is_in_conditional_antecedent(tokens, ps_idx) == in_cond
+            }) {
+                let prev_scope = out[prev_idx].zone_scope;
+                if prev_scope != DeckZoneScope::Any
+                    && !out[prev_idx].is_cost_to_hand
+                    && out_bounds[prev_idx].3
+                {
+                    let mid = &tokens[out_bounds[prev_idx].1..s_idx];
+                    let has_or = mid.iter().any(|t| !t.in_paren && t.tok == Token::Or);
+                    let no_clause_delim = !mid.iter().any(|t| {
+                        !t.in_paren
+                            && matches!(
+                                t.tok,
+                                Token::Colon
+                                    | Token::Semicolon
+                                    | Token::Period
+                                    | Token::Conjunction(_)
+                                    | Token::YouCanOnly
+                            )
+                    });
+                    if has_or && no_clause_delim {
+                        let first_cond_pos = mid.iter().position(|t| {
+                            !t.in_paren && t.is_any_word(&["if", "when", "while", "unless"])
+                        });
+                        let allow = match first_cond_pos {
+                            None => true,
+                            Some(cp) => {
+                                !in_cond
+                                    && mid[..cp].iter().any(|t| !t.in_paren && t.tok == Token::Or)
+                                    && has_closing_instead_in_subclause(tokens, e_idx)
+                            }
+                        };
+                        if allow {
+                            np.zone_scope = prev_scope;
+                        }
+                    }
+                }
+            }
+            if np.zone_scope == DeckZoneScope::Any {
+                if let Some((cur_verb_idx, gv)) = find_governing_verb_before_np(tokens, s_idx) {
+                    for v1_idx in (0..cur_verb_idx).rev() {
+                        let vt = &tokens[v1_idx];
+                        if vt.in_paren {
+                            continue;
+                        }
+                        if matches!(
+                            vt.tok,
+                            Token::Colon
+                                | Token::Semicolon
+                                | Token::Period
+                                | Token::Conjunction(_)
+                                | Token::YouCanOnly
+                        ) {
+                            break;
+                        }
+                        if vt.tok != Token::ActionVerb(gv)
+                            || is_in_conditional_antecedent(tokens, v1_idx) != in_cond
+                        {
+                            continue;
+                        }
+                        let mut q_idx = v1_idx + 1;
+                        while q_idx < cur_verb_idx
+                            && (matches!(tokens[q_idx].tok, Token::Number(1) | Token::UpToKw)
+                                || tokens[q_idx].is_any_word(&["a", "an", "the"]))
+                        {
+                            q_idx += 1;
+                        }
+                        if q_idx < cur_verb_idx && tokens[q_idx].tok == Token::Quoted {
+                            let q_scope =
+                                scan_post_np_zones(tokens, q_idx, q_idx + 1).to_scope(false);
+                            if q_scope != DeckZoneScope::Any {
+                                let mid = &tokens[q_idx + 1..s_idx];
+                                let has_or = mid.iter().any(|t| !t.in_paren && t.tok == Token::Or);
+                                let first_cond_pos = mid.iter().position(|t| {
+                                    !t.in_paren && t.is_any_word(&["if", "when", "while", "unless"])
+                                });
+                                let allow = has_or
+                                    && match first_cond_pos {
+                                        None => true,
+                                        Some(cp) => {
+                                            !in_cond
+                                                && mid[..cp]
+                                                    .iter()
+                                                    .any(|t| !t.in_paren && t.tok == Token::Or)
+                                                && has_closing_instead_in_subclause(tokens, e_idx)
+                                        }
+                                    };
+                                if allow {
+                                    np.zone_scope = q_scope;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        if np.zone_scope == DeckZoneScope::Any
+            && !np.has_explicit_zone
+            && bits.source_bits == 0
+            && is_anaphoric_backref_np(tokens, s_idx)
+        {
+            try_inherit_anaphoric_scope(&mut np, prefix_nps, &out);
+        }
+
+        out.push(np);
+        out_bounds.push((s_idx, e_idx, gov_verb, has_inheritable_zone));
+    }
+
+    out
 }
 
 /// Parses a pure modifier chain (`Level/Rank/Link` + `Attribute` + `Race`) with no trailing head category
@@ -4328,7 +11092,12 @@ pub(crate) fn parse_headless_monster_bullet_np<'a>(
     let has_modifier = items.iter().any(|item| {
         matches!(
             item,
-            NPItem::Level(..) | NPItem::Attr(_) | NPItem::Race(_) | NPItem::SubType(_)
+            NPItem::Level(..)
+                | NPItem::Attr(_)
+                | NPItem::Race(_)
+                | NPItem::SubType(_)
+                | NPItem::DeckOrigin(_)
+                | NPItem::NonQuoted(..)
         )
     });
     if !has_modifier {
@@ -4343,6 +11112,13 @@ pub(crate) fn parse_headless_monster_bullet_np<'a>(
         post_stats: Vec::new(),
         post_stats_is_or: false,
         except_names: Vec::new(),
+        zone_scope: DeckZoneScope::Any,
+        post_origin: None,
+        summon_subtype_mask: 0,
+        is_cost_to_hand: false,
+        has_explicit_zone: false,
+        only_pendulum_zone: false,
+        mid_zone_bits: ZoneScanBits::default(),
     })
 }
 
@@ -4377,11 +11153,30 @@ pub fn extract_queries_from_clause_with_tokens(
     sentence_prefix: &str,
     index: &CardIndex,
 ) -> Vec<(String, CardQuery)> {
-    extract_queries_from_clause_with_anchor_info_tokens(
+    extract_queries_from_clause_with_tokens_and_role(
         clause_text,
         tokens,
         quoted_regions,
         sentence_prefix,
+        false,
+        index,
+    )
+}
+
+pub fn extract_queries_from_clause_with_tokens_and_role(
+    clause_text: &str,
+    tokens: &[SpannedToken<'_>],
+    quoted_regions: &[crate::lexer::QuotedRegion],
+    sentence_prefix: &str,
+    is_pre_semicolon_clause: bool,
+    index: &CardIndex,
+) -> Vec<(String, CardQuery)> {
+    extract_queries_from_clause_with_anchor_info_tokens_and_role(
+        clause_text,
+        tokens,
+        quoted_regions,
+        sentence_prefix,
+        is_pre_semicolon_clause,
         index,
     )
     .into_iter()
@@ -4390,13 +11185,44 @@ pub fn extract_queries_from_clause_with_tokens(
 }
 
 /// Extracts `(label, query, is_anchored_or_disjoined)` tuples from `clause_text`.
-/// `is_anchored_or_disjoined` is `true` for `MentionsCard`, `Archetype`, and constrained unquoted
-/// requirements that are disjoined (`or` / `and/or`) with an anchored requirement in the same NP or clause.
+/// `is_anchored_or_disjoined` is `true` for `MentionsCard`, `Archetype`, explicit deck-origin modifiers,
+/// and constrained unquoted requirements that are disjoined (`or` / `and/or`) with an anchored requirement.
 pub fn extract_queries_from_clause_with_anchor_info(
     clause_text: &str,
     sentence_prefix: &str,
     index: &CardIndex,
 ) -> Vec<(String, CardQuery, bool)> {
+    extract_queries_from_clause_with_anchor_info_and_role(
+        clause_text,
+        sentence_prefix,
+        false,
+        index,
+    )
+}
+
+pub fn extract_queries_from_clause_with_anchor_info_and_role(
+    clause_text: &str,
+    sentence_prefix: &str,
+    is_pre_semicolon_clause: bool,
+    index: &CardIndex,
+) -> Vec<(String, CardQuery, bool)> {
+    extract_queries_from_clause_with_scope_and_role(
+        clause_text,
+        sentence_prefix,
+        is_pre_semicolon_clause,
+        index,
+    )
+    .into_iter()
+    .map(|(l, q, a, _)| (l, q, a))
+    .collect()
+}
+
+pub fn extract_queries_from_clause_with_scope_and_role(
+    clause_text: &str,
+    sentence_prefix: &str,
+    is_pre_semicolon_clause: bool,
+    index: &CardIndex,
+) -> Vec<(String, CardQuery, bool, DeckZoneScope)> {
     let all_tokens = tokenize_psct(clause_text);
     let mut tokens = Vec::with_capacity(all_tokens.len());
     let mut quoted_regions = Vec::new();
@@ -4407,11 +11233,12 @@ pub fn extract_queries_from_clause_with_anchor_info(
         &mut tokens,
         &mut quoted_regions,
     );
-    extract_queries_from_clause_with_anchor_info_tokens(
+    extract_queries_from_clause_with_scope_tokens_and_role(
         clause_text,
         &tokens,
         &quoted_regions,
         sentence_prefix,
+        is_pre_semicolon_clause,
         index,
     )
 }
@@ -4423,7 +11250,161 @@ pub fn extract_queries_from_clause_with_anchor_info_tokens(
     sentence_prefix: &str,
     index: &CardIndex,
 ) -> Vec<(String, CardQuery, bool)> {
-    let mut results: Vec<(String, CardQuery, bool)> = Vec::new();
+    extract_queries_from_clause_with_anchor_info_tokens_and_role(
+        clause_text,
+        tokens,
+        quoted_regions,
+        sentence_prefix,
+        false,
+        index,
+    )
+}
+
+pub fn extract_queries_from_clause_with_anchor_info_tokens_and_role(
+    clause_text: &str,
+    tokens: &[SpannedToken<'_>],
+    quoted_regions: &[crate::lexer::QuotedRegion],
+    sentence_prefix: &str,
+    is_pre_semicolon_clause: bool,
+    index: &CardIndex,
+) -> Vec<(String, CardQuery, bool)> {
+    extract_queries_from_clause_with_scope_tokens_and_role(
+        clause_text,
+        tokens,
+        quoted_regions,
+        sentence_prefix,
+        is_pre_semicolon_clause,
+        index,
+    )
+    .into_iter()
+    .map(|(l, q, a, _)| (l, q, a))
+    .collect()
+}
+
+pub(crate) fn is_tokens_prefix_active_summon_direct_object(
+    before_tokens: &[SpannedToken<'_>],
+) -> bool {
+    let np_start_idx = before_tokens.len();
+    if np_start_idx == 0 {
+        return false;
+    }
+    let Some((verb_idx, gov_verb)) = find_governing_verb_before_np(before_tokens, np_start_idx)
+    else {
+        return false;
+    };
+    if !matches!(
+        gov_verb,
+        ActionVerbToken::SpecialSummon
+            | ActionVerbToken::NormalSummon
+            | ActionVerbToken::ExtraSummon
+    ) {
+        return false;
+    }
+    let v_slice = before_tokens[verb_idx].slice;
+    if contains_ignore_ascii_case(v_slice, "summoned")
+        || is_nominal_action_verb_at(before_tokens, verb_idx)
+        || (verb_idx > 0
+            && !before_tokens[verb_idx - 1].in_paren
+            && (is_negation_token(&before_tokens[verb_idx - 1])
+                || before_tokens[verb_idx - 1]
+                    .is_any_word(&["for", "of", "during", "after", "before", "without"])))
+    {
+        return false;
+    }
+    let between = &before_tokens[verb_idx + 1..np_start_idx];
+    between.iter().enumerate().all(|(rel, t)| {
+        t.in_paren
+            || matches!(
+                t.tok,
+                Token::Number(_)
+                    | Token::CountPlus(_)
+                    | Token::UpToKw
+                    | Token::AllKw
+                    | Token::Quoted
+                    | Token::Comma
+                    | Token::Or
+                    | Token::And
+                    | Token::AndOr
+                    | Token::Slash
+                    | Token::Attribute(_)
+                    | Token::NonAttribute(_)
+                    | Token::Race(_)
+                    | Token::NonRace(_)
+                    | Token::SubType(_)
+                    | Token::NonSubType(_)
+                    | Token::LevelRankLinkKw(_)
+                    | Token::LinkRating(_)
+                    | Token::CmpOp(_)
+            )
+            || (!is_clause_subject_transition(before_tokens, verb_idx + 1 + rel)
+                && t.is_any_word(&[
+                    "a",
+                    "an",
+                    "the",
+                    "any",
+                    "other",
+                    "another",
+                    "number",
+                    "of",
+                    "your",
+                    "their",
+                    "face-up",
+                    "face-down",
+                    "one",
+                ]))
+    })
+}
+
+pub(crate) fn is_bare_quote_direct_object_of_active_summon(
+    tokens: &[SpannedToken<'_>],
+    quote_span: Span,
+) -> bool {
+    let Some(q_idx) = tokens.iter().position(|t| t.span.start >= quote_span.start) else {
+        return false;
+    };
+    let q_end_idx = tokens
+        .iter()
+        .position(|t| t.span.start >= quote_span.end)
+        .unwrap_or(tokens.len());
+    if tokens
+        .get(q_end_idx)
+        .is_some_and(|nt| matches!(nt.tok, Token::HeadCategory(_) | Token::InItsText))
+    {
+        return false;
+    }
+    is_tokens_prefix_active_summon_direct_object(&tokens[..q_idx])
+}
+
+pub fn extract_queries_from_clause_with_scope_tokens_and_role(
+    clause_text: &str,
+    tokens: &[SpannedToken<'_>],
+    quoted_regions: &[crate::lexer::QuotedRegion],
+    sentence_prefix: &str,
+    is_pre_semicolon_clause: bool,
+    index: &CardIndex,
+) -> Vec<(String, CardQuery, bool, DeckZoneScope)> {
+    extract_queries_from_clause_with_spans_and_scope(
+        clause_text,
+        tokens,
+        quoted_regions,
+        sentence_prefix,
+        is_pre_semicolon_clause,
+        index,
+    )
+    .into_iter()
+    .map(|(l, q, a, sc, _)| (l, q, a, sc))
+    .collect()
+}
+
+pub(crate) fn extract_queries_from_clause_with_spans_and_scope(
+    clause_text: &str,
+    tokens: &[SpannedToken<'_>],
+    quoted_regions: &[crate::lexer::QuotedRegion],
+    sentence_prefix: &str,
+    is_pre_semicolon_clause: bool,
+    index: &CardIndex,
+) -> Vec<(String, CardQuery, bool, DeckZoneScope, Span)> {
+    let mut results: Vec<(String, CardQuery, bool, DeckZoneScope, Span)> = Vec::new();
 
     // 1. Extract "that mentions \"X\"" / "that specifically lists [the card] \"X\"" requirements using `logos` + `winnow`
     let mut mention_results = Vec::new();
@@ -4431,18 +11412,36 @@ pub fn extract_queries_from_clause_with_anchor_info_tokens(
         tokens,
         clause_text,
         sentence_prefix,
+        is_pre_semicolon_clause,
         index,
         &mut mention_results,
     );
-    for (lbl, q) in mention_results {
-        results.push((lbl, q, true));
+    for (lbl, q, m_scope, m_span) in mention_results {
+        if let Some(pruned_q) =
+            prune_contradictory_scope_branches(q, m_scope, is_pre_semicolon_clause)
+        {
+            results.push((lbl, pruned_q, true, m_scope, m_span));
+        }
     }
 
     // Scan all compositional `CardRequirementNP` phrases in the token stream
-    let mut nps = scan_clause_nps(tokens);
-    if nps.is_empty() && contains_ignore_ascii_case(sentence_prefix, "following monsters") {
-        if let Some(bullet_np) = parse_headless_monster_bullet_np(tokens) {
+    let mut nps =
+        scan_clause_nps_with_sentence_context(tokens, sentence_prefix, is_pre_semicolon_clause);
+    let bullet_intro_info = analyze_bullet_intro_str(sentence_prefix);
+    if nps.is_empty() && bullet_intro_info.is_some_and(|(_, _, is_monster)| is_monster) {
+        if let Some(mut bullet_np) = parse_headless_monster_bullet_np(tokens) {
+            bullet_np.zone_scope =
+                infer_bullet_intro_zone_scope_for_tokens(sentence_prefix, Some(tokens));
             nps.push(bullet_np);
+        }
+    } else if bullet_intro_info.is_some() {
+        let intro_scope = infer_bullet_intro_zone_scope_for_tokens(sentence_prefix, Some(tokens));
+        if intro_scope != DeckZoneScope::Any {
+            for np in &mut nps {
+                if np.zone_scope == DeckZoneScope::Any && !np.has_explicit_zone {
+                    np.zone_scope = intro_scope;
+                }
+            }
         }
     }
 
@@ -4457,6 +11456,7 @@ pub fn extract_queries_from_clause_with_anchor_info_tokens(
         let lower_inner = inner.to_ascii_lowercase();
         if is_token_entity_name(&lower_inner)
             || (!is_known_card && is_counter_entity_name(&lower_inner))
+            || (!is_known_card && inner.bytes().all(|b| b.is_ascii_digit()))
             || lower_inner.starts_with("your opponent ")
             || lower_inner.starts_with("you must ")
             || lower_inner.starts_with("both players ")
@@ -4517,8 +11517,18 @@ pub fn extract_queries_from_clause_with_anchor_info_tokens(
                 && after_tokens
                     .first()
                     .is_some_and(|t| t.tok == Token::InItsText);
-            let (label, final_query) = match enclosing_np {
+            let (label, final_query, eff_scope, q_cost_to_hand) = match enclosing_np {
                 Some(np) => {
+                    let explicit_origin = np.items.iter().find_map(|item| match item {
+                        NPItem::DeckOrigin(o) => Some(*o),
+                        _ => None,
+                    });
+                    let mut np_scope = np.effective_deck_scope(explicit_origin);
+                    let had_explicit_pendulum = np
+                        .resolve_categories()
+                        .contains(&CardCategoryFilter::PendulumMonster)
+                        || category_filter_from_suffix(&category_suffix)
+                            == Some(CardCategoryFilter::PendulumMonster);
                     let quoted_count = np
                         .items
                         .iter()
@@ -4526,6 +11536,14 @@ pub fn extract_queries_from_clause_with_anchor_info_tokens(
                         .count();
                     let mut final_q =
                         np.build_compound_archetype_query(inner, setcode, &category_suffix, index);
+                    let pzone_satisfied = np.only_pendulum_zone
+                        && index.has_any_match(&CardQuery::And(vec![
+                            CardQuery::Archetype {
+                                name: inner.to_string(),
+                                setcode,
+                            },
+                            CardQuery::Category(CardCategoryFilter::PendulumMonster),
+                        ]));
                     if np.except_names.is_empty() && !matches!(final_q, CardQuery::Or(..)) {
                         let base_q = final_q.clone();
                         final_q = attach_except_clause_with_tokens(final_q, after_tokens, index);
@@ -4534,7 +11552,21 @@ pub fn extract_queries_from_clause_with_anchor_info_tokens(
                                 attach_bullet_intro_except_clause(final_q, sentence_prefix, index);
                         }
                     }
-                    let base_lbl = np.format_compound_archetype_label(inner, &category_suffix);
+                    (final_q, np_scope) =
+                        fallback_extra_deck_only_to_pendulum(final_q, np_scope, Some(index));
+                    if np_scope == DeckZoneScope::ExtraDeckOnly
+                        && !had_explicit_pendulum
+                        && query_contains_pendulum_filter(&final_q)
+                    {
+                        np_scope = DeckZoneScope::FaceUpExtraDeckOnly;
+                    }
+                    let base_lbl = if np.only_pendulum_zone && !pzone_satisfied {
+                        let mut np_no_pz = np.clone();
+                        np_no_pz.only_pendulum_zone = false;
+                        np_no_pz.format_compound_archetype_label(inner, &category_suffix)
+                    } else {
+                        np.format_compound_archetype_label(inner, &category_suffix)
+                    };
                     let lbl = if quoted_count == 1 {
                         folded_single_arch_nps.push(np.span);
                         let disjuncts = np.build_disjunct_unquoted_queries(index);
@@ -4552,10 +11584,24 @@ pub fn extract_queries_from_clause_with_anchor_info_tokens(
                     } else {
                         base_lbl
                     };
-                    (lbl, final_q)
+                    (lbl, final_q, np_scope, np.is_cost_to_hand)
                 }
                 None => {
-                    let base_query = if is_in_its_text && setcode.is_none() {
+                    let (mut fallback_scope, fb_explicit, fb_cost_to_hand, fb_sum_mask) =
+                        infer_non_np_quote_zone_scope_with_prefix(
+                            tokens,
+                            q.outer,
+                            is_pre_semicolon_clause,
+                            sentence_prefix,
+                        );
+                    if fallback_scope == DeckZoneScope::Any
+                        && !fb_explicit
+                        && bullet_intro_info.is_some()
+                    {
+                        fallback_scope =
+                            infer_bullet_intro_zone_scope_for_tokens(sentence_prefix, Some(tokens));
+                    }
+                    let raw_base = if is_in_its_text && setcode.is_none() {
                         match category_filter_from_suffix(&category_suffix) {
                             Some(cat) => CardQuery::And(vec![
                                 CardQuery::TextContains(inner.to_string()),
@@ -4566,11 +11612,27 @@ pub fn extract_queries_from_clause_with_anchor_info_tokens(
                     } else {
                         build_archetype_query(inner, setcode, &category_suffix)
                     };
+                    let had_base_pendulum = query_contains_pendulum_filter(&raw_base);
+                    let mut base_query = apply_zone_scope_and_dest_to_query(
+                        raw_base,
+                        fallback_scope,
+                        fb_cost_to_hand,
+                        Some(index),
+                    );
+                    base_query = apply_summon_subtype_mask_to_query(base_query, fb_sum_mask);
                     let mut final_q =
                         attach_except_clause_with_tokens(base_query.clone(), after_tokens, index);
                     if final_q == base_query && !sentence_prefix.is_empty() {
                         final_q =
                             attach_bullet_intro_except_clause(final_q, sentence_prefix, index);
+                    }
+                    (final_q, fallback_scope) =
+                        fallback_extra_deck_only_to_pendulum(final_q, fallback_scope, Some(index));
+                    if fallback_scope == DeckZoneScope::ExtraDeckOnly
+                        && !had_base_pendulum
+                        && query_contains_pendulum_filter(&final_q)
+                    {
+                        fallback_scope = DeckZoneScope::FaceUpExtraDeckOnly;
                     }
                     let lbl = if is_in_its_text {
                         if category_suffix.eq_ignore_ascii_case("card")
@@ -4583,11 +11645,16 @@ pub fn extract_queries_from_clause_with_anchor_info_tokens(
                     } else {
                         format_archetype_label(inner, &category_suffix)
                     };
-                    (lbl, final_q)
+                    (lbl, final_q, fallback_scope, fb_cost_to_hand)
                 }
             };
-            if !results.iter().any(|(l, _, _)| l == &label) {
-                results.push((label, final_query, true));
+            if let Some(pruned_q) =
+                prune_contradictory_scope_branches(final_query, eff_scope, q_cost_to_hand)
+            {
+                if !results.iter().any(|(_, eq, _, _, _)| eq == &pruned_q) {
+                    let q_rel_span = enclosing_np.map_or(q.outer, |np| np.span);
+                    results.push((label, pruned_q, true, eff_scope, q_rel_span));
+                }
             }
         } else if is_known_card {
             if let Some(card_id) = index.lookup_card_id_by_name(inner) {
@@ -4624,8 +11691,8 @@ pub fn extract_queries_from_clause_with_anchor_info_tokens(
                         let joiner = if post_stats_is_or { " or " } else { " and " };
                         let label = format!("\"{inner}\" with {}", stat_labels.join(joiner));
                         let final_query = CardQuery::And(conjuncts);
-                        if !results.iter().any(|(l, _, _)| l == &label) {
-                            results.push((label, final_query, true));
+                        if !results.iter().any(|(l, _, _, _, _)| l == &label) {
+                            results.push((label, final_query, true, DeckZoneScope::Any, q.outer));
                         }
                     }
                 }
@@ -4633,25 +11700,52 @@ pub fn extract_queries_from_clause_with_anchor_info_tokens(
         }
     }
 
-    // 3. Extract unquoted `CardRequirementNP` queries (Level/Rank/Link, Attribute, Race, ATK/DEF Stat, SubType, Except)
-    //    and any unquoted disjunct branches inside mixed NPs (e.g., `1 "Elemental HERO", "Neo-Spacian", or Level 10 monster`
-    //    or `"Red-Eyes Black Dragon" or 1 Dragon Effect Monster`)
+    // 3. Extract unquoted `CardRequirementNP` queries (Level/Rank/Link, Attribute, Race, ATK/DEF Stat, SubType, Except,
+    //    explicit DeckOrigin, and Master Rule pre-semicolon cost-to-hand) and any unquoted disjunct branches inside mixed NPs
     for np in &nps {
         if is_np_followed_by_mentions_clause(np, tokens)
             || is_np_prohibited_or_effect_reference(np, tokens)
         {
             continue;
         }
+        let explicit_origin = np.items.iter().find_map(|item| match item {
+            NPItem::DeckOrigin(o) => Some(*o),
+            _ => None,
+        });
+        let np_scope = np.effective_deck_scope(explicit_origin);
         let has_quoted = np
             .items
             .iter()
             .any(|item| matches!(item, NPItem::Quoted(..)));
-        if !has_quoted && np.has_constraining_filter() {
+        if !has_quoted
+            && (np.has_constraining_filter()
+                || np.is_cost_to_hand
+                || np.zone_scope == DeckZoneScope::FaceUpExtraDeckOnly)
+        {
             if let Some((label, q)) = np.build_unquoted_query(index) {
-                let is_disjoined_with_anchor = np.has_specific_disjunct_constraint()
-                    && is_np_disjoined_with_anchor(np, tokens);
-                if !results.iter().any(|(l, _, _)| l == &label) {
-                    results.push((label, q, is_disjoined_with_anchor));
+                let mut eff_unquoted_scope = np_scope;
+                if eff_unquoted_scope == DeckZoneScope::ExtraDeckOnly
+                    && !np
+                        .resolve_categories()
+                        .contains(&CardCategoryFilter::PendulumMonster)
+                    && query_contains_pendulum_filter(&q)
+                {
+                    eff_unquoted_scope = DeckZoneScope::FaceUpExtraDeckOnly;
+                }
+                let has_non_quoted = np
+                    .items
+                    .iter()
+                    .any(|item| matches!(item, NPItem::NonQuoted(..)));
+                let is_anchored = (!has_non_quoted && np.has_any_explicit_deck_origin())
+                    || (has_non_quoted && query_has_specific_anchor(&q))
+                    || (np.has_specific_disjunct_constraint()
+                        && is_np_disjoined_with_anchor(np, tokens));
+                if let Some(pruned_q) =
+                    prune_contradictory_scope_branches(q, eff_unquoted_scope, np.is_cost_to_hand)
+                {
+                    if !results.iter().any(|(_, eq, _, _, _)| eq == &pruned_q) {
+                        results.push((label, pruned_q, is_anchored, eff_unquoted_scope, np.span));
+                    }
                 }
             }
         } else if has_quoted {
@@ -4662,8 +11756,12 @@ pub fn extract_queries_from_clause_with_anchor_info_tokens(
                 .count();
             if quoted_count > 1 || !folded_single_arch_nps.contains(&np.span) {
                 for (label, q) in np.build_disjunct_unquoted_queries(index) {
-                    if !results.iter().any(|(l, _, _)| l == &label) {
-                        results.push((label, q, true));
+                    if let Some(pruned_q) =
+                        prune_contradictory_scope_branches(q, np.zone_scope, np.is_cost_to_hand)
+                    {
+                        if !results.iter().any(|(_, eq, _, _, _)| eq == &pruned_q) {
+                            results.push((label, pruned_q, true, np.zone_scope, np.span));
+                        }
                     }
                 }
             }
@@ -4671,6 +11769,397 @@ pub fn extract_queries_from_clause_with_anchor_info_tokens(
     }
 
     results
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SentenceIntroKind {
+    ParentheticalOrHopt,
+    BulletIntro {
+        start: usize,
+        end: usize,
+        introduces_monsters: bool,
+    },
+    Other,
+}
+
+fn classify_bullet_intro_tokens(tokens: &[SpannedToken<'_>]) -> SentenceIntroKind {
+    if tokens.is_empty()
+        || tokens
+            .iter()
+            .all(|t| t.in_paren || matches!(t.tok, Token::LParen | Token::RParen | Token::Period))
+    {
+        return SentenceIntroKind::ParentheticalOrHopt;
+    }
+    if tokens
+        .iter()
+        .any(|t| !t.in_paren && t.tok == Token::YouCanOnly)
+    {
+        return SentenceIntroKind::ParentheticalOrHopt;
+    }
+
+    for (i, t) in tokens.iter().enumerate() {
+        if t.in_paren {
+            continue;
+        }
+        if t.is_any_word(&["following", "appropriate"]) {
+            let next_non_paren = tokens[i + 1..].iter().find(|nt| !nt.in_paren);
+            if let Some(nt) = next_non_paren {
+                if matches!(
+                    nt.tok,
+                    Token::HeadCategory(
+                        HeadCategory::Monster | HeadCategory::Tuner | HeadCategory::NonTuner
+                    )
+                ) {
+                    return SentenceIntroKind::BulletIntro {
+                        start: t.span.start,
+                        end: nt.span.end,
+                        introduces_monsters: true,
+                    };
+                }
+                if matches!(nt.tok, Token::HeadCategory(_))
+                    || nt.is_any_word(&["effect", "effects", "effect(s)", "ability", "abilities"])
+                {
+                    return SentenceIntroKind::BulletIntro {
+                        start: t.span.start,
+                        end: nt.span.end,
+                        introduces_monsters: false,
+                    };
+                }
+            }
+            if t.slice.eq_ignore_ascii_case("following")
+                && i > 0
+                && !tokens[i - 1].in_paren
+                && tokens[i - 1].slice.eq_ignore_ascii_case("the")
+            {
+                return SentenceIntroKind::BulletIntro {
+                    start: t.span.start,
+                    end: t.span.end,
+                    introduces_monsters: false,
+                };
+            }
+        }
+        if t.slice.eq_ignore_ascii_case("listed")
+            && tokens
+                .get(i + 1)
+                .is_some_and(|nt| !nt.in_paren && nt.slice.eq_ignore_ascii_case("below"))
+        {
+            return SentenceIntroKind::BulletIntro {
+                start: t.span.start,
+                end: tokens[i + 1].span.end,
+                introduces_monsters: false,
+            };
+        }
+        if t.is_any_word(&["this", "these", "that", "the"]) {
+            let mut eff_idx = i + 1;
+            if tokens
+                .get(eff_idx)
+                .is_some_and(|nt| !nt.in_paren && nt.is_any_word(&["additional", "appropriate"]))
+            {
+                eff_idx += 1;
+            }
+            if let Some(eff_tok) = tokens.get(eff_idx) {
+                if !eff_tok.in_paren && eff_tok.is_any_word(&["effect", "effects", "effect(s)"]) {
+                    let prev_non_paren = tokens[..i].iter().rev().find(|pt| !pt.in_paren);
+                    let preceded_by_non_intro_prep = prev_non_paren
+                        .is_some_and(|pt| pt.is_any_word(&["by", "if", "when", "after", "before"]));
+                    let followed_by_finite_state = tokens[eff_idx + 1..]
+                        .iter()
+                        .find(|nt| !nt.in_paren)
+                        .is_some_and(|nt| nt.is_any_word(&["resolves", "resolved", "is", "was"]));
+                    if !preceded_by_non_intro_prep && !followed_by_finite_state {
+                        let mut clause_start = i;
+                        while clause_start > 0 {
+                            let pt = &tokens[clause_start - 1];
+                            if !pt.in_paren
+                                && (matches!(
+                                    pt.tok,
+                                    Token::Colon
+                                        | Token::Semicolon
+                                        | Token::Period
+                                        | Token::Conjunction(_)
+                                ) || pt.is_any_word(&["also", "but"]))
+                            {
+                                break;
+                            }
+                            clause_start -= 1;
+                        }
+                        let clause_slice = &tokens[clause_start..i];
+                        let has_negation = clause_slice
+                            .iter()
+                            .any(|ct| !ct.in_paren && ct.is_any_word(&["cannot", "can't", "not"]));
+                        let has_intro_verb = clause_slice.iter().any(|ct| {
+                            !ct.in_paren
+                                && (ct.tok == Token::ActionVerb(ActionVerbToken::Add)
+                                    || ct.is_any_word(&[
+                                        "activate",
+                                        "activates",
+                                        "apply",
+                                        "applies",
+                                        "gain",
+                                        "gains",
+                                        "get",
+                                        "gets",
+                                        "choose",
+                                        "chooses",
+                                        "select",
+                                        "selects",
+                                        "execute",
+                                        "executes",
+                                        "resolve",
+                                        "with",
+                                    ]))
+                        });
+                        if !has_negation && has_intro_verb {
+                            return SentenceIntroKind::BulletIntro {
+                                start: t.span.start,
+                                end: eff_tok.span.end,
+                                introduces_monsters: false,
+                            };
+                        }
+                    }
+                }
+            }
+        }
+        if t.tok == Token::ActionVerb(ActionVerbToken::TossOrRoll) {
+            return SentenceIntroKind::BulletIntro {
+                start: t.span.start,
+                end: t.span.end,
+                introduces_monsters: false,
+            };
+        }
+    }
+
+    if let Some(last_tok) = tokens.iter().rev().find(|t| !t.in_paren) {
+        if matches!(last_tok.tok, Token::Colon | Token::Semicolon) {
+            return SentenceIntroKind::BulletIntro {
+                start: last_tok.span.start,
+                end: last_tok.span.end,
+                introduces_monsters: false,
+            };
+        }
+    }
+
+    SentenceIntroKind::Other
+}
+
+fn analyze_bullet_intro_str(text: &str) -> Option<(usize, usize, bool)> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let lead_ws = text.len() - text.trim_start().len();
+    let tokens = tokenize_psct(trimmed);
+    match classify_bullet_intro_tokens(&tokens) {
+        SentenceIntroKind::BulletIntro {
+            start,
+            end,
+            introduces_monsters,
+        } => Some((lead_ws + start, lead_ws + end, introduces_monsters)),
+        SentenceIntroKind::ParentheticalOrHopt | SentenceIntroKind::Other => None,
+    }
+}
+
+pub fn has_bullet_intro_marker(text: &str) -> bool {
+    analyze_bullet_intro_str(text).is_some()
+}
+
+pub fn select_bullet_intro_sentence<'a>(
+    raw_text: &'a str,
+    sentences: &[crate::types::ParsedSentence],
+    first_bullet_start: Option<usize>,
+) -> &'a str {
+    for s in sentences.iter().rev() {
+        let slice = s.span.slice(raw_text).trim();
+        let tokens = tokenize_psct(slice);
+        match classify_bullet_intro_tokens(&tokens) {
+            SentenceIntroKind::ParentheticalOrHopt => continue,
+            SentenceIntroKind::BulletIntro { .. } => return slice,
+            SentenceIntroKind::Other => break,
+        }
+    }
+    if let Some(b_start) = first_bullet_start {
+        if let Some((intro, _)) = find_bullet_intro_sentence_in_raw_text(raw_text, b_start) {
+            return intro;
+        }
+    }
+    ""
+}
+
+pub(crate) fn is_offset_in_bullet_line(raw_text: &str, offset: usize) -> bool {
+    let clamped = offset.min(raw_text.len());
+    let line_start = raw_text[..clamped].rfind('\n').map(|i| i + 1).unwrap_or(0);
+    raw_text[line_start..].trim_start().starts_with('●')
+}
+
+fn find_bullet_intro_sentence_in_raw_text(
+    raw_text: &str,
+    bullet_clause_start: usize,
+) -> Option<(&str, bool)> {
+    let clamped = bullet_clause_start.min(raw_text.len());
+    let before = &raw_text[..clamped];
+    let last_nl = before.rfind('\n').map(|i| i + 1).unwrap_or(0);
+    let prefix = if before[last_nl..].trim_start().starts_with('●') {
+        &before[..last_nl]
+    } else {
+        before
+    };
+    for line in prefix.lines().rev() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('●') {
+            continue;
+        }
+        let mut segments: Vec<&str> = Vec::new();
+        let mut in_quotes = false;
+        let mut paren_depth = 0usize;
+        let mut seg_start = 0usize;
+        for (idx, ch) in trimmed.char_indices() {
+            if ch == '"' {
+                in_quotes = !in_quotes;
+                continue;
+            }
+            if !in_quotes {
+                if ch == '(' {
+                    paren_depth += 1;
+                } else if ch == ')' {
+                    paren_depth = paren_depth.saturating_sub(1);
+                    if paren_depth == 0 && trimmed[seg_start..].trim_start().starts_with('(') {
+                        let end = idx + ch.len_utf8();
+                        let s = trimmed[seg_start..end].trim();
+                        if !s.is_empty() {
+                            segments.push(s);
+                        }
+                        seg_start = end;
+                    }
+                } else if paren_depth == 0 && ch == '.' {
+                    let end = idx + ch.len_utf8();
+                    let s = trimmed[seg_start..end].trim();
+                    if !s.is_empty() {
+                        segments.push(s);
+                    }
+                    seg_start = end;
+                }
+            }
+        }
+        if seg_start < trimmed.len() {
+            let s = trimmed[seg_start..].trim();
+            if !s.is_empty() {
+                segments.push(s);
+            }
+        }
+        for seg in segments.into_iter().rev() {
+            let tokens = tokenize_psct(seg);
+            match classify_bullet_intro_tokens(&tokens) {
+                SentenceIntroKind::ParentheticalOrHopt => continue,
+                SentenceIntroKind::BulletIntro {
+                    introduces_monsters,
+                    ..
+                } => return Some((seg, introduces_monsters)),
+                SentenceIntroKind::Other => return None,
+            }
+        }
+        return None;
+    }
+    None
+}
+
+pub(crate) fn find_bullet_intro_context_in_raw_text_with_tokens(
+    raw_text: &str,
+    bullet_clause_start: usize,
+    bullet_tokens: &[SpannedToken<'_>],
+) -> (DeckZoneScope, bool) {
+    find_bullet_intro_sentence_in_raw_text(raw_text, bullet_clause_start)
+        .map(|(intro, introduces_monsters)| {
+            (
+                infer_bullet_intro_zone_scope_for_tokens(intro, Some(bullet_tokens)),
+                introduces_monsters,
+            )
+        })
+        .unwrap_or((DeckZoneScope::Any, false))
+}
+
+pub(crate) fn find_bullet_intro_scope_in_raw_text_with_tokens(
+    raw_text: &str,
+    bullet_clause_start: usize,
+    bullet_tokens: &[SpannedToken<'_>],
+) -> DeckZoneScope {
+    find_bullet_intro_context_in_raw_text_with_tokens(raw_text, bullet_clause_start, bullet_tokens)
+        .0
+}
+
+fn tokens_have_anaphoric_zone_pool_ref(tokens: &[SpannedToken<'_>]) -> bool {
+    (0..tokens.len()).any(|i| {
+        !tokens[i].in_paren
+            && ((tokens[i].is_any_word(&["from", "in"])
+                && tokens
+                    .get(i + 1)
+                    .is_some_and(|nt| !nt.in_paren && nt.slice.eq_ignore_ascii_case("it")))
+                || (tokens[i].slice.eq_ignore_ascii_case("among")
+                    && tokens
+                        .get(i + 1)
+                        .is_some_and(|nt| !nt.in_paren && nt.slice.eq_ignore_ascii_case("them"))))
+    })
+}
+
+fn find_bullet_marker_span(sentence_prefix: &str) -> Option<(usize, usize)> {
+    analyze_bullet_intro_str(sentence_prefix).map(|(s, e, _)| (s, e))
+}
+
+fn infer_bullet_intro_zone_scope_for_tokens(
+    sentence_prefix: &str,
+    bullet_tokens: Option<&[SpannedToken<'_>]>,
+) -> DeckZoneScope {
+    let Some((marker_start, marker_end)) = find_bullet_marker_span(sentence_prefix) else {
+        return DeckZoneScope::Any;
+    };
+    let post_toks = tokenize_psct(&sentence_prefix[marker_start..]);
+    let post_start = post_toks
+        .iter()
+        .take(5)
+        .position(|t| !t.in_paren && matches!(t.tok, Token::HeadCategory(_)))
+        .map(|h| h + 1)
+        .unwrap_or(0);
+    let mut bits = scan_post_np_zones(&post_toks, 0, post_start);
+    if bits.source_bits == 0 && marker_start > 0 {
+        let mut pre_clause_start = 0usize;
+        for_each_quote_aware_clause_segment(
+            &sentence_prefix[..marker_start],
+            |seg_start, seg_end, delim| {
+                pre_clause_start = match delim {
+                    Some(ch) => seg_end + ch.len_utf8(),
+                    None => seg_start,
+                };
+                false
+            },
+        );
+        let pre_toks = tokenize_psct(&sentence_prefix[pre_clause_start..marker_end]);
+        let verb_pos = pre_toks
+            .iter()
+            .rposition(|t| !t.in_paren && matches!(t.tok, Token::ActionVerb(_)))
+            .unwrap_or(0);
+        for (k, t) in pre_toks.iter().enumerate().skip(verb_pos) {
+            if !t.in_paren && matches!(t.tok, Token::HeadCategory(_)) {
+                let mut h_bits = scan_post_np_zones(&pre_toks, k, k + 1);
+                if h_bits.source_bits == 0 {
+                    h_bits = h_bits.merge(scan_pre_np_verb_zones(&pre_toks, k));
+                }
+                if h_bits.source_bits == 0 {
+                    h_bits =
+                        h_bits.merge(infer_implicit_verb_or_modifier_source(&pre_toks, k, k + 1));
+                }
+                if h_bits.source_bits != 0 {
+                    bits = bits.merge(h_bits);
+                    break;
+                }
+            }
+        }
+        if bits.source_bits == 0 {
+            bits = bits.merge(scan_post_np_zones(&pre_toks, 0, 0));
+        }
+        if bits.source_bits == 0 && bullet_tokens.is_none_or(tokens_have_anaphoric_zone_pool_ref) {
+            bits = bits.merge(resolve_zone_pool_antecedent_bits_in_slice(&pre_toks));
+        }
+    }
+    bits.to_scope(false)
 }
 
 pub(crate) fn is_np_followed_by_mentions_clause(
@@ -4724,6 +12213,10 @@ pub(crate) fn is_np_prohibited_or_effect_reference(
     np: &ParsedRequirementNP<'_>,
     tokens: &[SpannedToken<'_>],
 ) -> bool {
+    let has_subtype_item = np
+        .items
+        .iter()
+        .any(|item| matches!(item, NPItem::SubType(_)));
     let is_bare_category_np = np.post_stats.is_empty()
         && np.except_names.is_empty()
         && !np.items.iter().any(|item| {
@@ -4736,12 +12229,40 @@ pub(crate) fn is_np_prohibited_or_effect_reference(
                     | NPItem::NonRace(_)
                     | NPItem::NonSubType(_)
                     | NPItem::Quoted(..)
+                    | NPItem::NonQuoted(..)
             )
         });
 
-    if let Some(after_idx) = tokens.iter().position(|t| t.span.start >= np.span.end) {
+    if let Some(mut after_idx) = tokens.iter().position(|t| t.span.start >= np.span.end) {
+        let mut saw_possessive = false;
+        while tokens
+            .get(after_idx)
+            .is_some_and(|t| !t.in_paren && matches!(t.slice, "'s" | "'"))
+        {
+            saw_possessive = true;
+            after_idx += 1;
+        }
+        if saw_possessive {
+            while tokens.get(after_idx).is_some_and(|t| {
+                !t.in_paren
+                    && (matches!(t.tok, Token::SubType(_) | Token::HeadCategory(_))
+                        || t.is_any_word(&["activated", "trigger", "ignition", "quick"]))
+            }) && tokens
+                .get(after_idx + 1)
+                .is_some_and(|nt| !nt.in_paren && starts_with_ignore_ascii_case(nt.slice, "effect"))
+            {
+                after_idx += 1;
+            }
+        }
         if let Some(next_tok) = tokens.get(after_idx) {
-            if !next_tok.in_paren && next_tok.slice.to_ascii_lowercase().starts_with("effect") {
+            if !next_tok.in_paren
+                && (starts_with_ignore_ascii_case(next_tok.slice, "effect")
+                    || next_tok.is_any_word(&["type", "types"])
+                    || (next_tok.slice.eq_ignore_ascii_case("card")
+                        && tokens
+                            .get(after_idx + 1)
+                            .is_some_and(|t2| !t2.in_paren && t2.is_any_word(&["type", "types"]))))
+            {
                 return true;
             }
         }
@@ -4771,6 +12292,22 @@ pub(crate) fn is_np_prohibited_or_effect_reference(
             pre_idx -= 1;
         }
         if pre_idx > 0 {
+            if !has_subtype_item && tokens[pre_idx - 1].tok == Token::Except {
+                let has_prior_negation = tokens[..pre_idx - 1].iter().rev().any(|pt| {
+                    if !pt.in_paren
+                        && matches!(
+                            pt.tok,
+                            Token::Colon | Token::Semicolon | Token::Period | Token::Conjunction(_)
+                        )
+                    {
+                        return false;
+                    }
+                    pt.is_any_word(&["cannot", "can't"])
+                });
+                if !has_prior_negation {
+                    return true;
+                }
+            }
             let prev_w = tokens[pre_idx - 1].slice;
             if prev_w.eq_ignore_ascii_case("as")
                 || prev_w.eq_ignore_ascii_case("become")
@@ -4795,7 +12332,9 @@ pub(crate) fn is_np_prohibited_or_effect_reference(
                 && (matches!(tokens[det_idx - 1].tok, Token::Zone(DuelZone::Banished))
                     || tokens[det_idx - 1].slice.eq_ignore_ascii_case("face-up")
                     || tokens[det_idx - 1].slice.eq_ignore_ascii_case("face-down")
-                    || tokens[det_idx - 1].slice.eq_ignore_ascii_case("other"))
+                    || tokens[det_idx - 1].slice.eq_ignore_ascii_case("other")
+                    || tokens[det_idx - 1].slice.eq_ignore_ascii_case("excavated")
+                    || tokens[det_idx - 1].slice.eq_ignore_ascii_case("drawn"))
             {
                 det_idx -= 1;
             }
@@ -4815,6 +12354,7 @@ pub(crate) fn is_np_prohibited_or_effect_reference(
         }
 
         let mut idx = np_idx;
+        let mut saw_active_verb = false;
         while idx > 0 {
             let prev = &tokens[idx - 1];
             if !prev.in_paren
@@ -4832,11 +12372,23 @@ pub(crate) fn is_np_prohibited_or_effect_reference(
             {
                 return true;
             }
-            if prev.slice.eq_ignore_ascii_case("unless") {
+            if prev.is_any_word(&["unless", "while", "if", "when"]) {
                 break;
             }
-            if prev.tok == Token::Except && idx - 1 < np_idx - 1 {
+            if !prev.in_paren
+                && matches!(
+                    prev.tok,
+                    Token::ActionVerb(v)
+                        if v != ActionVerbToken::Discard
+                            || is_active_discard_verb_at(tokens, idx - 1)
+                )
+                && !is_nominal_action_verb_at(tokens, idx - 1)
+            {
+                saw_active_verb = true;
+            }
+            if !saw_active_verb && prev.tok == Token::Except && idx - 1 < np_idx - 1 {
                 let mut has_passive_cannot_be = false;
+                let mut has_any_cannot = false;
                 for k in (0..idx - 1).rev() {
                     let t = &tokens[k];
                     if !t.in_paren
@@ -4847,19 +12399,25 @@ pub(crate) fn is_np_prohibited_or_effect_reference(
                     {
                         break;
                     }
-                    if (t.slice.eq_ignore_ascii_case("cannot")
-                        || t.slice.eq_ignore_ascii_case("can't"))
-                        && tokens
+                    if t.slice.eq_ignore_ascii_case("cannot")
+                        || t.slice.eq_ignore_ascii_case("can't")
+                    {
+                        has_any_cannot = true;
+                        if tokens
                             .get(k + 1)
                             .is_some_and(|next| next.slice.eq_ignore_ascii_case("be"))
-                    {
-                        has_passive_cannot_be = true;
+                        {
+                            has_passive_cannot_be = true;
+                        }
                         break;
                     }
                 }
                 let is_except_by_or_with = tokens.get(idx).is_some_and(|next| {
                     next.slice.eq_ignore_ascii_case("by") || next.slice.eq_ignore_ascii_case("with")
                 });
+                if !has_subtype_item && !has_any_cannot && !is_except_by_or_with {
+                    return true;
+                }
                 if has_passive_cannot_be || is_except_by_or_with {
                     break;
                 }
@@ -4897,7 +12455,7 @@ pub(crate) fn is_np_prohibited_or_effect_reference(
                                 | ActionVerbToken::NormalSummon
                                 | ActionVerbToken::ExtraSummon
                         )
-                    ) || t.slice.to_ascii_lowercase().contains("summon")
+                    ) || contains_ignore_ascii_case(t.slice, "summon")
                 });
                 let has_per_turn_tail =
                     tokens[np_idx..tokens.len().min(np_idx + 10)]
@@ -5022,6 +12580,10 @@ pub fn extract_material_line_query_with_tokens(
                         consumed_quotes.push(sp);
                         Some(name)
                     }
+                    NPItem::NonQuoted(_, sp) => {
+                        consumed_quotes.push(sp);
+                        None
+                    }
                     _ => None,
                 })
                 .collect();
@@ -5037,14 +12599,30 @@ pub fn extract_material_line_query_with_tokens(
                     );
                     part_disjuncts.push(q);
                 }
-            } else if np.has_constraining_filter() {
+            } else if np.has_constraining_filter()
+                || np
+                    .items
+                    .iter()
+                    .any(|item| matches!(item, NPItem::NonQuoted(..)))
+            {
                 if let Some((_, q)) = np.build_unquoted_query(index) {
                     part_disjuncts.push(q);
                 }
             } else {
+                let explicit_origin = np.items.iter().find_map(|item| match item {
+                    NPItem::DeckOrigin(o) => Some(*o),
+                    _ => None,
+                });
+                let eff_scope = np.effective_deck_scope(explicit_origin);
                 let cats = np.resolve_categories();
                 if let [single] = cats.as_slice() {
-                    part_disjuncts.push(CardQuery::Category(*single));
+                    part_disjuncts.push(apply_zone_scope_to_query(
+                        CardQuery::Category(*single),
+                        eff_scope,
+                        Some(index),
+                    ));
+                } else if cats.is_empty() && eff_scope == DeckZoneScope::MainDeckOnly {
+                    part_disjuncts.push(CardQuery::Category(CardCategoryFilter::MainDeckCard));
                 }
             }
         }
@@ -5076,12 +12654,131 @@ pub fn extract_material_line_query_with_tokens(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+fn infer_mentions_zone_scope(
+    tokens: &[SpannedToken<'_>],
+    head_abs_idx: Option<usize>,
+    marker_idx: usize,
+    after_mentions_idx: usize,
+    in_paren: bool,
+    is_pre_semicolon_clause: bool,
+    sentence_prefix: &str,
+    prefix_tokens: &[SpannedToken<'_>],
+) -> DeckZoneScope {
+    let mut start_after = after_mentions_idx;
+    if tokens
+        .get(start_after)
+        .is_some_and(|t| t.tok == Token::InItsText)
+    {
+        start_after += 1;
+    }
+    let mut bits = ZoneScanBits::default();
+    if let Some(h_idx) = head_abs_idx {
+        // 1. Check zone phrase between head category and `that mentions` (e.g. Assault Sentinel `39015`:
+        //    `Special Summon 1 monster from your hand or Deck that specifically lists "Assault Mode Activate"`)
+        if h_idx + 1 < marker_idx {
+            let mid = scan_post_np_zones(&tokens[..marker_idx], h_idx, h_idx + 1);
+            bits = bits.merge(mid);
+        }
+    }
+    // 2. Check zone phrase after the mentioned quote(s) (e.g. Guiding Quem `45883110`:
+    //    `send 1 "Fallen of Albaz" or 1 card that mentions it from your Deck to the GY`)
+    if after_mentions_idx < tokens.len() {
+        let post = scan_post_np_zones(tokens, head_abs_idx.unwrap_or(marker_idx), start_after);
+        bits = bits.merge(post);
+    }
+    // 3. If inside `(...)` (e.g. Synchro Fellowship `43834302`: `Add 2 monsters from your Deck to your hand (1 "Junk Synchron" and 1 monster that mentions ...)`),
+    //    check the enclosing clause's source zone when no zone is present inside `(...)`.
+    if bits.source_bits == 0 && in_paren {
+        if let Some(lparen_idx) = (0..marker_idx)
+            .rev()
+            .find(|&k| !tokens[k].in_paren && tokens[k].tok == Token::LParen)
+        {
+            let rparen_end = tokens[after_mentions_idx..]
+                .iter()
+                .position(|t| !t.in_paren && t.tok == Token::RParen)
+                .map(|rel| after_mentions_idx + rel + 1)
+                .unwrap_or(tokens.len());
+            let post_p = scan_post_np_zones(tokens, lparen_idx, rparen_end);
+            bits = bits.merge(post_p);
+            if bits.source_bits == 0 {
+                let verb_start = find_governing_verb_before_np(tokens, lparen_idx)
+                    .map(|(v_idx, _)| v_idx)
+                    .unwrap_or(0);
+                let head_before_paren = (verb_start..lparen_idx).rev().find(|&k| {
+                    !tokens[k].in_paren && matches!(tokens[k].tok, Token::HeadCategory(_))
+                });
+                if let Some(h_pos) = head_before_paren {
+                    let pre_p = scan_post_np_zones(&tokens[..lparen_idx], h_pos, h_pos + 1);
+                    bits = bits.merge(pre_p);
+                }
+                if bits.source_bits == 0 {
+                    let pre_v =
+                        scan_pre_np_verb_zones(tokens, head_before_paren.unwrap_or(lparen_idx));
+                    bits = bits.merge(pre_v);
+                }
+            }
+        }
+    }
+    // 4. Pre-NP action verb zone (`Special Summon from your Deck 1 monster that mentions ...`) and implicit verb/modifier zone (`Discard` / `excavated`)
+    if let Some(h_idx) = head_abs_idx {
+        if has_prenominal_banished_modifier(tokens, h_idx, h_idx + 1) {
+            bits.add_other_source();
+        }
+        if has_prenominal_pure_normal_or_tribute_summon(tokens, h_idx, h_idx + 1) {
+            bits.normal_or_tribute_summoned = true;
+        }
+        bits.summon_subtype_mask |= prenominal_pure_summon_subtype_mask(tokens, h_idx, h_idx + 1);
+        bits.summon_subtype_mask |= infer_active_summon_subtype_mask_for_np(tokens, h_idx);
+    }
+    if bits.source_bits == 0 {
+        if let Some(h_idx) = head_abs_idx {
+            let pre = scan_pre_np_verb_zones(tokens, h_idx);
+            bits.source_bits |= pre.source_bits;
+            bits.face_up_extra |= pre.face_up_extra;
+            bits.face_down_extra |= pre.face_down_extra;
+            if bits.dest_bits == 0 {
+                bits.dest_bits = pre.dest_bits;
+            }
+            if bits.source_bits == 0 {
+                bits = bits.merge(infer_implicit_verb_or_modifier_source_with_prefix(
+                    tokens,
+                    h_idx,
+                    start_after,
+                    prefix_tokens,
+                ));
+            }
+        }
+    }
+    let cost_to_hand = is_np_pre_semicolon_cost_to_hand(
+        tokens,
+        head_abs_idx.unwrap_or(marker_idx),
+        after_mentions_idx,
+        bits.dest_bits,
+        is_pre_semicolon_clause,
+    );
+    let scope = bits.to_scope(cost_to_hand);
+    if scope == DeckZoneScope::Any
+        && bits.source_bits == 0
+        && bits.post_origin.is_none()
+        && !bits.normal_or_tribute_summoned
+        && bits.summon_subtype_mask == 0
+        && !cost_to_hand
+        && has_bullet_intro_marker(sentence_prefix)
+    {
+        infer_bullet_intro_zone_scope_for_tokens(sentence_prefix, Some(tokens))
+    } else {
+        scope
+    }
+}
+
 fn extract_mentions_queries(
     tokens: &[SpannedToken<'_>],
     clause_text: &str,
     sentence_prefix: &str,
+    is_pre_semicolon_clause: bool,
     index: &CardIndex,
-    results: &mut Vec<(String, CardQuery)>,
+    results: &mut Vec<(String, CardQuery, DeckZoneScope, Span)>,
 ) {
     if !tokens
         .iter()
@@ -5089,6 +12786,7 @@ fn extract_mentions_queries(
     {
         return;
     }
+    let mut raw_mentions = Vec::new();
     let prefix_tokens = if sentence_prefix.is_empty() {
         Vec::new()
     } else {
@@ -5105,8 +12803,27 @@ fn extract_mentions_queries(
             let q_tok = &tokens[idx - 1];
             let mentioned_name = q_tok.unquoted_inner().trim();
             if let Some(target_id) = index.lookup_card_id_by_name(mentioned_name) {
-                let (detected_cat, pre_conjuncts, pre_exclusions, mod_prefix) =
-                    detect_head_modifiers_from_tokens(&tokens[..idx - 2], tok.in_paren);
+                let (
+                    detected_cat,
+                    head_abs_idx,
+                    explicit_origin,
+                    pre_conjuncts,
+                    pre_exclusions,
+                    mod_prefix,
+                ) = detect_head_modifiers_from_tokens(&tokens[..idx - 2], tok.in_paren, index);
+                let zone_scope = match explicit_origin {
+                    Some(origin) => origin.to_zone_scope(),
+                    None => infer_mentions_zone_scope(
+                        tokens,
+                        head_abs_idx,
+                        idx - 2,
+                        idx + 1,
+                        tok.in_paren,
+                        is_pre_semicolon_clause,
+                        sentence_prefix,
+                        &prefix_tokens,
+                    ),
+                };
                 let after_quote = &clause_text[tok.span.end..];
                 let clause_prefix_start = tokens[..idx - 2]
                     .iter()
@@ -5125,10 +12842,16 @@ fn extract_mentions_queries(
                     .unwrap_or(0);
                 let before_marker = &clause_text[clause_prefix_start..tokens[idx - 2].span.start];
                 let mentioned_display = format!("\"{mentioned_name}\"");
+                let head_span = head_abs_idx
+                    .and_then(|hi| tokens.get(hi))
+                    .map(|t| t.span)
+                    .unwrap_or(tok.span);
+                let prev_len = raw_mentions.len();
                 push_mentions_query_result(
                     &mentioned_display,
                     &[target_id],
                     detected_cat,
+                    zone_scope,
                     &pre_conjuncts,
                     &pre_exclusions,
                     &mod_prefix,
@@ -5136,8 +12859,11 @@ fn extract_mentions_queries(
                     before_marker,
                     sentence_prefix,
                     index,
-                    results,
+                    &mut raw_mentions,
                 );
+                for (l, q, sc) in raw_mentions.drain(prev_len..) {
+                    results.push((l, q, sc, head_span));
+                }
             }
             continue;
         }
@@ -5172,12 +12898,10 @@ fn extract_mentions_queries(
         }
 
         let mut quoted_toks: Vec<&SpannedToken<'_>> = Vec::new();
+        let mut after_mentions_idx = quote_start;
         if let Some(first_tok) = tokens.get(quote_start) {
             if first_tok.tok == Token::Quoted {
                 // Collect all conjoined quoted card names after `MentionsMarker`
-                // (e.g. `lists the card "Dark Magician" or "Dark Magician Girl"`,
-                //  `lists all of "Queen's Knight", "King's Knight", and "Jack's Knight"`,
-                //  `lists a "Destiny HERO" monster's card name or "Destiny End Dragoon" in its text`)
                 quoted_toks.push(first_tok);
                 let mut cur = quote_start + 1;
                 while cur < tokens.len() {
@@ -5216,15 +12940,11 @@ fn extract_mentions_queries(
                         break;
                     }
                 }
-            } else if let Some(anaphora_kind) =
+                after_mentions_idx = cur;
+            } else if let Some((anaphora_kind, anaphora_len)) =
                 is_anaphoric_card_mention_tail(&tokens[quote_start..])
             {
-                // Anaphoric card mention in the same clause or earlier clause of the same sentence
-                // (e.g., `1 "Flame Swordsman" or 1 monster that mentions it`,
-                //  `"Elemental HERO Neos" (or 1 Fusion Monster that mentions it)`,
-                //  `If you control "Junk Warrior", "Assault Mode Activate", or a card that mentions either of those cards`,
-                //  `that is "Junk Warrior" or "Stardust Dragon", or that mentions either of them`,
-                //  `Target 1 "Dark Magician" or "Dark Magician Girl" ...; Fusion Summon 1 Fusion Monster ... that mentions that monster`)
+                after_mentions_idx = quote_start + anaphora_len;
                 collect_anaphoric_quoted_cards(
                     &tokens[..idx],
                     clause_text,
@@ -5248,20 +12968,38 @@ fn extract_mentions_queries(
             continue;
         }
 
-        let (detected_cat, pre_conjuncts, pre_exclusions, mod_prefix) =
-            detect_head_modifiers_from_tokens(&tokens[..idx], tok.in_paren);
-        let last_quote_end = quoted_toks
-            .last()
-            .map(|t| {
-                if t.span.end <= clause_text.len() {
-                    t.span.end
-                } else {
-                    tok.span.end
-                }
-            })
-            .unwrap_or(tok.span.end)
-            .max(tok.span.end);
-        let after_quote = &clause_text[last_quote_end.min(clause_text.len())..];
+        let (
+            detected_cat,
+            head_abs_idx,
+            explicit_origin,
+            pre_conjuncts,
+            pre_exclusions,
+            mod_prefix,
+        ) = detect_head_modifiers_from_tokens(&tokens[..idx], tok.in_paren, index);
+        let zone_scope = match explicit_origin {
+            Some(origin) => origin.to_zone_scope(),
+            None => infer_mentions_zone_scope(
+                tokens,
+                head_abs_idx,
+                idx,
+                after_mentions_idx,
+                tok.in_paren,
+                is_pre_semicolon_clause,
+                sentence_prefix,
+                &prefix_tokens,
+            ),
+        };
+        let after_quote_byte = tokens
+            .get(after_mentions_idx)
+            .map(|t| t.span.start)
+            .unwrap_or_else(|| {
+                quoted_toks
+                    .last()
+                    .and_then(|t| (t.span.end <= clause_text.len()).then_some(t.span.end))
+                    .unwrap_or(tok.span.end)
+                    .max(tok.span.end)
+            });
+        let after_quote = &clause_text[after_quote_byte.min(clause_text.len())..];
         let clause_prefix_start = tokens[..idx]
             .iter()
             .rev()
@@ -5286,6 +13024,11 @@ fn extract_mentions_queries(
             })
             .collect();
 
+        let head_span = head_abs_idx
+            .and_then(|hi| tokens.get(hi))
+            .map(|t| t.span)
+            .unwrap_or(tok.span);
+        let prev_len = raw_mentions.len();
         if is_all_or_both && resolved_targets.len() > 1 {
             let all_ids: Vec<u32> = resolved_targets.iter().map(|(_, id)| *id).collect();
             let mentioned_display = match resolved_targets.as_slice() {
@@ -5303,6 +13046,7 @@ fn extract_mentions_queries(
                 &mentioned_display,
                 &all_ids,
                 detected_cat,
+                zone_scope,
                 &pre_conjuncts,
                 &pre_exclusions,
                 &mod_prefix,
@@ -5310,7 +13054,7 @@ fn extract_mentions_queries(
                 before_marker,
                 sentence_prefix,
                 index,
-                results,
+                &mut raw_mentions,
             );
         } else {
             for (mentioned_name, target_id) in resolved_targets {
@@ -5319,6 +13063,7 @@ fn extract_mentions_queries(
                     &mentioned_display,
                     &[target_id],
                     detected_cat,
+                    zone_scope,
                     &pre_conjuncts,
                     &pre_exclusions,
                     &mod_prefix,
@@ -5326,9 +13071,12 @@ fn extract_mentions_queries(
                     before_marker,
                     sentence_prefix,
                     index,
-                    results,
+                    &mut raw_mentions,
                 );
             }
+        }
+        for (l, q, sc) in raw_mentions.drain(prev_len..) {
+            results.push((l, q, sc, head_span));
         }
     }
 }
@@ -5415,6 +13163,7 @@ fn push_mentions_query_result(
     mentioned_display: &str,
     target_ids: &[u32],
     detected_cat: Option<CardCategoryFilter>,
+    zone_scope: DeckZoneScope,
     pre_conjuncts: &[CardQuery],
     pre_exclusions: &[CardQuery],
     mod_prefix: &str,
@@ -5422,12 +13171,71 @@ fn push_mentions_query_result(
     before_marker: &str,
     sentence_prefix: &str,
     index: &CardIndex,
-    results: &mut Vec<(String, CardQuery)>,
+    results: &mut Vec<(String, CardQuery, DeckZoneScope)>,
 ) {
     let mut conjuncts = Vec::new();
     conjuncts.extend_from_slice(pre_conjuncts);
-    if let Some(cat) = detected_cat {
-        conjuncts.push(CardQuery::Category(cat));
+    match (detected_cat, zone_scope) {
+        (Some(cat), DeckZoneScope::MainDeckOnly) => {
+            if cat == CardCategoryFilter::Monster {
+                conjuncts.push(CardQuery::Category(CardCategoryFilter::MainDeckMonster));
+            } else {
+                conjuncts.push(CardQuery::Category(cat));
+                if !category_implies_main_deck(cat) {
+                    conjuncts.push(CardQuery::Category(CardCategoryFilter::MainDeckMonster));
+                }
+            }
+        }
+        (None, DeckZoneScope::MainDeckOnly) => {
+            conjuncts.push(CardQuery::Category(CardCategoryFilter::MainDeckCard));
+        }
+        (Some(cat), DeckZoneScope::ExtraDeckOnly) => {
+            if cat == CardCategoryFilter::Monster {
+                conjuncts.push(CardQuery::Category(CardCategoryFilter::ExtraDeckMonster));
+            } else {
+                conjuncts.push(CardQuery::Category(cat));
+                if !category_capable_of_extra_deck(cat) {
+                    conjuncts.push(CardQuery::Category(CardCategoryFilter::ExtraDeckMonster));
+                }
+            }
+        }
+        (Some(cat), DeckZoneScope::FaceDownExtraDeckOnly) => {
+            if cat == CardCategoryFilter::Monster {
+                conjuncts.push(CardQuery::Category(CardCategoryFilter::ExtraDeckMonster));
+            } else {
+                conjuncts.push(CardQuery::Category(cat));
+                if !category_implies_extra_deck(cat) {
+                    conjuncts.push(CardQuery::Category(CardCategoryFilter::ExtraDeckMonster));
+                }
+            }
+        }
+        (None, DeckZoneScope::ExtraDeckOnly | DeckZoneScope::FaceDownExtraDeckOnly) => {
+            conjuncts.push(CardQuery::Category(CardCategoryFilter::ExtraDeckMonster));
+        }
+        (Some(cat), DeckZoneScope::FaceUpExtraDeckOnly) => {
+            if cat == CardCategoryFilter::Monster {
+                conjuncts.push(CardQuery::Category(CardCategoryFilter::PendulumMonster));
+            } else {
+                conjuncts.push(CardQuery::Category(cat));
+                if cat != CardCategoryFilter::PendulumMonster
+                    && !matches!(
+                        cat,
+                        CardCategoryFilter::Spell
+                            | CardCategoryFilter::Trap
+                            | CardCategoryFilter::SpellOrTrap
+                    )
+                {
+                    conjuncts.push(CardQuery::Category(CardCategoryFilter::PendulumMonster));
+                }
+            }
+        }
+        (None, DeckZoneScope::FaceUpExtraDeckOnly) => {
+            conjuncts.push(CardQuery::Category(CardCategoryFilter::PendulumMonster));
+        }
+        (Some(cat), DeckZoneScope::Any) => {
+            conjuncts.push(CardQuery::Category(cat));
+        }
+        (None, DeckZoneScope::Any) => {}
     }
     for &tid in target_ids {
         conjuncts.push(CardQuery::MentionsCard(tid));
@@ -5452,6 +13260,8 @@ fn push_mentions_query_result(
             attach_bullet_intro_except_clause(base_query, sentence_prefix, index)
         }
     };
+    let (final_query, zone_scope) =
+        fallback_extra_deck_only_to_pendulum(final_query, zone_scope, Some(index));
     let prefix = if mod_prefix.is_empty() {
         String::new()
     } else {
@@ -5539,17 +13349,18 @@ fn push_mentions_query_result(
         Some(CardCategoryFilter::CounterTrap) => {
             format!("{prefix}Counter Trap that mentions {mentioned_display}")
         }
+        _ if !prefix.is_empty() => format!("{prefix}Card that mentions {mentioned_display}"),
         _ => format!("Cards mentioning {mentioned_display}"),
     };
-    if !results.iter().any(|(l, _)| l == &label) {
-        results.push((label, final_query));
+    if !results.iter().any(|(_, eq, _)| eq == &final_query) {
+        results.push((label, final_query, zone_scope));
     }
 }
 
-fn is_anaphoric_card_mention_tail(tail: &[SpannedToken<'_>]) -> Option<AnaphoricKind> {
+fn is_anaphoric_card_mention_tail(tail: &[SpannedToken<'_>]) -> Option<(AnaphoricKind, usize)> {
     match tail {
         [first, ..] if first.tok == Token::Word && first.slice.eq_ignore_ascii_case("it") => {
-            Some(AnaphoricKind::Singular)
+            Some((AnaphoricKind::Singular, 1))
         }
         [first, second, ..]
             if first.tok == Token::That
@@ -5558,7 +13369,7 @@ fn is_anaphoric_card_mention_tail(tail: &[SpannedToken<'_>]) -> Option<Anaphoric
                     || (second.tok == Token::HeadCategory(HeadCategory::Monster)
                         && second.slice.eq_ignore_ascii_case("monster"))) =>
         {
-            Some(AnaphoricKind::Singular)
+            Some((AnaphoricKind::Singular, 2))
         }
         [first, second, third, fourth, ..]
             if (first.slice.eq_ignore_ascii_case("any")
@@ -5567,7 +13378,7 @@ fn is_anaphoric_card_mention_tail(tail: &[SpannedToken<'_>]) -> Option<Anaphoric
                 && third.slice.eq_ignore_ascii_case("those")
                 && fourth.tok == Token::HeadCategory(HeadCategory::Card) =>
         {
-            Some(AnaphoricKind::PluralOrDisjunctive)
+            Some((AnaphoricKind::PluralOrDisjunctive, 4))
         }
         [first, second, third, ..]
             if (first.slice.eq_ignore_ascii_case("any")
@@ -5575,17 +13386,21 @@ fn is_anaphoric_card_mention_tail(tail: &[SpannedToken<'_>]) -> Option<Anaphoric
                 && second.slice.eq_ignore_ascii_case("of")
                 && third.slice.eq_ignore_ascii_case("them") =>
         {
-            Some(AnaphoricKind::PluralOrDisjunctive)
+            Some((AnaphoricKind::PluralOrDisjunctive, 3))
         }
         _ => None,
     }
 }
 
+#[allow(clippy::type_complexity)]
 fn detect_head_modifiers_from_tokens(
     prefix_tokens: &[SpannedToken<'_>],
     allow_in_paren: bool,
+    index: &CardIndex,
 ) -> (
     Option<CardCategoryFilter>,
+    Option<usize>,
+    Option<DeckOriginMod>,
     Vec<CardQuery>,
     Vec<CardQuery>,
     String,
@@ -5612,8 +13427,9 @@ fn detect_head_modifiers_from_tokens(
     }
 
     let (Some(h_idx), Some(hc)) = (head_w_idx, head_cat) else {
-        return (None, Vec::new(), Vec::new(), String::new());
+        return (None, None, None, Vec::new(), Vec::new(), String::new());
     };
+    let head_abs_idx = window_start + h_idx;
 
     let mut mod_start = h_idx;
     while mod_start > 0 {
@@ -5621,7 +13437,9 @@ fn detect_head_modifiers_from_tokens(
         if !allow_in_paren && prev.in_paren {
             break;
         }
-        if matches!(
+        if mod_start >= 2 && is_non_quoted_at_allow_paren(window, mod_start - 2, allow_in_paren) {
+            mod_start -= 2;
+        } else if matches!(
             prev.tok,
             Token::SubType(_)
                 | Token::NonSubType(_)
@@ -5636,10 +13454,13 @@ fn detect_head_modifiers_from_tokens(
                 | Token::CountPlus(_)
                 | Token::UpToKw
                 | Token::Slash
-        ) || (matches!(
-            prev.tok,
-            Token::HeadCategory(HeadCategory::Tuner | HeadCategory::NonTuner)
-        ) && !prev.slice.to_ascii_lowercase().contains("monster"))
+                | Token::NonExtraDeck
+        ) || (classify_deck_origin_token(prev).is_some()
+            && !is_excluded_start_in_tokens(prefix_tokens, window_start + mod_start - 1))
+            || (matches!(
+                prev.tok,
+                Token::HeadCategory(HeadCategory::Tuner | HeadCategory::NonTuner)
+            ) && !contains_ignore_ascii_case(prev.slice, "monster"))
             || is_non_structural_adj(prev)
         {
             mod_start -= 1;
@@ -5651,6 +13472,8 @@ fn detect_head_modifiers_from_tokens(
     let mod_slice = &window[mod_start..h_idx];
     let mut sub_type = None;
     let mut non_sub_types: Vec<SubTypeToken> = Vec::new();
+    let mut non_quoted_archs: Vec<&str> = Vec::new();
+    let mut explicit_origin: Option<DeckOriginMod> = None;
     let mut has_tuner = false;
     let mut has_non_tuner = hc == HeadCategory::NonTuner;
     let mut level_constraints: Vec<(LevelKind, CmpOp, u8)> = Vec::new();
@@ -5665,6 +13488,17 @@ fn detect_head_modifiers_from_tokens(
 
     let mut m_idx = 0;
     while m_idx < mod_slice.len() {
+        if is_non_quoted_at_allow_paren(mod_slice, m_idx, allow_in_paren) {
+            let ex_arch = mod_slice[m_idx + 1].unquoted_inner().trim();
+            if !non_quoted_archs
+                .iter()
+                .any(|a| a.eq_ignore_ascii_case(ex_arch))
+            {
+                non_quoted_archs.push(ex_arch);
+            }
+            m_idx += 2;
+            continue;
+        }
         if matches!(
             mod_slice[m_idx].tok,
             Token::LinkRating(_) | Token::LevelRankLinkKw(_)
@@ -5676,6 +13510,13 @@ fn detect_head_modifiers_from_tokens(
                 m_idx += consumed.max(1);
                 continue;
             }
+        }
+        if let Some(origin) = classify_deck_origin_token(&mod_slice[m_idx]) {
+            if explicit_origin.is_none() {
+                explicit_origin = Some(origin);
+            }
+            m_idx += 1;
+            continue;
         }
         match mod_slice[m_idx].tok {
             Token::HeadCategory(HeadCategory::Tuner) => {
@@ -5744,6 +13585,16 @@ fn detect_head_modifiers_from_tokens(
         }
         mod_parts.push(format!("non-{}", st.display_name()));
     }
+    for &ex_arch in &non_quoted_archs {
+        let ex_q = CardQuery::Archetype {
+            name: ex_arch.to_string(),
+            setcode: index.lookup_archetype_setcode(ex_arch),
+        };
+        if !pre_exclusions.contains(&ex_q) {
+            pre_exclusions.push(ex_q);
+        }
+        mod_parts.push(format!("non-\"{ex_arch}\""));
+    }
     if non_attr_bits != 0 {
         pre_exclusions.push(CardQuery::Attribute(non_attr_bits));
         mod_parts.push(non_attr_names.join("/"));
@@ -5760,9 +13611,14 @@ fn detect_head_modifiers_from_tokens(
         pre_conjuncts.push(CardQuery::Race(race_bits));
         mod_parts.push(race_names.join("/"));
     }
+    if let Some(origin) = explicit_origin {
+        mod_parts.push(origin.label_prefix().to_string());
+    }
 
     (
         resolve_category_filter(sub_type, hc),
+        Some(head_abs_idx),
+        explicit_origin,
         pre_conjuncts,
         pre_exclusions,
         mod_parts.join(" "),
@@ -5797,22 +13653,27 @@ fn is_prohibition_except(tokens: &[SpannedToken<'_>], except_idx: usize) -> bool
 }
 
 fn resolve_except_name_query(ex_name: &str, index: &CardIndex) -> Option<CardQuery> {
+    resolve_except_name_query_opt(ex_name, Some(index))
+}
+
+fn resolve_except_name_query_opt(ex_name: &str, index: Option<&CardIndex>) -> Option<CardQuery> {
     if is_token_entity_name(&ex_name.to_ascii_lowercase()) {
         return None;
     }
-    if let Some(ex_id) = index.lookup_card_id_by_name(ex_name) {
-        Some(CardQuery::NamedCard(ex_id))
-    } else if let Some(sc) = index.lookup_archetype_setcode(ex_name) {
-        Some(CardQuery::Archetype {
-            name: ex_name.to_string(),
-            setcode: Some(sc),
-        })
-    } else {
-        Some(CardQuery::Archetype {
-            name: ex_name.to_string(),
-            setcode: None,
-        })
+    if let Some(idx) = index {
+        if let Some(ex_id) = idx.lookup_card_id_by_name(ex_name) {
+            return Some(CardQuery::NamedCard(ex_id));
+        } else if let Some(sc) = idx.lookup_archetype_setcode(ex_name) {
+            return Some(CardQuery::Archetype {
+                name: ex_name.to_string(),
+                setcode: Some(sc),
+            });
+        }
     }
+    Some(CardQuery::Archetype {
+        name: ex_name.to_string(),
+        setcode: None,
+    })
 }
 
 fn attach_bullet_intro_except_clause(
@@ -5820,12 +13681,7 @@ fn attach_bullet_intro_except_clause(
     sentence_prefix: &str,
     index: &CardIndex,
 ) -> CardQuery {
-    let bytes = sentence_prefix.as_bytes();
-    let needle = b"following";
-    if let Some(pos) = bytes
-        .windows(needle.len())
-        .position(|w| w.eq_ignore_ascii_case(needle))
-    {
+    if let Some((pos, _)) = find_bullet_marker_span(sentence_prefix) {
         attach_except_clause(base, &sentence_prefix[pos..], index)
     } else {
         base
@@ -6035,6 +13891,164 @@ pub fn starts_with_third_person_verb(tokens: &[SpannedToken<'_>]) -> bool {
         && slice
             .get(1)
             .is_some_and(|n| n.is_any_word(&["player", "owner", "controller"])))
+}
+
+pub(crate) fn is_span_in_subordinate_adjunct_tokens(
+    tokens: &[SpannedToken<'_>],
+    span: Span,
+) -> bool {
+    let Some(s_idx) = tokens.iter().position(|t| t.span.end > span.start) else {
+        return false;
+    };
+    if is_in_conditional_antecedent(tokens, s_idx) {
+        return true;
+    }
+    let e_idx = tokens
+        .iter()
+        .position(|t| t.span.start >= span.end)
+        .unwrap_or(tokens.len());
+    let followed_by_in_its_text = tokens
+        .get(e_idx)
+        .is_some_and(|nt| !nt.in_paren && nt.tok == Token::InItsText);
+
+    for k in (0..s_idx).rev() {
+        let t = &tokens[k];
+        if t.in_paren {
+            continue;
+        }
+        if matches!(
+            t.tok,
+            Token::Colon | Token::Semicolon | Token::Period | Token::Conjunction(_)
+        ) {
+            break;
+        }
+        if matches!(
+            t.tok,
+            Token::ActionVerb(v)
+                if v != ActionVerbToken::Discard || is_active_discard_verb_at(tokens, k)
+        ) && !is_nominal_action_verb_at(tokens, k)
+        {
+            break;
+        }
+        let is_scalar_or_aux = (t.tok == Token::UpToKw
+            && tokens.get(k + 1).is_some_and(|n| n.is_word("the"))
+            && tokens.get(k + 2).is_some_and(|n| n.is_word("number")))
+            || (t.is_word("equal") && tokens.get(k + 1).is_some_and(|n| n.is_word("to")))
+            || (t.is_word("for")
+                && tokens
+                    .get(k + 1)
+                    .is_some_and(|n| n.is_any_word(&["each", "every"])))
+            || (t.is_word("than") && k > 0 && !tokens[k - 1].is_word("other"))
+            || (t.is_word("as")
+                && tokens[k.saturating_sub(5)..k]
+                    .iter()
+                    .any(|pt| !pt.in_paren && pt.is_word("same")))
+            || t.tok == Token::Using
+            || (t.tok == Token::MentionsMarker
+                && !t.slice.eq_ignore_ascii_case("named")
+                && !followed_by_in_its_text)
+            || t.is_any_word(&[
+                "control",
+                "controls",
+                "controlled",
+                "requires",
+                "require",
+                "whose",
+            ])
+            || (t.is_any_word(&["zone", "zones"])
+                && k > 0
+                && tokens[..k]
+                    .iter()
+                    .rev()
+                    .take(3)
+                    .any(|pt| !pt.in_paren && pt.is_any_word(&["to", "into", "in"])));
+        if is_scalar_or_aux {
+            return true;
+        }
+    }
+
+    let mut p = e_idx;
+    if tokens
+        .get(p)
+        .is_some_and(|t| !t.in_paren && t.is_word("currently"))
+    {
+        p += 1;
+    }
+    if let (Some(w0), Some(w1)) = (tokens.get(p), tokens.get(p + 1)) {
+        if !w0.in_paren && !w1.in_paren {
+            if w0.is_any_word(&["points", "point", "pointed"]) && w1.is_word("to") {
+                return true;
+            }
+            if w0.tok == Token::MentionsMarker
+                && w0.is_any_word(&["mentioned", "listed"])
+                && w1.is_any_word(&["on", "in"])
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+pub(crate) fn is_requirement_span_bound_to_non_deck_or_adjunct_tokens(
+    tokens: &[SpannedToken<'_>],
+    span: Span,
+) -> bool {
+    is_requirement_span_bound_to_non_deck_or_adjunct_tokens_with_role(tokens, span, false)
+}
+
+pub(crate) fn is_requirement_span_bound_to_non_deck_or_adjunct_tokens_with_role(
+    tokens: &[SpannedToken<'_>],
+    span: Span,
+    is_pre_semicolon_clause: bool,
+) -> bool {
+    if is_span_in_subordinate_adjunct_tokens(tokens, span) {
+        return true;
+    }
+    let nps = scan_clause_nps_with_context(tokens, is_pre_semicolon_clause);
+    if let Some(np) = nps
+        .iter()
+        .find(|np| np.span == span || (span.start >= np.span.start && span.end <= np.span.end))
+    {
+        return np.has_explicit_zone && np.zone_scope == DeckZoneScope::Any;
+    }
+    let Some(s_idx) = tokens.iter().position(|t| t.span.end > span.start) else {
+        return false;
+    };
+    let e_idx = tokens
+        .iter()
+        .position(|t| t.span.start >= span.end)
+        .unwrap_or(tokens.len());
+    let bits = scan_post_np_zones(tokens, s_idx, e_idx);
+    let c2h = is_np_pre_semicolon_cost_to_hand(
+        tokens,
+        s_idx,
+        e_idx,
+        bits.dest_bits,
+        is_pre_semicolon_clause,
+    );
+    bits.source_bits != 0 && bits.to_scope(c2h) == DeckZoneScope::Any
+}
+
+/// Returns `true` when the requirement NP at `span` inside `raw_text` is syntactically bound
+/// to an explicit non-deck zone (`control`, `GY`, `field`, `banished`) or a conditional/scalar/mentions adjunct
+/// (`if`, `when`, `while`, `unless`, `up to the number of`, `equal to`, `for each`/`every`, `mentions`/`lists`).
+pub fn is_requirement_span_bound_to_non_deck_or_adjunct(raw_text: &str, span: Span) -> bool {
+    let tokens = tokenize_psct(raw_text);
+    is_requirement_span_bound_to_non_deck_or_adjunct_tokens(&tokens, span)
+}
+
+pub fn is_requirement_span_bound_to_non_deck_or_adjunct_with_role(
+    raw_text: &str,
+    span: Span,
+    is_pre_semicolon_clause: bool,
+) -> bool {
+    let tokens = tokenize_psct(raw_text);
+    is_requirement_span_bound_to_non_deck_or_adjunct_tokens_with_role(
+        &tokens,
+        span,
+        is_pre_semicolon_clause,
+    )
 }
 
 /// Resolves the grammatical subject (`ClauseActor`) and whether the clause uses causative

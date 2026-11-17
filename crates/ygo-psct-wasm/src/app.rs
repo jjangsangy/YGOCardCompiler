@@ -494,8 +494,8 @@ const LINK_MARKER_BUTTONS: &[(LinkMarkers, &str, &str)] = &[
 ];
 
 #[derive(Clone, Copy)]
-struct AppContext {
-    card_index: Signal<Rc<CardIndex>>,
+pub(crate) struct AppContext {
+    pub(crate) card_index: Signal<Rc<CardIndex>>,
     last_corpus_card_id: Signal<u32>,
     last_corpus_tab: Signal<WorkspaceTab>,
     editor_card: Signal<CardData>,
@@ -2159,6 +2159,8 @@ fn WorkspaceRouteContent(
                             is_playing: ctx.is_playing,
                             is_visible: show_board_pane,
                             card_index: Some(ctx.card_index),
+                            card_id: current_card.id,
+                            card_name: current_card.name.clone(),
                             div {}
                         }
                     }

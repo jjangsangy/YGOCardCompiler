@@ -5,9 +5,8 @@ use crate::lexer::{
     SubTypeToken, Token,
 };
 use crate::query::{
-    contains_ignore_ascii_case, is_np_followed_by_mentions_clause,
-    is_np_prohibited_or_effect_reference, parse_headless_monster_bullet_np, scan_clause_nps,
-    NPItem,
+    classify_deck_origin_token, contains_ignore_ascii_case, is_np_followed_by_mentions_clause,
+    is_np_prohibited_or_effect_reference, parse_headless_monster_bullet_np, NPItem,
 };
 use crate::types::{AnnotatedSpan, Block, CardDocument, EntitySpan, ParsedSentence, Span};
 use aho_corasick::{AhoCorasick, MatchKind};
@@ -442,10 +441,11 @@ fn annotate_block_with_tokens<'a>(
             trailing_sentences,
             ..
         } => {
-            let bullet_intro_prefix = sentences
-                .last()
-                .map(|s| s.span.slice(raw_text))
-                .unwrap_or("");
+            let bullet_intro_prefix = crate::query::select_bullet_intro_sentence(
+                raw_text,
+                sentences,
+                bullets.first().map(|b| b.span.start),
+            );
             for sent in sentences {
                 annotate_sentence_with_tokens(
                     raw_text,
@@ -554,11 +554,12 @@ fn annotate_sentence_with_tokens<'a>(
                 } else {
                     std::borrow::Cow::Owned(format!("{bullet_intro_prefix} {local_prefix}"))
                 };
-                let extracted = crate::query::extract_queries_from_clause_with_tokens(
+                let extracted = crate::query::extract_queries_from_clause_with_tokens_and_role(
                     cost.span.slice(raw_text),
                     clause_tokens,
                     quoted_regions,
                     &sentence_prefix,
+                    true,
                     idx,
                 );
                 cost.queries = extracted.into_iter().map(|(_, q)| q).collect();
@@ -716,15 +717,35 @@ pub fn annotate_clause_span_with_tokens(
 
     // 4. Emit `EntitySpan::Requirement` for unquoted `CardRequirementNP` spans when `index` resolves matching cards
     if let Some(idx) = index {
-        let mut clause_nps = scan_clause_nps(tokens);
-        if clause_nps.is_empty()
-            && contains_ignore_ascii_case(
-                &raw_text[..clause_span.start.min(raw_text.len())],
-                "following monsters",
-            )
-        {
-            if let Some(bullet_np) = parse_headless_monster_bullet_np(tokens) {
+        let (_, _, is_pre_semicolon) =
+            crate::query::enclosing_quote_aware_clause_bounds(raw_text, clause_span);
+        let sent_prefix =
+            crate::query::enclosing_quote_aware_sentence_prefix(raw_text, clause_span.start);
+        let mut clause_nps = crate::query::scan_clause_nps_with_sentence_context(
+            tokens,
+            sent_prefix,
+            is_pre_semicolon,
+        );
+        let (bullet_scope, bullet_is_headless_monster) =
+            if crate::query::is_offset_in_bullet_line(raw_text, clause_span.start) {
+                crate::query::find_bullet_intro_context_in_raw_text_with_tokens(
+                    raw_text,
+                    clause_span.start,
+                    tokens,
+                )
+            } else {
+                (crate::query::DeckZoneScope::Any, false)
+            };
+        if clause_nps.is_empty() && bullet_is_headless_monster {
+            if let Some(mut bullet_np) = parse_headless_monster_bullet_np(tokens) {
+                bullet_np.zone_scope = bullet_scope;
                 clause_nps.push(bullet_np);
+            }
+        } else if bullet_scope != crate::query::DeckZoneScope::Any {
+            for np in &mut clause_nps {
+                if np.zone_scope == crate::query::DeckZoneScope::Any && !np.has_explicit_zone {
+                    np.zone_scope = bullet_scope;
+                }
             }
         }
         for np in clause_nps {
@@ -742,14 +763,28 @@ pub fn annotate_clause_span_with_tokens(
             }
             let r_start = np.span.start;
             let r_end = np.span.end;
+            let is_own_non_quoted = |s: usize, e: usize| {
+                np.items.iter().any(|item| {
+                    matches!(item, NPItem::NonQuoted(_, q_span) if q_span.start == s && q_span.end == e)
+                })
+            };
             let overlaps = tagged_regions
                 .iter()
-                .any(|&(s, e, _)| r_start < e && r_end > s);
+                .any(|&(s, e, _)| r_start < e && r_end > s && !is_own_non_quoted(s, e));
             if overlaps {
                 continue;
             }
+            let has_non_quoted = np
+                .items
+                .iter()
+                .any(|item| matches!(item, NPItem::NonQuoted(..)));
             if let Some((label, query)) = np.build_unquoted_query(idx) {
-                if idx.has_any_match(&query) {
+                if (!has_non_quoted || crate::query::query_has_specific_anchor(&query))
+                    && idx.has_any_match(&query)
+                {
+                    tagged_regions.retain(|&(s, e, _)| {
+                        !(r_start < e && r_end > s && is_own_non_quoted(s, e))
+                    });
                     tagged_regions.push((r_start, r_end, EntitySpan::Requirement { label, query }));
                 }
             }
@@ -1050,6 +1085,16 @@ pub(crate) fn detect_archetype_context_with_tokens(
         ) {
             return Some(cat);
         }
+        if !is_known_card
+            && !is_token_entity_name(&inner.to_ascii_lowercase())
+            && !is_counter_entity_name(&inner.to_ascii_lowercase())
+            && !after_tokens
+                .first()
+                .is_some_and(|nt| matches!(nt.tok, Token::HeadCategory(_) | Token::InItsText))
+            && crate::query::is_tokens_prefix_active_summon_direct_object(before_tokens)
+        {
+            return Some("monster".to_string());
+        }
     }
 
     // Text-mention category phrases like `mentions "Union monster" in its text` (only when NOT a known card)
@@ -1179,31 +1224,46 @@ fn parse_conjoined_quoted_step<'a>(
 fn parse_post_quote_modifier<'a>(
     input: &mut &[SpannedToken<'a>],
     allow_leading_connector: bool,
-) -> ModalResult<Option<SubTypeToken>> {
+) -> ModalResult<(Option<SubTypeToken>, bool)> {
+    let mut had_conn = false;
     // Allow leading connector (`,`, `or`, `and`, `and/or`) ONLY if followed by a modifier or head noun
     if allow_leading_connector {
-        let _ = opt((
+        let conn_opt = opt((
             opt(any.verify(|t: &SpannedToken<'a>| t.tok == Token::Comma)),
             opt(any.verify(|t: &SpannedToken<'a>| {
                 matches!(t.tok, Token::Or | Token::And | Token::AndOr | Token::Slash)
             })),
         ))
         .parse_next(input)?;
+        if let Some((c, o)) = conn_opt {
+            had_conn = c.is_some() || o.is_some();
+        }
     }
 
-    alt((
+    if crate::query::is_non_quoted_at(input, 0) {
+        *input = &input[2..];
+        return Ok((None, had_conn));
+    }
+
+    let st = alt((
         crate::query::parse_level_mod.map(|_| None),
-        any.verify_map(|t: SpannedToken<'a>| match t.tok {
-            Token::Attribute(_)
-            | Token::NonAttribute(_)
-            | Token::Race(_)
-            | Token::NonRace(_)
-            | Token::NonSubType(_) => Some(None),
-            Token::SubType(st) => Some(Some(st)),
-            _ => None,
+        any.verify_map(|t: SpannedToken<'a>| {
+            if classify_deck_origin_token(&t).is_some() {
+                return Some(None);
+            }
+            match t.tok {
+                Token::Attribute(_)
+                | Token::NonAttribute(_)
+                | Token::Race(_)
+                | Token::NonRace(_)
+                | Token::NonSubType(_) => Some(None),
+                Token::SubType(st) => Some(Some(st)),
+                _ => None,
+            }
         }),
     ))
-    .parse_next(input)
+    .parse_next(input)?;
+    Ok((st, had_conn))
 }
 
 fn parse_archetype_tail<'a>(
@@ -1217,6 +1277,7 @@ fn parse_archetype_tail<'a>(
 
     let mut subtypes: Vec<SubTypeToken> = Vec::new();
     let mut seen_modifier = false;
+    let mut separated_by_connector = false;
     loop {
         let checkpoint = *input;
         // Stop immediately if we've reached the head category noun (unless it's a `Tuner`/`non-Tuner` pre-modifier before a SubType/HeadCategory)
@@ -1244,11 +1305,15 @@ fn parse_archetype_tail<'a>(
         }
         let allow_leading_connector = !is_known_card || seen_modifier;
         match parse_post_quote_modifier(input, allow_leading_connector) {
-            Ok(Some(st)) => {
-                subtypes.push(st);
-                seen_modifier = true;
-            }
-            Ok(None) => {
+            Ok((st_opt, had_conn)) => {
+                if !seen_modifier && had_conn {
+                    separated_by_connector = true;
+                }
+                if !separated_by_connector {
+                    if let Some(st) = st_opt {
+                        subtypes.push(st);
+                    }
+                }
                 seen_modifier = true;
             }
             Err(_) => {

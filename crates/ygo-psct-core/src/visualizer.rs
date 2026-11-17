@@ -8,7 +8,7 @@ use crate::parser::resolve_negate_scope;
 use crate::query::CardQuery;
 use crate::types::{
     AffectedItemClass, Block, CardDocument, ClausePolarity, ConjunctionKind, NegateScope,
-    ParsedSentence, SummonMechanic, TargetController,
+    ParsedSentence, Span, SummonMechanic, TargetController,
 };
 use serde::{Deserialize, Serialize};
 
@@ -397,6 +397,86 @@ pub struct VisualStep {
     pub sub_detail: SubActionDetail,
 }
 
+/// Returns true if `step` is a pre-semicolon `StepTiming::Cost` returning a non-self card to the hand.
+#[inline]
+pub fn is_visual_step_cost_to_hand(step: &VisualStep) -> bool {
+    step.timing == StepTiming::Cost && step.to_zone == Some(DuelZone::Hand) && !step.targets_self
+}
+
+/// Derives the `DeckZoneScope` implied by a `VisualStep`'s source/destination zones and cost role.
+pub fn deck_zone_scope_for_visual_step(step: &VisualStep) -> crate::query::DeckZoneScope {
+    use crate::query::DeckZoneScope;
+
+    if step.targets_self || step.move_reason == Some(MoveReason::Draw) {
+        return DeckZoneScope::Any;
+    }
+    if step.summon_mechanic.is_extra_deck_summon()
+        && (step.from_zones.is_empty() || step.from_zones.iter().all(|z| *z == DuelZone::ExtraDeck))
+    {
+        return DeckZoneScope::FaceDownExtraDeckOnly;
+    }
+    if step.summon_mechanic == SummonMechanic::Ritual {
+        return DeckZoneScope::MainDeckOnly;
+    }
+    if step.summon_mechanic == SummonMechanic::Pendulum {
+        return if !step.from_zones.is_empty()
+            && step.from_zones.iter().all(|z| *z == DuelZone::ExtraDeck)
+        {
+            DeckZoneScope::FaceUpExtraDeckOnly
+        } else if !step.from_zones.is_empty()
+            && step
+                .from_zones
+                .iter()
+                .all(|z| matches!(z, DuelZone::Deck | DuelZone::Hand))
+        {
+            DeckZoneScope::MainDeckOnly
+        } else {
+            DeckZoneScope::Any
+        };
+    }
+    if !step.from_zones.is_empty()
+        && step
+            .from_zones
+            .iter()
+            .all(|z| matches!(z, DuelZone::Deck | DuelZone::Hand))
+    {
+        DeckZoneScope::MainDeckOnly
+    } else if !step.from_zones.is_empty()
+        && step.from_zones.iter().all(|z| *z == DuelZone::ExtraDeck)
+    {
+        if step.to_zone == Some(DuelZone::Hand)
+            || step.sub_detail == SubActionDetail::AddToExtraDeckFaceUp
+        {
+            DeckZoneScope::FaceUpExtraDeckOnly
+        } else if step.is_face_down {
+            DeckZoneScope::FaceDownExtraDeckOnly
+        } else {
+            DeckZoneScope::ExtraDeckOnly
+        }
+    } else if is_visual_step_cost_to_hand(step) {
+        DeckZoneScope::MainDeckOnly
+    } else if step.sub_detail == SubActionDetail::AddToExtraDeckFaceUp {
+        DeckZoneScope::FaceUpExtraDeckOnly
+    } else {
+        DeckZoneScope::Any
+    }
+}
+
+/// Applies `step`'s `DeckZoneScope` (including pre-semicolon cost-to-hand on `FaceUpExtraDeckOnly`) to `query`.
+#[inline]
+pub fn apply_visual_step_scope_to_query(
+    query: CardQuery,
+    step: &VisualStep,
+    index: Option<&CardIndex>,
+) -> CardQuery {
+    crate::query::apply_zone_scope_and_dest_to_query(
+        query,
+        deck_zone_scope_for_visual_step(step),
+        is_visual_step_cost_to_hand(step),
+        index,
+    )
+}
+
 /// Populates `visual_steps` across all blocks and sentences in `doc`.
 pub fn populate_visual_steps(doc: &mut CardDocument, index: Option<&CardIndex>) {
     let raw_text = &doc.raw_text;
@@ -415,7 +495,7 @@ pub(crate) fn populate_visual_steps_with_tokens(
     pendulum_blocks: &mut [Block],
     monster_blocks: &mut [Block],
     all_tokens: &[SpannedToken<'_>],
-    _index: Option<&CardIndex>,
+    index: Option<&CardIndex>,
 ) {
     for block in pendulum_blocks.iter_mut().chain(monster_blocks.iter_mut()) {
         match block {
@@ -458,18 +538,22 @@ pub(crate) fn populate_visual_steps_with_tokens(
                     .iter()
                     .any(|s| s.condition.as_ref().is_some_and(|c| c.is_umbrella_negation));
 
+                let mut sent_spans = Vec::with_capacity(sentences.len());
                 for sent in sentences.iter_mut() {
-                    populate_sentence_visual_steps(raw_text, all_tokens, sent);
+                    sent_spans.push(populate_sentence_visual_steps(raw_text, all_tokens, sent));
                 }
+                let mut bullet_spans = Vec::new();
                 if !is_umbrella_negator {
                     for bullet in bullets.iter_mut() {
                         for sent in bullet.all_sentences_mut() {
-                            populate_sentence_visual_steps(raw_text, all_tokens, sent);
+                            bullet_spans
+                                .push(populate_sentence_visual_steps(raw_text, all_tokens, sent));
                         }
                     }
                 }
+                let mut trailing_spans = Vec::with_capacity(trailing_sentences.len());
                 for sent in trailing_sentences.iter_mut() {
-                    populate_sentence_visual_steps(raw_text, all_tokens, sent);
+                    trailing_spans.push(populate_sentence_visual_steps(raw_text, all_tokens, sent));
                 }
 
                 let effect_summons_monster =
@@ -527,6 +611,42 @@ pub(crate) fn populate_visual_steps_with_tokens(
                         effect_summons_monster,
                         &mut inherited_ctx,
                     );
+                }
+
+                if let Some(idx) = index {
+                    let bullet_intro_prefix = crate::query::select_bullet_intro_sentence(
+                        raw_text,
+                        sentences,
+                        bullets.first().map(|b| b.span.start),
+                    )
+                    .to_string();
+                    for (sent, spans) in sentences.iter_mut().zip(sent_spans.iter()) {
+                        assign_sentence_visual_step_queries(
+                            raw_text, all_tokens, sent, spans, "", idx,
+                        );
+                    }
+                    if !is_umbrella_negator {
+                        let mut b_iter = bullet_spans.iter();
+                        for bullet in bullets.iter_mut() {
+                            for sent in bullet.all_sentences_mut() {
+                                if let Some(spans) = b_iter.next() {
+                                    assign_sentence_visual_step_queries(
+                                        raw_text,
+                                        all_tokens,
+                                        sent,
+                                        spans,
+                                        &bullet_intro_prefix,
+                                        idx,
+                                    );
+                                }
+                            }
+                        }
+                    }
+                    for (sent, spans) in trailing_sentences.iter_mut().zip(trailing_spans.iter()) {
+                        assign_sentence_visual_step_queries(
+                            raw_text, all_tokens, sent, spans, "", idx,
+                        );
+                    }
                 }
 
                 let applies_def_in_damage_calc =
@@ -618,11 +738,14 @@ fn apply_treated_as_mechanic_to_sentences(
     {
         for sub in sent.resolution.sub_clauses.iter_mut().rev() {
             for st in sub.visual_steps.iter_mut().rev() {
-                if st.move_reason == Some(MoveReason::SpecialSummon)
-                    && st.summon_mechanic == SummonMechanic::Standard
-                {
-                    st.summon_mechanic = mech;
-                    return true;
+                if st.move_reason == Some(MoveReason::SpecialSummon) {
+                    if st.summon_mechanic == mech {
+                        return true;
+                    }
+                    if st.summon_mechanic == SummonMechanic::Standard {
+                        st.summon_mechanic = mech;
+                        return true;
+                    }
                 }
             }
         }
@@ -653,12 +776,17 @@ fn propagate_reminder_summon_mechanic(blocks: &mut [Block], all_tokens: &[Spanne
                 }
                 Block::InherentSummon { visual_steps, .. }
                 | Block::SummonCondition { visual_steps, .. } => {
-                    if let Some(st) = visual_steps.iter_mut().rev().find(|st| {
-                        st.move_reason == Some(MoveReason::SpecialSummon)
-                            && st.summon_mechanic == SummonMechanic::Standard
-                    }) {
-                        st.summon_mechanic = mech;
-                        break;
+                    if let Some(st) = visual_steps
+                        .iter_mut()
+                        .rev()
+                        .find(|st| st.move_reason == Some(MoveReason::SpecialSummon))
+                    {
+                        if st.summon_mechanic == SummonMechanic::Standard {
+                            st.summon_mechanic = mech;
+                        }
+                        if st.summon_mechanic == mech {
+                            break;
+                        }
                     }
                 }
                 _ => {}
@@ -1573,6 +1701,8 @@ fn enrich_sentence_steps_with_context(
                         || step.from_zones == vec![DuelZone::Hand, DuelZone::Field]
                         || step.from_zones == vec![DuelZone::Hand, DuelZone::Deck, DuelZone::GY]
                         || step.from_zones == vec![DuelZone::Hand]
+                        || (step.summon_mechanic == SummonMechanic::Pendulum
+                            && step.from_zones == vec![DuelZone::Hand, DuelZone::ExtraDeck])
                         || (step.from_zones == vec![DuelZone::Field]
                             && !sub_view.has_any_word(&["field", "controls"]))
                         || (step.from_zones == vec![DuelZone::Field, DuelZone::GY]
@@ -1904,20 +2034,24 @@ fn enrich_sentence_steps_with_context(
                                 &["special", "summon", "that", "destroyed", "monster"],
                                 &["special", "summon", "your", "monster"],
                             ]);
+                            let has_default_ss_zones = step.from_zones == vec![DuelZone::Hand]
+                                || (step.summon_mechanic == SummonMechanic::Pendulum
+                                    && step.from_zones
+                                        == vec![DuelZone::Hand, DuelZone::ExtraDeck]);
                             if is_anaphoric_ss
                                 && !cost_target_zones.is_empty()
-                                && step.from_zones == vec![DuelZone::Hand]
+                                && has_default_ss_zones
                             {
                                 step.from_zones = cost_target_zones.clone();
                             } else if is_anaphoric_ss
                                 && !anaphoric_source_zones.is_empty()
-                                && step.from_zones == vec![DuelZone::Hand]
+                                && has_default_ss_zones
                             {
                                 step.from_zones = anaphoric_source_zones.clone();
                             } else if is_anaphoric_ss
                                 && is_gy_self
                                 && !sent_targets
-                                && step.from_zones == vec![DuelZone::Hand]
+                                && has_default_ss_zones
                             {
                                 step.targets_self = true;
                                 step.from_zones = vec![DuelZone::GY];
@@ -2298,11 +2432,18 @@ fn enrich_sentence_steps_with_context(
     }
 }
 
+#[derive(Default)]
+struct SentenceStepSpans {
+    cost_spans: Vec<Option<Span>>,
+    sub_spans: Vec<Vec<Option<Span>>>,
+}
+
 fn populate_sentence_visual_steps(
     raw_text: &str,
     all_tokens: &[SpannedToken<'_>],
     sent: &mut ParsedSentence,
-) {
+) -> SentenceStepSpans {
+    let mut out_spans = SentenceStepSpans::default();
     if let Some(cond) = &mut sent.condition {
         let cond_tokens = slice_tokens_in_span(all_tokens, cond.span);
         cond.visual_steps = extract_steps_from_clause_with_tokens(
@@ -2317,9 +2458,11 @@ fn populate_sentence_visual_steps(
     if let Some(cost) = &mut sent.cost_or_target {
         let raw_tokens = slice_tokens_in_span(all_tokens, cost.span);
         let tokens = skip_leading_condition_clause(raw_tokens);
+        let fallback_cost_q = cost.queries.first().cloned();
         let has_cost_verb_before = |limit_idx: usize| -> bool {
             tokens[..limit_idx].iter().enumerate().any(|(idx, t)| {
                 !t.in_paren
+                    && !t.slice.eq_ignore_ascii_case("discarded")
                     && !(idx > 0
                         && tokens[idx - 1].is_any_word(&[
                             "by", "after", "before", "when", "if", "while", "without",
@@ -2373,39 +2516,46 @@ fn populate_sentence_visual_steps(
                 }
                 let cost_tokens = &tokens[..split_before_idx];
                 let target_tokens = &tokens[t_pos..];
-                let mut steps = extract_steps_from_clause_with_tokens(
+                let (mut steps, mut c_spans) = extract_steps_and_spans_from_clause_with_tokens(
                     raw_text,
                     cost_tokens,
                     StepTiming::Cost,
                     None,
-                    None,
+                    fallback_cost_q.clone(),
                 );
-                steps.extend(extract_steps_from_clause_with_tokens(
+                let (t_steps, t_spans) = extract_steps_and_spans_from_clause_with_tokens(
                     raw_text,
                     target_tokens,
                     StepTiming::Target,
                     conj,
-                    None,
-                ));
+                    fallback_cost_q,
+                );
+                steps.extend(t_steps);
+                c_spans.extend(t_spans);
                 cost.visual_steps = steps;
+                out_spans.cost_spans = c_spans;
             }
             Some(_) => {
-                cost.visual_steps = extract_steps_from_clause_with_tokens(
+                let (steps, spans) = extract_steps_and_spans_from_clause_with_tokens(
                     raw_text,
                     tokens,
                     StepTiming::Target,
                     None,
-                    None,
+                    fallback_cost_q,
                 );
+                cost.visual_steps = steps;
+                out_spans.cost_spans = spans;
             }
             None => {
-                cost.visual_steps = extract_steps_from_clause_with_tokens(
+                let (steps, spans) = extract_steps_and_spans_from_clause_with_tokens(
                     raw_text,
                     tokens,
                     StepTiming::Cost,
                     None,
-                    None,
+                    fallback_cost_q,
                 );
+                cost.visual_steps = steps;
+                out_spans.cost_spans = spans;
             }
         }
     }
@@ -2420,22 +2570,277 @@ fn populate_sentence_visual_steps(
                     &["to", "activate", "and", "resolve"],
                 ]))
         {
-            return;
+            return out_spans;
         }
     }
 
+    out_spans.sub_spans = Vec::with_capacity(sent.resolution.sub_clauses.len());
     for sub in &mut sent.resolution.sub_clauses {
         let body_span = sub.body_span();
         let sub_tokens = slice_tokens_in_span(all_tokens, body_span);
         let conj_kind = sub.leading_conjunction.as_ref().map(|c| c.kind);
         let query = sub.queries.first().cloned();
-        sub.visual_steps = extract_steps_from_clause_with_tokens(
+        let (steps, spans) = extract_steps_and_spans_from_clause_with_tokens(
             raw_text,
             sub_tokens,
             StepTiming::Resolution,
             conj_kind,
             query,
         );
+        sub.visual_steps = steps;
+        out_spans.sub_spans.push(spans);
+    }
+    out_spans
+}
+
+fn assign_sentence_visual_step_queries(
+    raw_text: &str,
+    all_tokens: &[SpannedToken<'_>],
+    sent: &mut ParsedSentence,
+    spans: &SentenceStepSpans,
+    bullet_intro_prefix: &str,
+    index: &CardIndex,
+) {
+    if let Some(cost) = &mut sent.cost_or_target {
+        assign_clause_visual_step_queries(
+            raw_text,
+            all_tokens,
+            sent.span.start,
+            cost.span,
+            bullet_intro_prefix,
+            true,
+            &cost.queries,
+            &mut cost.visual_steps,
+            &spans.cost_spans,
+            index,
+        );
+    }
+    for (sub, sub_spans) in sent
+        .resolution
+        .sub_clauses
+        .iter_mut()
+        .zip(spans.sub_spans.iter())
+    {
+        let sub_body = sub.body_span();
+        assign_clause_visual_step_queries(
+            raw_text,
+            all_tokens,
+            sent.span.start,
+            sub_body,
+            bullet_intro_prefix,
+            false,
+            &sub.queries,
+            &mut sub.visual_steps,
+            sub_spans,
+            index,
+        );
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn assign_clause_visual_step_queries(
+    raw_text: &str,
+    all_tokens: &[SpannedToken<'_>],
+    sent_start: usize,
+    clause_span: Span,
+    bullet_intro_prefix: &str,
+    is_cost_clause: bool,
+    clause_queries: &[CardQuery],
+    visual_steps: &mut [VisualStep],
+    step_spans: &[Option<Span>],
+    index: &CardIndex,
+) {
+    use crate::query::DeckZoneScope;
+
+    if visual_steps.is_empty() {
+        return;
+    }
+    if clause_queries.is_empty() {
+        for st in visual_steps.iter_mut() {
+            st.query = None;
+        }
+        return;
+    }
+
+    let mut rel_tokens = Vec::new();
+    let mut rel_quotes = Vec::new();
+    for (st, step_span_opt) in visual_steps
+        .iter_mut()
+        .zip(step_spans.iter().copied().chain(std::iter::repeat(None)))
+    {
+        if st.targets_self
+            || st.is_self_summon_drawback
+            || st.move_reason == Some(MoveReason::Draw)
+            || st.summon_mechanic == SummonMechanic::Token
+            || matches!(
+                st.action,
+                ActionKind::DamageLP
+                    | ActionKind::RecoverLP
+                    | ActionKind::ChangeStat
+                    | ActionKind::ChangePosition
+                    | ActionKind::ChangeControl
+                    | ActionKind::ChangeLevelRankScale
+                    | ActionKind::CounterAction
+                    | ActionKind::BattleModifier
+                    | ActionKind::RollOrCoin
+                    | ActionKind::CopyOrChangeProperty
+                    | ActionKind::DeclareOrRule
+            )
+        {
+            st.query = None;
+            continue;
+        }
+
+        let step_scope = deck_zone_scope_for_visual_step(st);
+        let step_cost_to_hand = is_visual_step_cost_to_hand(st);
+        let accept_and_scope = |q: CardQuery| -> Option<CardQuery> {
+            if crate::query::query_deck_origin_contradicts_scope(&q, step_scope, step_cost_to_hand)
+            {
+                return None;
+            }
+            let scoped = crate::query::apply_zone_scope_and_dest_to_query(
+                q,
+                step_scope,
+                step_cost_to_hand,
+                Some(index),
+            );
+            if crate::query::query_deck_origin_contradicts_scope(
+                &scoped,
+                step_scope,
+                step_cost_to_hand,
+            ) {
+                return None;
+            }
+            Some(scoped)
+        };
+
+        let Some(sp) = step_span_opt.filter(|s| !s.is_empty() && s.end <= raw_text.len()) else {
+            // Inner copy-effect steps (`effect becomes "..."`) keep their own query only if valid for `step_scope`
+            st.query = st.query.take().and_then(accept_and_scope);
+            continue;
+        };
+
+        crate::lexer::populate_relative_clause_tokens_and_quotes(
+            raw_text,
+            all_tokens,
+            sp,
+            &mut rel_tokens,
+            &mut rel_quotes,
+        );
+        let p_end = sp.start.clamp(sent_start, raw_text.len());
+        let local_prefix = &raw_text[sent_start..p_end];
+        let combined_prefix: std::borrow::Cow<'_, str> = if bullet_intro_prefix.is_empty() {
+            std::borrow::Cow::Borrowed(local_prefix)
+        } else {
+            std::borrow::Cow::Owned(format!("{bullet_intro_prefix} {local_prefix}"))
+        };
+        let is_pre_semi_step = is_cost_clause && st.timing == StepTiming::Cost;
+        let raw_extracted = crate::query::extract_queries_from_clause_with_spans_and_scope(
+            sp.slice(raw_text),
+            &rel_tokens,
+            &rel_quotes,
+            &combined_prefix,
+            is_pre_semi_step,
+            index,
+        );
+
+        let is_rejected_span = |toks: &[SpannedToken<'_>], q_sp: Span| -> bool {
+            crate::query::is_span_in_subordinate_adjunct_tokens(toks, q_sp)
+                || (step_scope != DeckZoneScope::Any
+                    && crate::query::is_requirement_span_bound_to_non_deck_or_adjunct_tokens_with_role(
+                        toks,
+                        q_sp,
+                        is_pre_semi_step || step_cost_to_hand,
+                    ))
+        };
+
+        let has_explicitly_scoped_cand = step_scope != DeckZoneScope::Any
+            && raw_extracted.len() > 1
+            && raw_extracted.iter().any(|(_, _, _, np_sc, q_sp)| {
+                *np_sc != DeckZoneScope::Any && !is_rejected_span(&rel_tokens, *q_sp)
+            });
+
+        let mut matched: Vec<CardQuery> = Vec::new();
+        for (_, q, _, np_sc, q_sp) in raw_extracted {
+            if is_rejected_span(&rel_tokens, q_sp)
+                || (has_explicitly_scoped_cand && np_sc == DeckZoneScope::Any)
+            {
+                continue;
+            }
+            if let Some(mut sq) = accept_and_scope(q.clone()) {
+                if !matches!(sq, CardQuery::Except(..)) {
+                    for cq in clause_queries {
+                        if let CardQuery::Except(base, ex) = cq {
+                            let base_matches = **base == q
+                                || **base == sq
+                                || accept_and_scope((**base).clone()).as_ref() == Some(&sq);
+                            if base_matches {
+                                if let Some(upgraded) = accept_and_scope(CardQuery::Except(
+                                    Box::new(sq.clone()),
+                                    ex.clone(),
+                                )) {
+                                    sq = upgraded;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+                if !matched.contains(&sq) {
+                    matched.push(sq);
+                }
+            }
+        }
+
+        if matched.is_empty() {
+            let has_own_head = rel_tokens
+                .iter()
+                .any(|t| !t.in_paren && matches!(t.tok, Token::HeadCategory(_)));
+            if !has_own_head && sp.start > clause_span.start && sp.start <= raw_text.len() {
+                let pre_step_span = Span::new(clause_span.start, sp.start);
+                let mut pre_toks = Vec::new();
+                let mut pre_quotes = Vec::new();
+                crate::lexer::populate_relative_clause_tokens_and_quotes(
+                    raw_text,
+                    all_tokens,
+                    pre_step_span,
+                    &mut pre_toks,
+                    &mut pre_quotes,
+                );
+                let pre_end = clause_span.start.clamp(sent_start, raw_text.len());
+                let pre_local = &raw_text[sent_start..pre_end];
+                let pre_combined: std::borrow::Cow<'_, str> = if bullet_intro_prefix.is_empty() {
+                    std::borrow::Cow::Borrowed(pre_local)
+                } else {
+                    std::borrow::Cow::Owned(format!("{bullet_intro_prefix} {pre_local}"))
+                };
+                for (_, pq, _, _, p_sp) in
+                    crate::query::extract_queries_from_clause_with_spans_and_scope(
+                        pre_step_span.slice(raw_text),
+                        &pre_toks,
+                        &pre_quotes,
+                        &pre_combined,
+                        is_cost_clause && st.timing == StepTiming::Cost,
+                        index,
+                    )
+                {
+                    if is_rejected_span(&pre_toks, p_sp) {
+                        continue;
+                    }
+                    if let Some(sq) = accept_and_scope(pq) {
+                        if !matched.contains(&sq) {
+                            matched.push(sq);
+                        }
+                    }
+                }
+            }
+        }
+
+        st.query = match matched.len() {
+            0 => None,
+            1 => matched.pop(),
+            _ => Some(CardQuery::Or(matched)),
+        };
     }
 }
 
@@ -2917,7 +3322,20 @@ impl ClauseActionSpec {
                         infer_source_zones(&tokens[..mat_boundary], &[DuelZone::ExtraDeck])
                     }
                 } else {
-                    token_chunk.infer_source_zones(tokens, &[DuelZone::Hand])
+                    let explicit_zones = token_chunk.infer_source_zones(tokens, &[]);
+                    if !explicit_zones.is_empty() {
+                        explicit_zones
+                    } else if mechanic == SummonMechanic::Pendulum {
+                        vec![DuelZone::Hand, DuelZone::ExtraDeck]
+                    } else if is_special_summon_equipped_source(
+                        Some(token_chunk),
+                        tokens,
+                        full_tokens,
+                    ) {
+                        vec![DuelZone::SpellTrapZone]
+                    } else {
+                        vec![DuelZone::Hand]
+                    }
                 };
                 let (uses_self, uses_opp) = infer_summon_material_flags(full_tokens);
                 (
@@ -3196,6 +3614,99 @@ impl ClauseActionSpec {
             sub_detail,
         }
     }
+}
+
+fn is_special_summon_equipped_source(
+    pre_chunk: Option<&crate::chunker::ChunkedSubClause>,
+    tokens: &[SpannedToken<'_>],
+    full_tokens: &[SpannedToken<'_>],
+) -> bool {
+    let has_equipped_to_modifier =
+        |mods: &[crate::chunker::ModifierChunk], base: &[SpannedToken<'_>]| -> bool {
+            mods.iter().any(|m| {
+                let mod_slice = m.span.slice(base);
+                match m.kind {
+                    crate::chunker::ModifierKind::ParticipialPassive => {
+                        let start = usize::from(
+                            mod_slice
+                                .first()
+                                .is_some_and(|t0| !t0.in_paren && t0.is_word("currently")),
+                        );
+                        mod_slice
+                            .get(start)
+                            .is_some_and(|t0| !t0.in_paren && t0.is_word("equipped"))
+                            && mod_slice
+                                .get(start + 1)
+                                .is_some_and(|t1| !t1.in_paren && t1.is_word("to"))
+                    }
+                    crate::chunker::ModifierKind::RelativeClause => {
+                        if !mod_slice
+                            .first()
+                            .is_some_and(|t0| !t0.in_paren && t0.is_any_word(&["that", "which"]))
+                        {
+                            return false;
+                        }
+                        if !mod_slice.get(1).is_some_and(|t1| {
+                            !t1.in_paren && t1.is_any_word(&["is", "are", "was", "were"])
+                        }) {
+                            return false;
+                        }
+                        let eq_idx = 2 + usize::from(
+                            mod_slice
+                                .get(2)
+                                .is_some_and(|t2| !t2.in_paren && t2.is_word("currently")),
+                        );
+                        mod_slice
+                            .get(eq_idx)
+                            .is_some_and(|te| !te.in_paren && te.is_word("equipped"))
+                            && mod_slice
+                                .get(eq_idx + 1)
+                                .is_some_and(|tt| !tt.in_paren && tt.is_word("to"))
+                    }
+                    _ => false,
+                }
+            })
+        };
+
+    let owned_chunk;
+    let token_chunk = match pre_chunk {
+        Some(c) => c,
+        None => {
+            owned_chunk = crate::chunker::chunk_sub_clause_in_context(tokens, full_tokens);
+            &owned_chunk
+        }
+    };
+    if token_chunk.predicates.iter().any(|f| {
+        f.object
+            .as_ref()
+            .is_some_and(|obj| has_equipped_to_modifier(&obj.modifiers, tokens))
+    }) {
+        return true;
+    }
+
+    let Some(ss_tok) = tokens
+        .iter()
+        .find(|t| !t.in_paren && t.tok == Token::ActionVerb(ActionVerbToken::SpecialSummon))
+    else {
+        return false;
+    };
+    let Some(ss_idx) = full_tokens.iter().position(|t| t.span == ss_tok.span) else {
+        return false;
+    };
+    let chunk = crate::chunker::chunk_sub_clause(full_tokens);
+    let target_frame = chunk
+        .predicates
+        .iter()
+        .find(|f| f.verb.span.contains(ss_idx))
+        .or_else(|| {
+            chunk
+                .predicates
+                .iter()
+                .find(|f| f.frame_span.contains(ss_idx))
+        });
+    target_frame
+        .and_then(|f| f.object.as_ref())
+        .is_some_and(|obj| has_equipped_to_modifier(&obj.modifiers, full_tokens))
 }
 
 fn infer_summon_mechanic(
@@ -3661,8 +4172,13 @@ fn is_active_verb_at_token(
     }
     match target {
         ActionVerbToken::Tribute => is_active_tribute_verb_at(tokens, idx),
+        ActionVerbToken::Discard => {
+            t.tok == Token::ActionVerb(ActionVerbToken::Discard)
+                && !t.slice.eq_ignore_ascii_case("discarded")
+        }
         ActionVerbToken::Draw => {
             t.tok == Token::ActionVerb(ActionVerbToken::Draw)
+                && !t.slice.eq_ignore_ascii_case("drew")
                 && !tokens.get(idx + 1).is_some_and(|n| n.is_word("phase"))
                 && !tokens
                     .get(idx.wrapping_sub(1))
@@ -3745,8 +4261,25 @@ pub(crate) fn extract_steps_from_clause_with_tokens(
     conjunction: Option<ConjunctionKind>,
     attached_query: Option<CardQuery>,
 ) -> Vec<VisualStep> {
+    extract_steps_and_spans_from_clause_with_tokens(
+        source_text,
+        full_tokens,
+        timing,
+        conjunction,
+        attached_query,
+    )
+    .0
+}
+
+fn extract_steps_and_spans_from_clause_with_tokens(
+    source_text: &str,
+    full_tokens: &[SpannedToken<'_>],
+    timing: StepTiming,
+    conjunction: Option<ConjunctionKind>,
+    attached_query: Option<CardQuery>,
+) -> (Vec<VisualStep>, Vec<Option<Span>>) {
     if full_tokens.is_empty() {
-        return Vec::new();
+        return (Vec::new(), Vec::new());
     }
 
     // DC-04: Trigger conditions before `:` do not execute board transitions, except pre-PSCT
@@ -3780,21 +4313,24 @@ pub(crate) fn extract_steps_from_clause_with_tokens(
                 } else {
                     SubActionDetail::DiceRoll
                 };
-                return vec![
-                    ClauseActionSpec::RollOrCoin { sub_detail }.into_visual_step(
-                        slice,
-                        slice,
-                        None,
-                        StepTiming::Resolution,
-                        None,
-                        extract_subject_label(source_text, full_tokens),
-                        None,
-                        CountSpec::Exact(1),
-                    ),
-                ];
+                return (
+                    vec![
+                        ClauseActionSpec::RollOrCoin { sub_detail }.into_visual_step(
+                            slice,
+                            slice,
+                            None,
+                            StepTiming::Resolution,
+                            None,
+                            extract_subject_label(source_text, full_tokens),
+                            None,
+                            CountSpec::Exact(1),
+                        ),
+                    ],
+                    vec![None],
+                );
             }
         }
-        return Vec::new();
+        return (Vec::new(), Vec::new());
     }
 
     let body_tokens = if timing == StepTiming::Resolution {
@@ -3882,6 +4418,7 @@ pub(crate) fn extract_steps_from_clause_with_tokens(
                                 }
                             }
                             let mut out = Vec::with_capacity(1 + inner_steps.len());
+                            let mut out_spans = vec![None; 1 + inner_steps.len()];
                             out.push(
                                 ClauseActionSpec::CopyOrChangeProperty {
                                     sub_detail: SubActionDetail::CopyEffect,
@@ -3898,7 +4435,8 @@ pub(crate) fn extract_steps_from_clause_with_tokens(
                                 ),
                             );
                             out.extend(inner_steps);
-                            return out;
+                            out_spans.truncate(out.len());
+                            return (out, out_spans);
                         }
                     }
                 }
@@ -4808,6 +5346,7 @@ pub(crate) fn extract_steps_from_clause_with_tokens(
     );
 
     materialize_clause_action_steps(
+        source_text,
         specs,
         full_tokens,
         body_tokens,
@@ -5599,6 +6138,7 @@ fn append_secondary_clause_action_specs(
 
 #[allow(clippy::too_many_arguments)]
 fn materialize_clause_action_steps(
+    source_text: &str,
     mut specs: Vec<(usize, ClauseActionSpec)>,
     full_tokens: &[SpannedToken<'_>],
     body_tokens: &[SpannedToken<'_>],
@@ -5608,7 +6148,7 @@ fn materialize_clause_action_steps(
     conjunction: Option<ConjunctionKind>,
     subject: String,
     attached_query: Option<CardQuery>,
-) -> Vec<VisualStep> {
+) -> (Vec<VisualStep>, Vec<Option<Span>>) {
     specs.sort_by_key(|&(pos, _)| pos);
 
     let specs_len = specs.len();
@@ -5639,13 +6179,130 @@ fn materialize_clause_action_steps(
     };
 
     let mut out_steps: Vec<VisualStep> = Vec::with_capacity(specs_len);
+    let mut out_spans: Vec<Option<Span>> = Vec::with_capacity(specs_len);
+    let mut had_explicit_source: Vec<bool> = Vec::with_capacity(specs_len);
+    let except_byte_spans: Vec<Span> = body_chunk
+        .predicates
+        .iter()
+        .flat_map(|f| {
+            f.object
+                .iter()
+                .flat_map(|o| o.modifiers.iter())
+                .chain(f.inline_subject.iter().flat_map(|s| s.modifiers.iter()))
+        })
+        .chain(body_chunk.subject.modifiers.iter())
+        .filter(|m| m.kind == crate::chunker::ModifierKind::ExclusionExcept)
+        .filter_map(|m| {
+            let s = m.span.start as usize;
+            let e = m.span.end as usize;
+            if s < e && e <= body_tokens.len() {
+                Some(Span::new(
+                    body_tokens[s].span.start,
+                    body_tokens[e - 1].span.end,
+                ))
+            } else {
+                None
+            }
+        })
+        .collect();
     for (i, &(pos, spec)) in specs.iter().enumerate() {
         let next_pos = specs.get(i + 1).map(|&(np, _)| np).unwrap_or(tokens.len());
+        let next_step_byte = tokens
+            .get(next_pos)
+            .map(|t| t.span.start)
+            .unwrap_or_else(|| {
+                body_tokens
+                    .last()
+                    .map(|t| t.span.end)
+                    .unwrap_or(source_text.len())
+            });
         let seg_start = if i == 0 { 0 } else { pos };
         let ctrl_end = if specs_len > 1 {
             crate::query::bound_verb_arg_end(tokens, pos, next_pos)
         } else {
             next_pos
+        };
+        let mut query_end = crate::query::bound_verb_arg_end(tokens, pos, next_pos);
+        if matches!(
+            spec,
+            ClauseActionSpec::SpecialSummon {
+                is_extra_summon: true,
+                ..
+            }
+        ) && pos < query_end
+        {
+            let sub_slice = &tokens[pos..query_end];
+            let mat_rel = sub_slice
+                .iter()
+                .enumerate()
+                .position(|(idx, t)| {
+                    !t.in_paren
+                        && (t.tok == Token::Using
+                            || (t.is_word("by")
+                                && sub_slice.get(idx + 1).is_some_and(|n| {
+                                    n.is_any_word(&[
+                                        "banishing",
+                                        "shuffling",
+                                        "returning",
+                                        "sending",
+                                        "tributing",
+                                        "placing",
+                                    ])
+                                })))
+                })
+                .unwrap_or(sub_slice.len());
+            query_end = pos + mat_rel;
+        }
+        let mut step_span = if seg_start < query_end {
+            Some(Span::new(
+                tokens[seg_start].span.start,
+                tokens[query_end - 1].span.end,
+            ))
+        } else if seg_start < next_pos {
+            Some(Span::new(
+                tokens[seg_start].span.start,
+                tokens[next_pos - 1].span.end,
+            ))
+        } else {
+            None
+        };
+        if let Some(ref mut sp) = step_span {
+            for ex_sp in &except_byte_spans {
+                if ex_sp.start >= sp.start && ex_sp.end > sp.end && ex_sp.end <= next_step_byte {
+                    sp.end = ex_sp.end;
+                }
+            }
+        }
+        let step_subject = if matches!(
+            spec,
+            ClauseActionSpec::SpecialSummon {
+                is_extra_summon: true,
+                ..
+            }
+        ) && query_end < tokens.len()
+            && seg_start < query_end
+        {
+            extract_subject_label(source_text, &tokens[seg_start..query_end])
+        } else if specs_len > 1 && seg_start < query_end {
+            let step_slice = &tokens[seg_start..query_end];
+            let has_own_quote = step_slice.iter().any(|t| {
+                t.tok == Token::Quoted
+                    && !crate::db::is_negative_or_excluded_card_reference(source_text, t.span)
+                    && !crate::db::is_restriction_self_reference(source_text, t.span)
+                    && !crate::query::is_span_in_subordinate_adjunct_tokens(step_slice, t.span)
+            });
+            let has_own_head = step_slice
+                .iter()
+                .any(|t| !t.in_paren && matches!(t.tok, Token::HeadCategory(_)));
+            if has_own_quote {
+                extract_subject_label(source_text, step_slice)
+            } else if has_own_head && pos < query_end {
+                extract_subject_label(source_text, &tokens[pos..query_end])
+            } else {
+                subject.clone()
+            }
+        } else {
+            subject.clone()
         };
         let verb_tokens = if specs_len > 1 && seg_start < ctrl_end {
             &tokens[seg_start..ctrl_end]
@@ -5694,7 +6351,7 @@ fn materialize_clause_action_steps(
             step_pre_chunk,
             timing,
             conjunction,
-            subject.clone(),
+            step_subject,
             attached_query.clone(),
             step_count,
         );
@@ -5706,6 +6363,14 @@ fn materialize_clause_action_steps(
         {
             st.summon_mechanic = infer_summon_mechanic(full_tokens, full_tokens, true);
         }
+        let explicit_verb_source = !infer_source_zones(verb_tokens, &[]).is_empty()
+            || (matches!(
+                spec,
+                ClauseActionSpec::SpecialSummon {
+                    is_extra_summon: false,
+                    ..
+                }
+            ) && is_special_summon_equipped_source(step_pre_chunk, verb_tokens, full_tokens));
         if i > 0
             && matches!(
                 spec,
@@ -5722,7 +6387,7 @@ fn materialize_clause_action_steps(
                     | ClauseActionSpec::ReturnToHand
                     | ClauseActionSpec::Destroy
             )
-            && infer_source_zones(verb_tokens, &[]).is_empty()
+            && !explicit_verb_source
         {
             if !shared_prefix_zones.is_empty() {
                 st.from_zones = shared_prefix_zones.clone();
@@ -5753,7 +6418,69 @@ fn materialize_clause_action_steps(
                 .iter()
                 .any(|t| !t.in_paren && matches!(t.tok, Token::Or | Token::AndOr));
         st.is_disjunctive = is_disjunctive || has_disjunctive_sources;
+        had_explicit_source.push(explicit_verb_source);
         out_steps.push(st);
+        out_spans.push(step_span);
+    }
+
+    if specs_len > 1 {
+        for i in 0..(specs_len - 1) {
+            if had_explicit_source[i]
+                || out_steps[i].targets_self
+                || !matches!(
+                    specs[i].1,
+                    ClauseActionSpec::AddToHand
+                        | ClauseActionSpec::AddToExtraDeckFaceUp
+                        | ClauseActionSpec::SendToGy
+                        | ClauseActionSpec::SpecialSummon {
+                            is_extra_summon: false,
+                            ..
+                        }
+                        | ClauseActionSpec::SetCard
+                        | ClauseActionSpec::PlaceInZone { .. }
+                        | ClauseActionSpec::PlaceOnDeck
+                )
+            {
+                continue;
+            }
+            let pos_i = specs[i].0;
+            let next_i = specs[i + 1].0;
+            let seg_i = &tokens[pos_i..next_i.min(tokens.len())];
+            let seg_i_has_anaphoric_obj = seg_i
+                .iter()
+                .skip(1)
+                .any(|t| !t.in_paren && t.is_any_word(&["it", "them", "that", "those", "both"]));
+            if seg_i_has_anaphoric_obj {
+                continue;
+            }
+            let seg_i_has_head = seg_i
+                .iter()
+                .any(|t| !t.in_paren && matches!(t.tok, Token::HeadCategory(_)));
+            for j in (i + 1)..specs_len {
+                if !had_explicit_source[j] || out_steps[j].from_zones.is_empty() {
+                    continue;
+                }
+                let pos_j = specs[j].0;
+                let end_j = specs.get(j + 1).map(|&(np, _)| np).unwrap_or(tokens.len());
+                let seg_j = &tokens[pos_j..end_j.min(tokens.len())];
+                let has_comma_detached_from = seg_j.windows(2).any(|w| {
+                    !w[0].in_paren
+                        && !w[1].in_paren
+                        && w[0].tok == Token::Comma
+                        && w[1].is_any_word(&["from", "in"])
+                });
+                let all_disjunctive_between = ((i + 1)..=j).all(|k| out_steps[k].is_disjunctive);
+                if has_comma_detached_from || all_disjunctive_between || !seg_i_has_head {
+                    out_steps[i].from_zones = out_steps[j].from_zones.clone();
+                    if !out_steps[i].from_controller.is_specified()
+                        && out_steps[j].from_controller.is_specified()
+                    {
+                        out_steps[i].from_controller = out_steps[j].from_controller;
+                    }
+                    break;
+                }
+            }
+        }
     }
 
     if timing == StepTiming::Resolution && !out_steps.is_empty() {
@@ -5796,6 +6523,7 @@ fn materialize_clause_action_steps(
                     );
                     neg_step.is_self_summon_drawback = true;
                     out_steps.push(neg_step);
+                    out_spans.push(None);
                 }
                 let tail_spec = if tail_view.has_any_word(&["banish", "banished"]) {
                     Some(ClauseActionSpec::Banish {
@@ -5837,12 +6565,13 @@ fn materialize_clause_action_steps(
                     cleanup_step.from_zones = vec![DuelZone::Field];
                     cleanup_step.is_self_summon_drawback = true;
                     out_steps.push(cleanup_step);
+                    out_spans.push(None);
                 }
             }
         }
     }
 
-    out_steps
+    (out_steps, out_spans)
 }
 
 fn is_valid_card_count_at(tokens: &[SpannedToken<'_>], num_idx: usize) -> bool {
@@ -6103,10 +6832,22 @@ pub(crate) fn infer_source_zones(
 }
 
 fn extract_subject_label(clause_text: &str, tokens: &[SpannedToken<'_>]) -> String {
+    let has_deck_or_ed_token = tokens.iter().any(|t| {
+        !t.in_paren
+            && matches!(
+                t.tok,
+                Token::Zone(DuelZone::Deck | DuelZone::Hand | DuelZone::ExtraDeck)
+            )
+    });
     if let Some(quoted_tok) = tokens.iter().find(|t| {
         t.tok == Token::Quoted
             && !crate::db::is_negative_or_excluded_card_reference(clause_text, t.span)
             && !crate::db::is_restriction_self_reference(clause_text, t.span)
+            && !crate::query::is_span_in_subordinate_adjunct_tokens(tokens, t.span)
+            && !(has_deck_or_ed_token
+                && crate::query::is_requirement_span_bound_to_non_deck_or_adjunct_tokens(
+                    tokens, t.span,
+                ))
     }) {
         return quoted_tok.slice.to_string();
     }

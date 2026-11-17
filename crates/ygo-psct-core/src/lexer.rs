@@ -408,8 +408,12 @@ pub enum Token {
     )]
     HeadCategory(HeadCategory),
 
-    // --- Duel Zones ---
-    #[regex(r"(?i)extra[ \t]+decks?", |_| DuelZone::ExtraDeck, priority = 16)]
+    // --- Explicit Deck-Origin Negation & Duel Zones ---
+    #[regex(r"(?i)non[- \t]+extra[- \t]+decks?", priority = 18)]
+    NonExtraDeck,
+
+    #[regex(r"(?i)extra[- \t]+decks?", |_| DuelZone::ExtraDeck, priority = 16)]
+    #[regex(r"(?i)main[- \t]+decks?", |_| DuelZone::Deck, priority = 16)]
     #[regex(
         r"(?i)spells?[ \t]*(&|and)[ \t]*traps?[ \t]+zones?|spell/trap[ \t]+zones?|pendulum[ \t]+zones?",
         |_| DuelZone::SpellTrapZone,
@@ -450,8 +454,8 @@ pub enum Token {
         priority = 18
     )]
     #[regex(r"(?i)targets?|targeting", |_| ActionVerbToken::Target, priority = 11)]
-    #[regex(r"(?i)discards?|discarding", |_| ActionVerbToken::Discard, priority = 11)]
-    #[regex(r"(?i)draws?|drawing", |_| ActionVerbToken::Draw, priority = 11)]
+    #[regex(r"(?i)discards?|discarded|discarding", |_| ActionVerbToken::Discard, priority = 11)]
+    #[regex(r"(?i)draws?|drawing|drew", |_| ActionVerbToken::Draw, priority = 11)]
     #[regex(r"(?i)detach(es)?|detaching", |_| ActionVerbToken::Detach, priority = 11)]
     #[regex(r"(?i)tributing", |_| ActionVerbToken::Tribute, priority = 11)]
     #[regex(r"(?i)banish(es)?|banishing", |_| ActionVerbToken::Banish, priority = 11)]

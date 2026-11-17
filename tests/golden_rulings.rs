@@ -709,7 +709,7 @@ pub(crate) fn verify_compositional_and_disjunctive_query_invariants(index: &Card
                     value: 2000,
                 },
             ]),
-            CardQuery::Category(CardCategoryFilter::Monster),
+            CardQuery::Category(CardCategoryFilter::MainDeckMonster),
         ])
     );
 

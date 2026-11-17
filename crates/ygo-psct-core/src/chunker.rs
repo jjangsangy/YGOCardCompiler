@@ -1987,7 +1987,6 @@ fn build_nominal_subject_chunk(
                             clause_mentions_opponent,
                         )
                         .is_some()
-                        || matches!(tokens[mod_end].tok, Token::Except | Token::Including)
                         || (kind != ModifierKind::RelativeClause
                             && ((tokens[mod_end].tok == Token::That
                                 && !matches_demonstrative_np_at(tokens, mod_end, end))
@@ -2373,15 +2372,26 @@ fn is_coordinated_verb_frame_start(
             if let Some(pred_rel) =
                 (1..rest.len()).find(|&ri| is_nominal_subject_predicate_starter(rest, ri))
             {
-                let subj_has_head = rest[..pred_rel].iter().any(|st| {
+                let or_crosses_clause_conj = t.tok == Token::Or
+                    && (1..pred_rel).any(|k| {
+                        !rest[k].in_paren
+                            && (matches!(rest[k].tok, Token::Conjunction(_))
+                                || (rest[k - 1].tok == Token::Comma && rest[k].tok == Token::And))
+                    });
+                let subj_slice = &rest[..pred_rel];
+                let subj_has_head = subj_slice.iter().enumerate().any(|(si, st)| {
                     !st.in_paren
                         && (matches!(st.tok, Token::HeadCategory(_) | Token::Quoted)
                             || st.is_any_word(&[
                                 "monster", "monsters", "card", "cards", "spell", "spells", "trap",
                                 "traps", "token", "tokens", "effect", "effects", "it", "they",
-                            ]))
+                            ])
+                            || (st.is_any_word(&["monster's", "card's", "target's"])
+                                && subj_slice
+                                    .get(si + 1)
+                                    .is_some_and(|nt| !nt.in_paren && nt.is_word("name"))))
                 });
-                if subj_has_head {
+                if !or_crosses_clause_conj && subj_has_head {
                     return Some((prev_end, is_disjunctive, None, None));
                 }
             }
@@ -2443,6 +2453,7 @@ fn is_coordinated_verb_frame_start(
                 )
             ) && !crate::visualizer::is_passive_summon_noun(tokens, v_cand)
                 && !vt.slice.ends_with("ed")
+                && !vt.slice.eq_ignore_ascii_case("drew")
                 && !vt.slice.ends_with("ing"))
                 || (vt.tok == Token::HeadCategory(HeadCategory::Tribute)
                     && crate::lexer::is_active_tribute_verb_at(tokens, v_cand))
@@ -3936,12 +3947,16 @@ fn scan_zone_prep_phrase_end(tokens: &[SpannedToken<'_>], start: usize, frame_en
             }
             break;
         }
-        // If we already consumed a zone (`to your hand`) and hit a shifted direct object start (`1 "Noble Arms" card`), stop here
+        // If we already consumed a zone (`to your hand`) and hit a shifted direct object start (`1 "Noble Arms" card`, `any number of "ZW -" Monster Cards`), stop here
+        let is_shifted_obj_quantifier = matches!(
+            t.tok,
+            Token::Number(_) | Token::UpToKw | Token::AllKw | Token::Quoted
+        ) || (t.is_word("any")
+            && tokens
+                .get(cur + 1)
+                .is_some_and(|n1| !n1.in_paren && n1.is_word("number")));
         if seen_zone
-            && matches!(
-                t.tok,
-                Token::Number(_) | Token::UpToKw | Token::AllKw | Token::Quoted
-            )
+            && is_shifted_obj_quantifier
             && !tokens[cur.saturating_sub(1)].is_any_word(&["or", "and", "of"])
         {
             break;

@@ -737,11 +737,15 @@ pub struct PoolCapabilities {
     pub attribute_mask: Attribute,
     pub race_mask: Race,
     pub frame_mask: CardType,
+    pub tautological_frames: CardType,
     pub ability_mask: CardType,
     pub spell_sub_mask: u8,
     pub trap_sub_mask: u8,
     pub has_pendulum: bool,
     pub has_non_link_monster: bool,
+    pub has_level_monster: bool,
+    pub has_xyz_monster: bool,
+    pub has_link_monster: bool,
 }
 
 impl Default for PoolCapabilities {
@@ -762,11 +766,15 @@ impl PoolCapabilities {
             attribute_mask: Attribute::all(),
             race_mask: Race::all(),
             frame_mask: CardSearchFilter::ALL_MONSTER_FRAMES,
+            tautological_frames: CardType::empty(),
             ability_mask: CardSearchFilter::ALL_MONSTER_ABILITIES,
             spell_sub_mask: 0x3F,
             trap_sub_mask: 0x07,
             has_pendulum: true,
             has_non_link_monster: true,
+            has_level_monster: true,
+            has_xyz_monster: true,
+            has_link_monster: true,
         }
     }
 
@@ -781,16 +789,36 @@ impl PoolCapabilities {
             attribute_mask: Attribute::empty(),
             race_mask: Race::empty(),
             frame_mask: CardType::empty(),
+            tautological_frames: CardType::empty(),
             ability_mask: CardType::empty(),
             spell_sub_mask: 0,
             trap_sub_mask: 0,
             has_pendulum: false,
             has_non_link_monster: false,
+            has_level_monster: false,
+            has_xyz_monster: false,
+            has_link_monster: false,
         }
     }
 
     #[inline]
     pub fn record_card_bits(&mut self, card_type_bits: u32, attribute_bits: u32, race_bits: u64) {
+        self.record_card_bits_for_category(
+            card_type_bits,
+            attribute_bits,
+            race_bits,
+            CorpusCategoryFilter::All,
+        );
+    }
+
+    #[inline]
+    pub fn record_card_bits_for_category(
+        &mut self,
+        card_type_bits: u32,
+        attribute_bits: u32,
+        race_bits: u64,
+        active_cat: CorpusCategoryFilter,
+    ) {
         let ct = CardType::from_bits_truncate(card_type_bits);
         if ct.is_monster() {
             self.has_monsters = true;
@@ -799,15 +827,34 @@ impl PoolCapabilities {
             } else {
                 self.has_main_deck_monsters = true;
             }
-            self.attribute_mask |= Attribute::from_bits_truncate(attribute_bits);
-            self.race_mask |= Race::from_bits_truncate(race_bits);
-            self.frame_mask |= ct & CardSearchFilter::ALL_MONSTER_FRAMES;
-            self.ability_mask |= ct & CardSearchFilter::ALL_MONSTER_ABILITIES;
-            if ct.is_pendulum() {
-                self.has_pendulum = true;
-            }
-            if !ct.contains(CardType::LINK) {
-                self.has_non_link_monster = true;
+            let include_monster_facets = match active_cat {
+                CorpusCategoryFilter::MainDeckMonster => ct.is_main_deck_monster(),
+                CorpusCategoryFilter::ExtraDeck => ct.is_extra_deck(),
+                CorpusCategoryFilter::Pendulum => ct.is_pendulum(),
+                _ => true,
+            };
+            if include_monster_facets {
+                self.attribute_mask |= Attribute::from_bits_truncate(attribute_bits);
+                self.race_mask |= Race::from_bits_truncate(race_bits);
+                let mut card_frames = ct & CardSearchFilter::ALL_MONSTER_FRAMES;
+                if ct.is_extra_deck() {
+                    card_frames.remove(CardType::RITUAL);
+                }
+                self.frame_mask |= card_frames;
+                self.ability_mask |= ct & CardSearchFilter::ALL_MONSTER_ABILITIES;
+                if ct.is_pendulum() {
+                    self.has_pendulum = true;
+                }
+                if !ct.contains(CardType::LINK) {
+                    self.has_non_link_monster = true;
+                }
+                if ct.contains(CardType::LINK) {
+                    self.has_link_monster = true;
+                } else if ct.contains(CardType::XYZ) {
+                    self.has_xyz_monster = true;
+                } else {
+                    self.has_level_monster = true;
+                }
             }
         }
         if ct.is_spell() {
@@ -852,34 +899,322 @@ impl PoolCapabilities {
     }
 
     pub fn from_summaries(cards: &[CardSummary]) -> Self {
+        Self::from_summaries_for_category(cards, CorpusCategoryFilter::All)
+    }
+
+    pub fn from_summaries_for_category(
+        cards: &[CardSummary],
+        active_cat: CorpusCategoryFilter,
+    ) -> Self {
         if cards.is_empty() {
-            return Self::all();
+            return Self::all().scoped_to_category_without_index(active_cat);
         }
         let mut caps = Self::empty();
+        let mut universal_frames = CardSearchFilter::ALL_MONSTER_FRAMES;
+        let mut any_in_active_cat = false;
         for c in cards {
-            caps.record_card_bits(c.card_type_bits, c.attribute_bits, c.race_bits);
+            caps.record_card_bits_for_category(
+                c.card_type_bits,
+                c.attribute_bits,
+                c.race_bits,
+                active_cat,
+            );
+            if active_cat.matches(c.card_type_bits) {
+                any_in_active_cat = true;
+                let ct = CardType::from_bits_truncate(c.card_type_bits);
+                let cf = if ct.is_monster() {
+                    let mut f = ct & CardSearchFilter::ALL_MONSTER_FRAMES;
+                    if ct.is_extra_deck() {
+                        f.remove(CardType::RITUAL);
+                    }
+                    f
+                } else {
+                    CardType::empty()
+                };
+                universal_frames &= cf;
+            }
+        }
+        if any_in_active_cat {
+            caps.tautological_frames = universal_frames & caps.frame_mask;
         }
         caps
     }
 
-    /// Computes effective `PoolCapabilities` scoped to `pool_cards` (when `Some`) and any
-    /// archetypes currently selected on `filter`.
+    #[inline]
+    pub fn visible_frame_mask(&self) -> CardType {
+        self.frame_mask - self.tautological_frames
+    }
+
+    #[inline]
+    pub fn effective_monster_frame_options(
+        &self,
+        filter: &CardSearchFilter,
+    ) -> Vec<(CardType, &'static str)> {
+        let base_opts = if filter.category == CorpusCategoryFilter::ExtraDeck
+            || (self.has_extra_deck && !self.has_main_deck_monsters)
+        {
+            CardSearchFilter::EXTRA_DECK_FRAME_OPTIONS
+        } else if filter.category == CorpusCategoryFilter::MainDeckMonster
+            || (self.has_main_deck_monsters && !self.has_extra_deck)
+        {
+            CardSearchFilter::MAIN_DECK_FRAME_OPTIONS
+        } else {
+            filter.visible_monster_frame_options()
+        };
+        let visible_mask = self.visible_frame_mask();
+        let selected_frames = filter.card_type_mask & CardSearchFilter::ALL_MONSTER_FRAMES;
+        base_opts
+            .iter()
+            .copied()
+            .filter(|&(flag, _)| visible_mask.contains(flag) || selected_frames.contains(flag))
+            .collect()
+    }
+
+    #[inline]
+    pub fn effective_monster_ability_options(
+        &self,
+        filter: &CardSearchFilter,
+    ) -> Vec<(CardType, &'static str)> {
+        let selected_abilities = filter.card_type_mask & CardSearchFilter::ALL_MONSTER_ABILITIES;
+        filter
+            .visible_monster_ability_options()
+            .iter()
+            .copied()
+            .filter(|&(flag, _)| {
+                self.ability_mask.contains(flag) || selected_abilities.contains(flag)
+            })
+            .collect()
+    }
+
+    #[inline]
+    fn intersect_with(self, other: Self) -> Self {
+        Self {
+            has_monsters: self.has_monsters && other.has_monsters,
+            has_extra_deck: self.has_extra_deck && other.has_extra_deck,
+            has_main_deck_monsters: self.has_main_deck_monsters && other.has_main_deck_monsters,
+            has_spells: self.has_spells && other.has_spells,
+            has_traps: self.has_traps && other.has_traps,
+            attribute_mask: self.attribute_mask & other.attribute_mask,
+            race_mask: self.race_mask & other.race_mask,
+            frame_mask: self.frame_mask & other.frame_mask,
+            tautological_frames: (self.tautological_frames | other.tautological_frames)
+                & (self.frame_mask & other.frame_mask),
+            ability_mask: self.ability_mask & other.ability_mask,
+            spell_sub_mask: self.spell_sub_mask & other.spell_sub_mask,
+            trap_sub_mask: self.trap_sub_mask & other.trap_sub_mask,
+            has_pendulum: self.has_pendulum && other.has_pendulum,
+            has_non_link_monster: self.has_non_link_monster && other.has_non_link_monster,
+            has_level_monster: self.has_level_monster && other.has_level_monster,
+            has_xyz_monster: self.has_xyz_monster && other.has_xyz_monster,
+            has_link_monster: self.has_link_monster && other.has_link_monster,
+        }
+    }
+
+    fn corpus_capabilities_for_category(idx: &CardIndex, active_cat: CorpusCategoryFilter) -> Self {
+        const ALL_CATS: [CorpusCategoryFilter; 7] = [
+            CorpusCategoryFilter::All,
+            CorpusCategoryFilter::Monster,
+            CorpusCategoryFilter::MainDeckMonster,
+            CorpusCategoryFilter::ExtraDeck,
+            CorpusCategoryFilter::Pendulum,
+            CorpusCategoryFilter::Spell,
+            CorpusCategoryFilter::Trap,
+        ];
+        let cat_slot = match active_cat {
+            CorpusCategoryFilter::All => 0,
+            CorpusCategoryFilter::Monster => 1,
+            CorpusCategoryFilter::MainDeckMonster => 2,
+            CorpusCategoryFilter::ExtraDeck => 3,
+            CorpusCategoryFilter::Pendulum => 4,
+            CorpusCategoryFilter::Spell => 5,
+            CorpusCategoryFilter::Trap => 6,
+        };
+        thread_local! {
+            static CORPUS_CAPS_CACHE: std::cell::RefCell<Option<(usize, usize, [PoolCapabilities; 7])>> =
+                const { std::cell::RefCell::new(None) };
+        }
+        let cards = idx.cards();
+        let key_ptr = cards.as_ptr() as usize;
+        let key_len = cards.len();
+        CORPUS_CAPS_CACHE.with(|cell| {
+            if let Some((p, l, ref table)) = *cell.borrow() {
+                if p == key_ptr && l == key_len {
+                    return table[cat_slot];
+                }
+            }
+            let mut table = [Self::empty(); 7];
+            for c in cards {
+                if c.card_type.contains(CardType::TOKEN) {
+                    continue;
+                }
+                let ct_bits = c.card_type.bits();
+                let attr_bits = c.attribute.bits();
+                let race_bits = c.race.bits();
+                for (slot, &cat) in ALL_CATS.iter().enumerate() {
+                    table[slot].record_card_bits_for_category(ct_bits, attr_bits, race_bits, cat);
+                }
+            }
+            let res = table[cat_slot];
+            *cell.borrow_mut() = Some((key_ptr, key_len, table));
+            res
+        })
+    }
+
+    #[inline]
+    pub fn effective_level_rank_link_bounds(&self, filter: &CardSearchFilter) -> (u8, u8) {
+        if filter.category == CorpusCategoryFilter::MainDeckMonster {
+            return (1, 12);
+        }
+        let selected_frames = filter.card_type_mask & CardSearchFilter::ALL_MONSTER_FRAMES;
+        if !selected_frames.is_empty() {
+            return filter.level_rank_link_bounds();
+        }
+        if self.has_monsters {
+            if self.has_link_monster && !self.has_level_monster && !self.has_xyz_monster {
+                return (1, 6);
+            }
+            if !self.has_xyz_monster && (self.has_level_monster || self.has_link_monster) {
+                return (1, 12);
+            }
+        }
+        filter.level_rank_link_bounds()
+    }
+
+    #[inline]
+    pub fn effective_level_rank_link_label(&self, filter: &CardSearchFilter) -> &'static str {
+        if filter.category == CorpusCategoryFilter::MainDeckMonster {
+            return "Level:";
+        }
+        let selected_frames = filter.card_type_mask & CardSearchFilter::ALL_MONSTER_FRAMES;
+        if !selected_frames.is_empty() {
+            return filter.level_rank_link_label();
+        }
+        if self.has_monsters {
+            match (
+                self.has_level_monster,
+                self.has_xyz_monster,
+                self.has_link_monster,
+            ) {
+                (true, false, false) => return "Level:",
+                (false, true, false) => return "Rank:",
+                (false, false, true) => return "Link:",
+                _ => {}
+            }
+        }
+        filter.level_rank_link_label()
+    }
+
+    #[inline]
+    pub fn set_level_rank_link(&self, filter: &mut CardSearchFilter, lv: Option<u8>) {
+        let (eff_min, eff_max) = self.effective_level_rank_link_bounds(filter);
+        filter.set_level_rank_link(lv.filter(|&v| v >= eff_min && v <= eff_max));
+        if !self.supports_category(filter.category) {
+            filter.category = CorpusCategoryFilter::All;
+        }
+    }
+
+    /// Computes effective `PoolCapabilities` scoped to `pool_cards` (when `Some`),
+    /// `filter.category`, and any archetypes currently selected on `filter`.
     pub fn for_filter_context(
         index: Option<&CardIndex>,
         pool_cards: Option<&[CardSummary]>,
         filter: &CardSearchFilter,
         base_caps: Self,
     ) -> Self {
-        if !filter.has_archetypes() {
-            return match pool_cards {
-                Some(pool) if !pool.is_empty() => Self::from_summaries(pool),
-                _ => base_caps,
-            };
+        let caps = Self::for_filter_context_with_category(
+            index,
+            pool_cards,
+            filter,
+            filter.category,
+            base_caps,
+        );
+        if filter.category != CorpusCategoryFilter::All && !caps.supports_category(filter.category)
+        {
+            return Self::for_filter_context_with_category(
+                index,
+                pool_cards,
+                filter,
+                CorpusCategoryFilter::All,
+                base_caps,
+            );
         }
+        caps
+    }
+
+    #[inline]
+    fn scoped_to_category_without_index(mut self, active_cat: CorpusCategoryFilter) -> Self {
+        if active_cat == CorpusCategoryFilter::MainDeckMonster {
+            self.frame_mask
+                .remove(CardType::FUSION | CardType::SYNCHRO | CardType::XYZ | CardType::LINK);
+            self.has_xyz_monster = false;
+            self.has_link_monster = false;
+        } else if active_cat == CorpusCategoryFilter::ExtraDeck {
+            self.frame_mask.remove(CardType::NORMAL | CardType::RITUAL);
+            self.ability_mask &= CardType::TUNER | CardType::TOON;
+        }
+        self.tautological_frames &= self.frame_mask;
+        self
+    }
+
+    fn base_capabilities_for_category(
+        index: Option<&CardIndex>,
+        pool_cards: Option<&[CardSummary]>,
+        active_cat: CorpusCategoryFilter,
+        base_caps: Self,
+    ) -> Self {
+        match pool_cards {
+            Some(pool) if !pool.is_empty() => Self::from_summaries_for_category(pool, active_cat),
+            _ => {
+                if let Some(idx) = index {
+                    let corpus_caps = Self::corpus_capabilities_for_category(idx, active_cat);
+                    return if base_caps == Self::all() {
+                        corpus_caps
+                    } else {
+                        corpus_caps.intersect_with(base_caps)
+                    };
+                }
+                base_caps.scoped_to_category_without_index(active_cat)
+            }
+        }
+    }
+
+    fn for_filter_context_with_category(
+        index: Option<&CardIndex>,
+        pool_cards: Option<&[CardSummary]>,
+        filter: &CardSearchFilter,
+        active_cat: CorpusCategoryFilter,
+        base_caps: Self,
+    ) -> Self {
+        if !filter.has_archetypes() {
+            return Self::base_capabilities_for_category(index, pool_cards, active_cat, base_caps);
+        }
+
+        let fallback_caps =
+            || Self::base_capabilities_for_category(index, pool_cards, active_cat, base_caps);
 
         let prepared = index.map(|idx| filter.prepare_archetype_filter(idx.archetype_registry()));
         let mut caps = Self::empty();
         let mut matched_any = false;
+        let mut universal_frames = CardSearchFilter::ALL_MONSTER_FRAMES;
+        let mut any_in_active_cat = false;
+        let mut observe_card = |ct_bits: u32, attr_bits: u32, race_bits: u64| {
+            matched_any = true;
+            caps.record_card_bits_for_category(ct_bits, attr_bits, race_bits, active_cat);
+            if active_cat.matches(ct_bits) {
+                any_in_active_cat = true;
+                let ct = CardType::from_bits_truncate(ct_bits);
+                let cf = if ct.is_monster() {
+                    let mut f = ct & CardSearchFilter::ALL_MONSTER_FRAMES;
+                    if ct.is_extra_deck() {
+                        f.remove(CardType::RITUAL);
+                    }
+                    f
+                } else {
+                    CardType::empty()
+                };
+                universal_frames &= cf;
+            }
+        };
 
         if let Some(pool) = pool_cards {
             for c in pool {
@@ -896,25 +1231,22 @@ impl PoolCapabilities {
                         .any(|arch| contains_ignore_ascii_case(&c.name, arch))
                 };
                 if matches_arch {
-                    matched_any = true;
-                    caps.record_card_bits(c.card_type_bits, c.attribute_bits, c.race_bits);
+                    observe_card(c.card_type_bits, c.attribute_bits, c.race_bits);
                 }
             }
-            return if matched_any { caps } else { base_caps };
+            if any_in_active_cat {
+                caps.tautological_frames = universal_frames & caps.frame_mask;
+            }
+            return if matched_any { caps } else { fallback_caps() };
         }
 
         if let (Some(idx), Some(prep)) = (index, prepared) {
             match prep {
-                ygo_psct_core::archetype::PreparedArchetypeFilter::None => return base_caps,
+                ygo_psct_core::archetype::PreparedArchetypeFilter::None => return fallback_caps(),
                 ygo_psct_core::archetype::PreparedArchetypeFilter::Single(arch) => {
                     for &cid in &arch.member_card_ids {
                         if let Some(c) = idx.get_card(cid) {
-                            matched_any = true;
-                            caps.record_card_bits(
-                                c.card_type.bits(),
-                                c.attribute.bits(),
-                                c.race.bits(),
-                            );
+                            observe_card(c.card_type.bits(), c.attribute.bits(), c.race.bits());
                         }
                     }
                 }
@@ -922,12 +1254,7 @@ impl PoolCapabilities {
                     for arch in archs {
                         for &cid in &arch.member_card_ids {
                             if let Some(c) = idx.get_card(cid) {
-                                matched_any = true;
-                                caps.record_card_bits(
-                                    c.card_type.bits(),
-                                    c.attribute.bits(),
-                                    c.race.bits(),
-                                );
+                                observe_card(c.card_type.bits(), c.attribute.bits(), c.race.bits());
                             }
                         }
                     }
@@ -936,20 +1263,18 @@ impl PoolCapabilities {
                 | ygo_psct_core::archetype::PreparedArchetypeFilter::Mixed { .. } => {
                     for c in idx.cards() {
                         if !c.card_type.contains(CardType::TOKEN) && prep.matches_card(c) {
-                            matched_any = true;
-                            caps.record_card_bits(
-                                c.card_type.bits(),
-                                c.attribute.bits(),
-                                c.race.bits(),
-                            );
+                            observe_card(c.card_type.bits(), c.attribute.bits(), c.race.bits());
                         }
                     }
                 }
             }
-            return if matched_any { caps } else { base_caps };
+            if any_in_active_cat {
+                caps.tautological_frames = universal_frames & caps.frame_mask;
+            }
+            return if matched_any { caps } else { fallback_caps() };
         }
 
-        base_caps
+        fallback_caps()
     }
 
     /// Sanitizes `filter`'s non-archetype facets against `self` (`PoolCapabilities`) and verifies
@@ -961,33 +1286,43 @@ impl PoolCapabilities {
         index: Option<&CardIndex>,
         pool_cards: Option<&[CardSummary]>,
     ) {
-        if !self.supports_category(filter.category) {
+        let mut eff_caps = *self;
+        if !eff_caps.supports_category(filter.category) {
             filter.category = CorpusCategoryFilter::All;
+            if eff_caps.has_monsters && eff_caps.attribute_mask.is_empty() {
+                eff_caps = Self::for_filter_context_with_category(
+                    index,
+                    pool_cards,
+                    filter,
+                    CorpusCategoryFilter::All,
+                    Self::all(),
+                );
+            }
         }
         filter.sub_categories.retain(|&sub_cat| {
             if CardSearchFilter::is_spell_sub_category(sub_cat) {
-                self.has_spells && self.supports_spell_subtype(sub_cat)
+                eff_caps.has_spells && eff_caps.supports_spell_subtype(sub_cat)
             } else if CardSearchFilter::is_trap_sub_category(sub_cat) {
-                self.has_traps && self.supports_trap_subtype(sub_cat)
+                eff_caps.has_traps && eff_caps.supports_trap_subtype(sub_cat)
             } else {
                 false
             }
         });
-        if !self.has_monsters {
+        if !eff_caps.has_monsters {
             filter.clear_monster_facets();
         } else {
             filter
                 .card_type_mask
-                .remove(CardSearchFilter::ALL_MONSTER_FRAMES - self.frame_mask);
+                .remove(CardSearchFilter::ALL_MONSTER_FRAMES - eff_caps.frame_mask);
             filter
                 .card_type_mask
-                .remove(CardSearchFilter::ALL_MONSTER_ABILITIES - self.ability_mask);
-            filter.attribute_mask &= self.attribute_mask;
-            filter.race_mask &= self.race_mask;
-            if !self.has_pendulum {
+                .remove(CardSearchFilter::ALL_MONSTER_ABILITIES - eff_caps.ability_mask);
+            filter.attribute_mask &= eff_caps.attribute_mask;
+            filter.race_mask &= eff_caps.race_mask;
+            if !eff_caps.has_pendulum {
                 filter.scale = None;
             }
-            if !self.has_non_link_monster {
+            if !eff_caps.has_non_link_monster {
                 filter.min_def = None;
                 filter.max_def = None;
             }
@@ -996,25 +1331,39 @@ impl PoolCapabilities {
                 CorpusCategoryFilter::Spell | CorpusCategoryFilter::Trap
             ) {
                 filter.clear_monster_facets();
+            } else if matches!(
+                filter.category,
+                CorpusCategoryFilter::MainDeckMonster | CorpusCategoryFilter::ExtraDeck
+            ) {
+                let cat = filter.category;
+                filter.sanitize_for_category(cat);
+            }
+            let (eff_min, eff_max) = eff_caps.effective_level_rank_link_bounds(filter);
+            if filter
+                .level_rank_link
+                .is_some_and(|lv| lv < eff_min || lv > eff_max)
+            {
+                filter.level_rank_link = None;
             }
         }
 
         if filter.category == CorpusCategoryFilter::All {
-            if filter.has_monster_facets() && self.supports_category(CorpusCategoryFilter::Monster)
+            if filter.has_monster_facets()
+                && eff_caps.supports_category(CorpusCategoryFilter::Monster)
             {
                 filter.category = CorpusCategoryFilter::Monster;
             } else if filter
                 .sub_categories
                 .iter()
                 .any(|&c| CardSearchFilter::is_spell_sub_category(c))
-                && self.supports_category(CorpusCategoryFilter::Spell)
+                && eff_caps.supports_category(CorpusCategoryFilter::Spell)
             {
                 filter.category = CorpusCategoryFilter::Spell;
             } else if filter
                 .sub_categories
                 .iter()
                 .any(|&c| CardSearchFilter::is_trap_sub_category(c))
-                && self.supports_category(CorpusCategoryFilter::Trap)
+                && eff_caps.supports_category(CorpusCategoryFilter::Trap)
             {
                 filter.category = CorpusCategoryFilter::Trap;
             }
@@ -1027,29 +1376,41 @@ impl PoolCapabilities {
             return;
         }
 
-        let any_match = if let Some(pool) = pool_cards {
-            let prep = index.map(|idx| filter.prepare_archetype_filter(idx.archetype_registry()));
-            pool.iter().any(|c| {
-                filter.matches_full(
-                    c.card_type_bits,
-                    c.race_bits,
-                    c.attribute_bits,
-                    c.level,
-                    c.scale,
-                    c.atk,
-                    c.def,
-                ) && prep
-                    .as_ref()
-                    .is_none_or(|p| p.matches_raw(c.id, &c.name, c.setcode))
-            })
-        } else if let Some(idx) = index {
-            let (cnt, _) = idx.filter_cards("", filter, 1);
-            cnt > 0
-        } else {
-            true
+        let matches_context = |cand: &CardSearchFilter| -> bool {
+            if let Some(pool) = pool_cards {
+                let prep = index.map(|idx| cand.prepare_archetype_filter(idx.archetype_registry()));
+                pool.iter().any(|c| {
+                    cand.matches_full(
+                        c.card_type_bits,
+                        c.race_bits,
+                        c.attribute_bits,
+                        c.level,
+                        c.scale,
+                        c.atk,
+                        c.def,
+                    ) && prep
+                        .as_ref()
+                        .is_none_or(|p| p.matches_raw(c.id, &c.name, c.setcode))
+                })
+            } else if let Some(idx) = index {
+                let (cnt, _) = idx.filter_cards("", cand, 1);
+                cnt > 0
+            } else {
+                true
+            }
         };
 
-        if !any_match {
+        if !matches_context(filter) {
+            if filter.category != CorpusCategoryFilter::All
+                && self.supports_category(filter.category)
+                && (filter.has_monster_facets() || !filter.sub_categories.is_empty())
+            {
+                filter.clear_monster_facets();
+                filter.sub_categories.clear();
+                if matches_context(filter) {
+                    return;
+                }
+            }
             filter.sanitize_for_category(CorpusCategoryFilter::All);
         }
     }
@@ -1076,6 +1437,10 @@ impl PoolCapabilities {
             CorpusCategoryFilter::Monster => {
                 self.has_monsters && (self.has_spells || self.has_traps)
             }
+            CorpusCategoryFilter::MainDeckMonster => {
+                self.has_main_deck_monsters
+                    && (self.has_extra_deck || self.has_spells || self.has_traps)
+            }
             CorpusCategoryFilter::Spell => self.has_spells && (self.has_monsters || self.has_traps),
             CorpusCategoryFilter::Trap => self.has_traps && (self.has_monsters || self.has_spells),
             CorpusCategoryFilter::ExtraDeck => {
@@ -1090,6 +1455,9 @@ impl PoolCapabilities {
     pub const fn has_multiple_categories(&self) -> bool {
         let mut count = 0u8;
         if self.supports_category(CorpusCategoryFilter::Monster) {
+            count += 1;
+        }
+        if self.supports_category(CorpusCategoryFilter::MainDeckMonster) {
             count += 1;
         }
         if self.supports_category(CorpusCategoryFilter::Spell) {
@@ -1177,15 +1545,14 @@ pub fn CardFilterPanelView(
         && (filter.shows_trap_subtypes() || effective_caps.is_trap_only_pool());
     let show_secondary_facets = show_monster_facets || show_spell_subtypes || show_trap_subtypes;
 
-    let frame_options = filter.visible_monster_frame_options();
-    let ability_options = filter.visible_monster_ability_options();
-    let has_visible_abilities = ability_options.iter().any(|&(flag, _)| {
-        effective_caps.ability_mask.contains(flag) || filter.card_type_mask.contains(flag)
-    });
+    let frame_options = effective_caps.effective_monster_frame_options(&filter);
+    let has_visible_frames = !frame_options.is_empty();
+    let ability_options = effective_caps.effective_monster_ability_options(&filter);
+    let has_visible_abilities = !ability_options.is_empty();
     let show_scale = effective_caps.has_pendulum && filter.shows_scale_input();
     let show_def = effective_caps.has_non_link_monster && filter.shows_def_inputs();
-    let (lv_min, lv_max) = filter.level_rank_link_bounds();
-    let lv_label = filter.level_rank_link_label();
+    let (lv_min, lv_max) = effective_caps.effective_level_rank_link_bounds(&filter);
+    let lv_label = effective_caps.effective_level_rank_link_label(&filter);
     let lv_placeholder = if lv_min == 1 && lv_max == 6 {
         "1–6"
     } else if lv_min == 1 && lv_max == 12 {
@@ -1316,6 +1683,8 @@ pub fn CardFilterPanelView(
                                         let is_on = filter.category == cat_val;
                                         let cls = if is_on { "filter-chip active" } else { "filter-chip" };
                                         let f_cat = filter.clone();
+                                        let idx_for_cat = idx_rc_opt.clone();
+                                        let pool_for_cat = pool_for_arch.clone();
                                         rsx! {
                                             button {
                                                 key: "{scope_key}-cat-{cat_code}",
@@ -1332,6 +1701,19 @@ pub fn CardFilterPanelView(
                                                         cat_val
                                                     };
                                                     next.sanitize_for_category(next_cat);
+                                                    if next_cat != CorpusCategoryFilter::All {
+                                                        let next_caps = PoolCapabilities::for_filter_context(
+                                                            idx_for_cat.as_deref(),
+                                                            pool_for_cat.as_deref(),
+                                                            &next,
+                                                            capabilities,
+                                                        );
+                                                        next_caps.sanitize_filter(
+                                                            &mut next,
+                                                            idx_for_cat.as_deref(),
+                                                            pool_for_cat.as_deref(),
+                                                        );
+                                                    }
                                                     on_change.call(next);
                                                 },
                                                 "{cat_label}"
@@ -1476,34 +1858,34 @@ pub fn CardFilterPanelView(
                         }
                     }
 
-                    div { class: "mdm-facet-select-wrap",
-                        span { class: "mdm-facet-label", "Frame:" }
-                        select {
-                            class: "{frame_select_cls}",
-                            "data-filter-frame": "true",
-                            "data-filter-subtype": "true",
-                            "data-drawer-subtype": "true",
-                            "data-section-idx": "{sec_attr}",
-                            value: "{selected_frame_label}",
-                            onchange: move |evt| {
-                                let mut next = filter_for_frame.clone();
-                                let val = evt.value();
-                                let matched = CardSearchFilter::MONSTER_FRAME_OPTIONS
-                                    .iter()
-                                    .find_map(|&(f, label)| (label == val).then_some(f));
-                                next.set_frame(matched);
-                                if !effective_caps.supports_category(next.category) {
-                                    next.category = CorpusCategoryFilter::All;
-                                }
-                                on_change.call(next);
-                            },
-                            option { value: "", "All Frames" }
-                            for &(flag, label) in frame_options {
-                                if effective_caps.frame_mask.contains(flag) || selected_frame_label == label {
+                    if has_visible_frames {
+                        div { class: "mdm-facet-select-wrap",
+                            span { class: "mdm-facet-label", "Frame:" }
+                            select {
+                                class: "{frame_select_cls}",
+                                "data-filter-frame": "true",
+                                "data-filter-subtype": "true",
+                                "data-drawer-subtype": "true",
+                                "data-section-idx": "{sec_attr}",
+                                value: "{selected_frame_label}",
+                                onchange: move |evt| {
+                                    let mut next = filter_for_frame.clone();
+                                    let val = evt.value();
+                                    let matched = CardSearchFilter::MONSTER_FRAME_OPTIONS
+                                        .iter()
+                                        .find_map(|&(f, label)| (label == val).then_some(f));
+                                    next.set_frame(matched);
+                                    if !effective_caps.supports_category(next.category) {
+                                        next.category = CorpusCategoryFilter::All;
+                                    }
+                                    on_change.call(next);
+                                },
+                                option { value: "", "All Frames" }
+                                for (_, label) in &frame_options {
                                     option {
                                         key: "{scope_key}-frame-opt-{label}",
                                         value: "{label}",
-                                        selected: selected_frame_label == label,
+                                        selected: selected_frame_label == *label,
                                         "{label}"
                                     }
                                 }
@@ -1532,14 +1914,12 @@ pub fn CardFilterPanelView(
                                     on_change.call(next);
                                 },
                                 option { value: "", "All Abilities" }
-                                for &(flag, label) in ability_options {
-                                    if effective_caps.ability_mask.contains(flag) || selected_ability_label == label {
-                                        option {
-                                            key: "{scope_key}-ability-opt-{label}",
-                                            value: "{label}",
-                                            selected: selected_ability_label == label,
-                                            "{label}"
-                                        }
+                                for (_, label) in &ability_options {
+                                    option {
+                                        key: "{scope_key}-ability-opt-{label}",
+                                        value: "{label}",
+                                        selected: selected_ability_label == *label,
+                                        "{label}"
                                     }
                                 }
                             }
@@ -1595,10 +1975,10 @@ pub fn CardFilterPanelView(
                             value: "{lv_val}",
                             oninput: move |evt| {
                                 let mut next = filter_for_lv.clone();
-                                next.set_level_rank_link(evt.value().trim().parse::<u8>().ok());
-                                if !effective_caps.supports_category(next.category) {
-                                    next.category = CorpusCategoryFilter::All;
-                                }
+                                effective_caps.set_level_rank_link(
+                                    &mut next,
+                                    evt.value().trim().parse::<u8>().ok(),
+                                );
                                 on_change.call(next);
                             },
                         }

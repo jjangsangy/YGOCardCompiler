@@ -37,6 +37,13 @@ pub fn format_friendly_group_title(raw_label: &str) -> String {
         .unwrap_or(raw_label)
         .trim();
 
+    for scope_tag in [" (Main Deck)", " (Extra Deck)", " (Face-up Extra Deck)"] {
+        if let Some(core) = stripped.strip_suffix(scope_tag) {
+            let friendly_core = format_friendly_group_title(core);
+            return format!("{friendly_core}{scope_tag}");
+        }
+    }
+
     if let Some((cat_head, rest)) = stripped.split_once(" that mentions ") {
         let plural_head = if cat_head == "Spell/Trap" {
             "Spells/Traps".to_string()
@@ -307,6 +314,170 @@ fn extract_primary_archetype_name(q: &CardQuery) -> Option<&str> {
     }
 }
 
+pub(crate) fn extract_primary_archetype_setcode(q: &CardQuery) -> Option<u16> {
+    match q {
+        CardQuery::Archetype { setcode, .. } => *setcode,
+        CardQuery::And(children) | CardQuery::Or(children) => {
+            children.iter().find_map(extract_primary_archetype_setcode)
+        }
+        CardQuery::Except(base, _) => extract_primary_archetype_setcode(base),
+        _ => None,
+    }
+}
+
+pub(crate) fn query_mentions_archetype_or_setcode(
+    q: &CardQuery,
+    arch_name: &str,
+    target_setcode: Option<u16>,
+) -> bool {
+    match q {
+        CardQuery::Archetype { name, setcode } => {
+            name.eq_ignore_ascii_case(arch_name)
+                || (target_setcode.is_some() && *setcode == target_setcode)
+        }
+        CardQuery::And(children) | CardQuery::Or(children) => children
+            .iter()
+            .any(|c| query_mentions_archetype_or_setcode(c, arch_name, target_setcode)),
+        CardQuery::Except(base, _) => {
+            query_mentions_archetype_or_setcode(base, arch_name, target_setcode)
+        }
+        _ => false,
+    }
+}
+
+fn is_bare_or_zone_scoped_archetype_query(q: &CardQuery, target_name: &str) -> bool {
+    use ygo_psct_core::query::CardCategoryFilter;
+    match q {
+        CardQuery::Archetype { name, .. } => name.eq_ignore_ascii_case(target_name),
+        CardQuery::And(children) => {
+            let has_arch = children.iter().any(|c| {
+                matches!(c, CardQuery::Archetype { name, .. } if name.eq_ignore_ascii_case(target_name))
+            });
+            let only_arch_and_broad_cat = children.iter().all(|c| match c {
+                CardQuery::Archetype { .. } => true,
+                CardQuery::Category(cat) => matches!(
+                    cat,
+                    CardCategoryFilter::Monster
+                        | CardCategoryFilter::MainDeckMonster
+                        | CardCategoryFilter::ExtraDeckMonster
+                        | CardCategoryFilter::MainDeckCard
+                        | CardCategoryFilter::PendulumMonster
+                        | CardCategoryFilter::Spell
+                        | CardCategoryFilter::Trap
+                        | CardCategoryFilter::SpellOrTrap
+                ),
+                _ => false,
+            });
+            has_arch && only_arch_and_broad_cat
+        }
+        _ => false,
+    }
+}
+
+fn is_bare_card_or_main_deck_card_query(q: &CardQuery) -> bool {
+    use ygo_psct_core::query::CardCategoryFilter;
+    match q {
+        CardQuery::Archetype { .. } => true,
+        CardQuery::And(children) => children.iter().all(|c| {
+            matches!(
+                c,
+                CardQuery::Archetype { .. } | CardQuery::Category(CardCategoryFilter::MainDeckCard)
+            )
+        }),
+        _ => false,
+    }
+}
+
+fn query_is_monster_scoped(q: &CardQuery) -> bool {
+    use ygo_psct_core::query::CardCategoryFilter;
+    match q {
+        CardQuery::Category(cat) => !matches!(
+            cat,
+            CardCategoryFilter::MainDeckCard
+                | CardCategoryFilter::Spell
+                | CardCategoryFilter::Trap
+                | CardCategoryFilter::SpellOrTrap
+                | CardCategoryFilter::NormalSpell
+                | CardCategoryFilter::QuickPlaySpell
+                | CardCategoryFilter::ContinuousSpell
+                | CardCategoryFilter::EquipSpell
+                | CardCategoryFilter::FieldSpell
+                | CardCategoryFilter::RitualSpell
+                | CardCategoryFilter::NormalTrap
+                | CardCategoryFilter::ContinuousTrap
+                | CardCategoryFilter::CounterTrap
+        ),
+        CardQuery::And(children) | CardQuery::Or(children) => {
+            children.iter().any(query_is_monster_scoped)
+        }
+        CardQuery::Except(base, _) => query_is_monster_scoped(base),
+        _ => false,
+    }
+}
+
+fn query_is_race_subset_of(
+    sub_q: &CardQuery,
+    super_q: &CardQuery,
+    current_card_id: u32,
+    allow_unscoped_to_scoped_monster: bool,
+) -> bool {
+    use ygo_psct_core::query::CardCategoryFilter;
+    if let CardQuery::Except(super_base, ex) = super_q {
+        if matches!(ex.as_ref(), CardQuery::NamedCard(id) if *id == current_card_id) {
+            return query_is_race_subset_of(
+                sub_q,
+                super_base,
+                current_card_id,
+                allow_unscoped_to_scoped_monster,
+            );
+        }
+    }
+    match (sub_q, super_q) {
+        (CardQuery::Race(sub_b), CardQuery::Race(sup_b)) => {
+            *sub_b != 0 && (*sub_b & *sup_b) == *sub_b
+        }
+        (CardQuery::And(sub_items), CardQuery::And(sup_items))
+            if sub_items.len() == sup_items.len() =>
+        {
+            let Some(sub_b) = sub_items.iter().find_map(|i| match i {
+                CardQuery::Race(b) => Some(*b),
+                _ => None,
+            }) else {
+                return false;
+            };
+            let Some(sup_b) = sup_items.iter().find_map(|i| match i {
+                CardQuery::Race(b) => Some(*b),
+                _ => None,
+            }) else {
+                return false;
+            };
+            if sub_b == 0 || (sub_b & sup_b) != sub_b {
+                return false;
+            }
+            sub_items.iter().all(|si| match si {
+                CardQuery::Race(_) => true,
+                CardQuery::Category(CardCategoryFilter::Monster)
+                    if allow_unscoped_to_scoped_monster =>
+                {
+                    sup_items.iter().any(|pi| {
+                        matches!(
+                            pi,
+                            CardQuery::Category(
+                                CardCategoryFilter::Monster
+                                    | CardCategoryFilter::MainDeckMonster
+                                    | CardCategoryFilter::ExtraDeckMonster
+                                    | CardCategoryFilter::PendulumMonster
+                            )
+                        )
+                    })
+                }
+                other => sup_items.contains(other),
+            })
+        }
+        _ => false,
+    }
+}
+
 /// Expands and orders the requirement sets displayed in the Related Cards drawer.
 /// When `active_req` is `Some`, its resolved group(s) are placed first at index 0.
 pub fn expand_requirements_for_drawer(
@@ -317,6 +488,80 @@ pub fn expand_requirements_for_drawer(
 ) -> Vec<ResolvedRequirementSet> {
     if let Some(req) = active_req {
         let req_friendly = format_friendly_group_title(&req.label);
+        let req_base_friendly = crate::requirements::strip_deck_scope_suffix(&req_friendly);
+        let req_scope = crate::requirements::query_deck_scope_suffix(&req.query);
+        let req_matches_cache: std::cell::OnceCell<Vec<CardSummary>> = std::cell::OnceCell::new();
+        let get_req_matches = || -> &[CardSummary] {
+            req_matches_cache
+                .get_or_init(|| {
+                    crate::requirements::evaluate_query_summaries_by_popularity(idx_rc, &req.query)
+                })
+                .as_slice()
+        };
+        let existing_violates_req_exclusion = |existing: &ResolvedRequirementSet| -> bool {
+            let CardQuery::Except(_, excluded) = &req.query else {
+                return false;
+            };
+            match excluded.as_ref() {
+                CardQuery::NamedCard(ex_id) => existing.cards.iter().any(|c| {
+                    c.id == *ex_id || idx_rc.get_card(c.id).is_some_and(|cd| cd.alias == *ex_id)
+                }),
+                other_ex => existing.cards.iter().any(|c| {
+                    idx_rc
+                        .get_card(c.id)
+                        .is_some_and(|cd| other_ex.matches(cd, idx_rc))
+                }),
+            }
+        };
+        let query_matches_existing =
+            |existing: &ResolvedRequirementSet, allow_pool_equiv: bool| -> bool {
+                if existing_violates_req_exclusion(existing) {
+                    return false;
+                }
+                if existing.query == req.query {
+                    return true;
+                }
+                if (matches!(&req.query, CardQuery::Except(..)) || allow_pool_equiv)
+                    && crate::requirements::same_card_ids(&existing.cards, get_req_matches())
+                {
+                    return true;
+                }
+                if let CardQuery::Except(base, excluded) = &existing.query {
+                    if matches!(
+                        excluded.as_ref(),
+                        CardQuery::NamedCard(id) if *id == current_card_id
+                    ) {
+                        if **base == req.query
+                            && crate::requirements::query_deck_scope_suffix(&existing.query)
+                                == req_scope
+                        {
+                            return true;
+                        }
+                        if !matches!(req.query, CardQuery::Except(..))
+                            && crate::requirements::same_card_ids_without_excluded(
+                                &existing.cards,
+                                get_req_matches(),
+                                current_card_id,
+                                idx_rc,
+                            )
+                        {
+                            return true;
+                        }
+                    }
+                }
+                false
+            };
+        let has_compound_label_override =
+            extract_primary_archetype_name(&req.query).is_some_and(|arch| {
+                crate::requirements::is_unconstrained_archetype_query(&req.query, arch)
+                    && ["Monster", "Spell", "Trap", "Spell/Trap", "Card"]
+                        .into_iter()
+                        .all(|suf| {
+                            format_friendly_group_title(
+                                &ygo_psct_core::query::format_archetype_label(arch, suf),
+                            ) != req_base_friendly
+                        })
+            });
         let first_group = if let Some(existing) = card_requirements
             .iter()
             .find(|existing| {
@@ -324,41 +569,97 @@ pub fn expand_requirements_for_drawer(
                     return false;
                 }
                 let ex_friendly = format_friendly_group_title(&existing.label);
-                existing.label == req.label
-                    || ex_friendly == req_friendly
-                    || ex_friendly
-                        .strip_prefix(&req_friendly)
-                        .is_some_and(|rest| rest.starts_with(" (except "))
+                let ex_base = crate::requirements::strip_deck_scope_suffix(&ex_friendly);
+                let same_base = ex_base == req_base_friendly
+                    || ex_base
+                        .strip_prefix(req_base_friendly)
+                        .is_some_and(|rest| rest.starts_with(" (except "));
+                same_base && query_matches_existing(existing, true)
+            })
+            .or_else(|| {
+                (!has_compound_label_override).then(|| {
+                    card_requirements.iter().find(|existing| {
+                        !existing.cards.is_empty() && query_matches_existing(existing, false)
+                    })
+                })?
+            })
+            .or_else(|| {
+                card_requirements.iter().find(|existing| {
+                    if existing.cards.is_empty() || existing_violates_req_exclusion(existing) {
+                        return false;
+                    }
+                    let ex_friendly = format_friendly_group_title(&existing.label);
+                    let ex_base = crate::requirements::strip_deck_scope_suffix(&ex_friendly);
+                    let ex_scope = crate::requirements::query_deck_scope_suffix(&existing.query);
+                    let scope_compatible = ex_scope == req_scope
+                        || (req_scope.is_empty() && ex_friendly == req_friendly);
+                    if !scope_compatible {
+                        return false;
+                    }
+                    existing.label == req.label
+                        || ex_friendly == req_friendly
+                        || ex_friendly
+                            .strip_prefix(&req_friendly)
+                            .is_some_and(|rest| rest.starts_with(" (except "))
+                        || (!req_scope.is_empty()
+                            && (ex_base == req_base_friendly
+                                || ex_base
+                                    .strip_prefix(req_base_friendly)
+                                    .is_some_and(|rest| rest.starts_with(" (except "))))
+                })
             })
             .or_else(|| {
                 let req_or_friendly = format!("{req_friendly} or ");
                 let req_or_raw = format!("{} or ", req.label);
+                let or_req_friendly = format!(" or {req_friendly}");
+                let or_req_raw = format!(" or {}", req.label);
+                let allow_unscoped_or_disjunct = req_scope.is_empty()
+                    && extract_primary_archetype_name(&req.query).is_some_and(|arch| {
+                        crate::requirements::is_unconstrained_archetype_query(&req.query, arch)
+                            && !card_requirements.iter().any(|r| {
+                                crate::requirements::query_references_archetype(&r.query, arch)
+                                    && crate::requirements::query_deck_scope_suffix(&r.query)
+                                        .is_empty()
+                                    && query_is_monster_scoped(&r.query)
+                                        == query_is_monster_scoped(&req.query)
+                            })
+                    });
                 card_requirements.iter().find(|existing| {
-                    if existing.cards.is_empty() {
+                    if existing.cards.is_empty() || existing_violates_req_exclusion(existing) {
+                        return false;
+                    }
+                    let ex_scope = crate::requirements::query_deck_scope_suffix(&existing.query);
+                    if ex_scope != req_scope && !allow_unscoped_or_disjunct {
                         return false;
                     }
                     let ex_friendly = format_friendly_group_title(&existing.label);
-                    ex_friendly.starts_with(&req_or_friendly)
+                    let ex_base = crate::requirements::strip_deck_scope_suffix(&ex_friendly);
+                    matches!(
+                        &existing.query,
+                        CardQuery::Or(branches)
+                            if existing.label != "Specifically Named Cards"
+                                && branches.iter().any(|b| b == &req.query)
+                    ) || ex_friendly.starts_with(&req_or_friendly)
                         || ex_friendly.starts_with(&req_or_raw)
                         || existing.label.contains(&req_or_raw)
-                        || existing.label.contains(&req.label)
+                        || ex_base.ends_with(&or_req_friendly)
+                        || ex_base.ends_with(&or_req_raw)
                 })
             })
             .or_else(|| {
                 card_requirements.iter().find(|existing| {
                     !existing.cards.is_empty()
-                        && (existing.query == req.query
-                            || matches!(
-                                &req.query,
-                                CardQuery::NamedCard(id)
-                                    if (existing.label == "Specifically Named Cards"
-                                        && existing.cards.iter().any(|c| c.id == *id))
-                                        || matches!(
-                                            &existing.query,
-                                            CardQuery::And(children)
-                                                if children.contains(&CardQuery::NamedCard(*id))
-                                        )
-                            ))
+                        && matches!(
+                            &req.query,
+                            CardQuery::NamedCard(id)
+                                if (existing.label == "Specifically Named Cards"
+                                    && existing.cards.iter().any(|c| c.id == *id))
+                                    || matches!(
+                                        &existing.query,
+                                        CardQuery::And(children)
+                                            if children.contains(&CardQuery::NamedCard(*id))
+                                    )
+                        )
                 })
             }) {
             existing.clone()
@@ -428,17 +729,276 @@ pub fn expand_requirements_for_drawer(
 
             sort_card_summaries_default(&mut matches, Some(idx_rc));
 
-            if extract_primary_archetype_name(&req.query).is_some() && !matches.is_empty() {
-                if let Some(existing_same_cards) = card_requirements.iter().find(|existing| {
-                    extract_primary_archetype_name(&existing.query).is_some()
+            let matches_existing_pool_or_self_excluded =
+                |existing: &ResolvedRequirementSet| -> bool {
+                    let ex_friendly = format_friendly_group_title(&existing.label);
+                    let ex_base = crate::requirements::strip_deck_scope_suffix(&ex_friendly);
+                    let same_base_title = ex_base == req_base_friendly
+                        || ex_base
+                            .strip_prefix(req_base_friendly)
+                            .is_some_and(|rest| rest.starts_with(" (except "));
+                    if same_base_title
                         && existing.cards.len() == matches.len()
                         && existing
                             .cards
                             .iter()
                             .zip(matches.iter())
                             .all(|(a, b)| a.id == b.id)
-                }) {
-                    existing_same_cards.clone()
+                    {
+                        return true;
+                    }
+                    let is_self_exclusion = matches!(
+                        &existing.query,
+                        CardQuery::Except(_, ex)
+                            if matches!(ex.as_ref(), CardQuery::NamedCard(id) if *id == current_card_id)
+                    );
+                    same_base_title
+                        && is_self_exclusion
+                        && existing.cards.iter().map(|c| c.id).eq(matches
+                            .iter()
+                            .filter(|c| c.id != current_card_id)
+                            .map(|c| c.id))
+                };
+
+            let query_requires_specific_ed_frame = |q: &CardQuery| -> Option<CardType> {
+                use ygo_psct_core::query::CardCategoryFilter;
+                fn find_frame(q: &CardQuery) -> Option<CardType> {
+                    match q {
+                        CardQuery::Category(CardCategoryFilter::FusionMonster) => {
+                            Some(CardType::FUSION)
+                        }
+                        CardQuery::Category(CardCategoryFilter::SynchroMonster) => {
+                            Some(CardType::SYNCHRO)
+                        }
+                        CardQuery::Category(CardCategoryFilter::XyzMonster) => Some(CardType::XYZ),
+                        CardQuery::Category(CardCategoryFilter::LinkMonster) => {
+                            Some(CardType::LINK)
+                        }
+                        CardQuery::Category(CardCategoryFilter::ExtraDeckMonster) => Some(
+                            CardType::FUSION | CardType::SYNCHRO | CardType::XYZ | CardType::LINK,
+                        ),
+                        CardQuery::And(items) => items.iter().find_map(find_frame),
+                        CardQuery::Except(base, _) => find_frame(base),
+                        _ => None,
+                    }
+                }
+                find_frame(q)
+            };
+            let fallback_scope_compatible = |existing: &ResolvedRequirementSet| -> bool {
+                if existing.cards.is_empty() {
+                    return false;
+                }
+                let ex_scope = crate::requirements::query_deck_scope_suffix(&existing.query);
+                if req_scope == " (Extra Deck)" {
+                    if ex_scope == " (Main Deck)" {
+                        return false;
+                    }
+                    if let Some(frame_mask) = query_requires_specific_ed_frame(&req.query) {
+                        existing.cards.iter().all(|c| {
+                            CardType::from_bits_truncate(c.card_type_bits).intersects(frame_mask)
+                        })
+                    } else {
+                        existing.cards.iter().all(|c| {
+                            let ct = CardType::from_bits_truncate(c.card_type_bits);
+                            ct.is_extra_deck() || ct.is_pendulum()
+                        })
+                    }
+                } else if req_scope == " (Main Deck)" {
+                    ex_scope != " (Extra Deck)"
+                        && existing.cards.iter().all(|c| {
+                            !CardType::from_bits_truncate(c.card_type_bits).is_extra_deck()
+                        })
+                } else {
+                    true
+                }
+            };
+
+            if !matches.is_empty() {
+                if let Some(existing_same) = card_requirements
+                    .iter()
+                    .find(|existing| matches_existing_pool_or_self_excluded(existing))
+                {
+                    existing_same.clone()
+                } else if let Some(arch_name) = extract_primary_archetype_name(&req.query) {
+                    let is_unconstrained_req =
+                        crate::requirements::is_unconstrained_archetype_query(
+                            &req.query, arch_name,
+                        );
+                    let is_bare_or_scoped_req = is_unconstrained_req
+                        || is_bare_or_zone_scoped_archetype_query(&req.query, arch_name);
+                    if let Some(existing_same_cards) = card_requirements
+                        .iter()
+                        .find(|existing| {
+                            extract_primary_archetype_name(&existing.query).is_some()
+                                && existing.cards.len() == matches.len()
+                                && existing
+                                    .cards
+                                    .iter()
+                                    .zip(matches.iter())
+                                    .all(|(a, b)| a.id == b.id)
+                        })
+                        .or_else(|| {
+                            if !is_bare_or_scoped_req {
+                                return None;
+                            }
+                            let req_sc = extract_primary_archetype_setcode(&req.query);
+                            let req_monster = query_is_monster_scoped(&req.query);
+                            let req_bare_card = is_bare_card_or_main_deck_card_query(&req.query);
+                            let same_arch = |existing: &ResolvedRequirementSet| {
+                                !existing.cards.is_empty()
+                                    && !existing_violates_req_exclusion(existing)
+                                    && query_mentions_archetype_or_setcode(
+                                        &existing.query,
+                                        arch_name,
+                                        req_sc,
+                                    )
+                            };
+                            let cat_compat = |existing: &ResolvedRequirementSet| {
+                                req_bare_card
+                                    || query_is_monster_scoped(&existing.query) == req_monster
+                            };
+                            card_requirements
+                                .iter()
+                                .find(|existing| {
+                                    same_arch(existing)
+                                        && cat_compat(existing)
+                                        && crate::requirements::query_deck_scope_suffix(
+                                            &existing.query,
+                                        ) == req_scope
+                                        && fallback_scope_compatible(existing)
+                                })
+                                .or_else(|| {
+                                    if req_scope.is_empty() {
+                                        return None;
+                                    }
+                                    card_requirements
+                                        .iter()
+                                        .find(|existing| {
+                                            if !same_arch(existing) || !cat_compat(existing) {
+                                                return false;
+                                            }
+                                            if req_scope == " (Extra Deck)" {
+                                                existing.cards.iter().all(|c| {
+                                                    CardType::from_bits_truncate(c.card_type_bits)
+                                                        .is_extra_deck()
+                                                }) && fallback_scope_compatible(existing)
+                                            } else if req_scope == " (Main Deck)" {
+                                                existing.cards.iter().all(|c| {
+                                                    !CardType::from_bits_truncate(c.card_type_bits)
+                                                        .is_extra_deck()
+                                                })
+                                            } else {
+                                                false
+                                            }
+                                        })
+                                        .or_else(|| {
+                                            if req_scope == " (Extra Deck)" {
+                                                card_requirements
+                                                    .iter()
+                                                    .find(|existing| {
+                                                        same_arch(existing)
+                                                            && cat_compat(existing)
+                                                            && fallback_scope_compatible(existing)
+                                                            && existing.cards.iter().all(|c| {
+                                                                CardType::from_bits_truncate(
+                                                                    c.card_type_bits,
+                                                                )
+                                                                .is_pendulum()
+                                                            })
+                                                    })
+                                                    .or_else(|| {
+                                                        card_requirements.iter().find(|existing| {
+                                                            same_arch(existing)
+                                                                && cat_compat(existing)
+                                                                && crate::requirements::query_deck_scope_suffix(&existing.query).is_empty()
+                                                                && fallback_scope_compatible(existing)
+                                                        })
+                                                    })
+                                            } else if req_scope == " (Main Deck)" {
+                                                card_requirements.iter().find(|existing| {
+                                                    same_arch(existing)
+                                                        && cat_compat(existing)
+                                                        && crate::requirements::query_deck_scope_suffix(&existing.query).is_empty()
+                                                        && existing.cards.iter().all(|c| {
+                                                            !CardType::from_bits_truncate(
+                                                                c.card_type_bits,
+                                                            )
+                                                            .is_extra_deck()
+                                                        })
+                                                })
+                                            } else {
+                                                None
+                                            }
+                                        })
+                                })
+                                .or_else(|| {
+                                    if matches!(req.query, CardQuery::Except(..)) {
+                                        return None;
+                                    }
+                                    card_requirements
+                                        .iter()
+                                        .find(|existing| {
+                                            same_arch(existing)
+                                                && fallback_scope_compatible(existing)
+                                                && query_is_monster_scoped(&existing.query)
+                                                    == req_monster
+                                        })
+                                        .or_else(|| {
+                                            card_requirements.iter().find(|existing| {
+                                                same_arch(existing)
+                                                    && fallback_scope_compatible(existing)
+                                                    && (!(!req_scope.is_empty() && req_monster)
+                                                        || existing.cards.iter().all(|c| {
+                                                            CardType::from_bits_truncate(
+                                                                c.card_type_bits,
+                                                            )
+                                                            .is_monster()
+                                                        }))
+                                            })
+                                        })
+                                })
+                        })
+                    {
+                        existing_same_cards.clone()
+                    } else {
+                        ResolvedRequirementSet {
+                            label: req.label.clone(),
+                            rule_note: req.rule_note.clone(),
+                            query: req.query.clone(),
+                            cards: matches,
+                        }
+                    }
+                } else if let Some(existing_superset_race) = card_requirements
+                    .iter()
+                    .find(|existing| {
+                        !existing.cards.is_empty()
+                            && !existing_violates_req_exclusion(existing)
+                            && crate::requirements::query_deck_scope_suffix(&existing.query)
+                                == req_scope
+                            && query_is_race_subset_of(
+                                &req.query,
+                                &existing.query,
+                                current_card_id,
+                                false,
+                            )
+                    })
+                    .or_else(|| {
+                        if !req_scope.is_empty() {
+                            return None;
+                        }
+                        card_requirements.iter().find(|existing| {
+                            !existing.cards.is_empty()
+                                && !existing_violates_req_exclusion(existing)
+                                && query_is_race_subset_of(
+                                    &req.query,
+                                    &existing.query,
+                                    current_card_id,
+                                    true,
+                                )
+                        })
+                    })
+                {
+                    existing_superset_race.clone()
                 } else {
                     ResolvedRequirementSet {
                         label: req.label.clone(),
@@ -447,6 +1007,34 @@ pub fn expand_requirements_for_drawer(
                         cards: matches,
                     }
                 }
+            } else if let Some(existing_arch_fallback) = extract_primary_archetype_name(&req.query)
+                .and_then(|arch_name| {
+                    let req_sc = extract_primary_archetype_setcode(&req.query);
+                    let req_monster = query_is_monster_scoped(&req.query);
+                    let same_arch = |existing: &ResolvedRequirementSet| {
+                        !existing.cards.is_empty()
+                            && !existing_violates_req_exclusion(existing)
+                            && fallback_scope_compatible(existing)
+                            && query_mentions_archetype_or_setcode(
+                                &existing.query,
+                                arch_name,
+                                req_sc,
+                            )
+                    };
+                    card_requirements
+                        .iter()
+                        .find(|existing| {
+                            same_arch(existing)
+                                && query_is_monster_scoped(&existing.query) == req_monster
+                        })
+                        .or_else(|| {
+                            card_requirements
+                                .iter()
+                                .find(|existing| same_arch(existing))
+                        })
+                })
+            {
+                existing_arch_fallback.clone()
             } else {
                 ResolvedRequirementSet {
                     label: req.label.clone(),

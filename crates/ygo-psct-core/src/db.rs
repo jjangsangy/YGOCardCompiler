@@ -1771,6 +1771,12 @@ pub fn is_negative_or_excluded_card_reference(raw_text: &str, span: crate::types
     }
 
     let prefix_tokens = tokenize_psct(prefix);
+    if prefix_tokens
+        .last()
+        .is_some_and(|t| t.tok == Token::Word && t.slice.eq_ignore_ascii_case("non-"))
+    {
+        return true;
+    }
     let mut idx = prefix_tokens.len();
     while idx > 0 {
         let tok = &prefix_tokens[idx - 1];

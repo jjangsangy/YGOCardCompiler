@@ -624,6 +624,7 @@ fn build_cost_or_target_clause(
                 .find_map(|(rel_i, t)| {
                     let abs_i = pos + 1 + rel_i;
                     let is_cost_v = !t.in_paren
+                        && !t.slice.eq_ignore_ascii_case("discarded")
                         && (matches!(
                             t.tok,
                             Token::ActionVerb(
@@ -1326,7 +1327,7 @@ fn enrich_resolution_semantics(
                     &["both", "players", "discard"],
                     &["discard", "all", "cards", "they", "drew"],
                 ])
-                || (sub_view.has_verb(ActionVerbToken::Discard)
+                || (sub_view.has_any_word(&["discard", "discards", "discarding"])
                     && sub_view.has_seq(&["their", "hand"])));
 
         if !main_has_cannot

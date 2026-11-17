@@ -77,10 +77,17 @@ impl CardType {
         self.contains(CardType::TRAP)
     }
 
+    #[inline]
     pub fn is_extra_deck(self) -> bool {
         self.intersects(CardType::FUSION | CardType::SYNCHRO | CardType::XYZ | CardType::LINK)
     }
 
+    #[inline]
+    pub fn is_main_deck_monster(self) -> bool {
+        self.is_monster() && !self.is_extra_deck()
+    }
+
+    #[inline]
     pub fn is_pendulum(self) -> bool {
         self.contains(CardType::PENDULUM)
     }

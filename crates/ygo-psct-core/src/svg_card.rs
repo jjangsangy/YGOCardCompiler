@@ -525,61 +525,95 @@ pub fn segment_matrix_small_caps(title: &str) -> Vec<TitleSegment> {
     segments
 }
 
-/// Computes the natural Matrix Regular Small Caps width and horizontal condensation factor
-/// `(target_width_px, scale_x)` so card titles match Konami's exact glyph span (`x = 60..60+w`, clamped to `607px`).
-pub fn compute_title_width_and_scale(title: &str) -> (f32, f32) {
-    let mut raw_w = 0.0f32;
-    for ch in title.chars() {
-        let is_sc = ch.is_ascii_lowercase();
-        let upper = ch.to_ascii_uppercase();
-        let w = match upper {
-            'M' | 'W' => {
-                if is_sc {
-                    39.5
-                } else {
-                    48.0
-                }
-            }
-            'I' => {
-                if is_sc {
-                    16.0
-                } else {
-                    19.5
-                }
-            }
-            'J' => {
-                if is_sc {
-                    21.5
-                } else {
-                    26.5
-                }
-            }
-            'L' | 'F' | 'T' | 'P' | 'E' | 'S' => {
-                if is_sc {
-                    28.0
-                } else {
-                    34.0
-                }
-            }
-            'A' | 'B' | 'C' | 'D' | 'G' | 'H' | 'K' | 'N' | 'O' | 'Q' | 'R' | 'U' | 'V' | 'X'
-            | 'Y' | 'Z' => {
-                if is_sc {
-                    33.0
-                } else {
-                    39.5
-                }
-            }
-            ' ' => 17.0,
-            ':' | ';' | '.' | '\'' | '!' | '|' => 12.5,
-            '-' => 19.5,
-            '&' => 35.0,
-            _ => 31.0,
-        };
-        raw_w += w;
+/// Proportional glyph advance in SVG `viewBox` units (`font-size="86"`) calibrated against
+/// `MatrixRegularSmallCaps.woff2` metrics in Chromium.
+#[inline]
+pub fn matrix_small_caps_char_advance(ch: char) -> f32 {
+    match ch {
+        // Uppercase capitals
+        'W' => 54.97,
+        'M' => 48.38,
+        'O' | 'Q' => 40.48,
+        'G' | 'H' => 40.34,
+        'D' | 'N' => 39.67,
+        'U' => 38.84,
+        'K' => 37.05,
+        'A' => 36.13,
+        'X' => 35.83,
+        'P' => 35.55,
+        'R' => 35.25,
+        'B' => 34.61,
+        'V' => 33.75,
+        'T' => 33.33,
+        'Y' => 33.17,
+        'C' => 33.03,
+        'E' => 30.67,
+        'Z' => 30.03,
+        'F' => 29.88,
+        'S' => 28.38,
+        'L' => 28.09,
+        'J' => 20.92,
+        'I' => 19.13,
+        // Small-caps lowercase
+        'w' => 47.58,
+        'm' => 42.00,
+        'o' | 'q' => 35.47,
+        'g' | 'h' => 35.33,
+        'd' | 'n' => 34.79,
+        'u' => 34.05,
+        'k' => 32.53,
+        'a' => 31.75,
+        'x' => 31.53,
+        'p' => 31.31,
+        'r' => 31.03,
+        'b' => 30.45,
+        'v' => 29.81,
+        't' => 29.45,
+        'c' | 'y' => 29.23,
+        'e' => 27.23,
+        'z' => 26.73,
+        'f' => 26.52,
+        's' => 25.30,
+        'l' => 25.02,
+        'j' => 18.98,
+        'i' => 17.41,
+        // Digits, spaces, and punctuation
+        '@' => 46.52,
+        '*' => 33.47,
+        '0'..='9' | '|' | '+' | '=' | '<' | '>' => 33.33,
+        '{' => 33.05,
+        '}' => 67.38,
+        '&' => 31.53,
+        '"' | '#' | '?' => 25.80,
+        '/' => 23.86,
+        '$' => 22.80,
+        '~' => 20.94,
+        '-' | '%' | '(' | ')' | '[' | ']' => 20.92,
+        ' ' => 17.92,
+        '\\' => 17.78,
+        ':' | ';' | '.' | ',' | '\'' | '`' | '!' => 16.70,
+        _ if ch.is_ascii() => 30.00,
+        '\u{0080}'..='\u{024F}' => 40.00,
+        // Greek symbols used in card names (e.g. Vylon / PSY-Framelord / Mathmech)
+        'α' => 55.02,
+        'β' => 50.19,
+        'Ω' => 26.73,
+        _ => 86.00,
     }
-    let natural_chromium_w = (raw_w * 0.928).max(80.0);
-    let target_w = (raw_w * 1.055).clamp(90.0, 607.0);
-    let scale_x = (target_w / natural_chromium_w).clamp(0.48, 1.16);
+}
+
+/// Computes the natural `MatrixRegularSmallCaps` width and horizontal condensation factor
+/// `(target_width_px, scale_x)` so wide card titles exceeding `604px` condense cleanly without
+/// stretching narrower titles.
+pub fn compute_title_width_and_scale(title: &str) -> (f32, f32) {
+    let natural_w: f32 = title.chars().map(matrix_small_caps_char_advance).sum();
+    let clamped_natural_w = natural_w.max(80.0);
+    let target_w = natural_w.clamp(90.0, 607.0);
+    let scale_x = if natural_w > 604.0 {
+        (604.0 / clamped_natural_w).clamp(0.48, 1.0)
+    } else {
+        1.0
+    };
     (target_w, scale_x)
 }
 

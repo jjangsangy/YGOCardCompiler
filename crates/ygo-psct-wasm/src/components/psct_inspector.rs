@@ -666,10 +666,14 @@ pub fn PsctBlocksView(
                     let is_span_active = active_effect_span
                         .and_then(|s| s())
                         .is_some_and(|sp| sp == span);
-                    let eff_cls = if is_span_active {
-                        "psct-block psct-effect clause-step-active"
-                    } else {
-                        "psct-block psct-effect"
+                    let is_bullets_only = sentences.is_empty() && !bullets.is_empty();
+                    let eff_cls = match (is_span_active, is_bullets_only) {
+                        (true, true) => {
+                            "psct-block psct-effect psct-effect-bullets-only clause-step-active"
+                        }
+                        (true, false) => "psct-block psct-effect clause-step-active",
+                        (false, true) => "psct-block psct-effect psct-effect-bullets-only",
+                        (false, false) => "psct-block psct-effect",
                     };
                     rsx! {
                         div {

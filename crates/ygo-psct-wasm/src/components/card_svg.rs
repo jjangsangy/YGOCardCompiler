@@ -7,9 +7,314 @@ use ygo_psct_core::svg_card::compute_card_svg_layout;
 use ygo_psct_core::types::{Block, CardData, CardDocument, ConjunctionKind, LinkMarkers, Span};
 use ygo_psct_core::visualizer::VisualStep;
 
-/// Computes `(font_size_px, line_height)` so short and medium PSCT/flavor blocks fit cleanly
-/// inside `box_w × box_h` without clipping, while dense multi-effect cards clamp to a readable
-/// floor (`min_px`) and scroll vertically via `.ygo-lore-box` (`overflow-y: auto`).
+/// Maximum allowed font-size difference (in SVG `viewBox` px) between the Pendulum Effect box
+/// and Monster Lore box on dual-box Pendulum cards so intra-card typography stays cohesive.
+pub(crate) const MAX_PENDULUM_LORE_FONT_DELTA_PX: f32 = 1.5;
+
+/// Clamps the larger lore box's font size within `MAX_PENDULUM_LORE_FONT_DELTA_PX` of the smaller box.
+#[inline]
+pub(crate) fn couple_pendulum_and_monster_lore_px(pend_px: f32, monster_px: f32) -> (f32, f32) {
+    let lo = pend_px.min(monster_px);
+    let cap = lo + MAX_PENDULUM_LORE_FONT_DELTA_PX;
+    (pend_px.min(cap), monster_px.min(cap))
+}
+
+/// Proportional glyph advance in `em` units calibrated against `MatrixBook.woff2` in Chromium.
+#[inline]
+fn matrix_book_char_em(ch: char) -> f32 {
+    match ch {
+        'W' => 0.92,
+        '@' => 0.83,
+        'M' => 0.80,
+        'm' => 0.79,
+        'w' => 0.72,
+        'G' | 'N' | 'O' | 'Q' => 0.67,
+        'D' | 'H' | 'U' => 0.65,
+        'A' | 'K' | 'X' | '&' => 0.60,
+        'B' | 'P' | 'R' | 'V' | 'Y' | '0' | '6' | '8' | '9' | '%' | 'n' | 'o' => 0.56,
+        'C' | 'b' | 'd' | 'h' | 'p' | 'q' | 'u' => 0.54,
+        'E' | 'F' | 'T' | 'Z' | 'a' | 'e' | 'g' | 'k' | 'v' | 'x' | 'y' | '4' => 0.50,
+        'L' | 'S' | 'c' | '2' | '3' | '5' | '7' | '#' | '$' | '?' | '/' | '\\' => 0.45,
+        's' | 'z' | '+' | '*' | '-' | '=' | '<' | '>' | '"' => 0.39,
+        'J' | 'r' | 't' => 0.36,
+        '1' | 'I' | 'f' | '(' | ')' | '!' | '|' | '{' | '}' => 0.32,
+        'i' | 'j' | 'l' => 0.27,
+        '[' | ']' => 0.25,
+        ',' | '.' | ':' | ';' | '\'' => 0.23,
+        ' ' => 0.205,
+        _ if ch.is_ascii() => 0.46,
+        // OCG circled effect numbers ①..⑩, bullet marker ●, and non-ASCII symbols
+        _ => 1.00,
+    }
+}
+
+/// Proportional glyph advance in `em` units calibrated against `ITCStoneSerifMediumItalic.woff2`.
+#[inline]
+fn stone_italic_char_em(ch: char) -> f32 {
+    match ch {
+        'W' => 1.07,
+        '%' => 0.91,
+        'M' => 0.89,
+        'm' => 0.86,
+        'D' | 'H' | 'N' | '&' | '@' => 0.76,
+        'G' | 'O' | 'Q' | 'X' | 'w' => 0.74,
+        'C' | 'U' | 'V' => 0.71,
+        'A' | 'K' => 0.67,
+        'T' | 'Y' | 'Z' => 0.65,
+        'B' | 'R' => 0.61,
+        'E' | 'L' | 'P' | '0'..='9' | 'h' | 'n' | '#' | '$' | '+' | '<' | '=' | '>' | '~' => 0.57,
+        'F' | 'a' | 'b' | 'd' | 'u' => 0.54,
+        'S' | 'k' | 'o' | 'p' | 'q' | 'v' | 'x' | 'y' | 'z' | '*' | '_' => 0.50,
+        'c' | 'e' | 'g' | 's' | '/' | '?' => 0.43,
+        'f' | 'r' | 't' | 'I' | 'J' | '(' | ')' | '-' | '[' | ']' | '{' | '}' | '!' | '"' => 0.34,
+        'i' | 'j' | 'l' | ',' | '.' | ':' | ';' | '\'' | '|' => 0.29,
+        ' ' => 0.22,
+        _ if ch.is_ascii() => 0.48,
+        _ => 1.00,
+    }
+}
+
+#[inline]
+fn lore_line_height_for_px(px: f32) -> f32 {
+    if px >= 22.0 {
+        1.18
+    } else if px >= 19.5 {
+        1.15
+    } else if px >= 17.0 {
+        1.13
+    } else if px >= 14.5 {
+        1.10
+    } else {
+        1.08
+    }
+}
+
+/// Zero-allocation greedy word-wrap line counter over borrowed slices of `raw_text`.
+fn count_wrapped_lines_iter<'a, I>(
+    segments: I,
+    prefix_em: f32,
+    max_line_px: f32,
+    char_px_scale: f32,
+    char_em_fn: fn(char) -> f32,
+) -> f32
+where
+    I: IntoIterator<Item = &'a str>,
+{
+    let space_px = char_em_fn(' ') * char_px_scale;
+    let mut line_px = prefix_em * char_px_scale;
+    let mut has_word = line_px > 0.0;
+    let mut total_lines = 0u32;
+    let mut saw_any_text = false;
+
+    for seg in segments {
+        let trimmed = seg.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        for (line_idx, phys_line) in trimmed.lines().enumerate() {
+            let pl = phys_line.trim();
+            if pl.is_empty() {
+                continue;
+            }
+            if line_idx > 0 {
+                total_lines += 1;
+                line_px = 0.0;
+                has_word = false;
+            }
+            saw_any_text = true;
+            for word in pl.split_whitespace() {
+                let word_px = word
+                    .chars()
+                    .map(|ch| char_em_fn(ch) * char_px_scale)
+                    .sum::<f32>()
+                    + 0.08;
+                if has_word && line_px + space_px + word_px > max_line_px {
+                    total_lines += 1;
+                    line_px = word_px;
+                } else {
+                    if has_word {
+                        line_px += space_px;
+                    }
+                    line_px += word_px;
+                    has_word = true;
+                }
+                while line_px > max_line_px {
+                    total_lines += 1;
+                    line_px -= max_line_px;
+                }
+            }
+        }
+    }
+
+    if saw_any_text {
+        (total_lines + 1) as f32
+    } else {
+        0.0
+    }
+}
+
+/// Estimates the rendered height (in SVG `viewBox` user units) of `blocks` at `(px, lh)`.
+pub(crate) fn estimate_lore_blocks_height(
+    blocks: &[Block],
+    raw_text: &str,
+    box_w: f32,
+    px: f32,
+    lh: f32,
+) -> f32 {
+    let usable_w = (box_w - 8.5).max(120.0);
+    let bullet_usable_w = (usable_w - 8.0).max(100.0);
+    let matrix_scale = px * 1.005;
+    let italic_scale = px * 0.995;
+
+    let mut total_lines = 0.0f32;
+    let mut total_margins = 0.0f32;
+    let mut rendered_blocks = 0u32;
+
+    for block in blocks {
+        match block {
+            Block::HeaderMarker { .. } | Block::TriviaGap { .. } => continue,
+            Block::FlavorOrReminder { span, .. } => {
+                let lines = count_wrapped_lines_iter(
+                    std::iter::once(span.slice(raw_text)),
+                    0.0,
+                    usable_w,
+                    italic_scale,
+                    stone_italic_char_em,
+                );
+                if lines > 0.0 {
+                    total_lines += lines;
+                    rendered_blocks += 1;
+                }
+            }
+            Block::NumberedEffect {
+                sentences,
+                bullets,
+                trailing_sentences,
+                ..
+            } => {
+                rendered_blocks += 1;
+                if bullets.is_empty() {
+                    let segs = sentences
+                        .iter()
+                        .chain(trailing_sentences.iter())
+                        .map(|s| s.span.slice(raw_text));
+                    total_lines += count_wrapped_lines_iter(
+                        segs,
+                        1.25,
+                        usable_w,
+                        matrix_scale,
+                        matrix_book_char_em,
+                    )
+                    .max(1.0);
+                } else if sentences.is_empty() {
+                    // `.psct-effect-bullets-only` keeps the first bullet inline immediately after `①`: `① ● ...`
+                    for (b_idx, bullet) in bullets.iter().enumerate() {
+                        let b_segs = std::iter::once(bullet.span.slice(raw_text)).chain(
+                            bullet
+                                .trailing_sentences
+                                .iter()
+                                .map(|s| s.span.slice(raw_text)),
+                        );
+                        if b_idx == 0 {
+                            total_lines += count_wrapped_lines_iter(
+                                b_segs,
+                                2.40,
+                                usable_w,
+                                matrix_scale,
+                                matrix_book_char_em,
+                            )
+                            .max(1.0);
+                        } else {
+                            total_lines += count_wrapped_lines_iter(
+                                b_segs,
+                                1.15,
+                                bullet_usable_w,
+                                matrix_scale,
+                                matrix_book_char_em,
+                            )
+                            .max(1.0);
+                            total_margins += 1.0;
+                        }
+                    }
+                    if !trailing_sentences.is_empty() {
+                        let trail_segs = trailing_sentences.iter().map(|s| s.span.slice(raw_text));
+                        total_lines += count_wrapped_lines_iter(
+                            trail_segs,
+                            0.0,
+                            usable_w,
+                            matrix_scale,
+                            matrix_book_char_em,
+                        )
+                        .max(1.0);
+                    }
+                } else {
+                    let lead_segs = sentences.iter().map(|s| s.span.slice(raw_text));
+                    total_lines += count_wrapped_lines_iter(
+                        lead_segs,
+                        1.25,
+                        usable_w,
+                        matrix_scale,
+                        matrix_book_char_em,
+                    )
+                    .max(1.0);
+                    total_margins += 2.0;
+                    for (b_idx, bullet) in bullets.iter().enumerate() {
+                        let b_segs = std::iter::once(bullet.span.slice(raw_text)).chain(
+                            bullet
+                                .trailing_sentences
+                                .iter()
+                                .map(|s| s.span.slice(raw_text)),
+                        );
+                        total_lines += count_wrapped_lines_iter(
+                            b_segs,
+                            1.15,
+                            bullet_usable_w,
+                            matrix_scale,
+                            matrix_book_char_em,
+                        )
+                        .max(1.0);
+                        if b_idx + 1 < bullets.len() {
+                            total_margins += 1.0;
+                        }
+                    }
+                    if !trailing_sentences.is_empty() {
+                        let trail_segs = trailing_sentences.iter().map(|s| s.span.slice(raw_text));
+                        total_lines += count_wrapped_lines_iter(
+                            trail_segs,
+                            0.0,
+                            usable_w,
+                            matrix_scale,
+                            matrix_book_char_em,
+                        )
+                        .max(1.0);
+                    }
+                }
+            }
+            _ => {
+                let lines = count_wrapped_lines_iter(
+                    std::iter::once(block.span().slice(raw_text)),
+                    0.0,
+                    usable_w,
+                    matrix_scale,
+                    matrix_book_char_em,
+                );
+                if lines > 0.0 {
+                    total_lines += lines;
+                    rendered_blocks += 1;
+                }
+            }
+        }
+    }
+
+    if rendered_blocks > 1 {
+        total_margins += (rendered_blocks - 1) as f32 * 1.5;
+    }
+
+    total_lines * (px * lh) + total_margins
+}
+
+/// Computes uniform `(font_size_px, line_height)` so all blocks inside `box_w × box_h`
+/// render at one identical prose font size and fit completely without clipping above `ATK/DEF`.
 pub(crate) fn fit_lore_box_typography(
     blocks: &[Block],
     raw_text: &str,
@@ -18,91 +323,17 @@ pub(crate) fn fit_lore_box_typography(
     initial_px: f32,
     min_px: f32,
 ) -> (f32, f32) {
-    let usable_w = (box_w - 11.0).max(120.0);
-    let usable_h = (box_h - 8.0).max(40.0);
-    let mut px = initial_px.max(min_px);
-
-    let is_hover_fit = min_px < 24.0;
-    let glyph_factor = if is_hover_fit { 0.53 } else { 0.45 };
+    let usable_h = (box_h - 4.0).max(36.0);
+    let floor_px = min_px.max(9.5);
+    let mut px = initial_px.max(floor_px);
 
     loop {
-        let lh = if px >= 31.0 {
-            1.26
-        } else if px >= 28.5 {
-            1.24
-        } else if px >= 26.0 {
-            1.22
-        } else if px >= 25.0 {
-            1.20
-        } else if px >= 21.0 {
-            1.15
-        } else if px >= 17.5 {
-            1.12
-        } else if px >= 15.0 {
-            1.09
-        } else {
-            1.06
-        };
-        // Proportional book-serif glyph advance (`MatrixBook` / `ITCStoneSerifMediumItalic`)
-        let chars_per_line = (usable_w / (px * glyph_factor)).floor().max(20.0);
-        let bullet_chars_per_line = ((usable_w - 22.0).max(100.0) / (px * glyph_factor))
-            .floor()
-            .max(18.0);
-        let mut total_lines = 0.0f32;
-        let mut total_margins = 0.0f32;
-        let (mat_margin, blk_margin) = if is_hover_fit { (3.0, 2.5) } else { (3.5, 2.0) };
-
-        for block in blocks {
-            match block {
-                Block::HeaderMarker { .. } | Block::TriviaGap { .. } => continue,
-                Block::MaterialLine { span, .. } | Block::SummonCondition { span, .. } => {
-                    let text = span.slice(raw_text).trim();
-                    for line in text.lines() {
-                        let c = line.trim().chars().count().max(1) as f32;
-                        total_lines += (c / chars_per_line).ceil().max(1.0);
-                    }
-                    total_margins += mat_margin;
-                }
-                Block::NumberedEffect {
-                    sentences,
-                    bullets,
-                    trailing_sentences,
-                    ..
-                } if is_hover_fit && !bullets.is_empty() => {
-                    if !sentences.is_empty() || !trailing_sentences.is_empty() {
-                        let mut lead_chars = 3usize;
-                        for sent in sentences.iter().chain(trailing_sentences.iter()) {
-                            lead_chars += sent.span.slice(raw_text).trim().chars().count() + 1;
-                        }
-                        total_lines += (lead_chars as f32 / chars_per_line).ceil().max(1.0);
-                    }
-                    total_margins += 2.0;
-                    for bullet in bullets {
-                        let b_text = bullet.span.slice(raw_text).trim();
-                        for line in b_text.lines() {
-                            let c = line.trim().chars().count().max(1) as f32 + 3.0;
-                            total_lines += (c / bullet_chars_per_line).ceil().max(1.0);
-                        }
-                        total_margins += 1.8;
-                    }
-                    total_margins += blk_margin;
-                }
-                _ => {
-                    let text = block.span().slice(raw_text).trim();
-                    for line in text.lines() {
-                        let c = line.trim().chars().count().max(1) as f32;
-                        total_lines += (c / chars_per_line).ceil().max(1.0);
-                    }
-                    total_margins += blk_margin;
-                }
-            }
-        }
-
-        let est_h = total_lines * (px * lh) + total_margins;
-        if est_h <= usable_h || px <= min_px {
+        let lh = lore_line_height_for_px(px);
+        let est_h = estimate_lore_blocks_height(blocks, raw_text, box_w, px, lh);
+        if est_h <= usable_h || px <= floor_px {
             return (px, lh);
         }
-        px = (px - 0.5).max(min_px);
+        px = (px - 0.25).max(floor_px);
     }
 }
 
@@ -139,7 +370,7 @@ pub fn CardSvgView(
     let monster_indexed = index_blocks_with_offset(&document.monster_blocks, &mut step_cursor);
 
     let is_light_title = style.title_hex == "#FFFFFF";
-    let compress_title = layout.title_target_width >= 605.0 || card.name.chars().count() >= 19;
+    let compress_title = layout.title_target_width >= 604.0;
 
     let resolved_art_url = art_url.filter(|_| card.id > 0 && card.id != 99999999);
     let data_art_url = resolved_art_url.as_deref().unwrap_or("");
@@ -169,57 +400,64 @@ pub fn CardSvgView(
     };
 
     // Lore box foreignObject coordinates (matching yugilife Series-10 template.json,
-    // with clean vertical margins below [Race/Type] header at y=913 and above ATK/DEF line at y=1078)
+    // with clean vertical margins below [Race/Type] header at y=912 and above ATK/DEF line at y=1078)
     let lore_fo_y = if layout.monster_type_line.is_some() {
-        920
+        917
     } else {
-        893
+        892
     };
     let lore_fo_h = if layout.footer_stat_line.is_some() {
-        150
+        158
     } else if layout.monster_type_line.is_some() {
-        188
+        192
     } else {
-        216
+        218
     };
     let lore_div_cls = if style.is_normal_monster {
         "ygo-lore-box ygo-normal-flavor-lore"
     } else {
         "ygo-lore-box"
     };
-    // Screen-readable multi-block typography inside the 689px SVG lore box viewport:
-    // short/medium texts fit at 28px–32.5px (~12.7px–14.8px on screen), while dense effects
-    // clamp at a 26.5px floor (~12.1px on screen) on the hero stage and scroll smoothly via `overflow-y: auto`.
-    // In floating hover preview mode (`is_hover_preview`), the floor lowers to 16.5px so dense effects fit
-    // completely inside the non-scrolling card preview without clipping.
-    let initial_lore_px = if style.is_normal_monster {
-        lb.font_size_px.clamp(28.0, 32.5)
-    } else {
-        lb.font_size_px.clamp(26.5, 32.0)
-    };
-    let lore_min_px = if is_hover_preview { 12.5 } else { 26.5 };
-    let (formatted_px, formatted_lh) = fit_lore_box_typography(
+    // Authentic Series-10 lore typography inside the 689px SVG lore box (`813x1185` viewBox):
+    // short Normal/Effect texts sit cleanly below the 23.5px `[Race/Type]` header at 22.5px–24.0px,
+    // while medium and dense multi-effect cards scale smoothly down to fit 100% of their text
+    // above the `ATK/DEF` footer line (`scrollHeight <= clientHeight`) with uniform intra-box prose size.
+    let _ = lb;
+    let max_lore_px = if style.is_normal_monster { 24.0 } else { 22.5 };
+    let lore_min_px = 11.0;
+    let (raw_mon_px, _) = fit_lore_box_typography(
         &document.monster_blocks,
         &document.raw_text,
         689.0,
         lore_fo_h as f32,
-        initial_lore_px,
+        max_lore_px,
         lore_min_px,
     );
-    let lore_inline_style = format!(
-        "font-size: {:.1}px; line-height: {:.2};",
-        formatted_px, formatted_lh
-    );
-    let pend_min_px = if is_hover_preview { 12.5 } else { 24.5 };
-    let (pend_px, pend_lh) = fit_lore_box_typography(
+    let max_pend_px = 21.0;
+    let pend_min_px = 10.5;
+    let (raw_pend_px, _) = fit_lore_box_typography(
         &document.pendulum_blocks,
         &document.raw_text,
-        561.0,
-        114.0,
-        26.5,
+        563.0,
+        115.0,
+        max_pend_px,
         pend_min_px,
     );
-    let pend_inline_style = format!("font-size: {:.1}px; line-height: {:.2};", pend_px, pend_lh);
+    let (pend_px, formatted_px) = if style.is_pendulum
+        && !document.pendulum_blocks.is_empty()
+        && !document.monster_blocks.is_empty()
+    {
+        couple_pendulum_and_monster_lore_px(raw_pend_px, raw_mon_px)
+    } else {
+        (raw_pend_px, raw_mon_px)
+    };
+    let formatted_lh = lore_line_height_for_px(formatted_px);
+    let pend_lh = lore_line_height_for_px(pend_px);
+    let lore_inline_style = format!(
+        "font-size: {:.2}px; line-height: {:.2};",
+        formatted_px, formatted_lh
+    );
+    let pend_inline_style = format!("font-size: {:.2}px; line-height: {:.2};", pend_px, pend_lh);
     let art_preserve_aspect_ratio = if style.is_pendulum {
         "xMidYMin slice"
     } else {
@@ -555,15 +793,18 @@ pub fn CardSvgView(
                     "{layout.right_scale}"
                 }
                 foreignObject {
-                    x: "126",
+                    x: "125",
                     y: "748",
-                    width: "561",
-                    height: "114",
+                    width: "563",
+                    height: "115",
                     for card_id in [card.id] {
                         div {
                             key: "pend-lore-box-{card_id}",
                             "data-card-id": "{card_id}",
-                            class: "ygo-lore-box ygo-pendulum-lore",
+                            "data-base-font-px": "{pend_px:.2}",
+                            "data-max-font-px": "{max_pend_px:.2}",
+                            "data-base-line-height": "{pend_lh:.2}",
+                            class: "ygo-lore-box ygo-pendulum-lore ygo-pendulum-lore-box",
                             style: "{pend_inline_style}",
                             PsctBlocksView {
                                 raw_text: document.raw_text.clone(),
@@ -587,10 +828,11 @@ pub fn CardSvgView(
             // 8. Monster Type Header `[Psychic/Effect]`, `[Warrior/Synchro/Effect]`, etc.
             if let Some(type_line) = layout.monster_type_line {
                 text {
-                    x: "63",
-                    y: "913",
+                    class: "ygo-type-line",
+                    x: "62",
+                    y: "912",
                     "font-family": "'StoneSerifITCTTBold-ArtificialSC', 'ITCStoneSerifStdBold', 'Cinzel', 'Palatino', serif",
-                    "font-size": "23",
+                    "font-size": "23.5",
                     "font-weight": "700",
                     "letter-spacing": "0.2",
                     fill: "#0E0A08",
@@ -608,6 +850,9 @@ pub fn CardSvgView(
                     div {
                         key: "lore-box-{card_id}",
                         "data-card-id": "{card_id}",
+                        "data-base-font-px": "{formatted_px:.2}",
+                        "data-max-font-px": "{max_lore_px:.2}",
+                        "data-base-line-height": "{formatted_lh:.2}",
                         class: "{lore_div_cls}",
                         style: "{lore_inline_style}",
                         PsctBlocksView {
@@ -639,6 +884,7 @@ pub fn CardSvgView(
                     "stroke-width": "2.2",
                 }
                 text {
+                    class: "ygo-atk-def-text",
                     x: "749",
                     y: "1105",
                     "text-anchor": "end",
@@ -683,59 +929,649 @@ mod tests {
     use ygo_psct_core::db::CardIndex;
 
     #[test]
-    fn fit_lore_box_typography_preserves_readable_sizes_and_scroll_floor() {
+    fn fit_lore_box_typography_fits_all_card_archetypes_within_series_10_bounds() {
+        use ygo_psct_core::types::{Attribute, CardType, Race};
+
         let index = CardIndex::builtin_demo_index();
 
-        // Dark Magician (Normal Monster, short flavor text)
+        let make_card = |id: u32, name: &str, card_type: CardType, desc: &str| CardData {
+            id,
+            name: name.to_string(),
+            desc: desc.to_string(),
+            card_type,
+            atk: 2500,
+            def: 2000,
+            level: 8,
+            race: Race::SPELLCASTER,
+            attribute: Attribute::DARK,
+            setcode: 0,
+            alias: 0,
+            conditional_alias: None,
+            art: None,
+            release_date: 1500,
+        };
+
+        // 1. Dark Magician (Normal Monster, short flavor text)
         let dm = index.get_card(46986414).expect("Dark Magician");
         let dm_doc = compile_card(dm, Some(&index));
-        let dm_layout = compute_card_svg_layout(dm);
         let (dm_px, dm_lh) = fit_lore_box_typography(
             &dm_doc.monster_blocks,
             &dm_doc.raw_text,
             689.0,
-            150.0,
-            dm_layout.lore_box.font_size_px.clamp(28.0, 32.5),
-            26.5,
+            158.0,
+            24.0,
+            11.0,
         );
         assert!(
-            dm_px >= 32.0,
-            "Dark Magician flavor text should render at >= 32px SVG units, got {dm_px}"
+            (23.5..=24.0).contains(&dm_px),
+            "Dark Magician flavor text should use crisp ~24px Series-10 ceiling, got {dm_px}"
         );
-        assert!(dm_lh >= 1.24);
+        assert!(
+            estimate_lore_blocks_height(
+                &dm_doc.monster_blocks,
+                &dm_doc.raw_text,
+                689.0,
+                dm_px,
+                dm_lh
+            ) <= 154.0
+        );
 
-        // Red-Eyes Dark Dragoon (dense 5-effect Fusion Monster)
+        // 2. Relinquished Anima (Link-1 with material line + effect + HOPT)
+        let anima = make_card(
+            94259633,
+            "Relinquished Anima",
+            CardType::MONSTER | CardType::LINK | CardType::EFFECT,
+            "1 Level 1 monster, except a Token\nYou can target 1 face-up monster this card points to; equip that face-up monster to this card (max. 1). You can only use this effect of \"Relinquished Anima\" once per turn. This card gains ATK equal to that equipped monster's.",
+        );
+        let anima_doc = compile_card(&anima, Some(&index));
+        assert!(anima_doc
+            .monster_blocks
+            .iter()
+            .any(|b| matches!(b, Block::MaterialLine { .. })));
+        let (anima_px, anima_lh) = fit_lore_box_typography(
+            &anima_doc.monster_blocks,
+            &anima_doc.raw_text,
+            689.0,
+            158.0,
+            22.5,
+            11.0,
+        );
+        assert!(
+            (18.5..=22.5).contains(&anima_px),
+            "unexpected Anima px={anima_px}"
+        );
+        assert!(
+            estimate_lore_blocks_height(
+                &anima_doc.monster_blocks,
+                &anima_doc.raw_text,
+                689.0,
+                anima_px,
+                anima_lh
+            ) <= 154.0
+        );
+
+        // 3. Witchcrafter Vice-Madame (Fusion with material line + Quick Effect + 3 bullets)
+        let vice = make_card(
+            9603252,
+            "Witchcrafter Vice-Madame",
+            CardType::MONSTER | CardType::FUSION | CardType::EFFECT,
+            "1 \"Witchcrafter\" monster + 1 Spellcaster monster\nWhen a Spell Card or effect, or a non-Fusion Spellcaster monster effect, is activated (Quick Effect): You can activate 1 of these effects (but you can only use each effect of \"Witchcrafter Vice-Madame\" once per turn).\n● Destroy 1 card on the field.\n● Special Summon 1 Level 6 or lower \"Witchcrafter\" monster from your hand or Deck.\n● Add 1 \"Witchcrafter\" Spell/Trap from your GY to your hand.",
+        );
+        let vice_doc = compile_card(&vice, Some(&index));
+        assert!(vice_doc
+            .monster_blocks
+            .iter()
+            .any(|b| matches!(b, Block::MaterialLine { .. })));
+        let (vice_px, vice_lh) = fit_lore_box_typography(
+            &vice_doc.monster_blocks,
+            &vice_doc.raw_text,
+            689.0,
+            158.0,
+            22.5,
+            11.0,
+        );
+        assert!(
+            (15.5..=20.0).contains(&vice_px),
+            "Witchcrafter Vice-Madame must scale down to fit all 3 bullets without clipping, got {vice_px}"
+        );
+        assert!(
+            estimate_lore_blocks_height(
+                &vice_doc.monster_blocks,
+                &vice_doc.raw_text,
+                689.0,
+                vice_px,
+                vice_lh
+            ) <= 154.0
+        );
+
+        // 4. Hyperinvoked Aeon / Chorozom (Fusion with material line + 2 effects + HOPT restriction)
+        let chorozom = make_card(
+            33166263,
+            "Hyperinvoked Aeon",
+            CardType::MONSTER | CardType::FUSION | CardType::EFFECT,
+            "2+ Fusion Monsters with different Attributes\nIf this card is Fusion Summoned: You can banish cards from the field and/or GYs, up to the number of monsters used as material, then if you used 3 or more materials, you can look at your opponent's Extra Deck and banish up to 3 cards from it. (Quick Effect): You can declare 1 Attribute; all other monsters on the field become that Attribute until the end of this turn. You can only use 1 \"Hyperinvoked Aeon\" effect per turn, and only once that turn.",
+        );
+        let chorozom_doc = compile_card(&chorozom, Some(&index));
+        assert!(chorozom_doc
+            .monster_blocks
+            .iter()
+            .any(|b| matches!(b, Block::MaterialLine { .. })));
+        assert!(chorozom_doc
+            .monster_blocks
+            .iter()
+            .any(|b| matches!(b, Block::RestrictionBlock { .. })));
+        let (chorozom_px, chorozom_lh) = fit_lore_box_typography(
+            &chorozom_doc.monster_blocks,
+            &chorozom_doc.raw_text,
+            689.0,
+            158.0,
+            22.5,
+            11.0,
+        );
+        assert!(
+            (15.0..=19.0).contains(&chorozom_px),
+            "Hyperinvoked Aeon (Chorozom) must scale down below 19px to fit above ATK/DEF without clipping, got {chorozom_px}"
+        );
+        assert!(
+            estimate_lore_blocks_height(
+                &chorozom_doc.monster_blocks,
+                &chorozom_doc.raw_text,
+                689.0,
+                chorozom_px,
+                chorozom_lh,
+            ) <= 154.0
+        );
+
+        // 5. Accesscode Talker (Link-4 in builtin demo index) & Pot of Prosperity (Spell in 218px box)
+        let access = index.get_card(86066372).expect("Accesscode Talker");
+        let access_doc = compile_card(access, Some(&index));
+        let (access_px, access_lh) = fit_lore_box_typography(
+            &access_doc.monster_blocks,
+            &access_doc.raw_text,
+            689.0,
+            158.0,
+            22.5,
+            11.0,
+        );
+        assert!(
+            estimate_lore_blocks_height(
+                &access_doc.monster_blocks,
+                &access_doc.raw_text,
+                689.0,
+                access_px,
+                access_lh
+            ) <= 154.0
+        );
+
+        let prosperity = make_card(
+            84211599,
+            "Pot of Prosperity",
+            CardType::SPELL,
+            "Banish 3 or 6 cards of your choice from your Extra Deck, face-down; for the rest of this turn after this card resolves, any damage your opponent takes is halved, also excavate cards from the top of your Deck equal to the number of cards banished, add 1 excavated card to your hand, place the rest on the bottom of your Deck in any order. You can only activate 1 \"Pot of Prosperity\" per turn. You cannot draw cards by card effects the turn you activate this card.",
+        );
+        let prosperity_doc = compile_card(&prosperity, Some(&index));
+        let (prosperity_px, prosperity_lh) = fit_lore_box_typography(
+            &prosperity_doc.monster_blocks,
+            &prosperity_doc.raw_text,
+            689.0,
+            218.0,
+            22.5,
+            11.0,
+        );
+        assert!(
+            prosperity_px > chorozom_px,
+            "Spell lore box (218px height, no ATK/DEF strip) should allow larger text ({prosperity_px}) than 496-char monster ({chorozom_px})"
+        );
+        assert!(
+            estimate_lore_blocks_height(
+                &prosperity_doc.monster_blocks,
+                &prosperity_doc.raw_text,
+                689.0,
+                prosperity_px,
+                prosperity_lh,
+            ) <= 214.0
+        );
+
+        // 6. Dense multi-effect & Pendulum boss monsters (Red-Eyes Dark Dragoon, Nirvana High Paladin, Endymion)
         let dragoon = index.get_card(37818794).expect("Red-Eyes Dark Dragoon");
         let dragoon_doc = compile_card(dragoon, Some(&index));
-        let dragoon_layout = compute_card_svg_layout(dragoon);
         let (dragoon_px, dragoon_lh) = fit_lore_box_typography(
             &dragoon_doc.monster_blocks,
             &dragoon_doc.raw_text,
             689.0,
-            150.0,
-            dragoon_layout.lore_box.font_size_px.clamp(26.5, 32.0),
-            26.5,
+            158.0,
+            22.5,
+            11.0,
         );
         assert!(
-            dragoon_px >= 26.5,
-            "Dense effect monster must clamp at readable >= 26.5px floor (to scroll), got {dragoon_px}"
+            (13.0..=18.0).contains(&dragoon_px),
+            "unexpected Dragoon px={dragoon_px}"
         );
-        assert!(dragoon_lh >= 1.20);
+        assert!(
+            estimate_lore_blocks_height(
+                &dragoon_doc.monster_blocks,
+                &dragoon_doc.raw_text,
+                689.0,
+                dragoon_px,
+                dragoon_lh
+            ) <= 154.0
+        );
 
-        // Astrograph Sorcerer (Pendulum Effect + Monster Effect)
-        let astro = index.get_card(76794549).expect("Astrograph Sorcerer");
-        let astro_doc = compile_card(astro, Some(&index));
-        let (pend_px, _) = fit_lore_box_typography(
-            &astro_doc.pendulum_blocks,
-            &astro_doc.raw_text,
-            561.0,
-            114.0,
-            26.5,
-            24.5,
+        let nirvana = make_card(
+            80896940,
+            "Nirvana High Paladin",
+            CardType::MONSTER | CardType::SYNCHRO | CardType::PENDULUM | CardType::EFFECT,
+            "[ Pendulum Effect ]\nIf a Pendulum Monster you control attacks, for that battle, it cannot be destroyed by battle, also you take no battle damage. At the end of the Damage Step, if a Pendulum Monster you control attacked: All monsters your opponent currently controls lose ATK equal to that attacking monster's ATK, until the end of this turn.\n----------------------------------------\n[ Monster Effect ]\n1 Tuner + 1+ non-Tuner Synchro Monsters\nFor this card's Synchro Summon, you can treat 1 Pendulum Summoned Pendulum Monster you control as a Tuner. If this card is Synchro Summoned using a Pendulum Summoned Pendulum Monster Tuner: You can target 1 card in your GY; add it to your hand. When this card destroys an opponent's monster by battle: You can halve your opponent's LP. If this card in the Monster Zone is destroyed by battle or card effect: You can place this card in your Pendulum Zone.",
+        );
+        let nirvana_doc = compile_card(&nirvana, Some(&index));
+        let (nirv_pend_px, nirv_pend_lh) = fit_lore_box_typography(
+            &nirvana_doc.pendulum_blocks,
+            &nirvana_doc.raw_text,
+            563.0,
+            115.0,
+            21.0,
+            10.5,
+        );
+        let (nirv_mon_px, nirv_mon_lh) = fit_lore_box_typography(
+            &nirvana_doc.monster_blocks,
+            &nirvana_doc.raw_text,
+            689.0,
+            158.0,
+            22.5,
+            11.0,
         );
         assert!(
-            pend_px >= 24.5,
-            "Pendulum lore box must clamp at readable >= 24.5px floor, got {pend_px}"
+            estimate_lore_blocks_height(
+                &nirvana_doc.pendulum_blocks,
+                &nirvana_doc.raw_text,
+                563.0,
+                nirv_pend_px,
+                nirv_pend_lh
+            ) <= 111.0
+        );
+        assert!(
+            estimate_lore_blocks_height(
+                &nirvana_doc.monster_blocks,
+                &nirvana_doc.raw_text,
+                689.0,
+                nirv_mon_px,
+                nirv_mon_lh
+            ) <= 154.0
+        );
+
+        let endymion = make_card(
+            3611830,
+            "Endymion, the Mighty Master of Magic",
+            CardType::MONSTER | CardType::PENDULUM | CardType::EFFECT,
+            "[ Pendulum Effect ]\nYou can remove 6 Spell Counters from your field; Special Summon this card from the Pendulum Zone, then count the number of cards you control that can have a Spell Counter, destroy up to that many cards on the field, and if you do, place Spell Counters on this card equal to the number of cards destroyed. You can only use this effect of \"Endymion, the Mighty Master of Magic\" once per turn.\n----------------------------------------\n[ Monster Effect ]\nOnce per turn, when a Spell/Trap Card or effect is activated (Quick Effect): You can return 1 card you control with a Spell Counter to the hand, and if you do, negate the activation, and if you do that, destroy it. Then, you can place the same number of Spell Counters on this card that the returned card had. While this card has a Spell Counter, your opponent cannot target it with card effects, also it cannot be destroyed by your opponent's card effects. When this card with a Spell Counter is destroyed by battle: You can add 1 Normal Spell from your Deck to your hand.",
+        );
+        let endy_doc = compile_card(&endymion, Some(&index));
+        let (endy_pend_px, endy_pend_lh) = fit_lore_box_typography(
+            &endy_doc.pendulum_blocks,
+            &endy_doc.raw_text,
+            563.0,
+            115.0,
+            21.0,
+            10.5,
+        );
+        let (endy_mon_px, endy_mon_lh) = fit_lore_box_typography(
+            &endy_doc.monster_blocks,
+            &endy_doc.raw_text,
+            689.0,
+            158.0,
+            22.5,
+            11.0,
+        );
+        assert!(endy_pend_px >= 16.0 && endy_mon_px >= 16.0);
+        assert!(
+            estimate_lore_blocks_height(
+                &endy_doc.pendulum_blocks,
+                &endy_doc.raw_text,
+                563.0,
+                endy_pend_px,
+                endy_pend_lh
+            ) <= 111.0
+        );
+        assert!(
+            estimate_lore_blocks_height(
+                &endy_doc.monster_blocks,
+                &endy_doc.raw_text,
+                689.0,
+                endy_mon_px,
+                endy_mon_lh
+            ) <= 154.0
+        );
+
+        // Monotonic scale progression from short flavor -> short/medium effect -> dense multi-effect
+        assert!(dm_px > anima_px);
+        assert!(anima_px > chorozom_px);
+        assert!(chorozom_px >= dragoon_px);
+
+        // 7. Calibrated MatrixBook.woff2 & ITCStoneSerifMediumItalic.woff2 advances (no systematic under-sizing)
+        assert!(matrix_book_char_em('W') > matrix_book_char_em('M'));
+        assert!(matrix_book_char_em('M') > matrix_book_char_em('m'));
+        assert!(matrix_book_char_em('m') > matrix_book_char_em('w'));
+        assert!(matrix_book_char_em('w') > matrix_book_char_em('A'));
+        assert!(matrix_book_char_em('A') > matrix_book_char_em('0'));
+        assert!(matrix_book_char_em('0') > matrix_book_char_em('a'));
+        assert!(
+            matrix_book_char_em('1') < matrix_book_char_em('2'),
+            "'1' in MatrixBook (~0.32em) must not be inflated to wide-digit width"
+        );
+        assert!(
+            matrix_book_char_em(' ') <= 0.22,
+            "space in MatrixBook (~0.205em) must not be inflated"
+        );
+
+        let ash = make_card(
+            14558127,
+            "Ash Blossom & Joyous Spring",
+            CardType::MONSTER | CardType::TUNER | CardType::EFFECT,
+            "When a card or effect is activated that includes any of these effects (Quick Effect): You can discard this card; negate that effect.\n● Add a card from the Deck to the hand.\n● Special Summon from the Deck.\n● Send a card from the Deck to the GY.\nYou can only use this effect of \"Ash Blossom & Joyous Spring\" once per turn.",
+        );
+        let ash_doc = compile_card(&ash, Some(&index));
+        let (ash_px, ash_lh) = fit_lore_box_typography(
+            &ash_doc.monster_blocks,
+            &ash_doc.raw_text,
+            689.0,
+            158.0,
+            22.5,
+            11.0,
+        );
+        assert!(
+            (20.5..=22.0).contains(&ash_px),
+            "Ash Blossom must fill 158px box near ~21.5px instead of under-sizing to 19.25px, got {ash_px}"
+        );
+        assert!(
+            estimate_lore_blocks_height(
+                &ash_doc.monster_blocks,
+                &ash_doc.raw_text,
+                689.0,
+                ash_px,
+                ash_lh
+            ) <= 154.0
+        );
+
+        let shari = make_card(
+            24639891,
+            "Gunkan Suship Shari",
+            CardType::MONSTER | CardType::NORMAL,
+            "Finally got to visit that harbor specializing in Gunkan Suships that I've been curious about for a while! The premium \"Shari\" here is limited to 2000 Suships a year, and uses specially developed smooth aged rice, giving it extra boldness not found anywhere else. The classy atmosphere made my heart sing, too. The Gunkan Suship served had a perfect balance of vinegar, nigiri, shine, and shape, demonstrating exquisite artisanship. The owner told me, \"We are introducing rich yet mellow scented EDO-FRONT red vinegar in the near future,\" which I'm really looking forward to. However, I was disappointed the surrounding seas were a little noisy... so, giving it 4 stars with hope for improvements in the future.",
+        );
+        let shari_doc = compile_card(&shari, Some(&index));
+        let (shari_px, shari_lh) = fit_lore_box_typography(
+            &shari_doc.monster_blocks,
+            &shari_doc.raw_text,
+            689.0,
+            158.0,
+            24.0,
+            11.0,
+        );
+        assert!(
+            (16.5..=17.75).contains(&shari_px),
+            "Gunkan Suship Shari flavor text must fit near ~17.0px instead of 15.5px, got {shari_px}"
+        );
+        assert!(
+            estimate_lore_blocks_height(
+                &shari_doc.monster_blocks,
+                &shari_doc.raw_text,
+                689.0,
+                shari_px,
+                shari_lh
+            ) <= 154.0
+        );
+
+        // 8. Bullets-only NumberedEffects (`① ● ...` inline on line 1, zero orphaned `①\n` blank line)
+        let short_bullet_only = make_card(
+            99900001,
+            "Bullet Inline Probe",
+            CardType::MONSTER | CardType::EFFECT,
+            "You can only use each of the following effects of \"Bullet Inline Probe\" once per turn.\n● Draw 1 card.",
+        );
+        let short_bullet_doc = compile_card(&short_bullet_only, Some(&index));
+        let bullet_only_eff = short_bullet_doc
+            .monster_blocks
+            .iter()
+            .find(|b| {
+                matches!(
+                    b,
+                    Block::NumberedEffect {
+                        sentences,
+                        bullets,
+                        ..
+                    } if sentences.is_empty() && !bullets.is_empty()
+                )
+            })
+            .expect("bullets-only NumberedEffect");
+        let single_bullet_h = estimate_lore_blocks_height(
+            std::slice::from_ref(bullet_only_eff),
+            &short_bullet_doc.raw_text,
+            689.0,
+            20.0,
+            1.15,
+        );
+        assert!(
+            (single_bullet_h - 20.0 * 1.15).abs() < 0.5,
+            "short bullets-only effect `① ● Draw 1 card.` must occupy exactly 1 line (23px), never 2 lines, got {single_bullet_h}"
+        );
+
+        let pend_dim = make_card(
+            84274024,
+            "Pendulum Dimension",
+            CardType::TRAP | CardType::CONTINUOUS,
+            "If you Special Summon any of these monsters using a Pendulum Monster(s) as material, while this card is already face-up in your Spell & Trap Zone: You can activate the appropriate effect. You cannot apply that same effect of \"Pendulum Dimension\" for the rest of this turn (even if this card leaves the field).\n● Fusion: Special Summon 1 monster from your Deck with the same original Level as that Fusion Monster, in Defense Position, but negate its effects.\n● Synchro: Add 1 \"Polymerization\" from your Deck to your hand.\n● Xyz: Take 1 Tuner from your Deck with an equal or lower Level than that Xyz Monster's Rank, and add it to your hand or Special Summon it.",
+        );
+        let pend_dim_doc = compile_card(&pend_dim, Some(&index));
+        let (pend_dim_px, pend_dim_lh) = fit_lore_box_typography(
+            &pend_dim_doc.monster_blocks,
+            &pend_dim_doc.raw_text,
+            689.0,
+            218.0,
+            22.5,
+            11.0,
+        );
+        assert!(
+            (17.25..=19.0).contains(&pend_dim_px),
+            "Pendulum Dimension with inline `② ●` must fit cleanly around ~18px in 218px box, got {pend_dim_px}"
+        );
+        assert!(
+            estimate_lore_blocks_height(
+                &pend_dim_doc.monster_blocks,
+                &pend_dim_doc.raw_text,
+                689.0,
+                pend_dim_px,
+                pend_dim_lh
+            ) <= 214.0
+        );
+
+        let raviel = make_card(
+            28651380,
+            "Raviel, Lord of Phantasms - Shimmering Scraper",
+            CardType::MONSTER | CardType::EFFECT,
+            "Cannot be Normal Summoned/Set. Must be Special Summoned (from your hand) by Tributing 3 monsters. You can only use each of the following effects of \"Raviel, Lord of Phantasms - Shimmering Scraper\" once per turn.\n● (Quick Effect): You can discard this card and target 1 \"Raviel, Lord of Phantasms\" you control; for the rest of this turn, its ATK becomes double its current ATK, also it can attack all monsters your opponent controls once each.\n● If this card is in your GY: You can Tribute 1 monster; add this card to your hand.",
+        );
+        let raviel_doc = compile_card(&raviel, Some(&index));
+        let (raviel_px, raviel_lh) = fit_lore_box_typography(
+            &raviel_doc.monster_blocks,
+            &raviel_doc.raw_text,
+            689.0,
+            158.0,
+            22.5,
+            11.0,
+        );
+        assert!(
+            (15.0..=17.5).contains(&raviel_px),
+            "Raviel - Shimmering Scraper must recover wasted standalone `①/②` lines (>15px vs old 12.75px) without clipping, got {raviel_px}"
+        );
+        assert!(
+            estimate_lore_blocks_height(
+                &raviel_doc.monster_blocks,
+                &raviel_doc.raw_text,
+                689.0,
+                raviel_px,
+                raviel_lh
+            ) <= 154.0
+        );
+
+        let prima_donna = make_card(
+            50793215,
+            "Deep Sea Prima Donna",
+            CardType::MONSTER | CardType::SYNCHRO | CardType::TUNER | CardType::EFFECT,
+            "1 Tuner + 1+ non-Tuner monsters\nYour opponent cannot target a Synchro Monster that used this card as material with monster effects. You can only use each of the following effects of \"Deep Sea Prima Donna\" once per turn.\n● You can target 1 of your opponent's banished cards; add to your hand, or Special Summon, 1 Level 4 or lower WATER monster from your Deck, and if you do, add that target to their hand.\n● If this card is sent to the GY: You can target 1 banished card; shuffle it into the Deck.",
+        );
+        let prima_doc = compile_card(&prima_donna, Some(&index));
+        let (prima_px, prima_lh) = fit_lore_box_typography(
+            &prima_doc.monster_blocks,
+            &prima_doc.raw_text,
+            689.0,
+            158.0,
+            22.5,
+            11.0,
+        );
+        assert!(
+            (15.75..=18.25).contains(&prima_px),
+            "Deep Sea Prima Donna must recover wasted standalone `②/③` lines without clipping, got {prima_px}"
+        );
+        assert!(
+            estimate_lore_blocks_height(
+                &prima_doc.monster_blocks,
+                &prima_doc.raw_text,
+                689.0,
+                prima_px,
+                prima_lh
+            ) <= 154.0
+        );
+
+        // 9. Dual-box Pendulum coupling (`|pend_px - mon_px| <= 1.5px`) in both directions
+        let camelump = make_card(
+            44481227,
+            "Performapal Camelump",
+            CardType::MONSTER | CardType::PENDULUM | CardType::EFFECT,
+            "[ Pendulum Effect ]\nOnce per turn, during your Main Phase 1: You can target 1 face-up monster you control; the monsters your opponent currently controls lose 800 DEF until the end of this turn, and if they do, if the targeted monster attacks a Defense Position monster this turn, inflict piercing battle damage to your opponent. (These effects remain even if this card leaves the field.)\n----------------------------------------\n[ Monster Effect ]\nIf this card is destroyed by battle: You can make the monster that destroyed this card lose 800 ATK.",
+        );
+        let camelump_doc = compile_card(&camelump, Some(&index));
+        let (cam_raw_pend, _) = fit_lore_box_typography(
+            &camelump_doc.pendulum_blocks,
+            &camelump_doc.raw_text,
+            563.0,
+            115.0,
+            21.0,
+            10.5,
+        );
+        let (cam_raw_mon, _) = fit_lore_box_typography(
+            &camelump_doc.monster_blocks,
+            &camelump_doc.raw_text,
+            689.0,
+            158.0,
+            22.5,
+            11.0,
+        );
+        assert!(
+            cam_raw_mon - cam_raw_pend >= 4.0,
+            "uncoupled Camelump boxes diverge sharply ({cam_raw_pend} vs {cam_raw_mon})"
+        );
+        let (cam_pend, cam_mon) = couple_pendulum_and_monster_lore_px(cam_raw_pend, cam_raw_mon);
+        assert!(
+            (cam_pend - cam_mon).abs() <= MAX_PENDULUM_LORE_FONT_DELTA_PX + 1e-5,
+            "coupled Camelump boxes must stay within 1.5px, got {cam_pend} vs {cam_mon}"
+        );
+
+        let (chaos_pend, chaos_mon) = couple_pendulum_and_monster_lore_px(19.25, 15.25);
+        assert!((chaos_pend - 16.75).abs() < 1e-5 && (chaos_mon - 15.25).abs() < 1e-5);
+
+        // Structural uniformity contract: child PSCT block/sentence/leaf components must never emit inline `font-size:`
+        let inspector_src = include_str!("psct_inspector.rs");
+        assert_eq!(
+            inspector_src.matches("font-size:").count(),
+            0,
+            "psct_inspector.rs must never hardcode inline font-size overrides on blocks or inline tokens"
+        );
+        assert!(
+            inspector_src.matches("psct-effect-bullets-only").count() >= 2,
+            "PsctBlocksView must emit .psct-effect-bullets-only modifier when sentences.is_empty() && !bullets.is_empty()"
+        );
+        let card_svg_src = include_str!("card_svg.rs");
+        assert!(
+            card_svg_src.matches("class: \"ygo-type-line\"").count() >= 1
+                && card_svg_src
+                    .matches("class: \"ygo-lore-box ygo-pendulum-lore ygo-pendulum-lore-box\"")
+                    .count()
+                    >= 1
+                && card_svg_src.matches("\"data-max-font-px\"").count() >= 2,
+            "CardSvgView must emit canonical .ygo-type-line, .ygo-pendulum-lore-box, and data-max-font-px attributes"
+        );
+    }
+
+    #[test]
+    fn title_compression_tracks_proportional_glyph_width_without_stretching_narrow_names() {
+        use ygo_psct_core::svg_card::{
+            compute_title_width_and_scale, matrix_small_caps_char_advance,
+        };
+
+        // Explicit MatrixRegularSmallCaps.woff2 symbol & Greek glyph calibration at font-size="86"
+        assert!((matrix_small_caps_char_advance('@') - 46.52).abs() < 1e-4);
+        assert!((matrix_small_caps_char_advance('*') - 33.47).abs() < 1e-4);
+        assert!((matrix_small_caps_char_advance('{') - 33.05).abs() < 1e-4);
+        assert!((matrix_small_caps_char_advance('}') - 67.38).abs() < 1e-4);
+        assert!((matrix_small_caps_char_advance('$') - 22.80).abs() < 1e-4);
+        assert!((matrix_small_caps_char_advance('\\') - 17.78).abs() < 1e-4);
+        assert!((matrix_small_caps_char_advance('~') - 20.94).abs() < 1e-4);
+        assert!((matrix_small_caps_char_advance('α') - 55.02).abs() < 1e-4);
+        assert!((matrix_small_caps_char_advance('β') - 50.19).abs() < 1e-4);
+        assert!((matrix_small_caps_char_advance('Ω') - 26.73).abs() < 1e-4);
+
+        // Narrow 19-20 char titles (and short @Ignister names) whose natural width is < 604 must NEVER be stretched
+        for narrow_name in [
+            "Azamina Ilia Silvia",
+            "Level Limit - Area B",
+            "Lyrilusc - Bird Call",
+            "Shinobird Salvation",
+            "Pot of Prosperity",
+            "Achichi @Ignister",
+            "PSY-Framelord Ω",
+        ] {
+            let (target_w, scale_x) = compute_title_width_and_scale(narrow_name);
+            assert!(
+                target_w < 604.0,
+                "{narrow_name} has natural width < 604 and must not trigger textLength=\"604\" stretching (got target_w={target_w})"
+            );
+            assert!(
+                (scale_x - 1.0).abs() < 1e-6,
+                "{narrow_name} must preserve 1.0x natural horizontal glyph proportions, got scale_x={scale_x}"
+            );
+        }
+
+        // Wide titles (including @Ignister boundary names and wide symbol names) exceeding 604 must compress cleanly to 604
+        for wide_name in [
+            "Kurikurinku @Ignister",
+            "Dark Infant @Ignister",
+            "Big Welcome Labrynth",
+            "Tearlaments Kitkallos",
+            "Yummyusment☆Mignon",
+            "Ash Blossom & Joyous Spring",
+            "Divine Arsenal AA-ZEUS - Sky Thunder",
+        ] {
+            let (target_w, scale_x) = compute_title_width_and_scale(wide_name);
+            assert!(
+                target_w >= 604.0,
+                "{wide_name} exceeds 604 natural width and must trigger textLength=\"604\" compression (got target_w={target_w})"
+            );
+            assert!(
+                (0.48..1.0).contains(&scale_x),
+                "{wide_name} must condense (< 1.0x) without over-squishing, got scale_x={scale_x}"
+            );
+        }
+
+        // Code invariant: CardSvgView must drive compress_title from proportional title_target_width, never raw char count
+        let card_svg_src = include_str!("card_svg.rs");
+        let prod_src = card_svg_src
+            .split("#[cfg(test)]")
+            .next()
+            .expect("production section of card_svg.rs");
+        assert_eq!(
+            prod_src.matches("chars().count()").count(),
+            0,
+            "CardSvgView must not gate title compression on raw character count"
         );
     }
 
@@ -805,10 +1641,10 @@ mod tests {
         let p1 = resolve_card_placeholder_url(1000, CardType::SPELL.bits());
         let p2 = resolve_card_placeholder_url(1360, CardType::SPELL.bits());
         assert_ne!(p1, p2);
-        assert!(p1.contains("data-card-id='1000'"));
-        assert!(p2.contains("data-card-id='1360'"));
+        assert!(p1.split("data-card-id='1000'").nth(1).is_some());
+        assert!(p2.split("data-card-id='1360'").nth(1).is_some());
 
-        // Hover preview mode (`min_px = 12.5`) scales dense effects down so they fit without scrollbars
+        // Hover preview mode uses the same uniform Series-10 fitting curve so dense effects fit without scrollbars
         let index = CardIndex::builtin_demo_index();
         let dragoon = index.get_card(37818794).expect("Red-Eyes Dark Dragoon");
         let dragoon_doc = compile_card(dragoon, Some(&index));
@@ -816,11 +1652,11 @@ mod tests {
             &dragoon_doc.monster_blocks,
             &dragoon_doc.raw_text,
             689.0,
-            150.0,
-            26.5,
-            12.5,
+            158.0,
+            22.5,
+            11.0,
         );
-        assert!((12.5..26.5).contains(&hover_px));
-        assert!((1.06..=1.22).contains(&hover_lh));
+        assert!((11.0..22.5).contains(&hover_px));
+        assert!((1.08..=1.18).contains(&hover_lh));
     }
 }

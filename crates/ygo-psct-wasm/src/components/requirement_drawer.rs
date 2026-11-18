@@ -3380,6 +3380,1007 @@ pub(crate) mod tests {
         );
     }
 
+    #[derive(Debug)]
+    struct ParsedCssRule<'a> {
+        media: Option<&'a str>,
+        selectors: Vec<&'a str>,
+        declarations: Vec<(&'a str, &'a str)>,
+    }
+
+    fn strip_css_comments(raw: &str) -> String {
+        let bytes = raw.as_bytes();
+        let mut out = String::with_capacity(raw.len());
+        let mut idx = 0usize;
+        while idx < bytes.len() {
+            if idx + 1 < bytes.len() && bytes[idx] == b'/' && bytes[idx + 1] == b'*' {
+                idx += 2;
+                while idx + 1 < bytes.len() && !(bytes[idx] == b'*' && bytes[idx + 1] == b'/') {
+                    idx += 1;
+                }
+                idx = (idx + 2).min(bytes.len());
+            } else {
+                let ch = raw[idx..].chars().next().unwrap();
+                out.push(ch);
+                idx += ch.len_utf8();
+            }
+        }
+        out
+    }
+
+    fn split_top_level_delim(input: &str, delim: char) -> Vec<&str> {
+        let mut parts = Vec::new();
+        let mut paren_depth = 0i32;
+        let mut bracket_depth = 0i32;
+        let mut start = 0usize;
+        for (idx, ch) in input.char_indices() {
+            match ch {
+                '(' => paren_depth += 1,
+                ')' => paren_depth = (paren_depth - 1).max(0),
+                '[' => bracket_depth += 1,
+                ']' => bracket_depth = (bracket_depth - 1).max(0),
+                c if c == delim && paren_depth == 0 && bracket_depth == 0 => {
+                    let seg = input[start..idx].trim();
+                    if !seg.is_empty() {
+                        parts.push(seg);
+                    }
+                    start = idx + ch.len_utf8();
+                }
+                _ => {}
+            }
+        }
+        let tail = input[start..].trim();
+        if !tail.is_empty() {
+            parts.push(tail);
+        }
+        parts
+    }
+
+    fn split_top_level_whitespace(input: &str) -> Vec<&str> {
+        let mut parts = Vec::new();
+        let mut paren_depth = 0i32;
+        let mut start: Option<usize> = None;
+        for (idx, ch) in input.char_indices() {
+            match ch {
+                '(' => {
+                    if start.is_none() {
+                        start = Some(idx);
+                    }
+                    paren_depth += 1;
+                }
+                ')' => {
+                    paren_depth = (paren_depth - 1).max(0);
+                }
+                c if c.is_whitespace() && paren_depth == 0 => {
+                    if let Some(s) = start.take() {
+                        parts.push(&input[s..idx]);
+                    }
+                }
+                _ => {
+                    if start.is_none() {
+                        start = Some(idx);
+                    }
+                }
+            }
+        }
+        if let Some(s) = start {
+            parts.push(&input[s..]);
+        }
+        parts
+    }
+
+    fn parse_css_declarations(body: &str) -> Vec<(&str, &str)> {
+        let mut decls = Vec::new();
+        for stmt in split_top_level_delim(body, ';') {
+            if let Some(colon_idx) = stmt.find(':') {
+                let prop = stmt[..colon_idx].trim();
+                let val = stmt[colon_idx + 1..].trim();
+                if !prop.is_empty() && !val.is_empty() {
+                    decls.push((prop, val));
+                }
+            }
+        }
+        decls
+    }
+
+    fn parse_css_blocks_in_scope<'a>(
+        scope: &'a str,
+        media: Option<&'a str>,
+        out: &mut Vec<ParsedCssRule<'a>>,
+    ) {
+        let mut cursor = 0usize;
+        let bytes = scope.as_bytes();
+        while cursor < bytes.len() {
+            while cursor < bytes.len() && bytes[cursor].is_ascii_whitespace() {
+                cursor += 1;
+            }
+            if cursor >= bytes.len() {
+                break;
+            }
+            let header_start = cursor;
+            while cursor < bytes.len() && bytes[cursor] != b'{' {
+                cursor += 1;
+            }
+            if cursor >= bytes.len() {
+                break;
+            }
+            let header = scope[header_start..cursor].trim();
+            cursor += 1; // skip '{'
+            let body_start = cursor;
+            let mut depth = 1i32;
+            while cursor < bytes.len() && depth > 0 {
+                match bytes[cursor] {
+                    b'{' => depth += 1,
+                    b'}' => depth -= 1,
+                    _ => {}
+                }
+                cursor += 1;
+            }
+            let body_end = cursor.saturating_sub(1);
+            let body = &scope[body_start..body_end];
+            if let Some(rest) = header.strip_prefix("@media") {
+                parse_css_blocks_in_scope(body, Some(rest.trim()), out);
+            } else if !header.starts_with('@') {
+                let selectors = split_top_level_delim(header, ',');
+                let declarations = parse_css_declarations(body);
+                out.push(ParsedCssRule {
+                    media,
+                    selectors,
+                    declarations,
+                });
+            }
+        }
+    }
+
+    fn eval_css_calc_expr(expr: &str, vw: f64, vh: f64, pct_base: f64) -> Option<f64> {
+        let s = expr.trim();
+        // Lowest precedence: top-level binary `+` or `-` (right-to-left for left-associativity)
+        let mut paren_depth = 0i32;
+        let indices: Vec<(usize, char)> = s.char_indices().collect();
+        for pos in (0..indices.len()).rev() {
+            let (idx, ch) = indices[pos];
+            match ch {
+                ')' => paren_depth += 1,
+                '(' => paren_depth -= 1,
+                '+' | '-' if paren_depth == 0 && pos > 0 => {
+                    let prev = s[..idx].trim_end();
+                    if !prev.is_empty() && !prev.ends_with(['+', '-', '*', '/', '(']) {
+                        let lhs = eval_css_calc_expr(prev, vw, vh, pct_base)?;
+                        let rhs = eval_css_calc_expr(&s[idx + ch.len_utf8()..], vw, vh, pct_base)?;
+                        return Some(if ch == '+' { lhs + rhs } else { lhs - rhs });
+                    }
+                }
+                _ => {}
+            }
+        }
+        // Next precedence: top-level `*` or `/`
+        paren_depth = 0;
+        for pos in (0..indices.len()).rev() {
+            let (idx, ch) = indices[pos];
+            match ch {
+                ')' => paren_depth += 1,
+                '(' => paren_depth -= 1,
+                '*' | '/' if paren_depth == 0 && pos > 0 => {
+                    let lhs = eval_css_calc_expr(&s[..idx], vw, vh, pct_base)?;
+                    let rhs = eval_css_calc_expr(&s[idx + ch.len_utf8()..], vw, vh, pct_base)?;
+                    return if ch == '*' {
+                        Some(lhs * rhs)
+                    } else if rhs.abs() > 1e-12 {
+                        Some(lhs / rhs)
+                    } else {
+                        None
+                    };
+                }
+                _ => {}
+            }
+        }
+        if s.starts_with('(') && s.ends_with(')') {
+            return eval_css_calc_expr(&s[1..s.len() - 1], vw, vh, pct_base);
+        }
+        eval_css_length_px(s, vw, vh, pct_base)
+    }
+
+    fn eval_css_length_px(expr: &str, vw: f64, vh: f64, pct_base: f64) -> Option<f64> {
+        let s = expr.trim();
+        if let Some(inner) = s.strip_prefix("min(").and_then(|r| r.strip_suffix(')')) {
+            let mut best: Option<f64> = None;
+            for arg in split_top_level_delim(inner, ',') {
+                let val = eval_css_calc_expr(arg, vw, vh, pct_base)?;
+                best = Some(best.map_or(val, |b| b.min(val)));
+            }
+            return best;
+        }
+        if let Some(inner) = s.strip_prefix("max(").and_then(|r| r.strip_suffix(')')) {
+            let mut best: Option<f64> = None;
+            for arg in split_top_level_delim(inner, ',') {
+                let val = eval_css_calc_expr(arg, vw, vh, pct_base)?;
+                best = Some(best.map_or(val, |b| b.max(val)));
+            }
+            return best;
+        }
+        if let Some(inner) = s.strip_prefix("clamp(").and_then(|r| r.strip_suffix(')')) {
+            let args = split_top_level_delim(inner, ',');
+            if args.len() != 3 {
+                return None;
+            }
+            let lo = eval_css_calc_expr(args[0], vw, vh, pct_base)?;
+            let mid = eval_css_calc_expr(args[1], vw, vh, pct_base)?;
+            let hi = eval_css_calc_expr(args[2], vw, vh, pct_base)?;
+            return Some(mid.clamp(lo, hi));
+        }
+        if let Some(inner) = s.strip_prefix("calc(").and_then(|r| r.strip_suffix(')')) {
+            return eval_css_calc_expr(inner, vw, vh, pct_base);
+        }
+        if let Some(num) = s.strip_suffix("px") {
+            return num.trim().parse::<f64>().ok();
+        }
+        if let Some(num) = s.strip_suffix("rem") {
+            return num.trim().parse::<f64>().ok().map(|v| v * 16.0);
+        }
+        if let Some(num) = s.strip_suffix("vmin") {
+            return num
+                .trim()
+                .parse::<f64>()
+                .ok()
+                .map(|v| v * vw.min(vh) * 0.01);
+        }
+        if let Some(num) = s.strip_suffix("vmax") {
+            return num
+                .trim()
+                .parse::<f64>()
+                .ok()
+                .map(|v| v * vw.max(vh) * 0.01);
+        }
+        if let Some(num) = s.strip_suffix("vw") {
+            return num.trim().parse::<f64>().ok().map(|v| v * vw * 0.01);
+        }
+        if let Some(num) = s.strip_suffix("dvh").or_else(|| s.strip_suffix("vh")) {
+            return num.trim().parse::<f64>().ok().map(|v| v * vh * 0.01);
+        }
+        if let Some(num) = s.strip_suffix('%') {
+            return num.trim().parse::<f64>().ok().map(|v| v * pct_base * 0.01);
+        }
+        s.parse::<f64>().ok()
+    }
+
+    fn resolve_css_prop_px(
+        rules: &[ParsedCssRule<'_>],
+        media: Option<&str>,
+        selector: &str,
+        prop: &str,
+        vw: f64,
+        vh: f64,
+        pct_base: f64,
+    ) -> Option<f64> {
+        let raw = find_rule_prop(rules, media, selector, prop)
+            .or_else(|| find_rule_prop(rules, None, selector, prop))?;
+        let trimmed = raw.trim();
+        if let Some(var_name) = trimmed
+            .strip_prefix("var(")
+            .and_then(|r| r.strip_suffix(')'))
+        {
+            let name = split_top_level_delim(var_name, ',')[0].trim();
+            let token_val = find_rule_prop(rules, media, ":root", name)
+                .or_else(|| find_rule_prop(rules, None, ":root", name))?;
+            eval_css_length_px(token_val, vw, vh, pct_base)
+        } else {
+            eval_css_length_px(trimmed, vw, vh, pct_base)
+        }
+    }
+
+    fn find_rule_prop<'a>(
+        rules: &'a [ParsedCssRule<'a>],
+        media: Option<&str>,
+        selector: &str,
+        prop: &str,
+    ) -> Option<&'a str> {
+        rules
+            .iter()
+            .rev()
+            .filter(|r| r.media == media && r.selectors.contains(&selector))
+            .find_map(|r| {
+                r.declarations
+                    .iter()
+                    .rev()
+                    .find(|&&(k, _)| k == prop)
+                    .map(|&(_, v)| v)
+            })
+    }
+
+    #[test]
+    fn fullscreen_hero_card_stage_and_responsive_workspace_css_invariants() {
+        let stripped = strip_css_comments(include_str!("../../../../web/styles.css"));
+        let mut rules = Vec::new();
+        parse_css_blocks_in_scope(&stripped, None, &mut rules);
+
+        // 1. Desktop `.workspace-grid` (`media == None`) uses a fluid full-screen ceiling (>= 2200px),
+        // responsive horizontal `padding` and `gap`, and a fluid left-column track rather than 1780px / 425px.
+        let ws_max_w = find_rule_prop(&rules, None, ".workspace-grid", "max-width")
+            .expect("desktop .workspace-grid must declare max-width");
+        assert_eq!(
+            eval_css_length_px(ws_max_w, 1920.0, 1080.0, 1920.0),
+            Some(1920.0),
+            "desktop .workspace-grid must fill 1920px viewports without side-gutter caps"
+        );
+        let ws_max_3440 = eval_css_length_px(ws_max_w, 3440.0, 1440.0, 3440.0)
+            .expect("evaluate .workspace-grid max-width at 3440px");
+        assert!(
+            ws_max_3440 >= 2200.0,
+            "desktop .workspace-grid ceiling must be >= 2200px, got {ws_max_3440}"
+        );
+
+        let ws_pad = find_rule_prop(&rules, None, ".workspace-grid", "padding")
+            .expect("desktop .workspace-grid must declare padding");
+        let pad_tokens = split_top_level_whitespace(ws_pad);
+        assert_eq!(
+            pad_tokens.len(),
+            2,
+            "expected 2-value vertical/horizontal padding on .workspace-grid, got {ws_pad}"
+        );
+        let pad_h_1280 = eval_css_length_px(pad_tokens[1], 1280.0, 720.0, 1280.0)
+            .expect("evaluate horizontal padding at 1280px");
+        let pad_h_1920 = eval_css_length_px(pad_tokens[1], 1920.0, 1080.0, 1920.0)
+            .expect("evaluate horizontal padding at 1920px");
+        assert!(
+            pad_h_1920 > pad_h_1280 && (20.0..=44.0).contains(&pad_h_1920),
+            "desktop .workspace-grid horizontal padding must scale fluidly ({pad_h_1280} -> {pad_h_1920})"
+        );
+
+        let ws_gap = find_rule_prop(&rules, None, ".workspace-grid", "gap")
+            .expect("desktop .workspace-grid must declare gap");
+        let gap_1200 =
+            eval_css_length_px(ws_gap, 1200.0, 800.0, 1200.0).expect("evaluate gap at 1200px");
+        let gap_2560 =
+            eval_css_length_px(ws_gap, 2560.0, 1440.0, 2560.0).expect("evaluate gap at 2560px");
+        assert!(
+            gap_2560 > gap_1200 && (20.0..=36.0).contains(&gap_2560),
+            "desktop .workspace-grid gap must scale fluidly ({gap_1200} -> {gap_2560})"
+        );
+
+        let ws_cols = find_rule_prop(&rules, None, ".workspace-grid", "grid-template-columns")
+            .expect("desktop .workspace-grid must declare grid-template-columns");
+        let col_tracks = split_top_level_whitespace(ws_cols);
+        assert_eq!(
+            col_tracks.len(),
+            2,
+            "desktop .workspace-grid must define 2 column tracks"
+        );
+        assert_eq!(col_tracks[1], "minmax(0, 1fr)");
+        let left_1280 = eval_css_length_px(col_tracks[0], 1280.0, 720.0, 1280.0)
+            .expect("evaluate left track at 1280px");
+        let left_1440 = eval_css_length_px(col_tracks[0], 1440.0, 900.0, 1440.0)
+            .expect("evaluate left track at 1440px");
+        let left_1920 = eval_css_length_px(col_tracks[0], 1920.0, 1080.0, 1920.0)
+            .expect("evaluate left track at 1920px");
+        assert!(
+            (395.0..=430.0).contains(&left_1280)
+                && left_1440 > left_1280 + 20.0
+                && (540.0..=600.0).contains(&left_1920),
+            "left hero-card column must scale fluidly from compact laptop ({left_1280}) through 1440p/1080p ({left_1440} -> {left_1920})"
+        );
+
+        // 2. Desktop `.svg-card-container` scales well past 260px on full-screen viewports while
+        // clamping via `100dvh` on short laptop windows so the card never overflows vertically.
+        let card_max_w = find_rule_prop(&rules, None, ".svg-card-container", "max-width")
+            .expect("desktop .svg-card-container must declare max-width");
+        let card_1920x1080 = eval_css_length_px(card_max_w, 1920.0, 1080.0, 522.0)
+            .expect("evaluate card max-width at 1920x1080");
+        let card_2560x1440 = eval_css_length_px(card_max_w, 2560.0, 1440.0, 522.0)
+            .expect("evaluate card max-width at 2560x1440");
+        let card_1440x900 = eval_css_length_px(card_max_w, 1440.0, 900.0, 399.0)
+            .expect("evaluate card max-width at 1440x900");
+        let card_1280x720 = eval_css_length_px(card_max_w, 1280.0, 720.0, 353.0)
+            .expect("evaluate card max-width at 1280x720");
+        let card_short_1920x620 = eval_css_length_px(card_max_w, 1920.0, 620.0, 522.0)
+            .expect("evaluate card max-width at short 1920x620");
+
+        assert!(
+            card_1920x1080 >= 380.0 && card_2560x1440 >= 380.0,
+            "full-screen desktop Hero Card must expand >= 380px (got 1080p={card_1920x1080}, 1440p={card_2560x1440})"
+        );
+        assert!(
+            card_1440x900 >= 340.0 && card_1280x720 >= 300.0,
+            "laptop Hero Card must remain prominent above 300px (got 1440x900={card_1440x900}, 1280x720={card_1280x720})"
+        );
+        assert!(
+            card_short_1920x620 < card_1920x1080
+                && card_short_1920x620 * (1185.0 / 813.0) <= 620.0 - 180.0,
+            "height-aware dvh bound must shrink card on short viewports (got width={card_short_1920x620})"
+        );
+
+        // 3. Wide-desktop (`>= 1600px`) dossier typography/spacing refinement exists, and zero
+        // resting `will-change` promotions are introduced on `.hero-card-stage` or `.svg-card-container`.
+        assert!(
+            find_rule_prop(
+                &rules,
+                Some("(min-width: 1600px) and (min-height: 521px)"),
+                ".card-dossier-panel",
+                "padding",
+            )
+            .is_some(),
+            "wide-desktop @media (min-width: 1600px) and (min-height: 521px) must refine .card-dossier-panel"
+        );
+        assert!(
+            find_rule_prop(&rules, None, ".hero-card-stage", "will-change").is_none()
+                && find_rule_prop(&rules, None, ".svg-card-container", "will-change").is_none(),
+            "hero stage and SVG card container must not promote idle layers with resting will-change"
+        );
+
+        // 4. Tablet (<= 1120px), side-by-side tablet (721..1120px), mobile portrait (<= 720px, <= 480px),
+        // and mobile landscape (max-height: 520px) rules remain completely intact.
+        assert_eq!(
+            find_rule_prop(
+                &rules,
+                Some("(max-width: 1120px)"),
+                ".workspace-grid",
+                "grid-template-columns",
+            ),
+            Some("1fr")
+        );
+        let tab_card_w = find_rule_prop(
+            &rules,
+            Some("(max-width: 1120px)"),
+            ".svg-card-container",
+            "max-width",
+        )
+        .and_then(|v| eval_css_length_px(v, 1024.0, 768.0, 1024.0));
+        assert_eq!(tab_card_w, Some(330.0));
+        assert_eq!(
+            find_rule_prop(
+                &rules,
+                Some("(min-width: 721px) and (max-width: 1120px) and (min-height: 521px)"),
+                ".hero-card-stage .svg-card-container",
+                "max-width",
+            ),
+            Some("276px")
+        );
+        let mob720_card_w = find_rule_prop(
+            &rules,
+            Some("(max-width: 720px)"),
+            ".svg-card-container",
+            "max-width",
+        )
+        .and_then(|v| eval_css_length_px(v, 390.0, 844.0, 390.0));
+        assert_eq!(mob720_card_w, Some(240.0));
+        let mob480_card_w = find_rule_prop(
+            &rules,
+            Some("(max-width: 480px)"),
+            ".svg-card-container",
+            "max-width",
+        )
+        .and_then(|v| eval_css_length_px(v, 390.0, 844.0, 390.0));
+        assert_eq!(mob480_card_w, Some(240.0));
+        // Landscape mobile 2-column fluid tracks (481..640px and 641..1120px)
+        let land_wide_cols = find_rule_prop(
+            &rules,
+            Some("(min-width: 481px) and (max-width: 1120px) and (max-height: 520px)"),
+            ".workspace-grid",
+            "grid-template-columns",
+        )
+        .expect("landscape 481..1120px .workspace-grid must declare grid-template-columns");
+        let land_wide_tracks = split_top_level_whitespace(land_wide_cols);
+        assert_eq!(land_wide_tracks.len(), 2);
+        assert_eq!(land_wide_tracks[1], "minmax(0, 1fr)");
+        let land_844 = eval_css_length_px(land_wide_tracks[0], 844.0, 390.0, 844.0)
+            .expect("evaluate landscape left track at 844x390");
+        assert!(
+            (220.0..=265.0).contains(&land_844),
+            "expected roomy landscape left column at 844x390, got {land_844}"
+        );
+
+        let land_compact_cols = find_rule_prop(
+            &rules,
+            Some("(min-width: 481px) and (max-width: 640px) and (max-height: 520px)"),
+            ".workspace-grid",
+            "grid-template-columns",
+        )
+        .expect("landscape 481..640px .workspace-grid must declare grid-template-columns");
+        let land_compact_tracks = split_top_level_whitespace(land_compact_cols);
+        assert_eq!(land_compact_tracks.len(), 2);
+        assert_eq!(land_compact_tracks[1], "minmax(0, 1fr)");
+        let land_568 = eval_css_length_px(land_compact_tracks[0], 568.0, 320.0, 568.0)
+            .expect("evaluate landscape left track at 568x320");
+        assert!(
+            (168.0..=192.0).contains(&land_568),
+            "expected balanced compact landscape left column at 568x320, got {land_568}"
+        );
+    }
+
+    #[test]
+    fn landscape_dossier_typography_and_bound_column_scroll_css_invariants() {
+        let stripped = strip_css_comments(include_str!("../../../../web/styles.css"));
+        let mut rules = Vec::new();
+        parse_css_blocks_in_scope(&stripped, None, &mut rules);
+
+        // 1. Bound 1:1 Left & Right Column Scrolling Invariant:
+        // Across EVERY rule and @media scope in web/styles.css, neither `.hero-card-stage`
+        // (nor `.panel.hero-card-stage` / `.panel-left`) nor `.right-stage-container` may
+        // use `position: sticky`, `position: fixed`, or an independent `overflow-y` scroll container.
+        let column_selectors = [
+            ".hero-card-stage",
+            ".panel.hero-card-stage",
+            ".panel-left",
+            ".right-stage-container",
+        ];
+        for rule in &rules {
+            if rule
+                .selectors
+                .iter()
+                .any(|sel| column_selectors.contains(sel))
+            {
+                for &(prop, val) in &rule.declarations {
+                    if prop == "position" {
+                        assert!(
+                            val != "sticky" && val != "fixed",
+                            "column selector {:?} in media {:?} must not decouple document scrolling with position: {val}",
+                            rule.selectors,
+                            rule.media
+                        );
+                    }
+                    if prop == "overflow-y" || prop == "overflow" {
+                        assert!(
+                            val != "auto" && val != "scroll",
+                            "column selector {:?} in media {:?} must not create an independent vertical scroll container ({prop}: {val})",
+                            rule.selectors,
+                            rule.media
+                        );
+                    }
+                }
+            }
+        }
+        assert_eq!(
+            find_rule_prop(
+                &rules,
+                Some("(min-width: 481px) and (max-width: 1120px) and (max-height: 520px)"),
+                ".hero-card-stage",
+                "position",
+            ),
+            Some("static"),
+            "landscape .hero-card-stage must explicitly use position: static so left & right columns scroll in 1:1 lockstep"
+        );
+        assert_eq!(
+            find_rule_prop(
+                &rules,
+                Some("(min-width: 481px) and (max-width: 1120px) and (max-height: 520px)"),
+                ".hero-card-stage",
+                "top",
+            ),
+            Some("auto"),
+        );
+
+        // 2. Small-Landscape Left-Column Proportions vs Right-Stage Multi-Column Grid Capacity:
+        // Verify across 568x320, 640x360, 667x375, 740x360, 844x390, 932x430, and 1024x500 that
+        // the left column receives sufficient width while `.right-stage-container` preserves multi-column card grids.
+        let land_pad_decl = find_rule_prop(
+            &rules,
+            Some("(max-height: 520px)"),
+            ".workspace-grid",
+            "padding",
+        )
+        .expect("@media (max-height: 520px) .workspace-grid must declare padding");
+        let land_pad_parts = split_top_level_whitespace(land_pad_decl);
+        assert_eq!(land_pad_parts.len(), 2);
+        let land_gap_px = find_rule_prop(
+            &rules,
+            Some("(max-height: 520px)"),
+            ".workspace-grid",
+            "gap",
+        )
+        .and_then(|v| eval_css_length_px(v, 844.0, 390.0, 844.0))
+        .expect("evaluate landscape workspace gap");
+        let land_wide_left_expr = split_top_level_whitespace(
+            find_rule_prop(
+                &rules,
+                Some("(min-width: 481px) and (max-width: 1120px) and (max-height: 520px)"),
+                ".workspace-grid",
+                "grid-template-columns",
+            )
+            .unwrap(),
+        )[0];
+        let land_compact_left_expr = split_top_level_whitespace(
+            find_rule_prop(
+                &rules,
+                Some("(min-width: 481px) and (max-width: 640px) and (max-height: 520px)"),
+                ".workspace-grid",
+                "grid-template-columns",
+            )
+            .unwrap(),
+        )[0];
+
+        for (vw, vh, min_left_px, min_grid_cols) in [
+            (568.0, 320.0, 170.0, 2usize),
+            (640.0, 360.0, 188.0, 3usize),
+            (667.0, 375.0, 200.0, 3usize),
+            (740.0, 360.0, 204.0, 3usize),
+            (844.0, 390.0, 230.0, 4usize),
+            (932.0, 430.0, 255.0, 5usize),
+            (1024.0, 500.0, 260.0, 5usize),
+        ] {
+            let pad_h = eval_css_length_px(land_pad_parts[1], vw, vh, vw).unwrap() * 2.0;
+            let left_expr = if vw <= 640.0 {
+                land_compact_left_expr
+            } else {
+                land_wide_left_expr
+            };
+            let left_w = eval_css_length_px(left_expr, vw, vh, vw).unwrap();
+            let right_w = vw - pad_h - left_w - land_gap_px;
+            let pills_inner_w = right_w - 40.8;
+            let cols = ((pills_inner_w + 6.4 + 1e-6) / (112.0 + 6.4)).floor() as usize;
+            assert!(
+                left_w >= min_left_px,
+                "landscape {vw}x{vh} left column {left_w}px < expected {min_left_px}px"
+            );
+            assert!(
+                cols >= min_grid_cols,
+                "landscape {vw}x{vh} right stage ({right_w}px, pills={pills_inner_w}px) yielded {cols} cols < {min_grid_cols}"
+            );
+        }
+
+        // 3. Small-Landscape Dossier Single-Column Stacking & Typography (`(max-width: 1120px) and (max-height: 520px)`):
+        // Covers 721px..1120px landscape phones (844x390, 932x430) as well as <= 720px landscape phones.
+        let land_dossier_media = Some("(max-width: 1120px) and (max-height: 520px)");
+        for stacked_selector in [
+            ".dossier-telemetry-grid",
+            ".dossier-ledger-row",
+            ".dossier-role-row",
+            ".dossier-ruling-row",
+        ] {
+            assert_eq!(
+                find_rule_prop(&rules, land_dossier_media, stacked_selector, "grid-template-columns"),
+                Some("minmax(0, 1fr)"),
+                "{stacked_selector} must stack to single-column minmax(0, 1fr) in {land_dossier_media:?}"
+            );
+        }
+        assert_eq!(
+            find_rule_prop(
+                &rules,
+                land_dossier_media,
+                ".dossier-telemetry-cell:nth-child(odd)",
+                "border-right",
+            ),
+            Some("none"),
+            "stacked single-column .dossier-telemetry-cell must clear odd-cell border-right"
+        );
+        assert_eq!(
+            find_rule_prop(&rules, None, ".dossier-release-date", "white-space"),
+            Some("nowrap"),
+            ".dossier-release-date must keep ISO YYYY-MM-DD dates on a single line (white-space: nowrap)"
+        );
+
+        let desktop_recipe_fs = resolve_css_prop_px(
+            &rules,
+            None,
+            ".dossier-recipe-row",
+            "font-size",
+            1440.0,
+            900.0,
+            1440.0,
+        )
+        .expect("desktop .dossier-recipe-row font-size");
+        let land_recipe_fs = resolve_css_prop_px(
+            &rules,
+            land_dossier_media,
+            ".dossier-recipe-row",
+            "font-size",
+            844.0,
+            390.0,
+            844.0,
+        )
+        .expect("landscape .dossier-recipe-row font-size");
+        let desktop_ban_fs = resolve_css_prop_px(
+            &rules,
+            None,
+            ".dossier-ban-badge",
+            "font-size",
+            1440.0,
+            900.0,
+            1440.0,
+        )
+        .expect("desktop .dossier-ban-badge font-size");
+        let land_ban_fs = resolve_css_prop_px(
+            &rules,
+            land_dossier_media,
+            ".dossier-ban-badge",
+            "font-size",
+            844.0,
+            390.0,
+            844.0,
+        )
+        .expect("landscape .dossier-ban-badge font-size");
+        assert!(
+            land_recipe_fs < desktop_recipe_fs && land_ban_fs < desktop_ban_fs,
+            "landscape dossier typography must scale down cleanly vs desktop (recipe: {land_recipe_fs} < {desktop_recipe_fs}, ban: {land_ban_fs} < {desktop_ban_fs})"
+        );
+    }
+
+    #[test]
+    fn semantic_typography_and_lore_box_uniformity_css_invariants() {
+        let stripped = strip_css_comments(include_str!("../../../../web/styles.css"));
+        let mut rules = Vec::new();
+        parse_css_blocks_in_scope(&stripped, None, &mut rules);
+
+        // 1. Semantic 5-step typography scale (+ hero heading) defined on `:root` using smooth fluid `clamp(...)`
+        for token in [
+            "--fs-hero",
+            "--fs-title",
+            "--fs-body",
+            "--fs-ui",
+            "--fs-badge",
+            "--fs-label",
+        ] {
+            let expr = find_rule_prop(&rules, None, ":root", token)
+                .unwrap_or_else(|| panic!(":root must define {token}"));
+            assert!(
+                expr.starts_with("clamp("),
+                ":root {token} must use smooth fluid clamp(...), got {expr}"
+            );
+            let px_390 = eval_css_length_px(expr, 390.0, 844.0, 390.0)
+                .unwrap_or_else(|| panic!("evaluate {token} at 390x844"));
+            let px_844_land = eval_css_length_px(expr, 844.0, 390.0, 844.0)
+                .unwrap_or_else(|| panic!("evaluate {token} at 844x390"));
+            let px_1024 = eval_css_length_px(expr, 1024.0, 768.0, 1024.0)
+                .unwrap_or_else(|| panic!("evaluate {token} at 1024x768"));
+            let px_1920 = eval_css_length_px(expr, 1920.0, 1080.0, 1920.0)
+                .unwrap_or_else(|| panic!("evaluate {token} at 1920x1080"));
+            let px_3440 = eval_css_length_px(expr, 3440.0, 1440.0, 3440.0)
+                .unwrap_or_else(|| panic!("evaluate {token} at 3440x1440"));
+            assert!(
+                (px_390 - px_844_land).abs() < 1e-6,
+                "{token} must be aspect-ratio aware via vmin so 390x844 ({px_390}) and 844x390 ({px_844_land}) match without landscape bloat"
+            );
+            assert!(
+                px_390 <= px_1024 && px_1024 <= px_1920 && px_1920 <= px_3440,
+                "{token} must scale monotonically ({px_390} -> {px_1024} -> {px_1920} -> {px_3440})"
+            );
+        }
+
+        // Strict ordering of the 5-step scale at desktop 1920x1080: title > body > ui > badge > label
+        let eval_tok = |t: &str| {
+            let e = find_rule_prop(&rules, None, ":root", t).unwrap();
+            eval_css_length_px(e, 1920.0, 1080.0, 1920.0).unwrap()
+        };
+        assert!(eval_tok("--fs-title") > eval_tok("--fs-body"));
+        assert!(eval_tok("--fs-body") > eval_tok("--fs-ui"));
+        assert!(eval_tok("--fs-ui") > eval_tok("--fs-badge"));
+        assert!(eval_tok("--fs-badge") > eval_tok("--fs-label"));
+
+        // 2. Unified `--fs-*` tokens across Left Dossier and Right Inspector
+        for label_sel in [
+            ".telemetry-cell-label",
+            ".dossier-ledger-label",
+            ".dossier-role-cat-label",
+            ".dossier-ruling-label",
+            ".recipes-header-title",
+            ".section-tag",
+        ] {
+            assert_eq!(
+                find_rule_prop(&rules, None, label_sel, "font-size"),
+                Some("var(--fs-label)"),
+                "{label_sel} must use unified var(--fs-label)"
+            );
+        }
+        for badge_sel in [
+            ".dossier-era-badge",
+            ".dossier-ban-badge",
+            ".dossier-centrality-pill",
+            ".dossier-archetype-pill",
+            ".dossier-role-tag",
+            ".dossier-ruling-badge",
+            ".legend-chip",
+            ".psct-badge",
+            ".psct-clause-tag",
+        ] {
+            assert_eq!(
+                find_rule_prop(&rules, None, badge_sel, "font-size"),
+                Some("var(--fs-badge)"),
+                "{badge_sel} must use unified var(--fs-badge)"
+            );
+        }
+        assert_eq!(
+            find_rule_prop(&rules, None, ".psct-inspector-body", "font-size"),
+            Some("var(--fs-body)")
+        );
+
+        // 3. 100% Intra-Card Lore Box Typography Uniformity & Text-Autosizer Immunity
+        assert_eq!(
+            find_rule_prop(&rules, None, ".ygo-lore-box", "-webkit-text-size-adjust"),
+            Some("none !important"),
+            ".ygo-lore-box must disable Blink/WebKit text-size-adjust inside SVG foreignObject"
+        );
+        assert!(
+            find_rule_prop(&rules, None, ".ygo-pendulum-lore-box", "font-size").is_some(),
+            ".ygo-pendulum-lore-box must be explicitly styled alongside .ygo-pendulum-lore"
+        );
+
+        for lore_child_sel in [
+            ".ygo-lore-box .psct-block",
+            ".ygo-lore-box .psct-material",
+            ".ygo-lore-box .psct-summon-cond",
+            ".ygo-lore-box .psct-effect",
+            ".ygo-lore-box .psct-effect-num",
+            ".ygo-lore-box .psct-effect-body",
+            ".ygo-lore-box .psct-restriction",
+            ".ygo-lore-box .psct-flavor",
+            ".ygo-lore-box .psct-bullet-item",
+            ".ygo-lore-box .psct-condition",
+            ".ygo-lore-box .psct-cost",
+            ".ygo-lore-box .psct-subclause",
+            ".ygo-lore-box .psct-conjunction",
+            ".ygo-lore-box .psct-entity",
+            ".ygo-lore-box .psct-entity-card",
+            ".ygo-lore-box .psct-query-chip",
+            ".ygo-lore-box .psct-badge-quick",
+        ] {
+            assert_eq!(
+                find_rule_prop(&rules, None, lore_child_sel, "font-size"),
+                Some("inherit !important"),
+                "{lore_child_sel} must inherit exact .ygo-lore-box font-size"
+            );
+            assert_eq!(
+                find_rule_prop(&rules, None, lore_child_sel, "line-height"),
+                Some("inherit !important"),
+                "{lore_child_sel} must inherit exact .ygo-lore-box line-height"
+            );
+        }
+
+        // Across ALL rules and @media scopes, no `.ygo-lore-box ...` child rule may declare a divergent font-size
+        for rule in &rules {
+            for &sel in &rule.selectors {
+                if sel.starts_with(".ygo-lore-box ") || sel.starts_with(".ygo-pendulum-lore-box ") {
+                    for &(prop, val) in &rule.declarations {
+                        if prop == "font-size" {
+                            assert_eq!(
+                                val, "inherit !important",
+                                "divergent font-size '{val}' on '{sel}' in media {:?} breaks intra-card lore uniformity",
+                                rule.media
+                            );
+                        }
+                    }
+                }
+            }
+        }
+
+        // 4. Hero Overview Header Grid Decoupling, Switch Card Chip Typography, & Non-Orphaning Stat Pill
+        assert_eq!(
+            find_rule_prop(&rules, None, ".hero-overview-top", "display"),
+            Some("grid"),
+            ".hero-overview-top must use CSS Grid so .hero-overview-badges spans full width beneath row 1"
+        );
+        assert_eq!(
+            find_rule_prop(&rules, None, ".hero-overview-title-group", "display"),
+            Some("contents"),
+            ".hero-overview-title-group must use display: contents so title and badges place cleanly into .hero-overview-top grid"
+        );
+        assert_eq!(
+            find_rule_prop(&rules, None, ".hero-overview-badges", "grid-column"),
+            Some("1 / -1"),
+            ".hero-overview-badges must span full width across both grid columns"
+        );
+        assert_eq!(
+            find_rule_prop(&rules, None, ".hero-overview-top .filter-chip", "font-size"),
+            Some("var(--fs-ui)"),
+            "Switch Card (.hero-overview-top .filter-chip) must scale on var(--fs-ui)"
+        );
+        for compact_media in [
+            "(max-width: 1120px) and (max-height: 520px)",
+            "(max-width: 680px)",
+            "(max-height: 520px)",
+        ] {
+            assert!(
+                find_rule_prop(
+                    &rules,
+                    Some(compact_media),
+                    ".hero-overview-top .filter-chip",
+                    "padding"
+                )
+                .is_some(),
+                ".hero-overview-top .filter-chip must have compact padding in @media {compact_media}"
+            );
+        }
+        assert_eq!(
+            find_rule_prop(&rules, None, ".hero-stat-pill", "flex-wrap"),
+            Some("nowrap"),
+            ".hero-stat-pill must keep Attribute orb inline with stat text"
+        );
+        assert_eq!(
+            find_rule_prop(&rules, None, ".hero-stat-pill > span", "min-width"),
+            Some("0")
+        );
+        assert_eq!(
+            find_rule_prop(&rules, None, ".hero-stat-pill > span", "overflow-wrap"),
+            Some("break-word")
+        );
+        for (compact_media, expected_orb_px) in [
+            ("(max-width: 680px)", "16px"),
+            ("(max-height: 520px)", "15px"),
+        ] {
+            assert_eq!(
+                find_rule_prop(
+                    &rules,
+                    Some(compact_media),
+                    ".hero-stat-pill .ui-attribute-orb-badge",
+                    "width"
+                ),
+                Some(expected_orb_px),
+                "Attribute orb in .hero-stat-pill must scale compactly in @media {compact_media}"
+            );
+        }
+        for rule in &rules {
+            for &sel in &rule.selectors {
+                assert_ne!(
+                    sel, ".hero-overview-top .tab-btn",
+                    "dead selector .hero-overview-top .tab-btn must not appear in styles.css"
+                );
+                if sel == ".hero-stat-pill" {
+                    for &(prop, val) in &rule.declarations {
+                        if prop == "flex-wrap" {
+                            assert_eq!(
+                                val, "nowrap",
+                                ".hero-stat-pill must never set flex-wrap: {val} (in media {:?}), which orphans the Attribute orb on row 1",
+                                rule.media
+                            );
+                        }
+                    }
+                }
+            }
+        }
+
+        // 5. Bullets-only NumberedEffect (`① ● ...`) inline in `.ygo-lore-box` & vertically aligned in `.psct-inspector-body`
+        for inline_sel in [
+            ".ygo-lore-box .psct-effect-bullets-only .psct-bullet-list",
+            ".ygo-lore-box .psct-effect-bullets-only .psct-bullet-item:first-child",
+            ".card-hover-preview .psct-effect-bullets-only .psct-bullet-list",
+            ".card-hover-preview .psct-effect-bullets-only .psct-bullet-item:first-child",
+        ] {
+            assert_eq!(
+                find_rule_prop(&rules, None, inline_sel, "display"),
+                Some("inline !important"),
+                "{inline_sel} must keep first bullet inline immediately after circled number"
+            );
+            assert_eq!(
+                find_rule_prop(&rules, None, inline_sel, "margin"),
+                Some("0 !important"),
+                "{inline_sel} must eliminate standalone block margin"
+            );
+        }
+        assert_eq!(
+            find_rule_prop(
+                &rules,
+                None,
+                ".ygo-lore-box .psct-effect-bullets-only .psct-bullet-item + .psct-bullet-item",
+                "display"
+            ),
+            Some("block !important"),
+            "subsequent bullets in .psct-effect-bullets-only must break onto their own lines"
+        );
+        assert_eq!(
+            find_rule_prop(
+                &rules,
+                None,
+                ".psct-inspector-body .psct-effect-bullets-only .psct-bullet-list",
+                "margin-top"
+            ),
+            Some("0"),
+            ".psct-inspector-body .psct-effect-bullets-only .psct-bullet-list must zero top margin so ① aligns with ●"
+        );
+        assert!(
+            find_rule_prop(
+                &rules,
+                None,
+                ".psct-inspector-body .psct-effect-bullets-only .psct-effect-num",
+                "margin-top"
+            )
+            .is_some()
+                && find_rule_prop(
+                    &rules,
+                    None,
+                    ".psct-inspector-body .psct-effect-bullets-only .psct-bullet-item:first-child",
+                    "padding-top"
+                )
+                .is_some(),
+            ".psct-inspector-body .psct-effect-bullets-only must align .psct-effect-num and first bullet item vertically"
+        );
+    }
+
     #[test]
     fn section_filter_cache_retains_rc_against_aba_and_invalidates_on_index_or_popularity_epoch() {
         let index = Rc::new(CardIndex::builtin_demo_index());

@@ -1,9 +1,9 @@
 import {
   ARTWORK_CACHE_STORAGE_NAME,
   type AssetManifest,
-  type ManifestArtPointer,
   MAX_CARDS_PER_SECOND,
   MAX_PAGE_DOWNLOAD_CARDS,
+  type ManifestArtPointer,
   MIN_REQUEST_SPACING_MS,
   type RateLimiterTelemetry,
   resolveCardArtSliceUrl,
@@ -29,24 +29,24 @@ import {
 export const ART_CACHE_NAME = ARTWORK_CACHE_STORAGE_NAME;
 
 export {
-  ensureArtServiceWorkerReady,
+  type AssetManifest,
   EXPECTED_INDEX_SNAPSHOT_VERSION,
+  ensureArtServiceWorkerReady,
   getSwArtTelemetry,
-  maybeDecompressGzip,
+  type IndexLoadTelemetry,
   MAX_CARDS_PER_SECOND,
   MAX_PAGE_DOWNLOAD_CARDS,
+  type ManifestArtPointer,
   MIN_REQUEST_SPACING_MS,
+  maybeDecompressGzip,
   POPULARITY_TTL_MS,
+  type PopularityLoadTelemetry,
+  type RateLimiterTelemetry,
   resolveCardArtSliceUrl,
   resolveYgoProDeckCroppedUrl,
   resolveYgoProDeckFullUrl,
-  YgoProDeckRateLimiter,
-  type AssetManifest,
-  type IndexLoadTelemetry,
-  type ManifestArtPointer,
-  type PopularityLoadTelemetry,
-  type RateLimiterTelemetry,
   type SwArtTelemetry,
+  YgoProDeckRateLimiter,
 };
 
 export interface ArtRangeTelemetry {
@@ -122,7 +122,11 @@ let wasmHoverShowCallback:
   | null = null;
 let wasmHoverDismissCallback: (() => void) | null = null;
 let wasmGridResizeCallback:
-  | ((explorerWidth: number, explorerHeight: number, drawerWidth: number) => void)
+  | ((
+      explorerWidth: number,
+      explorerHeight: number,
+      drawerWidth: number,
+    ) => void)
   | null = null;
 let gridResizeControllerInstalled = false;
 let gridResizeObserver: ResizeObserver | null = null;
@@ -258,6 +262,88 @@ function resolveGridElementHeight(
   return rows * CARD_GRID_ROW_HEIGHT_PX + (rows - 1) * CARD_GRID_GAP_PX;
 }
 
+export interface WorkspaceFallbackLayout {
+  workspaceOuterW: number;
+  workspacePad: number;
+  workspaceContentW: number;
+  leftColumnW: number;
+  gridGap: number;
+  rightStageW: number;
+  drawerInnerPad: number;
+  drawerW: number;
+}
+
+function clampPx(minPx: number, valPx: number, maxPx: number): number {
+  return Math.min(maxPx, Math.max(minPx, valPx));
+}
+
+export function computeDrawerInnerPadding(vw: number, vh: number): number {
+  return vw <= 360
+    ? 28.96
+    : vw <= 480
+      ? 34.4
+      : vh <= 520
+        ? 40.8
+        : vw <= 680
+          ? 44.0
+          : 68.0;
+}
+
+/**
+ * Mirrors the exact CSS cascade on `.workspace-grid` (`max-width: min(2400px, 100%)`,
+ * horizontal `padding`, `grid-template-columns`, and `gap`) to estimate `.right-stage-container`
+ * and `.requirement-pills` widths before live DOM measurements settle.
+ */
+export function computeWorkspaceFallbackLayout(
+  vw: number,
+  vh: number,
+  clientW = vw,
+): WorkspaceFallbackLayout {
+  const workspaceOuterW = Math.min(clientW, 2400);
+  const workspacePad =
+    vw <= 360
+      ? 11.2
+      : vw <= 480
+        ? 14.4
+        : vh <= 520
+          ? 20.8
+          : vw <= 680
+            ? 24.0
+            : vw <= 1120
+              ? 48.0
+              : clampPx(20.0, vw * 0.022, 40.0) * 2.0;
+  const workspaceContentW = workspaceOuterW - workspacePad;
+  let leftColumnW = 0.0;
+  let gridGap = 0.0;
+  let rightStageW = workspaceContentW;
+
+  if (vw > 1120) {
+    leftColumnW = clampPx(400.0, vw * 0.31, 580.0);
+    gridGap = vh <= 520 ? 8.8 : clampPx(20.0, vw * 0.016, 32.0);
+    rightStageW = workspaceContentW - leftColumnW - gridGap;
+  } else if (vw >= 481 && vh <= 520) {
+    leftColumnW =
+      vw <= 640
+        ? clampPx(172.0, vw * 0.3, 192.0)
+        : clampPx(204.0, vw * 0.28, 264.0);
+    gridGap = 8.8;
+    rightStageW = workspaceContentW - leftColumnW - gridGap;
+  }
+
+  const drawerInnerPad = computeDrawerInnerPadding(vw, vh);
+  const drawerW = resolveGridElementWidth(rightStageW - drawerInnerPad, vw, vh);
+  return {
+    workspaceOuterW,
+    workspacePad,
+    workspaceContentW,
+    leftColumnW,
+    gridGap,
+    rightStageW,
+    drawerInnerPad,
+    drawerW,
+  };
+}
+
 export function clearGridMetricsCache(): void {
   cachedExplorerWidthByViewport.clear();
   cachedExplorerHeightByViewport.clear();
@@ -390,8 +476,7 @@ export function measureGridLayoutMetrics(): Float64Array {
       measuredPills = true;
     }
   }
-  const drawerInnerPad =
-    vh <= 520 ? 40.8 : vw <= 480 ? 34.4 : vw <= 680 ? 44.0 : 68.0;
+  const drawerInnerPad = computeDrawerInnerPadding(vw, vh);
   if (!measuredPills) {
     const rightStage = document.querySelector(".right-stage-container");
     if (rightStage instanceof HTMLElement && rightStage.clientWidth > 0) {
@@ -404,18 +489,7 @@ export function measureGridLayoutMetrics(): Float64Array {
     }
   }
   if (!measuredPills) {
-    const workspacePad =
-      vh <= 520 ? 20.8 : vw <= 480 ? 14.4 : vw <= 680 ? 24.0 : 48.0;
-    const workspaceW = Math.min(clientW, 1780) - workspacePad;
-    const rightStageW =
-      vw > 1120
-        ? workspaceW - 425 - 21.6
-        : vw >= 481 && vh <= 520
-          ? vw <= 640
-            ? workspaceW - 156 - 8.8
-            : workspaceW - 196 - 10.4
-          : workspaceW;
-    drawerW = resolveGridElementWidth(rightStageW - drawerInnerPad, vw, vh);
+    drawerW = computeWorkspaceFallbackLayout(vw, vh, clientW).drawerW;
   }
 
   return Float64Array.of(explorerW, explorerH, drawerW);
@@ -684,9 +758,7 @@ export function saveBrowseSessionState(
   }
 }
 
-export function loadBrowseSessionState(
-  expectedQ: string,
-): Uint32Array | null {
+export function loadBrowseSessionState(expectedQ: string): Uint32Array | null {
   try {
     if (typeof sessionStorage === "undefined") {
       return null;
@@ -811,6 +883,141 @@ function resolveHoverAnchorElement(
   return best;
 }
 
+export interface RectBounds {
+  left: number;
+  top: number;
+  right: number;
+  bottom: number;
+  width: number;
+  height: number;
+}
+
+const HOVER_MARGIN_PX = 12;
+const HOVER_GAP_PX = 14;
+const HOVER_STAGE_PAD_PX = 12;
+const HOVER_CARD_ASPECT = 813 / 1185;
+
+function computeHoverPreviewDimensions(
+  vw: number,
+  vh: number,
+): [number, number] {
+  const maxAvailH = Math.max(200, vh - HOVER_MARGIN_PX * 2);
+  const targetH = Math.min(484, maxAvailH);
+  let svgH = Math.max(160, targetH - HOVER_STAGE_PAD_PX);
+  let svgW = Math.round(svgH * HOVER_CARD_ASPECT);
+  let pw = svgW + HOVER_STAGE_PAD_PX;
+  let ph = svgH + HOVER_STAGE_PAD_PX;
+
+  if (pw > vw - HOVER_MARGIN_PX * 2) {
+    pw = Math.max(150, vw - HOVER_MARGIN_PX * 2);
+    svgW = Math.max(138, pw - HOVER_STAGE_PAD_PX);
+    svgH = Math.round(svgW / HOVER_CARD_ASPECT);
+    ph = svgH + HOVER_STAGE_PAD_PX;
+  }
+  return [pw, ph];
+}
+
+/**
+ * Resolves the horizontal avoidance bounds when hovering an inline card entity inside
+ * `#svg-card-container`: prefers the outer `.svg-card-stage` bounds whenever the floating
+ * preview fits cleanly beside the stage, falling back to `#svg-card-container` otherwise.
+ */
+export function resolveHoverHorizontalBounds(
+  anchorRect: RectBounds,
+  svgContainerRect: RectBounds | null,
+  svgStageRect: RectBounds | null,
+  vw: number,
+  vh: number,
+): RectBounds {
+  if (!svgContainerRect) {
+    return anchorRect;
+  }
+  if (svgStageRect && svgStageRect.width > 0) {
+    const [pw] = computeHoverPreviewDimensions(vw, vh);
+    const stageSpaceRight =
+      vw - svgStageRect.right - HOVER_GAP_PX - HOVER_MARGIN_PX;
+    const stageSpaceLeft = svgStageRect.left - HOVER_GAP_PX - HOVER_MARGIN_PX;
+    if (stageSpaceRight >= pw || stageSpaceLeft >= pw) {
+      return svgStageRect;
+    }
+  }
+  return svgContainerRect;
+}
+
+/**
+ * Pure viewport-clamped floating preview geometry solver returning
+ * `[left, top, width, height, placementCode, verticalCode]`.
+ */
+export function computeHoverPlacementBox(
+  rect: RectBounds,
+  horizRect: RectBounds,
+  vw: number,
+  vh: number,
+  clientX = 0,
+): Float64Array | null {
+  if (rect.width <= 0 || rect.height <= 0 || vw <= 0 || vh <= 0) {
+    return null;
+  }
+
+  const [pw, ph] = computeHoverPreviewDimensions(vw, vh);
+
+  const spaceRight = vw - horizRect.right - HOVER_GAP_PX - HOVER_MARGIN_PX;
+  const spaceLeft = horizRect.left - HOVER_GAP_PX - HOVER_MARGIN_PX;
+  let placementCode = 0; // 0 = right, 1 = left
+  let left = 0;
+
+  if (spaceRight >= pw) {
+    placementCode = 0;
+    left = Math.round(horizRect.right + HOVER_GAP_PX);
+  } else if (spaceLeft >= pw) {
+    placementCode = 1;
+    left = Math.round(horizRect.left - HOVER_GAP_PX - pw);
+  } else {
+    const refX = clientX || Math.round(rect.left + rect.width * 0.5);
+    const cursorRight = vw - refX - 18 - HOVER_MARGIN_PX;
+    const cursorLeft = refX - 18 - HOVER_MARGIN_PX;
+    if (cursorRight >= cursorLeft) {
+      placementCode = 0;
+      left = Math.round(
+        Math.min(
+          vw - HOVER_MARGIN_PX - pw,
+          Math.max(HOVER_MARGIN_PX, refX + 18),
+        ),
+      );
+    } else {
+      placementCode = 1;
+      left = Math.round(
+        Math.max(
+          HOVER_MARGIN_PX,
+          Math.min(vw - HOVER_MARGIN_PX - pw, refX - 18 - pw),
+        ),
+      );
+    }
+  }
+
+  const maxLeft = Math.max(HOVER_MARGIN_PX, vw - HOVER_MARGIN_PX - pw);
+  left = Math.max(HOVER_MARGIN_PX, Math.min(maxLeft, left));
+
+  const idealTop = rect.top + (rect.height - ph) * 0.5;
+  const minTop = HOVER_MARGIN_PX;
+  const maxTop = Math.max(HOVER_MARGIN_PX, vh - HOVER_MARGIN_PX - ph);
+  let top = Math.round(idealTop);
+  let verticalCode = 0; // 0 = center, 1 = top, 2 = bottom
+
+  if (idealTop <= minTop + 4) {
+    top = minTop;
+    verticalCode = 1;
+  } else if (idealTop >= maxTop - 4) {
+    top = maxTop;
+    verticalCode = 2;
+  } else {
+    top = Math.max(minTop, Math.min(maxTop, Math.round(idealTop)));
+    verticalCode = 0;
+  }
+
+  return Float64Array.of(left, top, pw, ph, placementCode, verticalCode);
+}
+
 /**
  * Computes viewport-clamped floating preview coordinates `[left, top, width, height, placementCode, verticalCode]`
  * where `placementCode` is `0` (`"right"`) or `1` (`"left"`), and `verticalCode` is `0` (`"center"`), `1` (`"top"`), or `2` (`"bottom"`).
@@ -870,80 +1077,31 @@ export function computeHoverPlacement(
   }
 
   // When hovering an inline card entity inside `#svg-card-container`,
-  // use the outer stage container's horizontal bounds so the floating card preview appears cleanly
+  // use the outer stage's horizontal bounds so the floating card preview appears cleanly
   // alongside the left stage without obscuring the Hero Card lore box.
   const stageContainer = anchor.closest("#svg-card-container");
-  const horizRect = stageContainer
+  const svgContainerRect = stageContainer
     ? stageContainer.getBoundingClientRect()
-    : rect;
+    : null;
+  const stageWrap = stageContainer
+    ? stageContainer.closest(".svg-card-stage")
+    : null;
+  const svgStageRect = stageWrap ? stageWrap.getBoundingClientRect() : null;
+  const horizRect = resolveHoverHorizontalBounds(
+    rect,
+    svgContainerRect,
+    svgStageRect,
+    vw,
+    vh,
+  );
 
-  const margin = 12;
-  const gap = 14;
-  const stagePad = 12;
-  const cardAspect = 813 / 1185;
-
-  const maxAvailH = Math.max(200, vh - margin * 2);
-  const targetH = Math.min(484, maxAvailH);
-  let svgH = Math.max(160, targetH - stagePad);
-  let svgW = Math.round(svgH * cardAspect);
-  let pw = svgW + stagePad;
-  let ph = svgH + stagePad;
-
-  if (pw > vw - margin * 2) {
-    pw = Math.max(150, vw - margin * 2);
-    svgW = Math.max(138, pw - stagePad);
-    svgH = Math.round(svgW / cardAspect);
-    ph = svgH + stagePad;
-  }
-
-  const spaceRight = vw - horizRect.right - gap - margin;
-  const spaceLeft = horizRect.left - gap - margin;
-  let placementCode = 0; // 0 = right, 1 = left
-  let left = 0;
-
-  if (spaceRight >= pw) {
-    placementCode = 0;
-    left = Math.round(horizRect.right + gap);
-  } else if (spaceLeft >= pw) {
-    placementCode = 1;
-    left = Math.round(horizRect.left - gap - pw);
-  } else {
-    const refX =
-      clientX || lastClientX || Math.round(rect.left + rect.width * 0.5);
-    const cursorRight = vw - refX - 18 - margin;
-    const cursorLeft = refX - 18 - margin;
-    if (cursorRight >= cursorLeft) {
-      placementCode = 0;
-      left = Math.round(Math.min(vw - margin - pw, Math.max(margin, refX + 18)));
-    } else {
-      placementCode = 1;
-      left = Math.round(
-        Math.max(margin, Math.min(vw - margin - pw, refX - 18 - pw)),
-      );
-    }
-  }
-
-  const maxLeft = Math.max(margin, vw - margin - pw);
-  left = Math.max(margin, Math.min(maxLeft, left));
-
-  const idealTop = rect.top + (rect.height - ph) * 0.5;
-  const minTop = margin;
-  const maxTop = Math.max(margin, vh - margin - ph);
-  let top = Math.round(idealTop);
-  let verticalCode = 0; // 0 = center, 1 = top, 2 = bottom
-
-  if (idealTop <= minTop + 4) {
-    top = minTop;
-    verticalCode = 1;
-  } else if (idealTop >= maxTop - 4) {
-    top = maxTop;
-    verticalCode = 2;
-  } else {
-    top = Math.max(minTop, Math.min(maxTop, Math.round(idealTop)));
-    verticalCode = 0;
-  }
-
-  return Float64Array.of(left, top, pw, ph, placementCode, verticalCode);
+  return computeHoverPlacementBox(
+    rect,
+    horizRect,
+    vw,
+    vh,
+    clientX || lastClientX,
+  );
 }
 
 export function getCachedArtworkUrl(url: string): string | null {
@@ -1031,7 +1189,10 @@ function installCardHoverController(): void {
       return;
     }
     const targetNode = evt.target;
-    if (!(targetNode instanceof Node) || !lastHoverTargetEl.contains(targetNode)) {
+    if (
+      !(targetNode instanceof Node) ||
+      !lastHoverTargetEl.contains(targetNode)
+    ) {
       return;
     }
     const related = (evt as MouseEvent).relatedTarget;
@@ -1375,16 +1536,14 @@ function installScrollPreservationController(): void {
     };
   }
 
-  window.scroll = ((
-    arg0?: ScrollToOptions | number,
-    arg1?: number,
-  ): void => {
+  window.scroll = ((arg0?: ScrollToOptions | number, arg1?: number): void => {
     const isScrollToZeroObj =
       typeof arg0 === "object" &&
       arg0 !== null &&
       (arg0.top === undefined || arg0.top === 0) &&
       (arg0.left === undefined || arg0.left === 0);
-    const isScrollToZeroCoords = arg0 === 0 && (arg1 === undefined || arg1 === 0);
+    const isScrollToZeroCoords =
+      arg0 === 0 && (arg1 === undefined || arg1 === 0);
 
     if (isScrollToZeroObj || isScrollToZeroCoords) {
       if (performance.now() < preserveScrollUntil) {
@@ -1401,16 +1560,14 @@ function installScrollPreservationController(): void {
     }
   }) as typeof window.scroll;
 
-  window.scrollTo = ((
-    arg0?: ScrollToOptions | number,
-    arg1?: number,
-  ): void => {
+  window.scrollTo = ((arg0?: ScrollToOptions | number, arg1?: number): void => {
     const isScrollToZeroObj =
       typeof arg0 === "object" &&
       arg0 !== null &&
       (arg0.top === undefined || arg0.top === 0) &&
       (arg0.left === undefined || arg0.left === 0);
-    const isScrollToZeroCoords = arg0 === 0 && (arg1 === undefined || arg1 === 0);
+    const isScrollToZeroCoords =
+      arg0 === 0 && (arg1 === undefined || arg1 === 0);
 
     if (
       (isScrollToZeroObj || isScrollToZeroCoords) &&
@@ -1483,19 +1640,237 @@ function installLoreBoxWheelHandler(): void {
   );
 }
 
+export const LORE_OBSERVER_ATTRIBUTE_FILTER = [
+  "data-artwork-url",
+  "data-card-id",
+  "data-base-font-px",
+  "data-max-font-px",
+  "class",
+  "height",
+] as const;
+
+export const MAX_PENDULUM_LORE_FONT_DELTA_PX = 1.5;
+
+export function coupleDualLoreBoxFontSizes(
+  pendPx: number,
+  monsterPx: number,
+  maxDeltaPx = MAX_PENDULUM_LORE_FONT_DELTA_PX,
+): [number, number] {
+  const lo = Math.min(pendPx, monsterPx);
+  const cap = lo + maxDeltaPx;
+  return [Math.min(pendPx, cap), Math.min(monsterPx, cap)];
+}
+
+export function computeLoreFitSignature(
+  cardId: string,
+  className: string,
+  textLen: number,
+  basePx: number,
+  clientH: number,
+  maxPx = 22.5,
+): string {
+  return `${cardId}:${className}:${textLen}:${basePx.toFixed(2)}:${maxPx.toFixed(2)}:${clientH}`;
+}
+
+export function isLoreBoxAttributeMutationTarget(
+  attributeName: string | null,
+  tagName: string,
+  hasLoreBoxClass: boolean,
+  isInsideLoreBox: boolean,
+): boolean {
+  if (
+    attributeName !== "data-base-font-px" &&
+    attributeName !== "data-max-font-px" &&
+    attributeName !== "class" &&
+    attributeName !== "height"
+  ) {
+    return false;
+  }
+  return (
+    hasLoreBoxClass ||
+    tagName.toLowerCase() === "foreignobject" ||
+    isInsideLoreBox
+  );
+}
+
 function installArtworkDomObserver(): void {
   if (observerInstalled || typeof document === "undefined") {
     return;
   }
   observerInstalled = true;
 
-  const resetLoreBoxScroll = (root: ParentNode | Element) => {
-    if (root instanceof HTMLElement && root.classList.contains("ygo-lore-box")) {
-      root.scrollTop = 0;
+  const loreLineHeightForPx = (px: number): string => {
+    if (px >= 22.0) return "1.18";
+    if (px >= 19.5) return "1.15";
+    if (px >= 17.0) return "1.13";
+    if (px >= 14.5) return "1.10";
+    return "1.08";
+  };
+
+  const resolveLoreMaxPx = (box: HTMLElement): number => {
+    const maxAttr = Number.parseFloat(
+      box.getAttribute("data-max-font-px") || "",
+    );
+    if (Number.isFinite(maxAttr) && maxAttr > 0) {
+      return maxAttr;
+    }
+    if (box.classList.contains("ygo-pendulum-lore-box")) {
+      return 21.0;
+    }
+    if (box.classList.contains("ygo-normal-flavor-lore")) {
+      return 24.0;
+    }
+    return 22.5;
+  };
+
+  const applyLoreBoxFontPx = (box: HTMLElement, px: number) => {
+    const formatted = px.toFixed(2);
+    box.style.fontSize = `${formatted}px`;
+    box.style.lineHeight = loreLineHeightForPx(px);
+    box.dataset.appliedPx = formatted;
+  };
+
+  const fitSingleLoreBoxDom = (box: HTMLElement): number | null => {
+    box.scrollTop = 0;
+    const clientH = box.clientHeight;
+    if (clientH <= 0) {
+      return null;
+    }
+    const maxPx = resolveLoreMaxPx(box);
+    const basePxAttr = Number.parseFloat(
+      box.getAttribute("data-base-font-px") || "",
+    );
+    const basePx =
+      Number.isFinite(basePxAttr) && basePxAttr > 0
+        ? Math.min(maxPx, basePxAttr)
+        : maxPx;
+    const cardId = box.getAttribute("data-card-id") || "";
+    const textContent = box.textContent || "";
+    const textLen = textContent.length;
+    const sig = computeLoreFitSignature(
+      cardId,
+      box.className,
+      textLen,
+      basePx,
+      clientH,
+      maxPx,
+    );
+    const cachedUnclamped = Number.parseFloat(box.dataset.unclampedPx || "");
+    if (
+      box.dataset.fittedSig === sig &&
+      Number.isFinite(cachedUnclamped) &&
+      cachedUnclamped > 0 &&
+      box.scrollHeight <= clientH
+    ) {
+      return cachedUnclamped;
+    }
+
+    let px = Math.min(maxPx, Math.max(9.0, Math.round(basePx * 4) / 4));
+    applyLoreBoxFontPx(box, px);
+    if (box.scrollHeight > clientH) {
+      let guard = 0;
+      while (box.scrollHeight > clientH && px > 9.0 && guard < 64) {
+        px = Math.max(9.0, px - 0.25);
+        applyLoreBoxFontPx(box, px);
+        guard += 1;
+      }
+    } else if (textContent.trim().length > 0 && px < maxPx) {
+      let guard = 0;
+      while (px + 0.25 <= maxPx + 1e-6 && guard < 64) {
+        const candidatePx = Math.min(maxPx, px + 0.25);
+        applyLoreBoxFontPx(box, candidatePx);
+        if (box.scrollHeight <= clientH) {
+          px = candidatePx;
+          guard += 1;
+        } else {
+          applyLoreBoxFontPx(box, px);
+          break;
+        }
+      }
+    }
+    box.dataset.fittedSig = sig;
+    box.dataset.unclampedPx = px.toFixed(2);
+    return px;
+  };
+
+  const fitSvgCardLoreBoxes = (svg: Element) => {
+    const boxes: HTMLElement[] = [];
+    svg.querySelectorAll(".ygo-lore-box").forEach((el) => {
+      if (el instanceof HTMLElement) {
+        boxes.push(el);
+      }
+    });
+    if (boxes.length === 0) {
+      return;
+    }
+    const measured = boxes.map((box) => ({
+      box,
+      px: fitSingleLoreBoxDom(box),
+      hasText: (box.textContent || "").trim().length > 0,
+    }));
+    const nonEmpty = measured.filter(
+      (m): m is { box: HTMLElement; px: number; hasText: true } =>
+        m.hasText && m.px !== null,
+    );
+    if (nonEmpty.length === 2) {
+      const [firstPx, secondPx] = coupleDualLoreBoxFontSizes(
+        nonEmpty[0].px,
+        nonEmpty[1].px,
+      );
+      if (nonEmpty[0].box.dataset.appliedPx !== firstPx.toFixed(2)) {
+        applyLoreBoxFontPx(nonEmpty[0].box, firstPx);
+      }
+      if (nonEmpty[1].box.dataset.appliedPx !== secondPx.toFixed(2)) {
+        applyLoreBoxFontPx(nonEmpty[1].box, secondPx);
+      }
+    } else if (nonEmpty.length > 2) {
+      const lo = Math.min(...nonEmpty.map((m) => m.px));
+      const cap = lo + MAX_PENDULUM_LORE_FONT_DELTA_PX;
+      for (const entry of nonEmpty) {
+        const targetPx = Math.min(entry.px, cap);
+        if (entry.box.dataset.appliedPx !== targetPx.toFixed(2)) {
+          applyLoreBoxFontPx(entry.box, targetPx);
+        }
+      }
+    } else {
+      for (const entry of measured) {
+        if (
+          entry.px !== null &&
+          entry.box.dataset.appliedPx !== entry.px.toFixed(2)
+        ) {
+          applyLoreBoxFontPx(entry.box, entry.px);
+        }
+      }
+    }
+  };
+
+  const resetAndFitLoreBoxes = (root: ParentNode | Element) => {
+    const svgCards = new Set<Element>();
+    if (root instanceof Element) {
+      const ancestorSvg = root.closest("svg.ygo-svg-card");
+      if (ancestorSvg) {
+        svgCards.add(ancestorSvg);
+      }
+      if (root.matches("svg.ygo-svg-card")) {
+        svgCards.add(root);
+      }
+    }
+    root.querySelectorAll("svg.ygo-svg-card").forEach((svg) => {
+      svgCards.add(svg);
+    });
+    for (const svg of svgCards) {
+      fitSvgCardLoreBoxes(svg);
+    }
+    if (
+      root instanceof HTMLElement &&
+      root.classList.contains("ygo-lore-box") &&
+      !root.closest("svg.ygo-svg-card")
+    ) {
+      fitSingleLoreBoxDom(root);
     }
     root.querySelectorAll(".ygo-lore-box").forEach((box) => {
-      if (box instanceof HTMLElement) {
-        box.scrollTop = 0;
+      if (box instanceof HTMLElement && !box.closest("svg.ygo-svg-card")) {
+        fitSingleLoreBoxDom(box);
       }
     });
   };
@@ -1510,6 +1885,7 @@ function installArtworkDomObserver(): void {
   const observer = new MutationObserver((mutations) => {
     const toSchedule = new Set<Element>();
     let shouldResetLoreScroll = false;
+    let shouldFitHoverLore = false;
     let shouldObserveGrid = !allCoreGridContainersObserved;
     let shouldMeasureGrid = false;
 
@@ -1530,15 +1906,48 @@ function installArtworkDomObserver(): void {
         }
         if (isHeroOrLoreElement(m.target)) {
           shouldResetLoreScroll = true;
+        } else if (m.target.closest("#card-hover-preview")) {
+          shouldFitHoverLore = true;
+        }
+      } else if (
+        m.type === "attributes" &&
+        m.target instanceof Element &&
+        isLoreBoxAttributeMutationTarget(
+          m.attributeName,
+          m.target.tagName,
+          m.target.classList.contains("ygo-lore-box"),
+          m.target.closest(".ygo-lore-box") !== null,
+        )
+      ) {
+        if (m.target.closest("#card-hover-preview")) {
+          shouldFitHoverLore = true;
+        } else {
+          shouldResetLoreScroll = true;
+        }
+      } else if (m.type === "characterData") {
+        const parent = m.target.parentElement;
+        if (parent?.closest(".ygo-lore-box")) {
+          shouldResetLoreScroll = true;
         }
       } else if (m.type === "childList") {
+        if (
+          m.target instanceof Element &&
+          m.target.closest("#svg-card-container .ygo-lore-box")
+        ) {
+          shouldResetLoreScroll = true;
+        }
         for (let i = 0; i < m.removedNodes.length; i += 1) {
           const removed = m.removedNodes[i];
-          if (
-            removed instanceof Element &&
-            removed.id === "explorer-facet-panel"
-          ) {
-            shouldMeasureGrid = true;
+          if (removed instanceof Element) {
+            if (removed.id === "explorer-facet-panel") {
+              shouldMeasureGrid = true;
+            }
+            if (
+              removed.classList.contains("ygo-lore-box") ||
+              removed.querySelector(".ygo-lore-box") !== null
+            ) {
+              shouldResetLoreScroll = true;
+            }
           }
         }
         for (let i = 0; i < m.addedNodes.length; i += 1) {
@@ -1559,12 +1968,15 @@ function installArtworkDomObserver(): void {
               toSchedule.add(children[j]);
             }
             if (
+              node.id === "card-hover-preview" ||
+              node.closest("#card-hover-preview")
+            ) {
+              shouldFitHoverLore = true;
+            } else if (
               !shouldResetLoreScroll &&
-              node.id !== "card-hover-preview" &&
-              !node.closest("#card-hover-preview") &&
               (isHeroOrLoreElement(node) ||
                 node.querySelector(
-                  "#svg-card-container .ygo-svg-card, #svg-card-container .ygo-lore-box, #svg-card-container .ygo-card-artwork-image",
+                  ".ygo-svg-card, .ygo-lore-box, .ygo-card-artwork-image",
                 ) !== null)
             ) {
               shouldResetLoreScroll = true;
@@ -1595,21 +2007,47 @@ function installArtworkDomObserver(): void {
     if (shouldResetLoreScroll) {
       const heroContainer = document.getElementById("svg-card-container");
       if (heroContainer) {
-        resetLoreBoxScroll(heroContainer);
+        resetAndFitLoreBoxes(heroContainer);
+      }
+    }
+    if (shouldFitHoverLore) {
+      const hoverPreview = document.getElementById("card-hover-preview");
+      if (hoverPreview) {
+        resetAndFitLoreBoxes(hoverPreview);
       }
     }
   });
+
+  const invalidateAndRefitAllLoreBoxes = () => {
+    document.querySelectorAll(".ygo-lore-box").forEach((el) => {
+      if (el instanceof HTMLElement) {
+        delete el.dataset.fittedSig;
+        delete el.dataset.unclampedPx;
+        delete el.dataset.appliedPx;
+      }
+    });
+    resetAndFitLoreBoxes(document);
+  };
 
   const startObserving = () => {
     const root = document.documentElement || document.body;
     if (!root) return;
     observer.observe(root, {
       childList: true,
+      characterData: true,
       subtree: true,
       attributes: true,
-      attributeFilter: ["data-artwork-url", "data-card-id"],
+      attributeFilter: [...LORE_OBSERVER_ATTRIBUTE_FILTER],
     });
     globalRateLimiter.scanRoot(document);
+    resetAndFitLoreBoxes(document);
+    if (document.fonts?.ready) {
+      void document.fonts.ready.then(invalidateAndRefitAllLoreBoxes);
+    }
+    document.fonts?.addEventListener?.(
+      "loadingdone",
+      invalidateAndRefitAllLoreBoxes,
+    );
   };
 
   if (document.readyState === "loading") {
@@ -1689,6 +2127,7 @@ declare global {
       registerHoverCallbacks: typeof registerHoverCallbacks;
       clearHoverTargetTracking: typeof clearHoverTargetTracking;
       measureGridLayoutMetrics: typeof measureGridLayoutMetrics;
+      computeWorkspaceFallbackLayout: typeof computeWorkspaceFallbackLayout;
       registerGridResizeCallback: typeof registerGridResizeCallback;
       isCoarseTouchEnvironment: typeof isCoarseTouchEnvironment;
       saveBrowseSessionState: typeof saveBrowseSessionState;
@@ -1724,6 +2163,7 @@ export function registerYgoStorageBridge(): void {
     registerHoverCallbacks,
     clearHoverTargetTracking,
     measureGridLayoutMetrics,
+    computeWorkspaceFallbackLayout,
     registerGridResizeCallback,
     isCoarseTouchEnvironment,
     saveBrowseSessionState,

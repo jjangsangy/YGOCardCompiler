@@ -2055,6 +2055,14 @@ fn enrich_sentence_steps_with_context(
                             {
                                 step.targets_self = true;
                                 step.from_zones = vec![DuelZone::GY];
+                            } else if is_anaphoric_ss
+                                && !sent_targets
+                                && has_default_ss_zones
+                                && effective_cond.is_some_and(|c| {
+                                    c.trigger_kind == crate::types::TriggerKind::GyOrBanishEvent
+                                })
+                            {
+                                step.from_zones = vec![DuelZone::GY];
                             }
 
                             let is_reborn = !step.summon_mechanic.is_extra_deck_summon()

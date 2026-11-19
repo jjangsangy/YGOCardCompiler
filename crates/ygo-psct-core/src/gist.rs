@@ -474,16 +474,99 @@ impl RecipeWindow {
     }
 }
 
+/// Self-activation / origin location context for an `EffectRecipe`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+#[repr(u8)]
+pub enum RecipeLocation {
+    #[default]
+    FieldOrDefault = 0,
+    Hand = 1,
+    Gy = 2,
+    Banished = 3,
+    HandOrGy = 4,
+    HandOrField = 5,
+    FieldOrGy = 6,
+    GyOrBanished = 7,
+    ExtraDeckOrGy = 8,
+}
+
+impl RecipeLocation {
+    #[inline]
+    pub const fn label(self) -> Option<&'static str> {
+        match self {
+            Self::FieldOrDefault => None,
+            Self::Hand => Some("Hand"),
+            Self::Gy => Some("GY"),
+            Self::Banished => Some("Banished"),
+            Self::HandOrGy => Some("Hand / GY"),
+            Self::HandOrField => Some("Hand / Field"),
+            Self::FieldOrGy => Some("Field / GY"),
+            Self::GyOrBanished => Some("GY / Banish"),
+            Self::ExtraDeckOrGy => Some("Extra / GY"),
+        }
+    }
+
+    #[inline]
+    pub const fn css_slug(self) -> &'static str {
+        match self {
+            Self::FieldOrDefault => "field",
+            Self::Hand => "hand",
+            Self::Gy => "gy",
+            Self::Banished => "banished",
+            Self::HandOrGy => "hand-gy",
+            Self::HandOrField => "hand-field",
+            Self::FieldOrGy => "field-gy",
+            Self::GyOrBanished => "gy-banish",
+            Self::ExtraDeckOrGy => "extra-gy",
+        }
+    }
+}
+
 /// Interactive 1-line recipe summarizing a card's `Block::InherentSummon` or `Block::NumberedEffect`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EffectRecipe {
     pub effect_index: Option<u8>,
     pub is_pendulum: bool,
+    pub is_trap_gy_quick: bool,
+    pub window: RecipeWindow,
+    pub location: RecipeLocation,
     pub block_span: Span,
     pub step_start: usize,
     pub step_count: usize,
-    pub window: RecipeWindow,
     pub summary: String,
+}
+
+impl EffectRecipe {
+    /// Primary activation-window / speed badge `(label, css_slug)`, or `None` when
+    /// `window == RecipeWindow::GyOrBanishTrigger` is already represented more specifically
+    /// by `self.location_badge()` (unless `is_trap_gy_quick` is true, in which case `"Quick"` is emitted).
+    #[inline]
+    pub const fn primary_window_badge(&self) -> Option<(&'static str, &'static str)> {
+        match self.window {
+            RecipeWindow::GyOrBanishTrigger => {
+                if self.is_trap_gy_quick {
+                    Some(("Quick", "quick"))
+                } else if matches!(self.location, RecipeLocation::FieldOrDefault) {
+                    Some(("GY / Banish", "gy-trigger"))
+                } else if matches!(self.location, RecipeLocation::HandOrGy) {
+                    Some(("Trigger", "trigger"))
+                } else {
+                    None
+                }
+            }
+            other => Some((other.label(), other.css_slug())),
+        }
+    }
+
+    /// Optional self-activation / origin zone badge `(label, css_slug)` (e.g. `("GY", "gy")`,
+    /// `("Hand", "hand")`, `("Banished", "banished")`, `("Field / GY", "field-gy")`).
+    #[inline]
+    pub const fn location_badge(&self) -> Option<(&'static str, &'static str)> {
+        match self.location.label() {
+            Some(lbl) => Some((lbl, self.location.css_slug())),
+            None => None,
+        }
+    }
 }
 
 /// Complete tactical gist & competitive ruling summary for a card.
@@ -617,13 +700,16 @@ pub fn extract_card_gist(
                     }
                     if *has_inherent_summon_proc {
                         let summary = summarize_inherent_summon_ast(procedure_summary, blk_steps);
+                        let location = classify_inherent_location_ast(card, is_pendulum, blk_steps);
                         recipes.push(EffectRecipe {
                             effect_index: None,
                             is_pendulum,
+                            is_trap_gy_quick: false,
+                            window: RecipeWindow::Inherent,
+                            location,
                             block_span: *span,
                             step_start,
                             step_count,
-                            window: RecipeWindow::Inherent,
                             summary,
                         });
                     }
@@ -682,13 +768,16 @@ pub fn extract_card_gist(
                     }
 
                     let summary = summarize_inherent_summon_ast(procedure_summary, blk_steps);
+                    let location = classify_inherent_location_ast(card, is_pendulum, blk_steps);
                     recipes.push(EffectRecipe {
                         effect_index: None,
                         is_pendulum,
+                        is_trap_gy_quick: false,
+                        window: RecipeWindow::Inherent,
+                        location,
                         block_span: *span,
                         step_start,
                         step_count,
-                        window: RecipeWindow::Inherent,
                         summary,
                     });
                 }
@@ -769,6 +858,27 @@ pub fn extract_card_gist(
                     }
 
                     let window = classify_effect_window_ast(card, sentences, bullets, is_pendulum);
+                    let location = classify_numbered_effect_location_ast(
+                        card,
+                        sentences,
+                        bullets,
+                        is_pendulum,
+                        window,
+                    );
+                    let primary_for_trap = sentences
+                        .iter()
+                        .find(|s| !(s.is_trap_hand_activation || s.is_trap_set_turn_activation))
+                        .or_else(|| sentences.first());
+                    let is_trap_gy_quick = card.card_type.is_trap()
+                        && !is_pendulum
+                        && window == RecipeWindow::GyOrBanishTrigger
+                        && !matches!(location, RecipeLocation::FieldOrDefault)
+                        && primary_for_trap.is_some_and(|s| {
+                            (s.condition.is_none() && s.cost_or_target.is_some())
+                                || s.condition
+                                    .as_ref()
+                                    .is_some_and(|c| c.is_trap_gy_fast_condition)
+                        });
                     let summary = summarize_numbered_effect_ast(
                         sentences,
                         bullets,
@@ -779,10 +889,12 @@ pub fn extract_card_gist(
                     recipes.push(EffectRecipe {
                         effect_index: Some(*index),
                         is_pendulum,
+                        is_trap_gy_quick,
+                        window,
+                        location,
                         block_span: *span,
                         step_start,
                         step_count,
-                        window,
                         summary,
                     });
                 }
@@ -1427,14 +1539,31 @@ fn classify_effect_window_ast(
         return RecipeWindow::Continuous;
     }
 
-    let is_gy_or_banish = sent
-        .condition
-        .as_ref()
-        .is_some_and(|c| c.trigger_kind == TriggerKind::GyOrBanishEvent)
-        || sent
-            .cost_or_target
-            .as_ref()
-            .is_some_and(|c| c.banishes_self_from_gy)
+    let cost_from_gy_or_banished = sent.cost_or_target.as_ref().is_some_and(|c| {
+        let has_disjunctive_non_gy_self_origin = c.visual_steps.iter().any(|st| {
+            st.targets_self
+                && st.is_disjunctive
+                && (slice_has_zone(&st.from_zones, DuelZone::Hand)
+                    || slice_has_zone(&st.from_zones, DuelZone::Field)
+                    || slice_has_zone(&st.from_zones, DuelZone::MonsterZone)
+                    || slice_has_zone(&st.from_zones, DuelZone::SpellTrapZone))
+        });
+        !has_disjunctive_non_gy_self_origin
+            && (c.banishes_self_from_gy
+                || c.visual_steps.iter().any(|st| {
+                    st.targets_self
+                        && (slice_has_zone(&st.from_zones, DuelZone::GY)
+                            || slice_has_zone(&st.from_zones, DuelZone::Banished))
+                        && !slice_has_zone(&st.from_zones, DuelZone::Hand)
+                        && !slice_has_zone(&st.from_zones, DuelZone::Field)
+                        && !slice_has_zone(&st.from_zones, DuelZone::MonsterZone)
+                        && !slice_has_zone(&st.from_zones, DuelZone::SpellTrapZone)
+                }))
+    });
+    let is_gy_or_banish = sent.condition.as_ref().is_some_and(|c| {
+        c.trigger_kind != TriggerKind::OnSummon
+            && (c.is_gy_or_banished_self || c.self_in_gy || c.self_in_banished)
+    }) || cost_from_gy_or_banished
         || (sent.is_destruction_replacement
             && sent.resolution.sub_clauses.iter().any(|sub| {
                 sub.visual_steps.iter().any(|st| {
@@ -1484,6 +1613,187 @@ fn classify_effect_window_ast(
     }
 
     RecipeWindow::Ignition
+}
+
+#[inline]
+fn combine_recipe_location(
+    in_hand: bool,
+    in_gy: bool,
+    in_banished: bool,
+    in_field_cost: bool,
+) -> RecipeLocation {
+    match (in_hand, in_gy, in_banished, in_field_cost) {
+        (true, true, _, _) => RecipeLocation::HandOrGy,
+        (true, false, _, true) => RecipeLocation::HandOrField,
+        (false, true, true, _) => RecipeLocation::GyOrBanished,
+        (false, true, false, true) => RecipeLocation::FieldOrGy,
+        (false, true, false, false) => RecipeLocation::Gy,
+        (false, false, true, _) => RecipeLocation::Banished,
+        (true, false, _, false) => RecipeLocation::Hand,
+        _ => RecipeLocation::FieldOrDefault,
+    }
+}
+
+fn classify_inherent_location_ast(
+    card: &CardData,
+    is_pendulum: bool,
+    blk_steps: &[VisualStep],
+) -> RecipeLocation {
+    if is_pendulum {
+        return RecipeLocation::FieldOrDefault;
+    }
+    let is_extra_deck_monster = card.card_type.is_extra_deck();
+    let mut in_hand = false;
+    let mut in_gy = false;
+    let mut in_banished = false;
+    let mut in_extra = false;
+    for st in blk_steps {
+        if st.targets_self && st.move_reason == Some(MoveReason::SpecialSummon) {
+            if !is_extra_deck_monster && slice_has_zone(&st.from_zones, DuelZone::Hand) {
+                in_hand = true;
+            }
+            if slice_has_zone(&st.from_zones, DuelZone::GY) {
+                in_gy = true;
+            }
+            if slice_has_zone(&st.from_zones, DuelZone::Banished) {
+                in_banished = true;
+            }
+            if slice_has_zone(&st.from_zones, DuelZone::ExtraDeck) {
+                in_extra = true;
+            }
+        }
+    }
+    if in_extra && in_gy && !in_hand {
+        return RecipeLocation::ExtraDeckOrGy;
+    }
+    combine_recipe_location(in_hand, in_gy, in_banished, false)
+}
+
+fn classify_numbered_effect_location_ast(
+    card: &CardData,
+    sentences: &[ParsedSentence],
+    bullets: &[ModalBullet],
+    is_pendulum: bool,
+    window: RecipeWindow,
+) -> RecipeLocation {
+    if is_pendulum || window == RecipeWindow::OnSummon {
+        return RecipeLocation::FieldOrDefault;
+    }
+    let is_extra_deck_monster = card.card_type.is_extra_deck();
+    let is_spell_or_trap_card = card.card_type.is_spell() || card.card_type.is_trap();
+    let mut in_hand = false;
+    let mut in_gy = false;
+    let mut in_banished = false;
+    let mut in_field_cost = false;
+
+    let mut inspect_sent = |sent: &ParsedSentence| {
+        if sent.is_trap_hand_activation || sent.is_trap_set_turn_activation {
+            return;
+        }
+        let cond_self_on_field = sent.condition.as_ref().is_some_and(|c| c.self_on_field);
+        let cost_has_explicit_off_field_self = sent.cost_or_target.as_ref().is_some_and(|c| {
+            c.activates_from_hand_self
+                || c.banishes_self_from_gy
+                || c.visual_steps
+                    .iter()
+                    .any(|st| st.targets_self && st.move_reason == Some(MoveReason::Discard))
+        });
+        if cond_self_on_field && !cost_has_explicit_off_field_self {
+            return;
+        }
+
+        let mut cond_has_explicit_self_loc = false;
+        if let Some(cond) = &sent.condition {
+            if cond.self_in_hand && !is_extra_deck_monster {
+                in_hand = true;
+                cond_has_explicit_self_loc = true;
+            }
+            if cond.self_in_gy {
+                in_gy = true;
+                cond_has_explicit_self_loc = true;
+            }
+            if cond.self_in_banished {
+                in_banished = true;
+                cond_has_explicit_self_loc = true;
+            }
+        }
+        if let Some(cost) = &sent.cost_or_target {
+            if cost.activates_from_hand_self && !is_extra_deck_monster {
+                in_hand = true;
+            }
+            if cost.banishes_self_from_gy {
+                in_gy = true;
+            }
+            for st in &cost.visual_steps {
+                if !st.targets_self {
+                    continue;
+                }
+                if st.move_reason == Some(MoveReason::Discard)
+                    || (!is_extra_deck_monster && slice_has_zone(&st.from_zones, DuelZone::Hand))
+                {
+                    in_hand = true;
+                }
+                if slice_has_zone(&st.from_zones, DuelZone::GY) {
+                    in_gy = true;
+                }
+                if slice_has_zone(&st.from_zones, DuelZone::Banished) {
+                    in_banished = true;
+                }
+                if (!cond_has_explicit_self_loc || (st.is_disjunctive && st.from_zones.len() > 1))
+                    && (slice_has_zone(&st.from_zones, DuelZone::Field)
+                        || slice_has_zone(&st.from_zones, DuelZone::MonsterZone)
+                        || slice_has_zone(&st.from_zones, DuelZone::SpellTrapZone))
+                {
+                    in_field_cost = true;
+                }
+            }
+        }
+        for sub in &sent.resolution.sub_clauses {
+            for st in &sub.visual_steps {
+                if !st.targets_self || st.is_self_summon_drawback {
+                    continue;
+                }
+                let is_self_origin_move = st.move_reason == Some(MoveReason::SpecialSummon)
+                    || (sent.is_destruction_replacement
+                        && st.move_reason == Some(MoveReason::Banish));
+                if !is_self_origin_move {
+                    continue;
+                }
+                if cond_has_explicit_self_loc && st.move_reason == Some(MoveReason::SpecialSummon) {
+                    continue;
+                }
+                if st.move_reason == Some(MoveReason::SpecialSummon)
+                    && st.from_zones.len() > 1
+                    && !st.is_disjunctive
+                {
+                    continue;
+                }
+                let allow_hand_from_resolution = !is_extra_deck_monster
+                    && !(is_spell_or_trap_card
+                        && st.move_reason == Some(MoveReason::SpecialSummon));
+                if allow_hand_from_resolution && slice_has_zone(&st.from_zones, DuelZone::Hand) {
+                    in_hand = true;
+                }
+                if slice_has_zone(&st.from_zones, DuelZone::GY) {
+                    in_gy = true;
+                }
+                if slice_has_zone(&st.from_zones, DuelZone::Banished) {
+                    in_banished = true;
+                }
+            }
+        }
+    };
+
+    for s in sentences {
+        inspect_sent(s);
+    }
+    if sentences.is_empty() {
+        for b in bullets {
+            inspect_sent(&b.sentence);
+        }
+    }
+
+    combine_recipe_location(in_hand, in_gy, in_banished, in_field_cost)
 }
 
 fn summarize_inherent_summon_ast(procedure_summary: &str, steps: &[VisualStep]) -> String {

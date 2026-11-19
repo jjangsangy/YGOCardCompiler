@@ -580,10 +580,7 @@ export class YgoProDeckRateLimiter {
             if (this.elementTaskUrl.get(el) === url) {
               this.elementTaskUrl.delete(el);
             }
-            if (
-              el.isConnected &&
-              el.getAttribute("data-artwork-url") === url
-            ) {
+            if (el.isConnected && el.getAttribute("data-artwork-url") === url) {
               this.applyResolvedArtworkToElement(el, url, resolvedUrl);
             }
           }
@@ -915,10 +912,7 @@ export class YgoProDeckRateLimiter {
           if (this.elementTaskUrl.get(el) === url) {
             this.elementTaskUrl.delete(el);
           }
-          if (
-            el.isConnected &&
-            el.getAttribute("data-artwork-url") === url
-          ) {
+          if (el.isConnected && el.getAttribute("data-artwork-url") === url) {
             this.applyResolvedArtworkToElement(el, url, resolvedUrl);
           }
         }

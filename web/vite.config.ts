@@ -20,7 +20,10 @@ function compressBrotliQuality11(raw: Buffer): Buffer {
   });
 }
 
-function getCachedBrotliBuffer(filePath: string, persistSidecar = false): Buffer {
+function getCachedBrotliBuffer(
+  filePath: string,
+  persistSidecar = false,
+): Buffer {
   const stat = fs.statSync(filePath);
   const cached = brotliBufferCache.get(filePath);
   if (cached && cached.mtimeMs === stat.mtimeMs) {
@@ -273,7 +276,9 @@ function handleSpaFallbackMiddleware(
     next();
     return;
   }
-  const queryPart = req.url?.includes("?") ? req.url.slice(req.url.indexOf("?")) : "";
+  const queryPart = req.url?.includes("?")
+    ? req.url.slice(req.url.indexOf("?"))
+    : "";
   req.url = `/index.html${queryPart}`;
   next();
 }

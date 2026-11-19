@@ -3667,6 +3667,10 @@ pub(crate) mod tests {
         }
     }
 
+    fn css_tokens_eq(a: &str, b: &str) -> bool {
+        a.split_whitespace().eq(b.split_whitespace())
+    }
+
     fn find_rule_prop<'a>(
         rules: &'a [ParsedCssRule<'a>],
         media: Option<&str>,
@@ -3676,7 +3680,14 @@ pub(crate) mod tests {
         rules
             .iter()
             .rev()
-            .filter(|r| r.media == media && r.selectors.contains(&selector))
+            .filter(|r| {
+                let media_matches = match (r.media, media) {
+                    (Some(rm), Some(m)) => css_tokens_eq(rm, m),
+                    (None, None) => true,
+                    _ => false,
+                };
+                media_matches && r.selectors.iter().any(|s| css_tokens_eq(s, selector))
+            })
             .find_map(|r| {
                 r.declarations
                     .iter()
@@ -4328,8 +4339,8 @@ pub(crate) mod tests {
         for inline_sel in [
             ".ygo-lore-box .psct-effect-bullets-only .psct-bullet-list",
             ".ygo-lore-box .psct-effect-bullets-only .psct-bullet-item:first-child",
-            ".card-hover-preview .psct-effect-bullets-only .psct-bullet-list",
-            ".card-hover-preview .psct-effect-bullets-only .psct-bullet-item:first-child",
+            ".card-hover-preview .ygo-lore-box .psct-effect-bullets-only .psct-bullet-list",
+            ".card-hover-preview .ygo-lore-box .psct-effect-bullets-only .psct-bullet-item:first-child",
         ] {
             assert_eq!(
                 find_rule_prop(&rules, None, inline_sel, "display"),

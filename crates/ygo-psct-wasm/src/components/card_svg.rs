@@ -365,9 +365,14 @@ pub fn CardSvgView(
     let shimmer_grad_id = format!("{svg_id_prefix}art-shimmer-grad-{}", card.id);
     let shimmer_grad_url = format!("url(#{svg_id_prefix}art-shimmer-grad-{})", card.id);
 
-    let mut step_cursor = 0usize;
-    let pend_indexed = index_blocks_with_offset(&document.pendulum_blocks, &mut step_cursor);
-    let monster_indexed = index_blocks_with_offset(&document.monster_blocks, &mut step_cursor);
+    let (pend_indexed, monster_indexed) = if is_hover_preview {
+        (Vec::new(), Vec::new())
+    } else {
+        let mut step_cursor = 0usize;
+        let p = index_blocks_with_offset(&document.pendulum_blocks, &mut step_cursor);
+        let m = index_blocks_with_offset(&document.monster_blocks, &mut step_cursor);
+        (p, m)
+    };
 
     let is_light_title = style.title_hex == "#FFFFFF";
     let compress_title = layout.title_target_width >= 604.0;
@@ -750,7 +755,7 @@ pub fn CardSvgView(
                             key: "link-arrow-{arrow.symbol}",
                             class: "ygo-link-arrow",
                             "data-active": "{arrow.active}",
-                            style: "cursor: pointer;",
+                            style: if is_hover_preview { "" } else { "cursor: pointer;" },
                             onclick: move |_| on_toggle_link_marker.call(marker),
                             image {
                                 class: "ygo-link-arrow-sprite",
@@ -806,19 +811,28 @@ pub fn CardSvgView(
                             "data-base-line-height": "{pend_lh:.2}",
                             class: "ygo-lore-box ygo-pendulum-lore ygo-pendulum-lore-box",
                             style: "{pend_inline_style}",
-                            PsctBlocksView {
-                                raw_text: document.raw_text.clone(),
-                                blocks: pend_indexed.clone(),
-                                visual_steps: Rc::clone(&visual_steps),
-                                show_clause_badges: false,
-                                active_step_idx,
-                                active_step_range,
-                                active_conjunction,
-                                active_query,
-                                is_playing,
-                                active_effect_span,
-                                card_id: card.id,
-                                card_name: card.name.clone(),
+                            if is_hover_preview {
+                                {crate::components::card_hover_preview::render_static_psct_blocks(
+                                    &document.raw_text,
+                                    &document.pendulum_blocks,
+                                    card.id,
+                                    &card.name,
+                                )}
+                            } else {
+                                PsctBlocksView {
+                                    raw_text: document.raw_text.clone(),
+                                    blocks: pend_indexed.clone(),
+                                    visual_steps: Rc::clone(&visual_steps),
+                                    show_clause_badges: false,
+                                    active_step_idx,
+                                    active_step_range,
+                                    active_conjunction,
+                                    active_query,
+                                    is_playing,
+                                    active_effect_span,
+                                    card_id: card.id,
+                                    card_name: card.name.clone(),
+                                }
                             }
                         }
                     }
@@ -855,19 +869,28 @@ pub fn CardSvgView(
                         "data-base-line-height": "{formatted_lh:.2}",
                         class: "{lore_div_cls}",
                         style: "{lore_inline_style}",
-                        PsctBlocksView {
-                            raw_text: document.raw_text.clone(),
-                            blocks: monster_indexed.clone(),
-                            visual_steps: Rc::clone(&visual_steps),
-                            show_clause_badges: false,
-                            active_step_idx,
-                            active_step_range,
-                            active_conjunction,
-                            active_query,
-                            is_playing,
-                            active_effect_span,
-                            card_id: card.id,
-                            card_name: card.name.clone(),
+                        if is_hover_preview {
+                            {crate::components::card_hover_preview::render_static_psct_blocks(
+                                &document.raw_text,
+                                &document.monster_blocks,
+                                card.id,
+                                &card.name,
+                            )}
+                        } else {
+                            PsctBlocksView {
+                                raw_text: document.raw_text.clone(),
+                                blocks: monster_indexed.clone(),
+                                visual_steps: Rc::clone(&visual_steps),
+                                show_clause_badges: false,
+                                active_step_idx,
+                                active_step_range,
+                                active_conjunction,
+                                active_query,
+                                is_playing,
+                                active_effect_span,
+                                card_id: card.id,
+                                card_name: card.name.clone(),
+                            }
                         }
                     }
                 }

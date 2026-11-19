@@ -4754,3 +4754,572 @@ fn compiler_location_and_controller_semantics_verified_across_modern_psct() {
         "Inspect either Extra Deck + Send from either Extra Deck to GY"
     );
 }
+
+#[test]
+fn effect_recipe_window_and_location_badges_distinguish_quick_gy_hand_and_field_effects() {
+    let idx = load_corpus_index();
+    assert_eq!(
+        std::mem::size_of::<EffectRecipe>(),
+        64,
+        "EffectRecipe must pack location and quick flags into existing alignment padding"
+    );
+
+    // 1. Ash Blossom & Joyous Spring: monster (Quick Effect) from Hand -> compact "Quick" + "Hand"
+    let (_, _, _, ash) = gist_for_name(idx, "Ash Blossom & Joyous Spring");
+    assert_eq!(
+        ash.recipes[0].primary_window_badge(),
+        Some(("Quick", "quick"))
+    );
+    assert_eq!(ash.recipes[0].location_badge(), Some(("Hand", "hand")));
+
+    // 2. Promethean Princess, Bestower of Flames:
+    // Effect ① Continuous, Effect ② Ignition, Effect ③ GY Trigger ("while this card is in your GY")
+    let (_, _, _, promethean) = gist_from_card(
+        2759860,
+        "Promethean Princess, Bestower of Flames",
+        CardType::MONSTER | CardType::LINK | CardType::EFFECT,
+        "2+ Effect Monsters\nYou cannot Special Summon monsters, except FIRE monsters. You can only use each of the following effects of \"Promethean Princess, Bestower of Flames\" once per turn. During your Main Phase: You can Special Summon 1 FIRE monster from your GY. If a monster(s) is Special Summoned to your opponent's field, while this card is in your GY (except during the Damage Step): You can target 1 FIRE monster you control and 1 monster your opponent controls; destroy them, and if you do, Special Summon this card.",
+        idx,
+    );
+    assert_eq!(promethean.recipes.len(), 3);
+    assert_eq!(
+        promethean.recipes[0].primary_window_badge(),
+        Some(("Continuous", "continuous"))
+    );
+    assert_eq!(promethean.recipes[0].location_badge(), None);
+    assert_eq!(
+        promethean.recipes[1].primary_window_badge(),
+        Some(("Ignition", "ignition"))
+    );
+    assert_eq!(promethean.recipes[1].location_badge(), None);
+    assert_eq!(
+        promethean.recipes[2].window,
+        RecipeWindow::GyOrBanishTrigger
+    );
+    assert_eq!(promethean.recipes[2].location, RecipeLocation::Gy);
+    assert_eq!(promethean.recipes[2].primary_window_badge(), None);
+    assert_eq!(promethean.recipes[2].location_badge(), Some(("GY", "gy")));
+
+    // 3. Fairy Tail - Snow: Effect ① On Summon, Effect ② Quick + GY
+    let (_, _, _, snow) = gist_from_card(
+        55623480,
+        "Fairy Tail - Snow",
+        CardType::MONSTER | CardType::EFFECT,
+        "If this card is Normal or Special Summoned: You can target 1 face-up monster your opponent controls; change it to face-down Defense Position. If this card is in your GY (Quick Effect): You can banish 7 other cards from your hand, field, and/or GY; Special Summon this card.",
+        idx,
+    );
+    assert_eq!(
+        snow.recipes[0].primary_window_badge(),
+        Some(("On Summon", "on-summon"))
+    );
+    assert_eq!(snow.recipes[0].location_badge(), None);
+    assert_eq!(
+        snow.recipes[1].primary_window_badge(),
+        Some(("Quick", "quick"))
+    );
+    assert_eq!(snow.recipes[1].location_badge(), Some(("GY", "gy")));
+
+    // 4. Branded Retribution: Counter Trap field Quick + GY Quick banish recovery
+    let (_, _, _, retribution) = gist_from_card(
+        17751597,
+        "Branded Retribution",
+        CardType::TRAP | CardType::COUNTER,
+        "When a Spell/Trap Card, or monster effect, is activated that includes an effect that Special Summons a monster(s): Return to the Extra Deck, 1 face-up Fusion Monster you control, or 2 Fusion Monsters in your GY, that mention \"Fallen of Albaz\" as material; negate the activation, and if you do, destroy that card. You can banish this card from your GY, then target 1 \"Branded\" Spell/Trap in your GY, except \"Branded Retribution\"; add it to your hand. You can only use 1 \"Branded Retribution\" effect per turn, and only once that turn.",
+        idx,
+    );
+    assert_eq!(retribution.recipes.len(), 2);
+    assert_eq!(
+        retribution.recipes[0].primary_window_badge(),
+        Some(("Quick", "quick"))
+    );
+    assert_eq!(retribution.recipes[0].location_badge(), None);
+    assert_eq!(
+        retribution.recipes[1].primary_window_badge(),
+        Some(("Quick", "quick"))
+    );
+    assert_eq!(retribution.recipes[1].location_badge(), Some(("GY", "gy")));
+
+    // 5. Ghost Ogre & Snow Rabbit: Quick + Hand / Field
+    let (_, _, _, ogre) = gist_from_card(
+        59438930,
+        "Ghost Ogre & Snow Rabbit",
+        CardType::MONSTER | CardType::TUNER | CardType::EFFECT,
+        "When a monster on the field activates its effect, or when a Spell/Trap that is already face-up on the field activates its effect (Quick Effect): You can send this card from your hand or field to the GY; destroy that card on the field. You can only use this effect of \"Ghost Ogre & Snow Rabbit\" once per turn.",
+        idx,
+    );
+    assert_eq!(
+        ogre.recipes[0].primary_window_badge(),
+        Some(("Quick", "quick"))
+    );
+    assert_eq!(
+        ogre.recipes[0].location_badge(),
+        Some(("Hand / Field", "hand-field"))
+    );
+
+    // 6. S:P Little Knight: Effect ① On Summon, Effect ② field monster Quick
+    let (_, _, _, sp_knight) = gist_from_card(
+        29301450,
+        "S:P Little Knight",
+        CardType::MONSTER | CardType::LINK | CardType::EFFECT,
+        "2 Effect Monsters\nIf this card is Link Summoned using a Fusion, Synchro, Xyz, or Link Monster as material: You can target 1 card on the field or in either GY; banish it, also your monsters cannot attack directly for the rest of this turn. When your opponent activates a card or effect (Quick Effect): You can target 2 face-up monsters on the field, including a monster you control; banish both until the End Phase. You can only use each effect of \"S:P Little Knight\" once per turn.",
+        idx,
+    );
+    assert_eq!(sp_knight.recipes.len(), 2);
+    assert_eq!(
+        sp_knight.recipes[0].primary_window_badge(),
+        Some(("On Summon", "on-summon"))
+    );
+    assert_eq!(
+        sp_knight.recipes[1].primary_window_badge(),
+        Some(("Quick", "quick"))
+    );
+    assert_eq!(sp_knight.recipes[1].location_badge(), None);
+
+    // 7. Endymion, the Mighty Master of Magic: Pendulum Ignition + Monster ① Quick
+    let (_, _, _, endymion) = gist_from_card(
+        3611830,
+        "Endymion, the Mighty Master of Magic",
+        CardType::MONSTER | CardType::PENDULUM | CardType::EFFECT,
+        "[ Pendulum Effect ]\nYou can remove 6 Spell Counters from your field; Special Summon this card from the Pendulum Zone, then count the number of cards you control that can have a Spell Counter, destroy up to that many cards on the field, and if you do, place Spell Counters on this card equal to the number of cards destroyed. You can only use this effect of \"Endymion, the Mighty Master of Magic\" once per turn.\n----------------------------------------\n[ Monster Effect ]\nOnce per turn, when a Spell/Trap Card or effect is activated (Quick Effect): You can return 1 card you control with a Spell Counter to the hand, and if you do, negate the activation, and if you do that, destroy it. Then, you can place the same number of Spell Counters on this card that the returned card had. While this card has a Spell Counter, your opponent cannot target it with card effects, also it cannot be destroyed by your opponent's card effects. When this card with a Spell Counter is destroyed by battle: You can add 1 Normal Spell from your Deck to your hand.",
+        idx,
+    );
+    assert!(endymion.recipes.len() >= 3);
+    assert_eq!(
+        endymion.recipes[0].primary_window_badge(),
+        Some(("Ignition", "ignition"))
+    );
+    assert_eq!(
+        endymion.recipes[1].primary_window_badge(),
+        Some(("Quick", "quick"))
+    );
+
+    // 8. Retrospective summon-state & phase-scoped conditions (Defect 2):
+    // `was ... Summoned` and Main/End Phase conditions must NOT misclassify as `OnSummon`.
+    let (_, _, _, performapal_uni) = gist_from_card(
+        7714344,
+        "Performapal Uni",
+        CardType::MONSTER | CardType::EFFECT,
+        "Once per turn, during your Main Phase, if this card was Normal or Special Summoned this turn: You can Special Summon 1 Level 3 or lower \"Performapal\" monster from your hand in Attack Position.",
+        idx,
+    );
+    assert_eq!(performapal_uni.recipes[0].window, RecipeWindow::Ignition);
+    assert_eq!(
+        performapal_uni.recipes[0].primary_window_badge(),
+        Some(("Ignition", "ignition"))
+    );
+    assert_eq!(performapal_uni.recipes[0].location_badge(), None);
+
+    let (_, _, _, nephthys_preserver) = gist_from_card(
+        50669347,
+        "Nephthys, the Sacred Preserver",
+        CardType::MONSTER | CardType::LINK | CardType::EFFECT,
+        "2 \"Nephthys\" monsters\nYou can only use the following effect of \"Nephthys, the Sacred Preserver\" once per turn. During your Main Phase, if this card was Link Summoned: You can activate 1 of these effects;\n● Add 1 Level 8 Winged Beast monster from your Deck to your hand.\n● Destroy 1 \"Nephthys\" monster this card points to, and if you do, Special Summon 1 \"Nephthys\" monster with a different original name from your GY, but negate its effects.",
+        idx,
+    );
+    assert_eq!(nephthys_preserver.recipes[0].window, RecipeWindow::Ignition);
+    assert_eq!(
+        nephthys_preserver.recipes[0].primary_window_badge(),
+        Some(("Ignition", "ignition"))
+    );
+
+    let (_, _, _, slifer) = gist_from_card(
+        10000020,
+        "Slifer the Sky Dragon",
+        CardType::MONSTER | CardType::EFFECT,
+        "Requires 3 Tributes to Normal Summon (cannot be Normal Set). This card's Normal Summon cannot be negated. When Normal Summoned, cards and effects cannot be activated. Once per turn, during the End Phase, if this card was Special Summoned: Send it to the GY. Gains 1000 ATK/DEF for each card in your hand. If a monster(s) is Normal or Special Summoned to your opponent's field in Attack Position: That monster(s) loses 2000 ATK, then if its ATK has been reduced to 0 as a result, destroy it.",
+        idx,
+    );
+    let slifer_ep = slifer
+        .recipes
+        .iter()
+        .find(|r| r.effect_index == Some(3))
+        .expect("Slifer End Phase recipe");
+    assert_eq!(slifer_ep.window, RecipeWindow::Trigger);
+    assert_eq!(
+        slifer_ep.primary_window_badge(),
+        Some(("Trigger", "trigger"))
+    );
+    assert_eq!(slifer_ep.location_badge(), None);
+
+    let (_, _, _, felgrand) = gist_from_card(
+        3954901,
+        "Felgrand Dragon",
+        CardType::MONSTER | CardType::EFFECT,
+        "Cannot be Special Summoned except from the GY, and only if it was sent there from the field. If this card is Special Summoned from the GY: Target 1 monster in your GY; this card gains ATK equal to that monster's Level x 200.",
+        idx,
+    );
+    assert_eq!(felgrand.recipes[0].window, RecipeWindow::OnSummon);
+    assert_eq!(felgrand.recipes[0].location, RecipeLocation::FieldOrDefault);
+    assert_eq!(
+        felgrand.recipes[0].primary_window_badge(),
+        Some(("On Summon", "on-summon"))
+    );
+    assert_eq!(felgrand.recipes[0].location_badge(), None);
+
+    // 9. Grammatical self-zone attachment when another NP's zone co-occurs (Defect 3):
+    let (_, _, _, exaraptor) = gist_from_card(
+        56818742,
+        "Transcendosaurus Exaraptor",
+        CardType::MONSTER | CardType::LINK | CardType::EFFECT,
+        "2+ Dinosaur monsters, including a Level 6 or higher monster\nIf this card is Special Summoned: You can Special Summon 1 Dinosaur monster from your hand. If a face-up Dinosaur monster this card points to is destroyed by battle or sent to the GY: You can draw 1 card. If this card is destroyed: You can shuffle 1 Normal Monster from your GY into the Deck, then you can Special Summon this card. You can only use each effect of \"Transcendosaurus Exaraptor\" once per turn.",
+        idx,
+    );
+    assert_eq!(exaraptor.recipes.len(), 3);
+    assert_eq!(exaraptor.recipes[0].window, RecipeWindow::OnSummon);
+    assert_eq!(exaraptor.recipes[1].window, RecipeWindow::Trigger);
+    assert_eq!(
+        exaraptor.recipes[1].location,
+        RecipeLocation::FieldOrDefault
+    );
+    assert_eq!(
+        exaraptor.recipes[1].primary_window_badge(),
+        Some(("Trigger", "trigger"))
+    );
+    assert_eq!(exaraptor.recipes[1].location_badge(), None);
+    assert_eq!(exaraptor.recipes[2].window, RecipeWindow::GyOrBanishTrigger);
+
+    let (_, _, _, tg_close) = gist_from_card(
+        2339825,
+        "T.G. Close",
+        CardType::TRAP | CardType::COUNTER,
+        "When a Spell/Trap Card, or monster effect, is activated while you control a Machine \"T.G.\" monster: Negate the activation, and if you do, destroy that card. If a Synchro Monster(s) is banished while this card is in your GY: You can Set this card, but banish it when it leaves the field. You can only use 1 \"T.G. Close\" effect per turn, and only once that turn.",
+        idx,
+    );
+    assert_eq!(tg_close.recipes.len(), 2);
+    assert_eq!(tg_close.recipes[1].window, RecipeWindow::GyOrBanishTrigger);
+    assert_eq!(tg_close.recipes[1].location, RecipeLocation::Gy);
+    assert_eq!(tg_close.recipes[1].primary_window_badge(), None);
+    assert_eq!(tg_close.recipes[1].location_badge(), Some(("GY", "gy")));
+
+    // 10. Trap Monsters, Equipped Monsters, and Extra Deck / GY Pendulum inherent summons (Defect 4):
+    let (_, _, _, conquistador) = gist_from_card(
+        20590515,
+        "Conquistador of the Golden Land",
+        CardType::TRAP | CardType::CONTINUOUS,
+        "Special Summon this card as a Normal Monster (Zombie/LIGHT/Level 5/ATK 500/DEF 1800) (this card is also still a Trap), then, if you control \"Eldlich the Golden Lord\", you can destroy 1 face-up card on the field. During the End Phase: You can banish this card from your GY; Set 1 \"Eldlixir\" Spell/Trap directly from your Deck. You can only use 1 \"Conquistador of the Golden Land\" effect per turn, and only once that turn.",
+        idx,
+    );
+    assert_eq!(conquistador.recipes.len(), 2);
+    assert_eq!(
+        conquistador.recipes[0].location,
+        RecipeLocation::FieldOrDefault
+    );
+    assert_eq!(conquistador.recipes[0].location_badge(), None);
+    assert_eq!(conquistador.recipes[1].primary_window_badge(), None);
+    assert_eq!(conquistador.recipes[1].location_badge(), Some(("GY", "gy")));
+
+    let (_, _, _, aegirocassis) = gist_from_card(
+        1295442,
+        "Icejade Creation Aegirocassis",
+        CardType::MONSTER | CardType::TUNER | CardType::EFFECT,
+        "While this card is equipped to a monster, the equipped monster gains 400 ATK/DEF for each banished monster. You can only use 1 of the following effects of \"Icejade Creation Aegirocassis\" per turn, and only once that turn. If this card is in your hand or GY (except during the Damage Step) (Quick Effect): You can target 1 \"Icejade\" monster you control; equip this card to that monster you control. While this card is equipped to a monster: You can Special Summon this card.",
+        idx,
+    );
+    assert_eq!(aegirocassis.recipes.len(), 3);
+    assert_eq!(
+        aegirocassis.recipes[1].primary_window_badge(),
+        Some(("Quick", "quick"))
+    );
+    assert_eq!(
+        aegirocassis.recipes[1].location_badge(),
+        Some(("Hand / GY", "hand-gy"))
+    );
+    assert_eq!(
+        aegirocassis.recipes[2].location,
+        RecipeLocation::FieldOrDefault
+    );
+    assert_eq!(aegirocassis.recipes[2].location_badge(), None);
+
+    let (_, _, _, falchion) = gist_from_card(
+        8039562,
+        "Dragunity Falchion",
+        CardType::MONSTER | CardType::TUNER | CardType::EFFECT,
+        "You can banish this card from your hand or GY, then target 1 \"Dragunity\" monster you control; equip 1 Dragon \"Dragunity\" monster from your Deck or GY to it as an Equip Spell. While this card is equipped to a \"Dragunity\" monster: You can send this card to the GY, then target 1 face-up card your opponent controls; destroy it. You can only use each effect of \"Dragunity Falchion\" once per turn.",
+        idx,
+    );
+    assert_eq!(falchion.recipes.len(), 2);
+    assert_eq!(falchion.recipes[1].location, RecipeLocation::FieldOrDefault);
+    assert_eq!(falchion.recipes[1].location_badge(), None);
+
+    let (_, _, _, vidolium) = gist_from_card(
+        70488851,
+        "Vidolium the Unstable Power Patron of Unity",
+        CardType::MONSTER | CardType::EFFECT | CardType::PENDULUM | CardType::SPSUMMON,
+        "[ Pendulum Effect ]\nYou can activate 1 of these effects;\n● Destroy this card, and if you do, Special Summon 1 \"Power Patron\" monster from your hand or GY.\n● Destroy this card, also for the rest of this turn, \"Power Patron\" monsters you control whose original Level is 12 gain 5000 ATK.\nYou can only use this effect of \"Vidolium the Unstable Power Patron of Unity\" once per turn.\n----------------------------------------\n[ Monster Effect ]\nCannot be Normal Summoned/Set. Must be Special Summoned (from your Extra Deck or GY) by returning 3 monsters (1 Fusion, 1 Synchro, and 1 Xyz) from your face-up field and/or GY to the Extra Deck. Unaffected by monster effects, except \"Power Patron\" monsters. If this card is added to your Extra Deck face-up: You can add 1 \"Power Patron\" card from your Deck to your hand. You can only use this effect of \"Vidolium the Unstable Power Patron of Unity\" once per turn. If this card is Special Summoned: Banish (face-down) all cards in the GYs.",
+        idx,
+    );
+    let vidolium_inherent = vidolium
+        .recipes
+        .iter()
+        .find(|r| !r.is_pendulum && r.window == RecipeWindow::Inherent)
+        .expect("Vidolium inherent summon recipe");
+    assert_eq!(vidolium_inherent.location, RecipeLocation::ExtraDeckOrGy);
+    assert_eq!(
+        vidolium_inherent.primary_window_badge(),
+        Some(("Inherent", "inherent"))
+    );
+    assert_eq!(
+        vidolium_inherent.location_badge(),
+        Some(("Extra / GY", "extra-gy"))
+    );
+
+    // 11. Spell Speed 2 Trap GY fast effects vs Trigger-like Trap GY event effects (Defect 5):
+    for (id, name, desc) in [
+        (
+            1154611,
+            "Paleozoic Leanchoilia",
+            "Target 1 banished card; return it to the GY. Once per Chain, when a Trap Card is activated while this card is in your GY: You can Special Summon this card as a Normal Monster (Aqua/WATER/Level 2/ATK 1200/DEF 0). (This card is NOT treated as a Trap.) If Summoned this way, this card is unaffected by monster effects, also banish it when it leaves the field.",
+        ),
+        (
+            23617756,
+            "Exxod Fires of Rage",
+            "(This card is always treated as an \"Exodd\" and \"Obliterate!!!\" card.)\nIf you control a Level 10 or higher \"Exodia\" monster: Destroy all cards your opponent controls. If this card is in your GY, except the turn it was sent there: You can banish it, then activate 1 of these effects;\n● Add 1 \"Forbidden One\" monster from your Deck or GY to your hand.\n● Shuffle up to 5 \"Forbidden One\" monsters from your GY into the Deck.",
+        ),
+        (
+            7608148,
+            "Vivid Tail",
+            "Target 1 card you control; return it to the hand. If this card is in your GY: You can target 1 face-up card you control; Set this card (but banish it when it leaves the field), and if you do, return that face-up card to the hand. You can only use 1 \"Vivid Tail\" effect per turn, and only once that turn.",
+        ),
+        (
+            2006591,
+            "Sinful Spoils Awakening",
+            "If your opponent controls 3 or more monsters and you control a Level 5 or higher Illusion monster: Target up to 3 cards your opponent controls; return them to the hand. If you control a Level 5 or higher Illusion monster and this card is in your GY: You can Set this card, but banish it when it leaves the field. You can only use 1 \"Sinful Spoils Awakening\" effect per turn, and only once that turn.",
+        ),
+        (
+            78474168,
+            "Breakthrough Skill",
+            "Target 1 face-up Effect Monster your opponent controls; that face-up monster your opponent controls has its effects negated until the end of this turn. During your turn, except the turn this card was sent to the Graveyard: You can banish this card from your Graveyard, then target 1 face-up Effect Monster your opponent controls; that target has its effects negated until the end of this turn.",
+        ),
+    ] {
+        let (_, _, _, trap_gist) = gist_from_card(id, name, CardType::TRAP, desc, idx);
+        assert_eq!(
+            trap_gist.recipes[1].primary_window_badge(),
+            Some(("Quick", "quick")),
+            "expected Quick window badge on Spell Speed 2 Trap GY fast effect of {name}"
+        );
+        assert_eq!(
+            trap_gist.recipes[1].location_badge(),
+            Some(("GY", "gy")),
+            "expected GY location badge on Trap GY effect of {name}"
+        );
+    }
+
+    for (id, name, desc) in [
+        (
+            74003290,
+            "Lost Wind",
+            "Target 1 face-up Special Summoned monster on the field; negate its effects, also its original ATK is halved. If a monster is Special Summoned from your opponent's Extra Deck, while this card is in your GY (except during the Damage Step): You can Set this card, but banish it when it leaves the field.",
+        ),
+        (
+            9336190,
+            "The Phantom Knights of Mist Claws",
+            "Target 1 of your banished \"The Phantom Knights\" monsters; add it to your hand. When an opponent's monster declares a direct attack while this card is in your GY: You can target 1 Level 4 or lower \"The Phantom Knights\" monster in your GY; Special Summon that monster, and if you do, Special Summon this card as a Normal Monster (Warrior/DARK/Level 4/ATK 0/DEF 0) with the same Level as that monster.",
+        ),
+        (
+            41215808,
+            "Floowandereeze and the Dreaming Town",
+            "During the Main Phase: Immediately after this effect resolves, Normal Summon 1 Level 4 or lower Winged Beast monster. If you Tribute Summon a Level 7 or higher monster while this card is in your GY: You can banish this card; change all monsters your opponent controls to face-down Defense Position. You can only use this effect of \"Floowandereeze and the Dreaming Town\" once per turn.",
+        ),
+        (
+            43004235,
+            "Plunder Patroll Parrrty",
+            "If you control a \"Plunder Patroll\" monster: Draw cards equal to the number of Equip Cards you control +1, then shuffle cards from your hand into the Deck equal to the number of Equip Cards you control (if any). You can only use this effect of \"Plunder Patroll Parrrty\" once per turn. If you Special Summon a \"Plunder Patroll\" monster(s) from the Extra Deck, while this card is in your GY: You can equip this card to that Special Summoned monster as an Equip Card with this effect.\n● The equipped monster gains 500 ATK.\nYou can only use this effect of \"Plunder Patroll Parrrty\" once per Duel.",
+        ),
+        (
+            44536921,
+            "Predaplanning",
+            "Send 1 \"Predaplant\" monster from your Deck to the GY; place 1 Predator Counter on each face-up monster on the field, and if you do, any of those monsters that are Level 2 or higher become Level 1 as long as they have a Predator Counter. If you Fusion Summon a DARK monster while this card is in your GY (except during the Damage Step): You can banish this card from your GY, then target 1 card on the field; destroy it. You can only use each effect of \"Predaplanning\" once per turn.",
+        ),
+        (
+            56920308,
+            "The Ultimate Creature of Destruction",
+            "Target 1 \"Blue-Eyes\" monster you control; this turn, that face-up monster is unaffected by card effects, except its own, it cannot be destroyed by battle, also any opponent's monster it battles is destroyed at the end of the Damage Step. While this card is in your GY, if you Normal or Special Summon a \"Blue-Eyes White Dragon\": You can Set this card, but banish it when it leaves the field. You can only use this effect of \"The Ultimate Creature of Destruction\" once per turn.",
+        ),
+    ] {
+        let (_, _, _, trap_trig_gist) = gist_from_card(id, name, CardType::TRAP, desc, idx);
+        assert_eq!(
+            trap_trig_gist.recipes[1].primary_window_badge(),
+            None,
+            "Trigger-like Trap GY event effect of {name} must not emit Quick badge"
+        );
+        assert_eq!(
+            trap_trig_gist.recipes[1].location,
+            RecipeLocation::Gy,
+            "expected RecipeLocation::Gy (not FieldOrGy) on Trap GY trigger of {name}"
+        );
+        assert_eq!(
+            trap_trig_gist.recipes[1].location_badge(),
+            Some(("GY", "gy")),
+            "expected GY location badge on Trap GY trigger of {name}"
+        );
+    }
+
+    // 12. Main-Phase 2nd-person event triggers vs negated/nominal non-events:
+    let (_, _, _, three_visits) = gist_from_card(
+        11711438,
+        "Ancient Warriors Saga - Three Visits",
+        CardType::SPELL | CardType::CONTINUOUS,
+        "During your Main Phase, if you Normal or Special Summon an \"Ancient Warriors\" monster(s): You can target 1 of those monsters; add 1 \"Ancient Warriors\" monster with a different name from your Deck to your hand. If this card is sent from the Spell & Trap Zone to the GY: You can Special Summon 1 \"Ancient Warriors\" monster from your hand. You can only use each effect of \"Ancient Warriors Saga - Three Visits\" once per turn. Send this card to the GY during your 2nd Standby Phase after activation.",
+        idx,
+    );
+    assert_eq!(three_visits.recipes[0].window, RecipeWindow::Trigger);
+    assert_eq!(
+        three_visits.recipes[0].primary_window_badge(),
+        Some(("Trigger", "trigger")),
+        "Main-Phase 2nd-person Summon trigger must emit Trigger window badge rather than Ignition"
+    );
+
+    // Negated capability / nominal Summon inside a state condition must NOT misclassify as a trigger event:
+    let (_, _, _, non_event_trap) = gist_from_card(
+        99900042,
+        "Sanctuary Lock Trap Test",
+        CardType::TRAP,
+        "Activate this card by paying 500 LP. While you cannot Special Summon monsters and this card is in your GY, except during your Normal Summon: You can banish this card; draw 1 card.",
+        idx,
+    );
+    assert_eq!(
+        non_event_trap.recipes[1].primary_window_badge(),
+        Some(("Quick", "quick")),
+        "Negated `cannot Special Summon` and nominal `your Normal Summon` must keep Spell Speed 2 Trap GY Quick badge"
+    );
+    assert_eq!(
+        non_event_trap.recipes[1].location,
+        RecipeLocation::Gy,
+        "GY-anchored unqualified `banish this card;` cost must resolve to RecipeLocation::Gy"
+    );
+
+    // 13. Positive grammatical passive-participle governance on state-guarded Ignition monster effects:
+    // Demonstrative/quantifier pre-nominal participles (`this Link/Synchro Summoned card`), negated past-tense
+    // state guards (`that was not Summoned this turn`), coordinated past-tense state guards (`that was Normal Summoned,
+    // or Special Summoned...`), and post-nominal reduced relative clauses (`a monster Special Summoned from the Extra Deck`)
+    // must classify as `RecipeWindow::Ignition` rather than `RecipeWindow::Trigger`.
+    for (id, name, card_type, desc, recipe_idx) in [
+        (
+            97520532,
+            "Gimmick Puppet Chimera Doll",
+            CardType::MONSTER | CardType::LINK | CardType::EFFECT,
+            "2 Machine monsters\nDuring your Main Phase, if you control this Link Summoned card: You can activate this effect; you cannot Special Summon monsters from the Extra Deck for the rest of this turn, except Machine Xyz Monsters, also take 1 \"Gimmick Puppet\" monster from your Deck, and either add it to your hand or send it to the GY, then, if all monsters you control are \"Gimmick Puppet\" monsters (min. 1), you can Special Summon 1 \"Gimmick Puppet\" monster from your hand. You can only use this effect of \"Gimmick Puppet Chimera Doll\" once per turn.",
+            0usize,
+        ),
+        (
+            12081875,
+            "Thunder Dragon Thunderstormech",
+            CardType::MONSTER | CardType::LINK | CardType::EFFECT,
+            "2+ Thunder monsters\nDuring your Main Phase, if you control this Link Summoned card: You can target 1 of your \"Thunder Dragon\" monsters that is banished or in your GY; apply that monster's effect that discards itself to activate, then place that monster on the top or bottom of your Deck. You can only use this effect of \"Thunder Dragon Thunderstormech\" once per turn.",
+            0usize,
+        ),
+        (
+            52615248,
+            "Progleo",
+            CardType::MONSTER | CardType::LINK | CardType::EFFECT,
+            "2 monsters, except Tokens\nDuring your Main Phase, if you control this Link Summoned card: You can banish this card and 1 of your monsters this card points to, then target 1 Link Monster in either GY; Special Summon it, but banish it when it leaves the field. You can only use this effect of \"Progleo\" once per turn.",
+            0usize,
+        ),
+        (
+            24634594,
+            "Diabolantis the Menacing Mantis",
+            CardType::MONSTER | CardType::SYNCHRO | CardType::EFFECT,
+            "1 Tuner + 1+ non-Tuner monsters\nIf this card is Synchro Summoned: You can send Insect and/or Plant monsters from your Deck to the GY up to the number of non-Tuners used for its Synchro Summon. If you control this Synchro Summoned card: You can target 1 Insect or Plant monster you control; treat it as a Tuner until the end of this turn. You can only use each effect of \"Diabolantis the Menacing Mantis\" once per turn.",
+            1usize,
+        ),
+        (
+            84040113,
+            "Muddy Mudragon",
+            CardType::MONSTER | CardType::SYNCHRO | CardType::EFFECT,
+            "1 Tuner + 1+ non-Tuner monsters\nThis card can be used as a substitute for any 1 Fusion Material whose name is specifically listed on the Fusion Monster Card, but the other Fusion Material(s) must be correct. During your Main Phase, if you control this Synchro Summoned card: You can Fusion Summon 1 Fusion Monster from your Extra Deck, using monsters you control as Fusion Material, including this card. You can only use this effect of \"Muddy Mudragon\" once per turn.",
+            1usize,
+        ),
+        (
+            15171722,
+            "Evolsaur Lios",
+            CardType::MONSTER | CardType::EFFECT,
+            "If this card is Normal or Special Summoned: You can Set 1 \"Evolutionary Bridge\" or \"Evo-Singularity\" directly from your Deck. During your Main Phase, if you control this card that was Normal Summoned, or Special Summoned by the effect of a FIRE monster: You can send 1 FIRE Reptile or Dinosaur monster from your Deck to the GY, then you can make the Type and Level of 2 face-up monsters on the field become the sent monster's. You can only use each effect of \"Evolsaur Lios\" once per turn.",
+            1usize,
+        ),
+        (
+            81743801,
+            "Mighty Dino King Rex",
+            CardType::MONSTER | CardType::EFFECT,
+            "If this attacking card destroys an opponent's monster by battle: It can make a second attack during this Battle Phase. Once per turn, if you control this card that was not Summoned this turn: You can target up to 2 monsters your opponent controls; destroy them.",
+            1usize,
+        ),
+        (
+            99900043,
+            "Extra Deck Control Ignition Test",
+            CardType::MONSTER | CardType::EFFECT,
+            "If you control a monster Special Summoned from the Extra Deck: You can target 1 card your opponent controls; return it to the hand.",
+            0usize,
+        ),
+    ] {
+        let (_, _, _, ign_gist) = gist_from_card(id, name, card_type, desc, idx);
+        assert_eq!(
+            ign_gist.recipes[recipe_idx].window,
+            RecipeWindow::Ignition,
+            "expected RecipeWindow::Ignition on state-guarded Ignition effect of {name}"
+        );
+        assert_eq!(
+            ign_gist.recipes[recipe_idx].primary_window_badge(),
+            Some(("Ignition", "ignition")),
+            "expected Ignition window badge on {name}"
+        );
+    }
+
+    // 14. Spell Speed 2 Trap GY fast effects with quantified plural nouns (`3 or more attacks have been declared`)
+    // and prospective modal damage calculation windows (`would take battle damage`):
+    for (id, name, card_type, desc) in [
+        (
+            25388971,
+            "Sangen Kaiho",
+            CardType::TRAP,
+            "During the Main Phase, if all monsters you control are FIRE Dragon monsters (min. 1) and your opponent controls more monsters than you do: End the Main Phase. If 3 or more attacks have been declared this turn: You can banish this card from your GY; draw 1 card, then you can Special Summon any number of \"Tenpai Dragon\" monsters from your hand. You can only use each effect of \"Sangen Kaiho\" once per turn.",
+        ),
+        (
+            7336745,
+            "Dinomorphia Intact",
+            CardType::TRAP | CardType::COUNTER,
+            "When a monster effect is activated, while you control a \"Dinomorphia\" card: Pay half your LP; negate the activation, and if you do, destroy that monster, also whenever you take battle damage this turn, the damage taken becomes half your LP at that time. During damage calculation, while your LP are 2000 or less, if you would take battle damage: You can banish this card from your GY; you take no battle damage from that battle. You can only activate 1 \"Dinomorphia Intact\" per turn.",
+        ),
+        (
+            28292031,
+            "Dinomorphia Reversion",
+            CardType::TRAP | CardType::COUNTER,
+            "If you control a \"Dinomorphia\" Fusion Monster: Pay half your LP and banish 1 Counter Trap from your GY; this effect becomes that Counter Trap's effect when that card is activated. During damage calculation while your LP are 2000 or less, if you would take battle damage: You can banish this card from your GY; you take no battle damage from that battle.",
+        ),
+    ] {
+        let (_, _, _, fast_gy_trap) = gist_from_card(id, name, card_type, desc, idx);
+        assert_eq!(
+            fast_gy_trap.recipes[1].primary_window_badge(),
+            Some(("Quick", "quick")),
+            "expected Quick window badge on Spell Speed 2 Trap GY fast effect of {name}"
+        );
+        assert_eq!(
+            fast_gy_trap.recipes[1].location_badge(),
+            Some(("GY", "gy")),
+            "expected GY location badge on Spell Speed 2 Trap GY fast effect of {name}"
+        );
+    }
+
+    // 15. Disjunctive GY / Spell & Trap Zone self-cost (`Ghoti Fury` Effect ②):
+    let (_, _, _, ghoti_fury) = gist_from_card(
+        65898344,
+        "Ghoti Fury",
+        CardType::TRAP | CardType::CONTINUOUS,
+        "You can target 1 Fish monster you control and 1 monster your opponent controls; banish both monsters until your next Standby Phase. If a Fish monster(s) is Special Summoned to your field while any card is banished: You can banish this card from your GY or your face-up Spell & Trap Zone; all Fish monsters you currently control gain 100 ATK for each banished card, until the end of this turn. You can only use each effect of \"Ghoti Fury\" once per turn.",
+        idx,
+    );
+    assert_eq!(ghoti_fury.recipes.len(), 2);
+    assert_eq!(
+        ghoti_fury.recipes[1].location,
+        RecipeLocation::FieldOrGy,
+        "Ghoti Fury Effect ② must resolve to RecipeLocation::FieldOrGy"
+    );
+    assert_eq!(
+        ghoti_fury.recipes[1].location_badge(),
+        Some(("Field / GY", "field-gy"))
+    );
+    assert_eq!(
+        ghoti_fury.recipes[1].primary_window_badge(),
+        Some(("Quick", "quick")),
+        "Ghoti Fury Effect ② must retain Continuous Trap Quick window badge"
+    );
+}

@@ -1685,6 +1685,30 @@ impl ArchetypeRegistry {
         matched
     }
 
+    /// Counts all non-Token `CardData` entries belonging to a resolved `arch` in `O(M)` via `by_id`
+    /// without allocating or sorting a result `Vec`.
+    pub fn count_cards_for_resolved_archetype(
+        &self,
+        cards: &[CardData],
+        by_id: &HashMap<u32, usize>,
+        arch: &ResolvedArchetype,
+    ) -> usize {
+        if !arch.member_card_ids.is_empty() {
+            arch.member_card_ids
+                .iter()
+                .filter(|id| by_id.get(id).and_then(|&idx| cards.get(idx)).is_some())
+                .count()
+        } else {
+            cards
+                .iter()
+                .filter(|c| {
+                    !c.card_type.contains(CardType::TOKEN)
+                        && arch.matches_card_raw(c.id, &c.name, c.setcode)
+                })
+                .count()
+        }
+    }
+
     /// Returns all non-Token `CardData` entries belonging to `query_arch`.
     pub fn cards_in_archetype<'a>(
         &self,

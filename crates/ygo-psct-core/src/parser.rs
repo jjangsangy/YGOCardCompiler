@@ -331,15 +331,15 @@ fn build_condition_clause(
         ]);
     let activates_from_hand =
         view.has_any_seq(&[&["in", "your", "hand"], &["from", "your", "hand"]]);
-    let is_gy_or_banished_self = (view.has_self_ref()
-        && (view.has_zone(DuelZone::GY)
-            || view.has_zone(DuelZone::Banished)
-            || view.has_seq(&["this", "card", "is", "destroyed"])))
-        || view.has_any_seq(&[
-            &["sent", "from", "the", "field", "to", "the", "gy"],
-            &["sent", "from", "the", "field", "to", "your", "gy"],
-            &["sent", "from", "the", "field", "to", "the", "graveyard"],
-        ]);
+    let is_on_summon = has_self_summon_trigger(&view);
+    let self_attach = analyze_self_condition_attachment(&view, is_on_summon, is_bullet_label_only);
+    let is_gy_or_banished_self = self_attach.is_gy_or_banished_self;
+    let self_in_hand = self_attach.self_in_hand;
+    let self_in_gy = self_attach.self_in_gy;
+    let self_in_banished = self_attach.self_in_banished;
+    let self_on_field = self_attach.self_on_field;
+    let is_trap_gy_fast_condition = compute_is_trap_gy_fast_condition(&view);
+
     let is_opponent_trigger =
         view.has_any_seq(&[&["when", "your", "opponent"], &["if", "your", "opponent"]]);
     let is_card_activation_window =
@@ -364,21 +364,6 @@ fn build_condition_clause(
             &["is", "banished"],
             &["currently", "banished"],
         ]) && !view.has_seq(&["each", "time"]));
-
-    let is_on_summon = view.has_self_ref()
-        && view.has_any_seq(&[
-            &["is", "normal", "or", "special", "summoned"],
-            &["is", "normal", "summoned"],
-            &["is", "special", "summoned"],
-            &["is", "synchro", "summoned"],
-            &["is", "fusion", "summoned"],
-            &["is", "xyz", "summoned"],
-            &["is", "link", "summoned"],
-            &["is", "ritual", "summoned"],
-            &["is", "tribute", "summoned"],
-            &["is", "pendulum", "summoned"],
-            &["is", "flip", "summoned"],
-        ]);
 
     let full_view = ClauseTokenView::from_tokens_with_parens(cond_tokens);
     let has_non_battle_phase_restriction = full_view.has_any_seq(&[
@@ -432,39 +417,49 @@ fn build_condition_clause(
             &["is", "special", "summoned"],
         ]);
     let is_quick_effect = has_explicit_quick_marker || is_opp_turn_quick;
+    let state_tail = {
+        let w = view.words();
+        if w.len() >= 4
+            && w[0].eq_ignore_ascii_case("once")
+            && w[1].eq_ignore_ascii_case("per")
+            && w[2].eq_ignore_ascii_case("turn")
+        {
+            if w[3] == "," {
+                &w[4..]
+            } else {
+                &w[3..]
+            }
+        } else {
+            w
+        }
+    };
+    let starts_with_state_guard = (state_tail.len() >= 3
+        && state_tail[0].eq_ignore_ascii_case("if")
+        && state_tail[1].eq_ignore_ascii_case("you")
+        && (word_eq_any(state_tail[2], &["control", "have"])
+            || (state_tail.len() >= 5
+                && state_tail[2].eq_ignore_ascii_case("do")
+                && state_tail[3].eq_ignore_ascii_case("not")
+                && word_eq_any(state_tail[4], &["control", "have"]))))
+        || (state_tail.len() >= 4
+            && state_tail[0].eq_ignore_ascii_case("if")
+            && state_tail[1].eq_ignore_ascii_case("your")
+            && state_tail[2].eq_ignore_ascii_case("opponent")
+            && word_eq_any(state_tail[3], &["controls", "has"]))
+        || (state_tail.len() >= 7
+            && state_tail[0].eq_ignore_ascii_case("if")
+            && state_tail[1].eq_ignore_ascii_case("this")
+            && state_tail[2].eq_ignore_ascii_case("card")
+            && state_tail[3].eq_ignore_ascii_case("is")
+            && state_tail[4].eq_ignore_ascii_case("in")
+            && state_tail[5].eq_ignore_ascii_case("your")
+            && state_tail[6].eq_ignore_ascii_case("hand"));
     let is_ignition_phase = (view.has_seq(&["during", "your", "main", "phase"])
         || (view.starts_with_seq(&["once", "per", "turn"]) && !has_trigger_conj)
-        || ((view.starts_with_seq(&["if", "you", "control"])
-            || view.starts_with_seq(&["if", "you", "have"])
-            || view.starts_with_seq(&["if", "this", "card", "is", "in", "your", "hand"]))
-            && !view.has_any_word(&["when", "whenever", "after"])))
+        || (starts_with_state_guard && !view.has_any_word(&["when", "whenever", "after"])))
         && !has_non_main_phase
         && !is_battle_or_damage_event
-        && !view.has_any_word(&[
-            "summoned",
-            "destroyed",
-            "sent",
-            "banished",
-            "activates",
-            "activated",
-            "declares",
-            "inflicts",
-            "returns",
-            "returned",
-            "changes",
-            "changed",
-            "flipped",
-            "targeted",
-            "drawn",
-            "draws",
-            "discards",
-            "discarded",
-            "tributed",
-            "detached",
-            "equipped",
-            "placed",
-            "leaves",
-        ]);
+        && !has_present_trigger_event(&view);
 
     let trigger_kind = if is_on_summon {
         TriggerKind::OnSummon
@@ -564,6 +559,11 @@ fn build_condition_clause(
         is_bullet_label_only,
         activates_from_hand,
         is_gy_or_banished_self,
+        self_in_hand,
+        self_in_gy,
+        self_in_banished,
+        self_on_field,
+        is_trap_gy_fast_condition,
         is_opponent_trigger,
         is_card_activation_window,
         is_damage_step_window,
@@ -573,6 +573,1374 @@ fn build_condition_clause(
         queries: Vec::new(),
         visual_steps: Vec::new(),
     }
+}
+
+fn has_self_summon_trigger(view: &ClauseTokenView<'_>) -> bool {
+    if view.has_any_seq(&[
+        &["main", "phase"],
+        &["standby", "phase"],
+        &["end", "phase"],
+        &["battle", "phase"],
+        &["battle", "step"],
+        &["draw", "phase"],
+    ]) {
+        return false;
+    }
+    let words = view.words();
+    let mut i = 0;
+    while i + 3 <= words.len() {
+        if !words[i].eq_ignore_ascii_case("this") {
+            i += 1;
+            continue;
+        }
+        if i > 0 && words[i - 1].eq_ignore_ascii_case("while") {
+            i += 1;
+            continue;
+        }
+        let noun = words[i + 1];
+        if !noun.eq_ignore_ascii_case("card") && !noun.eq_ignore_ascii_case("monster") {
+            i += 1;
+            continue;
+        }
+        let copula = words[i + 2];
+        if !copula.eq_ignore_ascii_case("is") {
+            i += 1;
+            continue;
+        }
+        let mut k = i + 3;
+        while k < words.len() {
+            let w = words[k];
+            if w.eq_ignore_ascii_case("summoned") {
+                let retrospective_turn = words.get(k + 1..k + 3).is_some_and(|pair| {
+                    (pair[0].eq_ignore_ascii_case("this") || pair[0].eq_ignore_ascii_case("last"))
+                        && pair[1].eq_ignore_ascii_case("turn")
+                });
+                if !retrospective_turn {
+                    return true;
+                }
+                break;
+            }
+            if w == ","
+                || [
+                    "or", "normal", "flip", "special", "fusion", "synchro", "xyz", "link",
+                    "ritual", "tribute", "pendulum", "properly",
+                ]
+                .iter()
+                .any(|m| w.eq_ignore_ascii_case(m))
+            {
+                k += 1;
+                continue;
+            }
+            break;
+        }
+        i += 1;
+    }
+    false
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+struct SelfConditionAttachment {
+    is_gy_or_banished_self: bool,
+    self_in_hand: bool,
+    self_in_gy: bool,
+    self_in_banished: bool,
+    self_on_field: bool,
+}
+
+#[inline]
+fn word_eq_any(w: &str, list: &[&str]) -> bool {
+    list.iter().any(|cand| w.eq_ignore_ascii_case(cand))
+}
+
+fn clause_after_coord_has_new_subject_predicate(words: &[&str]) -> bool {
+    if words.is_empty() {
+        return false;
+    }
+    let first = words[0];
+    if word_eq_any(first, &["you", "there", "they", "either", "neither"]) {
+        return true;
+    }
+    if !word_eq_any(
+        first,
+        &[
+            "a", "an", "the", "your", "another", "other", "no", "any", "all", "each", "both", "1",
+            "2", "3",
+        ],
+    ) {
+        return false;
+    }
+    for &w in words.iter().skip(1).take(10) {
+        if w == ","
+            || word_eq_any(
+                w,
+                &[
+                    "if", "when", "while", "during", "except", "unless", "until", "and", "or",
+                ],
+            )
+        {
+            break;
+        }
+        if word_eq_any(
+            w,
+            &[
+                "is",
+                "are",
+                "was",
+                "were",
+                "has",
+                "have",
+                "control",
+                "controls",
+                "activates",
+                "declares",
+                "inflicts",
+                "leaves",
+            ],
+        ) {
+            return true;
+        }
+    }
+    false
+}
+
+fn analyze_self_condition_attachment(
+    view: &ClauseTokenView<'_>,
+    is_on_summon: bool,
+    is_bullet_label_only: bool,
+) -> SelfConditionAttachment {
+    let mut out = SelfConditionAttachment::default();
+    let words = view.words();
+
+    if is_bullet_label_only {
+        if words
+            .iter()
+            .any(|w| word_eq_any(w, &["gy", "gys", "graveyard", "graveyards"]))
+        {
+            out.self_in_gy = true;
+            out.is_gy_or_banished_self = true;
+        }
+        if words
+            .iter()
+            .any(|w| word_eq_any(w, &["banished", "banishment"]))
+        {
+            out.self_in_banished = true;
+            out.is_gy_or_banished_self = true;
+        }
+        if words.iter().any(|w| w.eq_ignore_ascii_case("hand")) {
+            out.self_in_hand = true;
+        }
+        if words.iter().any(|w| word_eq_any(w, &["field", "zone"])) {
+            out.self_on_field = true;
+        }
+        return out;
+    }
+
+    // 1. Fixed idiomatic / subjectless self-location clauses (`this is the only card in your hand`, `while in your GY`, `if/when sent from the field to the GY`)
+    if view.has_seq(&["this", "is", "the", "only", "card", "in", "your", "hand"]) {
+        out.self_in_hand = true;
+    }
+    if view.has_seq(&["this", "card", "is", "destroyed"]) {
+        out.is_gy_or_banished_self = true;
+    }
+    if view.has_any_seq(&[
+        &["in", "your", "gy", "is", "this", "card"],
+        &["in", "the", "gy", "is", "this", "card"],
+        &["in", "your", "gy", ",", "including", "this", "card"],
+        &["in", "your", "gy", ",", "except", "this", "card"],
+        &["in", "your", "gy", "other", "than", "this", "card"],
+    ]) {
+        out.self_in_gy = true;
+        out.is_gy_or_banished_self = true;
+    }
+    if view.has_any_seq(&[
+        &["control", "this", "card"],
+        &["control", "this", "monster"],
+        &["controls", "this", "card"],
+        &["controls", "this", "monster"],
+    ]) {
+        out.self_on_field = true;
+    }
+
+    // `have/has this card ... in your/the GY/hand` (e.g., Daidara-Bocchi: `if you have this card, and 2 or more Zombie monsters ..., in your GY`)
+    for (idx, &w) in words.iter().enumerate() {
+        if word_eq_any(w, &["have", "has"])
+            && words.get(idx + 1..idx + 3).is_some_and(|p| {
+                p[0].eq_ignore_ascii_case("this") && word_eq_any(p[1], &["card", "monster"])
+            })
+        {
+            for (k, &kw) in words[idx + 3..].iter().enumerate() {
+                if word_eq_any(kw, &["if", "when", "while", "during", "except"]) {
+                    break;
+                }
+                if kw.eq_ignore_ascii_case("in") {
+                    for &zw in words[idx + 3 + k + 1..].iter().take(4) {
+                        if word_eq_any(zw, &["gy", "gys", "graveyard", "graveyards"]) {
+                            out.self_in_gy = true;
+                            out.is_gy_or_banished_self = true;
+                        } else if zw.eq_ignore_ascii_case("banishment") {
+                            out.self_in_banished = true;
+                            out.is_gy_or_banished_self = true;
+                        } else if zw.eq_ignore_ascii_case("hand") {
+                            out.self_in_hand = true;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    for (idx, &w) in words.iter().enumerate() {
+        if w.eq_ignore_ascii_case("while") {
+            let tail = &words[idx + 1..];
+            if tail.len() >= 3
+                && tail[0].eq_ignore_ascii_case("in")
+                && word_eq_any(tail[1], &["your", "the", "either"])
+            {
+                if word_eq_any(tail[2], &["gy", "gys", "graveyard", "graveyards"]) {
+                    out.self_in_gy = true;
+                    out.is_gy_or_banished_self = true;
+                } else if tail[2].eq_ignore_ascii_case("banishment") {
+                    out.self_in_banished = true;
+                    out.is_gy_or_banished_self = true;
+                } else if tail[2].eq_ignore_ascii_case("hand") {
+                    out.self_in_hand = true;
+                }
+            } else if tail
+                .first()
+                .is_some_and(|t0| t0.eq_ignore_ascii_case("banished"))
+                || (tail.len() >= 2
+                    && tail[0].eq_ignore_ascii_case("currently")
+                    && tail[1].eq_ignore_ascii_case("banished"))
+            {
+                out.self_in_banished = true;
+                out.is_gy_or_banished_self = true;
+            } else if (tail.len() >= 4
+                && tail[0].eq_ignore_ascii_case("face-up")
+                && tail[1].eq_ignore_ascii_case("on")
+                && tail[2].eq_ignore_ascii_case("the")
+                && tail[3].eq_ignore_ascii_case("field"))
+                || (tail.len() >= 3
+                    && tail[0].eq_ignore_ascii_case("on")
+                    && tail[1].eq_ignore_ascii_case("the")
+                    && tail[2].eq_ignore_ascii_case("field"))
+                || (tail.len() >= 2
+                    && tail[0].eq_ignore_ascii_case("equipped")
+                    && tail[1].eq_ignore_ascii_case("to"))
+            {
+                out.self_on_field = true;
+            }
+        }
+        if word_eq_any(w, &["if", "when", ","]) {
+            let tail = &words[idx + 1..];
+            let sent_offset = if tail
+                .first()
+                .is_some_and(|t0| t0.eq_ignore_ascii_case("sent"))
+            {
+                Some(0usize)
+            } else if tail.len() >= 3
+                && tail[0].eq_ignore_ascii_case("destroyed")
+                && tail[1].eq_ignore_ascii_case("and")
+                && tail[2].eq_ignore_ascii_case("sent")
+            {
+                Some(2usize)
+            } else {
+                None
+            };
+            if let Some(off) = sent_offset {
+                let sent_tail = &tail[off..];
+                if sent_tail.len() >= 6
+                    && sent_tail[1].eq_ignore_ascii_case("from")
+                    && sent_tail[2].eq_ignore_ascii_case("the")
+                    && sent_tail[3].eq_ignore_ascii_case("field")
+                    && sent_tail[4].eq_ignore_ascii_case("to")
+                    && word_eq_any(sent_tail[5], &["the", "your"])
+                    && sent_tail
+                        .get(6)
+                        .is_some_and(|z| word_eq_any(z, &["gy", "graveyard"]))
+                {
+                    out.self_in_gy = true;
+                    out.is_gy_or_banished_self = true;
+                }
+            }
+        }
+    }
+
+    // 2. Grammatical attachment for each non-oblique `this [qualifier*] (card|monster|card's)` NP
+    let mut saw_subject_self = false;
+    let mut i = 0;
+    while i < words.len() {
+        let is_itself = words[i].eq_ignore_ascii_case("itself");
+        let is_coref_it = saw_subject_self
+            && words[i].eq_ignore_ascii_case("it")
+            && words
+                .get(i + 1)
+                .is_some_and(|nx| word_eq_any(nx, &["is", "was", "would", "has", "had"]));
+
+        if !words[i].eq_ignore_ascii_case("this") && !is_coref_it && !is_itself {
+            i += 1;
+            continue;
+        }
+
+        let mut j = i + 1;
+        let mut np_mod_banished = false;
+        let mut np_mod_equipped = false;
+
+        if !is_coref_it && !is_itself {
+            if i > 0 {
+                let prev = words[i - 1];
+                let is_self_event_of = prev.eq_ignore_ascii_case("of")
+                    && i >= 2
+                    && word_eq_any(
+                        words[i - 2],
+                        &[
+                            "activation",
+                            "summon",
+                            "effect",
+                            "effects",
+                            "owner",
+                            "possession",
+                        ],
+                    );
+                if !is_self_event_of
+                    && word_eq_any(
+                        prev,
+                        &[
+                            "except", "than", "with", "to", "as", "from", "by", "of", "into",
+                            "onto", "under",
+                        ],
+                    )
+                {
+                    i += 1;
+                    continue;
+                }
+            }
+
+            while j < words.len() {
+                let w = words[j];
+                if word_eq_any(
+                    w,
+                    &[
+                        "card",
+                        "cards",
+                        "card's",
+                        "monster",
+                        "monsters",
+                        "monster's",
+                        "spell",
+                        "spells",
+                        "trap",
+                        "traps",
+                    ],
+                ) {
+                    break;
+                }
+                if w.eq_ignore_ascii_case("banished") {
+                    np_mod_banished = true;
+                    j += 1;
+                    continue;
+                }
+                if w.eq_ignore_ascii_case("equipped") {
+                    np_mod_equipped = true;
+                    j += 1;
+                    continue;
+                }
+                if w == ","
+                    || w == "\""
+                    || word_eq_any(
+                        w,
+                        &[
+                            "set",
+                            "face-up",
+                            "face-down",
+                            "normal",
+                            "flip",
+                            "special",
+                            "fusion",
+                            "synchro",
+                            "xyz",
+                            "link",
+                            "ritual",
+                            "tribute",
+                            "pendulum",
+                            "effect",
+                            "tuner",
+                            "continuous",
+                            "equip",
+                            "field",
+                            "quick-play",
+                            "counter",
+                            "gemini",
+                            "spirit",
+                            "union",
+                            "toon",
+                            "co-linked",
+                            "linked",
+                            "newly",
+                            "revealed",
+                            "excavated",
+                            "summoned",
+                            "destroyed",
+                            "attack",
+                            "defense",
+                            "position",
+                            "tuned",
+                            "or",
+                            "and",
+                        ],
+                    )
+                {
+                    j += 1;
+                    continue;
+                }
+                break;
+            }
+
+            if j >= words.len()
+                || !word_eq_any(
+                    words[j],
+                    &[
+                        "card",
+                        "cards",
+                        "card's",
+                        "monster",
+                        "monsters",
+                        "monster's",
+                        "spell",
+                        "spells",
+                        "trap",
+                        "traps",
+                    ],
+                )
+            {
+                i += 1;
+                continue;
+            }
+            if words[j].ends_with("'s")
+                && words
+                    .get(j + 1)
+                    .is_some_and(|nx| word_eq_any(nx, &["activation", "summon", "effect"]))
+            {
+                j += 1;
+            }
+            saw_subject_self = true;
+        } else {
+            j = i;
+        }
+
+        if np_mod_banished {
+            out.self_in_banished = true;
+            out.is_gy_or_banished_self = true;
+        }
+        if np_mod_equipped {
+            out.self_on_field = true;
+        }
+
+        // If `this card` is the direct object of an active movement verb (`sends/sending/discards/tributes/detaches this card ... to [your/the] GY` or `banishes/banishing this card`),
+        // bind the destination/origin zone to `this card`.
+        let preceded_by_active_send = i > 0
+            && word_eq_any(
+                words[i - 1],
+                &[
+                    "send",
+                    "sends",
+                    "sent",
+                    "sending",
+                    "discard",
+                    "discards",
+                    "discarded",
+                    "discarding",
+                    "tribute",
+                    "tributes",
+                    "tributed",
+                    "tributing",
+                    "detach",
+                    "detaches",
+                    "detached",
+                    "detaching",
+                    "use",
+                    "uses",
+                    "used",
+                    "using",
+                ],
+            );
+        let preceded_by_active_banish = i > 0
+            && word_eq_any(
+                words[i - 1],
+                &["banish", "banishes", "banished", "banishing"],
+            );
+        if preceded_by_active_banish {
+            out.self_in_banished = true;
+            out.is_gy_or_banished_self = true;
+        }
+        if preceded_by_active_send || preceded_by_active_banish {
+            for (t_idx, &tw) in words[j + 1..].iter().take(12).enumerate() {
+                if word_eq_any(tw, &["if", "when", "while", "during", "except"]) {
+                    break;
+                }
+                if word_eq_any(tw, &["to", "from"]) {
+                    for &zw in words[j + 1 + t_idx + 1..].iter().take(4) {
+                        if word_eq_any(zw, &["gy", "gys", "graveyard", "graveyards"]) {
+                            out.is_gy_or_banished_self = true;
+                            if tw.eq_ignore_ascii_case("to") {
+                                out.self_in_gy = true;
+                            }
+                        } else if zw.eq_ignore_ascii_case("banishment") {
+                            out.is_gy_or_banished_self = true;
+                            if tw.eq_ignore_ascii_case("to") {
+                                out.self_in_banished = true;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        let mut m = j + 1;
+        let mut post_np_hand = false;
+        let mut post_np_gy = false;
+        let mut post_np_banished = false;
+        let mut post_np_field = false;
+
+        // Scan optional post-nominal modifiers (`you control`, `in your Pendulum Zone`, `in the Spell & Trap Zone`, `, while ...,`)
+        // before `this card`'s own verb / copula.
+        while m < words.len() {
+            let w = words[m];
+            if word_eq_any(
+                w,
+                &[
+                    "is", "are", "was", "were", "has", "had", "can", "cannot", "would", "points",
+                    "destroys", "battles", "attacks", "attacked", "battled", "inflicts", "leaves",
+                ],
+            ) {
+                break;
+            }
+            if w == "," {
+                if words
+                    .get(m + 1)
+                    .is_some_and(|nx| word_eq_any(nx, &["is", "are", "was", "were", "would"]))
+                {
+                    m += 1;
+                    break;
+                }
+                if words.get(m + 1).is_some_and(|nx| {
+                    word_eq_any(nx, &["while", "equipped", "face-up", "set", "not"])
+                }) {
+                    if let Some(close_rel) = words[m + 1..].iter().position(|&cw| cw == ",") {
+                        let after_close = m + 1 + close_rel + 1;
+                        if words.get(after_close).is_some_and(|aw| {
+                            word_eq_any(aw, &["is", "are", "was", "were", "would"])
+                        }) {
+                            m = after_close;
+                            break;
+                        }
+                    }
+                }
+                break;
+            }
+            if word_eq_any(
+                w,
+                &[
+                    "if", "when", "while", "whenever", "during", "except", "unless", "until",
+                    "before", "after",
+                ],
+            ) {
+                break;
+            }
+            if word_eq_any(w, &["and", "or"])
+                && clause_after_coord_has_new_subject_predicate(&words[m + 1..])
+            {
+                // Keep scanning if `this card and <NP> are/were ...` forms a joint plural subject
+                let is_joint_plural_subject = w.eq_ignore_ascii_case("and")
+                    && words[m + 1..]
+                        .iter()
+                        .take(8)
+                        .any(|jw| word_eq_any(jw, &["are", "were"]));
+                if !is_joint_plural_subject {
+                    break;
+                }
+            }
+            if w.eq_ignore_ascii_case("control")
+                || w.eq_ignore_ascii_case("controls")
+                || (w.eq_ignore_ascii_case("on")
+                    && words.get(m + 1..m + 3).is_some_and(|p| {
+                        p[0].eq_ignore_ascii_case("the") && p[1].eq_ignore_ascii_case("field")
+                    }))
+            {
+                post_np_field = true;
+            } else if w.eq_ignore_ascii_case("in") {
+                let tail = &words[m + 1..];
+                for &zw in tail.iter().take(5) {
+                    if zw == ","
+                        || word_eq_any(zw, &["is", "was", "if", "when", "while", "and", "with"])
+                    {
+                        break;
+                    }
+                    if zw.eq_ignore_ascii_case("hand") {
+                        post_np_hand = true;
+                    } else if word_eq_any(zw, &["gy", "gys", "graveyard", "graveyards"]) {
+                        post_np_gy = true;
+                    } else if zw.eq_ignore_ascii_case("banishment") {
+                        post_np_banished = true;
+                    } else if word_eq_any(zw, &["zone", "zones", "field"]) {
+                        post_np_field = true;
+                    }
+                }
+            }
+            m += 1;
+        }
+
+        // Case A: Active finite verb on `this card` (`this card points to`, `this card destroys`, `this card battles`, `this card leaves`)
+        // Bounds `this card`'s relative/subordinate clause immediately so outer matrix predicates never attach to `this card`.
+        if let Some(&verb) = words.get(m) {
+            if word_eq_any(
+                verb,
+                &[
+                    "points", "destroys", "battles", "attacks", "attacked", "battled", "inflicts",
+                ],
+            ) {
+                out.self_on_field = true;
+                i = m + 1;
+                continue;
+            }
+            if verb.eq_ignore_ascii_case("leaves") {
+                i = m + 1;
+                continue;
+            }
+            if word_eq_any(verb, &["has", "had"])
+                && !words
+                    .get(m + 1)
+                    .is_some_and(|nx| word_eq_any(nx, &["been", "left"]))
+            {
+                out.self_on_field = true;
+                i = m + 1;
+                continue;
+            }
+        }
+
+        // Case B: Copula / passive auxiliary VP on `this card` (`is ...`, `was ...`, `would be ...`, `has been ...`)
+        if words
+            .get(m)
+            .is_some_and(|v| word_eq_any(v, &["is", "are", "was", "were", "would", "has", "had"]))
+        {
+            let mut vp_end = m + 1;
+            while vp_end < words.len() {
+                let w = words[vp_end];
+                if word_eq_any(
+                    w,
+                    &[
+                        "if", "when", "whenever", "once", "except", "unless", "until", "before",
+                        "after",
+                    ],
+                ) || (w.eq_ignore_ascii_case("because")
+                    && !words
+                        .get(vp_end + 1)
+                        .is_some_and(|nx| nx.eq_ignore_ascii_case("of")))
+                {
+                    break;
+                }
+                if word_eq_any(w, &["while", "during"])
+                    && clause_after_coord_has_new_subject_predicate(&words[vp_end + 1..])
+                {
+                    break;
+                }
+                if w == "," {
+                    let mut after_comma = &words[vp_end + 1..];
+                    if after_comma
+                        .first()
+                        .is_some_and(|c| word_eq_any(c, &["and", "or", "and/or"]))
+                    {
+                        after_comma = &after_comma[1..];
+                    }
+                    if after_comma.first().is_some_and(|nx| {
+                        word_eq_any(nx, &["if", "when", "while", "during", "except"])
+                    }) || clause_after_coord_has_new_subject_predicate(after_comma)
+                    {
+                        break;
+                    }
+                }
+                if word_eq_any(w, &["and", "or"])
+                    && clause_after_coord_has_new_subject_predicate(&words[vp_end + 1..])
+                {
+                    break;
+                }
+                vp_end += 1;
+            }
+
+            let vp = &words[m..vp_end];
+            let mut vp_moves_or_destroys_self =
+                vp.iter().any(|w| word_eq_any(w, &["destroyed", "left"]));
+
+            for (v_idx, &vw) in vp.iter().enumerate() {
+                if word_eq_any(
+                    vw,
+                    &[
+                        "sent",
+                        "discarded",
+                        "tributed",
+                        "detached",
+                        "summoned",
+                        "added",
+                        "returned",
+                        "shuffled",
+                        "placed",
+                        "set",
+                    ],
+                ) {
+                    vp_moves_or_destroys_self = true;
+                    let after_verb = &vp[v_idx + 1..];
+                    for (t_idx, &tw) in after_verb.iter().enumerate() {
+                        if word_eq_any(tw, &["to", "from"]) {
+                            for &zw in after_verb[t_idx + 1..].iter().take(4) {
+                                if word_eq_any(zw, &["gy", "gys", "graveyard", "graveyards"]) {
+                                    out.is_gy_or_banished_self = true;
+                                    if tw.eq_ignore_ascii_case("to") {
+                                        out.self_in_gy = true;
+                                    }
+                                } else if zw.eq_ignore_ascii_case("banishment") {
+                                    out.is_gy_or_banished_self = true;
+                                    if tw.eq_ignore_ascii_case("to") {
+                                        out.self_in_banished = true;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                } else if vw.eq_ignore_ascii_case("banished") {
+                    let banished_by_self = vp[..v_idx]
+                        .last()
+                        .is_some_and(|p| word_eq_any(p, &["a", "an", "the", "1", "2", "3"]));
+                    if !banished_by_self {
+                        out.self_in_banished = true;
+                        out.is_gy_or_banished_self = true;
+                        vp_moves_or_destroys_self = true;
+                    }
+                } else if vw.eq_ignore_ascii_case("in") {
+                    let prev_from = v_idx > 0 && vp[v_idx - 1].eq_ignore_ascii_case("from");
+                    let copula_in = v_idx > 0
+                        && word_eq_any(
+                            vp[v_idx - 1],
+                            &["is", "are", "was", "were", "currently", "still", "now"],
+                        );
+                    if !prev_from && (copula_in || !vp_moves_or_destroys_self) {
+                        for &zw in vp[v_idx + 1..].iter().take(12) {
+                            if zw.eq_ignore_ascii_case("hand") {
+                                out.self_in_hand = true;
+                            } else if word_eq_any(zw, &["gy", "gys", "graveyard", "graveyards"]) {
+                                out.self_in_gy = true;
+                                out.is_gy_or_banished_self = true;
+                            } else if zw.eq_ignore_ascii_case("banishment") {
+                                out.self_in_banished = true;
+                                out.is_gy_or_banished_self = true;
+                            } else if word_eq_any(zw, &["zone", "zones"]) {
+                                out.self_on_field = true;
+                            }
+                        }
+                    }
+                } else if !vp_moves_or_destroys_self
+                    && (vw.eq_ignore_ascii_case("equipped")
+                        || (vw.eq_ignore_ascii_case("on")
+                            && vp.get(v_idx + 1..v_idx + 3).is_some_and(|p| {
+                                p[0].eq_ignore_ascii_case("the")
+                                    && p[1].eq_ignore_ascii_case("field")
+                            })))
+                {
+                    out.self_on_field = true;
+                }
+            }
+
+            if !vp_moves_or_destroys_self {
+                if post_np_hand {
+                    out.self_in_hand = true;
+                }
+                if post_np_gy {
+                    out.self_in_gy = true;
+                    out.is_gy_or_banished_self = true;
+                }
+                if post_np_banished {
+                    out.self_in_banished = true;
+                    out.is_gy_or_banished_self = true;
+                }
+                if post_np_field && !out.self_in_hand && !out.self_in_gy && !out.self_in_banished {
+                    out.self_on_field = true;
+                }
+            }
+
+            i = vp_end;
+            continue;
+        }
+
+        // Case C: Bare NP with locative PP (`this card in your hand`, `this card in your GY`)
+        if post_np_hand {
+            out.self_in_hand = true;
+        }
+        if post_np_gy {
+            out.self_in_gy = true;
+            out.is_gy_or_banished_self = true;
+        }
+        if post_np_banished {
+            out.self_in_banished = true;
+            out.is_gy_or_banished_self = true;
+        }
+        if post_np_field && !out.self_in_hand && !out.self_in_gy && !out.self_in_banished {
+            out.self_on_field = true;
+        }
+
+        i = m;
+    }
+
+    if is_on_summon {
+        out.self_in_gy = false;
+        out.self_in_banished = false;
+        out.self_in_hand = false;
+    }
+    if out.self_in_gy || out.self_in_banished || out.self_in_hand || out.is_gy_or_banished_self {
+        out.self_on_field = false;
+    }
+    out
+}
+
+fn skip_turn_restriction_exception(words: &[&str], idx: usize) -> Option<usize> {
+    if !words[idx].eq_ignore_ascii_case("except") {
+        return None;
+    }
+    let rem = &words[idx + 1..];
+    let is_turn_exception = (rem.len() >= 2
+        && rem[0].eq_ignore_ascii_case("the")
+        && rem[1].eq_ignore_ascii_case("turn"))
+        || (rem.len() >= 3
+            && rem[0].eq_ignore_ascii_case("during")
+            && rem[1].eq_ignore_ascii_case("the")
+            && rem[2].eq_ignore_ascii_case("turn"));
+    if !is_turn_exception {
+        return None;
+    }
+    let mut next = idx + 1;
+    while next < words.len() && words[next] != "," {
+        next += 1;
+    }
+    Some(next)
+}
+
+fn is_pre_verbal_event_modifier(tok: &str) -> bool {
+    word_eq_any(
+        tok,
+        &[
+            "normal",
+            "flip",
+            "special",
+            "fusion",
+            "synchro",
+            "xyz",
+            "link",
+            "ritual",
+            "tribute",
+            "pendulum",
+            "properly",
+            "newly",
+            "also",
+            "even",
+            "simultaneously",
+            "successfully",
+            "randomly",
+            "manually",
+            "already",
+            "just",
+        ],
+    )
+}
+
+fn step_back_pre_verbal_modifiers(words: &[&str], idx: usize) -> usize {
+    let mut back = idx;
+    while back > 0 {
+        let prev = words[back - 1];
+        if is_pre_verbal_event_modifier(prev) {
+            back -= 1;
+            continue;
+        }
+        if (prev == "," || prev == "/" || word_eq_any(prev, &["or", "and", "and/or"]))
+            && ((back >= 2 && is_pre_verbal_event_modifier(words[back - 2]))
+                || (back >= 3
+                    && words[back - 2] == ","
+                    && is_pre_verbal_event_modifier(words[back - 3])))
+        {
+            back -= 1;
+            continue;
+        }
+        break;
+    }
+    back
+}
+
+fn is_governed_active_event_verb(words: &[&str], idx: usize) -> bool {
+    let w = words[idx];
+    // Exclude phase noun `Draw Phase` and pre-head mechanic modifier `Tribute Summon(s/ed)`
+    if w.eq_ignore_ascii_case("draw")
+        && words
+            .get(idx + 1)
+            .is_some_and(|nx| nx.eq_ignore_ascii_case("phase"))
+    {
+        return false;
+    }
+    if w.eq_ignore_ascii_case("tribute")
+        && words
+            .get(idx + 1)
+            .is_some_and(|nx| word_eq_any(nx, &["summon", "summons", "summoned", "summoning"]))
+    {
+        return false;
+    }
+
+    let back = step_back_pre_verbal_modifiers(words, idx);
+    let gov = back.checked_sub(1).and_then(|g| words.get(g)).copied();
+
+    // 1. 3rd-person singular active event verbs (`summons`, `activates`, `destroys`, `sends`, `banishes`, `leaves`, etc.)
+    if word_eq_any(
+        w,
+        &[
+            "summons",
+            "activates",
+            "destroys",
+            "sends",
+            "banishes",
+            "tributes",
+            "detaches",
+            "draws",
+            "discards",
+            "leaves",
+            "declares",
+            "inflicts",
+            "returns",
+            "changes",
+            "flips",
+            "adds",
+            "attacks",
+            "battles",
+            "battled",
+            "battling",
+            "attacked",
+            "takes",
+        ],
+    ) {
+        if let Some(g) = gov {
+            // Exclude determiner/possessive/numeral/quantifier/preposition-headed plural nouns
+            // (`your Normal Summons`, `2 Tributes`, `3 or more attacks`) and negated/modal/infinitive clauses (`cannot ...`, `to ...`).
+            if g.ends_with("'s")
+                || g.ends_with('\'')
+                || g.as_bytes().first().is_some_and(u8::is_ascii_digit)
+                || word_eq_any(
+                    g,
+                    &[
+                        "to",
+                        "can",
+                        "cannot",
+                        "can't",
+                        "could",
+                        "must",
+                        "may",
+                        "should",
+                        "will",
+                        "would",
+                        "not",
+                        "don't",
+                        "doesn't",
+                        "didn't",
+                        "was",
+                        "were",
+                        "had",
+                        "been",
+                        "be",
+                        "a",
+                        "an",
+                        "the",
+                        "my",
+                        "your",
+                        "their",
+                        "its",
+                        "this",
+                        "these",
+                        "those",
+                        "no",
+                        "any",
+                        "all",
+                        "each",
+                        "every",
+                        "both",
+                        "more",
+                        "fewer",
+                        "less",
+                        "many",
+                        "several",
+                        "other",
+                        "another",
+                        "extra",
+                        "additional",
+                        "multiple",
+                        "direct",
+                        "of",
+                        "for",
+                        "by",
+                        "from",
+                        "in",
+                        "on",
+                        "into",
+                        "with",
+                        "without",
+                        "as",
+                        "during",
+                    ],
+                )
+            {
+                return false;
+            }
+            // Relative capability clause on a card's printed effect (`with an effect that Special Summons...`)
+            if g.eq_ignore_ascii_case("that") {
+                let before_that = &words[..back - 1];
+                let modifies_static_effect = before_that
+                    .iter()
+                    .rev()
+                    .take(4)
+                    .any(|pw| word_eq_any(pw, &["effect", "effects"]))
+                    && !before_that
+                        .iter()
+                        .any(|pw| word_eq_any(pw, &["activated", "activates", "activate"]));
+                if modifies_static_effect {
+                    return false;
+                }
+            }
+        }
+        return true;
+    }
+
+    // 2. 2nd-person / plural active event verbs (`if you Tribute Summon`, `if you Normal or Special Summon`, `when you activate`, `if monsters leave`)
+    let is_take_damage = w.eq_ignore_ascii_case("take")
+        && words
+            .get(idx + 1)
+            .is_some_and(|nx| word_eq_any(nx, &["damage", "battle", "effect"]));
+    if is_take_damage
+        || word_eq_any(
+            w,
+            &[
+                "summon", "activate", "destroy", "send", "banish", "draw", "discard", "tribute",
+                "detach", "leave", "inflict",
+            ],
+        )
+    {
+        let Some(g) = gov else {
+            return false;
+        };
+        if g.ends_with("'s") || g.ends_with('\'') {
+            return false;
+        }
+        if word_eq_any(
+            g,
+            &[
+                "you",
+                "they",
+                "players",
+                "monsters",
+                "cards",
+                "spells",
+                "traps",
+                "monster(s)",
+                "card(s)",
+            ],
+        ) || (g.eq_ignore_ascii_case("opponent")
+            && back >= 3
+            && words[back - 3].eq_ignore_ascii_case("or"))
+        {
+            return true;
+        }
+    }
+
+    false
+}
+
+fn is_passive_event_participle_word(w: &str) -> bool {
+    word_eq_any(
+        w,
+        &[
+            "summoned",
+            "destroyed",
+            "sent",
+            "left",
+            "banished",
+            "activated",
+            "returned",
+            "changed",
+            "flipped",
+            "targeted",
+            "drawn",
+            "discarded",
+            "added",
+            "tributed",
+            "detached",
+            "equipped",
+            "placed",
+            "negated",
+            "inflicted",
+            "declared",
+        ],
+    )
+}
+
+fn is_present_passive_copula_at(words: &[&str], aux_idx: usize, participle: &str) -> bool {
+    if !word_eq_any(words[aux_idx], &["is", "are"]) {
+        return false;
+    }
+    let mut crossed_prior_verb = false;
+    let mut k = aux_idx;
+    while k > 0 {
+        k -= 1;
+        let cw = words[k];
+        if cw.eq_ignore_ascii_case("while")
+            || (cw.eq_ignore_ascii_case("as")
+                && k >= 2
+                && words[k - 1].eq_ignore_ascii_case("long")
+                && words[k - 2].eq_ignore_ascii_case("as"))
+        {
+            if !crossed_prior_verb {
+                return false;
+            }
+            break;
+        }
+        if word_eq_any(cw, &["that", "which", "who"]) {
+            if !crossed_prior_verb {
+                if word_eq_any(participle, &["banished", "equipped", "placed", "targeted"]) {
+                    return false;
+                }
+                break;
+            }
+            continue;
+        }
+        if word_eq_any(
+            cw,
+            &[
+                "if", "when", "whenever", "after", "once", "because", "unless", "until", "before",
+                "except",
+            ],
+        ) {
+            break;
+        }
+        if word_eq_any(
+            cw,
+            &[
+                "is", "are", "was", "were", "has", "have", "had", "control", "controls", "points",
+            ],
+        ) {
+            crossed_prior_verb = true;
+        }
+    }
+    true
+}
+
+fn is_present_passive_event_participle(words: &[&str], idx: usize) -> bool {
+    let w = words[idx];
+    if !is_passive_event_participle_word(w) {
+        return false;
+    }
+    // Pre-nominal attributive participles (`this Link Summoned card`, `Special Summoned monsters`, `3 banished cards`)
+    // immediately precede a nominal head rather than taking passive complements/adjuncts.
+    if words.get(idx + 1).is_some_and(|nx| {
+        word_eq_any(
+            nx,
+            &[
+                "monster",
+                "monsters",
+                "monster(s)",
+                "monster's",
+                "card",
+                "cards",
+                "card(s)",
+                "card's",
+                "spell",
+                "spells",
+                "trap",
+                "traps",
+                "tuner",
+                "tuners",
+                "token",
+                "tokens",
+            ],
+        )
+    }) {
+        return false;
+    }
+
+    let back = step_back_pre_verbal_modifiers(words, idx);
+    let Some(gov) = back.checked_sub(1).and_then(|g| words.get(g)).copied() else {
+        return false;
+    };
+
+    // 1. Direct present-tense passive copula (`is Special Summoned`, `are destroyed`, `is Normal, Flip, or Special Summoned`)
+    if word_eq_any(gov, &["is", "are"]) {
+        return is_present_passive_copula_at(words, back - 1, w);
+    }
+
+    // 2. Subjectless conditional participle (`If Summoned this way:`, `When Normal Summoned:`, `If sent to the GY:`)
+    if word_eq_any(gov, &["if", "when", "whenever"]) {
+        return words.get(idx + 1).is_none_or(|nx| {
+            *nx == ","
+                || word_eq_any(
+                    nx,
+                    &[
+                        "this",
+                        "that",
+                        "there",
+                        "here",
+                        "by",
+                        "from",
+                        "to",
+                        "in",
+                        "into",
+                        "on",
+                        "onto",
+                        "with",
+                        "without",
+                        "as",
+                        "for",
+                        "during",
+                        "while",
+                        "when",
+                        "if",
+                        "and",
+                        "or",
+                        "except",
+                        "face-up",
+                        "face-down",
+                        "properly",
+                        "successfully",
+                    ],
+                )
+        });
+    }
+
+    // 3. Coordinated passive VP (`is destroyed by battle and sent to the GY` vs. `that was Normal Summoned, or Special Summoned`)
+    if word_eq_any(gov, &["and", "or", "and/or"]) {
+        let mut saw_prior_participle = false;
+        let mut k = back - 1;
+        while k > 0 {
+            k -= 1;
+            let cw = words[k];
+            if word_eq_any(cw, &["if", "when", "whenever"]) {
+                return saw_prior_participle;
+            }
+            if word_eq_any(
+                cw,
+                &[
+                    "while", "that", "which", "who", "whose", "because", "unless", "until",
+                    "before", "after", "except",
+                ],
+            ) {
+                return false;
+            }
+            if word_eq_any(
+                cw,
+                &[
+                    "not", "never", "was", "were", "had", "been", "be", "being", "has", "have",
+                    "can", "cannot", "can't", "could", "will", "would", "must", "may", "should",
+                    "control", "controls",
+                ],
+            ) {
+                return false;
+            }
+            if word_eq_any(cw, &["is", "are"]) {
+                return saw_prior_participle && is_present_passive_copula_at(words, k, w);
+            }
+            if is_passive_event_participle_word(cw)
+                || word_eq_any(
+                    cw,
+                    &[
+                        "used",
+                        "revealed",
+                        "excavated",
+                        "set",
+                        "shuffled",
+                        "attached",
+                    ],
+                )
+            {
+                saw_prior_participle = true;
+            }
+        }
+    }
+
+    false
+}
+
+fn has_present_trigger_event(view: &ClauseTokenView<'_>) -> bool {
+    let words = view.words();
+    let mut idx = 0;
+    while idx < words.len() {
+        if let Some(next_idx) = skip_turn_restriction_exception(words, idx) {
+            idx = next_idx;
+            continue;
+        }
+        if is_governed_active_event_verb(words, idx)
+            || is_present_passive_event_participle(words, idx)
+        {
+            return true;
+        }
+        idx += 1;
+    }
+    false
+}
+
+fn compute_is_trap_gy_fast_condition(view: &ClauseTokenView<'_>) -> bool {
+    let words = view.words();
+    if words.is_empty() {
+        return true;
+    }
+
+    // 1. Direct Spell Speed 2 Chain activation response (`Once per Chain, when a Trap Card is activated while this card is in your GY:`)
+    if view.has_word("when")
+        && view.has_any_seq(&[
+            &["is", "activated"],
+            &["activates", "a"],
+            &["activates", "an"],
+            &["activates", "its"],
+            &["card", "or", "effect", "is", "activated"],
+        ])
+    {
+        return true;
+    }
+
+    // 2. Inspect condition tokens outside turn-restriction exception phrases (`except [during] the turn ...`)
+    let mut idx = 0;
+    while idx < words.len() {
+        if let Some(next_idx) = skip_turn_restriction_exception(words, idx) {
+            idx = next_idx;
+            continue;
+        }
+        let w = words[idx];
+
+        // Trigger-like phases (`End Phase`, `Standby Phase`, `Draw Phase`)
+        if word_eq_any(w, &["end", "standby", "draw"])
+            && words
+                .get(idx + 1)
+                .is_some_and(|nx| nx.eq_ignore_ascii_case("phase"))
+        {
+            return false;
+        }
+
+        // Active event verbs, post-damage triggers (excluding modal prospective `would take battle/effect damage`
+        // during damage calculation), and governed present-tense passive event participles
+        let is_post_damage_trigger = word_eq_any(w, &["battle", "effect"])
+            && words
+                .get(idx + 1)
+                .is_some_and(|nx| nx.eq_ignore_ascii_case("damage"))
+            && !words[idx.saturating_sub(5)..idx]
+                .iter()
+                .any(|pw| pw.eq_ignore_ascii_case("would"));
+        if is_governed_active_event_verb(words, idx)
+            || is_post_damage_trigger
+            || is_present_passive_event_participle(words, idx)
+        {
+            return false;
+        }
+
+        idx += 1;
+    }
+
+    true
 }
 
 fn view_excludes_damage_step(view: &ClauseTokenView<'_>) -> bool {

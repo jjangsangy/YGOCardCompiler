@@ -27,6 +27,7 @@ extern "C" {
         card_id: u32,
         client_x: f64,
         client_y: f64,
+        is_dense: bool,
     ) -> Result<JsValue, JsValue>;
 
     #[wasm_bindgen(js_namespace = ["window", "__YGO_STORAGE__"], js_name = registerHoverCallbacks, catch)]
@@ -178,6 +179,7 @@ pub struct HoverPlacement {
     pub top: f64,
     pub width: f64,
     pub height: f64,
+    pub viewport_height: f64,
     pub placement: &'static str,
     pub vertical_align: &'static str,
 }
@@ -214,18 +216,27 @@ pub fn compute_hover_placement_from_dom(
     card_id: u32,
     client_x: f64,
     client_y: f64,
+    is_dense: bool,
 ) -> Option<HoverPlacement> {
-    let val = compute_hover_placement_js(card_id, client_x, client_y).ok()?;
+    let val = compute_hover_placement_js(card_id, client_x, client_y, is_dense).ok()?;
     if val.is_null() || val.is_undefined() {
         return None;
     }
     let arr = val.dyn_into::<Float64Array>().ok()?;
-    if arr.length() < 6 {
+    let len = arr.length();
+    if len < 6 {
         return None;
     }
-    let mut buf = [0.0f64; 6];
-    arr.copy_to(&mut buf);
-    let placement = if buf[4] >= 0.5 { "left" } else { "right" };
+    let mut buf = [0.0f64; 7];
+    for (i, slot) in buf.iter_mut().enumerate().take((len as usize).min(7)) {
+        *slot = arr.get_index(i as u32);
+    }
+    let placement = match buf[4].round() as i32 {
+        1 => "left",
+        2 => "below",
+        3 => "above",
+        _ => "right",
+    };
     let vertical_align = if buf[5] >= 1.5 {
         "bottom"
     } else if buf[5] >= 0.5 {
@@ -233,11 +244,17 @@ pub fn compute_hover_placement_from_dom(
     } else {
         "center"
     };
+    let viewport_height = if len >= 7 && buf[6] > 0.0 {
+        buf[6]
+    } else {
+        1080.0
+    };
     Some(HoverPlacement {
         left: buf[0],
         top: buf[1],
         width: buf[2],
         height: buf[3],
+        viewport_height,
         placement,
         vertical_align,
     })
@@ -248,6 +265,7 @@ pub fn compute_hover_placement_from_dom(
     _card_id: u32,
     _client_x: f64,
     _client_y: f64,
+    _is_dense: bool,
 ) -> Option<HoverPlacement> {
     None
 }

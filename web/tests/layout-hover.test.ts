@@ -1,14 +1,26 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import {
+  clearHoverTargetTracking,
+  computeHoverPlacement,
   computeHoverPlacementBox,
+  computeHoverPreviewDimensions,
   computeLoreFitSignature,
   computeWorkspaceFallbackLayout,
   coupleDualLoreBoxFontSizes,
+  ensureHoverPreviewResizeObserver,
+  fitHoverPreviewStageToViewport,
+  HOVER_COMPACT_LAYOUT_WIDTH_PX,
+  HOVER_COMPACT_SPLIT_WIDTH_PX,
+  HOVER_MIN_SPLIT_WIDTH_PX,
+  HOVER_NARROW_RECIPES_WIDTH_PX,
+  HOVER_TARGET_WIDTH_PX,
+  installCardHoverController,
   isLoreBoxAttributeMutationTarget,
   LORE_OBSERVER_ATTRIBUTE_FILTER,
   MAX_PENDULUM_LORE_FONT_DELTA_PX,
   type RectBounds,
+  registerHoverCallbacks,
   resolveHoverHorizontalBounds,
 } from "../src/storage-cache.ts";
 
@@ -248,7 +260,19 @@ describe("computeHoverPlacementBox & resolveHoverHorizontalBounds", () => {
     }
   });
 
-  it("places right-stage inspector chips within viewport bounds without overlapping #svg-card-container", () => {
+  it("scales target width proportionally up to 920px (and 980px dense) across desktop viewports", () => {
+    assert.equal(HOVER_TARGET_WIDTH_PX, 920);
+    assert.deepEqual(computeHoverPreviewDimensions(1280, 720), [762, 380]);
+    assert.deepEqual(computeHoverPreviewDimensions(1440, 900), [857, 380]);
+    assert.deepEqual(computeHoverPreviewDimensions(1920, 1080), [920, 380]);
+    assert.deepEqual(computeHoverPreviewDimensions(2560, 1440), [920, 380]);
+    assert.deepEqual(
+      computeHoverPreviewDimensions(1920, 1080, 520, true),
+      [980, 520],
+    );
+  });
+
+  it("places right-stage inspector chips within viewport bounds without overlapping the hovered chip (and clears #svg-card-container on widescreen)", () => {
     for (const [vw, vh, cardW] of [
       [1280, 720, 320],
       [1440, 900, 360],
@@ -307,7 +331,7 @@ describe("computeHoverPlacementBox & resolveHoverHorizontalBounds", () => {
       );
       assert.ok(resRightChip !== null);
       const expectedRightEdgePlacement =
-        vw - rightEdgeChip.right >= resRightChip[2] + 24 ? 0 : 1;
+        vw - rightEdgeChip.right >= resRightChip[2] + 26 ? 0 : 1;
       assert.equal(resRightChip[4], expectedRightEdgePlacement);
       const flipRect = makeRect(
         resRightChip[0],
@@ -315,9 +339,866 @@ describe("computeHoverPlacementBox & resolveHoverHorizontalBounds", () => {
         resRightChip[2],
         resRightChip[3],
       );
-      assert.equal(rectsOverlap(flipRect, svgContainerRect), false);
+      assert.equal(rectsOverlap(flipRect, rightEdgeChip), false);
+      if (vw >= 1920) {
+        assert.equal(rectsOverlap(flipRect, svgContainerRect), false);
+      }
       assert.ok(flipRect.left >= 12 && flipRect.right <= vw - 12);
       assert.ok(flipRect.top >= 12 && flipRect.bottom <= vh - 12);
+
+      // Content-adaptive height clamping: short Spell vs tall 4-effect Pendulum monster
+      const bottomAnchor = makeRect(rightStageLeft + 40, vh - 96, 140, 64);
+      const shortPlacement = computeHoverPlacementBox(
+        bottomAnchor,
+        bottomAnchor,
+        vw,
+        vh,
+        bottomAnchor.left + 70,
+        216,
+      );
+      assert.ok(shortPlacement !== null);
+      const [targetPw] = computeHoverPreviewDimensions(vw, vh);
+      const expectedShortPw = Math.min(
+        targetPw,
+        Math.floor(vw - bottomAnchor.right - 14 - 12),
+      );
+      assert.equal(shortPlacement[2], expectedShortPw);
+      assert.ok(shortPlacement[2] >= HOVER_MIN_SPLIT_WIDTH_PX);
+      assert.equal(
+        rectsOverlap(
+          makeRect(
+            shortPlacement[0],
+            shortPlacement[1],
+            shortPlacement[2],
+            shortPlacement[3],
+          ),
+          bottomAnchor,
+        ),
+        false,
+      );
+      assert.equal(shortPlacement[3], 216);
+      assert.equal(shortPlacement[1] + shortPlacement[3], vh - 12);
+
+      const tallPlacement = computeHoverPlacementBox(
+        bottomAnchor,
+        bottomAnchor,
+        vw,
+        vh,
+        bottomAnchor.left + 70,
+        vh + 200,
+      );
+      assert.ok(tallPlacement !== null);
+      assert.equal(tallPlacement[3], vh - 24);
+      assert.equal(tallPlacement[1], 12);
+      assert.equal(tallPlacement[1] + tallPlacement[3], vh - 12);
+    }
+  });
+
+  it("adapts cleanly across all 7 #view-corpus columns at 1280x720 with zero tile or cursor overlap", () => {
+    const vw = 1280;
+    const vh = 720;
+    const [targetPw] = computeHoverPreviewDimensions(vw, vh);
+    assert.equal(targetPw, 762);
+    // Exact 7-column #view-corpus layout at 1280x720 (Column 4 = [561, 719], cursor = [640, 200])
+    const columns: Array<[number, number]> = [
+      [45, 203],
+      [217, 375],
+      [389, 547],
+      [561, 719],
+      [733, 891],
+      [905, 1063],
+      [1077, 1235],
+    ];
+
+    for (let colIdx = 0; colIdx < columns.length; colIdx += 1) {
+      const [tileLeft, tileRight] = columns[colIdx];
+      const tile = makeRect(tileLeft, 120, tileRight - tileLeft, 170);
+      const cx = (tileLeft + tileRight) * 0.5;
+      const cy = 200;
+      const expectedSidePw = colIdx === 2 || colIdx === 4 ? 707 : 762;
+
+      // 1. Standard-height card (380px): Col 4 places full 762px cleanly below; inner side cols adapt to 707px; outer cols get full 762px
+      const normalSolved = computeHoverPlacementBox(
+        tile,
+        tile,
+        vw,
+        vh,
+        cx,
+        380,
+        cy,
+      );
+      assert.ok(normalSolved !== null);
+      assert.equal(normalSolved[2], colIdx === 3 ? 762 : expectedSidePw);
+      if (colIdx === 3) {
+        assert.equal(normalSolved[4], 2); // 2 = below
+      }
+      assert.equal(
+        rectsOverlap(
+          makeRect(
+            normalSolved[0],
+            normalSolved[1],
+            normalSolved[2],
+            normalSolved[3],
+          ),
+          tile,
+        ),
+        false,
+      );
+
+      // 2. Tall multi-effect card (520px): Col 4 shrinks to 535px beside tile; inner side cols get 707px; outer cols get full 762px
+      const solved = computeHoverPlacementBox(tile, tile, vw, vh, cx, 520, cy);
+      assert.ok(solved !== null);
+      const [left, top, pw, ph] = solved;
+      const popRect = makeRect(left, top, pw, ph);
+
+      assert.ok(
+        pw >= HOVER_COMPACT_SPLIT_WIDTH_PX && pw <= HOVER_TARGET_WIDTH_PX,
+        `expected adaptive width in [480, 920] on col ${colIdx + 1}, got ${pw}`,
+      );
+      if (colIdx === 3) {
+        assert.equal(pw, 535);
+        assert.equal(left, 733);
+      } else {
+        assert.equal(pw, expectedSidePw);
+      }
+      assert.equal(
+        rectsOverlap(popRect, tile),
+        false,
+        `hover popover overlapped hovered tile in column ${colIdx + 1}: pop=[${left}, ${left + pw}] vs tile=[${tileLeft}, ${tileRight}]`,
+      );
+      const coversCursor =
+        cx >= popRect.left &&
+        cx <= popRect.right &&
+        cy >= popRect.top &&
+        cy <= popRect.bottom;
+      assert.equal(
+        coversCursor,
+        false,
+        `hover popover covered cursor (${cx}, ${cy}) in column ${colIdx + 1}`,
+      );
+      assert.ok(left >= 12 && left + pw <= vw - 12);
+      assert.ok(top >= 12 && top + ph <= vh - 12);
+    }
+  });
+
+  it("places popover above or below target on narrower 861px..1080px viewports when side space < 480px", () => {
+    // Upper-row center tile on 960x900 -> places cleanly below target
+    const topCenterTile = makeRect(410, 130, 140, 160);
+    const belowRes = computeHoverPlacementBox(
+      topCenterTile,
+      topCenterTile,
+      960,
+      900,
+      480,
+      360,
+      210,
+    );
+    assert.ok(belowRes !== null);
+    assert.equal(belowRes[4], 2); // 2 = below
+    const belowRect = makeRect(
+      belowRes[0],
+      belowRes[1],
+      belowRes[2],
+      belowRes[3],
+    );
+    assert.equal(rectsOverlap(belowRect, topCenterTile), false);
+    assert.ok(belowRect.left >= 12 && belowRect.right <= 960 - 12);
+    assert.ok(belowRect.top >= 12 && belowRect.bottom <= 900 - 12);
+
+    // Lower-row center tile on 1024x768 -> places cleanly above target
+    const bottomCenterTile = makeRect(420, 490, 140, 160);
+    const aboveRes = computeHoverPlacementBox(
+      bottomCenterTile,
+      bottomCenterTile,
+      1024,
+      768,
+      490,
+      320,
+      570,
+    );
+    assert.ok(aboveRes !== null);
+    assert.equal(aboveRes[4], 3); // 3 = above
+    const aboveRect = makeRect(
+      aboveRes[0],
+      aboveRes[1],
+      aboveRes[2],
+      aboveRes[3],
+    );
+    assert.equal(rectsOverlap(aboveRect, bottomCenterTile), false);
+    assert.ok(aboveRect.left >= 12 && aboveRect.right <= 1024 - 12);
+    assert.ok(aboveRect.top >= 12 && aboveRect.bottom <= 768 - 12);
+
+    // Dense multi-effect / Pendulum cards (contentHeight = 504) on 960x900 and 1024x768
+    // center-column Row 1 and Row 2 tiles: shrinks pw to fit max(cursorRight, cursorLeft)
+    // when neither spaceBelow/spaceAbove nor cursorBelow/cursorAbove fits ph, ensuring zero cursor overlap.
+    const centerTallCases: Array<{
+      vw: number;
+      vh: number;
+      tile: RectBounds;
+      cx: number;
+      cy: number;
+      expectedPw: number;
+    }> = [
+      {
+        vw: 1024,
+        vh: 768,
+        tile: makeRect(424, 186, 176, 185),
+        cx: 512,
+        cy: 279,
+        expectedPw: 482,
+      },
+      {
+        vw: 1024,
+        vh: 768,
+        tile: makeRect(424, 385, 176, 184),
+        cx: 512,
+        cy: 477,
+        expectedPw: 482,
+      },
+      {
+        vw: 1024,
+        vh: 768,
+        tile: makeRect(424, 385, 176, 184),
+        cx: 516,
+        cy: 477,
+        expectedPw: 486,
+      },
+      {
+        vw: 960,
+        vh: 900,
+        tile: makeRect(398, 186, 164, 185),
+        cx: 480,
+        cy: 279,
+        expectedPw: 700,
+      },
+      {
+        vw: 960,
+        vh: 900,
+        tile: makeRect(398, 385, 164, 184),
+        cx: 480,
+        cy: 477,
+        expectedPw: 450,
+      },
+      {
+        vw: 960,
+        vh: 900,
+        tile: makeRect(398, 385, 164, 184),
+        cx: 485,
+        cy: 477,
+        expectedPw: 455,
+      },
+    ];
+
+    for (const { vw, vh, tile, cx, cy, expectedPw } of centerTallCases) {
+      const solved = computeHoverPlacementBox(tile, tile, vw, vh, cx, 504, cy);
+      assert.ok(solved !== null);
+      const [left, top, pw, ph] = solved;
+      assert.equal(
+        pw,
+        expectedPw,
+        `unexpected width on ${vw}x${vh} at cursor (${cx}, ${cy})`,
+      );
+      assert.ok(left >= 12 && left + pw <= vw - 12);
+      assert.ok(top >= 12 && top + ph <= vh - 12);
+      const coversCursor =
+        cx >= left && cx <= left + pw && cy >= top && cy <= top + ph;
+      assert.equal(
+        coversCursor,
+        false,
+        `hover popover [${left}, ${top}, ${left + pw}, ${top + ph}] covered cursor (${cx}, ${cy}) on ${vw}x${vh}`,
+      );
+    }
+
+    // Dense multi-effect expansion (`allowDenseExpand = true`) widens up to 980px when unobstructed side space exists
+    const dense1280Tile = makeRect(43, 108, 158, 185);
+    const denseSolved = computeHoverPlacementBox(
+      dense1280Tile,
+      dense1280Tile,
+      1280,
+      720,
+      122,
+      640,
+      200,
+      true,
+    );
+    assert.ok(denseSolved !== null);
+    assert.equal(denseSolved[2], 980);
+    assert.equal(denseSolved[4], 0);
+    assert.ok(denseSolved[0] + denseSolved[2] <= 1280 - 12);
+
+    // Dense/overflowing center-column placement avoids narrow 534px-611px side crushing:
+    assert.equal(HOVER_COMPACT_LAYOUT_WIDTH_PX, 720);
+    assert.equal(HOVER_NARROW_RECIPES_WIDTH_PX, 520);
+    const col3Tile1440 = makeRect(631, 120, 172, 185);
+    const col3BelowSolved = computeHoverPlacementBox(
+      col3Tile1440,
+      col3Tile1440,
+      1440,
+      900,
+      717,
+      540,
+      212,
+      true,
+    );
+    assert.ok(col3BelowSolved !== null);
+    assert.equal(col3BelowSolved[2], 980);
+    assert.equal(col3BelowSolved[4], 2); // below
+
+    for (const { vw, vh, tile, expectedPw } of [
+      {
+        vw: 1440,
+        vh: 900,
+        tile: makeRect(631, 280, 172, 185),
+        expectedPw: 611,
+      },
+      {
+        vw: 1280,
+        vh: 720,
+        tile: makeRect(528, 220, 194, 184),
+        expectedPw: 532,
+      },
+      {
+        vw: 1024,
+        vh: 768,
+        tile: makeRect(280, 220, 200, 184),
+        expectedPw: 518,
+      },
+    ]) {
+      for (const fracX of [0.15, 0.5, 0.9]) {
+        const cx = tile.left + tile.width * fracX;
+        const cy = tile.top + tile.height * 0.5;
+        const solvedSide = computeHoverPlacementBox(
+          tile,
+          tile,
+          vw,
+          vh,
+          cx,
+          960,
+          cy,
+          true,
+        );
+        assert.ok(solvedSide !== null);
+        assert.equal(solvedSide[2], expectedPw);
+        assert.equal(solvedSide[4], 0); // right of tile
+        const popRect = makeRect(
+          solvedSide[0],
+          solvedSide[1],
+          solvedSide[2],
+          solvedSide[3],
+        );
+        assert.equal(
+          rectsOverlap(popRect, tile),
+          false,
+          `dense interior-column popover overlapped tile on ${vw}x${vh}`,
+        );
+        const coversCursor =
+          cx >= popRect.left &&
+          cx <= popRect.right &&
+          cy >= popRect.top &&
+          cy <= popRect.bottom;
+        assert.equal(
+          coversCursor,
+          false,
+          `dense interior-column popover covered cursor (${cx}, ${cy}) on ${vw}x${vh}`,
+        );
+      }
+    }
+  });
+});
+
+describe("fitHoverPreviewStageToViewport monotonic vertical overflow fitting", () => {
+  function createMockHoverPreviewDom(
+    baseUnscaledHeight: number,
+    maxAvailH: number,
+  ) {
+    const attrs = new Map<string, string>();
+    const stageVars = new Map<string, string>();
+
+    const computeScrollHeight = (): number => {
+      const fit = attrs.get("data-hover-fit") ?? "normal";
+      const tierFactor = fit === "ultra" ? 0.72 : fit === "tight" ? 0.85 : 1.0;
+      const rawScale = Number.parseFloat(
+        stageVars.get("--hover-fit-scale") ?? "1",
+      );
+      const scale = Number.isFinite(rawScale) ? rawScale : 1;
+      // Fixed-width text reflow + line-height reduction scales height super-linearly (~ scale^1.6)
+      return Math.round(baseUnscaledHeight * tierFactor * scale ** 1.6);
+    };
+
+    const stage = {
+      get scrollHeight(): number {
+        return computeScrollHeight();
+      },
+      get clientHeight(): number {
+        return Math.min(maxAvailH, computeScrollHeight());
+      },
+      style: {
+        setProperty(k: string, v: string): void {
+          stageVars.set(k, v);
+        },
+        removeProperty(k: string): void {
+          stageVars.delete(k);
+        },
+        getPropertyValue(k: string): string {
+          return stageVars.get(k) ?? "";
+        },
+      },
+    };
+
+    const preview = {
+      setAttribute(k: string, v: string): void {
+        attrs.set(k, v);
+      },
+      removeAttribute(k: string): void {
+        attrs.delete(k);
+      },
+      getAttribute(k: string): string | null {
+        return attrs.get(k) ?? null;
+      },
+      querySelector(sel: string): unknown {
+        return sel === ".card-hover-preview-stage" ? stage : null;
+      },
+    };
+
+    return { preview, stage, attrs, stageVars };
+  }
+
+  it("keeps normal cards untouched and progressively fits tight, ultra, and extreme outliers with scrollHeight <= clientHeight + 1", () => {
+    // 1. Normal card (460px <= 876px): untouched generous proportions
+    const normal = createMockHoverPreviewDom(460, 876);
+    const resNormal = fitHoverPreviewStageToViewport(
+      normal.preview as unknown as HTMLElement,
+      876,
+    );
+    assert.deepEqual(resNormal, { fitTier: "normal", fitScale: 1 });
+    assert.equal(normal.preview.getAttribute("data-hover-fit"), null);
+    assert.equal(normal.preview.getAttribute("data-hover-scaled"), null);
+    assert.equal(normal.stageVars.has("--hover-fit-scale"), false);
+
+    // 2. Mild overflow at 1440x900 (981px > 876px, e.g. Vidolium / Z-ARC): fits cleanly at "tight" without scaling
+    const mild = createMockHoverPreviewDom(981, 876);
+    const resMild = fitHoverPreviewStageToViewport(
+      mild.preview as unknown as HTMLElement,
+      876,
+    );
+    assert.deepEqual(resMild, { fitTier: "tight", fitScale: 1 });
+    assert.equal(mild.preview.getAttribute("data-hover-fit"), "tight");
+    assert.equal(mild.preview.getAttribute("data-hover-scaled"), null);
+    assert.ok(mild.stage.scrollHeight <= mild.stage.clientHeight + 1);
+
+    // 3. Moderate overflow (1140px > 876px): steps to "ultra" without needing custom scale
+    const moderate = createMockHoverPreviewDom(1140, 876);
+    const resModerate = fitHoverPreviewStageToViewport(
+      moderate.preview as unknown as HTMLElement,
+      876,
+    );
+    assert.deepEqual(resModerate, { fitTier: "ultra", fitScale: 1 });
+    assert.equal(moderate.preview.getAttribute("data-hover-fit"), "ultra");
+    assert.equal(moderate.preview.getAttribute("data-hover-scaled"), null);
+    assert.ok(moderate.stage.scrollHeight <= moderate.stage.clientHeight + 1);
+
+    // 4. Extreme narrow-column Pendulum outlier (1743px > 876px, e.g. Lightwurm at 960x900): converges --hover-fit-scale so scrollHeight <= clientHeight + 1
+    const extreme = createMockHoverPreviewDom(1743, 876);
+    const resExtreme = fitHoverPreviewStageToViewport(
+      extreme.preview as unknown as HTMLElement,
+      876,
+    );
+    assert.equal(resExtreme.fitTier, "ultra");
+    assert.ok(resExtreme.fitScale >= 0.5 && resExtreme.fitScale < 0.96);
+    assert.equal(extreme.preview.getAttribute("data-hover-scaled"), "true");
+    assert.ok(
+      extreme.stage.scrollHeight <= extreme.stage.clientHeight + 1,
+      `expected scrollHeight (${extreme.stage.scrollHeight}) <= clientHeight + 1 (${extreme.stage.clientHeight + 1})`,
+    );
+
+    // 5. Resetting back to a short card clears all previous fit attributes and CSS custom properties
+    const resetShort = fitHoverPreviewStageToViewport(
+      Object.assign(extreme.preview, {
+        querySelector: () => ({
+          scrollHeight: 340,
+          clientHeight: 340,
+          style: extreme.stage.style,
+        }),
+      }) as unknown as HTMLElement,
+      876,
+    );
+    assert.deepEqual(resetShort, { fitTier: "normal", fitScale: 1 });
+    assert.equal(extreme.preview.getAttribute("data-hover-fit"), null);
+    assert.equal(extreme.preview.getAttribute("data-hover-scaled"), null);
+    assert.equal(extreme.stageVars.has("--hover-fit-scale"), false);
+  });
+});
+
+describe("ensureHoverPreviewResizeObserver target lifecycle", () => {
+  it("unobserves detached previous #card-hover-preview element whenever Dioxus replaces the root node", () => {
+    const origResizeObserver = globalThis.ResizeObserver;
+    const activeTargets = new Set<Element>();
+    const observeCalls: Element[] = [];
+    const unobserveCalls: Element[] = [];
+
+    class MockResizeObserver {
+      observe(target: Element): void {
+        observeCalls.push(target);
+        activeTargets.add(target);
+      }
+      unobserve(target: Element): void {
+        unobserveCalls.push(target);
+        activeTargets.delete(target);
+      }
+      disconnect(): void {
+        activeTargets.clear();
+      }
+    }
+
+    globalThis.ResizeObserver =
+      MockResizeObserver as unknown as typeof ResizeObserver;
+    try {
+      const preview1 = { id: "card-hover-preview-1" } as unknown as HTMLElement;
+      const preview2 = { id: "card-hover-preview-2" } as unknown as HTMLElement;
+      const preview3 = { id: "card-hover-preview-3" } as unknown as HTMLElement;
+
+      ensureHoverPreviewResizeObserver(preview1);
+      ensureHoverPreviewResizeObserver(preview1);
+      assert.equal(observeCalls.length, 1);
+      assert.equal(unobserveCalls.length, 0);
+      assert.equal(activeTargets.size, 1);
+      assert.equal(activeTargets.has(preview1), true);
+
+      ensureHoverPreviewResizeObserver(preview2);
+      assert.equal(observeCalls.length, 2);
+      assert.deepEqual(unobserveCalls, [preview1]);
+      assert.equal(activeTargets.size, 1);
+      assert.equal(activeTargets.has(preview2), true);
+
+      ensureHoverPreviewResizeObserver(preview3);
+      assert.equal(observeCalls.length, 3);
+      assert.deepEqual(unobserveCalls, [preview1, preview2]);
+      assert.equal(activeTargets.size, 1);
+      assert.equal(activeTargets.has(preview3), true);
+    } finally {
+      globalThis.ResizeObserver = origResizeObserver;
+    }
+  });
+});
+
+describe("installCardHoverController pointerdown dismissal sync", () => {
+  it("invokes onDismiss on pointerdown (e.g., right-click or cancelled drag without click) so re-hovering the same card re-triggers onShow", () => {
+    const listeners = new Map<string, Array<(evt: unknown) => void>>();
+    const attrs = new Map<string, string>([
+      ["data-hover-visible", "false"],
+      ["aria-hidden", "true"],
+    ]);
+    const classSet = new Set<string>(["card-hover-preview"]);
+
+    const mockPreview = {
+      classList: {
+        contains: (cls: string) => classSet.has(cls),
+        add: (cls: string) => {
+          classSet.add(cls);
+        },
+        remove: (cls: string) => {
+          classSet.delete(cls);
+        },
+      },
+      getAttribute: (name: string) => attrs.get(name) ?? null,
+      setAttribute: (name: string, val: string) => {
+        attrs.set(name, val);
+      },
+    };
+
+    const mockCardTile = {
+      closest: (selector: string) =>
+        selector === "#card-hover-preview" ? null : mockCardTile,
+      getAttribute: (name: string) =>
+        name === "data-card-id" ? "59438930" : null,
+      contains: (node: unknown) => node === mockCardTile,
+    };
+
+    const mockDoc = {
+      addEventListener: (type: string, fn: (evt: unknown) => void) => {
+        const list = listeners.get(type) ?? [];
+        list.push(fn);
+        listeners.set(type, list);
+      },
+      getElementById: (id: string) =>
+        id === "card-hover-preview" ? mockPreview : null,
+    } as unknown as Document;
+
+    const emit = (type: string, evt: Record<string, unknown>) => {
+      for (const fn of listeners.get(type) ?? []) {
+        fn(evt);
+      }
+    };
+
+    const shownCards: number[] = [];
+    let dismissCount = 0;
+    clearHoverTargetTracking();
+    registerHoverCallbacks(
+      (cardId) => {
+        shownCards.push(cardId);
+        mockPreview.classList.add("visible");
+        mockPreview.setAttribute("data-hover-visible", "true");
+        mockPreview.setAttribute("aria-hidden", "false");
+      },
+      () => {
+        dismissCount += 1;
+      },
+    );
+
+    installCardHoverController(mockDoc);
+
+    // 1. Initial hover shows preview
+    emit("pointerover", {
+      pointerType: "mouse",
+      clientX: 640,
+      clientY: 200,
+      target: mockCardTile,
+    });
+    assert.deepEqual(shownCards, [59438930]);
+    assert.equal(dismissCount, 0);
+    assert.equal(mockPreview.classList.contains("visible"), true);
+
+    // 2. Right-click / cancelled drag fires pointerdown WITHOUT click ->
+    // must hide DOM preview AND call onDismiss so Dioxus signal stays synchronized
+    emit("pointerdown", {
+      pointerType: "mouse",
+      button: 2,
+      target: mockCardTile,
+    });
+    assert.equal(mockPreview.classList.contains("visible"), false);
+    assert.equal(mockPreview.getAttribute("data-hover-visible"), "false");
+    assert.equal(dismissCount, 1);
+
+    // 3. Re-hovering the exact same card tile immediately re-triggers onShow
+    emit("pointerover", {
+      pointerType: "mouse",
+      clientX: 642,
+      clientY: 202,
+      target: mockCardTile,
+    });
+    assert.deepEqual(shownCards, [59438930, 59438930]);
+    assert.equal(mockPreview.classList.contains("visible"), true);
+
+    clearHoverTargetTracking();
+    registerHoverCallbacks(
+      () => {},
+      () => {},
+    );
+  });
+
+  it("keeps #card-hover-preview visible when pointerout (grid gap) and pointerover (adjacent tile) fire in the same Dioxus render batch", () => {
+    const listeners = new Map<string, Array<(evt: unknown) => void>>();
+    const attrs = new Map<string, string>([
+      ["data-hover-visible", "false"],
+      ["aria-hidden", "true"],
+    ]);
+    const classSet = new Set<string>(["card-hover-preview"]);
+
+    const mockPreview = {
+      classList: {
+        contains: (cls: string) => classSet.has(cls),
+        add: (cls: string) => {
+          classSet.add(cls);
+        },
+        remove: (cls: string) => {
+          classSet.delete(cls);
+        },
+      },
+      getAttribute: (name: string) => attrs.get(name) ?? null,
+      setAttribute: (name: string, val: string) => {
+        attrs.set(name, val);
+      },
+      removeAttribute: (name: string) => {
+        attrs.delete(name);
+      },
+      querySelector: () => null,
+    };
+
+    const makeTile = (cardId: string) => {
+      const tile = {
+        closest: (selector: string) =>
+          selector === "#card-hover-preview" ? null : tile,
+        getAttribute: (name: string) =>
+          name === "data-card-id" ? cardId : null,
+        contains: (node: unknown) => node === tile,
+      };
+      return tile;
+    };
+
+    const gridGap = {
+      closest: () => null,
+      getAttribute: () => null,
+      contains: (node: unknown) => node === gridGap,
+    };
+
+    const tileA = makeTile("59438930");
+    const tileB = makeTile("14558127");
+    const tileC = makeTile("24224830");
+
+    const mockDoc = {
+      addEventListener: (type: string, fn: (evt: unknown) => void) => {
+        const list = listeners.get(type) ?? [];
+        list.push(fn);
+        listeners.set(type, list);
+      },
+      getElementById: (id: string) =>
+        id === "card-hover-preview" ? mockPreview : null,
+    } as unknown as Document;
+
+    const emit = (type: string, evt: Record<string, unknown>) => {
+      for (const fn of listeners.get(type) ?? []) {
+        fn(evt);
+      }
+    };
+
+    // Simulate Dioxus batched VirtualDom diff:
+    // `flushedCardId === null -> number` mounts `key: "hover-active"` (sets static `visible`, `data-hover-visible`, `aria-hidden`),
+    // whereas `Some(cardA) -> None -> Some(cardB)` in the same render batch diffs `hover-active` -> `hover-active`
+    // and only updates dynamic `data-hover-card-id` without re-applying static template attributes.
+    let flushedCardId: number | null = null;
+    let pendingCardId: number | null = null;
+    const flushDioxusBatch = () => {
+      if (pendingCardId === flushedCardId) {
+        return;
+      }
+      if (pendingCardId === null) {
+        classSet.clear();
+        classSet.add("card-hover-preview");
+        attrs.set("data-hover-visible", "false");
+        attrs.set("aria-hidden", "true");
+        attrs.delete("data-hover-card-id");
+      } else if (flushedCardId === null) {
+        classSet.add("visible");
+        attrs.set("data-hover-visible", "true");
+        attrs.set("aria-hidden", "false");
+        attrs.set("data-hover-card-id", String(pendingCardId));
+      } else {
+        // Same-batch `Some(prev) -> Some(next)`: Dioxus only mutates dynamic attributes!
+        attrs.set("data-hover-card-id", String(pendingCardId));
+      }
+      flushedCardId = pendingCardId;
+    };
+
+    clearHoverTargetTracking();
+    registerHoverCallbacks(
+      (cardId) => {
+        pendingCardId = cardId;
+      },
+      () => {
+        pendingCardId = null;
+      },
+    );
+
+    installCardHoverController(mockDoc);
+
+    // Frame 1: Hover tile A and flush Dioxus
+    emit("pointerover", {
+      pointerType: "mouse",
+      clientX: 120,
+      clientY: 220,
+      target: tileA,
+    });
+    flushDioxusBatch();
+    assert.equal(mockPreview.classList.contains("visible"), true);
+    assert.equal(mockPreview.getAttribute("data-hover-visible"), "true");
+    assert.equal(mockPreview.getAttribute("data-hover-card-id"), "59438930");
+
+    // Frame 2: Sweep pointer from tile A across 14px grid gap onto tile B BEFORE Dioxus flushes `None`
+    emit("pointerout", {
+      pointerType: "mouse",
+      clientX: 205,
+      clientY: 220,
+      target: tileA,
+      relatedTarget: gridGap,
+    });
+    assert.equal(mockPreview.classList.contains("visible"), false);
+    assert.equal(mockPreview.getAttribute("data-hover-visible"), "false");
+
+    emit("pointerover", {
+      pointerType: "mouse",
+      clientX: 220,
+      clientY: 220,
+      target: tileB,
+    });
+    flushDioxusBatch();
+
+    assert.equal(mockPreview.classList.contains("visible"), true);
+    assert.equal(mockPreview.getAttribute("data-hover-visible"), "true");
+    assert.equal(mockPreview.getAttribute("aria-hidden"), "false");
+    assert.equal(mockPreview.getAttribute("data-hover-card-id"), "14558127");
+
+    // Frame 3: Sweep again across gap from tile B onto tile C in one render batch
+    emit("pointerout", {
+      pointerType: "mouse",
+      clientX: 395,
+      clientY: 220,
+      target: tileB,
+      relatedTarget: gridGap,
+    });
+    emit("pointerover", {
+      pointerType: "mouse",
+      clientX: 410,
+      clientY: 220,
+      target: tileC,
+    });
+    flushDioxusBatch();
+
+    assert.equal(mockPreview.classList.contains("visible"), true);
+    assert.equal(mockPreview.getAttribute("data-hover-visible"), "true");
+    assert.equal(mockPreview.getAttribute("aria-hidden"), "false");
+    assert.equal(mockPreview.getAttribute("data-hover-card-id"), "24224830");
+
+    clearHoverTargetTracking();
+    registerHoverCallbacks(
+      () => {},
+      () => {},
+    );
+  });
+
+  it("propagates initial isDenseHint and viewport height vh on first render before #card-hover-preview is visible", () => {
+    const origWin = globalThis.window;
+    const origDoc = globalThis.document;
+    try {
+      const anchorRect = makeRect(43, 108, 158, 185);
+      const mockAnchor = {
+        classList: { contains: () => false },
+        closest: () => null,
+        getAttribute: (k: string) => (k === "data-card-id" ? "13331639" : null),
+        getBoundingClientRect: () => anchorRect,
+        contains: (n: unknown) => n === mockAnchor,
+      };
+      const hiddenPreview = {
+        getAttribute: (k: string) =>
+          k === "data-hover-visible" ? "false" : null,
+      };
+      globalThis.window = {
+        innerWidth: 1280,
+        innerHeight: 720,
+        matchMedia: () => ({ matches: false }),
+      } as unknown as Window & typeof globalThis;
+      globalThis.document = {
+        getElementById: (id: string) =>
+          id === "card-hover-preview" ? hiddenPreview : null,
+        elementFromPoint: () => mockAnchor,
+        querySelectorAll: () => [mockAnchor],
+      } as unknown as Document;
+
+      clearHoverTargetTracking();
+      const nonDense = computeHoverPlacement(13331639, 122, 200, false);
+      assert.ok(nonDense !== null);
+      assert.equal(nonDense.length, 7);
+      assert.equal(nonDense[2], 762);
+      assert.equal(nonDense[6], 720);
+
+      const denseFirstRender = computeHoverPlacement(13331639, 122, 200, true);
+      assert.ok(denseFirstRender !== null);
+      assert.equal(denseFirstRender.length, 7);
+      assert.equal(denseFirstRender[2], 980);
+      assert.equal(denseFirstRender[6], 720);
+    } finally {
+      clearHoverTargetTracking();
+      globalThis.window = origWin;
+      globalThis.document = origDoc;
     }
   });
 });

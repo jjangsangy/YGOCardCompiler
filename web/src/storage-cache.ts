@@ -792,19 +792,56 @@ export function loadBrowseSessionState(expectedQ: string): Uint32Array | null {
   }
 }
 
+function resetHoverPreviewFitDom(preview: Element | null): void {
+  activeHoverFitSession = null;
+  if (!preview) {
+    return;
+  }
+  if (typeof preview.removeAttribute === "function") {
+    preview.removeAttribute("data-hover-fit");
+    preview.removeAttribute("data-hover-scaled");
+  }
+  const stage =
+    typeof preview.querySelector === "function"
+      ? preview.querySelector(".card-hover-preview-stage")
+      : null;
+  if (stage && "style" in stage && stage.style) {
+    (stage as HTMLElement).style.removeProperty("--hover-fit-scale");
+  }
+}
+
+function showHoverPreviewDomImmediate(preview: Element | null): void {
+  if (!preview) {
+    return;
+  }
+  if (!preview.classList.contains("visible")) {
+    preview.classList.add("visible");
+  }
+  if (preview.getAttribute("data-hover-visible") !== "true") {
+    preview.setAttribute("data-hover-visible", "true");
+  }
+  if (preview.getAttribute("aria-hidden") !== "false") {
+    preview.setAttribute("aria-hidden", "false");
+  }
+}
+
 function hideHoverPreviewDomImmediate(): void {
+  activeHoverFitSession = null;
   if (typeof document === "undefined") {
     return;
   }
   const preview = document.getElementById("card-hover-preview");
-  if (
-    preview &&
-    (preview.getAttribute("data-hover-visible") === "true" ||
-      preview.classList.contains("visible"))
-  ) {
-    preview.classList.remove("visible");
-    preview.setAttribute("data-hover-visible", "false");
-    preview.setAttribute("aria-hidden", "true");
+  if (preview) {
+    resetHoverPreviewFitDom(preview);
+    if (
+      preview.getAttribute("data-hover-visible") === "true" ||
+      preview.classList.contains("visible")
+    ) {
+      hoverImperativelyHidden = true;
+      preview.classList.remove("visible");
+      preview.setAttribute("data-hover-visible", "false");
+      preview.setAttribute("aria-hidden", "true");
+    }
   }
 }
 
@@ -894,26 +931,59 @@ export interface RectBounds {
 
 const HOVER_MARGIN_PX = 12;
 const HOVER_GAP_PX = 14;
-const HOVER_STAGE_PAD_PX = 12;
-const HOVER_CARD_ASPECT = 813 / 1185;
+export const HOVER_TARGET_WIDTH_PX = 920;
+export const HOVER_DENSE_MAX_WIDTH_PX = 980;
+export const HOVER_MIN_TARGET_WIDTH_PX = 700;
+const HOVER_VIEWPORT_WIDTH_RATIO = 0.595;
+export const HOVER_COMPACT_LAYOUT_WIDTH_PX = 720;
+export const HOVER_MIN_SPLIT_WIDTH_PX = 560;
+export const HOVER_NARROW_RECIPES_WIDTH_PX = 520;
+export const HOVER_COMPACT_SPLIT_WIDTH_PX = 480;
+const HOVER_MIN_CURSOR_FALLBACK_WIDTH_PX = 360;
+const HOVER_DEFAULT_HEIGHT_PX = 380;
 
-function computeHoverPreviewDimensions(
+export type HoverFitTier = "normal" | "tight" | "ultra";
+
+interface ActiveHoverFitSession {
+  cardId: number;
+  targetEl: Element | null;
+  vw: number;
+  vh: number;
+  solvedWidth: number;
+  fitTier: HoverFitTier;
+  fitScale: number;
+}
+
+let hoverPreviewResizeObserver: ResizeObserver | null = null;
+let observedHoverPreviewEl: HTMLElement | null = null;
+let activeHoverFitSession: ActiveHoverFitSession | null = null;
+let lastWidthResyncKey = "";
+let hoverSyncRafSeq = 0;
+let hoverImperativelyHidden = false;
+
+export function computeHoverPreviewDimensions(
   vw: number,
   vh: number,
+  contentHeight?: number,
+  allowDenseExpand = false,
 ): [number, number] {
-  const maxAvailH = Math.max(200, vh - HOVER_MARGIN_PX * 2);
-  const targetH = Math.min(484, maxAvailH);
-  let svgH = Math.max(160, targetH - HOVER_STAGE_PAD_PX);
-  let svgW = Math.round(svgH * HOVER_CARD_ASPECT);
-  let pw = svgW + HOVER_STAGE_PAD_PX;
-  let ph = svgH + HOVER_STAGE_PAD_PX;
-
-  if (pw > vw - HOVER_MARGIN_PX * 2) {
-    pw = Math.max(150, vw - HOVER_MARGIN_PX * 2);
-    svgW = Math.max(138, pw - HOVER_STAGE_PAD_PX);
-    svgH = Math.round(svgW / HOVER_CARD_ASPECT);
-    ph = svgH + HOVER_STAGE_PAD_PX;
-  }
+  const maxAvailW = Math.max(1, vw - HOVER_MARGIN_PX * 2);
+  const targetW = allowDenseExpand
+    ? HOVER_DENSE_MAX_WIDTH_PX
+    : Math.max(
+        HOVER_MIN_TARGET_WIDTH_PX,
+        Math.min(
+          HOVER_TARGET_WIDTH_PX,
+          Math.round(vw * HOVER_VIEWPORT_WIDTH_RATIO),
+        ),
+      );
+  const pw = Math.round(Math.min(targetW, maxAvailW));
+  const maxAvailH = Math.max(1, vh - HOVER_MARGIN_PX * 2);
+  const requestedH =
+    contentHeight !== undefined && contentHeight > 0
+      ? Math.round(contentHeight)
+      : HOVER_DEFAULT_HEIGHT_PX;
+  const ph = Math.max(1, Math.min(maxAvailH, requestedH));
   return [pw, ph];
 }
 
@@ -934,10 +1004,11 @@ export function resolveHoverHorizontalBounds(
   }
   if (svgStageRect && svgStageRect.width > 0) {
     const [pw] = computeHoverPreviewDimensions(vw, vh);
+    const minSplitW = Math.min(pw, HOVER_MIN_SPLIT_WIDTH_PX);
     const stageSpaceRight =
       vw - svgStageRect.right - HOVER_GAP_PX - HOVER_MARGIN_PX;
     const stageSpaceLeft = svgStageRect.left - HOVER_GAP_PX - HOVER_MARGIN_PX;
-    if (stageSpaceRight >= pw || stageSpaceLeft >= pw) {
+    if (stageSpaceRight >= minSplitW || stageSpaceLeft >= minSplitW) {
       return svgStageRect;
     }
   }
@@ -946,7 +1017,8 @@ export function resolveHoverHorizontalBounds(
 
 /**
  * Pure viewport-clamped floating preview geometry solver returning
- * `[left, top, width, height, placementCode, verticalCode]`.
+ * `[left, top, width, height, placementCode, verticalCode]`
+ * (`placementCode`: `0` = right, `1` = left, `2` = below, `3` = above).
  */
 export function computeHoverPlacementBox(
   rect: RectBounds,
@@ -954,56 +1026,165 @@ export function computeHoverPlacementBox(
   vw: number,
   vh: number,
   clientX = 0,
+  contentHeight?: number,
+  clientY = 0,
+  allowDenseExpand = false,
 ): Float64Array | null {
   if (rect.width <= 0 || rect.height <= 0 || vw <= 0 || vh <= 0) {
     return null;
   }
 
-  const [pw, ph] = computeHoverPreviewDimensions(vw, vh);
+  const maxAvailW = Math.max(1, vw - HOVER_MARGIN_PX * 2);
+  const maxAvailH = Math.max(1, vh - HOVER_MARGIN_PX * 2);
+  const [basePw, ph] = computeHoverPreviewDimensions(
+    vw,
+    vh,
+    contentHeight,
+    allowDenseExpand,
+  );
+  let pw = basePw;
+  const prefersWideForOverflow =
+    allowDenseExpand ||
+    (contentHeight !== undefined && contentHeight > maxAvailH);
+
+  const minTop = HOVER_MARGIN_PX;
+  const maxTop = Math.max(HOVER_MARGIN_PX, vh - HOVER_MARGIN_PX - ph);
 
   const spaceRight = vw - horizRect.right - HOVER_GAP_PX - HOVER_MARGIN_PX;
   const spaceLeft = horizRect.left - HOVER_GAP_PX - HOVER_MARGIN_PX;
-  let placementCode = 0; // 0 = right, 1 = left
-  let left = 0;
+  const maxSideSpace = Math.max(spaceRight, spaceLeft);
 
-  if (spaceRight >= pw) {
-    placementCode = 0;
-    left = Math.round(horizRect.right + HOVER_GAP_PX);
-  } else if (spaceLeft >= pw) {
-    placementCode = 1;
-    left = Math.round(horizRect.left - HOVER_GAP_PX - pw);
-  } else {
-    const refX = clientX || Math.round(rect.left + rect.width * 0.5);
-    const cursorRight = vw - refX - 18 - HOVER_MARGIN_PX;
-    const cursorLeft = refX - 18 - HOVER_MARGIN_PX;
-    if (cursorRight >= cursorLeft) {
+  const placeBesideHorizRect = (sidePw: number): Float64Array => {
+    const clampedPw = Math.min(maxAvailW, sidePw);
+    const maxLeft = Math.max(HOVER_MARGIN_PX, vw - HOVER_MARGIN_PX - clampedPw);
+    let placementCode = 0;
+    let rawLeft = 0;
+    if (
+      spaceRight >= clampedPw &&
+      (spaceRight >= spaceLeft || spaceLeft < clampedPw)
+    ) {
       placementCode = 0;
-      left = Math.round(
-        Math.min(
-          vw - HOVER_MARGIN_PX - pw,
-          Math.max(HOVER_MARGIN_PX, refX + 18),
-        ),
-      );
+      rawLeft = Math.round(horizRect.right + HOVER_GAP_PX);
     } else {
       placementCode = 1;
-      left = Math.round(
-        Math.max(
-          HOVER_MARGIN_PX,
-          Math.min(vw - HOVER_MARGIN_PX - pw, refX - 18 - pw),
-        ),
-      );
+      rawLeft = Math.round(horizRect.left - HOVER_GAP_PX - clampedPw);
     }
+    const left = Math.max(HOVER_MARGIN_PX, Math.min(maxLeft, rawLeft));
+
+    const idealTop = rect.top + (rect.height - ph) * 0.5;
+    let top = Math.round(idealTop);
+    let verticalCode = 0;
+    if (idealTop <= minTop + 4) {
+      top = minTop;
+      verticalCode = 1;
+    } else if (idealTop >= maxTop - 4) {
+      top = maxTop;
+      verticalCode = 2;
+    } else {
+      top = Math.max(minTop, Math.min(maxTop, Math.round(idealTop)));
+      verticalCode = 0;
+    }
+
+    return Float64Array.of(
+      left,
+      top,
+      clampedPw,
+      ph,
+      placementCode,
+      verticalCode,
+    );
+  };
+
+  if (spaceRight >= pw || spaceLeft >= pw) {
+    return placeBesideHorizRect(pw);
+  }
+
+  if (
+    (!prefersWideForOverflow && maxSideSpace >= HOVER_MIN_SPLIT_WIDTH_PX) ||
+    (prefersWideForOverflow && maxSideSpace >= HOVER_COMPACT_LAYOUT_WIDTH_PX)
+  ) {
+    return placeBesideHorizRect(Math.floor(maxSideSpace));
   }
 
   const maxLeft = Math.max(HOVER_MARGIN_PX, vw - HOVER_MARGIN_PX - pw);
-  left = Math.max(HOVER_MARGIN_PX, Math.min(maxLeft, left));
+  const centeredLeft = Math.max(
+    HOVER_MARGIN_PX,
+    Math.min(maxLeft, Math.round(rect.left + (rect.width - pw) * 0.5)),
+  );
+
+  const spaceBelow = vh - rect.bottom - HOVER_GAP_PX - HOVER_MARGIN_PX;
+  const spaceAbove = rect.top - HOVER_GAP_PX - HOVER_MARGIN_PX;
+  if (spaceBelow >= ph || spaceAbove >= ph) {
+    if (spaceBelow >= ph && (spaceBelow >= spaceAbove || spaceAbove < ph)) {
+      const top = Math.max(
+        minTop,
+        Math.min(maxTop, Math.round(rect.bottom + HOVER_GAP_PX)),
+      );
+      return Float64Array.of(centeredLeft, top, pw, ph, 2, 2);
+    }
+    const top = Math.max(
+      minTop,
+      Math.min(maxTop, Math.round(rect.top - HOVER_GAP_PX - ph)),
+    );
+    return Float64Array.of(centeredLeft, top, pw, ph, 3, 1);
+  }
+
+  if (maxSideSpace >= HOVER_COMPACT_SPLIT_WIDTH_PX) {
+    return placeBesideHorizRect(Math.floor(maxSideSpace));
+  }
+
+  const refY = clientY > 0 ? clientY : Math.round(rect.top + rect.height * 0.5);
+  const cursorBelow = vh - refY - 18 - HOVER_MARGIN_PX;
+  const cursorAbove = refY - 18 - HOVER_MARGIN_PX;
+
+  if (cursorBelow >= ph || cursorAbove >= ph) {
+    if (cursorBelow >= ph && (cursorBelow >= cursorAbove || cursorAbove < ph)) {
+      const rawTop = Math.min(
+        maxTop,
+        Math.max(rect.bottom + HOVER_GAP_PX, refY + 18),
+      );
+      const top = Math.max(minTop, Math.min(maxTop, Math.round(rawTop)));
+      return Float64Array.of(centeredLeft, top, pw, ph, 2, 2);
+    }
+    const rawTop = Math.max(
+      minTop,
+      Math.min(rect.top - HOVER_GAP_PX - ph, refY - 18 - ph),
+    );
+    const top = Math.max(minTop, Math.min(maxTop, Math.round(rawTop)));
+    return Float64Array.of(centeredLeft, top, pw, ph, 3, 1);
+  }
+
+  const refX = clientX > 0 ? clientX : Math.round(rect.left + rect.width * 0.5);
+  const cursorRight = vw - refX - 18 - HOVER_MARGIN_PX;
+  const cursorLeft = refX - 18 - HOVER_MARGIN_PX;
+  const maxCursorSide = Math.floor(Math.max(cursorRight, cursorLeft));
+
+  if (
+    basePw >= HOVER_MIN_TARGET_WIDTH_PX &&
+    maxCursorSide >= HOVER_MIN_CURSOR_FALLBACK_WIDTH_PX &&
+    maxCursorSide < pw
+  ) {
+    pw = Math.min(maxAvailW, maxCursorSide);
+  }
+  const cursorMaxLeft = Math.max(HOVER_MARGIN_PX, vw - HOVER_MARGIN_PX - pw);
+  let placementCode = 0;
+  let left = 0;
+  if (cursorRight >= cursorLeft) {
+    placementCode = 0;
+    left = Math.round(
+      Math.min(cursorMaxLeft, Math.max(HOVER_MARGIN_PX, refX + 18)),
+    );
+  } else {
+    placementCode = 1;
+    left = Math.round(
+      Math.max(HOVER_MARGIN_PX, Math.min(cursorMaxLeft, refX - 18 - pw)),
+    );
+  }
+  left = Math.max(HOVER_MARGIN_PX, Math.min(cursorMaxLeft, left));
 
   const idealTop = rect.top + (rect.height - ph) * 0.5;
-  const minTop = HOVER_MARGIN_PX;
-  const maxTop = Math.max(HOVER_MARGIN_PX, vh - HOVER_MARGIN_PX - ph);
   let top = Math.round(idealTop);
-  let verticalCode = 0; // 0 = center, 1 = top, 2 = bottom
-
+  let verticalCode = 0;
   if (idealTop <= minTop + 4) {
     top = minTop;
     verticalCode = 1;
@@ -1019,13 +1200,31 @@ export function computeHoverPlacementBox(
 }
 
 /**
- * Computes viewport-clamped floating preview coordinates `[left, top, width, height, placementCode, verticalCode]`
- * where `placementCode` is `0` (`"right"`) or `1` (`"left"`), and `verticalCode` is `0` (`"center"`), `1` (`"top"`), or `2` (`"bottom"`).
+ * Computes viewport-clamped floating preview coordinates `[left, top, width, height, placementCode, verticalCode, vh]`
+ * where `placementCode` is `0` (`"right"`), `1` (`"left"`), `2` (`"below"`), or `3` (`"above"`),
+ * and `verticalCode` is `0` (`"center"`), `1` (`"top"`), or `2` (`"bottom"`).
  */
 export function computeHoverPlacement(
   cardId: number,
   clientX: number,
   clientY: number,
+  isDenseHint = false,
+): Float64Array | null {
+  return computeHoverPlacementWithHeight(
+    cardId,
+    clientX,
+    clientY,
+    undefined,
+    isDenseHint,
+  );
+}
+
+function computeHoverPlacementWithHeight(
+  cardId: number,
+  clientX: number,
+  clientY: number,
+  measuredHeight?: number,
+  isDenseHint = false,
 ): Float64Array | null {
   if (
     typeof window === "undefined" ||
@@ -1076,6 +1275,28 @@ export function computeHoverPlacement(
     return null;
   }
 
+  let effectiveHeight = measuredHeight;
+  let isDenseCard = Boolean(isDenseHint);
+  if (typeof document !== "undefined") {
+    const existing = document.getElementById("card-hover-preview");
+    if (
+      existing !== null &&
+      typeof existing.getAttribute === "function" &&
+      (existing.getAttribute("data-hover-visible") === "true" ||
+        lastHoverTargetEl !== null) &&
+      existing.getAttribute("data-hover-card-id") === String(cardId)
+    ) {
+      isDenseCard =
+        isDenseCard || existing.getAttribute("data-hover-dense") === "true";
+      if (effectiveHeight === undefined || effectiveHeight <= 0) {
+        const r = existing.getBoundingClientRect();
+        if (r.height > 0) {
+          effectiveHeight = r.height;
+        }
+      }
+    }
+  }
+
   // When hovering an inline card entity inside `#svg-card-container`,
   // use the outer stage's horizontal bounds so the floating card preview appears cleanly
   // alongside the left stage without obscuring the Hero Card lore box.
@@ -1094,14 +1315,348 @@ export function computeHoverPlacement(
     vw,
     vh,
   );
+  const allowDenseExpand =
+    isDenseCard && anchor.closest(".right-stage-container") === null;
 
-  return computeHoverPlacementBox(
+  const box = computeHoverPlacementBox(
     rect,
     horizRect,
     vw,
     vh,
     clientX || lastClientX,
+    effectiveHeight,
+    clientY || lastClientY,
+    allowDenseExpand,
   );
+  if (!box) {
+    return null;
+  }
+  return Float64Array.of(box[0], box[1], box[2], box[3], box[4], box[5], vh);
+}
+
+/**
+ * Deterministic monotonic overflow-fit pass ensuring `.card-hover-preview-stage` never clips
+ * text vertically (`stage.scrollHeight <= stage.clientHeight + 1` at `maxAvailH = vh - 24`).
+ * Normal and short cards remain untouched at `"normal"` (`fitScale = 1`); dense cards that still
+ * exceed `maxAvailH` step progressively through `"tight"`, `"ultra"`, and a bounded proportional
+ * `--hover-fit-scale` custom property on `.card-hover-preview-stage`.
+ */
+export function fitHoverPreviewStageToViewport(
+  preview: Pick<
+    HTMLElement,
+    "setAttribute" | "removeAttribute" | "querySelector"
+  >,
+  maxAvailH: number,
+): { fitTier: HoverFitTier; fitScale: number } {
+  const stage = preview.querySelector(
+    ".card-hover-preview-stage",
+  ) as HTMLElement | null;
+  if (!stage) {
+    return { fitTier: "normal", fitScale: 1 };
+  }
+
+  const isOverflowing = (): boolean => {
+    const ch =
+      stage.clientHeight > 0
+        ? Math.min(stage.clientHeight, maxAvailH)
+        : maxAvailH;
+    return stage.scrollHeight > ch + 1;
+  };
+
+  preview.removeAttribute("data-hover-fit");
+  preview.removeAttribute("data-hover-scaled");
+  stage.style?.removeProperty?.("--hover-fit-scale");
+
+  if (!isOverflowing()) {
+    return { fitTier: "normal", fitScale: 1 };
+  }
+
+  preview.setAttribute("data-hover-fit", "tight");
+  if (!isOverflowing()) {
+    return { fitTier: "tight", fitScale: 1 };
+  }
+
+  preview.setAttribute("data-hover-fit", "ultra");
+  if (!isOverflowing()) {
+    return { fitTier: "ultra", fitScale: 1 };
+  }
+
+  preview.setAttribute("data-hover-scaled", "true");
+  const targetH = Math.max(
+    120,
+    (stage.clientHeight > 0
+      ? Math.min(stage.clientHeight, maxAvailH)
+      : maxAvailH) - 2,
+  );
+  let scale = Math.max(
+    0.5,
+    Math.min(0.96, (targetH / Math.max(1, stage.scrollHeight)) ** 0.68 * 0.98),
+  );
+  stage.style?.setProperty?.("--hover-fit-scale", scale.toFixed(3));
+
+  for (let iter = 0; iter < 4; iter += 1) {
+    if (!isOverflowing() || scale <= 0.5) {
+      break;
+    }
+    const ratio = targetH / Math.max(1, stage.scrollHeight);
+    scale = Math.max(0.5, Math.min(scale - 0.02, scale * ratio ** 0.72 * 0.98));
+    stage.style?.setProperty?.("--hover-fit-scale", scale.toFixed(3));
+  }
+
+  return { fitTier: "ultra", fitScale: Number(scale.toFixed(3)) };
+}
+
+function syncHoverPreviewPositionDom(preview: HTMLElement): void {
+  if (typeof window === "undefined") {
+    return;
+  }
+  const cardId = Number.parseInt(
+    preview.getAttribute("data-hover-card-id") || "0",
+    10,
+  );
+  const activeTargetCardId =
+    lastHoverTargetEl !== null
+      ? Number.parseInt(
+          lastHoverTargetEl.getAttribute("data-card-id") || "0",
+          10,
+        )
+      : 0;
+  if (
+    lastHoverTargetEl !== null &&
+    cardId > 0 &&
+    activeTargetCardId === cardId
+  ) {
+    hoverImperativelyHidden = false;
+    showHoverPreviewDomImmediate(preview);
+  }
+  if (
+    preview.getAttribute("data-hover-visible") !== "true" ||
+    !preview.classList.contains("visible")
+  ) {
+    return;
+  }
+  const renderedRect = preview.getBoundingClientRect();
+  if (renderedRect.width <= 0 || renderedRect.height <= 0) {
+    return;
+  }
+  const vw = window.innerWidth;
+  const vh = window.innerHeight;
+  if (vw <= 0 || vh <= 0) {
+    return;
+  }
+  const maxAvailH = Math.max(1, vh - HOVER_MARGIN_PX * 2);
+
+  const stageEl = preview.querySelector(
+    ".card-hover-preview-stage",
+  ) as HTMLElement | null;
+  const currentlyOverflowing =
+    stageEl !== null &&
+    stageEl.scrollHeight >
+      (stageEl.clientHeight > 0
+        ? Math.min(stageEl.clientHeight, maxAvailH)
+        : maxAvailH) +
+        1;
+
+  // Fast idempotence guard: if we already solved and fitted this exact (cardId, targetEl, vw, vh)
+  // and the rendered width matches with zero vertical overflow, avoid mutating DOM inside ResizeObserver.
+  if (
+    cardId > 0 &&
+    activeHoverFitSession !== null &&
+    activeHoverFitSession.cardId === cardId &&
+    activeHoverFitSession.targetEl === lastHoverTargetEl &&
+    activeHoverFitSession.vw === vw &&
+    activeHoverFitSession.vh === vh &&
+    preview.style.width ===
+      `${activeHoverFitSession.solvedWidth.toFixed(1)}px` &&
+    !currentlyOverflowing
+  ) {
+    const finalMaxTop = Math.max(
+      HOVER_MARGIN_PX,
+      vh - HOVER_MARGIN_PX - renderedRect.height,
+    );
+    if (
+      renderedRect.top >= HOVER_MARGIN_PX - 0.5 &&
+      renderedRect.top <= finalMaxTop + 0.5
+    ) {
+      return;
+    }
+  }
+
+  if (
+    activeHoverFitSession === null ||
+    activeHoverFitSession.cardId !== cardId ||
+    activeHoverFitSession.targetEl !== lastHoverTargetEl ||
+    activeHoverFitSession.vw !== vw ||
+    activeHoverFitSession.vh !== vh
+  ) {
+    preview.removeAttribute("data-hover-fit");
+    preview.removeAttribute("data-hover-scaled");
+    stageEl?.style?.removeProperty?.("--hover-fit-scale");
+  }
+
+  const freshRect = preview.getBoundingClientRect();
+  const naturalHeight = Math.max(
+    freshRect.height,
+    stageEl ? stageEl.scrollHeight : 0,
+  );
+
+  const solved =
+    cardId > 0
+      ? computeHoverPlacementWithHeight(
+          cardId,
+          lastClientX,
+          lastClientY,
+          naturalHeight,
+        )
+      : null;
+
+  if (solved) {
+    const solvedWidth = solved[2];
+    const nextWidth = `${solvedWidth.toFixed(1)}px`;
+    const pCode = Math.round(solved[4]);
+    const nextPlacement =
+      pCode === 1
+        ? "left"
+        : pCode === 2
+          ? "below"
+          : pCode === 3
+            ? "above"
+            : "right";
+    const nextVert =
+      solved[5] >= 1.5 ? "bottom" : solved[5] >= 0.5 ? "top" : "center";
+    const nextCompactW =
+      solvedWidth < HOVER_COMPACT_LAYOUT_WIDTH_PX ? "true" : "false";
+    const nextNarrowRecipes =
+      solvedWidth < HOVER_NARROW_RECIPES_WIDTH_PX ? "true" : "false";
+
+    if (preview.style.width !== nextWidth) {
+      preview.style.width = nextWidth;
+    }
+    if (preview.getAttribute("data-placement") !== nextPlacement) {
+      preview.setAttribute("data-placement", nextPlacement);
+    }
+    if (preview.getAttribute("data-vertical-align") !== nextVert) {
+      preview.setAttribute("data-vertical-align", nextVert);
+    }
+    if (preview.getAttribute("data-compact-width") !== nextCompactW) {
+      preview.setAttribute("data-compact-width", nextCompactW);
+    }
+    if (preview.getAttribute("data-narrow-recipes") !== nextNarrowRecipes) {
+      preview.setAttribute("data-narrow-recipes", nextNarrowRecipes);
+    }
+
+    const fitResult = fitHoverPreviewStageToViewport(preview, maxAvailH);
+    const postFitRect = preview.getBoundingClientRect();
+    const postFitH =
+      postFitRect.height > 0
+        ? Math.min(maxAvailH, postFitRect.height)
+        : solved[3];
+    const postMaxTop = Math.max(
+      HOVER_MARGIN_PX,
+      vh - HOVER_MARGIN_PX - postFitH,
+    );
+    let finalTop = Math.max(
+      HOVER_MARGIN_PX,
+      Math.min(postMaxTop, Math.round(solved[1])),
+    );
+    if ((pCode === 0 || pCode === 1) && postFitH < solved[3] - 2) {
+      const anchor = resolveHoverAnchorElement(
+        cardId,
+        lastClientX,
+        lastClientY,
+      );
+      if (anchor) {
+        const ar = anchor.getBoundingClientRect();
+        if (ar.height > 0) {
+          const idealTop = ar.top + (ar.height - postFitH) * 0.5;
+          finalTop = Math.max(
+            HOVER_MARGIN_PX,
+            Math.min(postMaxTop, Math.round(idealTop)),
+          );
+        }
+      }
+    }
+
+    const nextLeft = `${solved[0].toFixed(1)}px`;
+    const nextTop = `${finalTop.toFixed(1)}px`;
+    if (preview.style.left !== nextLeft) {
+      preview.style.left = nextLeft;
+    }
+    if (preview.style.top !== nextTop) {
+      preview.style.top = nextTop;
+    }
+
+    activeHoverFitSession = {
+      cardId,
+      targetEl: lastHoverTargetEl,
+      vw,
+      vh,
+      solvedWidth,
+      fitTier: fitResult.fitTier,
+      fitScale: fitResult.fitScale,
+    };
+
+    const renderedSolvedWidth = Number.parseFloat(
+      preview.getAttribute("data-solved-width") || "0",
+    );
+    const resyncKey = `${cardId}:${vw}x${vh}:${Math.round(solvedWidth)}`;
+    if (
+      wasmHoverShowCallback &&
+      renderedSolvedWidth > 0 &&
+      Math.abs(solvedWidth - renderedSolvedWidth) >= 2 &&
+      lastWidthResyncKey !== resyncKey
+    ) {
+      lastWidthResyncKey = resyncKey;
+      wasmHoverShowCallback(cardId, lastClientX, lastClientY);
+    }
+    return;
+  }
+
+  fitHoverPreviewStageToViewport(preview, maxAvailH);
+  const postRect = preview.getBoundingClientRect();
+  const maxLeft = Math.max(
+    HOVER_MARGIN_PX,
+    vw - HOVER_MARGIN_PX - postRect.width,
+  );
+  const maxTop = Math.max(
+    HOVER_MARGIN_PX,
+    vh - HOVER_MARGIN_PX - postRect.height,
+  );
+  const clampedLeft = Math.round(
+    Math.max(HOVER_MARGIN_PX, Math.min(maxLeft, postRect.left)),
+  );
+  const clampedTop = Math.round(
+    Math.max(HOVER_MARGIN_PX, Math.min(maxTop, postRect.top)),
+  );
+  preview.style.left = `${clampedLeft.toFixed(1)}px`;
+  preview.style.top = `${clampedTop.toFixed(1)}px`;
+}
+
+export function ensureHoverPreviewResizeObserver(preview: HTMLElement): void {
+  if (typeof ResizeObserver === "undefined") {
+    return;
+  }
+  if (
+    !hoverPreviewResizeObserver ||
+    !(hoverPreviewResizeObserver instanceof ResizeObserver)
+  ) {
+    hoverPreviewResizeObserver = new ResizeObserver((entries) => {
+      for (const entry of entries) {
+        if (entry.target instanceof HTMLElement) {
+          syncHoverPreviewPositionDom(entry.target);
+        }
+      }
+    });
+    observedHoverPreviewEl = null;
+  }
+  if (observedHoverPreviewEl === preview) {
+    return;
+  }
+  if (observedHoverPreviewEl && observedHoverPreviewEl !== preview) {
+    hoverPreviewResizeObserver.unobserve(observedHoverPreviewEl);
+  }
+  observedHoverPreviewEl = preview;
+  hoverPreviewResizeObserver.observe(preview);
 }
 
 export function getCachedArtworkUrl(url: string): string | null {
@@ -1119,46 +1674,96 @@ export function registerHoverCallbacks(
 export function clearHoverTargetTracking(): void {
   lastHoverTargetEl = null;
   lastNotifiedTargetEl = null;
+  activeHoverFitSession = null;
+  lastWidthResyncKey = "";
+  hoverImperativelyHidden = false;
 }
 
-function installCardHoverController(): void {
-  if (hoverControllerInstalled || typeof document === "undefined") {
+function isDomElementLike(val: unknown): val is Element {
+  if (typeof Element !== "undefined") {
+    return val instanceof Element;
+  }
+  return (
+    typeof val === "object" &&
+    val !== null &&
+    typeof (val as Element).closest === "function" &&
+    typeof (val as Element).getAttribute === "function"
+  );
+}
+
+function isDomNodeLike(val: unknown): val is Node {
+  if (typeof Node !== "undefined") {
+    return val instanceof Node;
+  }
+  return (
+    typeof val === "object" &&
+    val !== null &&
+    typeof (val as Node).contains === "function"
+  );
+}
+
+export function installCardHoverController(targetDoc?: Document): void {
+  const doc =
+    targetDoc ?? (typeof document !== "undefined" ? document : undefined);
+  if (!doc) {
     return;
   }
-  hoverControllerInstalled = true;
+  if (!targetDoc) {
+    if (hoverControllerInstalled) {
+      return;
+    }
+    hoverControllerInstalled = true;
+  }
 
   const dismissAll = () => {
     const hadHover =
       lastHoverTargetEl !== null ||
       lastNotifiedTargetEl !== null ||
-      document
-        .getElementById("card-hover-preview")
-        ?.classList.contains("visible");
+      doc.getElementById("card-hover-preview")?.classList.contains("visible");
     lastHoverTargetEl = null;
     lastNotifiedTargetEl = null;
-    hideHoverPreviewDomImmediate();
+    lastWidthResyncKey = "";
+    hoverSyncRafSeq += 1;
+    const preview = doc.getElementById("card-hover-preview");
+    resetHoverPreviewFitDom(preview);
+    if (
+      preview &&
+      (preview.getAttribute("data-hover-visible") === "true" ||
+        preview.classList.contains("visible"))
+    ) {
+      hoverImperativelyHidden = true;
+      preview.classList.remove("visible");
+      preview.setAttribute("data-hover-visible", "false");
+      preview.setAttribute("aria-hidden", "true");
+    }
+    if (!targetDoc) {
+      hideHoverPreviewDomImmediate();
+    }
     if (hadHover) {
       wasmHoverDismissCallback?.();
     }
   };
 
   const handlePointerEnterOrOver = (evt: Event) => {
-    if (typeof PointerEvent !== "undefined" && evt instanceof PointerEvent) {
-      if (evt.pointerType) {
-        lastPointerType = evt.pointerType;
-      }
+    const ptrType = (evt as { pointerType?: unknown }).pointerType;
+    if (typeof ptrType === "string" && ptrType.length > 0) {
+      lastPointerType = ptrType;
     }
     if (lastPointerType === "touch") {
       return;
     }
-    if (evt instanceof MouseEvent) {
-      if (evt.clientX > 0 || evt.clientY > 0) {
-        lastClientX = evt.clientX;
-        lastClientY = evt.clientY;
-      }
+    const cx = (evt as { clientX?: unknown }).clientX;
+    const cy = (evt as { clientY?: unknown }).clientY;
+    if (
+      typeof cx === "number" &&
+      typeof cy === "number" &&
+      (cx > 0 || cy > 0)
+    ) {
+      lastClientX = cx;
+      lastClientY = cy;
     }
     const targetNode = evt.target;
-    if (!(targetNode instanceof Element)) {
+    if (!isDomElementLike(targetNode)) {
       return;
     }
     if (targetNode.closest("#card-hover-preview")) {
@@ -1174,7 +1779,30 @@ function installCardHoverController(): void {
         lastHoverTargetEl = match;
         if (lastNotifiedTargetEl !== match) {
           lastNotifiedTargetEl = match;
+          resetHoverPreviewFitDom(doc.getElementById("card-hover-preview"));
           wasmHoverShowCallback?.(cardId, lastClientX, lastClientY);
+          const activePreview = doc.getElementById("card-hover-preview");
+          if (
+            activePreview &&
+            wasmHoverShowCallback &&
+            (hoverImperativelyHidden ||
+              activePreview.getAttribute("data-hover-card-id") !== null)
+          ) {
+            hoverImperativelyHidden = false;
+            showHoverPreviewDomImmediate(activePreview);
+          }
+          if (!targetDoc && typeof requestAnimationFrame === "function") {
+            const seq = ++hoverSyncRafSeq;
+            requestAnimationFrame(() => {
+              if (seq !== hoverSyncRafSeq) {
+                return;
+              }
+              const el = doc.getElementById("card-hover-preview");
+              if (el instanceof HTMLElement) {
+                syncHoverPreviewPositionDom(el);
+              }
+            });
+          }
         }
         return;
       }
@@ -1189,83 +1817,77 @@ function installCardHoverController(): void {
       return;
     }
     const targetNode = evt.target;
-    if (
-      !(targetNode instanceof Node) ||
-      !lastHoverTargetEl.contains(targetNode)
-    ) {
+    if (!isDomNodeLike(targetNode) || !lastHoverTargetEl.contains(targetNode)) {
       return;
     }
     const related = (evt as MouseEvent).relatedTarget;
-    if (related instanceof Node && lastHoverTargetEl.contains(related)) {
+    if (isDomNodeLike(related) && lastHoverTargetEl.contains(related)) {
       return;
     }
-    const nextMatch =
-      related instanceof Element
-        ? related.closest(HOVER_TARGET_SELECTOR)
-        : null;
+    const nextMatch = isDomElementLike(related)
+      ? related.closest(HOVER_TARGET_SELECTOR)
+      : null;
     if (!nextMatch) {
       dismissAll();
     }
   };
 
-  document.addEventListener("pointerover", handlePointerEnterOrOver, {
+  doc.addEventListener("pointerover", handlePointerEnterOrOver, {
     capture: true,
     passive: true,
   });
-  document.addEventListener("mouseover", handlePointerEnterOrOver, {
+  doc.addEventListener("mouseover", handlePointerEnterOrOver, {
     capture: true,
     passive: true,
   });
-  document.addEventListener("pointerout", handlePointerOutOrLeave, {
+  doc.addEventListener("pointerout", handlePointerOutOrLeave, {
     capture: true,
     passive: true,
   });
-  document.addEventListener("mouseout", handlePointerOutOrLeave, {
+  doc.addEventListener("mouseout", handlePointerOutOrLeave, {
     capture: true,
     passive: true,
   });
-  document.addEventListener("pointerleave", handlePointerOutOrLeave, {
+  doc.addEventListener("pointerleave", handlePointerOutOrLeave, {
     capture: true,
     passive: true,
   });
-  document.addEventListener("mouseleave", handlePointerOutOrLeave, {
+  doc.addEventListener("mouseleave", handlePointerOutOrLeave, {
     capture: true,
     passive: true,
   });
-  document.addEventListener(
+  doc.addEventListener(
     "pointerdown",
     (evt: PointerEvent) => {
       if (evt.pointerType) {
         lastPointerType = evt.pointerType;
       }
-      lastHoverTargetEl = null;
-      lastNotifiedTargetEl = null;
-      hideHoverPreviewDomImmediate();
+      dismissAll();
     },
     { capture: true, passive: true },
   );
-  document.addEventListener(
+  doc.addEventListener(
     "click",
     () => {
       dismissAll();
     },
     { capture: true, passive: true },
   );
-  document.addEventListener(
+  doc.addEventListener(
     "scroll",
     () => {
       dismissAll();
     },
     { capture: true, passive: true },
   );
-  document.addEventListener(
+  doc.addEventListener(
     "wheel",
     () => {
       dismissAll();
     },
     { capture: true, passive: true },
   );
-  document.addEventListener(
+  doc.addEventListener(
     "keydown",
     (evt: KeyboardEvent) => {
       if (evt.key === "Escape") {
@@ -1274,6 +1896,9 @@ function installCardHoverController(): void {
     },
     { capture: true },
   );
+  if (targetDoc) {
+    return;
+  }
   document.addEventListener("keydown", (evt: KeyboardEvent) => {
     if (evt.defaultPrevented) {
       return;
@@ -1924,13 +2549,28 @@ function installArtworkDomObserver(): void {
         } else {
           shouldResetLoreScroll = true;
         }
+      } else if (
+        m.type === "attributes" &&
+        m.attributeName === "class" &&
+        m.target instanceof Element &&
+        m.target.id === "card-hover-preview"
+      ) {
+        shouldFitHoverLore = true;
       } else if (m.type === "characterData") {
         const parent = m.target.parentElement;
-        if (parent?.closest(".ygo-lore-box")) {
+        if (parent?.closest("#card-hover-preview")) {
+          shouldFitHoverLore = true;
+        } else if (parent?.closest(".ygo-lore-box")) {
           shouldResetLoreScroll = true;
         }
       } else if (m.type === "childList") {
         if (
+          m.target instanceof Element &&
+          (m.target.id === "card-hover-preview" ||
+            m.target.closest("#card-hover-preview") !== null)
+        ) {
+          shouldFitHoverLore = true;
+        } else if (
           m.target instanceof Element &&
           m.target.closest("#svg-card-container .ygo-lore-box")
         ) {
@@ -2012,8 +2652,10 @@ function installArtworkDomObserver(): void {
     }
     if (shouldFitHoverLore) {
       const hoverPreview = document.getElementById("card-hover-preview");
-      if (hoverPreview) {
+      if (hoverPreview instanceof HTMLElement) {
         resetAndFitLoreBoxes(hoverPreview);
+        ensureHoverPreviewResizeObserver(hoverPreview);
+        syncHoverPreviewPositionDom(hoverPreview);
       }
     }
   });

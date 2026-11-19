@@ -173,8 +173,7 @@ async function loadPopularitySidecar(
       );
       if (rec?.buffer && rec.buffer.byteLength >= 8) {
         const entryCount = new DataView(rec.buffer).getUint16(6, true);
-        const hasMetaFlagsTrailer =
-          rec.buffer.byteLength >= 8 + entryCount * 7;
+        const hasMetaFlagsTrailer = rec.buffer.byteLength >= 8 + entryCount * 7;
         if (hasMetaFlagsTrailer && nowMs - rec.cachedAtMs < POPULARITY_TTL_MS) {
           return {
             bytes: new Uint8Array(rec.buffer),

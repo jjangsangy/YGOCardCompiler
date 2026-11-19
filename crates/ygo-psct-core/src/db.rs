@@ -1367,6 +1367,13 @@ impl CardIndex {
             .cards_for_resolved_archetype(&self.cards, &self.by_id, arch)
     }
 
+    /// Counts all non-Token cards belonging to a resolved `arch` in `O(M)` without heap allocation.
+    #[inline]
+    pub fn count_cards_for_resolved_archetype(&self, arch: &ResolvedArchetype) -> usize {
+        self.archetype_registry
+            .count_cards_for_resolved_archetype(&self.cards, &self.by_id, arch)
+    }
+
     /// Returns all non-Token cards belonging to `query_arch` (including setcode members,
     /// word-bounded name members, and direct PSCT central-card support).
     pub fn cards_in_archetype(&self, query_arch: &str) -> Vec<&CardData> {

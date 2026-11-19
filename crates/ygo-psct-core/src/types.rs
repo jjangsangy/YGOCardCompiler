@@ -1510,6 +1510,16 @@ pub struct ConditionClause {
     #[serde(default)]
     pub is_gy_or_banished_self: bool,
     #[serde(default)]
+    pub self_in_hand: bool,
+    #[serde(default)]
+    pub self_in_gy: bool,
+    #[serde(default)]
+    pub self_in_banished: bool,
+    #[serde(default)]
+    pub self_on_field: bool,
+    #[serde(default)]
+    pub is_trap_gy_fast_condition: bool,
+    #[serde(default)]
     pub is_opponent_trigger: bool,
     #[serde(default)]
     pub is_card_activation_window: bool,

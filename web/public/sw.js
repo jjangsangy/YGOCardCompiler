@@ -18,7 +18,9 @@ function isValidCachedArtworkResponse(response) {
   if (response.type === "opaque") return true;
   const contentType = response.headers.get("content-type") || "";
   if (contentType.startsWith("text/plain")) return false;
-  return response.ok && (contentType.startsWith("image/") || contentType === "");
+  return (
+    response.ok && (contentType.startsWith("image/") || contentType === "")
+  );
 }
 
 async function hydrateSwCacheIndex() {

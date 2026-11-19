@@ -475,8 +475,10 @@ pub fn CardDossierView(
                             let r_span = recipe.block_span;
                             let r_start = recipe.step_start;
                             let r_count = recipe.step_count;
-                            let win_label = recipe.window.label();
                             let win_slug = recipe.window.css_slug();
+                            let loc_slug = recipe.location.css_slug();
+                            let primary_win = recipe.primary_window_badge();
+                            let loc_badge = recipe.location_badge();
                             let num_badge: Option<Cow<'static, str>> = match (recipe.is_pendulum, recipe.effect_index) {
                                 (true, Some(n)) => Some(Cow::Owned(format!("P{}", ocg_circled_number(n)))),
                                 (false, Some(n)) => Some(Cow::Borrowed(ocg_circled_number(n))),
@@ -518,6 +520,7 @@ pub fn CardDossierView(
                                     "data-step-start": "{r_start}",
                                     "data-step-count": "{r_count}",
                                     "data-recipe-window": "{win_slug}",
+                                    "data-recipe-location": "{loc_slug}",
                                     onclick: move |_| {
                                         is_playing.set(false);
                                         active_effect_span.set(Some(r_span));
@@ -555,9 +558,17 @@ pub fn CardDossierView(
                                             if let Some(badge) = num_badge {
                                                 span { class: "recipe-num-badge", "{badge}" }
                                             }
-                                            span {
-                                                class: "recipe-window-badge dossier-recipe-window window-{win_slug}",
-                                                "{win_label}"
+                                            if let Some((w_lbl, w_slug)) = primary_win {
+                                                span {
+                                                    class: "recipe-window-badge dossier-recipe-window window-{w_slug}",
+                                                    "{w_lbl}"
+                                                }
+                                            }
+                                            if let Some((l_lbl, l_slug)) = loc_badge {
+                                                span {
+                                                    class: "recipe-window-badge dossier-recipe-loc loc-{l_slug}",
+                                                    "{l_lbl}"
+                                                }
                                             }
                                         }
                                         span {

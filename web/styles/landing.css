@@ -755,7 +755,7 @@ html[data-home-reveal="ready"] {
 }
 
 /* Levitating Seamless Eased Edge-Fade Screenshot Stage (100% Bright Center, Silky Feather into var(--bg-dark), ZERO Hover Effect) */
-:is(.home-hero-stage, .home-chapter-stage-wide) {
+:is(.home-hero-stage, .home-chapter-stage.home-chapter-stage-wide) {
   width: min(94vw, 1600px);
   max-width: 100%;
 }
@@ -957,7 +957,7 @@ html[data-home-reveal="ready"] {
   max-width: 36ch;
 }
 
-.home-chapter-stage {
+:where(.home-chapter-stage) {
   width: 100%;
 }
 

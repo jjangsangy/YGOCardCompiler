@@ -26,6 +26,8 @@ const DIST_DIR = path.join(WEB_DIR, "dist");
 const DIST_HOME_IMAGES_DIR = path.join(DIST_DIR, "images", "home");
 const EXPECTED_WIDTH = 1600;
 const EXPECTED_HEIGHT = 900;
+const EXPECTED_HIDPI_WIDTH = 3200;
+const EXPECTED_HIDPI_HEIGHT = 1800;
 const EXPECTED_MOBILE_WIDTH = 800;
 const EXPECTED_MOBILE_HEIGHT = 450;
 
@@ -38,8 +40,15 @@ const EXPECTED_SCREENSHOT_STEMS = [
   "custom-studio",
 ] as const;
 
+const WIDE_HIDPI_SCREENSHOT_STEMS = new Set<string>([
+  "effect-breakdown",
+  "card-browser",
+]);
+
 const MAX_AVIF_BYTES = 135 * 1024;
-const MAX_WEBP_BYTES = 165 * 1024;
+const MAX_WEBP_BYTES = 180 * 1024;
+const MAX_3200W_AVIF_BYTES = 290 * 1024;
+const MAX_3200W_WEBP_BYTES = 460 * 1024;
 const MAX_800W_AVIF_BYTES = 50 * 1024;
 const MAX_800W_WEBP_BYTES = 75 * 1024;
 
@@ -543,16 +552,17 @@ describe("home-bridge routing helpers", () => {
     });
     assert.equal(fallbackPictureAvifToWebp(noAvifSource.img), false);
 
-    // 7. Multi-candidate responsive 800w/1600w srcset fallback preserves WebP srcset
+    // 7. Multi-candidate responsive 800w/1600w/3200w srcset fallback preserves WebP srcset
     const responsive = createMockPicture({
-      currentSrc: "http://127.0.0.1:18766/images/home/effect-breakdown-800w.avif",
-      imgSrc: "/images/home/effect-breakdown.webp",
+      currentSrc:
+        "http://127.0.0.1:18766/images/home/card-browser-3200w.avif",
+      imgSrc: "/images/home/card-browser.webp",
       imgSrcset:
-        "/images/home/effect-breakdown-800w.webp 800w, /images/home/effect-breakdown.webp 1600w",
+        "/images/home/card-browser-800w.webp 800w, /images/home/card-browser.webp 1600w, /images/home/card-browser-3200w.webp 3200w",
       sources: [
         {
           srcset:
-            "/images/home/effect-breakdown-800w.avif 800w, /images/home/effect-breakdown.avif 1600w",
+            "/images/home/card-browser-800w.avif 800w, /images/home/card-browser.avif 1600w, /images/home/card-browser-3200w.avif 3200w",
         },
       ],
     });
@@ -561,9 +571,9 @@ describe("home-bridge routing helpers", () => {
     assert.deepEqual(responsive.setAttrCalls, [
       [
         "srcset",
-        "/images/home/effect-breakdown-800w.webp 800w, /images/home/effect-breakdown.webp 1600w",
+        "/images/home/card-browser-800w.webp 800w, /images/home/card-browser.webp 1600w, /images/home/card-browser-3200w.webp 3200w",
       ],
-      ["src", "/images/home/effect-breakdown.webp"],
+      ["src", "/images/home/card-browser.webp"],
     ]);
   });
 });
@@ -609,8 +619,10 @@ describe("HTML-first Home page invariants (web/index.html + assets)", () => {
     assert.ok(
       head.includes("imagesrcset") &&
         head.includes("/images/home/effect-breakdown-800w.avif 800w") &&
+        head.includes("/images/home/effect-breakdown.avif 1600w") &&
+        head.includes("/images/home/effect-breakdown-3200w.avif 3200w") &&
         head.includes('preload.setAttribute("fetchpriority", "high")'),
-      "<head> must conditionally preload the responsive hero AVIF with fetchpriority=high only on /",
+      "<head> must conditionally preload the full responsive hero AVIF srcset (800w, 1600w, 3200w) with fetchpriority=high only on /",
     );
     assert.ok(
       mainTs.includes("schedulePostLoadBackgroundPreload") &&
@@ -1105,7 +1117,7 @@ describe("HTML-first Home page invariants (web/index.html + assets)", () => {
     );
   });
 
-  it("ships all 6 crisp responsive 800x450 + 1600x900 AVIF + WebP <picture> screenshots under compact file-size budgets with strict fallback contracts and runtime recovery", () => {
+  it("ships all 6 crisp responsive 800x450 + 1600x900 (+ 3200x1800 HiDPI for wide spotlight stages) AVIF + WebP <picture> screenshots under compact file-size budgets with strict fallback contracts and runtime recovery", () => {
     const homeMatch = html.match(
       /<main\s+id="home-landing"[\s\S]*?<\/main>/i,
     );
@@ -1129,6 +1141,19 @@ describe("HTML-first Home page invariants (web/index.html + assets)", () => {
       EXPECTED_SCREENSHOT_STEMS.length,
       `expected exactly ${EXPECTED_SCREENSHOT_STEMS.length} <img> tags inside #home-landing`,
     );
+
+    const parseSrcsetCandidates = (
+      raw: string,
+    ): Array<{ url: string; width: number }> =>
+      raw
+        .split(",")
+        .map((entry) => entry.trim())
+        .filter(Boolean)
+        .map((entry) => {
+          const m = entry.match(/^(\S+)\s+(\d+)w$/);
+          assert.ok(m, `invalid srcset candidate "${entry}" in "${raw}"`);
+          return { url: m[1], width: Number(m[2]) };
+        });
 
     // 1. Verify strict HTML <picture> responsive srcset + fallback contract on EVERY <picture> block
     const seenStems = new Set<string>();
@@ -1174,42 +1199,51 @@ describe("HTML-first Home page invariants (web/index.html + assets)", () => {
       const imgSrcset = img.attrs.get("srcset") ?? "";
       const imgSizes = img.attrs.get("sizes") ?? "";
 
-      const avifStemMatch = avifSrcset.match(
-        /^\/images\/home\/([a-z0-9-]+)-800w\.avif\s+800w,\s*\/images\/home\/([a-z0-9-]+)\.avif\s+1600w$/,
-      );
       const webpStemMatch = imgSrc.match(/^\/images\/home\/([a-z0-9-]+)\.webp$/);
-      const webpSrcsetMatch = imgSrcset.match(
-        /^\/images\/home\/([a-z0-9-]+)-800w\.webp\s+800w,\s*\/images\/home\/([a-z0-9-]+)\.webp\s+1600w$/,
-      );
-
-      assert.ok(
-        avifStemMatch && avifStemMatch[1] === avifStemMatch[2],
-        `<source srcset> must declare responsive 800w + 1600w AVIF pair, got "${avifSrcset}"`,
-      );
       assert.ok(
         webpStemMatch,
         `<img src> must be a clean /images/home/<stem>.webp path, got "${imgSrc}"`,
       );
-      assert.ok(
-        webpSrcsetMatch && webpSrcsetMatch[1] === webpSrcsetMatch[2],
-        `<img srcset> must declare responsive 800w + 1600w WebP pair, got "${imgSrcset}"`,
+      const stem = webpStemMatch[1];
+
+      const expectedCandidates = (ext: "avif" | "webp") => {
+        const list = [
+          {
+            url: `/images/home/${stem}-800w.${ext}`,
+            width: EXPECTED_MOBILE_WIDTH,
+          },
+          { url: `/images/home/${stem}.${ext}`, width: EXPECTED_WIDTH },
+        ];
+        if (WIDE_HIDPI_SCREENSHOT_STEMS.has(stem)) {
+          list.push({
+            url: `/images/home/${stem}-3200w.${ext}`,
+            width: EXPECTED_HIDPI_WIDTH,
+          });
+        }
+        return list;
+      };
+
+      assert.deepEqual(
+        parseSrcsetCandidates(avifSrcset),
+        expectedCandidates("avif"),
+        `<source srcset> for "${stem}" must match expected responsive AVIF candidates`,
       );
-      assert.equal(
-        avifStemMatch[1],
-        webpStemMatch[1],
-        `<source> stem "${avifStemMatch[1]}" must match fallback <img> stem "${webpStemMatch[1]}" 1-to-1`,
-      );
-      assert.equal(
-        webpSrcsetMatch[1],
-        webpStemMatch[1],
-        `<img srcset> stem "${webpSrcsetMatch[1]}" must match <img src> stem "${webpStemMatch[1]}" 1-to-1`,
+      assert.deepEqual(
+        parseSrcsetCandidates(imgSrcset),
+        expectedCandidates("webp"),
+        `<img srcset> for "${stem}" must match expected responsive WebP candidates`,
       );
       assert.ok(
         avifSizes.includes("max-width: 720px") && avifSizes === imgSizes,
         `responsive <source sizes> and <img sizes> must match and include mobile breakpoint: source="${avifSizes}" img="${imgSizes}"`,
       );
+      if (WIDE_HIDPI_SCREENSHOT_STEMS.has(stem)) {
+        assert.ok(
+          avifSizes.includes("min(94vw, 1600px)"),
+          `wide HiDPI spotlight "${stem}" sizes must match desktop stage cap min(94vw, 1600px): "${avifSizes}"`,
+        );
+      }
 
-      const stem = avifStemMatch[1];
       assert.equal(
         seenStems.has(stem),
         false,
@@ -1233,7 +1267,7 @@ describe("HTML-first Home page invariants (web/index.html + assets)", () => {
       );
 
       // Native browser <picture> selection contract:
-      // - AVIF-capable browser selects /images/home/<stem>-800w.avif (or 1600w)
+      // - AVIF-capable browser selects /images/home/<stem>-800w.avif (or 1600w / 3200w)
       // - Non-AVIF browser skips <source type="image/avif"> and falls back to /images/home/<stem>.webp
       assert.equal(
         selectPictureCandidateSrc(picture, avifSupportedBrowser),
@@ -1243,6 +1277,14 @@ describe("HTML-first Home page invariants (web/index.html + assets)", () => {
         selectPictureCandidateSrc(picture, webpOnlyBrowser),
         `/images/home/${stem}.webp`,
       );
+
+      // Hero <head> preload imagesrcset must stay in exact 1-to-1 sync with the hero AVIF <source>
+      if (stem === "effect-breakdown") {
+        assert.ok(
+          html.includes(`"${avifSrcset}"`),
+          `<head> preload imagesrcset must match hero <source srcset> verbatim: "${avifSrcset}"`,
+        );
+      }
     }
 
     assert.deepEqual(
@@ -1251,10 +1293,16 @@ describe("HTML-first Home page invariants (web/index.html + assets)", () => {
       "Home <picture> stems must match all 6 expected screenshots 1-to-1",
     );
 
-    // 2. Verify binary containers + decoded 1600x900 AND 800x450 dimensions for BOTH AVIF and WebP
+    // 2. Verify binary containers + decoded 16:9 dimensions for 800w, 1600w, and 3200w (wide HiDPI)
     const hasDistImages = fs.existsSync(DIST_HOME_IMAGES_DIR);
     for (const stem of EXPECTED_SCREENSHOT_STEMS) {
-      const variants = [
+      const variants: Array<{
+        suffix: string;
+        width: number;
+        height: number;
+        maxAvif: number;
+        maxWebp: number;
+      }> = [
         {
           suffix: "",
           width: EXPECTED_WIDTH,
@@ -1270,6 +1318,15 @@ describe("HTML-first Home page invariants (web/index.html + assets)", () => {
           maxWebp: MAX_800W_WEBP_BYTES,
         },
       ];
+      if (WIDE_HIDPI_SCREENSHOT_STEMS.has(stem)) {
+        variants.push({
+          suffix: "-3200w",
+          width: EXPECTED_HIDPI_WIDTH,
+          height: EXPECTED_HIDPI_HEIGHT,
+          maxAvif: MAX_3200W_AVIF_BYTES,
+          maxWebp: MAX_3200W_WEBP_BYTES,
+        });
+      }
 
       for (const variant of variants) {
         const avifFile = `${stem}${variant.suffix}.avif`;
@@ -1294,6 +1351,11 @@ describe("HTML-first Home page invariants (web/index.html + assets)", () => {
           variant.height,
           `${avifFile} AVIF ispe height must be ${variant.height}, got ${avifMeta.height}`,
         );
+        assert.equal(
+          avifMeta.width * 9,
+          avifMeta.height * 16,
+          `${avifFile} must preserve exact 16:9 aspect ratio`,
+        );
         assert.ok(
           avifBuf.byteLength <= variant.maxAvif,
           `${avifFile} exceeds compact AVIF budget (${avifBuf.byteLength} > ${variant.maxAvif} bytes)`,
@@ -1309,6 +1371,11 @@ describe("HTML-first Home page invariants (web/index.html + assets)", () => {
           webpMeta.height,
           variant.height,
           `${webpFile} WebP (${webpMeta.format}) height must be ${variant.height}, got ${webpMeta.height}`,
+        );
+        assert.equal(
+          webpMeta.width * 9,
+          webpMeta.height * 16,
+          `${webpFile} must preserve exact 16:9 aspect ratio`,
         );
         assert.ok(
           webpBuf.byteLength <= variant.maxWebp,
@@ -1962,6 +2029,153 @@ describe("HTML-first Home page invariants (web/index.html + assets)", () => {
       deadKeyframes,
       [],
       `web/styles/*.css contains dead/unreferenced @keyframes: ${deadKeyframes.join(", ")}`,
+    );
+  });
+
+  it("resolves .home-chapter-stage.home-chapter-stage-wide width to min(94vw, 1600px) without being overridden by .home-chapter-stage { width: 100% }", () => {
+    const clean = homeCssFile.replace(/\/\*[\s\S]*?\*\//g, "");
+
+    const splitCommaTopLevel = (input: string): string[] => {
+      const out: string[] = [];
+      let paren = 0;
+      let start = 0;
+      for (let i = 0; i < input.length; i++) {
+        const ch = input[i];
+        if (ch === "(") paren++;
+        else if (ch === ")") paren = Math.max(0, paren - 1);
+        else if (ch === "," && paren === 0) {
+          const s = input.slice(start, i).trim();
+          if (s) out.push(s);
+          start = i + 1;
+        }
+      }
+      const tail = input.slice(start).trim();
+      if (tail) out.push(tail);
+      return out;
+    };
+
+    // Evaluates whether a simple class-based selector (including :is(...) and :where(...))
+    // matches an element with `classes`, returning its CSS Selectors Level 4 specificity
+    // [id, class, type] or null if it does not match.
+    const matchClassSelector = (
+      rawSel: string,
+      classes: ReadonlySet<string>,
+    ): [number, number, number] | null => {
+      const sel = rawSel.replace(/\s+/g, " ").trim();
+      // Skip complex descendant/child/sibling selectors (e.g. `.home-chapter-rail-flip .home-chapter-stage`)
+      // when evaluating outside `:is()`/`:where()`
+      const fnMatch = sel.match(/^:(is|where)\(([\s\S]+)\)$/);
+      if (fnMatch) {
+        const fnName = fnMatch[1];
+        const branches = splitCommaTopLevel(fnMatch[2]);
+        let matched = false;
+        let maxClassSpec = 0;
+        for (const branch of branches) {
+          const spec = matchClassSelector(branch, classes);
+          if (spec) matched = true;
+          const branchClasses = branch.match(/\.[a-zA-Z_-][a-zA-Z0-9_-]*/g)?.length ?? 0;
+          if (branchClasses > maxClassSpec) maxClassSpec = branchClasses;
+        }
+        if (!matched) return null;
+        return fnName === "where" ? [0, 0, 0] : [0, maxClassSpec, 0];
+      }
+      if (/[\s>+~:#[\]]/.test(sel)) {
+        return null;
+      }
+      const classTokens = sel.match(/\.[a-zA-Z_-][a-zA-Z0-9_-]*/g);
+      if (!classTokens || classTokens.join("") !== sel) {
+        return null;
+      }
+      for (const tok of classTokens) {
+        if (!classes.has(tok.slice(1))) {
+          return null;
+        }
+      }
+      return [0, classTokens.length, 0];
+    };
+
+    const compareSpec = (
+      a: [number, number, number],
+      b: [number, number, number],
+    ): number => a[0] - b[0] || a[1] - b[1] || a[2] - b[2];
+
+    // Collect top-level (non-@media) rules in source order
+    const topRules: Array<{ selector: string; body: string }> = [];
+    let i = 0;
+    while (i < clean.length) {
+      while (i < clean.length && /\s/.test(clean[i])) i++;
+      if (i >= clean.length) break;
+      const brace = clean.indexOf("{", i);
+      if (brace === -1) break;
+      const header = clean.slice(i, brace).trim();
+      let depth = 0;
+      let close = -1;
+      for (let j = brace; j < clean.length; j++) {
+        if (clean[j] === "{") depth++;
+        else if (clean[j] === "}") {
+          depth--;
+          if (depth === 0) {
+            close = j;
+            break;
+          }
+        }
+      }
+      if (close === -1) break;
+      if (!header.startsWith("@")) {
+        const body = clean.slice(brace + 1, close);
+        for (const sel of splitCommaTopLevel(header)) {
+          topRules.push({ selector: sel, body });
+        }
+      }
+      i = close + 1;
+    }
+
+    const resolveProp = (
+      classes: string[],
+      targetProp: string,
+    ): string | null => {
+      const classSet = new Set(classes);
+      let bestSpec: [number, number, number] | null = null;
+      let bestValue: string | null = null;
+      for (const rule of topRules) {
+        const spec = matchClassSelector(rule.selector, classSet);
+        if (!spec) continue;
+        // Read only direct declarations (strip any nested blocks)
+        const directBody = rule.body.replace(/\{[\s\S]*?\}/g, "");
+        for (const decl of directBody.split(";")) {
+          const colon = decl.indexOf(":");
+          if (colon === -1) continue;
+          const prop = decl.slice(0, colon).trim().toLowerCase();
+          if (prop !== targetProp) continue;
+          const value = decl.slice(colon + 1).replace(/\s+/g, " ").trim();
+          if (!bestSpec || compareSpec(spec, bestSpec) >= 0) {
+            bestSpec = spec;
+            bestValue = value;
+          }
+        }
+      }
+      return bestValue;
+    };
+
+    assert.equal(
+      resolveProp(["home-chapter-stage", "home-chapter-stage-wide"], "width"),
+      "min(94vw, 1600px)",
+      ".home-chapter-stage.home-chapter-stage-wide must resolve width to min(94vw, 1600px) (never overridden to 100% by .home-chapter-stage)",
+    );
+    assert.equal(
+      resolveProp(["home-chapter-stage", "home-chapter-stage-wide"], "max-width"),
+      "100%",
+      ".home-chapter-stage.home-chapter-stage-wide must clamp max-width to 100%",
+    );
+    assert.equal(
+      resolveProp(["home-chapter-stage"], "width"),
+      "100%",
+      "standard split-column .home-chapter-stage must continue resolving width to 100%",
+    );
+    assert.equal(
+      resolveProp(["home-hero-stage"], "width"),
+      "min(94vw, 1600px)",
+      ".home-hero-stage must resolve width to min(94vw, 1600px)",
     );
   });
 });

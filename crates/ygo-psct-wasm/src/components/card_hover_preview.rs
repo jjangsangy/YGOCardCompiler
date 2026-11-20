@@ -3,6 +3,9 @@ use crate::bridge::{
 };
 use crate::components::card_dossier::{format_pendulum_scale_note, pre_psct_warning_notice};
 use crate::components::card_svg::CardSvgView;
+use crate::components::master_duel_badges::{
+    render_master_duel_format_badges, render_master_duel_overview_badge, MdRaritySurface,
+};
 use crate::components::{
     describe_frame_tag_and_slug, resolve_card_art_url_from_ptr, resolve_ui_orb_asset_url,
     resolve_ui_property_badge, ActiveRequirementQuery,
@@ -14,7 +17,7 @@ use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::rc::Rc;
 use ygo_psct_core::compile_card;
-use ygo_psct_core::db::{BanlistStatus, CardIndex};
+use ygo_psct_core::db::{BanlistStatus, CardIndex, CardMetaFlags};
 use ygo_psct_core::gist::{extract_card_gist, CardGist, RulingCallout, TacticalCategory};
 use ygo_psct_core::svg_card::ocg_circled_number;
 use ygo_psct_core::types::{
@@ -1351,7 +1354,11 @@ fn has_renderable_blocks(blocks: &[Block]) -> bool {
         .any(|b| !matches!(b, Block::HeaderMarker { .. } | Block::TriviaGap { .. }))
 }
 
-fn render_hover_card_header(card: &CardData, bundle: &HoverCardBundle) -> Element {
+fn render_hover_card_header(
+    card: &CardData,
+    bundle: &HoverCardBundle,
+    meta_flags: CardMetaFlags,
+) -> Element {
     let ct = card.card_type;
     let is_spell_or_trap = ct.is_spell() || ct.is_trap();
     let orb_url = resolve_ui_orb_asset_url(ct.bits(), card.attribute.bits());
@@ -1387,7 +1394,8 @@ fn render_hover_card_header(card: &CardData, bundle: &HoverCardBundle) -> Elemen
                 }
             }
             div {
-                class: "hover-card-meta-badges",
+                class: "hover-card-meta-badges hero-overview-badges",
+                {render_master_duel_overview_badge(card.id, meta_flags, MdRaritySurface::Hover)}
                 span {
                     class: "hover-attr-badge",
                     img {
@@ -1987,6 +1995,7 @@ fn render_hover_telemetry_section(ctx: &HoverDossierContext<'_>) -> Element {
                                 "{ocg_ban.ocg_badge_label()}"
                             }
                         }
+                        {render_master_duel_format_badges(card.id, meta_flags, true)}
                         if is_staple {
                             span {
                                 class: "hover-staple-badge dossier-staple-badge",
@@ -2355,6 +2364,7 @@ pub fn CardHoverPreviewView(
             let left_dossier_count = left_sections.len();
             let solved_width_attr = format!("{:.1}", state.width);
             let dossier_ctx = HoverDossierContext::new(card, &bundle, &idx_rc);
+            let meta_flags = idx_rc.card_meta_flags(card.id);
 
             let mut pos_style = String::with_capacity(56);
             let _ = write!(
@@ -2385,7 +2395,7 @@ pub fn CardHoverPreviewView(
                     div {
                         class: "card-hover-preview-stage",
                         "data-frame-theme": "{frame_slug}",
-                        {render_hover_card_header(card, &bundle)}
+                        {render_hover_card_header(card, &bundle, meta_flags)}
                         div {
                             class: "hover-preview-card-col",
                             div {
@@ -2443,7 +2453,7 @@ pub fn CardHoverPreviewView(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use dioxus::dioxus_core::{
         AttributeValue, ElementId, Template, TemplateAttribute, TemplateNode, VirtualDom,
@@ -2462,14 +2472,14 @@ mod tests {
         Placeholder,
     }
 
-    struct TestDom {
+    pub(crate) struct TestDom {
         nodes: Vec<TestNode>,
         stack: Vec<usize>,
         id_map: HashMap<ElementId, usize>,
     }
 
     impl TestDom {
-        fn new() -> Self {
+        pub(crate) fn new() -> Self {
             Self {
                 nodes: vec![TestNode::Element {
                     tag: "root".to_string(),
@@ -2563,7 +2573,7 @@ mod tests {
             }
         }
 
-        fn find_by_class(&self, root: usize, cls: &str) -> Vec<usize> {
+        pub(crate) fn find_by_class(&self, root: usize, cls: &str) -> Vec<usize> {
             let mut all = Vec::new();
             self.collect_subtree_ids(root, &mut all);
             all.into_iter()
@@ -2576,7 +2586,7 @@ mod tests {
                 .collect()
         }
 
-        fn find_by_tag(&self, root: usize, target_tag: &str) -> Vec<usize> {
+        pub(crate) fn find_by_tag(&self, root: usize, target_tag: &str) -> Vec<usize> {
             let mut all = Vec::new();
             self.collect_subtree_ids(root, &mut all);
             all.into_iter()
@@ -2589,7 +2599,7 @@ mod tests {
                 .collect()
         }
 
-        fn find_by_attr(&self, root: usize, key: &str, val: Option<&str>) -> Vec<usize> {
+        pub(crate) fn find_by_attr(&self, root: usize, key: &str, val: Option<&str>) -> Vec<usize> {
             let mut all = Vec::new();
             self.collect_subtree_ids(root, &mut all);
             all.into_iter()
@@ -2607,7 +2617,15 @@ mod tests {
                 .collect()
         }
 
-        fn node_text(&self, id: usize) -> String {
+        pub(crate) fn attr(&self, id: usize, key: &str) -> Option<&str> {
+            if let TestNode::Element { attrs, .. } = &self.nodes[id] {
+                Self::attr_value(attrs, key)
+            } else {
+                None
+            }
+        }
+
+        pub(crate) fn node_text(&self, id: usize) -> String {
             let mut out = String::new();
             self.write_node_text(id, &mut out);
             out
@@ -2802,7 +2820,7 @@ mod tests {
         render_hover_dom_with_viewport(index, card_id, width, 1080.0)
     }
 
-    fn render_hover_dom(index: Rc<CardIndex>, card_id: Option<u32>) -> TestDom {
+    pub(crate) fn render_hover_dom(index: Rc<CardIndex>, card_id: Option<u32>) -> TestDom {
         render_hover_dom_with_width(index, card_id, 920.0)
     }
 

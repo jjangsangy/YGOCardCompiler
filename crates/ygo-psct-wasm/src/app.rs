@@ -12,6 +12,7 @@ use crate::components::card_svg::CardSvgView;
 use crate::components::card_tile::{CardListLoadingView, CardTileVariant, CardTileView};
 use crate::components::duel_board::DuelBoardView;
 use crate::components::filter_panel::CardFilterPanelView;
+use crate::components::master_duel_badges::{render_master_duel_overview_badge, MdRaritySurface};
 use crate::components::psct_inspector::PsctInspectorView;
 use crate::components::requirement_drawer::{
     build_resolved_archetype_sections, ArchetypeMembershipView, RequirementDrawerView,
@@ -2032,6 +2033,7 @@ fn WorkspaceRouteContent(
     );
 
     let mut editor_card_sig = ctx.editor_card;
+    let current_meta_flags = ctx.card_index.read().card_meta_flags(current_card.id);
 
     rsx! {
         main { class: "workspace-grid",
@@ -2082,6 +2084,7 @@ fn WorkspaceRouteContent(
                             h2 { class: "hero-overview-title", "{current_card.name}" }
                             div { class: "hero-overview-badges",
                                 span { class: "card-frame-tag frame-tag-{active_frame_lower}", "{active_frame_tag}" }
+                                {render_master_duel_overview_badge(current_card.id, current_meta_flags, MdRaritySurface::Hero)}
                                 span { class: "hero-stat-pill",
                                     img {
                                         class: "ui-attribute-orb-badge",

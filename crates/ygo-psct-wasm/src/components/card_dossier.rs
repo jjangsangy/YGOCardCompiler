@@ -1,4 +1,5 @@
 use crate::app::{Route, WorkspaceTab};
+use crate::components::master_duel_badges::render_master_duel_format_badges;
 use crate::components::psct_inspector::is_step_range_active;
 use crate::components::requirement_drawer::ResolvedArchetypeSection;
 use crate::components::{resolve_highlighted_step_range, ActiveRequirementQuery};
@@ -198,6 +199,7 @@ pub fn CardDossierView(
                                     "{ocg_ban.ocg_badge_label()}"
                                 }
                             }
+                            {render_master_duel_format_badges(card.id, meta_flags, false)}
                             if is_staple {
                                 span {
                                     class: "dossier-staple-badge",

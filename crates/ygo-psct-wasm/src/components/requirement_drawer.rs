@@ -4198,6 +4198,25 @@ pub(crate) mod tests {
             land_recipe_fs < desktop_recipe_fs && land_ban_fs < desktop_ban_fs,
             "landscape dossier typography must scale down cleanly vs desktop (recipe: {land_recipe_fs} < {desktop_recipe_fs}, ban: {land_ban_fs} < {desktop_ban_fs})"
         );
+        for md_sel in [".dossier-md-unavailable-badge", ".md-rarity-badge"] {
+            let desktop_md_fs =
+                resolve_css_prop_px(&rules, None, md_sel, "font-size", 1440.0, 900.0, 1440.0)
+                    .unwrap_or_else(|| panic!("desktop {md_sel} font-size"));
+            let land_md_fs = resolve_css_prop_px(
+                &rules,
+                land_dossier_media,
+                md_sel,
+                "font-size",
+                844.0,
+                390.0,
+                844.0,
+            )
+            .unwrap_or_else(|| panic!("landscape {md_sel} font-size"));
+            assert!(
+                land_md_fs < desktop_md_fs,
+                "landscape {md_sel} typography must scale down cleanly vs desktop ({land_md_fs} < {desktop_md_fs})"
+            );
+        }
     }
 
     #[test]
@@ -4270,6 +4289,8 @@ pub(crate) mod tests {
         for badge_sel in [
             ".dossier-era-badge",
             ".dossier-ban-badge",
+            ".dossier-md-unavailable-badge",
+            ".md-rarity-badge",
             ".dossier-centrality-pill",
             ".dossier-archetype-pill",
             ".dossier-role-tag",
@@ -4284,6 +4305,52 @@ pub(crate) mod tests {
                 "{badge_sel} must use unified var(--fs-badge)"
             );
         }
+        // Master Duel rarity emblems must run zero infinite animations and zero resting will-change,
+        // and legacy .hero-card-rarity-bar / .mdm-tile-header / .md-rarity-tile rules must not exist
+        for md_plate_sel in [
+            ".md-rarity-badge",
+            ".md-rarity-plate",
+            ".md-rarity-foil",
+            ".md-rarity-ur",
+            ".md-rarity-sr",
+            ".md-rarity-r",
+            ".md-rarity-n",
+        ] {
+            assert_eq!(
+                find_rule_prop(&rules, None, md_plate_sel, "animation"),
+                None,
+                "{md_plate_sel} must not run resting CSS animations"
+            );
+            assert_eq!(
+                find_rule_prop(&rules, None, md_plate_sel, "will-change"),
+                None,
+                "{md_plate_sel} must not set will-change on resting elements"
+            );
+        }
+        for removed_sel in [
+            ".hero-card-rarity-bar",
+            ".mdm-tile-header",
+            ".mdm-tile-rarity-slot",
+            ".md-rarity-tile",
+            ".hover-card-title-row",
+        ] {
+            assert!(
+                !rules.iter().any(|rule| rule.selectors.iter().any(|sel| sel
+                    .split(|c: char| c.is_whitespace() || matches!(c, ',' | '>' | '+' | '~' | ':'))
+                    .any(|tok| tok == removed_sel))),
+                "removed selector {removed_sel} must not remain in web/styles.css"
+            );
+        }
+        assert_eq!(
+            find_rule_prop(
+                &rules,
+                Some("(prefers-reduced-motion: reduce)"),
+                ".md-rarity-ur",
+                "transition"
+            ),
+            Some("none"),
+            ".md-rarity-ur must disable hover transition under prefers-reduced-motion: reduce"
+        );
         assert_eq!(
             find_rule_prop(&rules, None, ".psct-inspector-body", "font-size"),
             Some("var(--fs-body)")

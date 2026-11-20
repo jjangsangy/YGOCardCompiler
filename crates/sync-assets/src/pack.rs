@@ -9,6 +9,7 @@ use std::time::Duration;
 use std::time::SystemTime;
 use ygo_psct_core::db::{
     decode_popularity_sidecar, encode_popularity_sidecar_with_flags, BanlistStatus, CardMetaFlags,
+    MasterDuelRarity,
 };
 use ygo_psct_core::query::cmp_card_names_ascii_insensitive;
 use ygo_psct_core::types::{
@@ -442,6 +443,33 @@ pub struct CachedYmPopEntry {
     pub genesys_points: u16,
 }
 
+#[derive(Debug, Deserialize, Default)]
+#[serde(default)]
+struct MdmMetaRow {
+    #[serde(rename = "konamiID")]
+    konami_id: Option<serde_json::Value>,
+    name: Option<String>,
+    rarity: Option<String>,
+    #[serde(rename = "banStatus")]
+    ban_status: Option<String>,
+    release: Option<String>,
+}
+
+/// Slim projected Master Duel metadata entry cached in `data/mdm-meta-cache.json`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct CachedMdmMetaEntry {
+    #[serde(default)]
+    pub konami_id: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    #[serde(default)]
+    pub md_available: bool,
+    #[serde(default)]
+    pub md_ban: u8,
+    #[serde(default)]
+    pub md_rarity: u8,
+}
+
 #[derive(Debug, Clone, Deserialize, Default)]
 pub struct YgoImageEntry {
     #[serde(default)]
@@ -488,6 +516,8 @@ pub struct YgoMiscEntry {
     pub ocg_date: Option<String>,
     #[serde(default)]
     pub formats: Vec<String>,
+    #[serde(default)]
+    pub md_rarity: Option<String>,
 }
 
 impl YgoMiscEntry {
@@ -496,6 +526,13 @@ impl YgoMiscEntry {
     /// non-TCG collector import listings (e.g. OCG-only vanillas or Speed Duel skills).
     pub fn is_tcg_legal_or_unspecified(&self) -> bool {
         self.formats.is_empty() || self.formats.iter().any(|f| f.eq_ignore_ascii_case("TCG"))
+    }
+
+    /// Returns `true` when `formats` explicitly lists `"Master Duel"` (exact ASCII case-insensitive match).
+    pub fn is_master_duel_format(&self) -> bool {
+        self.formats
+            .iter()
+            .any(|f| f.eq_ignore_ascii_case("Master Duel"))
     }
 }
 
@@ -915,6 +952,175 @@ pub fn parse_ym_pop_cache_json(
     Ok(entries)
 }
 
+fn merge_cached_mdm_meta_entry(dst: &mut CachedMdmMetaEntry, src: CachedMdmMetaEntry) {
+    if dst.konami_id == 0 {
+        dst.konami_id = src.konami_id;
+    }
+    if dst.name.is_none() {
+        dst.name = src.name;
+    }
+    dst.md_available |= src.md_available;
+    let dst_ban = BanlistStatus::from_bits(dst.md_ban);
+    let src_ban = BanlistStatus::from_bits(src.md_ban);
+    dst.md_ban = dst_ban.most_restrictive(src_ban) as u8;
+    let dst_rarity = MasterDuelRarity::from_bits(dst.md_rarity);
+    let src_rarity = MasterDuelRarity::from_bits(src.md_rarity);
+    dst.md_rarity = dst_rarity.max(src_rarity) as u8;
+}
+
+fn mdm_meta_row_to_cached_entry(row: MdmMetaRow) -> Option<CachedMdmMetaEntry> {
+    let konami_id = row
+        .konami_id
+        .as_ref()
+        .and_then(parse_konami_id)
+        .unwrap_or(0);
+    let name = row
+        .name
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    if konami_id == 0 && name.is_none() {
+        return None;
+    }
+    let md_rarity = row
+        .rarity
+        .as_deref()
+        .map(MasterDuelRarity::from_mdm_str)
+        .unwrap_or(MasterDuelRarity::None);
+    let md_ban = row
+        .ban_status
+        .as_deref()
+        .map(BanlistStatus::from_mdm_str)
+        .unwrap_or(BanlistStatus::Unlimited);
+    let has_release = row
+        .release
+        .as_deref()
+        .map(str::trim)
+        .is_some_and(|s| !s.is_empty());
+    let md_available = has_release || md_rarity != MasterDuelRarity::None;
+
+    if !md_available && md_ban == BanlistStatus::Unlimited && md_rarity == MasterDuelRarity::None {
+        return None;
+    }
+
+    Some(CachedMdmMetaEntry {
+        konami_id,
+        name,
+        md_available,
+        md_ban: md_ban as u8,
+        md_rarity: md_rarity as u8,
+    })
+}
+
+/// Parses and merges paginated Master Duel Meta card metadata JSON payloads
+/// (`fields=konamiID,name,rarity,banStatus,release`) into deterministic, slim projected
+/// `CachedMdmMetaEntry` rows.
+///
+/// Duplicate/stub rows sharing a `konamiID` (or normalized lowercase `name` when `konamiID` is
+/// absent) never overwrite populated fields: `md_available` is OR-merged (`release.is_some() ||
+/// rarity != None`), `md_rarity` keeps the highest tier (`UR > SR > R > N`), and `md_ban` keeps
+/// the most restrictive status (`Forbidden > Limited > SemiLimited > Unlimited`).
+pub fn parse_and_merge_mdm_meta_pages(pages: &[&[u8]]) -> Vec<CachedMdmMetaEntry> {
+    let mut by_id: BTreeMap<u32, CachedMdmMetaEntry> = BTreeMap::new();
+    let mut name_to_id: HashMap<String, u32> = HashMap::new();
+    let mut name_only_pending: Vec<(String, CachedMdmMetaEntry)> = Vec::new();
+
+    for page in pages {
+        let Ok(rows) = serde_json::from_slice::<Vec<MdmMetaRow>>(page) else {
+            continue;
+        };
+        for row in rows {
+            let Some(entry) = mdm_meta_row_to_cached_entry(row) else {
+                continue;
+            };
+            if entry.konami_id > 0 {
+                if let Some(ref n) = entry.name {
+                    name_to_id
+                        .entry(n.to_ascii_lowercase())
+                        .or_insert(entry.konami_id);
+                }
+                match by_id.entry(entry.konami_id) {
+                    BTreeEntry::Occupied(mut occ) => {
+                        merge_cached_mdm_meta_entry(occ.get_mut(), entry)
+                    }
+                    BTreeEntry::Vacant(vac) => {
+                        vac.insert(entry);
+                    }
+                }
+            } else if let Some(ref n) = entry.name {
+                name_only_pending.push((n.to_ascii_lowercase(), entry));
+            }
+        }
+    }
+
+    let mut by_lower_name: BTreeMap<String, CachedMdmMetaEntry> = BTreeMap::new();
+    for (lower, entry) in name_only_pending {
+        if let Some(&existing_id) = name_to_id.get(&lower) {
+            if let Some(cur) = by_id.get_mut(&existing_id) {
+                merge_cached_mdm_meta_entry(cur, entry);
+            }
+        } else {
+            match by_lower_name.entry(lower) {
+                BTreeEntry::Occupied(mut occ) => merge_cached_mdm_meta_entry(occ.get_mut(), entry),
+                BTreeEntry::Vacant(vac) => {
+                    vac.insert(entry);
+                }
+            }
+        }
+    }
+
+    let mut merged = Vec::with_capacity(by_id.len() + by_lower_name.len());
+    merged.extend(by_id.into_values());
+    merged.extend(by_lower_name.into_values());
+    merged
+}
+
+/// Parses a compact cached `data/mdm-meta-cache.json` payload into `CachedMdmMetaEntry` records.
+pub fn parse_mdm_meta_cache_json(
+    json_bytes: &[u8],
+) -> Result<Vec<CachedMdmMetaEntry>, serde_json::Error> {
+    let mut entries: Vec<CachedMdmMetaEntry> = serde_json::from_slice(json_bytes)?;
+    for entry in &mut entries {
+        if let Some(ref mut name) = entry.name {
+            let trimmed = name.trim();
+            if trimmed.is_empty() {
+                entry.name = None;
+            } else if trimmed.len() != name.len() {
+                *name = trimmed.to_string();
+            }
+        }
+        entry.md_ban = BanlistStatus::from_bits(entry.md_ban) as u8;
+        entry.md_rarity = MasterDuelRarity::from_bits(entry.md_rarity) as u8;
+    }
+    Ok(entries)
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+struct ResolvedMdmMeta {
+    md_available: bool,
+    md_ban: BanlistStatus,
+    md_rarity: MasterDuelRarity,
+}
+
+impl ResolvedMdmMeta {
+    #[inline]
+    fn from_cached(entry: &CachedMdmMetaEntry) -> Self {
+        Self {
+            md_available: entry.md_available,
+            md_ban: BanlistStatus::from_bits(entry.md_ban),
+            md_rarity: MasterDuelRarity::from_bits(entry.md_rarity),
+        }
+    }
+
+    #[inline]
+    fn merge(&mut self, other: Self) {
+        self.md_available |= other.md_available;
+        self.md_ban = self.md_ban.most_restrictive(other.md_ban);
+        self.md_rarity = self.md_rarity.max(other.md_rarity);
+    }
+}
+
 #[derive(Debug, Clone, Copy, Default)]
 struct ResolvedYmMetrics {
     tcg_pop_rank: u16,
@@ -973,6 +1179,7 @@ pub fn compute_synthetic_popularity_ranks(
     compute_synthetic_popularity_ranks_with_flags(
         cards,
         mdm_entries,
+        &[],
         ym_entries,
         cdb_aliases,
         ygo_rows,
@@ -982,22 +1189,24 @@ pub fn compute_synthetic_popularity_ranks(
     .collect()
 }
 
-/// Computes 100%-coverage dense synthetic popularity ranks (`1..=N`) plus bit-packed `CardMetaFlags` (`u8`)
-/// for all `cards` from YuGiOhMeta TCG/OCG popularity, MDM `popRank`, and YGOPRODeck `misc=yes`.
+/// Computes 100%-coverage dense synthetic popularity ranks (`1..=N`) plus bit-packed `CardMetaFlags` (`u16`, `M2-B`)
+/// for all `cards` from YuGiOhMeta TCG/OCG popularity, MDM `popRank`, MDM card metadata (`data/mdm-meta-cache.json`),
+/// and YGOPRODeck `misc=yes` (including fallback Master Duel availability & rarity).
 pub fn compute_synthetic_popularity_ranks_with_flags(
     cards: &[CardData],
     mdm_entries: &[(u32, u16)],
+    mdm_meta_entries: &[CachedMdmMetaEntry],
     ym_entries: &[CachedYmPopEntry],
     cdb_aliases: &HashMap<u32, u32>,
     ygo_rows: &[YgoCardMiscRow],
-) -> Vec<(u32, u16, u8)> {
+) -> Vec<(u32, u16, u16)> {
     if cards.is_empty() {
         if ym_entries.is_empty() {
             return mdm_entries
                 .iter()
                 .copied()
                 .filter(|&(id, rank)| id > 0 && rank > 0)
-                .map(|(id, rank)| (id, rank, 0u8))
+                .map(|(id, rank)| (id, rank, 0u16))
                 .collect();
         }
         let mut mdm_map: HashMap<u32, u16> = HashMap::with_capacity(mdm_entries.len());
@@ -1036,14 +1245,19 @@ pub fn compute_synthetic_popularity_ranks_with_flags(
         return scored
             .into_iter()
             .enumerate()
-            .map(|(idx, (id, _))| (id, (idx + 1).min(u16::MAX as usize) as u16, 0u8))
+            .map(|(idx, (id, _))| (id, (idx + 1).min(u16::MAX as usize) as u16, 0u16))
             .collect();
     }
 
     let mut card_ids: HashSet<u32> = HashSet::with_capacity(cards.len());
+    let mut card_canonical_by_id: HashMap<u32, u32> = HashMap::new();
     let mut max_release_date: u16 = 0;
     for c in cards {
         card_ids.insert(c.id);
+        let canon = c.canonical_id();
+        if canon != c.id {
+            card_canonical_by_id.insert(c.id, canon);
+        }
         if let Some(d) = c.effective_release_date() {
             if d < PRERELEASE_DATE_DAYS && d > max_release_date {
                 max_release_date = d;
@@ -1158,8 +1372,60 @@ pub fn compute_synthetic_popularity_ranks_with_flags(
         }
     }
 
+    let mut mdm_meta_by_id: HashMap<u32, ResolvedMdmMeta> =
+        HashMap::with_capacity(mdm_meta_entries.len());
+    for entry in mdm_meta_entries {
+        let raw_id = entry.konami_id;
+        let resolved_id = if raw_id > 0 && card_ids.contains(&raw_id) {
+            Some(raw_id)
+        } else if let Some(&canon) = (raw_id > 0)
+            .then(|| alt_to_canonical.get(&raw_id))
+            .flatten()
+            .filter(|&&c| card_ids.contains(&c))
+        {
+            Some(canon)
+        } else if raw_id > 1 && card_ids.contains(&(raw_id - 1)) {
+            Some(raw_id - 1)
+        } else {
+            entry
+                .name
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .and_then(|name| {
+                    let map = card_id_by_lower_name.get_or_insert_with(|| {
+                        let mut m = HashMap::with_capacity(cards.len());
+                        for c in cards {
+                            let trimmed = c.name.trim();
+                            if !trimmed.is_empty() {
+                                m.entry(trimmed.to_ascii_lowercase()).or_insert(c.id);
+                            }
+                        }
+                        m
+                    });
+                    map.get(&name.to_ascii_lowercase()).copied()
+                })
+        };
+
+        if let Some(target_id) = resolved_id {
+            let meta = ResolvedMdmMeta::from_cached(entry);
+            mdm_meta_by_id
+                .entry(target_id)
+                .and_modify(|cur| cur.merge(meta))
+                .or_insert(meta);
+            if let Some(&canon_id) = card_canonical_by_id.get(&target_id) {
+                if canon_id != target_id {
+                    mdm_meta_by_id
+                        .entry(canon_id)
+                        .and_modify(|cur| cur.merge(meta))
+                        .or_insert(meta);
+                }
+            }
+        }
+    }
+
     let mut scores: Vec<f64> = Vec::with_capacity(cards.len());
-    let mut flags_per_card: Vec<u8> = Vec::with_capacity(cards.len());
+    let mut flags_per_card: Vec<u16> = Vec::with_capacity(cards.len());
     for c in cards {
         let mdm_rank = mdm_ranks.get(&c.id).copied().unwrap_or(0);
         let ym = ym_by_id.get(&c.id).copied().unwrap_or_default();
@@ -1190,7 +1456,7 @@ pub fn compute_synthetic_popularity_ranks_with_flags(
             })
             .or_else(|| by_lower_name.get(&c.name.to_ascii_lowercase()).copied());
 
-        let (ygo_score, meta_flags) = if let Some(row_idx) = matched_row {
+        let (ygo_score, base_flags, ygo_md_fallback) = if let Some(row_idx) = matched_row {
             let row = &ygo_rows[row_idx];
             let tcg_ban = row
                 .banlist_info
@@ -1227,7 +1493,18 @@ pub fn compute_synthetic_popularity_ranks_with_flags(
                     + (misc.upvotes as f64) * 200.0
                     + banlist_bonus
                     + price_bonus;
-                (score, CardMetaFlags::new(tcg_ban, ocg_ban, is_staple).0)
+                let ygo_md_rarity = misc
+                    .md_rarity
+                    .as_deref()
+                    .map(MasterDuelRarity::from_ygoprodeck_str)
+                    .unwrap_or(MasterDuelRarity::None);
+                let ygo_md_available =
+                    misc.is_master_duel_format() || ygo_md_rarity != MasterDuelRarity::None;
+                (
+                    score,
+                    CardMetaFlags::new(tcg_ban, ocg_ban, is_staple),
+                    (ygo_md_available, ygo_md_rarity),
+                )
             } else {
                 let price_bonus = if is_recent {
                     row.effective_market_price()
@@ -1237,17 +1514,44 @@ pub fn compute_synthetic_popularity_ranks_with_flags(
                 };
                 (
                     banlist_bonus + price_bonus,
-                    CardMetaFlags::new(tcg_ban, ocg_ban, false).0,
+                    CardMetaFlags::new(tcg_ban, ocg_ban, false),
+                    (false, MasterDuelRarity::None),
                 )
             }
         } else {
-            (0.0, 0u8)
+            (
+                0.0,
+                CardMetaFlags::default(),
+                (false, MasterDuelRarity::None),
+            )
+        };
+
+        let mut resolved_mdm: Option<ResolvedMdmMeta> = mdm_meta_by_id.get(&c.id).copied();
+        let canon = c.canonical_id();
+        if canon != c.id {
+            if let Some(&canon_mdm) = mdm_meta_by_id.get(&canon) {
+                match &mut resolved_mdm {
+                    Some(cur) => cur.merge(canon_mdm),
+                    None => resolved_mdm = Some(canon_mdm),
+                }
+            }
+        }
+
+        let (md_available, md_ban, md_rarity) = if let Some(mdm) = resolved_mdm {
+            (mdm.md_available, mdm.md_ban, mdm.md_rarity)
+        } else {
+            (
+                ygo_md_fallback.0,
+                BanlistStatus::Unlimited,
+                ygo_md_fallback.1,
+            )
         };
 
         scores.push(meta_score + genesys_bonus + ygo_score);
         flags_per_card.push(
-            CardMetaFlags(meta_flags)
+            base_flags
                 .with_psct_cohort(c.psct_cohort())
+                .with_master_duel(md_available, md_ban, md_rarity)
                 .0,
         );
     }
@@ -1578,15 +1882,29 @@ fn resolve_ym_pop_entries(
     }
 }
 
-/// Fetches or reads cached MDM `popRank` (`data/mdm-pop-cache.json`), YuGiOhMeta TCG/OCG
+fn read_mdm_meta_cache_file(
+    mdm_meta_cache_path: &Path,
+) -> std::io::Result<Vec<CachedMdmMetaEntry>> {
+    if mdm_meta_cache_path.exists() {
+        let raw = fs::read(mdm_meta_cache_path)?;
+        Ok(parse_mdm_meta_cache_json(&raw).unwrap_or_default())
+    } else {
+        Ok(Vec::new())
+    }
+}
+
+/// Fetches or reads cached MDM `popRank` (`data/mdm-pop-cache.json`), Master Duel Meta
+/// banlist/availability/rarity (`data/mdm-meta-cache.json`), YuGiOhMeta TCG/OCG
 /// popularity (`data/ym-pop-cache.json`), and full-corpus YGOPRODeck `misc=yes` metadata
 /// (`data/ygo-misc-cache.json`, 24h TTL) and writes the 100%-coverage compact binary sidecar
-/// `web/public/data/popularity.bin` in `YPOP` v1 + `M2-A` format (7 bytes/card).
+/// `web/public/data/popularity.bin` in `YPOP` v1 + `M2-B` format (8 bytes/card).
+#[allow(clippy::too_many_arguments)]
 pub fn sync_popularity_sidecar_with_corpus(
     cards: &[CardData],
     cdb_aliases: &HashMap<u32, u32>,
     output_dir: &Path,
     mdm_cache_path: &Path,
+    mdm_meta_cache_path: &Path,
     ym_cache_path: &Path,
     ygo_misc_cache_path: &Path,
     allow_network: bool,
@@ -1604,6 +1922,53 @@ pub fn sync_popularity_sidecar_with_corpus(
             }
         }
     }
+
+    let mdm_meta_entries = if allow_network
+        && !is_cache_file_fresh(mdm_meta_cache_path, MDM_CACHE_TTL_SECS)
+    {
+        let mut raw_pages: Vec<Vec<u8>> = Vec::new();
+        let mut completed_cleanly = true;
+        for page in 1..=6 {
+            let url = format!(
+                    "https://www.masterduelmeta.com/api/v1/cards?limit=3000&page={page}&fields=konamiID,name,rarity,banStatus,release"
+                );
+            let Some(bytes) = fetch_url_bytes(&url) else {
+                completed_cleanly = false;
+                break;
+            };
+            let Ok(rows) = serde_json::from_slice::<Vec<serde_json::Value>>(&bytes) else {
+                completed_cleanly = false;
+                break;
+            };
+            let row_count = rows.len();
+            if row_count == 0 {
+                break;
+            }
+            raw_pages.push(bytes);
+            if row_count < 3000 {
+                break;
+            }
+        }
+        if completed_cleanly && !raw_pages.is_empty() {
+            let page_slices: Vec<&[u8]> = raw_pages.iter().map(Vec::as_slice).collect();
+            let merged = parse_and_merge_mdm_meta_pages(&page_slices);
+            if !merged.is_empty() {
+                if let Some(parent) = mdm_meta_cache_path.parent() {
+                    let _ = fs::create_dir_all(parent);
+                }
+                if let Ok(serialized) = serde_json::to_string(&merged) {
+                    let _ = fs::write(mdm_meta_cache_path, serialized);
+                }
+                merged
+            } else {
+                read_mdm_meta_cache_file(mdm_meta_cache_path)?
+            }
+        } else {
+            read_mdm_meta_cache_file(mdm_meta_cache_path)?
+        }
+    } else {
+        read_mdm_meta_cache_file(mdm_meta_cache_path)?
+    };
 
     let ym_entries = if allow_network && !is_cache_file_fresh(ym_cache_path, MDM_CACHE_TTL_SECS) {
         let tcg_url =
@@ -1647,6 +2012,7 @@ pub fn sync_popularity_sidecar_with_corpus(
 
     let sidecar_path = output_dir.join("popularity.bin");
     if mdm_entries.is_empty()
+        && mdm_meta_entries.is_empty()
         && ym_entries.is_empty()
         && ygo_rows.is_empty()
         && sidecar_path.exists()
@@ -1661,6 +2027,7 @@ pub fn sync_popularity_sidecar_with_corpus(
     let entries = compute_synthetic_popularity_ranks_with_flags(
         cards,
         &mdm_entries,
+        &mdm_meta_entries,
         &ym_entries,
         cdb_aliases,
         &ygo_rows,
@@ -1671,9 +2038,10 @@ pub fn sync_popularity_sidecar_with_corpus(
     Ok(entries.len())
 }
 
-/// Fetches or reads cached MDM `popRank` (`data/mdm-pop-cache.json`), sibling YuGiOhMeta
-/// (`data/ym-pop-cache.json`), and sibling YGOPRODeck (`data/ygo-misc-cache.json`) caches
-/// (24h TTL) and writes the compact binary sidecar `web/public/data/popularity.bin`.
+/// Fetches or reads cached MDM `popRank` (`data/mdm-pop-cache.json`), sibling MDM card metadata
+/// (`data/mdm-meta-cache.json`), sibling YuGiOhMeta (`data/ym-pop-cache.json`), and sibling
+/// YGOPRODeck (`data/ygo-misc-cache.json`) caches (24h TTL) and writes the compact binary sidecar
+/// `web/public/data/popularity.bin`.
 pub fn sync_popularity_sidecar(
     output_dir: &Path,
     cache_path: &Path,
@@ -1681,6 +2049,7 @@ pub fn sync_popularity_sidecar(
 ) -> std::io::Result<usize> {
     let empty_aliases = HashMap::new();
     let parent = cache_path.parent().unwrap_or_else(|| Path::new("data"));
+    let default_mdm_meta_cache = parent.join("mdm-meta-cache.json");
     let default_ym_cache = parent.join("ym-pop-cache.json");
     let default_ygo_cache = parent.join("ygo-misc-cache.json");
     sync_popularity_sidecar_with_corpus(
@@ -1688,6 +2057,7 @@ pub fn sync_popularity_sidecar(
         &empty_aliases,
         output_dir,
         cache_path,
+        &default_mdm_meta_cache,
         &default_ym_cache,
         &default_ygo_cache,
         allow_network,
@@ -2335,6 +2705,7 @@ mod tests {
             &cards,
             &[],
             &[],
+            &[],
             &HashMap::new(),
             &ygo_rows,
         );
@@ -2346,12 +2717,12 @@ mod tests {
         let bytes = encode_popularity_sidecar_with_flags(&ranked);
         assert_eq!(
             bytes.len(),
-            8 + 3 * 7,
-            "YPOP v1 + M2-A must be 8 + 7*N bytes"
+            8 + 3 * 8,
+            "YPOP v1 + M2-B must be 8 + 8*N bytes"
         );
 
         let decoded =
-            decode_popularity_sidecar_with_flags(&bytes).expect("decode YPOP v1 + M2-A sidecar");
+            decode_popularity_sidecar_with_flags(&bytes).expect("decode YPOP v1 + M2-B sidecar");
         let by_id: HashMap<u32, (u16, CardMetaFlags)> = decoded
             .into_iter()
             .map(|(id, rank, f)| (id, (rank, CardMetaFlags(f))))
@@ -2386,7 +2757,7 @@ mod tests {
         fs::create_dir_all(&tmp_dir).expect("create temp dir");
 
         let sidecar_path = tmp_dir.join("popularity.bin");
-        let seeded = vec![(14558127u32, 1u16, 0x15u8), (23434538u32, 2u16, 0x03u8)];
+        let seeded = vec![(14558127u32, 1u16, 0x15u16), (23434538u32, 2u16, 0x03u16)];
         let seeded_bytes = encode_popularity_sidecar_with_flags(&seeded);
         fs::write(&sidecar_path, &seeded_bytes).expect("seed popularity.bin");
 
@@ -2396,6 +2767,7 @@ mod tests {
             &HashMap::new(),
             &tmp_dir,
             &tmp_dir.join("missing-mdm.json"),
+            &tmp_dir.join("missing-mdm-meta.json"),
             &tmp_dir.join("missing-ym.json"),
             &tmp_dir.join("missing-ygo.json"),
             false,
@@ -2414,6 +2786,7 @@ mod tests {
             &[],
             &[(200, 2), (100, 1)],
             &[],
+            &[],
             &HashMap::new(),
             &[],
         );
@@ -2422,6 +2795,7 @@ mod tests {
         let combined = compute_synthetic_popularity_ranks_with_flags(
             &[],
             &[(100, 10)],
+            &[],
             &[
                 CachedYmPopEntry {
                     konami_id: 100,
@@ -2478,6 +2852,7 @@ mod tests {
         let ranked = compute_synthetic_popularity_ranks_with_flags(
             &[],
             &[(905, 1), (906, 0)], // 906 has zero MDM rank -> excluded
+            &[],
             &ym_entries,
             &HashMap::new(),
             &[],
@@ -2935,5 +3310,237 @@ mod tests {
         assert_eq!(merged_unlinked_ocg[0].tcg_deck_count, 8);
         assert_eq!(merged_unlinked_ocg[0].ocg_pop_rank, Some(4));
         assert_eq!(merged_unlinked_ocg[0].genesys_points, 0);
+    }
+
+    #[test]
+    fn mdm_meta_pages_merge_stub_rows_prebanned_unobtainable_and_alt_art_cleanly() {
+        // Page 1: real rows + stub rows in both orders (stub before real AND stub after real)
+        let page1 = br#"[
+            {
+                "konamiID": "23434538",
+                "name": "Maxx \"C\"",
+                "rarity": "UR",
+                "banStatus": "Limited 1",
+                "release": "2022-01-19T06:00:00.000Z"
+            },
+            {
+                "konamiID": "23434538",
+                "name": "Maxx \"C\"",
+                "banStatus": null
+            },
+            {
+                "konamiID": "14558127",
+                "name": "Ash Blossom & Joyous Spring",
+                "banStatus": null
+            },
+            {
+                "konamiID": "14558127",
+                "name": "Ash Blossom & Joyous Spring",
+                "rarity": "UR",
+                "release": "2022-01-19T06:00:00.000Z"
+            },
+            {
+                "konamiID": "91869203",
+                "name": "Amazoness Archer",
+                "banStatus": "Forbidden"
+            },
+            {
+                "konamiID": "55144522",
+                "name": "Pot of Greed",
+                "rarity": "UR",
+                "banStatus": "Forbidden",
+                "release": "2022-01-19T06:01:00.000Z"
+            }
+        ]"#;
+
+        // Page 2: alt-art partial row + lower-tier duplicate that must not downgrade UR + unreleased stub
+        let page2 = br#"[
+            {
+                "konamiID": "23434538",
+                "name": "Maxx \"C\"",
+                "rarity": "R",
+                "banStatus": "Limited 2"
+            },
+            {
+                "konamiID": "94145021",
+                "name": "Droll & Lock Bird",
+                "rarity": "SR",
+                "banStatus": "Limited 2",
+                "release": "2022-01-19T06:00:00.000Z"
+            },
+            {
+                "konamiID": "94145022",
+                "name": "Droll & Lock Bird",
+                "banStatus": "Limited 2"
+            },
+            {
+                "konamiID": "18144506",
+                "name": "Harpie's Feather Duster",
+                "banStatus": "Limited 1"
+            },
+            {
+                "konamiID": "18144507",
+                "name": "Harpie's Feather Duster",
+                "rarity": "UR",
+                "banStatus": "Limited 1",
+                "release": "2022-01-19T06:00:00.000Z"
+            },
+            {
+                "konamiID": "77777777",
+                "name": "Unreleased OCG Only Card",
+                "banStatus": null
+            }
+        ]"#;
+
+        let merged = parse_and_merge_mdm_meta_pages(&[page1.as_slice(), page2.as_slice()]);
+        let serialized = serde_json::to_vec(&merged).expect("serialize mdm meta cache");
+        let roundtripped = parse_mdm_meta_cache_json(&serialized).expect("parse mdm meta cache");
+        assert_eq!(roundtripped, merged);
+
+        let by_id: HashMap<u32, CachedMdmMetaEntry> =
+            merged.iter().map(|e| (e.konami_id, e.clone())).collect();
+        assert!(
+            !by_id.contains_key(&77777777),
+            "unreleased empty stub rows must be omitted from slim cache"
+        );
+
+        let maxx = &by_id[&23434538];
+        assert!(maxx.md_available);
+        assert_eq!(
+            BanlistStatus::from_bits(maxx.md_ban),
+            BanlistStatus::Limited
+        );
+        assert_eq!(
+            MasterDuelRarity::from_bits(maxx.md_rarity),
+            MasterDuelRarity::UltraRare
+        );
+
+        let ash = &by_id[&14558127];
+        assert!(ash.md_available);
+        assert_eq!(
+            BanlistStatus::from_bits(ash.md_ban),
+            BanlistStatus::Unlimited
+        );
+        assert_eq!(
+            MasterDuelRarity::from_bits(ash.md_rarity),
+            MasterDuelRarity::UltraRare
+        );
+
+        // Pre-banned unobtainable (Amazoness Archer) vs craftable forbidden (Pot of Greed)
+        let archer = &by_id[&91869203];
+        assert!(!archer.md_available);
+        assert_eq!(
+            BanlistStatus::from_bits(archer.md_ban),
+            BanlistStatus::Forbidden
+        );
+        assert_eq!(
+            MasterDuelRarity::from_bits(archer.md_rarity),
+            MasterDuelRarity::None
+        );
+
+        let pot = &by_id[&55144522];
+        assert!(pot.md_available);
+        assert_eq!(
+            BanlistStatus::from_bits(pot.md_ban),
+            BanlistStatus::Forbidden
+        );
+        assert_eq!(
+            MasterDuelRarity::from_bits(pot.md_rarity),
+            MasterDuelRarity::UltraRare
+        );
+
+        // Now verify full corpus resolution including alt-art propagation & YGOPRODeck fallback
+        let mut droll_alt = make_card(94145022, "Droll & Lock Bird", 8500);
+        droll_alt.alias = 94145021;
+        let cards = vec![
+            make_card(91869203, "Amazoness Archer", 1000),
+            make_card(55144522, "Pot of Greed", 1000),
+            make_card(94145021, "Droll & Lock Bird", 5000),
+            droll_alt,
+            make_card(18144506, "Harpie's Feather Duster", 1000),
+            make_card(88888888, "YGOPRODeck Fallback Only Card", 9000),
+            make_card(77777777, "Unreleased OCG Only Card", 9500),
+        ];
+
+        // YGOPRODeck has stale SR for Amazoness Archer (must NOT override MDM's md_available=false)
+        // and fallback Rare + "Master Duel" format for 88888888 (missed by MDM).
+        let ygo_rows = vec![
+            YgoCardMiscRow {
+                id: Some(91869203),
+                misc_info: vec![YgoMiscEntry {
+                    formats: vec!["TCG".to_string(), "Master Duel".to_string()],
+                    md_rarity: Some("Super Rare".to_string()),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            },
+            YgoCardMiscRow {
+                id: Some(88888888),
+                misc_info: vec![YgoMiscEntry {
+                    formats: vec!["TCG".to_string(), "Master Duel".to_string()],
+                    md_rarity: Some("Rare".to_string()),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            },
+            YgoCardMiscRow {
+                id: Some(77777777),
+                misc_info: vec![YgoMiscEntry {
+                    formats: vec!["OCG".to_string()],
+                    md_rarity: None,
+                    ..Default::default()
+                }],
+                ..Default::default()
+            },
+        ];
+
+        let ranked = compute_synthetic_popularity_ranks_with_flags(
+            &cards,
+            &[],
+            &merged,
+            &[],
+            &HashMap::new(),
+            &ygo_rows,
+        );
+        let flags_by_id: HashMap<u32, CardMetaFlags> = ranked
+            .into_iter()
+            .map(|(id, _, f)| (id, CardMetaFlags(f)))
+            .collect();
+
+        // Amazoness Archer stays pre-banned unavailable (MDM authoritative over YGOPRODeck)
+        let f_archer = flags_by_id[&91869203];
+        assert!(!f_archer.is_md_available());
+        assert_eq!(f_archer.md_ban(), BanlistStatus::Forbidden);
+        assert_eq!(f_archer.md_rarity(), MasterDuelRarity::None);
+
+        // Pot of Greed is craftable Forbidden UR
+        let f_pot = flags_by_id[&55144522];
+        assert!(f_pot.is_md_available());
+        assert_eq!(f_pot.md_ban(), BanlistStatus::Forbidden);
+        assert_eq!(f_pot.md_rarity(), MasterDuelRarity::UltraRare);
+
+        // Droll alt-art 94145022 inherits availability & SR from canonical 94145021
+        let f_droll_alt = flags_by_id[&94145022];
+        assert!(f_droll_alt.is_md_available());
+        assert_eq!(f_droll_alt.md_ban(), BanlistStatus::SemiLimited);
+        assert_eq!(f_droll_alt.md_rarity(), MasterDuelRarity::SuperRare);
+
+        // Harpie's Feather Duster 18144506 inherits UR & availability from MDM alt-art 18144507 (raw_id - 1)
+        let f_hfd = flags_by_id[&18144506];
+        assert!(f_hfd.is_md_available());
+        assert_eq!(f_hfd.md_ban(), BanlistStatus::Limited);
+        assert_eq!(f_hfd.md_rarity(), MasterDuelRarity::UltraRare);
+
+        // YGOPRODeck fallback populates cards missed by MDM
+        let f_fallback = flags_by_id[&88888888];
+        assert!(f_fallback.is_md_available());
+        assert_eq!(f_fallback.md_ban(), BanlistStatus::Unlimited);
+        assert_eq!(f_fallback.md_rarity(), MasterDuelRarity::Rare);
+
+        // OCG-only unreleased card stays Not in MD
+        let f_unreleased = flags_by_id[&77777777];
+        assert!(!f_unreleased.is_md_available());
+        assert_eq!(f_unreleased.md_ban(), BanlistStatus::Unlimited);
+        assert_eq!(f_unreleased.md_rarity(), MasterDuelRarity::None);
     }
 }

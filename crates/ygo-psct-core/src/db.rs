@@ -36,7 +36,108 @@ pub const POPULARITY_SIDECAR_VERSION: u16 = 1;
 /// Bump whenever `CardIndexSnapshot`, `CardData`, `ArchetypeEntry`, or `ResolvedArchetype` fields change.
 pub const CARD_INDEX_SNAPSHOT_VERSION: u32 = 3;
 
-/// Official TCG/OCG Forbidden & Limited List status for a card.
+/// Official Yu-Gi-Oh! Master Duel card crafting rarity tier.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Default)]
+#[repr(u8)]
+pub enum MasterDuelRarity {
+    #[default]
+    None = 0,
+    Normal = 1,
+    Rare = 2,
+    SuperRare = 3,
+    UltraRare = 4,
+}
+
+impl MasterDuelRarity {
+    #[inline]
+    pub const fn from_bits(bits: u8) -> Self {
+        match bits & 0b111 {
+            1 => Self::Normal,
+            2 => Self::Rare,
+            3 => Self::SuperRare,
+            4 => Self::UltraRare,
+            _ => Self::None,
+        }
+    }
+
+    #[inline]
+    pub fn from_mdm_str(s: &str) -> Self {
+        let trimmed = s.trim();
+        if trimmed.eq_ignore_ascii_case("UR") {
+            Self::UltraRare
+        } else if trimmed.eq_ignore_ascii_case("SR") {
+            Self::SuperRare
+        } else if trimmed.eq_ignore_ascii_case("R") {
+            Self::Rare
+        } else if trimmed.eq_ignore_ascii_case("N") {
+            Self::Normal
+        } else {
+            Self::None
+        }
+    }
+
+    #[inline]
+    pub fn from_ygoprodeck_str(s: &str) -> Self {
+        let trimmed = s.trim();
+        if trimmed.eq_ignore_ascii_case("Ultra Rare") {
+            Self::UltraRare
+        } else if trimmed.eq_ignore_ascii_case("Super Rare") {
+            Self::SuperRare
+        } else if trimmed.eq_ignore_ascii_case("Rare") {
+            Self::Rare
+        } else if trimmed.eq_ignore_ascii_case("Common") {
+            Self::Normal
+        } else {
+            Self::None
+        }
+    }
+
+    #[inline]
+    pub const fn short_label(self) -> Option<&'static str> {
+        match self {
+            Self::None => None,
+            Self::Normal => Some("N"),
+            Self::Rare => Some("R"),
+            Self::SuperRare => Some("SR"),
+            Self::UltraRare => Some("UR"),
+        }
+    }
+
+    #[inline]
+    pub const fn full_label(self) -> Option<&'static str> {
+        match self {
+            Self::None => None,
+            Self::Normal => Some("Normal"),
+            Self::Rare => Some("Rare"),
+            Self::SuperRare => Some("Super Rare"),
+            Self::UltraRare => Some("Ultra Rare"),
+        }
+    }
+
+    #[inline]
+    pub const fn css_slug(self) -> Option<&'static str> {
+        match self {
+            Self::None => None,
+            Self::Normal => Some("n"),
+            Self::Rare => Some("r"),
+            Self::SuperRare => Some("sr"),
+            Self::UltraRare => Some("ur"),
+        }
+    }
+
+    #[inline]
+    pub const fn tooltip_label(self) -> Option<&'static str> {
+        match self {
+            Self::None => None,
+            Self::Normal => Some("Master Duel Rarity: Normal (N)"),
+            Self::Rare => Some("Master Duel Rarity: Rare (R)"),
+            Self::SuperRare => Some("Master Duel Rarity: Super Rare (SR)"),
+            Self::UltraRare => Some("Master Duel Rarity: Ultra Rare (UR)"),
+        }
+    }
+}
+
+/// Official TCG/OCG/Master Duel Forbidden & Limited List status for a card.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 #[repr(u8)]
 pub enum BanlistStatus {
@@ -59,6 +160,25 @@ impl BanlistStatus {
     }
 
     #[inline]
+    pub const fn restriction_rank(self) -> u8 {
+        match self {
+            Self::Unlimited => 0,
+            Self::SemiLimited => 1,
+            Self::Limited => 2,
+            Self::Forbidden => 3,
+        }
+    }
+
+    #[inline]
+    pub const fn most_restrictive(self, other: Self) -> Self {
+        if self.restriction_rank() >= other.restriction_rank() {
+            self
+        } else {
+            other
+        }
+    }
+
+    #[inline]
     pub fn from_ygoprodeck_str(s: &str) -> Self {
         let trimmed = s.trim();
         if trimmed.eq_ignore_ascii_case("forbidden") {
@@ -66,6 +186,24 @@ impl BanlistStatus {
         } else if trimmed.eq_ignore_ascii_case("limited") {
             Self::Limited
         } else if trimmed.eq_ignore_ascii_case("semi-limited") {
+            Self::SemiLimited
+        } else {
+            Self::Unlimited
+        }
+    }
+
+    #[inline]
+    pub fn from_mdm_str(s: &str) -> Self {
+        let trimmed = s.trim();
+        if trimmed.eq_ignore_ascii_case("forbidden") {
+            Self::Forbidden
+        } else if trimmed.eq_ignore_ascii_case("limited 1")
+            || trimmed.eq_ignore_ascii_case("limited")
+        {
+            Self::Limited
+        } else if trimmed.eq_ignore_ascii_case("limited 2")
+            || trimmed.eq_ignore_ascii_case("semi-limited")
+        {
             Self::SemiLimited
         } else {
             Self::Unlimited
@@ -103,6 +241,16 @@ impl BanlistStatus {
     }
 
     #[inline]
+    pub const fn md_badge_label(self) -> &'static str {
+        match self {
+            Self::Unlimited => "MD Unlimited",
+            Self::Forbidden => "MD Forbidden",
+            Self::Limited => "MD Limited 1",
+            Self::SemiLimited => "MD Semi-Limited 2",
+        }
+    }
+
+    #[inline]
     pub const fn css_slug(self) -> &'static str {
         match self {
             Self::Unlimited => "unlimited",
@@ -113,18 +261,22 @@ impl BanlistStatus {
     }
 }
 
-/// Bit-packed 1-byte card metadata trailer in `popularity.bin` (`M2-A`):
+/// Bit-packed 2-byte card metadata trailer in `popularity.bin` (`M2-B`, backward-compatible low byte):
 /// - bits `0..2`: `tcg_ban` (`BanlistStatus`)
 /// - bits `2..4`: `ocg_ban` (`BanlistStatus`)
-/// - bit `4`: `is_staple`
+/// - bit `4`: `is_staple` (`bool`)
 /// - bits `5..7`: `psct_cohort` (`PsctCohort`)
+/// - bit `7`: `md_available` (`bool`)
+/// - bits `8..10`: `md_ban` (`BanlistStatus`)
+/// - bits `10..13`: `md_rarity` (`MasterDuelRarity`)
+/// - bits `13..16`: reserved (`0`)
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub struct CardMetaFlags(pub u8);
+pub struct CardMetaFlags(pub u16);
 
 impl CardMetaFlags {
     #[inline]
     pub const fn new(tcg_ban: BanlistStatus, ocg_ban: BanlistStatus, is_staple: bool) -> Self {
-        let mut bits = (tcg_ban as u8 & 0b11) | ((ocg_ban as u8 & 0b11) << 2);
+        let mut bits = ((tcg_ban as u16) & 0b11) | (((ocg_ban as u16) & 0b11) << 2);
         if is_staple {
             bits |= 1 << 4;
         }
@@ -133,17 +285,31 @@ impl CardMetaFlags {
 
     #[inline]
     pub const fn with_psct_cohort(self, cohort: PsctCohort) -> Self {
-        Self((self.0 & !(0b11 << 5)) | (((cohort as u8) & 0b11) << 5))
+        Self((self.0 & !(0b11u16 << 5)) | (((cohort as u16) & 0b11) << 5))
+    }
+
+    #[inline]
+    pub const fn with_master_duel(
+        self,
+        available: bool,
+        md_ban: BanlistStatus,
+        md_rarity: MasterDuelRarity,
+    ) -> Self {
+        let cleared = self.0 & !(0b11_1111_u16 << 7);
+        let avail_bit = if available { 1u16 << 7 } else { 0 };
+        let ban_bits = ((md_ban as u16) & 0b11) << 8;
+        let rarity_bits = ((md_rarity as u16) & 0b111) << 10;
+        Self(cleared | avail_bit | ban_bits | rarity_bits)
     }
 
     #[inline]
     pub const fn tcg_ban(self) -> BanlistStatus {
-        BanlistStatus::from_bits(self.0 & 0b11)
+        BanlistStatus::from_bits((self.0 & 0b11) as u8)
     }
 
     #[inline]
     pub const fn ocg_ban(self) -> BanlistStatus {
-        BanlistStatus::from_bits((self.0 >> 2) & 0b11)
+        BanlistStatus::from_bits(((self.0 >> 2) & 0b11) as u8)
     }
 
     #[inline]
@@ -153,7 +319,54 @@ impl CardMetaFlags {
 
     #[inline]
     pub const fn psct_cohort(self) -> PsctCohort {
-        PsctCohort::from_bits((self.0 >> 5) & 0b11)
+        PsctCohort::from_bits(((self.0 >> 5) & 0b11) as u8)
+    }
+
+    #[inline]
+    pub const fn is_md_available(self) -> bool {
+        (self.0 & (1 << 7)) != 0
+    }
+
+    #[inline]
+    pub const fn md_ban(self) -> BanlistStatus {
+        BanlistStatus::from_bits(((self.0 >> 8) & 0b11) as u8)
+    }
+
+    #[inline]
+    pub const fn md_rarity(self) -> MasterDuelRarity {
+        MasterDuelRarity::from_bits(((self.0 >> 10) & 0b111) as u8)
+    }
+
+    /// Fills any unset fields on `self` from `fallback` using structured per-field semantics
+    /// (never raw bitwise OR across multi-bit enums).
+    #[inline]
+    pub const fn fill_missing_from(self, fallback: Self) -> Self {
+        let tcg_ban = match self.tcg_ban() {
+            BanlistStatus::Unlimited => fallback.tcg_ban(),
+            other => other,
+        };
+        let ocg_ban = match self.ocg_ban() {
+            BanlistStatus::Unlimited => fallback.ocg_ban(),
+            other => other,
+        };
+        let is_staple = self.is_staple() || fallback.is_staple();
+        let cohort = if ((self.0 >> 5) & 0b11) != 0 {
+            self.psct_cohort()
+        } else {
+            fallback.psct_cohort()
+        };
+        let md_available = self.is_md_available() || fallback.is_md_available();
+        let md_ban = match self.md_ban() {
+            BanlistStatus::Unlimited => fallback.md_ban(),
+            other => other,
+        };
+        let md_rarity = match self.md_rarity() {
+            MasterDuelRarity::None => fallback.md_rarity(),
+            other => other,
+        };
+        Self::new(tcg_ban, ocg_ban, is_staple)
+            .with_psct_cohort(cohort)
+            .with_master_duel(md_available, md_ban, md_rarity)
     }
 }
 
@@ -180,9 +393,9 @@ pub fn encode_popularity_sidecar(entries: &[(u32, u16)]) -> Vec<u8> {
 }
 
 /// Encodes `(card_id, pop_rank, meta_flags)` tuples into `popularity.bin` (`YPOP` v1 header +
-/// `count * 6` rank bytes + `count` dense 1-byte `CardMetaFlags` trailer `M2-A`).
-pub fn encode_popularity_sidecar_with_flags(entries: &[(u32, u16, u8)]) -> Vec<u8> {
-    let mut sorted: Vec<(u32, u16, u8)> = entries
+/// `count * 6` rank bytes + `count * 2` little-endian `u16` `CardMetaFlags` trailer `M2-B`).
+pub fn encode_popularity_sidecar_with_flags(entries: &[(u32, u16, u16)]) -> Vec<u8> {
+    let mut sorted: Vec<(u32, u16, u16)> = entries
         .iter()
         .copied()
         .filter(|&(id, rank, _)| id > 0 && rank > 0)
@@ -191,7 +404,7 @@ pub fn encode_popularity_sidecar_with_flags(entries: &[(u32, u16, u8)]) -> Vec<u
     sorted.dedup_by_key(|&mut (id, _, _)| id);
 
     let count = sorted.len().min(u16::MAX as usize);
-    let mut buf = Vec::with_capacity(8 + count * 7);
+    let mut buf = Vec::with_capacity(8 + count * 8);
     buf.extend_from_slice(POPULARITY_SIDECAR_MAGIC);
     buf.extend_from_slice(&POPULARITY_SIDECAR_VERSION.to_le_bytes());
     buf.extend_from_slice(&(count as u16).to_le_bytes());
@@ -200,7 +413,7 @@ pub fn encode_popularity_sidecar_with_flags(entries: &[(u32, u16, u8)]) -> Vec<u
         buf.extend_from_slice(&pop_rank.to_le_bytes());
     }
     for &(_, _, flags) in &sorted[..count] {
-        buf.push(flags);
+        buf.extend_from_slice(&flags.to_le_bytes());
     }
     buf
 }
@@ -234,9 +447,11 @@ pub fn decode_popularity_sidecar(bytes: &[u8]) -> Result<Vec<(u32, u16)>, String
         .map_err(|e| format!("Invalid popularity sidecar bytes: {e}"))
 }
 
-/// Decodes `/data/popularity.bin` bytes into `(card_id, pop_rank, meta_flags)` tuples,
-/// reading the optional `count`-byte `M2-A` trailer when `bytes.len() >= 8 + count * 7`.
-pub fn decode_popularity_sidecar_with_flags(bytes: &[u8]) -> Result<Vec<(u32, u16, u8)>, String> {
+/// Decodes `/data/popularity.bin` bytes into `(card_id, pop_rank, meta_flags)` tuples:
+/// - `bytes.len() >= 8 + count * 8`: reads 2-byte LE `u16` `M2-B` trailer.
+/// - `bytes.len() >= 8 + count * 7`: reads legacy 1-byte `u8` `M2-A` trailer (zero-extended to `u16`).
+/// - `bytes.len() >= 8 + count * 6`: defaults flags to `0u16`.
+pub fn decode_popularity_sidecar_with_flags(bytes: &[u8]) -> Result<Vec<(u32, u16, u16)>, String> {
     if bytes.len() >= 8 && &bytes[0..4] == POPULARITY_SIDECAR_MAGIC {
         let version = u16::from_le_bytes([bytes[4], bytes[5]]);
         if version != POPULARITY_SIDECAR_VERSION {
@@ -250,7 +465,12 @@ pub fn decode_popularity_sidecar_with_flags(bytes: &[u8]) -> Result<Vec<(u32, u1
                 bytes.len()
             ));
         }
-        let trailer = if bytes.len() >= expected_len + count {
+        let trailer_u16 = if bytes.len() >= expected_len + count * 2 {
+            Some(&bytes[expected_len..expected_len + count * 2])
+        } else {
+            None
+        };
+        let trailer_u8 = if trailer_u16.is_none() && bytes.len() >= expected_len + count {
             Some(&bytes[expected_len..expected_len + count])
         } else {
             None
@@ -259,7 +479,13 @@ pub fn decode_popularity_sidecar_with_flags(bytes: &[u8]) -> Result<Vec<(u32, u1
         for (i, chunk) in bytes[8..expected_len].as_chunks::<6>().0.iter().enumerate() {
             let id = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
             let rank = u16::from_le_bytes([chunk[4], chunk[5]]);
-            let flags = trailer.map(|t| t[i]).unwrap_or(0);
+            let flags = if let Some(t) = trailer_u16 {
+                u16::from_le_bytes([t[i * 2], t[i * 2 + 1]])
+            } else if let Some(t) = trailer_u8 {
+                t[i] as u16
+            } else {
+                0u16
+            };
             if id > 0 && rank > 0 {
                 out.push((id, rank, flags));
             }
@@ -270,7 +496,7 @@ pub fn decode_popularity_sidecar_with_flags(bytes: &[u8]) -> Result<Vec<(u32, u1
         .map_err(|e| format!("Invalid popularity sidecar bytes: {e}"))?;
     Ok(pairs
         .into_iter()
-        .map(|(id, rank)| (id, rank, 0u8))
+        .map(|(id, rank)| (id, rank, 0u16))
         .collect())
 }
 
@@ -433,8 +659,8 @@ pub struct CardIndex {
     centrality_scores: Vec<u32>,
     /// External `popRank` per card index (`0` = unranked, `1..=65535` = rank where 1 is most popular).
     pop_ranks: Vec<u16>,
-    /// Bit-packed `CardMetaFlags` (TCG/OCG banlist status + staple flag) per card index (`14.1 KB` for 14k cards).
-    meta_flags: Vec<u8>,
+    /// Bit-packed `CardMetaFlags` (TCG/OCG/MD banlist status + staple flag + PSCT cohort + MD availability/rarity) per card index.
+    meta_flags: Vec<u16>,
     /// Precomputed popularity score per card index (pure `pop_ranks` when `> 0`, falling back to `centrality_scores` when `0`).
     popularity_scores: Vec<u64>,
     ner: NerEngine,
@@ -876,7 +1102,7 @@ impl CardIndex {
             })
             .collect();
         self.pop_ranks = vec![0u16; n];
-        self.meta_flags = vec![0u8; n];
+        self.meta_flags = vec![0u16; n];
         self.seed_builtin_meta_flags();
         self.popularity_scores = vec![0u64; n];
         self.recompute_all_popularity_scores();
@@ -884,29 +1110,116 @@ impl CardIndex {
 
     fn seed_builtin_meta_flags(&mut self) {
         use BanlistStatus::{Forbidden, Limited, SemiLimited, Unlimited};
+        use MasterDuelRarity::{SuperRare as SR, UltraRare as UR};
         const BUILTIN_DEFAULTS: &[(u32, CardMetaFlags)] = &[
-            (55144522, CardMetaFlags::new(Forbidden, Forbidden, true)), // Pot of Greed
-            (79571449, CardMetaFlags::new(Forbidden, Forbidden, false)), // Graceful Charity
-            (23434538, CardMetaFlags::new(Forbidden, SemiLimited, true)), // Maxx "C"
-            (84815190, CardMetaFlags::new(Forbidden, Unlimited, true)), // Baronne de Fleur
-            (83764718, CardMetaFlags::new(Limited, Limited, true)),     // Monster Reborn
-            (24224830, CardMetaFlags::new(Limited, SemiLimited, true)), // Called by the Grave
-            (18144506, CardMetaFlags::new(Limited, Limited, true)),     // Harpie's Feather Duster
-            (14558127, CardMetaFlags::new(Unlimited, Unlimited, true)), // Ash Blossom & Joyous Spring
-            (10045474, CardMetaFlags::new(Unlimited, Unlimited, true)), // Infinite Impermanence
-            (97268402, CardMetaFlags::new(Unlimited, Unlimited, true)), // Effect Veiler
-            (27204311, CardMetaFlags::new(Unlimited, Unlimited, true)), // Nibiru, the Primal Being
-            (94145021, CardMetaFlags::new(Unlimited, Unlimited, true)), // Droll & Lock Bird
-            (24508238, CardMetaFlags::new(Unlimited, Unlimited, true)), // D.D. Crow
-            (65681983, CardMetaFlags::new(Limited, Limited, true)),     // Crossout Designator
-            (54693926, CardMetaFlags::new(Unlimited, Unlimited, true)), // Dark Ruler No More
-            (24299458, CardMetaFlags::new(Unlimited, Unlimited, true)), // Forbidden Droplet
-            (15693423, CardMetaFlags::new(Unlimited, Unlimited, true)), // Evenly Matched
-            (12580477, CardMetaFlags::new(SemiLimited, SemiLimited, true)), // Raigeki
-            (32909498, CardMetaFlags::new(Unlimited, Forbidden, true)), // Kashtira Fenrir
-            (29301450, CardMetaFlags::new(Unlimited, Limited, true)),   // S:P Little Knight
-            (86066372, CardMetaFlags::new(Unlimited, Unlimited, true)), // Accesscode Talker
-            (82732705, CardMetaFlags::new(Limited, Unlimited, false)),  // Skill Drain
+            (
+                55144522,
+                CardMetaFlags::new(Forbidden, Forbidden, true)
+                    .with_master_duel(true, Forbidden, UR),
+            ), // Pot of Greed
+            (
+                79571449,
+                CardMetaFlags::new(Forbidden, Forbidden, false)
+                    .with_master_duel(true, Forbidden, UR),
+            ), // Graceful Charity
+            (
+                23434538,
+                CardMetaFlags::new(Forbidden, SemiLimited, true)
+                    .with_master_duel(true, Limited, UR),
+            ), // Maxx "C"
+            (
+                84815190,
+                CardMetaFlags::new(Forbidden, Unlimited, true)
+                    .with_master_duel(true, Unlimited, UR),
+            ), // Baronne de Fleur
+            (
+                83764718,
+                CardMetaFlags::new(Limited, Limited, true).with_master_duel(true, Limited, UR),
+            ), // Monster Reborn
+            (
+                24224830,
+                CardMetaFlags::new(Limited, SemiLimited, true)
+                    .with_master_duel(true, Forbidden, UR),
+            ), // Called by the Grave
+            (
+                18144506,
+                CardMetaFlags::new(Limited, Limited, true).with_master_duel(true, Limited, UR),
+            ), // Harpie's Feather Duster
+            (
+                14558127,
+                CardMetaFlags::new(Unlimited, Unlimited, true)
+                    .with_master_duel(true, Unlimited, UR),
+            ), // Ash Blossom & Joyous Spring
+            (
+                10045474,
+                CardMetaFlags::new(Unlimited, Unlimited, true)
+                    .with_master_duel(true, Unlimited, UR),
+            ), // Infinite Impermanence
+            (
+                97268402,
+                CardMetaFlags::new(Unlimited, Unlimited, true)
+                    .with_master_duel(true, Unlimited, UR),
+            ), // Effect Veiler
+            (
+                27204311,
+                CardMetaFlags::new(Unlimited, Unlimited, true)
+                    .with_master_duel(true, Unlimited, UR),
+            ), // Nibiru, the Primal Being
+            (
+                94145021,
+                CardMetaFlags::new(Unlimited, Unlimited, true).with_master_duel(
+                    true,
+                    SemiLimited,
+                    SR,
+                ),
+            ), // Droll & Lock Bird
+            (
+                24508238,
+                CardMetaFlags::new(Unlimited, Unlimited, true)
+                    .with_master_duel(true, Unlimited, SR),
+            ), // D.D. Crow
+            (
+                65681983,
+                CardMetaFlags::new(Limited, Limited, true).with_master_duel(true, Limited, UR),
+            ), // Crossout Designator
+            (
+                54693926,
+                CardMetaFlags::new(Unlimited, Unlimited, true)
+                    .with_master_duel(true, Unlimited, UR),
+            ), // Dark Ruler No More
+            (
+                24299458,
+                CardMetaFlags::new(Unlimited, Unlimited, true)
+                    .with_master_duel(true, Unlimited, UR),
+            ), // Forbidden Droplet
+            (
+                15693423,
+                CardMetaFlags::new(Unlimited, Unlimited, true)
+                    .with_master_duel(true, Unlimited, SR),
+            ), // Evenly Matched
+            (
+                12580477,
+                CardMetaFlags::new(SemiLimited, SemiLimited, true)
+                    .with_master_duel(true, Unlimited, UR),
+            ), // Raigeki
+            (
+                32909498,
+                CardMetaFlags::new(Unlimited, Forbidden, true)
+                    .with_master_duel(true, Unlimited, UR),
+            ), // Kashtira Fenrir
+            (
+                29301450,
+                CardMetaFlags::new(Unlimited, Limited, true).with_master_duel(true, Unlimited, UR),
+            ), // S:P Little Knight
+            (
+                86066372,
+                CardMetaFlags::new(Unlimited, Unlimited, true)
+                    .with_master_duel(true, Unlimited, UR),
+            ), // Accesscode Talker
+            (
+                82732705,
+                CardMetaFlags::new(Limited, Unlimited, false).with_master_duel(true, Limited, SR),
+            ), // Skill Drain
         ];
         for &(id, flags) in BUILTIN_DEFAULTS {
             if let Some(&idx) = self.by_id.get(&id) {
@@ -925,9 +1238,15 @@ impl CardIndex {
     fn propagate_alias_meta_flags(&mut self) {
         for idx in 0..self.cards.len() {
             let canon = self.cards[idx].canonical_id();
-            if canon != self.cards[idx].id && self.meta_flags[idx] == 0 {
+            if canon != self.cards[idx].id {
                 if let Some(&c_idx) = self.by_id.get(&canon) {
-                    self.meta_flags[idx] = self.meta_flags[c_idx];
+                    let cur_flags = CardMetaFlags(self.meta_flags[idx]);
+                    let canon_flags = CardMetaFlags(self.meta_flags[c_idx]);
+                    if cur_flags.0 == 0 {
+                        self.meta_flags[idx] = canon_flags.0;
+                    } else if canon_flags.0 != 0 {
+                        self.meta_flags[idx] = cur_flags.fill_missing_from(canon_flags).0;
+                    }
                 }
             }
         }
@@ -975,8 +1294,8 @@ impl CardIndex {
         self.recompute_all_popularity_scores();
     }
 
-    /// Applies external `(card_id, pop_rank, meta_flags)` entries and updates popularity scores & banlist/staple flags.
-    pub fn set_popularity_ranks_with_flags(&mut self, entries: &[(u32, u16, u8)]) {
+    /// Applies external `(card_id, pop_rank, meta_flags)` entries and updates popularity scores & banlist/staple/Master Duel flags.
+    pub fn set_popularity_ranks_with_flags(&mut self, entries: &[(u32, u16, u16)]) {
         self.pop_ranks.fill(0);
         let has_any_flags = entries.iter().any(|&(_, _, f)| f != 0);
         if has_any_flags {
@@ -988,11 +1307,21 @@ impl CardIndex {
             }
             if let Some(&idx) = self.by_id.get(&card_id) {
                 let cur = self.pop_ranks[idx];
-                if cur == 0 || pop_rank < cur {
+                let is_better_rank = cur == 0 || pop_rank < cur;
+                if is_better_rank {
                     self.pop_ranks[idx] = pop_rank;
                 }
                 if flags != 0 {
-                    self.meta_flags[idx] |= flags;
+                    let incoming = CardMetaFlags(flags);
+                    let existing = CardMetaFlags(self.meta_flags[idx]);
+                    if existing.0 == 0 {
+                        self.meta_flags[idx] = incoming.0;
+                    } else if is_better_rank {
+                        // Winning rank's explicit flags take precedence; only fill unset fields from prior entry.
+                        self.meta_flags[idx] = incoming.fill_missing_from(existing).0;
+                    } else {
+                        self.meta_flags[idx] = existing.fill_missing_from(incoming).0;
+                    }
                 }
             }
         }
@@ -1003,8 +1332,12 @@ impl CardIndex {
                     if self.pop_ranks[idx] == 0 {
                         self.pop_ranks[idx] = self.pop_ranks[c_idx];
                     }
-                    if self.meta_flags[idx] == 0 {
-                        self.meta_flags[idx] = self.meta_flags[c_idx];
+                    let cur_flags = CardMetaFlags(self.meta_flags[idx]);
+                    let canon_flags = CardMetaFlags(self.meta_flags[c_idx]);
+                    if cur_flags.0 == 0 {
+                        self.meta_flags[idx] = canon_flags.0;
+                    } else if canon_flags.0 != 0 {
+                        self.meta_flags[idx] = cur_flags.fill_missing_from(canon_flags).0;
                     }
                 }
             }
@@ -1018,8 +1351,8 @@ impl CardIndex {
         self.recompute_all_popularity_scores();
     }
 
-    /// Decodes `/data/popularity.bin` bytes (including the `M2-A` 1-byte `CardMetaFlags` trailer when present)
-    /// and applies `popRank` and banlist/staple metadata to `self`.
+    /// Decodes `/data/popularity.bin` bytes (including the `M2-B` 2-byte `u16` or legacy `M2-A` 1-byte `CardMetaFlags` trailer when present)
+    /// and applies `popRank` and banlist/staple/Master Duel metadata to `self`.
     pub fn apply_popularity_sidecar_bytes(&mut self, bytes: &[u8]) -> Result<usize, String> {
         let entries = decode_popularity_sidecar_with_flags(bytes)?;
         let count = entries.len();
@@ -1027,7 +1360,7 @@ impl CardIndex {
         Ok(count)
     }
 
-    /// Returns the bit-packed `CardMetaFlags` (TCG/OCG banlist status + staple flag + PSCT cohort) for `card_id` in $O(1)$.
+    /// Returns the bit-packed `CardMetaFlags` (TCG/OCG/MD banlist status + staple flag + PSCT cohort + MD availability/rarity) for `card_id` in $O(1)$.
     #[inline]
     pub fn card_meta_flags(&self, card_id: u32) -> CardMetaFlags {
         self.by_id
@@ -2131,4 +2464,272 @@ fn detect_conditional_alias(desc: &str, name_to_id: &HashMap<String, u32>) -> Op
         }
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_card(id: u32, alias: u32, name: &str, cohort: PsctCohort) -> CardData {
+        let mut c = CardData {
+            id,
+            alias,
+            conditional_alias: None,
+            name: name.to_string(),
+            card_type: CardType::MONSTER | CardType::EFFECT,
+            atk: 0,
+            def: 0,
+            level: 1,
+            race: Race::SPELLCASTER,
+            attribute: Attribute::WIND,
+            setcode: 0,
+            desc: "If a card(s) is added from the Main Deck to your opponent's hand: You can send this card from your hand to the GY; apply this effect.".to_string(),
+            art: None,
+            release_date: 8000,
+        };
+        c.set_psct_cohort(cohort);
+        c
+    }
+
+    #[test]
+    fn card_meta_flags_u16_bit_packing_is_exhaustively_non_overlapping() {
+        let bans = [
+            BanlistStatus::Unlimited,
+            BanlistStatus::Forbidden,
+            BanlistStatus::Limited,
+            BanlistStatus::SemiLimited,
+        ];
+        let cohorts = [
+            PsctCohort::ModernPsct,
+            PsctCohort::EarlyPsct,
+            PsctCohort::LegacyPrePsct,
+        ];
+        let rarities = [
+            MasterDuelRarity::None,
+            MasterDuelRarity::Normal,
+            MasterDuelRarity::Rare,
+            MasterDuelRarity::SuperRare,
+            MasterDuelRarity::UltraRare,
+        ];
+
+        for tcg in bans {
+            for ocg in bans {
+                for is_staple in [false, true] {
+                    for cohort in cohorts {
+                        for md_avail in [false, true] {
+                            for md_ban in bans {
+                                for md_rarity in rarities {
+                                    let flags = CardMetaFlags::new(tcg, ocg, is_staple)
+                                        .with_psct_cohort(cohort)
+                                        .with_master_duel(md_avail, md_ban, md_rarity);
+                                    assert_eq!(flags.tcg_ban(), tcg);
+                                    assert_eq!(flags.ocg_ban(), ocg);
+                                    assert_eq!(flags.is_staple(), is_staple);
+                                    assert_eq!(flags.psct_cohort(), cohort);
+                                    assert_eq!(flags.is_md_available(), md_avail);
+                                    assert_eq!(flags.md_ban(), md_ban);
+                                    assert_eq!(flags.md_rarity(), md_rarity);
+                                    assert_eq!(
+                                        flags.0 >> 13,
+                                        0,
+                                        "reserved bits 13..16 must remain zero"
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn master_duel_parsers_and_labels_follow_exact_ascii_contracts() {
+        assert_eq!(
+            MasterDuelRarity::from_mdm_str("UR"),
+            MasterDuelRarity::UltraRare
+        );
+        assert_eq!(
+            MasterDuelRarity::from_mdm_str(" sr "),
+            MasterDuelRarity::SuperRare
+        );
+        assert_eq!(MasterDuelRarity::from_mdm_str("R"), MasterDuelRarity::Rare);
+        assert_eq!(
+            MasterDuelRarity::from_mdm_str("N"),
+            MasterDuelRarity::Normal
+        );
+        assert_eq!(
+            MasterDuelRarity::from_mdm_str("Ultra Rare"),
+            MasterDuelRarity::None
+        );
+
+        assert_eq!(
+            MasterDuelRarity::from_ygoprodeck_str("Ultra Rare"),
+            MasterDuelRarity::UltraRare
+        );
+        assert_eq!(
+            MasterDuelRarity::from_ygoprodeck_str("Super Rare"),
+            MasterDuelRarity::SuperRare
+        );
+        assert_eq!(
+            MasterDuelRarity::from_ygoprodeck_str("Rare"),
+            MasterDuelRarity::Rare
+        );
+        assert_eq!(
+            MasterDuelRarity::from_ygoprodeck_str("Common"),
+            MasterDuelRarity::Normal
+        );
+        assert_eq!(
+            MasterDuelRarity::from_ygoprodeck_str("UR"),
+            MasterDuelRarity::None
+        );
+
+        assert_eq!(MasterDuelRarity::UltraRare.short_label(), Some("UR"));
+        assert_eq!(MasterDuelRarity::SuperRare.full_label(), Some("Super Rare"));
+        assert_eq!(MasterDuelRarity::Rare.css_slug(), Some("r"));
+        assert_eq!(MasterDuelRarity::None.short_label(), None);
+
+        assert_eq!(
+            BanlistStatus::from_mdm_str("Forbidden"),
+            BanlistStatus::Forbidden
+        );
+        assert_eq!(
+            BanlistStatus::from_mdm_str("Limited 1"),
+            BanlistStatus::Limited
+        );
+        assert_eq!(
+            BanlistStatus::from_mdm_str("Limited"),
+            BanlistStatus::Limited
+        );
+        assert_eq!(
+            BanlistStatus::from_mdm_str("Limited 2"),
+            BanlistStatus::SemiLimited
+        );
+        assert_eq!(
+            BanlistStatus::from_mdm_str("Semi-Limited"),
+            BanlistStatus::SemiLimited
+        );
+        assert_eq!(
+            BanlistStatus::from_mdm_str("Unlimited"),
+            BanlistStatus::Unlimited
+        );
+
+        assert_eq!(BanlistStatus::Unlimited.md_badge_label(), "MD Unlimited");
+        assert_eq!(BanlistStatus::Forbidden.md_badge_label(), "MD Forbidden");
+        assert_eq!(BanlistStatus::Limited.md_badge_label(), "MD Limited 1");
+        assert_eq!(
+            BanlistStatus::SemiLimited.md_badge_label(),
+            "MD Semi-Limited 2"
+        );
+    }
+
+    #[test]
+    fn popularity_sidecar_decodes_m2b_legacy_m2a_and_rank_only_formats() {
+        let f_ash = CardMetaFlags::new(BanlistStatus::Unlimited, BanlistStatus::Unlimited, true)
+            .with_psct_cohort(PsctCohort::ModernPsct)
+            .with_master_duel(true, BanlistStatus::Unlimited, MasterDuelRarity::UltraRare);
+        let f_maxx = CardMetaFlags::new(BanlistStatus::Forbidden, BanlistStatus::SemiLimited, true)
+            .with_psct_cohort(PsctCohort::EarlyPsct)
+            .with_master_duel(true, BanlistStatus::Limited, MasterDuelRarity::UltraRare);
+
+        // 1) M2-B (8 + count * 8)
+        let entries = vec![(14558127u32, 1u16, f_ash.0), (23434538u32, 2u16, f_maxx.0)];
+        let m2b_bytes = encode_popularity_sidecar_with_flags(&entries);
+        assert_eq!(m2b_bytes.len(), 8 + 2 * 8);
+        assert_eq!(
+            decode_popularity_sidecar_with_flags(&m2b_bytes).expect("decode M2-B"),
+            entries
+        );
+
+        // 2) Legacy M2-A (8 + count * 7, 1-byte trailer zero-extended to u16)
+        let mut m2a_bytes = Vec::with_capacity(8 + 2 * 7);
+        m2a_bytes.extend_from_slice(POPULARITY_SIDECAR_MAGIC);
+        m2a_bytes.extend_from_slice(&POPULARITY_SIDECAR_VERSION.to_le_bytes());
+        m2a_bytes.extend_from_slice(&2u16.to_le_bytes());
+        m2a_bytes.extend_from_slice(&14558127u32.to_le_bytes());
+        m2a_bytes.extend_from_slice(&1u16.to_le_bytes());
+        m2a_bytes.extend_from_slice(&23434538u32.to_le_bytes());
+        m2a_bytes.extend_from_slice(&2u16.to_le_bytes());
+        m2a_bytes.push((f_ash.0 & 0x7F) as u8);
+        m2a_bytes.push((f_maxx.0 & 0x7F) as u8);
+        let decoded_m2a = decode_popularity_sidecar_with_flags(&m2a_bytes).expect("decode M2-A");
+        assert_eq!(
+            decoded_m2a,
+            vec![
+                (14558127, 1, (f_ash.0 & 0x7F)),
+                (23434538, 2, (f_maxx.0 & 0x7F)),
+            ]
+        );
+        assert!(!CardMetaFlags(decoded_m2a[0].2).is_md_available());
+        assert_eq!(
+            CardMetaFlags(decoded_m2a[0].2).md_rarity(),
+            MasterDuelRarity::None
+        );
+
+        // 3) Rank-only (8 + count * 6, flags default to 0u16)
+        let rank_only_bytes = encode_popularity_sidecar(&[(14558127, 1), (23434538, 2)]);
+        assert_eq!(rank_only_bytes.len(), 8 + 2 * 6);
+        assert_eq!(
+            decode_popularity_sidecar_with_flags(&rank_only_bytes).expect("decode rank-only"),
+            vec![(14558127, 1, 0u16), (23434538, 2, 0u16)]
+        );
+    }
+
+    #[test]
+    fn set_popularity_ranks_with_flags_avoids_bitwise_or_corruption_and_propagates_canonical_md_fields(
+    ) {
+        let canonical = test_card(94145021, 0, "Droll & Lock Bird", PsctCohort::ModernPsct);
+        let alt_art = test_card(
+            94145022,
+            94145021,
+            "Droll & Lock Bird",
+            PsctCohort::ModernPsct,
+        );
+        let mut index = CardIndex::from_cards_and_archetypes(vec![canonical, alt_art], Vec::new());
+
+        // Passing two entries for the same ID with Limited (2) and Forbidden (1) must NEVER
+        // bitwise-OR into SemiLimited (3); winning rank (rank 1) takes precedence.
+        let winning_flags =
+            CardMetaFlags::new(BanlistStatus::Limited, BanlistStatus::Unlimited, true)
+                .with_master_duel(
+                    true,
+                    BanlistStatus::SemiLimited,
+                    MasterDuelRarity::SuperRare,
+                );
+        let losing_flags =
+            CardMetaFlags::new(BanlistStatus::Forbidden, BanlistStatus::Forbidden, false)
+                .with_master_duel(true, BanlistStatus::Forbidden, MasterDuelRarity::Rare);
+        let alt_partial_flags =
+            CardMetaFlags::new(BanlistStatus::Unlimited, BanlistStatus::Unlimited, false)
+                .with_master_duel(false, BanlistStatus::SemiLimited, MasterDuelRarity::None);
+
+        index.set_popularity_ranks_with_flags(&[
+            (94145021, 10, losing_flags.0),
+            (94145021, 1, winning_flags.0),
+            (94145022, 50, alt_partial_flags.0),
+        ]);
+
+        let canon_meta = index.card_meta_flags(94145021);
+        assert_eq!(
+            canon_meta.tcg_ban(),
+            BanlistStatus::Limited,
+            "winning rank Limited(2) must not bitwise-OR with Forbidden(1) into SemiLimited(3)"
+        );
+        assert_eq!(canon_meta.md_rarity(), MasterDuelRarity::SuperRare);
+        assert!(canon_meta.is_md_available());
+
+        let alt_meta = index.card_meta_flags(94145022);
+        assert!(
+            alt_meta.is_md_available(),
+            "alt-art missing release/rarity must inherit md_available from canonical"
+        );
+        assert_eq!(
+            alt_meta.md_rarity(),
+            MasterDuelRarity::SuperRare,
+            "alt-art must inherit canonical Master Duel rarity"
+        );
+        assert_eq!(alt_meta.md_ban(), BanlistStatus::SemiLimited);
+        assert_eq!(alt_meta.tcg_ban(), BanlistStatus::Limited);
+        assert!(alt_meta.is_staple());
+    }
 }

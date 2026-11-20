@@ -3,6 +3,7 @@ use ygo_psct_core::compile_card;
 use ygo_psct_core::db::{
     decode_popularity_sidecar, decode_popularity_sidecar_with_flags,
     encode_popularity_sidecar_with_flags, BanlistStatus, CardIndex, CardMetaFlags,
+    MasterDuelRarity,
 };
 use ygo_psct_core::gist::*;
 use ygo_psct_core::types::{
@@ -103,33 +104,41 @@ fn release_era_and_civil_date_math_roundtrips_and_classifies_all_eras() {
 }
 
 #[test]
-fn meta_flags_and_popularity_sidecar_m2a_trailer_roundtrip_and_preserve_backward_compat() {
-    let f1 = CardMetaFlags::new(BanlistStatus::Forbidden, BanlistStatus::SemiLimited, true);
+fn meta_flags_and_popularity_sidecar_m2b_trailer_roundtrip_and_preserve_backward_compat() {
+    let f1 = CardMetaFlags::new(BanlistStatus::Forbidden, BanlistStatus::SemiLimited, true)
+        .with_master_duel(true, BanlistStatus::Limited, MasterDuelRarity::UltraRare);
     assert_eq!(f1.tcg_ban(), BanlistStatus::Forbidden);
     assert_eq!(f1.ocg_ban(), BanlistStatus::SemiLimited);
     assert!(f1.is_staple());
+    assert!(f1.is_md_available());
+    assert_eq!(f1.md_ban(), BanlistStatus::Limited);
+    assert_eq!(f1.md_rarity(), MasterDuelRarity::UltraRare);
 
     let entries = vec![
         (
             14558127,
             1u16,
-            CardMetaFlags::new(BanlistStatus::Unlimited, BanlistStatus::Unlimited, true).0,
+            CardMetaFlags::new(BanlistStatus::Unlimited, BanlistStatus::Unlimited, true)
+                .with_master_duel(true, BanlistStatus::Unlimited, MasterDuelRarity::UltraRare)
+                .0,
         ),
         (23434538, 2u16, f1.0),
         (
             55144522,
             10u16,
-            CardMetaFlags::new(BanlistStatus::Forbidden, BanlistStatus::Forbidden, true).0,
+            CardMetaFlags::new(BanlistStatus::Forbidden, BanlistStatus::Forbidden, true)
+                .with_master_duel(true, BanlistStatus::Forbidden, MasterDuelRarity::UltraRare)
+                .0,
         ),
     ];
     let bytes = encode_popularity_sidecar_with_flags(&entries);
-    assert_eq!(bytes.len(), 8 + entries.len() * 7);
+    assert_eq!(bytes.len(), 8 + entries.len() * 8);
 
-    // Legacy decoder must remain 100% compatible
+    // Legacy rank-only decoder must remain 100% compatible
     let legacy = decode_popularity_sidecar(&bytes).expect("legacy decode");
     assert_eq!(legacy, vec![(14558127, 1), (23434538, 2), (55144522, 10)]);
 
-    // New decoder reads trailer flags
+    // M2-B decoder reads 2-byte trailer flags
     let with_flags = decode_popularity_sidecar_with_flags(&bytes).expect("flags decode");
     assert_eq!(with_flags, entries);
 }

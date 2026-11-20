@@ -9,7 +9,7 @@ import {
 const IDB_NAME = "ygo-psct-index-db";
 const IDB_STORE = "index-blobs";
 const INDEX_CACHE_KEY = "cards-index-r13-v3";
-const POPULARITY_SIDECAR_CACHE_KEY = "popularity-sidecar-v2";
+const POPULARITY_SIDECAR_CACHE_KEY = "popularity-sidecar-v3";
 
 /** Expected little-endian `u32` header version at byte offset 0 of `cards-index.bin`. */
 export const EXPECTED_INDEX_SNAPSHOT_VERSION = 3;
@@ -223,7 +223,7 @@ async function loadPopularitySidecar(
       );
       if (rec?.buffer && rec.buffer.byteLength >= 8) {
         const entryCount = new DataView(rec.buffer).getUint16(6, true);
-        const hasMetaFlagsTrailer = rec.buffer.byteLength >= 8 + entryCount * 7;
+        const hasMetaFlagsTrailer = rec.buffer.byteLength >= 8 + entryCount * 8;
         if (hasMetaFlagsTrailer && nowMs - rec.cachedAtMs < POPULARITY_TTL_MS) {
           return {
             bytes: new Uint8Array(rec.buffer),

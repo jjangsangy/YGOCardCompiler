@@ -554,7 +554,7 @@ fn ygoprodeck_artwork_rate_limiter_and_yugilife_frames_configured_across_codebas
         .expect("web/src/index-idb-cache.ts must exist");
     for required_idb_token in [
         "cards-index-r13-v3",
-        "popularity-sidecar-v2",
+        "popularity-sidecar-v3",
         "EXPECTED_INDEX_SNAPSHOT_VERSION = 3",
         "maybeDecompressGzip",
         "DecompressionStream(\"gzip\")",

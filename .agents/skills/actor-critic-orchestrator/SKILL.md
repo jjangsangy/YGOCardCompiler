@@ -110,12 +110,12 @@ Use this payload structure:
 
 Inspect the Critic's JSON response:
 
-- **Case A (`"approved": true` OR `loop_count == 3`)**:
+- **Case A `"approved": true`
   - Terminate the loop.
   - If `"approved": true`, output the Actor's final approved ````artifact` block directly to the user.
-  - If `loop_count == 3` and `"approved": false`, return the best draft along with an itemized notice of the remaining unresolved defects.
+  - If `"approved": false`, return the best draft along with an itemized notice of the remaining unresolved defects.
 
-- **Case B (`"approved": false` AND `loop_count < 3`)**:
+- **Case B `"approved": false`:
   - Spawn the **Actor Subagent** again (`spawn_agent`). Pass **ONLY**:
     1. The user's original prompt.
     2. The previous draft artifact.

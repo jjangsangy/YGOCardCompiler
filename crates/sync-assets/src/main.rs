@@ -3,11 +3,13 @@ mod pack;
 
 pub use crate::cdb::{load_cards_from_cdb, load_cdb_aliases};
 pub use crate::pack::{
-    compute_card_content_hash, compute_synthetic_popularity_ranks, diff_and_migrate_cards,
-    fetch_url_bytes, is_valid_webp_container, pack_missing_artworks, parse_mdm_pop_ranks_json,
-    read_pack_slice, sync_popularity_sidecar, sync_popularity_sidecar_with_corpus,
-    sync_psct_cohorts, sync_release_dates, verify_range_slice, AssetManifest, SyncDiffReport,
-    YgoCardMiscRow, YgoImageEntry, YgoMiscEntry, YgoMiscResponse, MAX_PACK_CHUNK_BYTES,
+    compute_card_content_hash, compute_synthetic_popularity_ranks,
+    compute_synthetic_popularity_ranks_with_flags, diff_and_migrate_cards, fetch_url_bytes,
+    is_valid_webp_container, pack_missing_artworks, parse_and_merge_ym_pop_json,
+    parse_mdm_pop_ranks_json, parse_ym_pop_cache_json, read_pack_slice, sync_popularity_sidecar,
+    sync_popularity_sidecar_with_corpus, sync_psct_cohorts, sync_release_dates, verify_range_slice,
+    AssetManifest, CachedYmPopEntry, SyncDiffReport, YgoBanlistInfo, YgoCardMiscRow, YgoImageEntry,
+    YgoMiscEntry, YgoMiscResponse, YgoPriceEntry, MAX_PACK_CHUNK_BYTES,
 };
 
 use std::collections::HashMap;
@@ -188,6 +190,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         &cdb_aliases,
         &output_dir,
         Path::new("data/mdm-pop-cache.json"),
+        Path::new("data/ym-pop-cache.json"),
         Path::new("data/ygo-misc-cache.json"),
         allow_network,
     )
@@ -547,6 +550,7 @@ mod tests {
                     YgoImageEntry { id: 81439173 },
                     YgoImageEntry { id: 81439174 },
                 ],
+                card_prices: Vec::new(),
                 misc_info: vec![YgoMiscEntry {
                     views: 1_500_000,
                     viewsweek: 8_000,
@@ -561,6 +565,7 @@ mod tests {
                 name: Some("Black Luster Soldier".to_string()),
                 banlist_info: None,
                 card_images: vec![YgoImageEntry { id: 5405694 }, YgoImageEntry { id: 5405695 }],
+                card_prices: Vec::new(),
                 misc_info: vec![YgoMiscEntry {
                     views: 400_000,
                     viewsweek: 900,
@@ -575,6 +580,7 @@ mod tests {
                 name: Some("New OCG Pre-Release Monster".to_string()),
                 banlist_info: None,
                 card_images: vec![YgoImageEntry { id: 99887766 }],
+                card_prices: Vec::new(),
                 misc_info: vec![YgoMiscEntry {
                     views: 25_000,
                     viewsweek: 1_200,
@@ -587,7 +593,7 @@ mod tests {
         ];
 
         let ranks =
-            compute_synthetic_popularity_ranks(&cards, &mdm_entries, &cdb_aliases, &ygo_rows);
+            compute_synthetic_popularity_ranks(&cards, &mdm_entries, &[], &cdb_aliases, &ygo_rows);
         assert_eq!(ranks.len(), 3);
         let rank_map: HashMap<u32, u16> = ranks.into_iter().collect();
         assert_eq!(rank_map.get(&81439173), Some(&1));

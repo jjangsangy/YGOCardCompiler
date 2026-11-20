@@ -281,21 +281,23 @@ Instead of shipping static raster scans or imperative `innerHTML` string concate
 /pkg/ygo_psct_wasm_bg.wasm     # ~300 KB
 /data/manifest.json            # Version hash, card count, chunk count, release_dates map
 /data/cards-index.bin          # ~1.8 MB (Brotli-compressed over HTTP; includes static release_date: u16)
-/data/popularity.bin           # ~16 KB weekly MDM popRank binary sidecar (separate from cards-index.bin)
+/data/popularity.bin           # ~97 KB YPOP v1 + M2-A binary sidecar (7 bytes/card, 100% corpus coverage)
 /data/art-0.pack               # <= 64 MB flat concatenated WebP blobs
 /data/art-1.pack               # <= 64 MB flat concatenated WebP blobs
 /data/art-2.pack               # <= 64 MB flat concatenated WebP blobs
 /data/art-3.pack               # Active append-only chunk for newly released cards
 ```
 
-### Multi-Mode Card Sorting & Hybrid Popularity Architecture
+### Multi-Mode Card Sorting & Unified Popularity Architecture
 `CardIndex` and `RequirementDrawerView` support 8 sort fields (`Popularity`, `ReleaseDate`, `Name`, `Atk`, `Def`, `LevelRankLink`, `Scale`, `Centrality`) in both ascending and descending directions:
 1. **Static Release Dates (`CardData.release_date: u16`)**:
    - Stored as days since `1999-01-01` (`min_nonzero(tcgRelease, ocgRelease, release)`) in `AssetManifest.release_dates` and baked into `CardData`, with incremental lookup (`konamiID[$in]=...`) for newly added cards and `u16::MAX` for 9-digit pre-release IDs (`> 100_000_000`).
-2. **Layer A — Weekly Popularity Sidecar (`/data/popularity.bin`)**:
-   - Generated during the weekly `sync-assets` run from Master Duel Meta's projected `popRank` endpoint (cached locally in `data/mdm-pop-cache.json` with a 24h TTL) and stored separately from `cards-index.bin` so weekly popularity updates never invalidate the 1.8 MB card index.
-3. **Layer B — 24h Client-Cached YGOPRODeck Live Overlay (`index-idb-cache.ts`)**:
-   - Refreshes lightweight CORS-enabled slices (`staple=yes&misc=yes`, `banlist=tcg&misc=yes`, `startdate=<60_days_ago>&misc=yes`) at most once per 24 hours (`86,400,000` ms) in IndexedDB, merging `viewsweek` and `views` with Layer A and PSCT `mentions_index` centrality fallback.
+2. **Unified Weekly Multi-Format Popularity Sidecar (`/data/popularity.bin`)**:
+   - Computed during the weekly `sync-assets` run from three 24h-TTL cached upstream feeds: YuGiOhMeta TCG/OCG tournament popularity (`data/ym-pop-cache.json`), Master Duel Meta `popRank` (`data/mdm-pop-cache.json`), and full-corpus YGOPRODeck `misc=yes` metadata (`data/ygo-misc-cache.json`, including `viewsweek`, `views`, `upvotes`, `staple`, `banlist_info`, `formats`, and deterministic recency/activity-gated `card_prices`).
+   - Combines TCG, Master Duel, and OCG tournament curves using a **Format Dominance Blend** (`0.65 * max(tcg, mdm) + 0.35 * mean(tcg, mdm) + 0.10 * ocg`) plus TCG deck-diversity, Genesys points, TCG Limited/Semi-Limited banlist bonuses, and YGOPRODeck activity/market signals so TCG-only releases, MD-banned staples, and leading-indicator OCG cards are ranked accurately alongside dual-format staples across 100% of the corpus.
+   - Stored separately from `cards-index.bin` in the `YPOP` v1 + `M2-A` binary format (**~97 KB**, 7 bytes/card: 6-byte `(card_id: u32, pop_rank: u16)` entry + 1-byte `CardMetaFlags` trailer carrying `tcg_ban`, `ocg_ban`, `is_staple`, and `psct_cohort`) so weekly popularity refreshes never invalidate the 1.8 MB card index.
+3. **24h Client IndexedDB Caching (`web/src/index-idb-cache.ts`)**:
+   - Fetches `/data/popularity.bin` and caches the raw sidecar buffer in IndexedDB under `popularity-sidecar-v2` with a 24-hour (`86,400,000` ms) TTL and stale-on-error offline fallback, with **no live client-side YGOPRODeck overlay fetches**.
 
 ### `cards-index.bin` Schema
 Every `CardIndexEntry` in `cards-index.bin` includes its exact artwork pointer:

@@ -70,9 +70,60 @@ proptest! {
     }
 }
 
+const REPRESENTATIVE_CORPUS_CARD_IDS: &[u32] = &[
+    46986414, // Dark Magician
+    38033121, // Dark Magician Girl
+    90960358, // Toon Dark Magician Girl
+    7084129,  // Magician's Rod
+    23020408, // Soul Servant
+    47222536, // Dark Magical Circle
+    1784686,  // The Eye of Timaeus
+    41735184, // Dark Magic Inheritance
+    43898403, // Twin Twisters
+    74117290, // Dark World Dealings
+    70095154, // Cyber Dragon
+    23893227, // Cyber Dragon Core
+    24508238, // D.D. Crow
+    84013237, // Number 39: Utopia
+    76794549, // Astrograph Sorcerer
+    86066372, // Accesscode Talker
+    92714517, // Big Welcome Labrynth
+    37818794, // Red-Eyes Dark Dragoon
+    44508094, // Stardust Dragon
+    64655485, // Elemental HERO Brave Neos
+    29301450, // S:P Little Knight
+    84815190, // Baronne de Fleur
+    14558127, // Ash Blossom & Joyous Spring
+    41420027, // Solemn Judgment
+    89631139, // Blue-Eyes White Dragon
+    74677422, // Red-Eyes Black Dragon
+    5405694,  // Black Luster Soldier
+];
+
 #[test]
 fn builtin_corpus_lossless_roundtrip_and_bincode_snapshot() {
-    let index = CardIndex::builtin_demo_index();
+    let full = CardIndex::cached_corpus_index();
+    let sample_cards: Vec<ygo_psct_core::types::CardData> = REPRESENTATIVE_CORPUS_CARD_IDS
+        .iter()
+        .filter_map(|&id| full.get_card(id).cloned())
+        .collect();
+    assert_eq!(sample_cards.len(), REPRESENTATIVE_CORPUS_CARD_IDS.len());
+    let sample_archetypes = vec![
+        ygo_psct_core::archetype::ArchetypeEntry {
+            setcode: 0x10a2,
+            name: "Dark Magician".to_string(),
+        },
+        ygo_psct_core::archetype::ArchetypeEntry {
+            setcode: 0x13a,
+            name: "Palladium".to_string(),
+        },
+        ygo_psct_core::archetype::ArchetypeEntry {
+            setcode: 0x17f,
+            name: "Labrynth".to_string(),
+        },
+    ];
+    let index = CardIndex::from_cards_and_archetypes(sample_cards, sample_archetypes);
+
     for card in index.cards() {
         assert_strict_lossless_invariant(&card.desc);
         let doc = compile_card(card, Some(&index));
@@ -89,7 +140,7 @@ fn builtin_corpus_lossless_roundtrip_and_bincode_snapshot() {
     assert!(restored.card_mentions(23020408, 46986414));
     assert!(restored.card_mentions(47222536, 46986414));
 
-    // Built-in corpus cards must not carry bundled local ArtPointers and must resolve to remote artwork URLs
+    // Corpus cards must resolve to remote artwork URLs
     for card in restored.cards() {
         assert!(card.art.is_none());
         let url = ygo_psct_core::rate_limiter::ygoprodeck_cropped_art_url(card.id)
@@ -125,7 +176,7 @@ fn count_tcg_numbered_effects(blocks: &[Block]) -> usize {
 
 #[test]
 fn layer3_ocg_effect_count_differential_oracle() {
-    let index = CardIndex::builtin_demo_index();
+    let index = CardIndex::cached_corpus_index();
 
     // Pairs of (card_id, official Japanese OCG text with explicit ① ② ③ markers)
     let ocg_oracle_pairs: &[(u32, &str)] = &[
@@ -148,8 +199,10 @@ fn layer3_ocg_effect_count_differential_oracle() {
     ];
 
     for &(card_id, ocg_text) in ocg_oracle_pairs {
-        let card = index.get_card(card_id).expect("Card exists in demo index");
-        let doc = compile_card(card, Some(&index));
+        let card = index
+            .get_card(card_id)
+            .expect("Card exists in corpus index");
+        let doc = compile_card(card, Some(index));
         let tcg_count = count_tcg_numbered_effects(&doc.monster_blocks);
         let ocg_count = count_ocg_circled_markers(ocg_text);
         assert_eq!(
@@ -220,7 +273,7 @@ fn parse_project_ignis_lua_metadata(lua_src: &str) -> LuaScriptOracle {
 
 #[test]
 fn layer3_project_ignis_cardscripts_static_metadata_oracle() {
-    let index = CardIndex::builtin_demo_index();
+    let index = CardIndex::cached_corpus_index();
 
     // Official ProjectIgnis Lua metadata for The Eye of Timaeus (c1784686.lua) vs Soul Servant (c23020408.lua)
     let timaeus_lua = r#"
@@ -248,7 +301,7 @@ fn layer3_project_ignis_cardscripts_static_metadata_oracle() {
     // Validate The Eye of Timaeus against its Lua oracle
     let timaeus_oracle = parse_project_ignis_lua_metadata(timaeus_lua);
     let timaeus_card = index.get_card(1784686).unwrap();
-    let timaeus_doc = compile_card(timaeus_card, Some(&index));
+    let timaeus_doc = compile_card(timaeus_card, Some(index));
 
     let timaeus_mentioned_ids: HashSet<u32> = timaeus_doc
         .all_entities()
@@ -283,7 +336,7 @@ fn layer3_project_ignis_cardscripts_static_metadata_oracle() {
     // Validate Soul Servant against its Lua oracle
     let servant_oracle = parse_project_ignis_lua_metadata(soul_servant_lua);
     let servant_card = index.get_card(23020408).unwrap();
-    let servant_doc = compile_card(servant_card, Some(&index));
+    let servant_doc = compile_card(servant_card, Some(index));
 
     let servant_mentioned_ids: HashSet<u32> = servant_doc
         .all_entities()
@@ -533,23 +586,37 @@ fn ygoprodeck_artwork_rate_limiter_and_yugilife_frames_configured_across_codebas
         .expect("web/vite.config.ts must exist");
     for required_vite_token in [
         "handleDataMiddleware",
+        "shouldBypassStaticWasmMiddleware",
         "getCachedBrotliBuffer",
         "getCachedGzipBuffer",
         "Content-Encoding",
+        "X-Raw-Content-Length",
     ] {
         assert!(
             vite_config_ts.contains(required_vite_token),
             "web/vite.config.ts must contain '{required_vite_token}'"
         );
     }
+    let main_ts =
+        std::fs::read_to_string(root.join("web/src/main.ts")).expect("web/src/main.ts must exist");
+    let streaming_progress_ts = std::fs::read_to_string(root.join("web/src/streaming-progress.ts"))
+        .expect("web/src/streaming-progress.ts must exist");
     assert!(
-        app_rs.contains("fetch_index_from_network_bypass_cache")
+        main_ts.contains("forceRefresh: true")
+            && main_ts.contains("mount_dioxus_app(")
+            && main_ts.contains("compileWasmWithFallback")
+            && streaming_progress_ts.contains("compileStreaming")
+            && streaming_progress_ts.contains("wasmApi.compile("),
+        "web/src/main.ts + streaming-progress.ts must pre-compile WASM via compileStreaming with ArrayBuffer fallback, hand preloaded bytes into mount_dioxus_app, and self-heal IDB decode failures with forceRefresh: true"
+    );
+    assert!(
+        app_rs.contains("take_preloaded_card_index")
             && app_rs.contains("start_local_popularity_fetch")
             && app_rs.contains("explorer_filtered_ids")
             && app_rs.contains("card_index.write()")
             && !app_rs.contains("card_index.peek().clone()")
             && !app_rs.contains("fetch_popularity_overlay_from_network"),
-        "app.rs must self-heal via fetch_index_from_network_bypass_cache, load local popularity non-blockingly, mutate card_index in place via card_index.write(), memoize explorer_filtered_ids, and not fire background YGOPRODeck overlay fetches"
+        "app.rs must consume the preloaded full corpus via take_preloaded_card_index, load local popularity non-blockingly, mutate card_index in place via card_index.write(), memoize explorer_filtered_ids, and never fire background YGOPRODeck overlay fetches"
     );
 }
 
@@ -823,7 +890,6 @@ fn verify_full_14k_corpus_quote_integrity_mentions_and_move_reason_invariants(in
     ];
     assert_eq!(expected_reasons.len(), 15);
     let mut seen_reasons_mask = 0u32;
-    let demo = CardIndex::builtin_demo_index();
     let ns_card = index.cards().iter().find(|c| {
         c.desc
             .contains("immediately after this effect resolves, Normal Summon")
@@ -845,7 +911,11 @@ fn verify_full_14k_corpus_quote_integrity_mentions_and_move_reason_invariants(in
         .chain(attach_card)
         .chain(equip_card)
         .chain(excavate_card)
-        .chain(demo.cards().iter())
+        .chain(
+            REPRESENTATIVE_CORPUS_CARD_IDS
+                .iter()
+                .filter_map(|&id| index.get_card(id)),
+        )
         .chain(index.cards().iter())
     {
         let doc = compile_card(card, Some(index));
@@ -1194,13 +1264,14 @@ fn tier1_cdb_engine_oracle_and_psct_cohort_invariants() {
         );
     }
 
-    let demo = CardIndex::builtin_demo_index();
-    for demo_card in demo.cards() {
-        let card = index.get_card(demo_card.id).unwrap_or(demo_card);
+    for &card_id in REPRESENTATIVE_CORPUS_CARD_IDS {
+        let Some(card) = index.get_card(card_id) else {
+            continue;
+        };
         let Some(oracle) = cdb_oracle.get(&card.id) else {
             continue;
         };
-        assert_golden_card_oracle_bits(card, index, oracle, None, "builtin_demo_index");
+        assert_golden_card_oracle_bits(card, index, oracle, None, "representative_corpus_slice");
     }
 
     assert_eq!(GOLDEN_MODERN_PSCT_REPRESENTATIVES.len(), 32);
@@ -2143,8 +2214,8 @@ mod tests {
             CardType::MONSTER | CardType::EFFECT | CardType::LINK,
             "1 Normal Summoned/Set monster\nCannot be Link Summoned, except during Main Phase 2.",
         );
-        let demo_idx = ygo_psct_core::db::CardIndex::builtin_demo_index();
-        let mut clara_doc = compile_card(&clara, Some(&demo_idx));
+        let corpus_idx = ygo_psct_core::db::CardIndex::cached_corpus_index();
+        let mut clara_doc = compile_card(&clara, Some(corpus_idx));
         let clara_steps: Vec<_> = clara_doc.all_visual_steps().into_iter().cloned().collect();
         let clara_gist = extract_card_gist(&clara, &clara_doc, &clara_steps);
         let clara_cdb = CdbOracleEntry {

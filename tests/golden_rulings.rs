@@ -15,10 +15,10 @@ use ygo_psct_core::{compile_card, compile_card_text};
 
 #[test]
 fn category_a_punctuation_inside_card_and_archetype_names() {
-    let index = CardIndex::builtin_demo_index();
+    let index = CardIndex::cached_corpus_index();
     let text = r#"If "D.D. Crow", "B.E.S. Big Core", or "Number 39: Utopia" is in your GY (Quick Effect): You can discard 1 "U.A. Mighty Slugger"; add 1 "!?" or "7" from your Deck to your hand. You can only use this effect of "D.D. Test" once per turn."#;
 
-    let doc = compile_card_text(text, None, Some(&index));
+    let doc = compile_card_text(text, None, Some(index));
     assert_eq!(doc.reconstruct(), text);
 
     // Must be exactly 1 NumberedEffect and 1 RestrictionBlock — no false splits on `.` or `:` inside quotes!
@@ -64,14 +64,14 @@ fn category_a_punctuation_inside_card_and_archetype_names() {
 
 #[test]
 fn category_b_the_eye_of_timaeus_archetype_vs_card_mention_ruling() {
-    let index = CardIndex::builtin_demo_index();
+    let index = CardIndex::cached_corpus_index();
     let dm_id = 46986414; // Dark Magician
 
     // 1. Inspect The Eye of Timaeus AST directly
     let timaeus = index
         .get_card(1784686)
         .expect("The Eye of Timaeus in index");
-    let timaeus_doc = compile_card(timaeus, Some(&index));
+    let timaeus_doc = compile_card(timaeus, Some(index));
     assert_eq!(timaeus_doc.reconstruct(), timaeus.desc);
 
     let timaeus_entities = timaeus_doc.all_entities();
@@ -133,9 +133,9 @@ fn category_b_the_eye_of_timaeus_archetype_vs_card_mention_ruling() {
 
 #[test]
 fn category_b_longest_match_prefix_disambiguation() {
-    let index = CardIndex::builtin_demo_index();
+    let index = CardIndex::cached_corpus_index();
     let text = r#"Special Summon 1 "Toon Dark Magician Girl", 1 "Dark Magician Girl", or 1 "Dark Magician" from your hand."#;
-    let doc = compile_card_text(text, None, Some(&index));
+    let doc = compile_card_text(text, None, Some(index));
     assert_eq!(doc.reconstruct(), text);
 
     let card_entities: Vec<(u32, &str)> = doc
@@ -159,11 +159,11 @@ fn category_b_longest_match_prefix_disambiguation() {
 
 #[test]
 fn category_c_cost_vs_effect_discard_timing_twin_twisters_vs_dark_world_dealings() {
-    let index = CardIndex::builtin_demo_index();
+    let index = CardIndex::cached_corpus_index();
 
     // Twin Twisters: Discard is Cost (`;`), Target is Target (`;`), Destroy is Resolution
     let twin = index.get_card(43898403).unwrap();
-    let twin_doc = compile_card(twin, Some(&index));
+    let twin_doc = compile_card(twin, Some(index));
     let twin_steps = twin_doc.all_visual_steps();
     assert_eq!(twin_steps.len(), 3);
 
@@ -182,7 +182,7 @@ fn category_c_cost_vs_effect_discard_timing_twin_twisters_vs_dark_world_dealings
 
     // Dark World Dealings: Both Draw and Discard are Resolution steps joined by `ConjunctionKind::Then`
     let dwd = index.get_card(74117290).unwrap();
-    let dwd_doc = compile_card(dwd, Some(&index));
+    let dwd_doc = compile_card(dwd, Some(index));
     let dwd_steps = dwd_doc.all_visual_steps();
     assert_eq!(dwd_steps.len(), 2);
 
@@ -236,11 +236,11 @@ fn category_c_all_four_psct_conjunctions_and_semantics() {
 
 #[test]
 fn category_d_inherent_summon_vs_activated_summon_and_multi_sentence_grouping() {
-    let index = CardIndex::builtin_demo_index();
+    let index = CardIndex::cached_corpus_index();
 
     // Cyber Dragon: Inherent Summon (no `:` or `;`)
     let cydra = index.get_card(70095154).unwrap();
-    let cydra_doc = compile_card(cydra, Some(&index));
+    let cydra_doc = compile_card(cydra, Some(index));
     assert_eq!(cydra_doc.monster_blocks.len(), 1);
     assert!(matches!(
         cydra_doc.monster_blocks[0],
@@ -270,7 +270,7 @@ fn category_d_inherent_summon_vs_activated_summon_and_multi_sentence_grouping() 
 
     // Pendulum dual-box separation on Astrograph Sorcerer
     let astro = index.get_card(76794549).unwrap();
-    let astro_doc = compile_card(astro, Some(&index));
+    let astro_doc = compile_card(astro, Some(index));
     assert_eq!(astro_doc.reconstruct(), astro.desc);
     assert!(!astro_doc.pendulum_blocks.is_empty());
     assert!(!astro_doc.monster_blocks.is_empty());
@@ -278,7 +278,7 @@ fn category_d_inherent_summon_vs_activated_summon_and_multi_sentence_grouping() 
 
 #[test]
 fn requirement_query_engine_level_attribute_race_and_except() {
-    let index = CardIndex::builtin_demo_index();
+    let index = CardIndex::cached_corpus_index();
 
     // "1 Level 4 or lower DARK Spellcaster monster, except \"Magician's Rod\""
     let base = CardQuery::And(vec![
@@ -325,18 +325,34 @@ fn requirement_query_engine_level_attribute_race_and_except() {
             value: 2100,
         },
     ]);
-    let stat_hits: Vec<&str> = index
-        .evaluate_query(&dm_stat_query)
-        .iter()
-        .map(|c| c.name.as_str())
-        .collect();
-    assert_eq!(stat_hits, vec!["Dark Magician"]);
+    let stat_matches = index.evaluate_query(&dm_stat_query);
+    assert!(!stat_matches.is_empty());
+    assert!(stat_matches.iter().all(|c| c.atk == 2500 && c.def == 2100));
+    assert!(stat_matches.iter().any(|c| c.name == "Dark Magician"));
 }
 
 #[test]
 fn svg_card_renderer_supports_all_frame_types_and_link_arrows() {
-    let index = CardIndex::builtin_demo_index();
-    for card in index.cards() {
+    let index = CardIndex::cached_corpus_index();
+    const FRAME_REPRESENTATIVE_IDS: &[u32] = &[
+        46986414, // Normal
+        38033121, // Effect
+        5405694,  // Ritual
+        37818794, // Fusion
+        44508094, // Synchro
+        84013237, // Xyz
+        76794549, // Pendulum (Astrograph Sorcerer)
+        86066372, // Link (Accesscode Talker)
+        23020408, // Spell
+        92714517, // Trap
+        41420027, // Counter Trap
+        90960358, // Toon
+    ];
+    for card in FRAME_REPRESENTATIVE_IDS
+        .iter()
+        .filter_map(|&id| index.get_card(id))
+        .chain(index.cards().iter().take(48))
+    {
         let layout = compute_card_svg_layout(card);
         assert_eq!(layout.card_id, card.id);
         assert_eq!(layout.passcode_str, format!("{:08}", card.id));
@@ -344,7 +360,7 @@ fn svg_card_renderer_supports_all_frame_types_and_link_arrows() {
         assert!(!layout.orb.label.is_empty());
 
         if card.id == 86066372 {
-            let doc = compile_card(card, Some(&index));
+            let doc = compile_card(card, Some(index));
             // Accesscode Talker: Link-4 with 4 active Link Arrow SVG polygons
             assert!(layout.frame.is_link);
             assert!(layout
@@ -358,7 +374,7 @@ fn svg_card_renderer_supports_all_frame_types_and_link_arrows() {
             assert_eq!(doc.all_visual_steps().len(), 4);
         }
         if card.id == 76794549 {
-            let doc = compile_card(card, Some(&index));
+            let doc = compile_card(card, Some(index));
             // Astrograph Sorcerer: Pendulum lore box & tall widened Pendulum artwork region (y=210..866)
             assert!(layout.frame.is_pendulum);
             assert!(!doc.pendulum_blocks.is_empty());
@@ -378,11 +394,11 @@ fn svg_card_renderer_supports_all_frame_types_and_link_arrows() {
 
 #[test]
 fn astrograph_sorcerer_conjoined_dragon_archetypes_and_card_references() {
-    let index = CardIndex::builtin_demo_index();
+    let index = CardIndex::cached_corpus_index();
     let astro = index
         .get_card(76794549)
         .expect("Astrograph Sorcerer exists");
-    let doc = compile_card(astro, Some(&index));
+    let doc = compile_card(astro, Some(index));
     assert_eq!(doc.reconstruct(), astro.desc);
 
     let entities = doc.all_entities();
@@ -448,7 +464,7 @@ fn astrograph_sorcerer_conjoined_dragon_archetypes_and_card_references() {
 
     // Verify replacement effect quotes protect outer punctuation while tagging inner archetype entities
     let replacement_text = r#"When a monster effect is activated (Quick Effect): You can Tribute this card; the activated effect becomes "Destroy 1 "Dark Magician" monster on the field"."#;
-    let rep_doc = compile_card_text(replacement_text, None, Some(&index));
+    let rep_doc = compile_card_text(replacement_text, None, Some(index));
     assert_eq!(rep_doc.reconstruct(), replacement_text);
     let rep_archetypes: Vec<&str> = rep_doc
         .all_entities()

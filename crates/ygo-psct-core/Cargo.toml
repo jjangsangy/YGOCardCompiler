@@ -15,7 +15,6 @@ bitflags.workspace = true
 logos.workspace = true
 rapidfuzz.workspace = true
 serde.workspace = true
-serde_json.workspace = true
 winnow.workspace = true
 
 [[test]]

@@ -1,3 +1,11 @@
+import {
+  FALLBACK_INDEX_RAW_BYTES,
+  type FetchPriority,
+  fetchInitWithPriority,
+  readResponseBytesWithProgress,
+  type StreamProgress,
+} from "./streaming-progress";
+
 const IDB_NAME = "ygo-psct-index-db";
 const IDB_STORE = "index-blobs";
 const INDEX_CACHE_KEY = "cards-index-r13-v3";
@@ -9,9 +17,17 @@ export const EXPECTED_INDEX_SNAPSHOT_VERSION = 3;
 /** 24-hour TTL (86,400,000 ms) for client-side popularity caches in IndexedDB. */
 export const POPULARITY_TTL_MS = 86_400_000;
 
+export type { FetchPriority, StreamProgress };
+
+export interface LoadIndexOptions {
+  forceRefresh?: boolean;
+  priority?: FetchPriority;
+  onProgress?: (progress: StreamProgress) => void;
+}
+
 export interface IndexLoadTelemetry {
-  bytes: Uint8Array | null;
-  source: "idb-hit" | "network-stored" | "builtin";
+  bytes: Uint8Array;
+  source: "idb-hit" | "network-stored";
   byteLength: number;
 }
 
@@ -59,12 +75,19 @@ function isValidIndexBuffer(
 
 /**
  * Fetches or retrieves `cards-index.bin` from IndexedDB (`ygo-psct-index-db`)
- * without blocking on `manifest.json`, validating the 4-byte binary schema version
- * header and supporting `forceRefresh` to self-heal if deserialization ever fails.
+ * without blocking on `manifest.json`, streaming response bytes with progress
+ * reporting, validating the 4-byte binary schema version header, and throwing
+ * an explicit error on failure rather than degrading silently.
  */
 export async function loadIndexBinWithCache(
-  forceRefresh = false,
+  options: boolean | LoadIndexOptions = false,
 ): Promise<IndexLoadTelemetry> {
+  const opts: LoadIndexOptions =
+    typeof options === "boolean" ? { forceRefresh: options } : options;
+  const forceRefresh = Boolean(opts.forceRefresh);
+  const priority = opts.priority;
+  const onProgress = opts.onProgress;
+
   let db: IDBDatabase | null = null;
   try {
     db = await openIndexIdb();
@@ -77,6 +100,13 @@ export async function loadIndexBinWithCache(
       const cached = await idbGet<ArrayBuffer>(db, INDEX_CACHE_KEY);
       if (isValidIndexBuffer(cached)) {
         void pruneStaleIndexKeys(db).catch(() => {});
+        onProgress?.({
+          loadedBytes: cached.byteLength,
+          totalBytes: cached.byteLength,
+          ratio: 1,
+          source: "idb-hit",
+          isEstimated: false,
+        });
         return {
           bytes: new Uint8Array(cached),
           source: "idb-hit",
@@ -88,47 +118,64 @@ export async function loadIndexBinWithCache(
     }
   }
 
-  try {
-    const resp = await fetch("/data/cards-index.bin", {
-      cache: forceRefresh ? "no-cache" : "default",
-    });
-    if (!resp.ok) {
-      throw new Error(`HTTP ${resp.status}`);
-    }
-    let buf = await maybeDecompressGzip(await resp.arrayBuffer());
-    if (!isValidIndexBuffer(buf) && !forceRefresh) {
-      const retryResp = await fetch("/data/cards-index.bin", {
-        cache: "no-cache",
-      });
-      if (retryResp.ok) {
-        buf = await maybeDecompressGzip(await retryResp.arrayBuffer());
-      }
-    }
-    if (!isValidIndexBuffer(buf)) {
-      throw new Error("Invalid cards-index.bin version header");
-    }
-    if (db) {
-      void idbPut(db, INDEX_CACHE_KEY, buf).catch(() => {});
-      void pruneStaleIndexKeys(db).catch(() => {});
-    }
-    return {
-      bytes: new Uint8Array(buf),
-      source: "network-stored",
-      byteLength: buf.byteLength,
-    };
-  } catch {
-    return {
-      bytes: null,
-      source: "builtin",
-      byteLength: 0,
-    };
+  const resp = await fetch(
+    "/data/cards-index.bin",
+    fetchInitWithPriority(
+      { cache: forceRefresh ? "no-cache" : "default" },
+      priority,
+    ),
+  );
+  if (!resp.ok) {
+    throw new Error(`Failed to fetch cards-index.bin (HTTP ${resp.status})`);
   }
+
+  let buf = await maybeDecompressGzip(
+    await readResponseBytesWithProgress(
+      resp,
+      FALLBACK_INDEX_RAW_BYTES,
+      onProgress,
+    ),
+  );
+  if (!isValidIndexBuffer(buf) && !forceRefresh) {
+    const retryResp = await fetch(
+      "/data/cards-index.bin",
+      fetchInitWithPriority({ cache: "no-cache" }, priority),
+    );
+    if (!retryResp.ok) {
+      throw new Error(
+        `Failed to refresh cards-index.bin (HTTP ${retryResp.status})`,
+      );
+    }
+    buf = await maybeDecompressGzip(
+      await readResponseBytesWithProgress(
+        retryResp,
+        FALLBACK_INDEX_RAW_BYTES,
+        onProgress,
+      ),
+    );
+  }
+  if (!isValidIndexBuffer(buf)) {
+    throw new Error(
+      `Invalid cards-index.bin header (expected snapshot v${EXPECTED_INDEX_SNAPSHOT_VERSION})`,
+    );
+  }
+  if (db) {
+    void idbPut(db, INDEX_CACHE_KEY, buf).catch(() => {});
+    void pruneStaleIndexKeys(db).catch(() => {});
+  }
+  return {
+    bytes: new Uint8Array(buf),
+    source: "network-stored",
+    byteLength: buf.byteLength,
+  };
 }
 
 /**
  * Loads `/data/popularity.bin` (or its 24h IDB cache) from IndexedDB.
  */
-export async function loadLocalPopularityWithCache(): Promise<PopularityLoadTelemetry> {
+export async function loadLocalPopularityWithCache(
+  priority?: FetchPriority,
+): Promise<PopularityLoadTelemetry> {
   const nowMs = Date.now();
   let db: IDBDatabase | null = null;
   try {
@@ -137,7 +184,7 @@ export async function loadLocalPopularityWithCache(): Promise<PopularityLoadTele
     db = null;
   }
 
-  const sidecarRes = await loadPopularitySidecar(db, nowMs);
+  const sidecarRes = await loadPopularitySidecar(db, nowMs, priority);
   if (db) {
     void pruneStaleIndexKeys(db).catch(() => {});
   }
@@ -153,13 +200,16 @@ export async function loadLocalPopularityWithCache(): Promise<PopularityLoadTele
  * Loads `/data/popularity.bin` with a 24-hour (`86,400,000` ms) IndexedDB cache
  * and graceful offline fallback.
  */
-export async function loadPopularityDataWithCache(): Promise<PopularityLoadTelemetry> {
-  return loadLocalPopularityWithCache();
+export async function loadPopularityDataWithCache(
+  priority?: FetchPriority,
+): Promise<PopularityLoadTelemetry> {
+  return loadLocalPopularityWithCache(priority);
 }
 
 async function loadPopularitySidecar(
   db: IDBDatabase | null,
   nowMs: number,
+  priority?: FetchPriority,
 ): Promise<{
   bytes: Uint8Array | null;
   source: "idb-hit" | "network-stored" | "unavailable";
@@ -188,7 +238,10 @@ async function loadPopularitySidecar(
   }
 
   try {
-    const resp = await fetch("/data/popularity.bin");
+    const resp = await fetch(
+      "/data/popularity.bin",
+      fetchInitWithPriority({}, priority),
+    );
     if (!resp.ok) {
       throw new Error(`HTTP ${resp.status}`);
     }
@@ -221,20 +274,48 @@ async function loadPopularitySidecar(
   };
 }
 
+const IDB_OP_TIMEOUT_MS = 3_000;
+
 function openIndexIdb(): Promise<IDBDatabase> {
   return new Promise((resolve, reject) => {
-    if (!("indexedDB" in window)) {
+    if (typeof window === "undefined" || !("indexedDB" in window)) {
       reject(new Error("IndexedDB unavailable"));
       return;
     }
-    const req = indexedDB.open(IDB_NAME, 1);
+    let settled = false;
+    const finish = (fn: () => void) => {
+      if (settled) {
+        return;
+      }
+      settled = true;
+      clearTimeout(timer);
+      fn();
+    };
+    const timer = setTimeout(() => {
+      finish(() => reject(new Error("IDB open timed out")));
+    }, IDB_OP_TIMEOUT_MS);
+
+    let req: IDBOpenDBRequest;
+    try {
+      req = indexedDB.open(IDB_NAME, 1);
+    } catch (err) {
+      finish(() => reject(err));
+      return;
+    }
     req.onupgradeneeded = () => {
       if (!req.result.objectStoreNames.contains(IDB_STORE)) {
         req.result.createObjectStore(IDB_STORE);
       }
     };
-    req.onsuccess = () => resolve(req.result);
-    req.onerror = () => reject(req.error ?? new Error("IDB open failed"));
+    req.onsuccess = () => {
+      const db = req.result;
+      db.onversionchange = () => db.close();
+      finish(() => resolve(db));
+    };
+    req.onblocked = () =>
+      finish(() => reject(new Error("IDB open blocked by another tab")));
+    req.onerror = () =>
+      finish(() => reject(req.error ?? new Error("IDB open failed")));
   });
 }
 
@@ -243,10 +324,30 @@ function idbGet<T = ArrayBuffer>(
   key: string,
 ): Promise<T | undefined> {
   return new Promise((resolve, reject) => {
-    const tx = db.transaction(IDB_STORE, "readonly");
-    const req = tx.objectStore(IDB_STORE).get(key);
-    req.onsuccess = () => resolve(req.result as T | undefined);
-    req.onerror = () => reject(req.error ?? new Error("IDB get failed"));
+    let settled = false;
+    const finish = (fn: () => void) => {
+      if (settled) {
+        return;
+      }
+      settled = true;
+      clearTimeout(timer);
+      fn();
+    };
+    const timer = setTimeout(() => {
+      finish(() => reject(new Error("IDB get timed out")));
+    }, IDB_OP_TIMEOUT_MS);
+
+    let req: IDBRequest;
+    try {
+      const tx = db.transaction(IDB_STORE, "readonly");
+      req = tx.objectStore(IDB_STORE).get(key);
+    } catch (err) {
+      finish(() => reject(err));
+      return;
+    }
+    req.onsuccess = () => finish(() => resolve(req.result as T | undefined));
+    req.onerror = () =>
+      finish(() => reject(req.error ?? new Error("IDB get failed")));
   });
 }
 

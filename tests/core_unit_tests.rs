@@ -243,9 +243,9 @@ pub mod parser_tests {
         use ygo_psct_core::query::{CardCategoryFilter, CardQuery, CmpOp};
         use ygo_psct_core::types::{Attribute, Block, Race};
 
-        let index = CardIndex::builtin_demo_index();
+        let index = CardIndex::cached_corpus_index();
         let rokket_loader_text = "If this card is Normal or Special Summoned: You can add 1 Level 7 DARK Dragon monster from your Deck to your hand, also you cannot Special Summon from the Extra Deck for the rest of this turn, except DARK monsters. You can target 1 face-up monster on the field and declare 1 Attribute; that monster becomes that Attribute until the end of this turn. You can only use each effect of \"Rokket Loader\" once per turn.";
-        let doc = compile_card_text(rokket_loader_text, None, Some(&index));
+        let doc = compile_card_text(rokket_loader_text, None, Some(index));
         assert_eq!(doc.reconstruct(), rokket_loader_text);
 
         let Block::NumberedEffect { sentences, .. } = &doc.monster_blocks[0] else {
@@ -402,7 +402,24 @@ pub mod ner_tests {
 
     #[test]
     fn lookup_single_card_id_and_annotate_clause_do_not_initialize_full_automaton() {
-        let index = CardIndex::builtin_demo_index();
+        let full = CardIndex::cached_corpus_index();
+        let sample_cards: Vec<_> = [46986414u32, 38033121, 92714517, 23020408, 47222536]
+            .into_iter()
+            .filter_map(|id| full.get_card(id).cloned())
+            .collect();
+        let index = CardIndex::from_cards_and_archetypes(
+            sample_cards,
+            vec![
+                ygo_psct_core::archetype::ArchetypeEntry {
+                    setcode: 0x17f,
+                    name: "Labrynth".to_string(),
+                },
+                ygo_psct_core::archetype::ArchetypeEntry {
+                    setcode: 0x182,
+                    name: "Tearlaments".to_string(),
+                },
+            ],
+        );
         let ner = index.ner();
         assert!(
             !ner.is_automaton_initialized(),
@@ -552,9 +569,17 @@ pub mod svg_card_tests {
         assert!(short_spell_px >= 31.0);
         assert!(long_spell_px >= 26.5);
 
-        // Verify across builtin demo index
-        let index = CardIndex::builtin_demo_index();
-        for card in index.cards() {
+        // Verify across a bounded representative slice of the cached corpus index
+        let index = CardIndex::cached_corpus_index();
+        const SAMPLE_IDS: &[u32] = &[
+            46986414, 38033121, 23020408, 47222536, 1784686, 43898403, 70095154, 84013237,
+            76794549, 86066372, 92714517, 37818794, 44508094, 84815190, 29301450, 14558127,
+        ];
+        for card in SAMPLE_IDS
+            .iter()
+            .filter_map(|&id| index.get_card(id))
+            .chain(index.cards().iter().take(48))
+        {
             let layout = compute_card_svg_layout(card);
             assert!(
                 layout.lore_box.font_size_px >= 26.5,
@@ -833,9 +858,73 @@ pub mod db_tests {
     use ygo_psct_core::fuzzy::PreparedQuery;
     use ygo_psct_core::query::CardSearchFilter;
 
+    fn sample_small_corpus_index() -> CardIndex {
+        let full = CardIndex::cached_corpus_index();
+        const SAMPLE_IDS: &[u32] = &[
+            46986414, // Dark Magician
+            38033121, // Dark Magician Girl
+            90960358, // Toon Dark Magician Girl
+            7084129,  // Magician's Rod
+            23020408, // Soul Servant
+            47222536, // Dark Magical Circle
+            1784686,  // The Eye of Timaeus
+            89631139, // Blue-Eyes White Dragon
+            86066372, // Accesscode Talker
+            92714517, // Big Welcome Labrynth
+            76794549, // Astrograph Sorcerer
+            84013237, // Number 39: Utopia
+            43898403, // Twin Twisters
+            70095154, // Cyber Dragon
+            23893227, // Cyber Dragon Core
+            29301450, // S:P Little Knight
+            14558127, // Ash Blossom & Joyous Spring
+            37818794, // Red-Eyes Dark Dragoon
+            44508094, // Stardust Dragon
+            84815190, // Baronne de Fleur
+        ];
+        let cards: Vec<CardData> = SAMPLE_IDS
+            .iter()
+            .filter_map(|&id| full.get_card(id).cloned())
+            .collect();
+        let archetypes = vec![
+            ArchetypeEntry {
+                setcode: 0x10a2,
+                name: "Dark Magician".to_string(),
+            },
+            ArchetypeEntry {
+                setcode: 0x30a2,
+                name: "Dark Magician Girl".to_string(),
+            },
+            ArchetypeEntry {
+                setcode: 0xdd,
+                name: "Blue-Eyes".to_string(),
+            },
+            ArchetypeEntry {
+                setcode: 0x17f,
+                name: "Labrynth".to_string(),
+            },
+        ];
+        CardIndex::from_cards_and_archetypes(cards, archetypes)
+    }
+
+    #[test]
+    fn cached_corpus_index_returns_same_static_pointer_and_loads_full_corpus() {
+        let first = CardIndex::cached_corpus_index();
+        let second = CardIndex::cached_corpus_index();
+        assert!(
+            std::ptr::eq(first, second),
+            "CardIndex::cached_corpus_index() must return the exact same OnceLock-cached &'static reference"
+        );
+        assert!(
+            first.cards().len() > 14_000,
+            "Full corpus index must contain >14,000 cards, got {}",
+            first.cards().len()
+        );
+    }
+
     #[test]
     fn bincode_snapshot_enforces_version_header_and_rejects_stale_v1_bytes() {
-        let index = CardIndex::builtin_demo_index();
+        let index = sample_small_corpus_index();
         let mut bytes = index.to_bincode_bytes().expect("serialize v3 snapshot");
         assert!(bytes.len() > 64);
         assert_eq!(
@@ -866,9 +955,396 @@ pub mod db_tests {
     }
 
     #[test]
+    fn snapshot_version_is_consistent_across_rust_ts_binary_and_build_artifacts() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+
+        // 1. TypeScript `EXPECTED_INDEX_SNAPSHOT_VERSION` and `INDEX_CACHE_KEY` must match Rust's
+        //    `CARD_INDEX_SNAPSHOT_VERSION`.
+        let idb_ts_path = root.join("web/src/index-idb-cache.ts");
+        let idb_ts =
+            std::fs::read_to_string(&idb_ts_path).expect("read web/src/index-idb-cache.ts");
+        let ts_version: u32 = idb_ts
+            .lines()
+            .find_map(|line| {
+                let trimmed = line.trim();
+                let rhs = trimmed.strip_prefix("export const EXPECTED_INDEX_SNAPSHOT_VERSION =")?;
+                rhs.trim().trim_end_matches(';').parse::<u32>().ok()
+            })
+            .expect("parse EXPECTED_INDEX_SNAPSHOT_VERSION from web/src/index-idb-cache.ts");
+        assert_eq!(
+            ts_version, CARD_INDEX_SNAPSHOT_VERSION,
+            "web/src/index-idb-cache.ts EXPECTED_INDEX_SNAPSHOT_VERSION ({ts_version}) must match Rust CARD_INDEX_SNAPSHOT_VERSION ({CARD_INDEX_SNAPSHOT_VERSION})"
+        );
+
+        let cache_key_version: u32 = idb_ts
+            .lines()
+            .find_map(|line| {
+                let trimmed = line.trim();
+                let rhs = trimmed.strip_prefix("const INDEX_CACHE_KEY =")?;
+                let quoted = rhs.trim().trim_end_matches(';').trim_matches('"');
+                let (_, suffix) = quoted.rsplit_once("-v")?;
+                suffix.parse::<u32>().ok()
+            })
+            .expect(
+                "parse -v<N> version suffix from INDEX_CACHE_KEY in web/src/index-idb-cache.ts",
+            );
+        assert_eq!(
+            cache_key_version, CARD_INDEX_SNAPSHOT_VERSION,
+            "INDEX_CACHE_KEY version suffix (-v{cache_key_version}) must match Rust CARD_INDEX_SNAPSHOT_VERSION ({CARD_INDEX_SNAPSHOT_VERSION})"
+        );
+
+        // 2. Canonical `web/public/data/cards-index.bin` header must match `CARD_INDEX_SNAPSHOT_VERSION`
+        //    and deserialize into the full >14,000-card corpus.
+        let public_bin_path = root.join("web/public/data/cards-index.bin");
+        let public_bytes =
+            std::fs::read(&public_bin_path).expect("read web/public/data/cards-index.bin");
+        assert!(public_bytes.len() >= 8);
+        let public_header = u32::from_le_bytes([
+            public_bytes[0],
+            public_bytes[1],
+            public_bytes[2],
+            public_bytes[3],
+        ]);
+        assert_eq!(
+            public_header, CARD_INDEX_SNAPSHOT_VERSION,
+            "web/public/data/cards-index.bin header v{public_header} != CARD_INDEX_SNAPSHOT_VERSION v{CARD_INDEX_SNAPSHOT_VERSION}"
+        );
+        let full = CardIndex::cached_corpus_index();
+        assert!(
+            full.cards().len() > 14_000,
+            "Expected >14,000 cards in full corpus index, got {}",
+            full.cards().len()
+        );
+
+        // 3. If `web/dist/data/cards-index.bin` exists, it must not lag behind `CARD_INDEX_SNAPSHOT_VERSION`.
+        let dist_bin_path = root.join("web/dist/data/cards-index.bin");
+        if dist_bin_path.exists() {
+            let dist_bytes =
+                std::fs::read(&dist_bin_path).expect("read web/dist/data/cards-index.bin");
+            assert!(dist_bytes.len() >= 8);
+            let dist_header =
+                u32::from_le_bytes([dist_bytes[0], dist_bytes[1], dist_bytes[2], dist_bytes[3]]);
+            assert_eq!(
+                dist_header, CARD_INDEX_SNAPSHOT_VERSION,
+                "Stale web/dist/data/cards-index.bin header v{dist_header} != CARD_INDEX_SNAPSHOT_VERSION v{CARD_INDEX_SNAPSHOT_VERSION} — run `cd web && bun run build`"
+            );
+        }
+
+        // 4. If `web/src/pkg/ygo_psct_wasm_bg.wasm` exists, fail loudly unless:
+        //    - `web/src/pkg/ygo_psct_wasm.js` exports `card_index_snapshot_version`
+        //    - the compiled WASM export `card_index_snapshot_version` actually returns
+        //      `CARD_INDEX_SNAPSHOT_VERSION`.
+        let wasm_path = root.join("web/src/pkg/ygo_psct_wasm_bg.wasm");
+        let pkg_wasm_bytes = if wasm_path.exists() {
+            let js_path = root.join("web/src/pkg/ygo_psct_wasm.js");
+            let js_src = std::fs::read_to_string(&js_path)
+                .expect("read web/src/pkg/ygo_psct_wasm.js alongside ygo_psct_wasm_bg.wasm");
+            assert!(
+                js_src
+                    .lines()
+                    .any(|l| l.trim_start().starts_with("export function card_index_snapshot_version(")),
+                "web/src/pkg/ygo_psct_wasm.js must export `card_index_snapshot_version` — run `cd web && bun run build:wasm`"
+            );
+            assert!(
+                js_src.contains("wasm.card_index_snapshot_version()"),
+                "web/src/pkg/ygo_psct_wasm.js must delegate `card_index_snapshot_version()` to `wasm.card_index_snapshot_version()`"
+            );
+
+            let wasm_bytes =
+                std::fs::read(&wasm_path).expect("read web/src/pkg/ygo_psct_wasm_bg.wasm");
+            let wasm_version =
+                decode_wasm_exported_const_u32(&wasm_bytes, "card_index_snapshot_version")
+                    .unwrap_or_else(|err| {
+                        panic!(
+                            "Failed to verify compiled `card_index_snapshot_version` in web/src/pkg/ygo_psct_wasm_bg.wasm: {err} — run `cd web && bun run build:wasm`"
+                        )
+                    });
+            assert_eq!(
+                wasm_version, CARD_INDEX_SNAPSHOT_VERSION,
+                "Stale web/src/pkg/ygo_psct_wasm_bg.wasm returns card_index_snapshot_version() = v{wasm_version} != Rust CARD_INDEX_SNAPSHOT_VERSION v{CARD_INDEX_SNAPSHOT_VERSION} — run `cd web && bun run build:wasm`"
+            );
+            Some(wasm_bytes)
+        } else {
+            None
+        };
+
+        // 5. If `web/dist/assets/*.wasm` exists, verify it returns `CARD_INDEX_SNAPSHOT_VERSION`
+        //    and stays byte-identical to `web/src/pkg/ygo_psct_wasm_bg.wasm`.
+        let dist_assets_dir = root.join("web/dist/assets");
+        if dist_assets_dir.is_dir() {
+            let mut dist_wasm_paths: Vec<std::path::PathBuf> = std::fs::read_dir(&dist_assets_dir)
+                .expect("read web/dist/assets")
+                .filter_map(|entry| {
+                    let path = entry.ok()?.path();
+                    (path.extension().and_then(|e| e.to_str()) == Some("wasm")).then_some(path)
+                })
+                .collect();
+            dist_wasm_paths.sort();
+            if dist_bin_path.exists() {
+                assert!(
+                    !dist_wasm_paths.is_empty(),
+                    "web/dist/data/cards-index.bin exists but web/dist/assets contains no .wasm binary — run `cd web && bun run build`"
+                );
+            }
+            for dist_wasm_path in dist_wasm_paths {
+                let dist_wasm_bytes = std::fs::read(&dist_wasm_path)
+                    .unwrap_or_else(|e| panic!("read {}: {e}", dist_wasm_path.display()));
+                let dist_wasm_version =
+                    decode_wasm_exported_const_u32(&dist_wasm_bytes, "card_index_snapshot_version")
+                        .unwrap_or_else(|err| {
+                            panic!(
+                                "Failed to verify compiled `card_index_snapshot_version` in {}: {err} — run `cd web && bun run build`",
+                                dist_wasm_path.display()
+                            )
+                        });
+                assert_eq!(
+                    dist_wasm_version, CARD_INDEX_SNAPSHOT_VERSION,
+                    "Stale {} returns card_index_snapshot_version() = v{dist_wasm_version} != CARD_INDEX_SNAPSHOT_VERSION v{CARD_INDEX_SNAPSHOT_VERSION} — run `cd web && bun run build`",
+                    dist_wasm_path.display()
+                );
+                if let Some(ref pkg_bytes) = pkg_wasm_bytes {
+                    assert_eq!(
+                        dist_wasm_bytes, *pkg_bytes,
+                        "Stale {} differs from web/src/pkg/ygo_psct_wasm_bg.wasm — run `cd web && bun run build`",
+                        dist_wasm_path.display()
+                    );
+                }
+            }
+        }
+    }
+
+    /// Decodes a WebAssembly 1.0/2.0 binary's Import, Export, and Code sections to read the
+    /// constant `i32.const` return value of a zero-argument exported function.
+    fn decode_wasm_exported_const_u32(bytes: &[u8], export_name: &str) -> Result<u32, String> {
+        fn read_u8(bytes: &[u8], pos: &mut usize) -> Result<u8, String> {
+            let b = *bytes
+                .get(*pos)
+                .ok_or_else(|| format!("unexpected EOF at byte {}", *pos))?;
+            *pos += 1;
+            Ok(b)
+        }
+
+        fn read_uleb128(bytes: &[u8], pos: &mut usize) -> Result<u64, String> {
+            let mut result = 0u64;
+            let mut shift = 0u32;
+            loop {
+                let byte = read_u8(bytes, pos)?;
+                result |= u64::from(byte & 0x7f)
+                    .checked_shl(shift)
+                    .ok_or_else(|| "uleb128 overflow".to_string())?;
+                if (byte & 0x80) == 0 {
+                    return Ok(result);
+                }
+                shift += 7;
+                if shift >= 64 {
+                    return Err("uleb128 exceeds 64 bits".to_string());
+                }
+            }
+        }
+
+        fn read_sleb128_i32(bytes: &[u8], pos: &mut usize) -> Result<i32, String> {
+            let mut result = 0i64;
+            let mut shift = 0u32;
+            loop {
+                let byte = read_u8(bytes, pos)?;
+                result |= i64::from(byte & 0x7f) << shift;
+                shift += 7;
+                if (byte & 0x80) == 0 {
+                    if shift < 64 && (byte & 0x40) != 0 {
+                        result |= !0i64 << shift;
+                    }
+                    return i32::try_from(result)
+                        .map_err(|_| format!("sleb128 value {result} overflows i32"));
+                }
+                if shift >= 35 {
+                    return Err("sleb128 exceeds 32-bit encoding".to_string());
+                }
+            }
+        }
+
+        fn skip_limits(bytes: &[u8], pos: &mut usize) -> Result<(), String> {
+            let flags = read_u8(bytes, pos)?;
+            let _min = read_uleb128(bytes, pos)?;
+            if (flags & 0x01) != 0 {
+                let _max = read_uleb128(bytes, pos)?;
+            }
+            Ok(())
+        }
+
+        if bytes.len() < 8 || &bytes[0..4] != b"\0asm" || bytes[4..8] != [1, 0, 0, 0] {
+            return Err("invalid WebAssembly binary header".to_string());
+        }
+
+        let mut pos = 8usize;
+        let mut num_imported_funcs = 0usize;
+        let mut exported_func_idx: Option<usize> = None;
+
+        while pos < bytes.len() {
+            let section_id = read_u8(bytes, &mut pos)?;
+            let section_len = usize::try_from(read_uleb128(bytes, &mut pos)?)
+                .map_err(|_| "section length overflow".to_string())?;
+            let section_end = pos
+                .checked_add(section_len)
+                .filter(|&end| end <= bytes.len())
+                .ok_or_else(|| format!("section {section_id} extends past EOF"))?;
+            let payload = &bytes[pos..section_end];
+            pos = section_end;
+
+            match section_id {
+                // Import section: count imported functions so export func indices map to Code entries.
+                2 => {
+                    let mut p = 0usize;
+                    let count = read_uleb128(payload, &mut p)?;
+                    for _ in 0..count {
+                        let mod_len = read_uleb128(payload, &mut p)? as usize;
+                        p = p
+                            .checked_add(mod_len)
+                            .filter(|&e| e <= payload.len())
+                            .ok_or_else(|| "import module name out of bounds".to_string())?;
+                        let name_len = read_uleb128(payload, &mut p)? as usize;
+                        p = p
+                            .checked_add(name_len)
+                            .filter(|&e| e <= payload.len())
+                            .ok_or_else(|| "import field name out of bounds".to_string())?;
+                        let kind = read_u8(payload, &mut p)?;
+                        match kind {
+                            0x00 => {
+                                let _type_idx = read_uleb128(payload, &mut p)?;
+                                num_imported_funcs += 1;
+                            }
+                            0x01 => {
+                                let _reftype = read_u8(payload, &mut p)?;
+                                skip_limits(payload, &mut p)?;
+                            }
+                            0x02 => skip_limits(payload, &mut p)?,
+                            0x03 => {
+                                let _valtype = read_u8(payload, &mut p)?;
+                                let _mutability = read_u8(payload, &mut p)?;
+                            }
+                            0x04 => {
+                                let _attr = read_u8(payload, &mut p)?;
+                                let _type_idx = read_uleb128(payload, &mut p)?;
+                            }
+                            other => {
+                                return Err(format!("unsupported WASM import kind 0x{other:02x}"));
+                            }
+                        }
+                    }
+                }
+                // Export section: locate the exported function index by name.
+                7 => {
+                    let mut p = 0usize;
+                    let count = read_uleb128(payload, &mut p)?;
+                    for _ in 0..count {
+                        let name_len = read_uleb128(payload, &mut p)? as usize;
+                        let name_end = p
+                            .checked_add(name_len)
+                            .filter(|&e| e <= payload.len())
+                            .ok_or_else(|| "export name out of bounds".to_string())?;
+                        let name = &payload[p..name_end];
+                        p = name_end;
+                        let kind = read_u8(payload, &mut p)?;
+                        let index = read_uleb128(payload, &mut p)? as usize;
+                        if kind == 0x00 && name == export_name.as_bytes() {
+                            exported_func_idx = Some(index);
+                        }
+                    }
+                }
+                // Code section: inspect the body of the exported defined function.
+                10 => {
+                    let func_idx = exported_func_idx.ok_or_else(|| {
+                        format!("WASM binary does not export function `{export_name}`")
+                    })?;
+                    let defined_idx = func_idx.checked_sub(num_imported_funcs).ok_or_else(|| {
+                        format!(
+                            "exported function `{export_name}` (idx {func_idx}) is an import, not a defined function"
+                        )
+                    })?;
+                    let mut p = 0usize;
+                    let code_count = read_uleb128(payload, &mut p)? as usize;
+                    if defined_idx >= code_count {
+                        return Err(format!(
+                            "defined function index {defined_idx} out of range (code_count={code_count})"
+                        ));
+                    }
+                    for i in 0..code_count {
+                        let body_len = read_uleb128(payload, &mut p)? as usize;
+                        let body_end = p
+                            .checked_add(body_len)
+                            .filter(|&e| e <= payload.len())
+                            .ok_or_else(|| "function body out of bounds".to_string())?;
+                        let body = &payload[p..body_end];
+                        p = body_end;
+                        if i == defined_idx {
+                            let mut bp = 0usize;
+                            let local_decl_count = read_uleb128(body, &mut bp)?;
+                            for _ in 0..local_decl_count {
+                                let _n = read_uleb128(body, &mut bp)?;
+                                let _valtype = read_u8(body, &mut bp)?;
+                            }
+                            let opcode = read_u8(body, &mut bp)?;
+                            if opcode != 0x41 {
+                                return Err(format!(
+                                    "expected `i32.const` (0x41) in `{export_name}`, found opcode 0x{opcode:02x}"
+                                ));
+                            }
+                            let value = read_sleb128_i32(body, &mut bp)?;
+                            let tail = &body[bp..];
+                            if tail != [0x0b] && tail != [0x0f, 0x0b] {
+                                return Err(format!(
+                                    "unexpected trailing instructions in `{export_name}`: {tail:02x?}"
+                                ));
+                            }
+                            return Ok(value as u32);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        Err(format!(
+            "WASM binary missing Code section or exported function `{export_name}`"
+        ))
+    }
+
+    #[test]
+    fn wasm_const_u32_decoder_extracts_constant_and_fails_loudly_on_missing_export() {
+        // Minimal valid WASM module: 1 imported func (idx 0), 1 defined func (idx 1)
+        // exported as "card_index_snapshot_version" returning `i32.const 42; end`.
+        let mut wasm = Vec::new();
+        wasm.extend_from_slice(b"\0asm");
+        wasm.extend_from_slice(&[1, 0, 0, 0]);
+        // Import section (id=2): 1 imported func ("env"."f", kind=0, type=0)
+        wasm.extend_from_slice(&[2, 9, 1, 3, b'e', b'n', b'v', 1, b'f', 0x00, 0x00]);
+        // Export section (id=7): 1 export ("card_index_snapshot_version", kind=0, func_idx=1)
+        let export_name = b"card_index_snapshot_version";
+        let mut export_sec = Vec::new();
+        export_sec.push(1);
+        export_sec.push(export_name.len() as u8);
+        export_sec.extend_from_slice(export_name);
+        export_sec.push(0x00);
+        export_sec.push(1);
+        wasm.push(7);
+        wasm.push(export_sec.len() as u8);
+        wasm.extend_from_slice(&export_sec);
+        // Code section (id=10): 1 body: 0 locals, i32.const 42 (0x41 0x2a), end (0x0b)
+        wasm.extend_from_slice(&[10, 6, 1, 4, 0x00, 0x41, 42, 0x0b]);
+
+        assert_eq!(
+            decode_wasm_exported_const_u32(&wasm, "card_index_snapshot_version"),
+            Ok(42)
+        );
+        assert!(
+            decode_wasm_exported_const_u32(&wasm, "nonexistent_export").is_err(),
+            "missing export must return Err rather than silently passing"
+        );
+    }
+
+    #[test]
     fn from_snapshot_handles_mismatched_column_lengths_and_invalid_utf8_boundaries_without_panicking(
     ) {
-        let index = CardIndex::builtin_demo_index();
+        let index = sample_small_corpus_index();
         let mut snap = index.to_snapshot();
         // Truncate one column and corrupt UTF-8 slice boundaries with a multi-byte character
         snap.atks.truncate(2);
@@ -885,13 +1361,14 @@ pub mod db_tests {
 
     #[test]
     fn card_sort_metrics_and_score_card_fuzzy_use_precomputed_index_tables() {
-        let mut index = CardIndex::builtin_demo_index();
+        let mut index = sample_small_corpus_index();
         index.set_popularity_ranks(&[(46986414, 5), (89631139, 12)]);
 
         let (dm_pop, dm_cent, dm_rel) = index.card_sort_metrics(46986414);
         assert_eq!(dm_pop, index.card_popularity_score(46986414));
         assert_eq!(dm_cent, index.card_centrality_score(46986414));
-        assert_eq!(dm_rel, 34);
+        assert_eq!(dm_rel, index.get_card(46986414).unwrap().release_date);
+        assert!(dm_rel > 0);
 
         let q = PreparedQuery::new("dark magician");
         let dm_score = index
@@ -906,7 +1383,7 @@ pub mod db_tests {
     #[test]
     fn popularity_score_uses_pure_pop_ranks_without_centrality_mixing_and_falls_back_when_unranked()
     {
-        let mut index = CardIndex::builtin_demo_index();
+        let mut index = sample_small_corpus_index();
         // Before loading popularity ranks, unranked cards fall back to PSCT centrality
         let dm_cent = index.card_centrality_score(46986414) as u64;
         assert!(dm_cent > 0);
@@ -938,7 +1415,7 @@ pub mod db_tests {
     fn rc_make_mut_popularity_sidecar_mutates_in_place_without_deep_cloning() {
         use std::rc::Rc;
 
-        let mut idx_rc = Rc::new(CardIndex::builtin_demo_index());
+        let mut idx_rc = Rc::new(sample_small_corpus_index());
         assert_eq!(Rc::strong_count(&idx_rc), 1);
         let rc_ptr_before = Rc::as_ptr(&idx_rc);
         let cards_ptr_before = idx_rc.cards().as_ptr();
@@ -963,10 +1440,10 @@ pub mod db_tests {
 
     #[test]
     fn fuzzy_entries_are_lazily_initialized_only_on_non_empty_fuzzy_queries() {
-        let index = CardIndex::builtin_demo_index();
+        let index = sample_small_corpus_index();
         assert!(
             !index.is_fuzzy_entries_initialized(),
-            "builtin_demo_index must not eagerly build fuzzy_entries during mount"
+            "CardIndex construction must not eagerly build fuzzy_entries during mount"
         );
 
         let snap_bytes = index.to_bincode_bytes().expect("serialize snapshot");
@@ -1713,11 +2190,11 @@ pub mod query_tests {
 
     #[test]
     fn winnow_extracts_compound_archetype_stat_and_disjunctive_queries() {
-        let index = CardIndex::builtin_demo_index();
+        let index = CardIndex::cached_corpus_index();
 
         // 1. Compound Archetype + Race + SubType (`"Number" Dragon Xyz Monster`)
         let numeron = r#"Special Summon 1 "Number" Dragon Xyz Monster from your Extra Deck"#;
-        let num_queries = extract_queries_from_clause(numeron, &index);
+        let num_queries = extract_queries_from_clause(numeron, index);
         assert_eq!(num_queries.len(), 1);
         assert_eq!(
             num_queries[0].1,
@@ -1734,7 +2211,7 @@ pub mod query_tests {
         // 2. Pre-quote Level + Archetype (`1 Level 4 or lower "Dark Magician" monster`)
         let pre_level =
             r#"Special Summon 1 Level 4 or lower "Dark Magician" monster from your Deck"#;
-        let pre_queries = extract_queries_from_clause(pre_level, &index);
+        let pre_queries = extract_queries_from_clause(pre_level, index);
         assert_eq!(pre_queries.len(), 1);
         assert_eq!(
             pre_queries[0].1,
@@ -1754,7 +2231,7 @@ pub mod query_tests {
 
         // 3. Post-head Stat requirement (`1 Pendulum Monster with 1500 or less ATK`)
         let odd_eyes = "add 1 Pendulum Monster with 1500 or less ATK from your Deck to your hand";
-        let stat_queries = extract_queries_from_clause(odd_eyes, &index);
+        let stat_queries = extract_queries_from_clause(odd_eyes, index);
         assert_eq!(stat_queries.len(), 1);
         assert_eq!(
             stat_queries[0].1,
@@ -1771,7 +2248,7 @@ pub mod query_tests {
 
         // 4. Disjunctive Attributes & Races (`1 LIGHT or DARK Dragon or Spellcaster monster`)
         let chaos = "add 1 LIGHT or DARK Dragon or Spellcaster monster from your Deck to your hand";
-        let chaos_queries = extract_queries_from_clause(chaos, &index);
+        let chaos_queries = extract_queries_from_clause(chaos, index);
         assert_eq!(chaos_queries.len(), 1);
         assert_eq!(
             chaos_queries[0].1,
@@ -1796,12 +2273,12 @@ pub mod query_tests {
 
     #[test]
     fn extract_queries_never_fabricates_mentions_card_without_mentions_marker() {
-        let index = CardIndex::builtin_demo_index();
+        let index = CardIndex::cached_corpus_index();
 
         // Dark Magician Girl (`38033121`) references "Dark Magician" and "Magician of Black Chaos",
         // but does NOT ask for cards that mention them.
         let dmg = index.get_card(38033121).expect("Dark Magician Girl");
-        let dmg_queries = extract_queries_from_clause(&dmg.desc, &index);
+        let dmg_queries = extract_queries_from_clause(&dmg.desc, index);
         assert!(
             dmg_queries.is_empty(),
             "Dark Magician Girl must not extract any MentionsCard or Archetype clause query, got {dmg_queries:?}"
@@ -1809,7 +2286,7 @@ pub mod query_tests {
 
         // Magician's Rod (`7084129`) explicitly asks for `1 Spell/Trap ... that mentions "Dark Magician"`
         let rod = index.get_card(7084129).expect("Magician's Rod");
-        let rod_queries = extract_queries_from_clause(&rod.desc, &index);
+        let rod_queries = extract_queries_from_clause(&rod.desc, index);
         assert!(rod_queries.iter().any(|(label, q)| {
             label == "Spell/Trap that mentions \"Dark Magician\""
                 && *q
@@ -1821,7 +2298,7 @@ pub mod query_tests {
 
         // Dark Magic Inheritance (`41735184`) explicitly asks for `1 Spell/Trap ... that specifically lists the card "Dark Magician" or "Dark Magician Girl" in its text, except "Dark Magic Inheritance"`
         let dmi = index.get_card(41735184).expect("Dark Magic Inheritance");
-        let dmi_queries = extract_queries_from_clause(&dmi.desc, &index);
+        let dmi_queries = extract_queries_from_clause(&dmi.desc, index);
         assert_eq!(dmi_queries.len(), 2);
         assert_eq!(
             dmi_queries[0].0,
@@ -1834,7 +2311,7 @@ pub mod query_tests {
 
         // Elemental HERO Brave Neos (`64655485`) explicitly asks for `1 Spell/Trap ... that specifically lists the card "Elemental HERO Neos" in its text`
         let brave_neos = index.get_card(64655485).expect("Elemental HERO Brave Neos");
-        let bn_queries = extract_queries_from_clause(&brave_neos.desc, &index);
+        let bn_queries = extract_queries_from_clause(&brave_neos.desc, index);
         assert!(bn_queries.iter().any(|(label, q)| {
             label == "Spell/Trap that mentions \"Elemental HERO Neos\""
                 && *q
@@ -1844,10 +2321,10 @@ pub mod query_tests {
                     ])
         }));
 
-        // Corpus-wide invariant on builtin_demo_index: any card whose extracted queries contain `MentionsCard`
+        // Bounded representative corpus invariant: any card whose extracted queries contain `MentionsCard`
         // must have a mentions-marker (`mention` / `list` / `in its text`) in its description.
-        for card in index.cards() {
-            let extracted = extract_queries_from_clause(&card.desc, &index);
+        for card in index.cards().iter().step_by(200) {
+            let extracted = extract_queries_from_clause(&card.desc, index);
             let has_mentions_q = extracted.iter().any(|(_, q)| query_contains_mentions(q));
             if has_mentions_q {
                 let lower = card.desc.to_ascii_lowercase();
@@ -1866,7 +2343,7 @@ pub mod query_tests {
 
     #[test]
     fn card_search_filter_state_transitions_prevent_invalid_combinations() {
-        let index = CardIndex::builtin_demo_index();
+        let index = CardIndex::cached_corpus_index();
 
         // 0. Default `All` state keeps category-specific facet rows collapsed
         let default_filter = CardSearchFilter::default();
@@ -2456,9 +2933,9 @@ pub mod query_tests {
             assert_eq!(matches_category(ct, CCF::MainDeckCard), md_c);
         }
 
-        let demo = CardIndex::builtin_demo_index();
+        let index = CardIndex::cached_corpus_index();
         let extract = |cl: &str, pre: bool| {
-            extract_queries_from_clause_with_scope_and_role(cl, "", pre, &demo)
+            extract_queries_from_clause_with_scope_and_role(cl, "", pre, index)
         };
         fn has_cat(q: &CardQuery, target: CCF) -> bool {
             match q {
@@ -2629,7 +3106,7 @@ pub mod query_tests {
                 Some(CCF::MainDeckMonster),
             ),
         ] {
-            let qs = extract_queries_from_clause_with_scope_and_role(cl, prefix, false, &demo);
+            let qs = extract_queries_from_clause_with_scope_and_role(cl, prefix, false, index);
             assert!(
                 qs.iter().any(|(lbl, q, _, sc)| {
                     lbl == target_lbl && *sc == exp_sc && req_c.is_none_or(|rc| has_cat(q, rc))
@@ -2646,15 +3123,15 @@ pub mod query_tests {
         assert_eq!(non_dm[0].0, "non-\"Dark Magician\" Spellcaster monster");
         let dm_arch_q = CardQuery::Archetype {
             name: "Dark Magician".to_string(),
-            setcode: demo.lookup_archetype_setcode("Dark Magician"),
+            setcode: index.lookup_archetype_setcode("Dark Magician"),
         };
-        let non_dm_hits = demo.evaluate_query(&non_dm[0].1);
+        let non_dm_hits = index.evaluate_query(&non_dm[0].1);
         assert!(
             non_dm_hits.iter().any(|c| c.id == 7084129)
                 && non_dm_hits.iter().all(|c| {
                     c.card_type.is_main_deck_monster()
                         && c.race == Race::SPELLCASTER
-                        && !dm_arch_q.matches(c, &demo)
+                        && !dm_arch_q.matches(c, index)
                 })
         );
         assert!(

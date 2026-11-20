@@ -1,6 +1,6 @@
 {
-  "name": "YGO Card Explorer — Yu-Gi-Oh! Effect & Ruling Guide",
-  "short_name": "YGO Card Explorer",
+  "name": "YGO Card Compiler — Yu-Gi-Oh! Effect & Ruling Guide",
+  "short_name": "YGO Card Compiler",
   "description": "Yu-Gi-Oh! PSCT Syntax Highlighter, Ruling-Accurate Card Requirement Resolver, and 2D Mechanic Visualizer.",
   "start_url": "/",
   "display": "standalone",

@@ -1,0 +1,34 @@
+/* Shared Design Tokens (`web/styles/tokens.css`)
+   Single canonical `:root` source of truth for shell, loader, landing, and workspace.
+   Kept flat (no `@layer` or nesting) so Rust CSS invariant tests parse `:root` directly. */
+
+:root {
+  /* Base dark surfaces & borders */
+  --bg-dark: #070a12;
+  --panel-bg: rgba(15, 23, 42, 0.86);
+  --panel-border: rgba(51, 65, 85, 0.68);
+  --surface-glass: rgba(15, 23, 42, 0.72);
+  --border-subtle: rgba(148, 163, 184, 0.16);
+
+  /* Text hierarchy */
+  --text-main: #f8fafc;
+  --text-secondary: #cbd5e1;
+  --text-muted: #94a3b8;
+
+  /* Canonical PSCT & brand accents */
+  --accent-primary: #6366f1;
+  --accent-cond: #38bdf8;
+  --accent-cost: #f59e0b;
+  --accent-eff: #10b981;
+  --accent-conj: #818cf8;
+  --accent-card: #c084fc;
+  --accent-arch: #34d399;
+
+  /* Shared gradients & motion */
+  --grad-primary: linear-gradient(135deg, #4f46e5 0%, #2563eb 100%);
+  --ease-out-expo: cubic-bezier(0.16, 1, 0.3, 1);
+
+  /* Shared aspect-ratio-aware fluid typography */
+  --fs-body: clamp(0.78rem, calc(0.62rem + 0.44vmin), 0.98rem);
+  --fs-ui: clamp(0.68rem, calc(0.56rem + 0.34vmin), 0.84rem);
+}

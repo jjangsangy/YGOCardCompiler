@@ -1,0 +1,43 @@
+/* Core Reset, Document Backdrop & Shared Interaction Defaults (`web/styles/base.css`) */
+
+* {
+  box-sizing: border-box;
+}
+
+html {
+  -webkit-text-size-adjust: 100%;
+  text-size-adjust: 100%;
+}
+
+html,
+body,
+button,
+a,
+input {
+  touch-action: manipulation;
+  -webkit-tap-highlight-color: transparent;
+}
+
+:where(a, button):focus-visible {
+  outline: 2px solid var(--accent-primary);
+  outline-offset: 3px;
+}
+
+body {
+  margin: 0;
+  font-family:
+    "Inter", -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+  background:
+    radial-gradient(
+      circle at 14% 12%,
+      rgba(99, 102, 241, 0.14),
+      transparent 36%
+    ),
+    radial-gradient(circle at 86% 18%, rgba(16, 185, 129, 0.1), transparent 38%),
+    var(--bg-dark);
+  color: var(--text-main);
+  min-height: 100vh;
+  display: flex;
+  flex-direction: column;
+  -webkit-font-smoothing: antialiased;
+}

@@ -91,7 +91,7 @@ impl CorpusCategoryFilter {
     }
 }
 
-/// Supported card sort fields across the Card Database Explorer (`/browse`) and `RequirementDrawerView`.
+/// Supported card sort fields across the Card Browser (`/browse`) and `RequirementDrawerView`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 pub enum CardSortField {
     #[default]

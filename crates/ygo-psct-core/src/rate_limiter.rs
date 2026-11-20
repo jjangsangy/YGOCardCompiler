@@ -18,7 +18,7 @@ pub const MIN_REQUEST_SPACING_MS: u64 = 67;
 /// `144` across up to 6 Related Cards sections = `145 <= 256`).
 pub const MAX_PAGE_DOWNLOAD_CARDS: usize = 256;
 
-/// Default page size for the Card Database Explorer overlay modal (`30` cards per page:
+/// Default page size for the Card Browser overlay modal (`30` cards per page:
 /// 5 full rows of 6 or 6 full rows of 5 for balanced catalog browsing).
 pub const EXPLORER_MODAL_PAGE_SIZE: usize = 30;
 
@@ -82,7 +82,7 @@ pub const MOBILE_CARD_GRID_GAP_PX: f64 = COMPACT_CARD_GRID_GAP_PX;
 /// Alias for compact mobile grid row height (`130.0px`).
 pub const MOBILE_CARD_GRID_ROW_HEIGHT_PX: f64 = COMPACT_CARD_GRID_ROW_HEIGHT_PX;
 
-/// Minimum number of rows per page in the Card Database Explorer modal (`#card-list`) (`1`).
+/// Minimum number of rows per page in the Card Browser modal (`#card-list`) (`1`).
 pub const MIN_EXPLORER_GRID_ROWS: usize = 1;
 
 /// Maximum rows per section in the Related Cards and Archetype drawers so narrow column counts
@@ -662,7 +662,7 @@ pub fn resolve_responsive_grid_height(
     (rows as f64) * CARD_GRID_ROW_HEIGHT_PX + ((rows.saturating_sub(1)) as f64) * CARD_GRID_GAP_PX
 }
 
-/// Computes the screen-size-aware `GridTiling` for the Card Database Explorer modal (`#card-list`)
+/// Computes the screen-size-aware `GridTiling` for the Card Browser modal (`#card-list`)
 /// given the grid's inner width (`grid_width_px`) and inner available height (`grid_height_px`).
 /// Guarantees `cols >= 1`, `rows >= 1`, `per_page == cols * rows`, and when `rows > 1`,
 /// `rows * CARD_GRID_ROW_HEIGHT_PX + (rows - 1) * CARD_GRID_GAP_PX <= grid_height_px`.

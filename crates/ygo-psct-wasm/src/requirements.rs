@@ -1111,8 +1111,28 @@ mod tests {
 
     #[test]
     fn card_summary_filter_state_transitions_prevent_invalid_combinations() {
-        let index = CardIndex::builtin_demo_index();
-        let summaries: Vec<CardSummary> = index.cards().iter().map(CardSummary::from).collect();
+        let index = CardIndex::cached_corpus_index();
+        const SAMPLE_IDS: &[u32] = &[
+            46986414, // Dark Magician (Normal Monster, DARK)
+            38033121, // Dark Magician Girl (Effect Monster, DARK)
+            23020408, // Soul Servant (Quick-Play Spell)
+            43898403, // Twin Twisters (Quick-Play Spell)
+            47222536, // Dark Magical Circle (Continuous Spell)
+            1784686,  // The Eye of Timaeus (Normal Spell)
+            92714517, // Big Welcome Labrynth (Normal Trap)
+            41420027, // Solemn Judgment (Counter Trap)
+            84013237, // Number 39: Utopia (Xyz)
+            76794549, // Astrograph Sorcerer (Pendulum)
+            86066372, // Accesscode Talker (Link)
+            44508094, // Stardust Dragon (Synchro)
+            37818794, // Red-Eyes Dark Dragoon (Fusion)
+            14558127, // Ash Blossom (Tuner)
+        ];
+        let summaries: Vec<CardSummary> = SAMPLE_IDS
+            .iter()
+            .filter_map(|&id| index.get_card(id))
+            .map(CardSummary::from)
+            .collect();
 
         // 1. Selecting Spells clears Trap subtypes and Monster-only facets
         let mut filter = CardSearchFilter::default();
@@ -1141,7 +1161,7 @@ mod tests {
         );
         let spell_matches: Vec<&CardSummary> = summaries
             .iter()
-            .filter(|c| c.matches_filter(&filter, Some(&index)))
+            .filter(|c| c.matches_filter(&filter, Some(index)))
             .collect();
         assert!(!spell_matches.is_empty());
         assert!(spell_matches
@@ -1159,7 +1179,7 @@ mod tests {
         assert_eq!(filter.sub_categories, vec![CardCategoryFilter::CounterTrap]);
         let trap_matches: Vec<&CardSummary> = summaries
             .iter()
-            .filter(|c| c.matches_filter(&filter, Some(&index)))
+            .filter(|c| c.matches_filter(&filter, Some(index)))
             .collect();
         assert!(!trap_matches.is_empty());
         assert!(trap_matches
@@ -1192,7 +1212,7 @@ mod tests {
         assert!(st_transition.sub_categories.is_empty());
         let dark_monsters: Vec<&CardSummary> = summaries
             .iter()
-            .filter(|c| c.matches_filter(&st_transition, Some(&index)))
+            .filter(|c| c.matches_filter(&st_transition, Some(index)))
             .collect();
         assert!(!dark_monsters.is_empty());
         assert!(dark_monsters.iter().all(|c| {

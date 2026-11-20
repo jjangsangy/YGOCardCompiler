@@ -15,8 +15,7 @@ use ygo_psct_core::visualizer::{
 };
 
 fn load_corpus_index() -> &'static CardIndex {
-    static DEMO: std::sync::OnceLock<CardIndex> = std::sync::OnceLock::new();
-    DEMO.get_or_init(CardIndex::builtin_demo_index)
+    CardIndex::cached_corpus_index()
 }
 
 fn gist_from_card(
@@ -1004,10 +1003,19 @@ fn board_breakers_removal_and_advantage_cards_emit_accurate_gist() {
 #[test]
 fn corpus_wide_invariants_hold_across_all_14k_cards() {
     let idx = load_corpus_index();
-    assert!(!idx.cards().is_empty());
-    let demo = CardIndex::builtin_demo_index();
+    assert!(idx.cards().len() > 14_000);
 
-    for card in demo.cards().iter().chain(idx.cards().iter().step_by(250)) {
+    const KEY_IDS: &[u32] = &[
+        46986414, 38033121, 90960358, 7084129, 23020408, 47222536, 1784686, 43898403, 74117290,
+        70095154, 23893227, 24508238, 84013237, 76794549, 86066372, 92714517, 37818794, 44508094,
+        29301450, 84815190, 14558127,
+    ];
+
+    for card in KEY_IDS
+        .iter()
+        .filter_map(|&id| idx.get_card(id))
+        .chain(idx.cards().iter().step_by(250))
+    {
         let doc = compile_card(card, Some(idx));
         assert_eq!(
             doc.reconstruct(),
@@ -5322,4 +5330,100 @@ fn effect_recipe_window_and_location_badges_distinguish_quick_gy_hand_and_field_
         Some(("Quick", "quick")),
         "Ghoti Fury Effect ② must retain Continuous Trap Quick window badge"
     );
+}
+
+#[test]
+fn destruction_protection_battle_guard_and_board_equalizer_wipe_invariants() {
+    let idx = load_corpus_index();
+    let compile_by_id = |id: u32| -> (&CardData, CardDocument, Vec<VisualStep>, CardGist) {
+        let card = idx
+            .get_card(id)
+            .unwrap_or_else(|| panic!("corpus card {id} present"));
+        let doc = compile_card(card, Some(idx));
+        let steps: Vec<VisualStep> = doc.all_visual_steps().into_iter().cloned().collect();
+        let gist = extract_card_gist(card, &doc, &steps);
+        (card, doc, steps, gist)
+    };
+
+    // Effect-destruction immunity with "by battle or (by) card/Spell/Trap effects" must emit DestructionProtection.
+    for id in [7935043u32, 19333131, 76972801, 12600382] {
+        let (card, _, _, gist) = compile_by_id(id);
+        assert!(
+            gist.role_mask
+                .contains(TacticalRoleTag::DestructionProtection),
+            "{} ({id}) must emit DestructionProtection",
+            card.name
+        );
+    }
+
+    // Non-protection Continuous effects ("Each time ... is destroyed by battle or card effect, ...")
+    // must NOT set `is_destruction_immune` or falsely emit `DestructionProtection`.
+    for id in [25518020u32, 94599451] {
+        let (card, doc, _, gist) = compile_by_id(id);
+        assert!(
+            doc.all_sentences().count() >= 2,
+            "{} ({id}) must parse multiple effect sentences",
+            card.name
+        );
+        for sent in doc.all_sentences() {
+            for sub in &sent.resolution.sub_clauses {
+                assert!(
+                    !sub.is_destruction_immune,
+                    "{} ({id}) non-protection clause {:?} must not set is_destruction_immune",
+                    card.name,
+                    &doc.raw_text[sub.span.start..sub.span.end]
+                );
+            }
+        }
+        assert!(
+            !gist
+                .role_mask
+                .contains(TacticalRoleTag::DestructionProtection),
+            "{} ({id}) must not emit DestructionProtection",
+            card.name
+        );
+    }
+
+    // Battle-only indestructibility ("by battle", "by this battle") must NOT emit DestructionProtection.
+    for id in [95360850u32, 22850702] {
+        let (card, _, _, gist) = compile_by_id(id);
+        assert!(
+            !gist
+                .role_mask
+                .contains(TacticalRoleTag::DestructionProtection),
+            "{} ({id}) battle-only protection must not emit DestructionProtection",
+            card.name
+        );
+    }
+
+    // Board-equalizer wipes ("control the same number of cards") emit BoardWipe.
+    for id in [15693423u32, 18517177] {
+        let (card, _, _, gist) = compile_by_id(id);
+        assert!(
+            gist.role_mask.contains(TacticalRoleTag::BoardWipe),
+            "{} ({id}) board-equalizer wipe must emit BoardWipe",
+            card.name
+        );
+    }
+
+    // Matched-count removal ("same number of cards" without "control the same number of cards")
+    // retains CountSpec::Variable without falsely setting is_board_wipe / BoardWipe.
+    for id in [49689480u32, 62941499] {
+        let (card, _, steps, gist) = compile_by_id(id);
+        assert!(
+            steps.iter().any(|s| s.count == CountSpec::Variable),
+            "{} ({id}) must retain CountSpec::Variable on matched-count removal",
+            card.name
+        );
+        assert!(
+            steps.iter().all(|s| !s.is_board_wipe),
+            "{} ({id}) must not mark matched-count removal steps as is_board_wipe",
+            card.name
+        );
+        assert!(
+            !gist.role_mask.contains(TacticalRoleTag::BoardWipe),
+            "{} ({id}) matched-count removal must not emit BoardWipe",
+            card.name
+        );
+    }
 }

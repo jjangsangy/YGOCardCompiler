@@ -939,7 +939,7 @@ impl CardIndex {
         if rank > 0 {
             (100_000u64.saturating_sub(rank as u64)) * 100_000_000
         } else {
-            // Fallback only when no popularity.bin sidecar is loaded (e.g. builtin_demo_index unit tests)
+            // Fallback only when no popularity.bin sidecar is loaded (e.g. unit tests)
             self.centrality_scores[idx] as u64
         }
     }
@@ -1700,45 +1700,14 @@ impl CardIndex {
         None
     }
 
-    /// Returns a cached reference to the full 14,139-card corpus index if `web/public/data/cards-index.bin`
-    /// is present, or falls back to a cached reference to `Self::builtin_demo_index()`.
+    /// Returns a cached reference to the full corpus index loaded from `web/public/data/cards-index.bin`.
+    ///
+    /// Panics with an actionable message if `web/public/data/cards-index.bin` is missing or unreadable.
     #[cfg(not(target_arch = "wasm32"))]
-    pub fn cached_corpus_or_demo_index() -> &'static Self {
-        if let Some(full) = Self::try_cached_full_corpus_index() {
-            full
-        } else {
-            static FALLBACK_DEMO: OnceLock<CardIndex> = OnceLock::new();
-            FALLBACK_DEMO.get_or_init(Self::builtin_demo_index)
-        }
-    }
-
-    /// Built-in curated card & archetype index covering all card frames (Normal, Effect, Ritual,
-    /// Fusion, Synchro, Xyz, Pendulum, Link, Spell, Trap) and ruling edge cases (*The Eye of Timaeus*,
-    /// *Soul Servant*, *Dark Magical Circle*, *Twin Twisters*, *Dark World Dealings*, *Cyber Dragon*,
-    /// *D.D. Crow*, *Number 39: Utopia*, *Astrograf Sorcerer*, *Accesscode Talker*, etc.).
-    pub fn builtin_demo_index() -> Self {
-        static DEMO_INDEX: OnceLock<CardIndex> = OnceLock::new();
-        DEMO_INDEX
-            .get_or_init(Self::build_builtin_demo_index)
-            .clone()
-    }
-
-    fn build_builtin_demo_index() -> Self {
-        #[derive(Deserialize)]
-        struct BuiltinDemoFixture {
-            archetypes: Vec<ArchetypeEntry>,
-            cards: Vec<CardData>,
-        }
-
-        let mut fixture: BuiltinDemoFixture =
-            serde_json::from_str(include_str!("builtin_demo_cards.json"))
-                .expect("valid builtin_demo_cards.json fixture");
-        for c in &mut fixture.cards {
-            if c.release_date == 0 && c.id > 100_000_000 {
-                c.release_date = crate::types::PRERELEASE_DATE_DAYS;
-            }
-        }
-        Self::from_cards_and_archetypes(fixture.cards, fixture.archetypes)
+    pub fn cached_corpus_index() -> &'static Self {
+        Self::try_cached_full_corpus_index().expect(
+            "web/public/data/cards-index.bin not found — run cargo run --release -p sync-assets first",
+        )
     }
 }
 

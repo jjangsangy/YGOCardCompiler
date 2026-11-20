@@ -2577,9 +2577,65 @@ pub(crate) mod tests {
     use ygo_psct_core::db::CardIndex;
     use ygo_psct_core::types::{Attribute, Race};
 
+    /// Builds a fast, small representative `CardIndex` cloned from `CardIndex::cached_corpus_index()`
+    /// for drawer unit tests that enumerate `CardSummary` slices, mutate popularity ranks, or wrap in `Rc`.
+    fn sample_drawer_subset_index() -> CardIndex {
+        let full = CardIndex::cached_corpus_index();
+        const SUBSET_IDS: &[u32] = &[
+            46986414, // Dark Magician (Normal, 2500/2100, DARK, Lv7)
+            38033121, // Dark Magician Girl
+            90960358, // Toon Dark Magician Girl
+            7084129,  // Magician's Rod
+            97631303, // Magicians' Souls
+            23020408, // Soul Servant (Quick-Play Spell)
+            47222536, // Dark Magical Circle (Continuous Spell)
+            43898403, // Twin Twisters (Quick-Play Spell)
+            29301450, // S:P Little Knight (Link)
+            90448279, // Divine Arsenal AA-ZEUS - Sky Thunder (Xyz Machine)
+            84815190, // Baronne de Fleur (Synchro)
+            41420027, // Solemn Judgment (Counter Trap)
+            92714517, // Big Welcome Labrynth (Normal Trap)
+            14558127, // Ash Blossom & Joyous Spring (Tuner)
+            16195942, // Dark Rebellion Xyz Dragon (Xyz Dragon)
+            74677422, // Red-Eyes Black Dragon (Lv7 DARK Dragon)
+            16178681, // Odd-Eyes Pendulum Dragon (Lv7 DARK Dragon, Scale 4)
+            76794549, // Astrograph Sorcerer (Pendulum, Scale 1)
+            89631139, // Blue-Eyes White Dragon (Lv8 LIGHT Dragon)
+            86066372, // Accesscode Talker (Link-4)
+            44508094, // Stardust Dragon (Synchro)
+        ];
+        let cards: Vec<ygo_psct_core::types::CardData> = SUBSET_IDS
+            .iter()
+            .filter_map(|&id| full.get_card(id).cloned())
+            .collect();
+        let archetypes = vec![
+            ygo_psct_core::archetype::ArchetypeEntry {
+                setcode: 0x10a2,
+                name: "Dark Magician".to_string(),
+            },
+            ygo_psct_core::archetype::ArchetypeEntry {
+                setcode: 0x30a2,
+                name: "Dark Magician Girl".to_string(),
+            },
+            ygo_psct_core::archetype::ArchetypeEntry {
+                setcode: 0xdd,
+                name: "Blue-Eyes".to_string(),
+            },
+            ygo_psct_core::archetype::ArchetypeEntry {
+                setcode: 0x3b,
+                name: "Red-Eyes".to_string(),
+            },
+            ygo_psct_core::archetype::ArchetypeEntry {
+                setcode: 0x17f,
+                name: "Labrynth".to_string(),
+            },
+        ];
+        CardIndex::from_cards_and_archetypes(cards, archetypes)
+    }
+
     #[test]
     fn filter_similar_cards_fuzzy_matches_and_ranks_by_name_only() {
-        let index = CardIndex::builtin_demo_index();
+        let index = sample_drawer_subset_index();
         let summaries: Vec<CardSummary> = index.cards().iter().map(CardSummary::from).collect();
 
         // Empty query preserves original slice
@@ -2645,7 +2701,7 @@ pub(crate) mod tests {
 
     #[test]
     fn expand_requirements_for_drawer_preserves_all_groups_beyond_16() {
-        let index = CardIndex::builtin_demo_index();
+        let index = CardIndex::cached_corpus_index();
         let summaries: Vec<CardSummary> = index
             .cards()
             .iter()
@@ -2663,7 +2719,7 @@ pub(crate) mod tests {
             .collect();
 
         // When active_req is None, all 20 groups are returned without truncation
-        let expanded_none = expand_requirements_for_drawer(46986414, &groups, None, &index);
+        let expanded_none = expand_requirements_for_drawer(46986414, &groups, None, index);
         assert_eq!(expanded_none.len(), 20);
         for (i, group) in expanded_none.iter().enumerate() {
             assert_eq!(group.label, format!("Requirement Group #{i}"));
@@ -2676,7 +2732,7 @@ pub(crate) mod tests {
             query: CardQuery::NamedCard(1018),
         };
         let expanded_some =
-            expand_requirements_for_drawer(46986414, &groups, Some(&active_existing), &index);
+            expand_requirements_for_drawer(46986414, &groups, Some(&active_existing), index);
         assert_eq!(expanded_some.len(), 20);
         assert_eq!(expanded_some[0].label, "Requirement Group #18");
 
@@ -2687,14 +2743,14 @@ pub(crate) mod tests {
             query: CardQuery::NamedCard(46986414),
         };
         let expanded_extra =
-            expand_requirements_for_drawer(46986414, &groups, Some(&active_new), &index);
+            expand_requirements_for_drawer(46986414, &groups, Some(&active_new), index);
         assert_eq!(expanded_extra.len(), 21);
         assert_eq!(expanded_extra[0].label, "Distinct Extra Group");
     }
 
     #[test]
     fn expand_requirements_for_drawer_does_not_generate_popular_search_subgroups() {
-        let index = CardIndex::builtin_demo_index();
+        let index = sample_drawer_subset_index();
         let summaries: Vec<CardSummary> = index.cards().iter().map(CardSummary::from).collect();
 
         let single_group = vec![ResolvedRequirementSet {
@@ -2722,7 +2778,7 @@ pub(crate) mod tests {
 
     #[test]
     fn per_entry_filtering_isolates_facet_and_name_filters_between_sections() {
-        let index = CardIndex::builtin_demo_index();
+        let index = sample_drawer_subset_index();
         let all_summaries: Vec<CardSummary> = index.cards().iter().map(CardSummary::from).collect();
 
         // Simulate two independent requirement entries (Entry 0 and Entry 1)
@@ -2769,7 +2825,7 @@ pub(crate) mod tests {
 
     #[test]
     fn unified_filter_categories_frames_abilities_subtypes_scale_and_atk_def_work() {
-        let index = CardIndex::builtin_demo_index();
+        let index = sample_drawer_subset_index();
         let all_summaries: Vec<CardSummary> = index.cards().iter().map(CardSummary::from).collect();
 
         // 1. Primary Trap Category filter works in both Explorer (CardIndex) and Related Cards (CardSummary)
@@ -2870,11 +2926,11 @@ pub(crate) mod tests {
     #[test]
     fn build_resolved_archetype_sections_and_pagination_budget_work_for_single_multi_and_generic_cards(
     ) {
-        let index = CardIndex::builtin_demo_index();
+        let index = CardIndex::cached_corpus_index();
 
         // Single-archetype card: Dark Magician
         let dm = index.get_card(46986414).expect("Dark Magician");
-        let dm_sections = build_resolved_archetype_sections(dm, &index);
+        let dm_sections = build_resolved_archetype_sections(dm, index);
         assert_eq!(dm_sections.len(), 1);
         assert_eq!(dm_sections[0].name, "Dark Magician");
         assert!(dm_sections[0].is_direct_member);
@@ -2882,7 +2938,7 @@ pub(crate) mod tests {
 
         // Multi-archetype card: Toon Dark Magician Girl
         let tdmg = index.get_card(90960358).expect("Toon Dark Magician Girl");
-        let tdmg_sections = build_resolved_archetype_sections(tdmg, &index);
+        let tdmg_sections = build_resolved_archetype_sections(tdmg, index);
         assert!(tdmg_sections.len() >= 4);
         assert_eq!(tdmg_sections[0].name, "Dark Magician Girl");
         let page_size = ygo_psct_core::rate_limiter::compute_section_page_size(
@@ -2901,14 +2957,14 @@ pub(crate) mod tests {
 
         // Generic card: Twin Twisters
         let twin = index.get_card(43898403).expect("Twin Twisters");
-        let twin_sections = build_resolved_archetype_sections(twin, &index);
+        let twin_sections = build_resolved_archetype_sections(twin, index);
         assert!(twin_sections.is_empty());
     }
 
     #[test]
     fn requirement_drawer_supports_all_eight_sort_fields_and_popularity_tie_breaking() {
         use ygo_psct_core::query::SortDirection;
-        let mut index = CardIndex::builtin_demo_index();
+        let mut index = sample_drawer_subset_index();
         index.set_popularity_ranks(&[(29301450, 1), (14558127, 2), (92714517, 3)]);
         let all_summaries: Vec<CardSummary> = index.cards().iter().map(CardSummary::from).collect();
 
@@ -3184,7 +3240,7 @@ pub(crate) mod tests {
             MIN_EXPLORER_GRID_ROWS,
         };
 
-        let index = CardIndex::builtin_demo_index();
+        let index = sample_drawer_subset_index();
         let all_cards: Vec<CardSummary> = (0..75)
             .map(|i| {
                 let mut base = CardSummary::from(&index.cards()[i % index.cards().len()]);
@@ -3336,8 +3392,10 @@ pub(crate) mod tests {
 
         let index_html = include_str!("../../../../web/index.html");
         assert!(
-            index_html.contains("maximum-scale=1.0, user-scalable=no"),
-            "index.html viewport meta must prevent double-tap and input focus auto-zoom"
+            index_html.contains("content=\"width=device-width, initial-scale=1.0\"")
+                && !index_html.contains("user-scalable=no")
+                && !index_html.contains("maximum-scale=1"),
+            "index.html viewport meta must allow user zoom (no maximum-scale=1 or user-scalable=no)"
         );
         assert!(
             css.contains("touch-action: manipulation;"),
@@ -3697,9 +3755,47 @@ pub(crate) mod tests {
             })
     }
 
+    fn combined_app_css() -> String {
+        let home_entry = include_str!("../../../../web/home.css");
+        let partials: [(&str, &str); 5] = [
+            (
+                "@import \"./styles/tokens.css\";",
+                include_str!("../../../../web/styles/tokens.css"),
+            ),
+            (
+                "@import \"./styles/base.css\";",
+                include_str!("../../../../web/styles/base.css"),
+            ),
+            (
+                "@import \"./styles/shell.css\";",
+                include_str!("../../../../web/styles/shell.css"),
+            ),
+            (
+                "@import \"./styles/loader.css\";",
+                include_str!("../../../../web/styles/loader.css"),
+            ),
+            (
+                "@import \"./styles/landing.css\";",
+                include_str!("../../../../web/styles/landing.css"),
+            ),
+        ];
+        let mut out = String::new();
+        for line in home_entry.lines().map(str::trim).filter(|l| !l.is_empty()) {
+            let (_, partial_css) = partials
+                .iter()
+                .find(|(directive, _)| *directive == line)
+                .unwrap_or_else(|| panic!("unexpected directive in web/home.css: {line}"));
+            out.push_str(partial_css);
+            out.push('\n');
+        }
+        out.push_str(include_str!("../../../../web/styles.css"));
+        out
+    }
+
     #[test]
     fn fullscreen_hero_card_stage_and_responsive_workspace_css_invariants() {
-        let stripped = strip_css_comments(include_str!("../../../../web/styles.css"));
+        let combined = combined_app_css();
+        let stripped = strip_css_comments(&combined);
         let mut rules = Vec::new();
         parse_css_blocks_in_scope(&stripped, None, &mut rules);
 
@@ -3898,7 +3994,8 @@ pub(crate) mod tests {
 
     #[test]
     fn landscape_dossier_typography_and_bound_column_scroll_css_invariants() {
-        let stripped = strip_css_comments(include_str!("../../../../web/styles.css"));
+        let combined = combined_app_css();
+        let stripped = strip_css_comments(&combined);
         let mut rules = Vec::new();
         parse_css_blocks_in_scope(&stripped, None, &mut rules);
 
@@ -4105,7 +4202,8 @@ pub(crate) mod tests {
 
     #[test]
     fn semantic_typography_and_lore_box_uniformity_css_invariants() {
-        let stripped = strip_css_comments(include_str!("../../../../web/styles.css"));
+        let combined = combined_app_css();
+        let stripped = strip_css_comments(&combined);
         let mut rules = Vec::new();
         parse_css_blocks_in_scope(&stripped, None, &mut rules);
 
@@ -4394,7 +4492,7 @@ pub(crate) mod tests {
 
     #[test]
     fn section_filter_cache_retains_rc_against_aba_and_invalidates_on_index_or_popularity_epoch() {
-        let index = Rc::new(CardIndex::builtin_demo_index());
+        let index = Rc::new(sample_drawer_subset_index());
         let all_summaries: Vec<CardSummary> = index.cards().iter().map(CardSummary::from).collect();
         assert!(all_summaries.len() >= 4);
 

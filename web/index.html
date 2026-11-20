@@ -2,19 +2,852 @@
 <html lang="en">
 <head>
   <meta charset="UTF-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <meta name="theme-color" content="#070a12" />
-  <title>YGO Card Explorer — Yu-Gi-Oh! Effect &amp; Ruling Guide</title>
+  <meta
+    name="description"
+    content="I built YGO Card Compiler to make Yu-Gi-Oh! card effects readable. Color-coded breakdowns, clickable card matches, step-by-step board walkthroughs, and instant card search."
+  />
+  <title>YGO Card Compiler — Read Yu-Gi-Oh! Card Effects Clearly</title>
   <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
   <link rel="icon" type="image/png" sizes="32x32" href="/favicon-32x32.png" />
   <link rel="icon" type="image/png" sizes="16x16" href="/favicon-16x16.png" />
   <link rel="shortcut icon" href="/favicon.ico" />
   <link rel="apple-touch-icon" sizes="180x180" href="/apple-touch-icon.png" />
   <link rel="manifest" href="/site.webmanifest" />
-  <link rel="stylesheet" href="/styles.css" />
+  <script>
+    (() => {
+      const p = location.pathname.replace(/\/+$/, "") || "/";
+      const isHome = p === "/" || p === "/index.html";
+      document.documentElement.dataset.boot = isHome ? "home" : "app";
+      if (isHome) {
+        const preload = document.createElement("link");
+        preload.rel = "preload";
+        preload.as = "image";
+        preload.type = "image/avif";
+        preload.setAttribute(
+          "imagesrcset",
+          "/images/home/effect-breakdown-800w.avif 800w, /images/home/effect-breakdown.avif 1600w",
+        );
+        preload.setAttribute(
+          "imagesizes",
+          "(max-width: 720px) calc(100vw - 32px), min(94vw, 1600px)",
+        );
+        preload.setAttribute("fetchpriority", "high");
+        document.head.appendChild(preload);
+      }
+    })();
+  </script>
+  <link rel="stylesheet" href="/home.css" />
 </head>
 <body>
+  <div
+    id="app-loader"
+    class="app-loader"
+    data-state="hidden"
+    role="status"
+    aria-live="polite"
+    hidden
+  >
+    <div class="app-loader-card">
+      <div id="app-loader-progress-stage" class="app-loader-progress-stage">
+        <div class="app-loader-spinner" aria-hidden="true">
+          <span class="app-loader-ring app-loader-ring-outer"></span>
+          <span class="app-loader-ring app-loader-ring-inner"></span>
+          <img
+            class="app-loader-emblem"
+            src="/logo.svg"
+            alt=""
+            width="34"
+            height="34"
+          />
+        </div>
+        <p id="app-loader-status" class="app-loader-status">
+          Opening YGO Card Compiler…
+        </p>
+        <div
+          id="app-loader-progressbar"
+          class="app-loader-progress-track"
+          role="progressbar"
+          aria-label="Loading progress"
+          aria-valuemin="0"
+          aria-valuemax="100"
+          aria-valuenow="0"
+        >
+          <div id="app-loader-progress-fill" class="app-loader-progress-fill"></div>
+        </div>
+        <p id="app-loader-detail" class="app-loader-detail">
+          Preparing the card database…
+        </p>
+      </div>
+      <div id="app-loader-error" class="app-loader-error" hidden>
+        <h2 class="app-loader-error-title">Couldn't load the card database</h2>
+        <p id="app-loader-error-msg" class="app-loader-error-msg">
+          Please check your connection and try again.
+        </p>
+        <div class="app-loader-error-actions">
+          <button
+            type="button"
+            id="app-loader-retry-btn"
+            class="primary-btn"
+          >
+            Retry
+          </button>
+          <a href="/" id="app-loader-home-link" class="filter-chip">
+            Back to Home
+          </a>
+        </div>
+      </div>
+    </div>
+  </div>
+  <script>
+    (() => {
+      const showBootError = (msg) => {
+        const loader = document.getElementById("app-loader");
+        const stage = document.getElementById("app-loader-progress-stage");
+        const errBox = document.getElementById("app-loader-error");
+        const errMsg = document.getElementById("app-loader-error-msg");
+        if (loader) {
+          loader.dataset.state = "error";
+          loader.hidden = false;
+        }
+        if (stage) stage.hidden = true;
+        if (errBox) errBox.hidden = false;
+        if (errMsg && msg) errMsg.textContent = msg;
+      };
+      const retryBtn = document.getElementById("app-loader-retry-btn");
+      if (retryBtn) {
+        retryBtn.addEventListener("click", () => {
+          if (!window.__YGO_BOOT__) {
+            location.reload();
+          }
+        });
+      }
+      window.__YGO_BOOT_MODULE_ERROR__ = () => {
+        showBootError(
+          "Failed to load the app. Please refresh or click Retry.",
+        );
+      };
+      if (document.documentElement.dataset.boot !== "home") {
+        const loader = document.getElementById("app-loader");
+        if (loader) {
+          loader.dataset.state = "loading";
+          loader.hidden = false;
+        }
+      }
+    })();
+  </script>
+
+  <header id="boot-topbar" class="topbar">
+    <div class="brand">
+      <a href="/" class="brand-home-link" id="boot-brand-link">
+        <img
+          class="brand-logo"
+          src="/logo.svg"
+          alt="YGO Card Compiler logo"
+          width="32"
+          height="32"
+        />
+        <span class="brand-title">YGO Card Compiler</span>
+      </a>
+    </div>
+
+    <search class="topbar-search-cluster">
+      <form class="search-row" id="boot-search-form">
+        <input
+          type="search"
+          id="boot-search-input"
+          class="topbar-search-trigger"
+          placeholder="Search cards by name (click to open Card Browser)..."
+          aria-label="Search Yu-Gi-Oh! cards by name"
+          autocomplete="off"
+          autocorrect="off"
+          autocapitalize="off"
+          spellcheck="false"
+        />
+      </form>
+    </search>
+
+    <div class="topbar-actions">
+      <a
+        href="/browse"
+        class="tab-btn browse-overlay-btn"
+        id="boot-browse-btn"
+      >
+        ⊞ Browse Cards
+      </a>
+      <a
+        href="/studio"
+        class="tab-btn studio-toggle-btn"
+        id="boot-studio-btn"
+      >
+        Custom Card
+      </a>
+    </div>
+  </header>
+
   <div id="app"></div>
-  <script type="module" src="/src/main.ts"></script>
+
+  <main id="home-landing" class="home-landing">
+    <section class="home-hero" aria-labelledby="home-hero-heading">
+      <div class="home-hero-backdrop" aria-hidden="true">
+        <div class="home-hero-grid"></div>
+        <div class="home-hero-aurora home-hero-aurora-a"></div>
+        <div class="home-hero-aurora home-hero-aurora-b"></div>
+        <div class="home-hero-rail home-hero-rail-1"></div>
+        <div class="home-hero-rail home-hero-rail-2"></div>
+        <div class="home-hero-rail home-hero-rail-3"></div>
+        <div class="home-float-card home-float-card-1" data-card-theme="fusion">
+          <svg class="home-float-card-svg" viewBox="0 0 118 172" fill="none" xmlns="http://www.w3.org/2000/svg" aria-hidden="true" focusable="false">
+            <defs>
+              <linearGradient id="hfc-body-1" x1="0" y1="0" x2="118" y2="172" gradientUnits="userSpaceOnUse">
+                <stop offset="0%" stop-color="#1e1538" stop-opacity="0.96"/>
+                <stop offset="52%" stop-color="#101326" stop-opacity="0.94"/>
+                <stop offset="100%" stop-color="#090c18" stop-opacity="0.96"/>
+              </linearGradient>
+              <linearGradient id="hfc-rim-1" x1="0" y1="0" x2="118" y2="172" gradientUnits="userSpaceOnUse">
+                <stop offset="0%" stop-color="#c084fc" stop-opacity="0.95"/>
+                <stop offset="50%" stop-color="#6366f1" stop-opacity="0.55"/>
+                <stop offset="100%" stop-color="#a855f7" stop-opacity="0.88"/>
+              </linearGradient>
+              <radialGradient id="hfc-art-1" cx="50%" cy="46%" r="60%">
+                <stop offset="0%" stop-color="#a855f7" stop-opacity="0.56"/>
+                <stop offset="52%" stop-color="#6366f1" stop-opacity="0.24"/>
+                <stop offset="100%" stop-color="#070a12" stop-opacity="0.92"/>
+              </radialGradient>
+              <linearGradient id="hfc-holo-1" x1="12" y1="34" x2="106" y2="122" gradientUnits="userSpaceOnUse">
+                <stop offset="0%" stop-color="#ffffff" stop-opacity="0"/>
+                <stop offset="44%" stop-color="#e9d5ff" stop-opacity="0.22"/>
+                <stop offset="52%" stop-color="#38bdf8" stop-opacity="0.18"/>
+                <stop offset="100%" stop-color="#ffffff" stop-opacity="0"/>
+              </linearGradient>
+            </defs>
+            <rect x="1.5" y="1.5" width="115" height="169" rx="9" fill="url(#hfc-body-1)" stroke="url(#hfc-rim-1)" stroke-width="1.4"/>
+            <rect x="5" y="5" width="108" height="162" rx="6" stroke="#c084fc" stroke-opacity="0.22" stroke-width="0.75"/>
+            <path d="M8 14V8H14M104 8H110V14M8 158V164H14M104 164H110V158" stroke="#e9d5ff" stroke-opacity="0.55" stroke-width="1" stroke-linecap="round"/>
+            <rect x="9" y="9" width="100" height="14" rx="3.5" fill="#1b1534" stroke="#a855f7" stroke-opacity="0.4" stroke-width="0.8"/>
+            <rect x="14" y="14.5" width="54" height="3" rx="1.5" fill="#e9d5ff" fill-opacity="0.72"/>
+            <circle cx="101" cy="16" r="4.3" fill="#7c3aed" stroke="#e9d5ff" stroke-opacity="0.75" stroke-width="0.8"/>
+            <circle cx="101" cy="16" r="1.8" fill="#f5d0fe"/>
+            <g fill="#fbbf24">
+              <circle cx="48" cy="27.5" r="2.1"/><circle cx="56" cy="27.5" r="2.1"/><circle cx="64" cy="27.5" r="2.1"/><circle cx="72" cy="27.5" r="2.1"/>
+              <circle cx="80" cy="27.5" r="2.1"/><circle cx="88" cy="27.5" r="2.1"/><circle cx="96" cy="27.5" r="2.1"/><circle cx="104" cy="27.5" r="2.1"/>
+            </g>
+            <rect x="11" y="33" width="96" height="84" rx="5" fill="url(#hfc-art-1)" stroke="#a855f7" stroke-opacity="0.52" stroke-width="1"/>
+            <rect x="11" y="33" width="96" height="84" rx="5" fill="url(#hfc-holo-1)"/>
+            <circle cx="59" cy="75" r="29" stroke="#c084fc" stroke-opacity="0.34" stroke-width="0.9" stroke-dasharray="3 3"/>
+            <circle cx="59" cy="75" r="21" stroke="#818cf8" stroke-opacity="0.48" stroke-width="0.9"/>
+            <polygon points="59,46 84,75 59,104 34,75" fill="#6366f1" fill-opacity="0.16" stroke="#c084fc" stroke-opacity="0.78" stroke-width="1.1"/>
+            <polygon points="59,55 75,75 59,95 43,75" fill="#a855f7" fill-opacity="0.22" stroke="#38bdf8" stroke-opacity="0.72" stroke-width="0.9"/>
+            <polygon points="59,64 67,75 59,86 51,75" fill="#e9d5ff" fill-opacity="0.82"/>
+            <rect x="10" y="123" width="98" height="39" rx="4.5" fill="#0b0f1e" fill-opacity="0.92" stroke="#818cf8" stroke-opacity="0.34" stroke-width="0.9"/>
+            <rect x="15" y="128" width="26" height="4.5" rx="2.25" fill="#38bdf8" fill-opacity="0.88"/>
+            <rect x="44" y="128" width="28" height="4.5" rx="2.25" fill="#f59e0b" fill-opacity="0.86"/>
+            <rect x="75" y="128" width="28" height="4.5" rx="2.25" fill="#10b981" fill-opacity="0.84"/>
+            <rect x="15" y="136.5" width="54" height="3.2" rx="1.6" fill="#c084fc" fill-opacity="0.62"/>
+            <rect x="72" y="136.5" width="31" height="3.2" rx="1.6" fill="#94a3b8" fill-opacity="0.35"/>
+            <rect x="15" y="143" width="76" height="3" rx="1.5" fill="#10b981" fill-opacity="0.52"/>
+            <line x1="15" y1="151" x2="103" y2="151" stroke="#64748b" stroke-opacity="0.35" stroke-width="0.8"/>
+            <rect x="66" y="154.5" width="16" height="3" rx="1.5" fill="#cbd5e1" fill-opacity="0.5"/>
+            <rect x="86" y="154.5" width="17" height="3" rx="1.5" fill="#cbd5e1" fill-opacity="0.5"/>
+          </svg>
+        </div>
+
+        <div class="home-float-card home-float-card-2" data-card-theme="spell">
+          <svg class="home-float-card-svg" viewBox="0 0 118 172" fill="none" xmlns="http://www.w3.org/2000/svg" aria-hidden="true" focusable="false">
+            <defs>
+              <linearGradient id="hfc-body-2" x1="0" y1="0" x2="118" y2="172" gradientUnits="userSpaceOnUse">
+                <stop offset="0%" stop-color="#0d292d" stop-opacity="0.96"/>
+                <stop offset="54%" stop-color="#0b1824" stop-opacity="0.94"/>
+                <stop offset="100%" stop-color="#070c16" stop-opacity="0.96"/>
+              </linearGradient>
+              <linearGradient id="hfc-rim-2" x1="0" y1="0" x2="118" y2="172" gradientUnits="userSpaceOnUse">
+                <stop offset="0%" stop-color="#38bdf8" stop-opacity="0.95"/>
+                <stop offset="50%" stop-color="#14b8a6" stop-opacity="0.55"/>
+                <stop offset="100%" stop-color="#10b981" stop-opacity="0.9"/>
+              </linearGradient>
+              <radialGradient id="hfc-art-2" cx="50%" cy="48%" r="60%">
+                <stop offset="0%" stop-color="#14b8a6" stop-opacity="0.52"/>
+                <stop offset="54%" stop-color="#38bdf8" stop-opacity="0.2"/>
+                <stop offset="100%" stop-color="#070a12" stop-opacity="0.92"/>
+              </radialGradient>
+              <linearGradient id="hfc-holo-2" x1="106" y1="34" x2="12" y2="120" gradientUnits="userSpaceOnUse">
+                <stop offset="0%" stop-color="#ffffff" stop-opacity="0"/>
+                <stop offset="46%" stop-color="#99f6e4" stop-opacity="0.22"/>
+                <stop offset="54%" stop-color="#38bdf8" stop-opacity="0.16"/>
+                <stop offset="100%" stop-color="#ffffff" stop-opacity="0"/>
+              </linearGradient>
+            </defs>
+            <rect x="1.5" y="1.5" width="115" height="169" rx="9" fill="url(#hfc-body-2)" stroke="url(#hfc-rim-2)" stroke-width="1.4"/>
+            <rect x="5" y="5" width="108" height="162" rx="6" stroke="#38bdf8" stroke-opacity="0.22" stroke-width="0.75"/>
+            <path d="M8 14V8H14M104 8H110V14M8 158V164H14M104 164H110V158" stroke="#99f6e4" stroke-opacity="0.55" stroke-width="1" stroke-linecap="round"/>
+            <rect x="9" y="9" width="100" height="14" rx="3.5" fill="#0d2229" stroke="#14b8a6" stroke-opacity="0.45" stroke-width="0.8"/>
+            <rect x="14" y="14.5" width="48" height="3" rx="1.5" fill="#ccfbf1" fill-opacity="0.72"/>
+            <circle cx="101" cy="16" r="4.3" fill="#0d9488" stroke="#99f6e4" stroke-opacity="0.8" stroke-width="0.8"/>
+            <path d="M101 13.3L103.5 16L101 18.7L98.5 16Z" fill="#ecfeff"/>
+            <rect x="64" y="25.5" width="42" height="4" rx="2" fill="#14b8a6" fill-opacity="0.34" stroke="#5eead4" stroke-opacity="0.45" stroke-width="0.6"/>
+            <rect x="11" y="33" width="96" height="84" rx="5" fill="url(#hfc-art-2)" stroke="#14b8a6" stroke-opacity="0.54" stroke-width="1"/>
+            <rect x="11" y="33" width="96" height="84" rx="5" fill="url(#hfc-holo-2)"/>
+            <circle cx="59" cy="75" r="28" stroke="#38bdf8" stroke-opacity="0.42" stroke-width="1"/>
+            <polygon points="59,49 82,88 36,88" fill="#14b8a6" fill-opacity="0.16" stroke="#5eead4" stroke-opacity="0.8" stroke-width="1"/>
+            <polygon points="59,101 82,62 36,62" fill="#38bdf8" fill-opacity="0.12" stroke="#38bdf8" stroke-opacity="0.65" stroke-width="1"/>
+            <circle cx="59" cy="75" r="9" fill="#0f2933" stroke="#99f6e4" stroke-opacity="0.85" stroke-width="1.1"/>
+            <circle cx="59" cy="75" r="3.6" fill="#5eead4"/>
+            <rect x="10" y="123" width="98" height="39" rx="4.5" fill="#09111c" fill-opacity="0.92" stroke="#14b8a6" stroke-opacity="0.34" stroke-width="0.9"/>
+            <rect x="15" y="129" width="32" height="4.5" rx="2.25" fill="#38bdf8" fill-opacity="0.88"/>
+            <rect x="50" y="129" width="24" height="4.5" rx="2.25" fill="#c084fc" fill-opacity="0.84"/>
+            <rect x="77" y="129" width="26" height="4.5" rx="2.25" fill="#10b981" fill-opacity="0.86"/>
+            <rect x="15" y="138" width="68" height="3.2" rx="1.6" fill="#34d399" fill-opacity="0.64"/>
+            <rect x="15" y="145" width="46" height="3" rx="1.5" fill="#94a3b8" fill-opacity="0.4"/>
+            <rect x="65" y="145" width="38" height="3" rx="1.5" fill="#38bdf8" fill-opacity="0.5"/>
+          </svg>
+        </div>
+
+        <div class="home-float-card home-float-card-3" data-card-theme="effect">
+          <svg class="home-float-card-svg" viewBox="0 0 118 172" fill="none" xmlns="http://www.w3.org/2000/svg" aria-hidden="true" focusable="false">
+            <defs>
+              <linearGradient id="hfc-body-3" x1="0" y1="0" x2="118" y2="172" gradientUnits="userSpaceOnUse">
+                <stop offset="0%" stop-color="#2b1b0e" stop-opacity="0.96"/>
+                <stop offset="54%" stop-color="#17141d" stop-opacity="0.94"/>
+                <stop offset="100%" stop-color="#090c16" stop-opacity="0.96"/>
+              </linearGradient>
+              <linearGradient id="hfc-rim-3" x1="0" y1="0" x2="118" y2="172" gradientUnits="userSpaceOnUse">
+                <stop offset="0%" stop-color="#fbbf24" stop-opacity="0.92"/>
+                <stop offset="50%" stop-color="#f59e0b" stop-opacity="0.52"/>
+                <stop offset="100%" stop-color="#fb923c" stop-opacity="0.88"/>
+              </linearGradient>
+              <radialGradient id="hfc-art-3" cx="50%" cy="46%" r="60%">
+                <stop offset="0%" stop-color="#f59e0b" stop-opacity="0.48"/>
+                <stop offset="54%" stop-color="#ea580c" stop-opacity="0.2"/>
+                <stop offset="100%" stop-color="#070a12" stop-opacity="0.92"/>
+              </radialGradient>
+              <linearGradient id="hfc-holo-3" x1="12" y1="34" x2="106" y2="122" gradientUnits="userSpaceOnUse">
+                <stop offset="0%" stop-color="#ffffff" stop-opacity="0"/>
+                <stop offset="46%" stop-color="#fde68a" stop-opacity="0.22"/>
+                <stop offset="54%" stop-color="#fb923c" stop-opacity="0.14"/>
+                <stop offset="100%" stop-color="#ffffff" stop-opacity="0"/>
+              </linearGradient>
+            </defs>
+            <rect x="1.5" y="1.5" width="115" height="169" rx="9" fill="url(#hfc-body-3)" stroke="url(#hfc-rim-3)" stroke-width="1.4"/>
+            <rect x="5" y="5" width="108" height="162" rx="6" stroke="#fbbf24" stroke-opacity="0.22" stroke-width="0.75"/>
+            <path d="M8 14V8H14M104 8H110V14M8 158V164H14M104 164H110V158" stroke="#fde68a" stroke-opacity="0.55" stroke-width="1" stroke-linecap="round"/>
+            <rect x="9" y="9" width="100" height="14" rx="3.5" fill="#25180d" stroke="#f59e0b" stroke-opacity="0.42" stroke-width="0.8"/>
+            <rect x="14" y="14.5" width="52" height="3" rx="1.5" fill="#fef3c7" fill-opacity="0.72"/>
+            <circle cx="101" cy="16" r="4.3" fill="#d97706" stroke="#fde68a" stroke-opacity="0.8" stroke-width="0.8"/>
+            <circle cx="101" cy="16" r="1.8" fill="#fef3c7"/>
+            <g fill="#fbbf24">
+              <circle cx="64" cy="27.5" r="2.1"/><circle cx="72" cy="27.5" r="2.1"/><circle cx="80" cy="27.5" r="2.1"/>
+              <circle cx="88" cy="27.5" r="2.1"/><circle cx="96" cy="27.5" r="2.1"/><circle cx="104" cy="27.5" r="2.1"/>
+            </g>
+            <rect x="11" y="33" width="96" height="84" rx="5" fill="url(#hfc-art-3)" stroke="#f59e0b" stroke-opacity="0.5" stroke-width="1"/>
+            <rect x="11" y="33" width="96" height="84" rx="5" fill="url(#hfc-holo-3)"/>
+            <polygon points="59,45 66,68 89,75 66,82 59,105 52,82 29,75 52,68" fill="#f59e0b" fill-opacity="0.2" stroke="#fbbf24" stroke-opacity="0.82" stroke-width="1"/>
+            <circle cx="59" cy="75" r="16" stroke="#fde68a" stroke-opacity="0.45" stroke-width="0.9" stroke-dasharray="2.5 2.5"/>
+            <polygon points="59,64 70,75 59,86 48,75" fill="#fef3c7" fill-opacity="0.78"/>
+            <rect x="10" y="123" width="98" height="39" rx="4.5" fill="#0d0e17" fill-opacity="0.92" stroke="#f59e0b" stroke-opacity="0.32" stroke-width="0.9"/>
+            <rect x="15" y="128" width="28" height="4.5" rx="2.25" fill="#38bdf8" fill-opacity="0.86"/>
+            <rect x="46" y="128" width="32" height="4.5" rx="2.25" fill="#f59e0b" fill-opacity="0.9"/>
+            <rect x="81" y="128" width="22" height="4.5" rx="2.25" fill="#10b981" fill-opacity="0.84"/>
+            <rect x="15" y="136.5" width="60" height="3.2" rx="1.6" fill="#10b981" fill-opacity="0.58"/>
+            <rect x="78" y="136.5" width="25" height="3.2" rx="1.6" fill="#fbbf24" fill-opacity="0.48"/>
+            <rect x="15" y="143" width="66" height="3" rx="1.5" fill="#94a3b8" fill-opacity="0.38"/>
+            <line x1="15" y1="151" x2="103" y2="151" stroke="#64748b" stroke-opacity="0.35" stroke-width="0.8"/>
+            <rect x="66" y="154.5" width="16" height="3" rx="1.5" fill="#fde68a" fill-opacity="0.5"/>
+            <rect x="86" y="154.5" width="17" height="3" rx="1.5" fill="#fde68a" fill-opacity="0.5"/>
+          </svg>
+        </div>
+
+        <div class="home-float-card home-float-card-4" data-card-theme="trap">
+          <svg class="home-float-card-svg" viewBox="0 0 118 172" fill="none" xmlns="http://www.w3.org/2000/svg" aria-hidden="true" focusable="false">
+            <defs>
+              <linearGradient id="hfc-body-4" x1="0" y1="0" x2="118" y2="172" gradientUnits="userSpaceOnUse">
+                <stop offset="0%" stop-color="#2c112b" stop-opacity="0.96"/>
+                <stop offset="54%" stop-color="#151226" stop-opacity="0.94"/>
+                <stop offset="100%" stop-color="#080b16" stop-opacity="0.96"/>
+              </linearGradient>
+              <linearGradient id="hfc-rim-4" x1="0" y1="0" x2="118" y2="172" gradientUnits="userSpaceOnUse">
+                <stop offset="0%" stop-color="#f472b6" stop-opacity="0.92"/>
+                <stop offset="52%" stop-color="#818cf8" stop-opacity="0.56"/>
+                <stop offset="100%" stop-color="#ec4899" stop-opacity="0.88"/>
+              </linearGradient>
+              <radialGradient id="hfc-art-4" cx="50%" cy="46%" r="60%">
+                <stop offset="0%" stop-color="#ec4899" stop-opacity="0.46"/>
+                <stop offset="54%" stop-color="#6366f1" stop-opacity="0.24"/>
+                <stop offset="100%" stop-color="#070a12" stop-opacity="0.92"/>
+              </radialGradient>
+              <linearGradient id="hfc-holo-4" x1="106" y1="34" x2="12" y2="122" gradientUnits="userSpaceOnUse">
+                <stop offset="0%" stop-color="#ffffff" stop-opacity="0"/>
+                <stop offset="46%" stop-color="#fbcfe8" stop-opacity="0.2"/>
+                <stop offset="54%" stop-color="#818cf8" stop-opacity="0.16"/>
+                <stop offset="100%" stop-color="#ffffff" stop-opacity="0"/>
+              </linearGradient>
+            </defs>
+            <rect x="1.5" y="1.5" width="115" height="169" rx="9" fill="url(#hfc-body-4)" stroke="url(#hfc-rim-4)" stroke-width="1.4"/>
+            <rect x="5" y="5" width="108" height="162" rx="6" stroke="#f472b6" stroke-opacity="0.22" stroke-width="0.75"/>
+            <path d="M8 14V8H14M104 8H110V14M8 158V164H14M104 164H110V158" stroke="#fbcfe8" stroke-opacity="0.55" stroke-width="1" stroke-linecap="round"/>
+            <rect x="9" y="9" width="100" height="14" rx="3.5" fill="#251025" stroke="#ec4899" stroke-opacity="0.42" stroke-width="0.8"/>
+            <rect x="14" y="14.5" width="46" height="3" rx="1.5" fill="#fce7f3" fill-opacity="0.72"/>
+            <circle cx="101" cy="16" r="4.3" fill="#be185d" stroke="#fbcfe8" stroke-opacity="0.8" stroke-width="0.8"/>
+            <circle cx="101" cy="16" r="1.8" fill="#fdf2f8"/>
+            <rect x="68" y="25.5" width="38" height="4" rx="2" fill="#ec4899" fill-opacity="0.34" stroke="#f472b6" stroke-opacity="0.45" stroke-width="0.6"/>
+            <rect x="11" y="33" width="96" height="84" rx="5" fill="url(#hfc-art-4)" stroke="#ec4899" stroke-opacity="0.48" stroke-width="1"/>
+            <rect x="11" y="33" width="96" height="84" rx="5" fill="url(#hfc-holo-4)"/>
+            <path d="M59 46L82 57V77C82 91 72 100 59 105C46 100 36 91 36 77V57L59 46Z" fill="#ec4899" fill-opacity="0.16" stroke="#f472b6" stroke-opacity="0.8" stroke-width="1.1"/>
+            <path d="M59 55L74 62V76C74 86 67 93 59 97C51 93 44 86 44 76V62L59 55Z" fill="#6366f1" fill-opacity="0.2" stroke="#818cf8" stroke-opacity="0.7" stroke-width="0.9"/>
+            <polygon points="59,65 67,75 59,85 51,75" fill="#fbcfe8" fill-opacity="0.82"/>
+            <rect x="10" y="123" width="98" height="39" rx="4.5" fill="#0c0d1b" fill-opacity="0.92" stroke="#ec4899" stroke-opacity="0.32" stroke-width="0.9"/>
+            <rect x="15" y="129" width="30" height="4.5" rx="2.25" fill="#38bdf8" fill-opacity="0.86"/>
+            <rect x="48" y="129" width="26" height="4.5" rx="2.25" fill="#f59e0b" fill-opacity="0.86"/>
+            <rect x="77" y="129" width="26" height="4.5" rx="2.25" fill="#10b981" fill-opacity="0.86"/>
+            <rect x="15" y="138" width="52" height="3.2" rx="1.6" fill="#f472b6" fill-opacity="0.58"/>
+            <rect x="70" y="138" width="33" height="3.2" rx="1.6" fill="#818cf8" fill-opacity="0.52"/>
+            <rect x="15" y="145" width="74" height="3" rx="1.5" fill="#10b981" fill-opacity="0.54"/>
+          </svg>
+        </div>
+      </div>
+
+      <div class="home-hero-inner">
+        <header class="home-hero-header">
+          <span class="home-eyebrow home-enter">
+            <span class="home-eyebrow-dot" aria-hidden="true"></span>
+            Read Every Card Clearly
+          </span>
+          <h1 id="home-hero-heading" class="home-hero-title home-enter home-enter-2">
+            Yu-Gi-Oh! players don't read.
+            <span class="home-hero-title-accent">
+              Wouldn't it be great if an app actually helped with that?
+            </span>
+          </h1>
+          <p class="home-hero-lead home-enter home-enter-3">
+            I got tired of squinting at card text, so I built an app that breaks it down.
+          </p>
+          <div class="home-hero-actions home-enter home-enter-4">
+            <a href="/browse" class="home-cta-primary" id="home-hero-browse-btn">
+              Browse Cards
+            </a>
+            <a href="/studio" class="home-cta-secondary" id="home-hero-studio-btn">
+              Custom Card Studio
+            </a>
+          </div>
+        </header>
+
+        <div class="home-marquee home-enter home-enter-5">
+          <div class="home-marquee-track">
+            <div class="home-marquee-group">
+              <span class="home-marquee-item"><span class="home-marquee-dot dot-cond" aria-hidden="true"></span>Color-Coded Clauses</span>
+              <span class="home-marquee-item"><span class="home-marquee-dot dot-cost" aria-hidden="true"></span>Condition vs Cost</span>
+              <span class="home-marquee-item"><span class="home-marquee-dot dot-card" aria-hidden="true"></span>Card Matches</span>
+              <span class="home-marquee-item"><span class="home-marquee-dot dot-eff" aria-hidden="true"></span>Board Playthrough</span>
+              <span class="home-marquee-item"><span class="home-marquee-dot dot-arch" aria-hidden="true"></span>Archetype Maps</span>
+              <span class="home-marquee-item"><span class="home-marquee-dot dot-conj" aria-hidden="true"></span>Full Database</span>
+              <span class="home-marquee-item"><span class="home-marquee-dot dot-cost" aria-hidden="true"></span>Custom Studio</span>
+            </div>
+            <div class="home-marquee-group" aria-hidden="true">
+              <span class="home-marquee-item"><span class="home-marquee-dot dot-cond"></span>Color-Coded Clauses</span>
+              <span class="home-marquee-item"><span class="home-marquee-dot dot-cost"></span>Condition vs Cost</span>
+              <span class="home-marquee-item"><span class="home-marquee-dot dot-card"></span>Card Matches</span>
+              <span class="home-marquee-item"><span class="home-marquee-dot dot-eff"></span>Board Playthrough</span>
+              <span class="home-marquee-item"><span class="home-marquee-dot dot-arch"></span>Archetype Maps</span>
+              <span class="home-marquee-item"><span class="home-marquee-dot dot-conj"></span>Full Database</span>
+              <span class="home-marquee-item"><span class="home-marquee-dot dot-cost"></span>Custom Studio</span>
+            </div>
+          </div>
+        </div>
+
+        <figure class="home-hero-stage home-enter-visual">
+          <div class="home-parallax-layer" data-parallax="hero">
+            <div class="home-hero-levitate">
+              <div class="home-shot-stage" data-glow="indigo">
+                <div class="home-shot-glow home-hero-shot-glow" aria-hidden="true"></div>
+                <div class="home-shot-fade">
+                  <picture>
+                    <source
+                      type="image/avif"
+                      srcset="/images/home/effect-breakdown-800w.avif 800w, /images/home/effect-breakdown.avif 1600w"
+                      sizes="(max-width: 720px) calc(100vw - 32px), min(94vw, 1600px)"
+                    />
+                    <img
+                      id="home-hero-img"
+                      src="/images/home/effect-breakdown.webp"
+                      srcset="/images/home/effect-breakdown-800w.webp 800w, /images/home/effect-breakdown.webp 1600w"
+                      sizes="(max-width: 720px) calc(100vw - 32px), min(94vw, 1600px)"
+                      alt="YGO Card Compiler showing Red-Eyes Dark Dragoon with numbered effects and color-coded conditions, costs, and outcomes"
+                      width="1600"
+                      height="900"
+                      loading="lazy"
+                      decoding="async"
+                    />
+                  </picture>
+                  <script>
+                    (() => {
+                      if (document.documentElement.dataset.boot === "home") {
+                        const heroImg = document.getElementById("home-hero-img");
+                        if (heroImg) {
+                          heroImg.removeAttribute("loading");
+                          heroImg.setAttribute("fetchpriority", "high");
+                        }
+                      }
+                    })();
+                  </script>
+                </div>
+              </div>
+            </div>
+          </div>
+        </figure>
+      </div>
+    </section>
+
+    <section class="home-chapter" aria-labelledby="home-ch-01">
+      <div class="home-chapter-rail">
+        <div class="home-chapter-copy" data-reveal="left">
+          <div class="home-parallax-layer" data-parallax="copy">
+            <span class="home-chapter-index">01 · Instant Matches</span>
+            <h2 id="home-ch-01" class="home-chapter-title">
+              Click any phrase to see every matching card.
+            </h2>
+            <p class="home-chapter-desc">
+              Tap a name, type, or group to list legal matches.
+            </p>
+          </div>
+        </div>
+        <div class="home-chapter-stage" data-reveal="right" data-reveal-delay="1">
+          <div class="home-parallax-layer" data-parallax="stage">
+            <div class="home-shot-stage" data-glow="violet">
+              <div class="home-shot-glow" aria-hidden="true"></div>
+              <div class="home-shot-fade">
+                <picture>
+                  <source
+                    type="image/avif"
+                    srcset="/images/home/card-matches-800w.avif 800w, /images/home/card-matches.avif 1600w"
+                    sizes="(max-width: 720px) calc(100vw - 32px), (max-width: 1120px) 92vw, 70vw"
+                  />
+                  <img
+                    src="/images/home/card-matches.webp"
+                    srcset="/images/home/card-matches-800w.webp 800w, /images/home/card-matches.webp 1600w"
+                    sizes="(max-width: 720px) calc(100vw - 32px), (max-width: 1120px) 92vw, 70vw"
+                    alt="Clickable card matches listing Dark Magician, Red-Eyes Black Dragon, and 755 Dragon Effect Monsters"
+                    width="1600"
+                    height="900"
+                    loading="lazy"
+                    decoding="async"
+                  />
+                </picture>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section class="home-chapter home-chapter-alt" aria-labelledby="home-ch-02">
+      <div class="home-chapter-rail home-chapter-rail-flip">
+        <div class="home-chapter-copy" data-reveal="right">
+          <div class="home-parallax-layer" data-parallax="copy">
+            <span class="home-chapter-index">02 · Visual Playthrough</span>
+            <h2 id="home-ch-02" class="home-chapter-title">
+              Watch zones, costs, and chains play out.
+            </h2>
+            <p class="home-chapter-desc">
+              Step through every move on a two-player playmat.
+            </p>
+          </div>
+        </div>
+        <div class="home-chapter-stage" data-reveal="left" data-reveal-delay="1">
+          <div class="home-parallax-layer" data-parallax="stage">
+            <div class="home-shot-stage" data-glow="sky">
+              <div class="home-shot-glow" aria-hidden="true"></div>
+              <div class="home-shot-fade">
+                <picture>
+                  <source
+                    type="image/avif"
+                    srcset="/images/home/board-playthrough-800w.avif 800w, /images/home/board-playthrough.avif 1600w"
+                    sizes="(max-width: 720px) calc(100vw - 32px), (max-width: 1120px) 92vw, 70vw"
+                  />
+                  <img
+                    src="/images/home/board-playthrough.webp"
+                    srcset="/images/home/board-playthrough-800w.webp 800w, /images/home/board-playthrough.webp 1600w"
+                    sizes="(max-width: 720px) calc(100vw - 32px), (max-width: 1120px) 92vw, 70vw"
+                    alt="Interactive two-player playmat stepping through a discard cost, negate, destroy, and ATK boost sequence"
+                    width="1600"
+                    height="900"
+                    loading="lazy"
+                    decoding="async"
+                  />
+                </picture>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section class="home-chapter" aria-labelledby="home-ch-03">
+      <div class="home-chapter-rail">
+        <div class="home-chapter-copy" data-reveal="left">
+          <div class="home-parallax-layer" data-parallax="copy">
+            <span class="home-chapter-index">03 · Archetype Map</span>
+            <h2 id="home-ch-03" class="home-chapter-title">
+              See every member and support card together.
+            </h2>
+            <p class="home-chapter-desc">
+              Explore full card families in one view.
+            </p>
+          </div>
+        </div>
+        <div class="home-chapter-stage" data-reveal="right" data-reveal-delay="1">
+          <div class="home-parallax-layer" data-parallax="stage">
+            <div class="home-shot-stage" data-glow="emerald">
+              <div class="home-shot-glow" aria-hidden="true"></div>
+              <div class="home-shot-fade">
+                <picture>
+                  <source
+                    type="image/avif"
+                    srcset="/images/home/archetype-explorer-800w.avif 800w, /images/home/archetype-explorer.avif 1600w"
+                    sizes="(max-width: 720px) calc(100vw - 32px), (max-width: 1120px) 92vw, 70vw"
+                  />
+                  <img
+                    src="/images/home/archetype-explorer.webp"
+                    srcset="/images/home/archetype-explorer-800w.webp 800w, /images/home/archetype-explorer.webp 1600w"
+                    sizes="(max-width: 720px) calc(100vw - 32px), (max-width: 1120px) 92vw, 70vw"
+                    alt="Archetype explorer displaying Red-Eyes, Prophecy, and Dark Magician card families side by side"
+                    width="1600"
+                    height="900"
+                    loading="lazy"
+                    decoding="async"
+                  />
+                </picture>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section class="home-chapter home-chapter-spotlight" aria-labelledby="home-ch-04">
+      <div class="home-chapter-spotlight-rail">
+        <div class="home-chapter-copy home-chapter-copy-center" data-reveal="up">
+          <span class="home-chapter-index">04 · Card Browser</span>
+          <h2 id="home-ch-04" class="home-chapter-title">
+            Fuzzy search, filters, and hover summaries.
+          </h2>
+          <p class="home-chapter-desc">
+            Search 14,000+ cards by type, level, or archetype, with instant hover breakdowns.
+          </p>
+        </div>
+        <div class="home-chapter-stage home-chapter-stage-wide" data-reveal="up" data-reveal-delay="1">
+          <div class="home-parallax-layer" data-parallax="stage">
+            <div class="home-shot-stage" data-glow="indigo">
+              <div class="home-shot-glow" aria-hidden="true"></div>
+              <div class="home-shot-fade">
+                <picture>
+                  <source
+                    type="image/avif"
+                    srcset="/images/home/card-browser-800w.avif 800w, /images/home/card-browser.avif 1600w"
+                    sizes="(max-width: 720px) calc(100vw - 32px), min(94vw, 1600px)"
+                  />
+                  <img
+                    src="/images/home/card-browser.webp"
+                    srcset="/images/home/card-browser-800w.webp 800w, /images/home/card-browser.webp 1600w"
+                    sizes="(max-width: 720px) calc(100vw - 32px), min(94vw, 1600px)"
+                    alt="Card browser searching red-eyes with filters and a full hover summary breakdown"
+                    width="1600"
+                    height="900"
+                    loading="lazy"
+                    decoding="async"
+                  />
+                </picture>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section class="home-chapter home-chapter-alt" aria-labelledby="home-ch-05">
+      <div class="home-chapter-rail home-chapter-rail-flip">
+        <div class="home-chapter-copy" data-reveal="right">
+          <div class="home-parallax-layer" data-parallax="copy">
+            <span class="home-chapter-index">05 · Custom Card Studio</span>
+            <h2 id="home-ch-05" class="home-chapter-title">
+              Write your own card text live.
+            </h2>
+            <p class="home-chapter-desc">
+              Paste any wording to watch clauses and board steps update.
+            </p>
+          </div>
+        </div>
+        <div class="home-chapter-stage" data-reveal="left" data-reveal-delay="1">
+          <div class="home-parallax-layer" data-parallax="stage">
+            <div class="home-shot-stage" data-glow="amber">
+              <div class="home-shot-glow" aria-hidden="true"></div>
+              <div class="home-shot-fade">
+                <picture>
+                  <source
+                    type="image/avif"
+                    srcset="/images/home/custom-studio-800w.avif 800w, /images/home/custom-studio.avif 1600w"
+                    sizes="(max-width: 720px) calc(100vw - 32px), (max-width: 1120px) 92vw, 70vw"
+                  />
+                  <img
+                    src="/images/home/custom-studio.webp"
+                    srcset="/images/home/custom-studio-800w.webp 800w, /images/home/custom-studio.webp 1600w"
+                    sizes="(max-width: 720px) calc(100vw - 32px), (max-width: 1120px) 92vw, 70vw"
+                    alt="Custom Card Studio with editable effect text, stats, and live breakdown preview"
+                    width="1600"
+                    height="900"
+                    loading="lazy"
+                    decoding="async"
+                  />
+                </picture>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section id="home-how-it-works" class="home-chapter home-chapter-honesty" aria-labelledby="home-how-heading">
+      <div class="home-honesty-rail">
+        <div class="home-honesty-copy" data-reveal="left">
+          <div class="home-parallax-layer" data-parallax="copy">
+            <span class="home-kicker">How It Works &amp; Limitations</span>
+            <h2 id="home-how-heading" class="home-chapter-title">
+              How it works, and where it falls short.
+            </h2>
+            <p class="home-honesty-lead">
+              Instead of pre-written data for each card, this app reads the actual English text printed on a card and runs grammar and Yu-Gi-Oh! rules over it to split effects, figure out what cards match a requirement, and map out board plays.
+            </p>
+            <p class="home-honesty-lead">
+              Parsing natural English is nowhere near a solved problem, so Yu-Gi-Oh! simulators have humans hand-write custom code for every card. Even with mistakes, this app does a fairly good job for most cards, though edge cases still happen — and the original printed card text is always shown beside the breakdown.
+            </p>
+          </div>
+        </div>
+
+        <div class="home-honesty-pillars" data-reveal="right" data-reveal-delay="1">
+          <article class="home-honesty-card" data-tone="rule">
+            <div class="home-honesty-card-head">
+              <div class="home-honesty-icon-box" aria-hidden="true">
+                <svg class="home-honesty-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false">
+                  <path d="M12 3L2 8l10 5 10-5-10-5z" />
+                  <path d="M2 13l10 5 10-5" />
+                  <path d="M2 18l10 5 10-5" />
+                </svg>
+              </div>
+              <div class="home-honesty-card-titles">
+                <span class="home-honesty-badge">What This App Does</span>
+                <h3 class="home-honesty-card-title">1. Reads the Printed English</h3>
+              </div>
+            </div>
+            <p class="home-honesty-card-desc">
+              Turns printed wording into color-coded clauses, card matches, and board steps using rules instead of pre-written entries.
+            </p>
+          </article>
+
+          <article class="home-honesty-card" data-tone="sim">
+            <div class="home-honesty-card-head">
+              <div class="home-honesty-icon-box" aria-hidden="true">
+                <svg class="home-honesty-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false">
+                  <polyline points="16 18 22 12 16 6" />
+                  <polyline points="8 6 2 12 8 18" />
+                </svg>
+              </div>
+              <div class="home-honesty-card-titles">
+                <span class="home-honesty-badge">How I Test It</span>
+                <h3 class="home-honesty-card-title">2. Checked Against EDOPro Scripts</h3>
+              </div>
+            </div>
+            <p class="home-honesty-card-desc">
+              To get coverage as high as possible, I built a test harness that parses official EDOPro Lua card scripts and compares what this app reads against what the simulator engine actually does.
+            </p>
+          </article>
+
+          <article class="home-honesty-card" data-tone="caveat">
+            <div class="home-honesty-card-head">
+              <div class="home-honesty-icon-box" aria-hidden="true">
+                <svg class="home-honesty-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false">
+                  <circle cx="12" cy="12" r="9" />
+                  <line x1="12" y1="8" x2="12" y2="12" />
+                  <line x1="12" y1="16" x2="12.01" y2="16" />
+                </svg>
+              </div>
+              <div class="home-honesty-card-titles">
+                <span class="home-honesty-badge">Expect Mistakes</span>
+                <h3 class="home-honesty-card-title">3. Honest Limits &amp; Older Cards</h3>
+              </div>
+            </div>
+            <p class="home-honesty-card-desc">
+              There will be errors in both the tests and this app — especially on older cards printed before Konami standardized wording in 2011 (the PSCT era).
+            </p>
+          </article>
+
+          <article class="home-honesty-card" data-tone="speed">
+            <div class="home-honesty-card-head">
+              <div class="home-honesty-icon-box" aria-hidden="true">
+                <svg class="home-honesty-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false">
+                  <polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2" />
+                </svg>
+              </div>
+              <div class="home-honesty-card-titles">
+                <span class="home-honesty-badge">Built for Speed</span>
+                <h3 class="home-honesty-card-title">4. Powered by Rust &amp; WebAssembly</h3>
+              </div>
+            </div>
+            <p class="home-honesty-card-desc">
+              Written in Rust and compiled to WebAssembly so parsing card text, searching, and finding matches run blazingly fast right in your browser.
+            </p>
+          </article>
+        </div>
+      </div>
+    </section>
+
+    <section id="home-about-me" class="home-chapter home-chapter-about" aria-labelledby="home-about-heading">
+      <div class="home-about-rail">
+        <div class="home-about-panel" data-reveal="up">
+          <span class="home-kicker home-about-kicker">About Me · Why I Built This</span>
+          <h2 id="home-about-heading" class="home-about-title">
+            Coming back to <span class="home-nowrap">Yu-Gi-Oh!</span> after years away.
+          </h2>
+          <div class="home-about-prose">
+            <p class="home-about-copy">
+              As a kid, I couldn't get enough of the <span class="home-nowrap">Yu-Gi-Oh!</span> anime, trading cards and playing on the playground until I drifted away right before the GX era. Years later, Master Duel pulled me back in — I'm new to modern <span class="home-nowrap">Yu-Gi-Oh!</span>, and the sheer number of archetypes and walls of tiny card text completely overwhelmed me.
+            </p>
+            <p class="home-about-copy">
+              Between colons vs. semicolons, guessing what searches what, and sitting through long meta turns watching opponents play solitaire, I spent half my games re-reading just to figure out what was happening.
+            </p>
+            <p class="home-about-copy">
+              So I built what I wished I had to help me actually learn what cards do. I put YGO Card Compiler together hoping it makes getting into the game a little less intimidating for anyone else in the same boat.
+            </p>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section class="home-closing" aria-labelledby="home-closing-heading">
+      <div class="home-closing-glow" aria-hidden="true"></div>
+      <div class="home-closing-inner" data-reveal="up">
+        <h2 id="home-closing-heading" class="home-closing-title">
+          Pick a card and try it.
+        </h2>
+        <p class="home-closing-sub">
+          Search above, browse the full database, or test custom text.
+        </p>
+        <div class="home-closing-actions">
+          <a href="/browse" class="home-cta-primary" id="home-closing-browse-btn">
+            Browse Cards
+          </a>
+          <a href="/studio" class="home-cta-secondary" id="home-closing-studio-btn">
+            Custom Card Studio
+          </a>
+        </div>
+      </div>
+    </section>
+
+    <footer class="home-footer">
+      <p>
+        YGO Card Compiler · Runs locally · Fan-made tool, not affiliated with Konami.
+      </p>
+    </footer>
+  </main>
+
+  <script type="module" src="/src/main.ts" onerror="window.__YGO_BOOT_MODULE_ERROR__ && window.__YGO_BOOT_MODULE_ERROR__()"></script>
 </body>
 </html>

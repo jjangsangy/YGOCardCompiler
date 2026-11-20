@@ -7,17 +7,20 @@ use wasm_bindgen_futures::JsFuture;
 
 #[wasm_bindgen]
 extern "C" {
-    #[wasm_bindgen(js_namespace = ["window", "__YGO_STORAGE__"], js_name = loadIndexBinWithCache, catch)]
-    fn load_index_bin_js(force_refresh: bool) -> Result<js_sys::Promise, JsValue>;
-
     #[wasm_bindgen(js_namespace = ["window", "__YGO_STORAGE__"], js_name = loadLocalPopularityWithCache, catch)]
     fn load_local_popularity_data_js() -> Result<js_sys::Promise, JsValue>;
 
-    #[wasm_bindgen(js_namespace = ["window", "__YGO_STORAGE__"], js_name = loadPopularityDataWithCache, catch)]
-    fn load_popularity_data_js() -> Result<js_sys::Promise, JsValue>;
-
     #[wasm_bindgen(js_namespace = ["window", "__YGO_STORAGE__"], js_name = sleepMs, catch)]
     fn sleep_ms_js(ms: u32) -> Result<js_sys::Promise, JsValue>;
+
+    #[wasm_bindgen(js_namespace = ["window", "__YGO_STORAGE__"], js_name = scheduleIdleTask, catch)]
+    fn schedule_idle_task_js(cb: &Function, timeout_ms: u32) -> Result<(), JsValue>;
+
+    #[wasm_bindgen(js_namespace = ["window", "__YGO_STORAGE__"], js_name = syncHomeLandingVisibility, catch)]
+    fn sync_home_landing_visibility_js(is_home: bool) -> Result<(), JsValue>;
+
+    #[wasm_bindgen(js_namespace = ["window", "__YGO_STORAGE__"], js_name = registerSpaNavigateCallback, catch)]
+    fn register_spa_navigate_callback_js(cb: &Function) -> Result<(), JsValue>;
 
     #[wasm_bindgen(js_namespace = ["window", "__YGO_STORAGE__"], js_name = getCachedArtworkUrl, catch)]
     fn get_cached_artwork_url_js(url: &str) -> Result<JsValue, JsValue>;
@@ -286,54 +289,29 @@ pub fn clear_hover_target_tracking() {
 #[cfg(not(target_arch = "wasm32"))]
 pub fn clear_hover_target_tracking() {}
 
-#[derive(Debug, Clone)]
-pub struct IndexCachePayload {
-    pub bytes: Option<Vec<u8>>,
-    pub source: String,
-    pub byte_length: usize,
+#[cfg(target_arch = "wasm32")]
+pub fn schedule_idle_callback(cb: &Function, timeout_ms: u32) {
+    let _ = schedule_idle_task_js(cb, timeout_ms);
 }
 
-pub async fn fetch_index_from_browser_cache() -> Option<IndexCachePayload> {
-    fetch_index_with_refresh_mode(false).await
+#[cfg(not(target_arch = "wasm32"))]
+pub fn schedule_idle_callback(_cb: &Function, _timeout_ms: u32) {}
+
+#[cfg(target_arch = "wasm32")]
+pub fn sync_home_landing_visibility(is_home: bool) {
+    let _ = sync_home_landing_visibility_js(is_home);
 }
 
-pub async fn fetch_index_from_network_bypass_cache() -> Option<IndexCachePayload> {
-    fetch_index_with_refresh_mode(true).await
+#[cfg(not(target_arch = "wasm32"))]
+pub fn sync_home_landing_visibility(_is_home: bool) {}
+
+#[cfg(target_arch = "wasm32")]
+pub fn register_spa_navigate_callback(cb: &Function) {
+    let _ = register_spa_navigate_callback_js(cb);
 }
 
-async fn fetch_index_with_refresh_mode(force_refresh: bool) -> Option<IndexCachePayload> {
-    let promise = load_index_bin_js(force_refresh).ok()?;
-    let val = JsFuture::from(promise).await.ok()?;
-    if val.is_null() || val.is_undefined() {
-        return None;
-    }
-
-    let source = Reflect::get(&val, &JsValue::from_str("source"))
-        .ok()
-        .and_then(|v| v.as_string())
-        .unwrap_or_else(|| "builtin".to_string());
-
-    let byte_length = Reflect::get(&val, &JsValue::from_str("byteLength"))
-        .ok()
-        .and_then(|v| v.as_f64())
-        .unwrap_or(0.0) as usize;
-
-    let bytes = Reflect::get(&val, &JsValue::from_str("bytes"))
-        .ok()
-        .and_then(|v| {
-            if v.is_null() || v.is_undefined() {
-                None
-            } else {
-                v.dyn_into::<Uint8Array>().ok().map(|arr| arr.to_vec())
-            }
-        });
-
-    Some(IndexCachePayload {
-        bytes,
-        source,
-        byte_length,
-    })
-}
+#[cfg(not(target_arch = "wasm32"))]
+pub fn register_spa_navigate_callback(_cb: &Function) {}
 
 #[derive(Debug, Clone, Default)]
 pub struct PopularityCachePayload {
@@ -342,13 +320,7 @@ pub struct PopularityCachePayload {
 }
 
 pub fn start_local_popularity_fetch() -> Option<js_sys::Promise> {
-    load_local_popularity_data_js()
-        .or_else(|_| load_popularity_data_js())
-        .ok()
-}
-
-pub fn start_popularity_fetch() -> Option<js_sys::Promise> {
-    load_popularity_data_js().ok()
+    load_local_popularity_data_js().ok()
 }
 
 pub async fn await_popularity_fetch(
@@ -379,10 +351,6 @@ pub async fn await_popularity_fetch(
         sidecar_bytes,
         sidecar_source,
     })
-}
-
-pub async fn fetch_popularity_from_browser_cache() -> Option<PopularityCachePayload> {
-    await_popularity_fetch(start_popularity_fetch()).await
 }
 
 pub async fn sleep_ms(ms: u32) {

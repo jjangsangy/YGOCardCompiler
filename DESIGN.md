@@ -79,7 +79,7 @@ YGOCardCompiler/
 │   │       └── visual_audit.rs # RgbImage pixel buffer & 6-metric SSIM visual similarity auditor
 │   ├── ygo-psct-wasm/         # Declarative Dioxus (dioxus + dioxus-web) WASM Web Application
 │   │   └── src/
-│   │       ├── lib.rs         # mount_dioxus_app() entry point & WasmPsctEngine API
+│   │       ├── lib.rs         # mount_dioxus_app() entry point & crate re-exports
 │   │       ├── app.rs         # Root Dioxus App, Corpus Filter, Live PSCT Editor & Signals
 │   │       ├── bridge.rs      # wasm-bindgen async bridge to IndexedDB (cards-index.bin)
 │   │       ├── requirements.rs # ResolvedRequirementSet & CardSummary requirement builder

@@ -1747,7 +1747,7 @@ fn enrich_sentence_steps_with_context(
                         &["all", "monsters", "your", "opponent", "controls"],
                         &["all", "spells", "and", "traps"],
                         &["all", "cards", "your", "opponent", "controls"],
-                        &["same", "number", "of", "cards"],
+                        &["control", "the", "same", "number", "of", "cards"],
                     ]));
 
             match step.action {
@@ -6817,12 +6817,16 @@ fn parse_count_spec_tokens_in_range(
     if tokens[start..raw_end].iter().enumerate().any(|(r, t)| {
         let a = start + r;
         !t.in_paren
-            && t.tok == Token::UpToKw
-            && tokens.get(a + 1).is_some_and(|n1| {
-                (n1.is_word("that") && tokens.get(a + 2).is_some_and(|n2| n2.is_word("many")))
-                    || (n1.is_word("the")
-                        && tokens.get(a + 2).is_some_and(|n2| n2.is_word("number")))
-            })
+            && ((t.tok == Token::UpToKw
+                && tokens.get(a + 1).is_some_and(|n1| {
+                    (n1.is_word("that") && tokens.get(a + 2).is_some_and(|n2| n2.is_word("many")))
+                        || (n1.is_word("the")
+                            && tokens.get(a + 2).is_some_and(|n2| n2.is_word("number")))
+                }))
+                || (t.is_word("same")
+                    && tokens.get(a + 1).is_some_and(|n1| n1.is_word("number"))
+                    && tokens.get(a + 2).is_some_and(|n2| n2.is_word("of"))
+                    && tokens.get(a + 3).is_some_and(|n3| n3.is_word("cards"))))
     }) {
         return CountSpec::Variable;
     }

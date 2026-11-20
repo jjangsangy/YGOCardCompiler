@@ -29,15 +29,38 @@ function getCachedBrotliBuffer(
   if (cached && cached.mtimeMs === stat.mtimeMs) {
     return cached.buf;
   }
-  const candidateBrPaths = [`${filePath}.br`];
+  const candidateBrPaths: Array<{ brPath: string; siblingRawPath?: string }> = [
+    { brPath: `${filePath}.br` },
+  ];
   if (filePath.startsWith(CANONICAL_DATA_DIR + path.sep)) {
     const rel = path.relative(CANONICAL_DATA_DIR, filePath);
-    candidateBrPaths.push(`${path.resolve(DIST_DIR, "data", rel)}.br`);
+    const distRawPath = path.resolve(DIST_DIR, "data", rel);
+    candidateBrPaths.push({
+      brPath: `${distRawPath}.br`,
+      siblingRawPath: distRawPath,
+    });
   }
-  for (const brPath of candidateBrPaths) {
+  for (const { brPath, siblingRawPath } of candidateBrPaths) {
     if (fs.existsSync(brPath)) {
       const brStat = fs.statSync(brPath);
       if (brStat.mtimeMs >= stat.mtimeMs && brStat.size > 0) {
+        if (siblingRawPath) {
+          if (!fs.existsSync(siblingRawPath)) {
+            continue;
+          }
+          const siblingStat = fs.statSync(siblingRawPath);
+          if (brStat.mtimeMs < siblingStat.mtimeMs) {
+            continue;
+          }
+          if (siblingStat.size !== stat.size) {
+            continue;
+          }
+          const raw = getCachedFileBuffer(filePath);
+          const siblingBuf = fs.readFileSync(siblingRawPath);
+          if (Buffer.compare(raw, siblingBuf) !== 0) {
+            continue;
+          }
+        }
         const brBuf = fs.readFileSync(brPath);
         brotliBufferCache.set(filePath, { mtimeMs: stat.mtimeMs, buf: brBuf });
         return brBuf;
@@ -88,6 +111,37 @@ function resolveWasmFilePath(rawUrl: string): string | null {
   return null;
 }
 
+const VITE_MODULE_TRANSFORM_QUERY_KEYS = [
+  "url",
+  "import",
+  "raw",
+  "inline",
+  "init",
+  "worker",
+  "sharedworker",
+  "direct",
+  "html-proxy",
+] as const;
+
+export function shouldBypassStaticWasmMiddleware(
+  reqUrl: string | undefined,
+  secFetchDest?: string | string[],
+): boolean {
+  if (!reqUrl) {
+    return true;
+  }
+  const dest = Array.isArray(secFetchDest) ? secFetchDest[0] : secFetchDest;
+  if (dest === "script") {
+    return true;
+  }
+  const qIdx = reqUrl.indexOf("?");
+  if (qIdx === -1) {
+    return false;
+  }
+  const params = new URLSearchParams(reqUrl.slice(qIdx + 1));
+  return VITE_MODULE_TRANSFORM_QUERY_KEYS.some((key) => params.has(key));
+}
+
 function handleBrotliWasmMiddleware(
   req: IncomingMessage,
   res: ServerResponse,
@@ -95,6 +149,10 @@ function handleBrotliWasmMiddleware(
 ): void {
   const method = req.method || "GET";
   if (method !== "GET" && method !== "HEAD") {
+    next();
+    return;
+  }
+  if (shouldBypassStaticWasmMiddleware(req.url, req.headers["sec-fetch-dest"])) {
     next();
     return;
   }
@@ -111,10 +169,13 @@ function handleBrotliWasmMiddleware(
 
   const acceptEncoding = String(req.headers["accept-encoding"] || "");
   const supportsBrotli = /\bbr\b/i.test(acceptEncoding);
+  const rawByteLength = fs.statSync(wasmPath).size;
 
   res.setHeader("Content-Type", "application/wasm");
   res.setHeader("Vary", "Accept-Encoding");
   res.setHeader("Access-Control-Allow-Origin", "*");
+  res.setHeader("Access-Control-Expose-Headers", "X-Raw-Content-Length");
+  res.setHeader("X-Raw-Content-Length", String(rawByteLength));
 
   if (supportsBrotli) {
     const brBuf = ensureBrotliSidecar(wasmPath);
@@ -205,10 +266,15 @@ function handleDataMiddleware(
   const contentType = filePath.endsWith(".json")
     ? "application/json; charset=utf-8"
     : "application/octet-stream";
+  const rawByteLength = fs.statSync(filePath).size;
 
   res.setHeader("Accept-Ranges", "bytes");
   res.setHeader("Access-Control-Allow-Origin", "*");
+  res.setHeader("Access-Control-Expose-Headers", "X-Raw-Content-Length");
   res.setHeader("Content-Type", contentType);
+  if (!req.headers.range) {
+    res.setHeader("X-Raw-Content-Length", String(rawByteLength));
+  }
 
   const isCompressible = /\.(bin|json)$/i.test(filePath) && !req.headers.range;
   if (isCompressible) {
@@ -310,11 +376,52 @@ function ygoStaticDataPlugin(): Plugin {
   };
 }
 
+function inlineCriticalHomeCssPlugin(): Plugin {
+  return {
+    name: "ygo-inline-critical-home-css",
+    apply: "build",
+    enforce: "post",
+    generateBundle(_options, bundle) {
+      const htmlAsset = bundle["index.html"];
+      if (htmlAsset?.type !== "asset") {
+        return;
+      }
+      let html =
+        typeof htmlAsset.source === "string"
+          ? htmlAsset.source
+          : Buffer.from(htmlAsset.source).toString("utf8");
+
+      const linkRe =
+        /<link\s+rel="stylesheet"[^>]*href="(\/assets\/[^"]+\.css)"[^>]*>/gi;
+      const inlinedAssetKeys: string[] = [];
+
+      html = html.replace(linkRe, (fullTag, href: string) => {
+        const assetKey = href.replace(/^\/+/, "");
+        const cssAsset = bundle[assetKey];
+        if (cssAsset?.type !== "asset") {
+          return fullTag;
+        }
+        const cssText =
+          typeof cssAsset.source === "string"
+            ? cssAsset.source
+            : Buffer.from(cssAsset.source).toString("utf8");
+        inlinedAssetKeys.push(assetKey);
+        return `<style data-inlined-home-css="true">${cssText}</style>`;
+      });
+
+      htmlAsset.source = html;
+      for (const assetKey of inlinedAssetKeys) {
+        delete bundle[assetKey];
+      }
+    },
+  };
+}
+
 export default defineConfig({
   appType: "spa",
   base: "/",
   publicDir: "public",
-  plugins: [ygoStaticDataPlugin()],
+  plugins: [ygoStaticDataPlugin(), inlineCriticalHomeCssPlugin()],
   server: {
     port: 8080,
     strictPort: false,

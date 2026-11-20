@@ -2717,7 +2717,6 @@ dependencies = [
  "logos",
  "rapidfuzz",
  "serde",
- "serde_json",
  "winnow",
 ]
 
@@ -2729,7 +2728,6 @@ dependencies = [
  "dioxus-web",
  "js-sys",
  "serde",
- "serde_json",
  "wasm-bindgen",
  "wasm-bindgen-futures",
  "web-sys",

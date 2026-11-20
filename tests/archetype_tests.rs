@@ -898,18 +898,17 @@ fn verify_full_corpus_ground_truth_archetype_discovery(index: &CardIndex) {
 
 #[test]
 fn archetypes_for_card_resolves_single_multi_hierarchy_overflow_support_and_aliases() {
-    // 1. Built-in demo index unit verification
-    let demo = CardIndex::builtin_demo_index();
-    let dm = demo.get_card(46986414).expect("Dark Magician");
-    let dm_archs: Vec<&str> = demo
+    let index = CardIndex::cached_corpus_index();
+    let dm = index.get_card(46986414).expect("Dark Magician");
+    let dm_archs: Vec<&str> = index
         .archetypes_for_card(dm)
         .into_iter()
         .map(|a| a.name.as_str())
         .collect();
     assert_eq!(dm_archs, vec!["Dark Magician"]);
 
-    let tdmg = demo.get_card(90960358).expect("Toon Dark Magician Girl");
-    let tdmg_archs: Vec<&str> = demo
+    let tdmg = index.get_card(90960358).expect("Toon Dark Magician Girl");
+    let tdmg_archs: Vec<&str> = index
         .archetypes_for_card(tdmg)
         .into_iter()
         .map(|a| a.name.as_str())
@@ -919,8 +918,8 @@ fn archetypes_for_card_resolves_single_multi_hierarchy_overflow_support_and_alia
     assert!(tdmg_archs.contains(&"Magician Girl"));
     assert!(tdmg_archs.contains(&"Toon"));
 
-    let soul_servant = demo.get_card(23020408).expect("Soul Servant");
-    let ss_archs: Vec<&str> = demo
+    let soul_servant = index.get_card(23020408).expect("Soul Servant");
+    let ss_archs: Vec<&str> = index
         .archetypes_for_card(soul_servant)
         .into_iter()
         .map(|a| a.name.as_str())
@@ -930,8 +929,8 @@ fn archetypes_for_card_resolves_single_multi_hierarchy_overflow_support_and_alia
         vec!["Dark Magician", "Dark Magician Girl", "Palladium"]
     );
 
-    let twin_twisters = demo.get_card(43898403).expect("Twin Twisters");
-    assert!(demo.archetypes_for_card(twin_twisters).is_empty());
+    let twin_twisters = index.get_card(43898403).expect("Twin Twisters");
+    assert!(index.archetypes_for_card(twin_twisters).is_empty());
 
     // Custom studio card (`id == 99999999`)
     let custom_cydra = CardData {
@@ -950,7 +949,7 @@ fn archetypes_for_card_resolves_single_multi_hierarchy_overflow_support_and_alia
             art: None,
             release_date: 0,
         };
-    let custom_archs: Vec<&str> = demo
+    let custom_archs: Vec<&str> = index
         .archetypes_for_card(&custom_cydra)
         .into_iter()
         .map(|a| a.name.as_str())

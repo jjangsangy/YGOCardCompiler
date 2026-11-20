@@ -1,8 +1,8 @@
 use crate::bridge::{
-    await_popularity_fetch, blur_explorer_search_input, fetch_index_from_browser_cache,
-    fetch_index_from_network_bypass_cache, focus_explorer_search_input, load_browse_session_state,
-    measure_grid_layout_from_dom, register_grid_resize_callback, register_hover_callbacks,
-    save_browse_session_state, sleep_ms, start_local_popularity_fetch,
+    await_popularity_fetch, blur_explorer_search_input, focus_explorer_search_input,
+    load_browse_session_state, measure_grid_layout_from_dom, register_grid_resize_callback,
+    register_hover_callbacks, register_spa_navigate_callback, save_browse_session_state,
+    schedule_idle_callback, sleep_ms, start_local_popularity_fetch, sync_home_landing_visibility,
 };
 use crate::components::card_dossier::CardDossierView;
 use crate::components::card_hover_preview::{
@@ -43,8 +43,6 @@ use ygo_psct_core::types::{
     Attribute, CardData, CardType, ConjunctionKind, LinkMarkers, Race, Span,
 };
 use ygo_psct_core::visualizer::{build_conjunction_playback_frames, VisualStep};
-
-pub const DEFAULT_CARD_ID: u32 = 92714517;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ActiveMode {
@@ -313,15 +311,14 @@ impl Route {
         }
     }
 
-    pub fn active_card_id(&self, fallback_id: u32) -> u32 {
+    pub fn active_card_id(&self, fallback_id: Option<u32>) -> Option<u32> {
         match self {
             Route::Card { card_id, .. }
             | Route::CardMatchesPreset { card_id, .. }
-            | Route::CardTab { card_id, .. } => *card_id,
-            Route::Home { .. } => DEFAULT_CARD_ID,
-            Route::Browse { .. } | Route::Studio { .. } => fallback_id,
-            Route::StudioPreset { .. } => 99999999,
-            Route::NotFound { .. } => fallback_id,
+            | Route::CardTab { card_id, .. } => Some(*card_id),
+            Route::Home { .. } => None,
+            Route::Browse { .. } | Route::Studio { .. } | Route::NotFound { .. } => fallback_id,
+            Route::StudioPreset { .. } => Some(99999999),
         }
     }
 
@@ -493,13 +490,41 @@ const LINK_MARKER_BUTTONS: &[(LinkMarkers, &str, &str)] = &[
     (LinkMarkers::BOTTOM_RIGHT, "↘", "Bottom-Right"),
 ];
 
+thread_local! {
+    static PRELOADED_CARD_INDEX: std::cell::RefCell<Option<(Rc<CardIndex>, bool)>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+pub(crate) fn set_preloaded_card_index(index: CardIndex, popularity_applied: bool) {
+    PRELOADED_CARD_INDEX.with(|slot| {
+        *slot.borrow_mut() = Some((Rc::new(index), popularity_applied));
+    });
+}
+
+fn take_preloaded_card_index() -> (Rc<CardIndex>, bool) {
+    PRELOADED_CARD_INDEX.with(|slot| {
+        #[cfg(target_arch = "wasm32")]
+        {
+            slot.borrow_mut()
+                .take()
+                .expect("mount_dioxus_app must preload CardIndex before mounting AppShell")
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            slot.borrow_mut()
+                .take()
+                .unwrap_or_else(|| (Rc::new(CardIndex::cached_corpus_index().clone()), false))
+        }
+    })
+}
+
 #[derive(Clone, Copy)]
 pub(crate) struct AppContext {
     pub(crate) card_index: Signal<Rc<CardIndex>>,
-    last_corpus_card_id: Signal<u32>,
+    last_corpus_card_id: Signal<Option<u32>>,
     last_corpus_tab: Signal<WorkspaceTab>,
     editor_card: Signal<CardData>,
-    last_synced_target: Signal<(ActiveMode, u32, Option<SandboxPresetKey>)>,
+    last_synced_target: Signal<Option<(ActiveMode, u32, Option<SandboxPresetKey>)>>,
     last_synced_req_preset: Signal<Option<RequirementPresetKey>>,
     last_synced_tab: Signal<WorkspaceTab>,
     active_step_idx: Signal<Option<usize>>,
@@ -543,22 +568,56 @@ pub(crate) struct CachedCompiledCard {
 /// Shared layout shell rendered across all routes via `#[layout(AppShell)]`.
 #[component]
 pub fn AppShell() -> Element {
-    let mut card_index = use_signal(|| Rc::new(CardIndex::builtin_demo_index()));
-    let mut editor_card = use_signal(|| {
+    let card_index_init = std::cell::Cell::new(None);
+    let initial_popularity_applied = use_hook(|| {
+        let (idx, pop_applied) = take_preloaded_card_index();
+        card_index_init.set(Some(idx));
+        pop_applied
+    });
+    let mut card_index = use_signal(|| {
+        card_index_init
+            .take()
+            .expect("AppShell card_index must initialize on first render")
+    });
+    let current_route = use_route::<Route>();
+    let nav = use_navigator();
+
+    let initial_corpus_card_id = match &current_route {
+        Route::Card { card_id, .. } | Route::CardMatchesPreset { card_id, .. }
+            if *card_id != 99999999 && card_index.peek().get_card(*card_id).is_some() =>
+        {
+            Some(*card_id)
+        }
+        Route::CardTab { card_id, tab, .. }
+            if *tab != WorkspaceTab::Studio
+                && *card_id != 99999999
+                && card_index.peek().get_card(*card_id).is_some() =>
+        {
+            Some(*card_id)
+        }
+        _ => None,
+    };
+
+    let editor_card = use_signal(|| {
         let idx = card_index.peek();
-        idx.get_card(DEFAULT_CARD_ID)
-            .cloned()
-            .unwrap_or_else(|| idx.cards()[0].clone())
+        match &current_route {
+            Route::Card { card_id, .. }
+            | Route::CardMatchesPreset { card_id, .. }
+            | Route::CardTab { card_id, .. } => idx
+                .get_card(*card_id)
+                .cloned()
+                .unwrap_or_else(|| synthetic_sandbox_card(&SANDBOX_PRESETS[0])),
+            Route::StudioPreset { preset, .. } => SANDBOX_PRESETS
+                .iter()
+                .find(|p| p.key == *preset)
+                .map(synthetic_sandbox_card)
+                .unwrap_or_else(|| synthetic_sandbox_card(&SANDBOX_PRESETS[0])),
+            _ => synthetic_sandbox_card(&SANDBOX_PRESETS[0]),
+        }
     });
-    let last_corpus_card_id = use_signal(|| editor_card.peek().id);
+    let mut last_corpus_card_id = use_signal(|| initial_corpus_card_id);
     let last_corpus_tab = use_signal(WorkspaceTab::default);
-    let last_synced_target = use_signal(|| {
-        (
-            ActiveMode::Corpus,
-            DEFAULT_CARD_ID,
-            None::<SandboxPresetKey>,
-        )
-    });
+    let last_synced_target = use_signal(|| None::<(ActiveMode, u32, Option<SandboxPresetKey>)>);
     let last_synced_req_preset = use_signal(|| None::<RequirementPresetKey>);
     let last_synced_tab = use_signal(WorkspaceTab::default);
 
@@ -572,8 +631,8 @@ pub fn AppShell() -> Element {
     let mut explorer_filter = use_signal(CardSearchFilter::default);
     let mut show_explorer_filters = use_signal(|| false);
     let mut explorer_reset_epoch = use_signal(|| 0usize);
-    let mut full_index_loaded = use_signal(|| false);
     let mut popularity_epoch = use_signal(|| 0usize);
+    let mut pending_spa_nav = use_signal(|| None::<String>);
 
     let initial_metrics = use_hook(measure_grid_layout_from_dom);
     let mut explorer_tiling_sig = use_signal(|| {
@@ -590,8 +649,6 @@ pub fn AppShell() -> Element {
         )
     });
 
-    let current_route = use_route::<Route>();
-    let nav = use_navigator();
     let initial_overlay_open = current_route.is_browse_open();
     let initial_requested_page = current_route.browse_page();
     let initial_q = current_route.search_query().to_string();
@@ -603,7 +660,6 @@ pub fn AppShell() -> Element {
             initial_overlay_open,
             initial_requested_page,
             explorer_tiling_sig.peek().per_page,
-            false,
         );
         if initial_requested_page == 0 {
             if let Some((saved_page, saved_per_page, saved_anchor)) =
@@ -699,61 +755,48 @@ pub fn AppShell() -> Element {
             as Box<dyn FnMut(f64, f64, f64)>);
         register_grid_resize_callback(resize_cb.as_ref().unchecked_ref());
         resize_cb.forget();
+
+        let spa_nav_cb = wasm_bindgen::closure::Closure::wrap(Box::new(move |raw_path: String| {
+            pending_spa_nav.set(Some(raw_path));
+        }) as Box<dyn FnMut(String)>);
+        register_spa_navigate_callback(spa_nav_cb.as_ref().unchecked_ref());
+        spa_nav_cb.forget();
     });
 
-    // Load `cards-index.bin` and local `popularity.bin` immediately in parallel.
+    // Dispatch delegated internal SPA link clicks from `#home-landing` inside Dioxus's runtime context
     use_effect(move || {
-        spawn(async move {
-            let local_pop_promise = start_local_popularity_fetch();
-            let mut loaded_opt = None;
-            if let Some(payload) = fetch_index_from_browser_cache().await {
-                if let Some(bytes) = payload.bytes {
-                    if let Ok(loaded) = CardIndex::from_bincode_bytes(&bytes) {
-                        loaded_opt = Some(loaded);
-                    }
-                }
-            }
-            if loaded_opt.is_none() {
-                if let Some(fresh_payload) = fetch_index_from_network_bypass_cache().await {
-                    if let Some(fresh_bytes) = fresh_payload.bytes {
-                        if let Ok(fresh_loaded) = CardIndex::from_bincode_bytes(&fresh_bytes) {
-                            loaded_opt = Some(fresh_loaded);
-                        }
-                    }
-                }
-            }
+        if let Some(raw_path) = pending_spa_nav() {
+            pending_spa_nav.set(None);
+            let target = Route::from_str(&raw_path).unwrap_or(Route::Home { q: String::new() });
+            nav.push(target);
+        }
+    });
 
-            let pop_payload = await_popularity_fetch(local_pop_promise).await;
-
-            if let Some(mut loaded) = loaded_opt {
-                if let Some(ref pop) = pop_payload {
+    // Apply `popularity.bin` asynchronously if it was still in flight at mount time,
+    // and defer fuzzy search table warm-up to browser idle time so mount stays fast.
+    use_effect(move || {
+        if !initial_popularity_applied {
+            spawn(async move {
+                let local_pop_promise = start_local_popularity_fetch();
+                if let Some(pop) = await_popularity_fetch(local_pop_promise).await {
                     if let Some(ref sidecar) = pop.sidecar_bytes {
-                        let _ = loaded.apply_popularity_sidecar_bytes(sidecar);
-                    }
-                }
-                let (mode, target_id, _) = *last_synced_target.peek();
-                if mode == ActiveMode::Corpus && editor_card.peek().id == target_id {
-                    if let Some(updated_card) = loaded.get_card(target_id).cloned() {
-                        if *editor_card.peek() != updated_card {
-                            editor_card.set(updated_card);
+                        if !sidecar.is_empty() {
+                            let mut idx_rc = card_index.write();
+                            let idx_mut = Rc::make_mut(&mut *idx_rc);
+                            if idx_mut.apply_popularity_sidecar_bytes(sidecar).is_ok() {
+                                *popularity_epoch.write() += 1;
+                            }
                         }
                     }
                 }
-                card_index.set(Rc::new(loaded));
-            } else if let Some(ref pop) = pop_payload {
-                if let Some(ref sidecar) = pop.sidecar_bytes {
-                    if !sidecar.is_empty() {
-                        let mut idx_rc = card_index.write();
-                        let idx_mut = Rc::make_mut(&mut *idx_rc);
-                        let _ = idx_mut.apply_popularity_sidecar_bytes(sidecar);
-                        *popularity_epoch.write() += 1;
-                    }
-                }
-            }
-            full_index_loaded.set(true);
-            sleep_ms(0).await;
+            });
+        }
+
+        let warm_cb = wasm_bindgen::closure::Closure::once(move || {
             card_index.peek().warm_fuzzy_entries();
         });
+        schedule_idle_callback(warm_cb.as_ref().unchecked_ref(), 2500);
+        warm_cb.forget();
     });
 
     let idx_rc = (ctx.card_index)();
@@ -785,15 +828,27 @@ pub fn AppShell() -> Element {
         }
         ExplorerFocusAction::None => {}
     }
-    let (fallback_card_id, fallback_tab) = resolve_corpus_fallback_for_route(
-        &current_route,
-        *ctx.last_corpus_card_id.peek(),
-        *ctx.last_corpus_tab.peek(),
-    );
+    let is_home_route = matches!(current_route, Route::Home { .. });
+    if is_home_route && last_corpus_card_id.peek().is_some() {
+        last_corpus_card_id.set(None);
+    }
+    sync_home_landing_visibility(is_home_route);
+
+    let card_route_resolution = resolve_card_route_state(&current_route, &idx_rc);
+    let (fallback_card_id, fallback_tab) =
+        if matches!(card_route_resolution, CardRouteResolution::NotFound(_)) {
+            (*ctx.last_corpus_card_id.peek(), *ctx.last_corpus_tab.peek())
+        } else {
+            resolve_corpus_fallback_for_route(
+                &current_route,
+                *ctx.last_corpus_card_id.peek(),
+                *ctx.last_corpus_tab.peek(),
+            )
+        };
     let current_card_id = current_route.active_card_id(fallback_card_id);
     let current_tab = current_route.active_tab(fallback_tab);
 
-    // Filtered card list for the Card Database Explorer modal
+    // Filtered card list for the Card Browser modal
     // Paginates `&CardData` references BEFORE converting the <=30 visible page items to `CardSummary`
     let idx_for_memo = idx_rc.clone();
     let active_explorer_filter = explorer_filter();
@@ -882,7 +937,6 @@ pub fn AppShell() -> Element {
     let total_filtered_count = matched_ids.len();
     let explorer_tiling = explorer_tiling_sig();
     let explorer_page_size = explorer_tiling.per_page;
-    let is_full_index_loaded = full_index_loaded();
 
     let last_explorer_filter = use_hook(|| {
         Rc::new(std::cell::RefCell::new((
@@ -911,7 +965,6 @@ pub fn AppShell() -> Element {
             requested_page,
             explorer_page_size,
             total_filtered_count,
-            is_full_index_loaded,
             filter_or_query_changed,
         )
     };
@@ -960,11 +1013,7 @@ pub fn AppShell() -> Element {
     let explorer_start_idx = explorer_page_slice.display_start;
     let explorer_end_idx = explorer_page_slice.display_end;
 
-    let close_overlay_route = Route::CardTab {
-        card_id: fallback_card_id,
-        tab: fallback_tab,
-        q: q.clone(),
-    };
+    let close_overlay_route = resolve_close_browse_route(fallback_card_id, fallback_tab, q.clone());
     let toggle_browse_route = if overlay_is_open {
         close_overlay_route.clone()
     } else {
@@ -973,16 +1022,14 @@ pub fn AppShell() -> Element {
             page: remembered_browse_page,
         }
     };
-    let toggle_studio_route = if current_tab == WorkspaceTab::Studio {
-        Route::CardTab {
-            card_id: fallback_card_id,
-            tab: WorkspaceTab::Matches,
-            q: q.clone(),
-        }
-    } else {
-        Route::Studio { q: q.clone() }
-    };
+    let (is_studio_active, toggle_studio_route) = resolve_studio_toggle_state(
+        current_tab,
+        card_route_resolution,
+        fallback_card_id,
+        q.clone(),
+    );
 
+    let q_for_search_mousedown = q.clone();
     let q_for_search_focus = q.clone();
     let q_for_search_click = q.clone();
     let close_for_backdrop = close_overlay_route.clone();
@@ -1016,14 +1063,18 @@ pub fn AppShell() -> Element {
             // Clean Header Bar with Master Duel Meta–Inspired Search Overlay Trigger
             header { class: "topbar",
                 div { class: "brand",
-                    img {
-                        class: "brand-logo",
-                        src: "/logo.svg",
-                        alt: "YGO Card Explorer logo",
-                        width: "32",
-                        height: "32",
+                    Link {
+                        to: Route::Home { q: String::new() },
+                        class: "brand-home-link",
+                        img {
+                            class: "brand-logo",
+                            src: "/logo.svg",
+                            alt: "YGO Card Compiler logo",
+                            width: "32",
+                            height: "32",
+                        }
+                        h1 { "YGO Card Compiler" }
                     }
-                    h1 { "YGO Card Explorer" }
                     span { class: "db-count-pill",
                         "{idx_rc.cards().len()} Cards"
                     }
@@ -1035,14 +1086,28 @@ pub fn AppShell() -> Element {
                             r#type: "search",
                             id: "card-search-input",
                             class: "topbar-search-trigger",
-                            placeholder: "Search {idx_rc.cards().len()} cards by name (click to open Card Explorer)...",
+                            placeholder: "Search cards by name (click to open Card Browser)...",
+                            aria_label: "Search Yu-Gi-Oh! cards by name",
                             autocomplete: "off",
                             autocorrect: "off",
                             autocapitalize: "off",
                             spellcheck: "false",
                             value: "{draft_q}",
                             onmousedown: move |evt| {
-                                evt.prevent_default();
+                                let is_primary_or_synthetic = evt
+                                    .trigger_button()
+                                    .map(|btn| btn == dioxus::html::input_data::MouseButton::Primary)
+                                    .unwrap_or(true);
+                                if is_primary_or_synthetic {
+                                    evt.prevent_default();
+                                    if !overlay_is_open && !is_browser_currently_on_browse_path() {
+                                        nav.push(Route::Browse {
+                                            q: q_for_search_mousedown.clone(),
+                                            page: remembered_browse_page,
+                                        });
+                                    }
+                                    focus_explorer_search_input();
+                                }
                             },
                             onfocus: move |_| {
                                 if !overlay_is_open && !is_browser_currently_on_browse_path() {
@@ -1136,14 +1201,14 @@ pub fn AppShell() -> Element {
                     }
                     Link {
                         to: toggle_studio_route,
-                        class: if current_tab == WorkspaceTab::Studio { "tab-btn studio-toggle-btn active" } else { "tab-btn studio-toggle-btn" },
+                        class: if is_studio_active { "tab-btn studio-toggle-btn active" } else { "tab-btn studio-toggle-btn" },
                         id: "toggle-studio-btn",
                         "Custom Card"
                     }
                 }
             }
 
-            // Master Duel Meta–Inspired Card Explorer Overlay Modal (deep-linked via `/browse`)
+            // Master Duel Meta–Inspired Card Browser Overlay Modal (deep-linked via `/browse`)
             div {
                 id: "search-overlay-modal",
                 class: if overlay_is_open { "search-overlay-backdrop open" } else { "search-overlay-backdrop" },
@@ -1164,7 +1229,7 @@ pub fn AppShell() -> Element {
                     },
                     div { class: "overlay-header-bar",
                         div { class: "overlay-title-cluster",
-                            span { class: "browser-title", "Card Database Explorer" }
+                            span { class: "browser-title", "Card Browser" }
                             span { class: "browser-count-badge",
                                 "Showing {explorer_start_idx}–{explorer_end_idx} of {total_filtered_count} cards"
                             }
@@ -1343,7 +1408,6 @@ pub fn AppShell() -> Element {
                                             target_page,
                                             explorer_page_size,
                                             total_filtered_count,
-                                            is_full_index_loaded,
                                         );
                                         save_browse_session_state(
                                             &q_for_key_nav,
@@ -1365,7 +1429,6 @@ pub fn AppShell() -> Element {
                                             target_page,
                                             explorer_page_size,
                                             total_filtered_count,
-                                            is_full_index_loaded,
                                         );
                                         save_browse_session_state(
                                             &q_for_key_nav,
@@ -1396,7 +1459,6 @@ pub fn AppShell() -> Element {
                                             target_page,
                                             explorer_page_size,
                                             total_filtered_count,
-                                            is_full_index_loaded,
                                         );
                                         save_browse_session_state(
                                             &q_for_prev_page,
@@ -1436,7 +1498,6 @@ pub fn AppShell() -> Element {
                                             target_page,
                                             explorer_page_size,
                                             total_filtered_count,
-                                            is_full_index_loaded,
                                         );
                                         save_browse_session_state(
                                             &q_for_next_page,
@@ -1493,7 +1554,6 @@ pub fn AppShell() -> Element {
                                         target_page,
                                         explorer_page_size,
                                         total_filtered_count,
-                                        is_full_index_loaded,
                                     );
                                     save_browse_session_state(
                                         &q_for_grid_key_nav,
@@ -1515,7 +1575,6 @@ pub fn AppShell() -> Element {
                                         target_page,
                                         explorer_page_size,
                                         total_filtered_count,
-                                        is_full_index_loaded,
                                     );
                                     save_browse_session_state(
                                         &q_for_grid_key_nav,
@@ -1546,7 +1605,7 @@ pub fn AppShell() -> Element {
                             for card_item in filtered_cards {
                                 {
                                     let cid = card_item.id;
-                                    let is_selected = current_card_id == cid;
+                                    let is_selected = current_card_id == Some(cid);
                                     let q_for_tile = q.clone();
                                     rsx! {
                                         CardTileView {
@@ -1568,20 +1627,24 @@ pub fn AppShell() -> Element {
                 }
             }
 
-            if !matches!(current_route, Route::NotFound { .. }) {
+            if matches!(current_route, Route::NotFound { .. }) {
+                // Rendered by `Outlet::<Route>` (`NotFound`)
+            } else if is_home_route {
+                // Single-source-of-truth `#home-landing` renders beneath `.topbar` via `sync_home_landing_visibility(true)`.
+            } else if let CardRouteResolution::NotFound(missing_card_id) = card_route_resolution {
+                CardNotFoundView {
+                    card_id: missing_card_id,
+                    total_cards: idx_rc.cards().len(),
+                }
+            } else if matches!(current_route, Route::Browse { .. }) && fallback_card_id.is_none() {
+                // Full-screen `#search-overlay-modal` covers the viewport; closing returns cleanly to `Route::Home`.
+            } else {
                 {
                     let (ws_mode, ws_card_id, ws_tab, ws_sandbox_preset, ws_req_preset) =
                         match &current_route {
-                            Route::Home { .. } => (
-                                ActiveMode::Corpus,
-                                DEFAULT_CARD_ID,
-                                WorkspaceTab::Matches,
-                                None,
-                                None,
-                            ),
                             Route::Browse { .. } => (
                                 ActiveMode::Corpus,
-                                fallback_card_id,
+                                fallback_card_id.unwrap_or(99999999),
                                 fallback_tab,
                                 None,
                                 None,
@@ -1618,7 +1681,7 @@ pub fn AppShell() -> Element {
                                 let cid = if editor_id == 99999999 {
                                     99999999
                                 } else {
-                                    fallback_card_id
+                                    fallback_card_id.unwrap_or(99999999)
                                 };
                                 (
                                     ActiveMode::Sandbox,
@@ -1635,13 +1698,7 @@ pub fn AppShell() -> Element {
                                 Some(*preset),
                                 None,
                             ),
-                            Route::NotFound { .. } => (
-                                ActiveMode::Corpus,
-                                fallback_card_id,
-                                fallback_tab,
-                                None,
-                                None,
-                            ),
+                            Route::Home { .. } | Route::NotFound { .. } => unreachable!(),
                         };
                     rsx! {
                         WorkspaceRouteContent {
@@ -1722,13 +1779,63 @@ fn NotFound(segments: Vec<String>) -> Element {
                         h2 { class: "hero-overview-title", "Page Not Found" }
                         span { class: "brand-sub", "No route matched \"/{joined}\"." }
                     }
-                    Link {
-                        to: Route::Home {
-                            q: String::new(),
-                        },
-                        class: "primary-btn",
-                        id: "not-found-home-link",
-                        "Return to Card Explorer →"
+                    div { class: "not-found-actions",
+                        Link {
+                            to: Route::Browse {
+                                q: String::new(),
+                                page: 0,
+                            },
+                            class: "primary-btn",
+                            id: "not-found-browse-link",
+                            "Browse Cards"
+                        }
+                        Link {
+                            to: Route::Home {
+                                q: String::new(),
+                            },
+                            class: "filter-chip",
+                            id: "not-found-home-link",
+                            "Back to Home"
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[component]
+fn CardNotFoundView(card_id: u32, total_cards: usize) -> Element {
+    rsx! {
+        main { class: "workspace-grid",
+            section {
+                class: "panel hero-card-overview-card card-not-found-panel",
+                id: "card-not-found-panel",
+                div { class: "hero-overview-top",
+                    div { class: "hero-overview-title-group",
+                        h2 { class: "hero-overview-title", "Card Not Found" }
+                        p { class: "card-not-found-copy",
+                            "No card with passcode #{card_id:08} exists in the {total_cards}-card database."
+                        }
+                    }
+                    div { class: "not-found-actions",
+                        Link {
+                            to: Route::Browse {
+                                q: String::new(),
+                                page: 0,
+                            },
+                            class: "primary-btn",
+                            id: "card-not-found-browse-link",
+                            "Browse Cards"
+                        }
+                        Link {
+                            to: Route::Home {
+                                q: String::new(),
+                            },
+                            class: "filter-chip",
+                            id: "card-not-found-home-link",
+                            "Back to Home"
+                        }
                     }
                 }
             }
@@ -1752,9 +1859,9 @@ fn WorkspaceRouteContent(
     // Keep last corpus card ID and tab updated for `/browse` and `/studio` return links
     if mode == ActiveMode::Corpus
         && card_id != 99999999
-        && *ctx.last_corpus_card_id.peek() != card_id
+        && *ctx.last_corpus_card_id.peek() != Some(card_id)
     {
-        ctx.last_corpus_card_id.set(card_id);
+        ctx.last_corpus_card_id.set(Some(card_id));
     }
     if tab != WorkspaceTab::Studio && *ctx.last_corpus_tab.peek() != tab {
         ctx.last_corpus_tab.set(tab);
@@ -1764,14 +1871,14 @@ fn WorkspaceRouteContent(
     let target_key = (mode, card_id, sandbox_preset);
     let mut pending_step_sync_start: Option<usize> = None;
 
-    if *ctx.last_synced_target.peek() != target_key {
+    if *ctx.last_synced_target.peek() != Some(target_key) {
         let preserve_inline_query = sandbox_preset.is_none()
             && req_preset.is_none()
             && ctx.editor_card.peek().id == card_id
             && *ctx.last_synced_tab.peek() == tab
             && ctx.active_query.peek().is_some();
 
-        ctx.last_synced_target.set(target_key);
+        ctx.last_synced_target.set(Some(target_key));
         ctx.is_playing.set(false);
         pending_step_sync_start = Some(0);
 
@@ -1786,7 +1893,9 @@ fn WorkspaceRouteContent(
             }
         } else if card_id != 99999999 {
             if let Some(found) = idx_rc.get_card(card_id).cloned() {
-                ctx.editor_card.set(found);
+                if *ctx.editor_card.peek() != found {
+                    ctx.editor_card.set(found);
+                }
             }
         }
 
@@ -1797,15 +1906,6 @@ fn WorkspaceRouteContent(
         }
         ctx.last_synced_tab.set(tab);
     } else {
-        // If `cards-index.bin` just finished loading for a deep-linked card ID outside the starter cards
-        if mode == ActiveMode::Corpus && card_id != 99999999 && ctx.editor_card.peek().id != card_id
-        {
-            if let Some(found) = idx_rc.get_card(card_id).cloned() {
-                ctx.editor_card.set(found);
-                pending_step_sync_start = Some(0);
-            }
-        }
-
         if *ctx.last_synced_req_preset.peek() != req_preset {
             ctx.last_synced_req_preset.set(req_preset);
             ctx.active_query
@@ -2527,16 +2627,87 @@ impl ExplorerFocusController {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CardRouteResolution {
+    Found(u32),
+    NotFound(u32),
+    NotACardRoute,
+}
+
+pub(crate) fn resolve_card_route_state(route: &Route, index: &CardIndex) -> CardRouteResolution {
+    match route {
+        Route::Card { card_id, .. } | Route::CardMatchesPreset { card_id, .. } => {
+            if index.get_card(*card_id).is_some() {
+                CardRouteResolution::Found(*card_id)
+            } else {
+                CardRouteResolution::NotFound(*card_id)
+            }
+        }
+        Route::CardTab { card_id, .. } => {
+            if *card_id == 99999999 {
+                CardRouteResolution::NotACardRoute
+            } else if index.get_card(*card_id).is_some() {
+                CardRouteResolution::Found(*card_id)
+            } else {
+                CardRouteResolution::NotFound(*card_id)
+            }
+        }
+        Route::Home { .. }
+        | Route::Browse { .. }
+        | Route::Studio { .. }
+        | Route::StudioPreset { .. }
+        | Route::NotFound { .. } => CardRouteResolution::NotACardRoute,
+    }
+}
+
+pub(crate) fn resolve_studio_toggle_state(
+    current_tab: WorkspaceTab,
+    card_route_resolution: CardRouteResolution,
+    fallback_card_id: Option<u32>,
+    q: String,
+) -> (bool, Route) {
+    let is_studio_active = current_tab == WorkspaceTab::Studio
+        && !matches!(card_route_resolution, CardRouteResolution::NotFound(_));
+    let route = if is_studio_active {
+        match fallback_card_id {
+            Some(cid) => Route::CardTab {
+                card_id: cid,
+                tab: WorkspaceTab::Matches,
+                q,
+            },
+            None => Route::Home { q },
+        }
+    } else {
+        Route::Studio { q }
+    };
+    (is_studio_active, route)
+}
+
+pub(crate) fn resolve_close_browse_route(
+    fallback_card_id: Option<u32>,
+    fallback_tab: WorkspaceTab,
+    q: String,
+) -> Route {
+    match fallback_card_id {
+        Some(card_id) => Route::CardTab {
+            card_id,
+            tab: fallback_tab,
+            q,
+        },
+        None => Route::Home { q },
+    }
+}
+
 pub(crate) fn resolve_corpus_fallback_for_route(
     route: &Route,
-    prev_card_id: u32,
+    prev_card_id: Option<u32>,
     prev_tab: WorkspaceTab,
-) -> (u32, WorkspaceTab) {
+) -> (Option<u32>, WorkspaceTab) {
     match route {
-        Route::Home { .. } => (DEFAULT_CARD_ID, WorkspaceTab::Matches),
+        Route::Home { .. } => (None, WorkspaceTab::Matches),
         Route::Card { card_id, .. } | Route::CardMatchesPreset { card_id, .. } => {
             let cid = if *card_id != 99999999 {
-                *card_id
+                Some(*card_id)
             } else {
                 prev_card_id
             };
@@ -2544,7 +2715,7 @@ pub(crate) fn resolve_corpus_fallback_for_route(
         }
         Route::CardTab { card_id, tab, .. } => {
             let cid = if *tab != WorkspaceTab::Studio && *card_id != 99999999 {
-                *card_id
+                Some(*card_id)
             } else {
                 prev_card_id
             };
@@ -2670,14 +2841,8 @@ fn toggle_card_link_marker(card: &mut CardData, marker: LinkMarkers, force_link_
     card.level = markers.bits().count_ones();
 }
 
-fn apply_sandbox_preset(
-    preset: &SandboxPreset,
-    editor_card: &mut Signal<CardData>,
-    active_query: &mut Signal<Option<ActiveRequirementQuery>>,
-    is_playing: &mut Signal<bool>,
-) {
-    is_playing.set(false);
-    let synthetic = CardData {
+fn synthetic_sandbox_card(preset: &SandboxPreset) -> CardData {
+    CardData {
         id: 99999999,
         alias: 0,
         conditional_alias: None,
@@ -2692,7 +2857,17 @@ fn apply_sandbox_preset(
         desc: preset.desc.to_string(),
         art: None,
         release_date: 0,
-    };
+    }
+}
+
+fn apply_sandbox_preset(
+    preset: &SandboxPreset,
+    editor_card: &mut Signal<CardData>,
+    active_query: &mut Signal<Option<ActiveRequirementQuery>>,
+    is_playing: &mut Signal<bool>,
+) {
+    is_playing.set(false);
+    let synthetic = synthetic_sandbox_card(preset);
     active_query.set(None);
     editor_card.set(synthetic);
 }
@@ -2703,23 +2878,16 @@ pub struct ExplorerPaginationController {
     pub last_observed_route_page: usize,
     pub pending_replace_page: Option<usize>,
     pub was_overlay_open: bool,
-    pub was_full_index_loaded: bool,
 }
 
 impl ExplorerPaginationController {
-    pub fn new(
-        overlay_is_open: bool,
-        requested_page: usize,
-        per_page: usize,
-        is_full_index_loaded: bool,
-    ) -> Self {
+    pub fn new(overlay_is_open: bool, requested_page: usize, per_page: usize) -> Self {
         let initial_page = if overlay_is_open { requested_page } else { 0 };
         Self {
             pagination: TiledPaginationState::with_initial_page(initial_page, per_page),
             last_observed_route_page: initial_page,
             pending_replace_page: None,
             was_overlay_open: overlay_is_open,
-            was_full_index_loaded: is_full_index_loaded,
         }
     }
 
@@ -2736,23 +2904,15 @@ impl ExplorerPaginationController {
         target_page: usize,
         explorer_page_size: usize,
         total_filtered_count: usize,
-        is_full_index_loaded: bool,
     ) -> usize {
         let page_size = explorer_page_size.clamp(1, MAX_PAGE_DOWNLOAD_CARDS);
         self.pagination.per_page = page_size;
         self.pending_replace_page = None;
-        if is_full_index_loaded {
-            let clamped = self
-                .pagination
-                .navigate_to_page(target_page, total_filtered_count);
-            self.last_observed_route_page = clamped;
-            clamped
-        } else {
-            self.pagination.page = target_page;
-            self.pagination.anchor_idx = target_page.saturating_mul(page_size);
-            self.last_observed_route_page = target_page;
-            target_page
-        }
+        let clamped = self
+            .pagination
+            .navigate_to_page(target_page, total_filtered_count);
+        self.last_observed_route_page = clamped;
+        clamped
     }
 
     pub fn effective_page(
@@ -2763,9 +2923,6 @@ impl ExplorerPaginationController {
     ) -> usize {
         if !overlay_is_open {
             return 0;
-        }
-        if !self.was_full_index_loaded {
-            return self.pagination.page;
         }
         compute_retiled_page(
             self.pagination.anchor_idx,
@@ -2779,7 +2936,7 @@ impl ExplorerPaginationController {
         if self.pagination.anchor_idx == 0 && self.pagination.page == 0 {
             return 0;
         }
-        if !self.was_full_index_loaded || total_filtered_count == 0 {
+        if total_filtered_count == 0 {
             if self.pagination.per_page == page_size {
                 return self.pagination.page;
             }
@@ -2794,7 +2951,6 @@ impl ExplorerPaginationController {
         requested_page: usize,
         explorer_page_size: usize,
         total_filtered_count: usize,
-        is_full_index_loaded: bool,
         filter_or_query_changed: bool,
     ) -> Option<usize> {
         let page_size = explorer_page_size.clamp(1, MAX_PAGE_DOWNLOAD_CARDS);
@@ -2802,21 +2958,17 @@ impl ExplorerPaginationController {
         if filter_or_query_changed {
             self.reset(page_size);
             self.was_overlay_open = overlay_is_open;
-            self.was_full_index_loaded = is_full_index_loaded;
             return None;
         }
 
         if !overlay_is_open {
             self.pending_replace_page = None;
             self.was_overlay_open = false;
-            self.was_full_index_loaded = is_full_index_loaded;
             return None;
         }
 
         let just_opened = !self.was_overlay_open;
-        let just_loaded_full_index = !self.was_full_index_loaded && is_full_index_loaded;
         self.was_overlay_open = true;
-        self.was_full_index_loaded = is_full_index_loaded;
 
         if self.pending_replace_page == Some(requested_page) {
             self.last_observed_route_page = requested_page;
@@ -2826,30 +2978,6 @@ impl ExplorerPaginationController {
         let explicit_route_page_change = !just_opened
             && self.pending_replace_page.is_none()
             && requested_page != self.last_observed_route_page;
-
-        if !is_full_index_loaded {
-            let target_page = if just_opened {
-                if requested_page > 0 {
-                    requested_page
-                } else if self.pagination.anchor_idx > 0 || self.pagination.page > 0 {
-                    if self.pagination.per_page != page_size && self.pagination.anchor_idx > 0 {
-                        self.pagination.anchor_idx / page_size
-                    } else {
-                        self.pagination.page
-                    }
-                } else {
-                    0
-                }
-            } else if explicit_route_page_change {
-                requested_page
-            } else {
-                self.pagination.page
-            };
-            self.last_observed_route_page = requested_page;
-            self.pending_replace_page = None;
-            self.pagination = TiledPaginationState::with_initial_page(target_page, page_size);
-            return None;
-        }
 
         let mut replace_route_page = None;
 
@@ -2905,18 +3033,6 @@ impl ExplorerPaginationController {
             } else {
                 self.pending_replace_page = None;
             }
-        } else if just_loaded_full_index {
-            self.pagination.per_page = page_size;
-            let clamped_page = self
-                .pagination
-                .navigate_to_page(self.pagination.page, total_filtered_count);
-            self.last_observed_route_page = clamped_page;
-            if clamped_page != requested_page {
-                self.pending_replace_page = Some(clamped_page);
-                replace_route_page = Some(clamped_page);
-            } else {
-                self.pending_replace_page = None;
-            }
         } else if self.pagination.per_page != page_size {
             if total_filtered_count > 0 {
                 self.pagination.anchor_idx =
@@ -2954,7 +3070,7 @@ impl ExplorerPaginationController {
     }
 }
 
-/// Freezes the background workspace's `(q, remembered_browse_page)` props while the Card Database Explorer
+/// Freezes the background workspace's `(q, remembered_browse_page)` props while the Card Browser
 /// modal is open (`overlay_is_open == true`) so typing in `#explorer-search-input` never forces Dioxus to
 /// re-render `WorkspaceRouteContent` or mutate background `.workspace-grid` DOM nodes behind the backdrop.
 fn resolve_workspace_route_query_and_page(
@@ -3164,12 +3280,23 @@ mod tests {
         assert_eq!(WorkspaceTab::default(), WorkspaceTab::Matches);
 
         let home = Route::Home { q: String::new() };
+        assert_eq!(home.active_card_id(Some(37818794)), None);
         assert_eq!(home.active_tab(WorkspaceTab::Board), WorkspaceTab::Matches);
 
+        let browse = Route::Browse {
+            q: String::new(),
+            page: 4,
+        };
+        assert_eq!(browse.active_card_id(None), None);
+        assert_eq!(browse.active_card_id(Some(37818794)), Some(37818794));
+        assert!(browse.is_browse_open());
+        assert_eq!(browse.browse_page(), 4);
+
         let card = Route::Card {
-            card_id: 92714517,
+            card_id: 37818794,
             q: String::new(),
         };
+        assert_eq!(card.active_card_id(None), Some(37818794));
         assert_eq!(card.active_tab(WorkspaceTab::Board), WorkspaceTab::Matches);
 
         let r = Route::CardTab {
@@ -3177,7 +3304,7 @@ mod tests {
             tab: WorkspaceTab::Matches,
             q: "little knight".to_string(),
         };
-        assert_eq!(r.active_card_id(DEFAULT_CARD_ID), 29301450);
+        assert_eq!(r.active_card_id(Some(37818794)), Some(29301450));
         assert_eq!(r.active_tab(WorkspaceTab::Board), WorkspaceTab::Matches);
         assert_eq!(r.search_query(), "little knight");
         assert!(!r.is_browse_open());
@@ -3185,8 +3312,172 @@ mod tests {
     }
 
     #[test]
+    fn resolve_card_route_state_distinguishes_valid_unknown_and_studio_routes() {
+        let index = CardIndex::cached_corpus_index();
+        assert_eq!(
+            resolve_card_route_state(
+                &Route::Card {
+                    card_id: 37818794,
+                    q: String::new(),
+                },
+                index,
+            ),
+            CardRouteResolution::Found(37818794)
+        );
+        assert_eq!(
+            resolve_card_route_state(
+                &Route::Card {
+                    card_id: 99999998,
+                    q: String::new(),
+                },
+                index,
+            ),
+            CardRouteResolution::NotFound(99999998)
+        );
+        assert_eq!(
+            resolve_card_route_state(
+                &Route::CardTab {
+                    card_id: 99999998,
+                    tab: WorkspaceTab::Board,
+                    q: String::new(),
+                },
+                index,
+            ),
+            CardRouteResolution::NotFound(99999998)
+        );
+        assert_eq!(
+            resolve_card_route_state(
+                &Route::CardMatchesPreset {
+                    card_id: 99999998,
+                    preset: RequirementPresetKey::MentionsDm,
+                    q: String::new(),
+                },
+                index,
+            ),
+            CardRouteResolution::NotFound(99999998)
+        );
+        assert_eq!(
+            resolve_card_route_state(
+                &Route::CardTab {
+                    card_id: 99999998,
+                    tab: WorkspaceTab::Studio,
+                    q: String::new(),
+                },
+                index,
+            ),
+            CardRouteResolution::NotFound(99999998)
+        );
+        // Synthetic custom card ID (99999999) is valid across all CardTab views (Studio, Board,
+        // Matches, Archetype), while direct Route::Card { card_id: 99999999 } remains NotFound.
+        for tab in [
+            WorkspaceTab::Studio,
+            WorkspaceTab::Board,
+            WorkspaceTab::Matches,
+            WorkspaceTab::Archetype,
+        ] {
+            assert_eq!(
+                resolve_card_route_state(
+                    &Route::CardTab {
+                        card_id: 99999999,
+                        tab,
+                        q: String::new(),
+                    },
+                    index,
+                ),
+                CardRouteResolution::NotACardRoute,
+                "synthetic studio card route /card/99999999/{tab:?} must not resolve to NotFound"
+            );
+        }
+        assert_eq!(
+            resolve_card_route_state(
+                &Route::Card {
+                    card_id: 99999999,
+                    q: String::new(),
+                },
+                index,
+            ),
+            CardRouteResolution::NotFound(99999999)
+        );
+        assert_eq!(
+            resolve_card_route_state(&Route::Home { q: String::new() }, index),
+            CardRouteResolution::NotACardRoute
+        );
+        assert_eq!(
+            resolve_card_route_state(
+                &Route::Browse {
+                    q: String::new(),
+                    page: 4,
+                },
+                index,
+            ),
+            CardRouteResolution::NotACardRoute
+        );
+    }
+
+    #[test]
+    fn resolve_studio_toggle_state_stays_inactive_on_unknown_card_studio_route() {
+        let (active, target) = resolve_studio_toggle_state(
+            WorkspaceTab::Studio,
+            CardRouteResolution::NotFound(99999998),
+            None,
+            String::new(),
+        );
+        assert!(!active);
+        assert_eq!(target, Route::Studio { q: String::new() });
+
+        let (active, target) = resolve_studio_toggle_state(
+            WorkspaceTab::Studio,
+            CardRouteResolution::NotACardRoute,
+            None,
+            String::new(),
+        );
+        assert!(active);
+        assert_eq!(target, Route::Home { q: String::new() });
+
+        let (active, target) = resolve_studio_toggle_state(
+            WorkspaceTab::Studio,
+            CardRouteResolution::Found(37818794),
+            Some(37818794),
+            "dragoon".to_string(),
+        );
+        assert!(active);
+        assert_eq!(
+            target,
+            Route::CardTab {
+                card_id: 37818794,
+                tab: WorkspaceTab::Matches,
+                q: "dragoon".to_string(),
+            }
+        );
+    }
+
+    #[test]
+    fn take_preloaded_card_index_transfers_unique_ownership_for_in_place_make_mut() {
+        let empty = CardIndex::from_cards_and_archetypes(Vec::new(), Vec::new());
+        set_preloaded_card_index(empty, false);
+
+        let (mut idx_rc, pop_applied) = take_preloaded_card_index();
+        assert!(!pop_applied);
+        assert_eq!(Rc::strong_count(&idx_rc), 1);
+
+        let slot_is_empty = PRELOADED_CARD_INDEX.with(|slot| slot.borrow().is_none());
+        assert!(
+            slot_is_empty,
+            "PRELOADED_CARD_INDEX must release ownership so Rc::strong_count stays 1"
+        );
+
+        let ptr_before = Rc::as_ptr(&idx_rc);
+        let _mut_ref = Rc::make_mut(&mut idx_rc);
+        let ptr_after = Rc::as_ptr(&idx_rc);
+        assert_eq!(
+            ptr_before, ptr_after,
+            "Rc::make_mut must mutate in place without cloning the CardIndex"
+        );
+    }
+
+    #[test]
     fn mark_as_custom_studio_card_clears_corpus_setcode_and_aliases() {
-        let index = CardIndex::builtin_demo_index();
+        let index = CardIndex::cached_corpus_index();
         let mut card = index
             .get_card(90960358)
             .expect("Toon Dark Magician Girl")
@@ -3209,10 +3500,10 @@ mod tests {
     }
 
     #[test]
-    fn explorer_pagination_cold_load_does_not_corrupt_page_or_anchor_before_full_index_loads() {
-        // Reproduce Defect 2(1): Cold-loading `/browse?q=&page=4` while `card_index` is still the
-        // 56-card `builtin_demo_index` (`is_full_index_loaded == false`), including initial DOM mount
-        // measurement of `#card-list`, followed by `cards-index.bin` loading (14,139 cards).
+    fn explorer_pagination_cold_load_on_preloaded_corpus_preserves_page_and_clamps_oob() {
+        // With the full 14,139-card corpus always pre-loaded before Dioxus mounts, cold-loading
+        // `/browse?q=&page=4` stays cleanly on page 4 across viewport mount measurements, while
+        // out-of-bounds URL pages clamp immediately on frame 1.
         for &(pre_mount_per_page, mounted_per_page) in &[
             (28usize, 24usize), // 1280x800 (7x4 fallback -> 6x4 mounted)
             (20, 16),           // 940x800 (5x4 fallback -> 4x4 mounted)
@@ -3221,59 +3512,32 @@ mod tests {
             (24, 24),           // Exact match pre-mount and post-mount
         ] {
             let requested_page = 4usize;
-            let demo_count = 56usize;
             let full_count = 14139usize;
 
             let mut ctrl =
-                ExplorerPaginationController::new(true, requested_page, pre_mount_per_page, false);
+                ExplorerPaginationController::new(true, requested_page, pre_mount_per_page);
 
-            // Render 1: initial render on 56-card demo index before `#card-list` mount measurement
-            let replace1 = ctrl.sync(
-                true,
-                requested_page,
-                pre_mount_per_page,
-                demo_count,
-                false,
-                false,
-            );
+            // Render 1: initial render on pre-loaded full corpus before `#card-list` mount measurement
+            let replace1 = ctrl.sync(true, requested_page, pre_mount_per_page, full_count, false);
             assert_eq!(
                 replace1, None,
-                "Must not replace URL while on 56-card demo index"
+                "Page 4 is valid in 14,139 cards; URL must remain ?page=4"
             );
             assert_eq!(ctrl.pagination.page, requested_page);
-
-            // Render 2: `#card-list` mounts and reports `mounted_per_page` while still on 56-card demo index
-            let replace2 = ctrl.sync(
-                true,
-                requested_page,
-                mounted_per_page,
-                demo_count,
-                false,
-                false,
-            );
-            assert_eq!(
-                replace2, None,
-                "Initial mount measurement before full index load must not clamp to 56 cards or replace URL"
-            );
-            assert_eq!(ctrl.pagination.page, requested_page);
-            assert_eq!(ctrl.pagination.per_page, mounted_per_page);
             assert_eq!(
                 ctrl.pagination.anchor_idx,
-                requested_page * mounted_per_page
+                requested_page * pre_mount_per_page
             );
 
-            // Render 3: `cards-index.bin` (14,139 cards) finishes loading (`is_full_index_loaded = true`)
-            let replace3 = ctrl.sync(
-                true,
-                requested_page,
-                mounted_per_page,
-                full_count,
-                true,
-                false,
-            );
+            // Simulate AppShell's initial mount resize callback adjusting per_page while preserving requested_page
+            ctrl.pagination =
+                TiledPaginationState::with_initial_page(ctrl.pagination.page, mounted_per_page);
+
+            // Render 2: after `#card-list` mount measurement
+            let replace2 = ctrl.sync(true, requested_page, mounted_per_page, full_count, false);
             assert_eq!(
-                replace3, None,
-                "Page 4 is valid in 14,139 cards; URL must remain ?page=4"
+                replace2, None,
+                "Initial mount measurement on full corpus must keep ?page=4 synchronized"
             );
             assert_eq!(ctrl.pagination.page, requested_page);
             assert_eq!(ctrl.pagination.per_page, mounted_per_page);
@@ -3288,13 +3552,10 @@ mod tests {
             );
         }
 
-        // Also verify out-of-bounds URL page (e.g. `?page=9999`) clamps and replaces URL ONLY after full index loads
-        let mut oob_ctrl = ExplorerPaginationController::new(true, 9999, 24, false);
-        assert_eq!(oob_ctrl.sync(true, 9999, 24, 56, false, false), None);
-        assert_eq!(oob_ctrl.pagination.page, 9999);
-
+        // Out-of-bounds URL page (e.g. `?page=9999`) clamps and replaces URL immediately on frame 1
+        let mut oob_ctrl = ExplorerPaginationController::new(true, 9999, 24);
         let expected_max_page = 14139usize.div_ceil(24) - 1; // 589
-        let replace_oob = oob_ctrl.sync(true, 9999, 24, 14139, true, false);
+        let replace_oob = oob_ctrl.sync(true, 9999, 24, 14139, false);
         assert_eq!(replace_oob, Some(expected_max_page));
         assert_eq!(oob_ctrl.pagination.page, expected_max_page);
         assert_eq!(oob_ctrl.pagination.anchor_idx, expected_max_page * 24);
@@ -3303,16 +3564,16 @@ mod tests {
 
     #[test]
     fn explorer_pagination_resizing_while_closed_then_opening_route_uses_current_page_size() {
-        // Reproduce Defect 2(2): Start at 1280x800 (`per_page = 24`) with modal closed,
+        // Start at 1280x800 (`per_page = 24`) with modal closed,
         // resize while modal is closed to 768x600 (`per_page = 6`) or 940x800 (`per_page = 16`),
         // then navigate to `/browse?q=&page=2`.
         let full_count = 14139usize;
-        let mut ctrl = ExplorerPaginationController::new(false, 0, 24, true);
-        assert_eq!(ctrl.sync(false, 0, 24, full_count, true, false), None);
+        let mut ctrl = ExplorerPaginationController::new(false, 0, 24);
+        assert_eq!(ctrl.sync(false, 0, 24, full_count, false), None);
 
         // Case A: Resize occurs while closed, then route navigates to `/browse?q=&page=2`
-        assert_eq!(ctrl.sync(false, 0, 6, full_count, true, false), None);
-        let replace_open = ctrl.sync(true, 2, 6, full_count, true, false);
+        assert_eq!(ctrl.sync(false, 0, 6, full_count, false), None);
+        let replace_open = ctrl.sync(true, 2, 6, full_count, false);
         assert_eq!(
             replace_open, None,
             "Navigating to ?page=2 must not retile to a different page"
@@ -3323,8 +3584,8 @@ mod tests {
         assert_eq!(ctrl.effective_page(true, 6, full_count), 2);
 
         // Case B: Close modal from page 2, resize occurs on the same frame as opening `/browse?q=&page=3`
-        assert_eq!(ctrl.sync(false, 0, 6, full_count, true, false), None);
-        let replace_open_simultaneous = ctrl.sync(true, 3, 16, full_count, true, false);
+        assert_eq!(ctrl.sync(false, 0, 6, full_count, false), None);
+        let replace_open_simultaneous = ctrl.sync(true, 3, 16, full_count, false);
         assert_eq!(replace_open_simultaneous, None);
         assert_eq!(ctrl.pagination.page, 3);
         assert_eq!(ctrl.pagination.per_page, 16);
@@ -3332,7 +3593,7 @@ mod tests {
         assert_eq!(ctrl.effective_page(true, 16, full_count), 3);
 
         // Case C: Explicit route navigation while open with a simultaneous `per_page` change
-        let replace_nav = ctrl.sync(true, 4, 24, full_count, true, false);
+        let replace_nav = ctrl.sync(true, 4, 24, full_count, false);
         assert_eq!(replace_nav, None);
         assert_eq!(ctrl.pagination.page, 4);
         assert_eq!(ctrl.pagination.per_page, 24);
@@ -3343,21 +3604,19 @@ mod tests {
     #[test]
     fn explorer_pagination_retile_while_open_preserves_anchor_and_keeps_url_synchronized() {
         let full_count = 14139usize;
-        let mut ctrl = ExplorerPaginationController::new(true, 4, 24, true);
+        let mut ctrl = ExplorerPaginationController::new(true, 4, 24);
         let mut url_page = 4usize;
-        assert_eq!(ctrl.sync(true, url_page, 24, full_count, true, false), None);
+        assert_eq!(ctrl.sync(true, url_page, 24, full_count, false), None);
         assert_eq!(ctrl.pagination.anchor_idx, 96);
 
         // Sweep across viewports while open: 1280x800 (24) -> 940x800 (16) -> 768x600 (6) -> 600x550 (4) -> 1280x800 (24)
         for &next_per_page in &[16usize, 6, 4, 16, 24] {
-            if let Some(replaced) =
-                ctrl.sync(true, url_page, next_per_page, full_count, true, false)
-            {
+            if let Some(replaced) = ctrl.sync(true, url_page, next_per_page, full_count, false) {
                 url_page = replaced;
             }
             // Simulate subsequent render after `nav.replace` updates `requested_page` to `url_page`
             assert_eq!(
-                ctrl.sync(true, url_page, next_per_page, full_count, true, false),
+                ctrl.sync(true, url_page, next_per_page, full_count, false),
                 None
             );
             assert_eq!(
@@ -3383,29 +3642,23 @@ mod tests {
     ) {
         let full_count = 14139usize;
         let per_page = 12usize;
-        let mut ctrl = ExplorerPaginationController::new(false, 0, per_page, true);
-        assert_eq!(ctrl.sync(false, 0, per_page, 0, true, false), None);
+        let mut ctrl = ExplorerPaginationController::new(false, 0, per_page);
+        assert_eq!(ctrl.sync(false, 0, per_page, 0, false), None);
 
         // 1. Open `/browse` at Page 1 (`page = 0`), then click `Next ›` twice to reach Page 3 (`page = 2`)
-        assert_eq!(ctrl.sync(true, 0, per_page, full_count, true, false), None);
-        let nav1 = ctrl.navigate_explicit(1, per_page, full_count, true);
+        assert_eq!(ctrl.sync(true, 0, per_page, full_count, false), None);
+        let nav1 = ctrl.navigate_explicit(1, per_page, full_count);
         assert_eq!(nav1, 1);
-        assert_eq!(
-            ctrl.sync(true, nav1, per_page, full_count, true, false),
-            None
-        );
-        let nav2 = ctrl.navigate_explicit(2, per_page, full_count, true);
+        assert_eq!(ctrl.sync(true, nav1, per_page, full_count, false), None);
+        let nav2 = ctrl.navigate_explicit(2, per_page, full_count);
         assert_eq!(nav2, 2);
-        assert_eq!(
-            ctrl.sync(true, nav2, per_page, full_count, true, false),
-            None
-        );
+        assert_eq!(ctrl.sync(true, nav2, per_page, full_count, false), None);
         assert_eq!(ctrl.pagination.page, 2);
         assert_eq!(ctrl.pagination.anchor_idx, 24);
         assert_eq!(ctrl.remembered_page(per_page, full_count), 2);
 
         // 2. Close `/browse` (`overlay_is_open = false`, `total_filtered_count = 0` while closed)
-        assert_eq!(ctrl.sync(false, 0, per_page, 0, true, false), None);
+        assert_eq!(ctrl.sync(false, 0, per_page, 0, false), None);
         assert_eq!(
             ctrl.pagination.page, 2,
             "Closing /browse must not reset pagination.page to 0"
@@ -3422,17 +3675,14 @@ mod tests {
 
         // 3. Reopen `/browse` via Browse button (`requested_page = remembered_page = 2`)
         let rem_page = ctrl.remembered_page(per_page, 0);
-        assert_eq!(
-            ctrl.sync(true, rem_page, per_page, full_count, true, false),
-            None
-        );
+        assert_eq!(ctrl.sync(true, rem_page, per_page, full_count, false), None);
         assert_eq!(ctrl.pagination.page, 2);
         assert_eq!(ctrl.effective_page(true, per_page, full_count), 2);
 
         // 4. Select a card on Page 3 (navigates to `/card/:id/matches`, closing `/browse`),
         // then reopen `/browse` even with `requested_page = 0` -> must restore Page 3 (`page = 2`)!
-        assert_eq!(ctrl.sync(false, 0, per_page, 0, true, false), None);
-        let replace_on_reopen = ctrl.sync(true, 0, per_page, full_count, true, false);
+        assert_eq!(ctrl.sync(false, 0, per_page, 0, false), None);
+        let replace_on_reopen = ctrl.sync(true, 0, per_page, full_count, false);
         assert_eq!(replace_on_reopen, Some(2));
         assert_eq!(ctrl.pagination.page, 2);
         assert_eq!(ctrl.pagination.anchor_idx, 24);
@@ -3440,9 +3690,9 @@ mod tests {
 
         // 5. Close `/browse` on Page 3 (`anchor_idx = 24`), resize viewport from `per_page = 12` to `per_page = 8`,
         // then reopen `/browse` -> preserves anchor_idx 24 (`page = 24 / 8 = 3`, Page 4)!
-        assert_eq!(ctrl.sync(false, 0, per_page, 0, true, false), None);
+        assert_eq!(ctrl.sync(false, 0, per_page, 0, false), None);
         assert_eq!(ctrl.remembered_page(8, 0), 3);
-        let replace_resized = ctrl.sync(true, 0, 8, full_count, true, false);
+        let replace_resized = ctrl.sync(true, 0, 8, full_count, false);
         assert_eq!(replace_resized, Some(3));
         assert_eq!(ctrl.pagination.page, 3);
         assert_eq!(ctrl.pagination.anchor_idx, 24);
@@ -3450,8 +3700,8 @@ mod tests {
 
         // 6. Reloading or navigating directly to `/browse` (`initial_overlay_open = true`, `initial_requested_page = 0`)
         // with a non-zero saved `sessionStorage` state (`saved_page = 2`, `saved_per_page = 12`, `saved_anchor = 24`)
-        // must preserve `page = 2` both while `is_full_index_loaded == false` and after `is_full_index_loaded == true`.
-        let mut reload_ctrl = ExplorerPaginationController::new(true, 0, per_page, false);
+        // must immediately restore `page = 2` on frame 1.
+        let mut reload_ctrl = ExplorerPaginationController::new(true, 0, per_page);
         reload_ctrl.pagination = TiledPaginationState {
             page: 2,
             per_page,
@@ -3460,23 +3710,17 @@ mod tests {
         reload_ctrl.last_observed_route_page = 0;
         reload_ctrl.was_overlay_open = false;
 
-        // First render while full index is still loading (`is_full_index_loaded = false`)
-        assert_eq!(reload_ctrl.sync(true, 0, per_page, 31, false, false), None);
-        assert_eq!(reload_ctrl.pagination.page, 2);
-        assert_eq!(reload_ctrl.pagination.anchor_idx, 24);
-
-        // Second render when full index finishes loading (`is_full_index_loaded = true`, `requested_page = 0`)
         assert_eq!(
-            reload_ctrl.sync(true, 0, per_page, full_count, true, false),
+            reload_ctrl.sync(true, 0, per_page, full_count, false),
             Some(2),
-            "Reloading /browse with saved page 2 must replace route page to 2 once full index loads"
+            "Reloading /browse with saved page 2 must replace route page to 2 immediately"
         );
         assert_eq!(reload_ctrl.pagination.page, 2);
         assert_eq!(reload_ctrl.pagination.anchor_idx, 24);
         assert_eq!(reload_ctrl.effective_page(true, per_page, full_count), 2);
 
         // 7. Changing search query, sort order, or filter facets (`filter_or_query_changed = true`) resets to Page 1 (`0`)
-        assert_eq!(ctrl.sync(true, 0, 8, 120, true, true), None);
+        assert_eq!(ctrl.sync(true, 0, 8, 120, true), None);
         assert_eq!(ctrl.pagination.page, 0);
         assert_eq!(ctrl.pagination.anchor_idx, 0);
         assert_eq!(ctrl.remembered_page(8, 120), 0);
@@ -3486,12 +3730,25 @@ mod tests {
     #[test]
     fn resolve_or_compile_card_cached_and_step_selection_reuse_compiled_steps_without_recompiling()
     {
-        let idx_rc = Rc::new(CardIndex::builtin_demo_index());
+        let full = CardIndex::cached_corpus_index();
+        let dragoon_id = 37818794u32;
+        let sample_ids = [dragoon_id, 46986414, 38033121, 7084129, 23020408];
+        let sample_cards: Vec<CardData> = sample_ids
+            .iter()
+            .filter_map(|&id| full.get_card(id).cloned())
+            .collect();
+        let idx_rc = Rc::new(CardIndex::from_cards_and_archetypes(
+            sample_cards,
+            vec![ygo_psct_core::archetype::ArchetypeEntry {
+                setcode: 0x3b,
+                name: "Red-Eyes".to_string(),
+            }],
+        ));
         let cache = std::cell::RefCell::new(None::<CachedCompiledCard>);
 
         let card = idx_rc
-            .get_card(DEFAULT_CARD_ID)
-            .expect("Big Welcome Labrynth")
+            .get_card(dragoon_id)
+            .expect("Red-Eyes Dark Dragoon")
             .clone();
 
         // First call compiles the card and populates the cache (`desc_changed == false`)
@@ -3536,17 +3793,41 @@ mod tests {
 
     #[test]
     fn resolve_corpus_fallback_for_route_tracks_corpus_routes_and_preserves_on_browse_and_studio() {
+        // Cold `/browse` without any previously visited card keeps `None` -> closing returns to `Route::Home`
+        let (cold_cid, cold_tab) = resolve_corpus_fallback_for_route(
+            &Route::Browse {
+                q: String::new(),
+                page: 4,
+            },
+            None,
+            WorkspaceTab::Matches,
+        );
+        assert_eq!(cold_cid, None);
+        assert_eq!(cold_tab, WorkspaceTab::Matches);
+        assert_eq!(
+            resolve_close_browse_route(cold_cid, cold_tab, String::new()),
+            Route::Home { q: String::new() }
+        );
+
         let (cid, tab) = resolve_corpus_fallback_for_route(
             &Route::CardTab {
                 card_id: 46986414,
                 tab: WorkspaceTab::Archetype,
                 q: String::new(),
             },
-            DEFAULT_CARD_ID,
+            None,
             WorkspaceTab::Matches,
         );
-        assert_eq!(cid, 46986414);
+        assert_eq!(cid, Some(46986414));
         assert_eq!(tab, WorkspaceTab::Archetype);
+        assert_eq!(
+            resolve_close_browse_route(cid, tab, String::new()),
+            Route::CardTab {
+                card_id: 46986414,
+                tab: WorkspaceTab::Archetype,
+                q: String::new(),
+            }
+        );
 
         // Navigating to /browse or /studio preserves the last corpus card ID and tab
         assert_eq!(
@@ -3558,11 +3839,11 @@ mod tests {
                 cid,
                 tab,
             ),
-            (46986414, WorkspaceTab::Archetype)
+            (Some(46986414), WorkspaceTab::Archetype)
         );
         assert_eq!(
             resolve_corpus_fallback_for_route(&Route::Studio { q: String::new() }, cid, tab),
-            (46986414, WorkspaceTab::Archetype)
+            (Some(46986414), WorkspaceTab::Archetype)
         );
         assert_eq!(
             resolve_corpus_fallback_for_route(
@@ -3574,7 +3855,13 @@ mod tests {
                 cid,
                 tab,
             ),
-            (46986414, WorkspaceTab::Archetype)
+            (Some(46986414), WorkspaceTab::Archetype)
+        );
+
+        // Returning to `Route::Home` clears the fallback card ID so reopening & closing `/browse` returns to Home
+        assert_eq!(
+            resolve_corpus_fallback_for_route(&Route::Home { q: String::new() }, cid, tab),
+            (None, WorkspaceTab::Matches)
         );
     }
 

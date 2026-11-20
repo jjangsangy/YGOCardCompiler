@@ -955,7 +955,7 @@ mod tests {
     fn fit_lore_box_typography_fits_all_card_archetypes_within_series_10_bounds() {
         use ygo_psct_core::types::{Attribute, CardType, Race};
 
-        let index = CardIndex::builtin_demo_index();
+        let index = CardIndex::cached_corpus_index();
 
         let make_card = |id: u32, name: &str, card_type: CardType, desc: &str| CardData {
             id,
@@ -976,7 +976,7 @@ mod tests {
 
         // 1. Dark Magician (Normal Monster, short flavor text)
         let dm = index.get_card(46986414).expect("Dark Magician");
-        let dm_doc = compile_card(dm, Some(&index));
+        let dm_doc = compile_card(dm, Some(index));
         let (dm_px, dm_lh) = fit_lore_box_typography(
             &dm_doc.monster_blocks,
             &dm_doc.raw_text,
@@ -1006,7 +1006,7 @@ mod tests {
             CardType::MONSTER | CardType::LINK | CardType::EFFECT,
             "1 Level 1 monster, except a Token\nYou can target 1 face-up monster this card points to; equip that face-up monster to this card (max. 1). You can only use this effect of \"Relinquished Anima\" once per turn. This card gains ATK equal to that equipped monster's.",
         );
-        let anima_doc = compile_card(&anima, Some(&index));
+        let anima_doc = compile_card(&anima, Some(index));
         assert!(anima_doc
             .monster_blocks
             .iter()
@@ -1040,7 +1040,7 @@ mod tests {
             CardType::MONSTER | CardType::FUSION | CardType::EFFECT,
             "1 \"Witchcrafter\" monster + 1 Spellcaster monster\nWhen a Spell Card or effect, or a non-Fusion Spellcaster monster effect, is activated (Quick Effect): You can activate 1 of these effects (but you can only use each effect of \"Witchcrafter Vice-Madame\" once per turn).\n● Destroy 1 card on the field.\n● Special Summon 1 Level 6 or lower \"Witchcrafter\" monster from your hand or Deck.\n● Add 1 \"Witchcrafter\" Spell/Trap from your GY to your hand.",
         );
-        let vice_doc = compile_card(&vice, Some(&index));
+        let vice_doc = compile_card(&vice, Some(index));
         assert!(vice_doc
             .monster_blocks
             .iter()
@@ -1074,7 +1074,7 @@ mod tests {
             CardType::MONSTER | CardType::FUSION | CardType::EFFECT,
             "2+ Fusion Monsters with different Attributes\nIf this card is Fusion Summoned: You can banish cards from the field and/or GYs, up to the number of monsters used as material, then if you used 3 or more materials, you can look at your opponent's Extra Deck and banish up to 3 cards from it. (Quick Effect): You can declare 1 Attribute; all other monsters on the field become that Attribute until the end of this turn. You can only use 1 \"Hyperinvoked Aeon\" effect per turn, and only once that turn.",
         );
-        let chorozom_doc = compile_card(&chorozom, Some(&index));
+        let chorozom_doc = compile_card(&chorozom, Some(index));
         assert!(chorozom_doc
             .monster_blocks
             .iter()
@@ -1105,9 +1105,9 @@ mod tests {
             ) <= 154.0
         );
 
-        // 5. Accesscode Talker (Link-4 in builtin demo index) & Pot of Prosperity (Spell in 218px box)
+        // 5. Accesscode Talker (Link-4) & Pot of Prosperity (Spell in 218px box)
         let access = index.get_card(86066372).expect("Accesscode Talker");
-        let access_doc = compile_card(access, Some(&index));
+        let access_doc = compile_card(access, Some(index));
         let (access_px, access_lh) = fit_lore_box_typography(
             &access_doc.monster_blocks,
             &access_doc.raw_text,
@@ -1132,7 +1132,7 @@ mod tests {
             CardType::SPELL,
             "Banish 3 or 6 cards of your choice from your Extra Deck, face-down; for the rest of this turn after this card resolves, any damage your opponent takes is halved, also excavate cards from the top of your Deck equal to the number of cards banished, add 1 excavated card to your hand, place the rest on the bottom of your Deck in any order. You can only activate 1 \"Pot of Prosperity\" per turn. You cannot draw cards by card effects the turn you activate this card.",
         );
-        let prosperity_doc = compile_card(&prosperity, Some(&index));
+        let prosperity_doc = compile_card(&prosperity, Some(index));
         let (prosperity_px, prosperity_lh) = fit_lore_box_typography(
             &prosperity_doc.monster_blocks,
             &prosperity_doc.raw_text,
@@ -1157,7 +1157,7 @@ mod tests {
 
         // 6. Dense multi-effect & Pendulum boss monsters (Red-Eyes Dark Dragoon, Nirvana High Paladin, Endymion)
         let dragoon = index.get_card(37818794).expect("Red-Eyes Dark Dragoon");
-        let dragoon_doc = compile_card(dragoon, Some(&index));
+        let dragoon_doc = compile_card(dragoon, Some(index));
         let (dragoon_px, dragoon_lh) = fit_lore_box_typography(
             &dragoon_doc.monster_blocks,
             &dragoon_doc.raw_text,
@@ -1186,7 +1186,7 @@ mod tests {
             CardType::MONSTER | CardType::SYNCHRO | CardType::PENDULUM | CardType::EFFECT,
             "[ Pendulum Effect ]\nIf a Pendulum Monster you control attacks, for that battle, it cannot be destroyed by battle, also you take no battle damage. At the end of the Damage Step, if a Pendulum Monster you control attacked: All monsters your opponent currently controls lose ATK equal to that attacking monster's ATK, until the end of this turn.\n----------------------------------------\n[ Monster Effect ]\n1 Tuner + 1+ non-Tuner Synchro Monsters\nFor this card's Synchro Summon, you can treat 1 Pendulum Summoned Pendulum Monster you control as a Tuner. If this card is Synchro Summoned using a Pendulum Summoned Pendulum Monster Tuner: You can target 1 card in your GY; add it to your hand. When this card destroys an opponent's monster by battle: You can halve your opponent's LP. If this card in the Monster Zone is destroyed by battle or card effect: You can place this card in your Pendulum Zone.",
         );
-        let nirvana_doc = compile_card(&nirvana, Some(&index));
+        let nirvana_doc = compile_card(&nirvana, Some(index));
         let (nirv_pend_px, nirv_pend_lh) = fit_lore_box_typography(
             &nirvana_doc.pendulum_blocks,
             &nirvana_doc.raw_text,
@@ -1228,7 +1228,7 @@ mod tests {
             CardType::MONSTER | CardType::PENDULUM | CardType::EFFECT,
             "[ Pendulum Effect ]\nYou can remove 6 Spell Counters from your field; Special Summon this card from the Pendulum Zone, then count the number of cards you control that can have a Spell Counter, destroy up to that many cards on the field, and if you do, place Spell Counters on this card equal to the number of cards destroyed. You can only use this effect of \"Endymion, the Mighty Master of Magic\" once per turn.\n----------------------------------------\n[ Monster Effect ]\nOnce per turn, when a Spell/Trap Card or effect is activated (Quick Effect): You can return 1 card you control with a Spell Counter to the hand, and if you do, negate the activation, and if you do that, destroy it. Then, you can place the same number of Spell Counters on this card that the returned card had. While this card has a Spell Counter, your opponent cannot target it with card effects, also it cannot be destroyed by your opponent's card effects. When this card with a Spell Counter is destroyed by battle: You can add 1 Normal Spell from your Deck to your hand.",
         );
-        let endy_doc = compile_card(&endymion, Some(&index));
+        let endy_doc = compile_card(&endymion, Some(index));
         let (endy_pend_px, endy_pend_lh) = fit_lore_box_typography(
             &endy_doc.pendulum_blocks,
             &endy_doc.raw_text,
@@ -1292,7 +1292,7 @@ mod tests {
             CardType::MONSTER | CardType::TUNER | CardType::EFFECT,
             "When a card or effect is activated that includes any of these effects (Quick Effect): You can discard this card; negate that effect.\n● Add a card from the Deck to the hand.\n● Special Summon from the Deck.\n● Send a card from the Deck to the GY.\nYou can only use this effect of \"Ash Blossom & Joyous Spring\" once per turn.",
         );
-        let ash_doc = compile_card(&ash, Some(&index));
+        let ash_doc = compile_card(&ash, Some(index));
         let (ash_px, ash_lh) = fit_lore_box_typography(
             &ash_doc.monster_blocks,
             &ash_doc.raw_text,
@@ -1321,7 +1321,7 @@ mod tests {
             CardType::MONSTER | CardType::NORMAL,
             "Finally got to visit that harbor specializing in Gunkan Suships that I've been curious about for a while! The premium \"Shari\" here is limited to 2000 Suships a year, and uses specially developed smooth aged rice, giving it extra boldness not found anywhere else. The classy atmosphere made my heart sing, too. The Gunkan Suship served had a perfect balance of vinegar, nigiri, shine, and shape, demonstrating exquisite artisanship. The owner told me, \"We are introducing rich yet mellow scented EDO-FRONT red vinegar in the near future,\" which I'm really looking forward to. However, I was disappointed the surrounding seas were a little noisy... so, giving it 4 stars with hope for improvements in the future.",
         );
-        let shari_doc = compile_card(&shari, Some(&index));
+        let shari_doc = compile_card(&shari, Some(index));
         let (shari_px, shari_lh) = fit_lore_box_typography(
             &shari_doc.monster_blocks,
             &shari_doc.raw_text,
@@ -1351,7 +1351,7 @@ mod tests {
             CardType::MONSTER | CardType::EFFECT,
             "You can only use each of the following effects of \"Bullet Inline Probe\" once per turn.\n● Draw 1 card.",
         );
-        let short_bullet_doc = compile_card(&short_bullet_only, Some(&index));
+        let short_bullet_doc = compile_card(&short_bullet_only, Some(index));
         let bullet_only_eff = short_bullet_doc
             .monster_blocks
             .iter()
@@ -1384,7 +1384,7 @@ mod tests {
             CardType::TRAP | CardType::CONTINUOUS,
             "If you Special Summon any of these monsters using a Pendulum Monster(s) as material, while this card is already face-up in your Spell & Trap Zone: You can activate the appropriate effect. You cannot apply that same effect of \"Pendulum Dimension\" for the rest of this turn (even if this card leaves the field).\n● Fusion: Special Summon 1 monster from your Deck with the same original Level as that Fusion Monster, in Defense Position, but negate its effects.\n● Synchro: Add 1 \"Polymerization\" from your Deck to your hand.\n● Xyz: Take 1 Tuner from your Deck with an equal or lower Level than that Xyz Monster's Rank, and add it to your hand or Special Summon it.",
         );
-        let pend_dim_doc = compile_card(&pend_dim, Some(&index));
+        let pend_dim_doc = compile_card(&pend_dim, Some(index));
         let (pend_dim_px, pend_dim_lh) = fit_lore_box_typography(
             &pend_dim_doc.monster_blocks,
             &pend_dim_doc.raw_text,
@@ -1413,7 +1413,7 @@ mod tests {
             CardType::MONSTER | CardType::EFFECT,
             "Cannot be Normal Summoned/Set. Must be Special Summoned (from your hand) by Tributing 3 monsters. You can only use each of the following effects of \"Raviel, Lord of Phantasms - Shimmering Scraper\" once per turn.\n● (Quick Effect): You can discard this card and target 1 \"Raviel, Lord of Phantasms\" you control; for the rest of this turn, its ATK becomes double its current ATK, also it can attack all monsters your opponent controls once each.\n● If this card is in your GY: You can Tribute 1 monster; add this card to your hand.",
         );
-        let raviel_doc = compile_card(&raviel, Some(&index));
+        let raviel_doc = compile_card(&raviel, Some(index));
         let (raviel_px, raviel_lh) = fit_lore_box_typography(
             &raviel_doc.monster_blocks,
             &raviel_doc.raw_text,
@@ -1442,7 +1442,7 @@ mod tests {
             CardType::MONSTER | CardType::SYNCHRO | CardType::TUNER | CardType::EFFECT,
             "1 Tuner + 1+ non-Tuner monsters\nYour opponent cannot target a Synchro Monster that used this card as material with monster effects. You can only use each of the following effects of \"Deep Sea Prima Donna\" once per turn.\n● You can target 1 of your opponent's banished cards; add to your hand, or Special Summon, 1 Level 4 or lower WATER monster from your Deck, and if you do, add that target to their hand.\n● If this card is sent to the GY: You can target 1 banished card; shuffle it into the Deck.",
         );
-        let prima_doc = compile_card(&prima_donna, Some(&index));
+        let prima_doc = compile_card(&prima_donna, Some(index));
         let (prima_px, prima_lh) = fit_lore_box_typography(
             &prima_doc.monster_blocks,
             &prima_doc.raw_text,
@@ -1472,7 +1472,7 @@ mod tests {
             CardType::MONSTER | CardType::PENDULUM | CardType::EFFECT,
             "[ Pendulum Effect ]\nOnce per turn, during your Main Phase 1: You can target 1 face-up monster you control; the monsters your opponent currently controls lose 800 DEF until the end of this turn, and if they do, if the targeted monster attacks a Defense Position monster this turn, inflict piercing battle damage to your opponent. (These effects remain even if this card leaves the field.)\n----------------------------------------\n[ Monster Effect ]\nIf this card is destroyed by battle: You can make the monster that destroyed this card lose 800 ATK.",
         );
-        let camelump_doc = compile_card(&camelump, Some(&index));
+        let camelump_doc = compile_card(&camelump, Some(index));
         let (cam_raw_pend, _) = fit_lore_box_typography(
             &camelump_doc.pendulum_blocks,
             &camelump_doc.raw_text,
@@ -1668,9 +1668,9 @@ mod tests {
         assert!(p2.split("data-card-id='1360'").nth(1).is_some());
 
         // Hover preview mode uses the same uniform Series-10 fitting curve so dense effects fit without scrollbars
-        let index = CardIndex::builtin_demo_index();
+        let index = CardIndex::cached_corpus_index();
         let dragoon = index.get_card(37818794).expect("Red-Eyes Dark Dragoon");
-        let dragoon_doc = compile_card(dragoon, Some(&index));
+        let dragoon_doc = compile_card(dragoon, Some(index));
         let (hover_px, hover_lh) = fit_lore_box_typography(
             &dragoon_doc.monster_blocks,
             &dragoon_doc.raw_text,

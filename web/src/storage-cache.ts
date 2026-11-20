@@ -13,12 +13,15 @@ import {
 } from "./art-pointer";
 import {
   EXPECTED_INDEX_SNAPSHOT_VERSION,
+  type FetchPriority,
   type IndexLoadTelemetry,
+  type LoadIndexOptions,
   maybeDecompressGzip,
   POPULARITY_TTL_MS,
   type PopularityLoadTelemetry,
   loadIndexBinWithCache as rawLoadIndexBinWithCache,
   loadLocalPopularityWithCache as rawLoadLocalPopularityWithCache,
+  type StreamProgress,
 } from "./index-idb-cache";
 import {
   ensureArtServiceWorkerReady,
@@ -32,8 +35,10 @@ export {
   type AssetManifest,
   EXPECTED_INDEX_SNAPSHOT_VERSION,
   ensureArtServiceWorkerReady,
+  type FetchPriority,
   getSwArtTelemetry,
   type IndexLoadTelemetry,
+  type LoadIndexOptions,
   MAX_CARDS_PER_SECOND,
   MAX_PAGE_DOWNLOAD_CARDS,
   type ManifestArtPointer,
@@ -45,6 +50,7 @@ export {
   resolveCardArtSliceUrl,
   resolveYgoProDeckCroppedUrl,
   resolveYgoProDeckFullUrl,
+  type StreamProgress,
   type SwArtTelemetry,
   YgoProDeckRateLimiter,
 };
@@ -62,32 +68,67 @@ export interface ArtRangeTelemetry {
 
 const globalRateLimiter = new YgoProDeckRateLimiter();
 let inflightOrCachedIndexPromise: Promise<IndexLoadTelemetry> | null = null;
+let latestIndexProgress: StreamProgress | null = null;
+const indexProgressListeners = new Set<(progress: StreamProgress) => void>();
 let inflightOrCachedPopularityPromise: Promise<PopularityLoadTelemetry> | null =
   null;
 
 export function loadIndexBinWithCache(
-  forceRefresh = false,
+  options: boolean | LoadIndexOptions = false,
 ): Promise<IndexLoadTelemetry> {
+  const opts: LoadIndexOptions =
+    typeof options === "boolean" ? { forceRefresh: options } : options;
+  const forceRefresh = Boolean(opts.forceRefresh);
+  const onProgress = opts.onProgress;
+
+  if (onProgress) {
+    indexProgressListeners.add(onProgress);
+    if (!forceRefresh && latestIndexProgress) {
+      onProgress(latestIndexProgress);
+    }
+  }
+
   if (forceRefresh || !inflightOrCachedIndexPromise) {
-    const p = rawLoadIndexBinWithCache(forceRefresh).then((res) => {
-      if (!res.bytes || res.byteLength === 0) {
-        if (inflightOrCachedIndexPromise === p) {
-          inflightOrCachedIndexPromise = null;
+    latestIndexProgress = null;
+    const p = rawLoadIndexBinWithCache({
+      forceRefresh,
+      priority: opts.priority,
+      onProgress: (progress) => {
+        latestIndexProgress = progress;
+        for (const listener of indexProgressListeners) {
+          listener(progress);
         }
+      },
+    }).catch((err) => {
+      if (inflightOrCachedIndexPromise === p) {
+        inflightOrCachedIndexPromise = null;
+        latestIndexProgress = null;
       }
-      return res;
+      throw err;
     });
-    if (!forceRefresh) {
-      inflightOrCachedIndexPromise = p;
+    inflightOrCachedIndexPromise = p;
+    if (onProgress) {
+      void p.finally(() => {
+        indexProgressListeners.delete(onProgress);
+      });
     }
     return p;
   }
-  return inflightOrCachedIndexPromise;
+
+  const existing = inflightOrCachedIndexPromise;
+  if (onProgress) {
+    void existing.finally(() => {
+      indexProgressListeners.delete(onProgress);
+    });
+  }
+  return existing;
 }
 
-export function loadLocalPopularityWithCache(): Promise<PopularityLoadTelemetry> {
+export function loadLocalPopularityWithCache(
+  priority?: FetchPriority,
+): Promise<PopularityLoadTelemetry> {
   if (!inflightOrCachedPopularityPromise) {
-    const p = rawLoadLocalPopularityWithCache().then((res) => {
+    const p = rawLoadLocalPopularityWithCache(priority).then((res) => {
       if (!res.sidecarBytes || res.sidecarBytes.byteLength === 0) {
         if (inflightOrCachedPopularityPromise === p) {
           inflightOrCachedPopularityPromise = null;
@@ -100,8 +141,10 @@ export function loadLocalPopularityWithCache(): Promise<PopularityLoadTelemetry>
   return inflightOrCachedPopularityPromise;
 }
 
-export function loadPopularityDataWithCache(): Promise<PopularityLoadTelemetry> {
-  return loadLocalPopularityWithCache();
+export function loadPopularityDataWithCache(
+  priority?: FetchPriority,
+): Promise<PopularityLoadTelemetry> {
+  return loadLocalPopularityWithCache(priority);
 }
 
 let observerInstalled = false;
@@ -1931,7 +1974,9 @@ export function installCardHoverController(targetDoc?: Document): void {
         if (modal?.classList.contains("open")) {
           focusExplorerSearchInput();
         } else {
-          const trigger = document.getElementById("card-search-input");
+          const trigger =
+            document.getElementById("card-search-input") ??
+            document.getElementById("boot-search-input");
           if (trigger instanceof HTMLElement) {
             trigger.click();
           }
@@ -2750,6 +2795,57 @@ export function sleepMs(ms: number): Promise<void> {
   });
 }
 
+export function scheduleIdleTask(fn: () => void, timeoutMs = 2000): void {
+  const win = window as Window & {
+    requestIdleCallback?: (
+      cb: (deadline: { didTimeout: boolean; timeRemaining: () => number }) => void,
+      opts?: { timeout?: number },
+    ) => number;
+  };
+  if (typeof win.requestIdleCallback === "function") {
+    win.requestIdleCallback(() => fn(), { timeout: timeoutMs });
+  } else {
+    window.setTimeout(fn, Math.min(timeoutMs, 1200));
+  }
+}
+
+let lastSyncedHomeRoute: boolean | null = null;
+let spaNavigateCallback: ((path: string) => void) | null = null;
+
+export function registerSpaNavigateCallback(cb: (path: string) => void): void {
+  spaNavigateCallback = cb;
+}
+
+export function navigateSpaRoute(path: string): boolean {
+  if (!spaNavigateCallback) {
+    return false;
+  }
+  spaNavigateCallback(path);
+  return true;
+}
+
+export function syncHomeLandingVisibility(isHome: boolean): void {
+  const rootEl = document.documentElement;
+  rootEl.dataset.route = isHome ? "home" : "app";
+  rootEl.dataset.boot = isHome ? "home" : "app";
+
+  const bootTopbar = document.getElementById("boot-topbar");
+  if (bootTopbar && rootEl.dataset.appMounted === "true") {
+    bootTopbar.hidden = true;
+    bootTopbar.remove();
+  }
+
+  const landing = document.getElementById("home-landing");
+  if (landing) {
+    landing.hidden = !isHome;
+  }
+
+  if (isHome && lastSyncedHomeRoute === false) {
+    window.scrollTo(0, 0);
+  }
+  lastSyncedHomeRoute = isHome;
+}
+
 declare global {
   interface Window {
     __YGO_STORAGE__: {
@@ -2778,6 +2874,10 @@ declare global {
       blurExplorerSearchInput: typeof blurExplorerSearchInput;
       rateLimiter: YgoProDeckRateLimiter;
       sleepMs: typeof sleepMs;
+      scheduleIdleTask: typeof scheduleIdleTask;
+      syncHomeLandingVisibility: typeof syncHomeLandingVisibility;
+      registerSpaNavigateCallback: typeof registerSpaNavigateCallback;
+      navigateSpaRoute: typeof navigateSpaRoute;
     };
   }
 }
@@ -2814,5 +2914,9 @@ export function registerYgoStorageBridge(): void {
     blurExplorerSearchInput,
     rateLimiter: globalRateLimiter,
     sleepMs,
+    scheduleIdleTask,
+    syncHomeLandingVisibility,
+    registerSpaNavigateCallback,
+    navigateSpaRoute,
   };
 }

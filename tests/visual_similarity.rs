@@ -77,7 +77,7 @@ fn zero_copyrighted_card_scan_fixtures_in_tests_directory() {
 fn diverse_12_card_live_browser_visual_similarity_and_typography_audit() {
     let root = repo_root();
     let frames_dir = root.join("web/public/data/frames");
-    let index = CardIndex::builtin_demo_index();
+    let index = CardIndex::cached_corpus_index();
 
     let mut failures = Vec::new();
     for &(card_id, expected_name, expected_kanji, expected_prop_icon) in DIVERSE_12_BENCHMARK {
@@ -242,7 +242,7 @@ fn diverse_12_card_live_browser_visual_similarity_and_typography_audit() {
 fn negative_controls_prove_visual_similarity_gates_reject_defects() {
     let root = repo_root();
     let frames_dir = root.join("web/public/data/frames");
-    let index = CardIndex::builtin_demo_index();
+    let index = CardIndex::cached_corpus_index();
 
     // Negative Control A: Flat solid-colored frame (no marbled texture) must FAIL texture variance & frame SSIM
     let labrynth_card = index.get_card(92714517).unwrap();

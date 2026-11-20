@@ -1499,7 +1499,7 @@ impl PoolCapabilities {
 }
 
 /// Unified, single-click, context-aware Yu-Gi-Oh! card filter panel shared across
-/// both the Top Bar Card Database Explorer and the Related & Searchable Cards sections.
+/// both the Top Bar Card Browser and the Related & Searchable Cards sections.
 #[component]
 pub fn CardFilterPanelView(
     filter: CardSearchFilter,

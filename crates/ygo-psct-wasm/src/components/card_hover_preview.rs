@@ -3120,10 +3120,10 @@ mod tests {
 
     #[test]
     fn hover_card_bundle_cache_reuses_compiled_rc_handles_and_archetype_counts() {
-        let index = CardIndex::builtin_demo_index();
-        let card = index.cards().first().expect("demo card");
-        let b1 = resolve_cached_hover_bundle(card, &index);
-        let b2 = resolve_cached_hover_bundle(card, &index);
+        let index = CardIndex::cached_corpus_index();
+        let card = index.get_card(46986414).expect("Dark Magician");
+        let b1 = resolve_cached_hover_bundle(card, index);
+        let b2 = resolve_cached_hover_bundle(card, index);
         assert!(Rc::ptr_eq(&b1.doc, &b2.doc));
         assert!(Rc::ptr_eq(&b1.visual_steps, &b2.visual_steps));
         assert!(Rc::ptr_eq(&b1.gist, &b2.gist));
@@ -3134,7 +3134,12 @@ mod tests {
     #[test]
     fn hover_preview_ssr_renders_two_column_headers_blocks_all_dossier_pillars_and_zero_interactive_or_timing_bloat(
     ) {
-        let mut cards = CardIndex::builtin_demo_index().cards().to_vec();
+        let mut cards: Vec<CardData> = CardIndex::cached_corpus_index()
+            .cards()
+            .iter()
+            .take(16)
+            .cloned()
+            .collect();
 
         // Rich test corpus covering Effect Monster, Xyz, Link, Pendulum, Normal Monster, Spell, Trap, and LegacyPrePsct
         let base_dark_magician = CardData {

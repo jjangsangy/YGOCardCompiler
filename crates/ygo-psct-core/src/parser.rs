@@ -2453,23 +2453,73 @@ fn enrich_resolution_semantics(
                 "card",
                 "effects",
             ],
-            &["monsters", "you", "control", "cannot", "be", "destroyed"],
-            &["destroyed", "by", "battle", "or", "card", "effects"],
-            &[
-                "destroyed",
-                "by",
-                "battle",
-                "or",
-                "your",
-                "opponent's",
-                "card",
-                "effects",
-            ],
             &["opponent", "cannot", "destroy"],
             &["neither", "player", "can", "destroy"],
-        ]) || (sub_view.has_seq(&["would", "be", "destroyed"])
-            && sub_view.has_seq(&["is", "not", "destroyed"])
-            && sub_view.has_any_word(&["effect", "effects"]));
+        ]) || (sub_has_cannot
+            && sub_view.has_any_seq(&[
+                &["destroyed", "by", "battle", "or", "card", "effects"],
+                &["destroyed", "by", "battle", "or", "card", "effect"],
+                &["destroyed", "by", "battle", "or", "by", "card", "effects"],
+                &[
+                    "destroyed",
+                    "by",
+                    "battle",
+                    "or",
+                    "your",
+                    "opponent's",
+                    "card",
+                    "effects",
+                ],
+                &[
+                    "destroyed",
+                    "by",
+                    "battle",
+                    "or",
+                    "by",
+                    "your",
+                    "opponent's",
+                    "card",
+                    "effects",
+                ],
+                &["destroyed", "by", "battle", "or", "monster", "effects"],
+                &["destroyed", "by", "battle", "or", "spell", "trap", "effect"],
+                &[
+                    "destroyed",
+                    "by",
+                    "battle",
+                    "or",
+                    "spell",
+                    "trap",
+                    "effects",
+                ],
+            ]))
+            || (sub_view.has_seq(&["monsters", "you", "control", "cannot", "be", "destroyed"])
+                && !sub_view.has_any_seq(&[
+                    &[
+                        "monsters",
+                        "you",
+                        "control",
+                        "cannot",
+                        "be",
+                        "destroyed",
+                        "by",
+                        "battle",
+                    ],
+                    &[
+                        "monsters",
+                        "you",
+                        "control",
+                        "cannot",
+                        "be",
+                        "destroyed",
+                        "by",
+                        "this",
+                        "battle",
+                    ],
+                ]))
+            || (sub_view.has_seq(&["would", "be", "destroyed"])
+                && sub_view.has_seq(&["is", "not", "destroyed"])
+                && sub_view.has_any_word(&["effect", "effects"]));
 
         sub.is_unrespondable = (sub_has_cannot
             && (sub_view.has_seq(&["in", "response", "to"])

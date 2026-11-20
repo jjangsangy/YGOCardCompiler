@@ -14,285 +14,176 @@ pub use crate::components::requirement_drawer::{
 };
 pub use crate::requirements::{build_resolved_requirements, CardSummary, ResolvedRequirementSet};
 
-#[cfg(not(target_arch = "wasm32"))]
-use serde::Serialize;
 use wasm_bindgen::prelude::*;
-#[cfg(not(target_arch = "wasm32"))]
-use ygo_psct_core::db::CardIndex;
-#[cfg(not(target_arch = "wasm32"))]
-use ygo_psct_core::query::CardQuery;
-#[cfg(not(target_arch = "wasm32"))]
-use ygo_psct_core::rate_limiter::MAX_PAGE_DOWNLOAD_CARDS;
-#[cfg(not(target_arch = "wasm32"))]
-use ygo_psct_core::svg_card::{compute_card_svg_layout, CardSvgLayout};
-#[cfg(not(target_arch = "wasm32"))]
-use ygo_psct_core::types::{Attribute, Block, CardData, CardDocument, CardType, Race};
-#[cfg(not(target_arch = "wasm32"))]
-use ygo_psct_core::visualizer::VisualStep;
-#[cfg(not(target_arch = "wasm32"))]
-use ygo_psct_core::{compile_card, compile_card_text};
 
-/// Mounts the declarative Dioxus web application onto `#app` in the browser DOM.
+/// Decodes the pre-fetched `cards-index.bin` (and optional `popularity.bin` sidecar) and mounts
+/// the declarative Dioxus web application onto `#app` with the full corpus ready on frame 1.
 #[wasm_bindgen]
-pub fn mount_dioxus_app() {
-    dioxus_web::launch::launch_cfg(app::App, dioxus_web::Config::new().rootname("app"));
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-#[derive(Serialize)]
-pub struct CompiledCardBundle<'a> {
-    pub card: &'a CardData,
-    pub card_type_bits: u32,
-    pub attribute_name: &'static str,
-    pub race_name: &'static str,
-    pub document: CardDocument,
-    pub lossless_verified: bool,
-    pub reconstructed_len: usize,
-    pub leaf_span_count: usize,
-    pub effect_count: usize,
-    pub entity_count: usize,
-    pub svg_layout: CardSvgLayout,
-    pub visual_steps: Vec<VisualStep>,
-    pub resolved_requirements: Vec<ResolvedRequirementSet>,
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-pub struct WasmPsctEngine {
-    index: CardIndex,
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-impl Default for WasmPsctEngine {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-impl WasmPsctEngine {
-    pub fn new() -> Self {
-        Self {
-            index: CardIndex::builtin_demo_index(),
+pub fn mount_dioxus_app(
+    index_bytes: &[u8],
+    popularity_bytes: Option<js_sys::Uint8Array>,
+) -> Result<(), JsValue> {
+    let mut index = ygo_psct_core::db::CardIndex::from_bincode_bytes(index_bytes)
+        .map_err(|err| JsValue::from_str(&format!("Failed to decode cards-index.bin: {err}")))?;
+    let mut popularity_applied = false;
+    if let Some(pop_arr) = popularity_bytes {
+        let pop_vec = pop_arr.to_vec();
+        if !pop_vec.is_empty() && index.apply_popularity_sidecar_bytes(&pop_vec).is_ok() {
+            popularity_applied = true;
         }
     }
-
-    /// Loads a binary `cards-index.bin` snapshot into WASM memory, replacing the built-in starter index.
-    pub fn load_index_bytes(&mut self, bytes: &[u8]) -> Result<usize, JsValue> {
-        let loaded = CardIndex::from_bincode_bytes(bytes)
-            .map_err(|e| JsValue::from_str(&format!("Failed to decode cards-index.bin: {e}")))?;
-        let count = loaded.cards().len();
-        self.index = loaded;
-        Ok(count)
-    }
-
-    /// Applies `/data/popularity.bin` bytes to the in-memory `CardIndex`.
-    pub fn load_popularity_sidecar_bytes(&mut self, bytes: &[u8]) -> Result<usize, JsValue> {
-        self.index
-            .apply_popularity_sidecar_bytes(bytes)
-            .map_err(|e| JsValue::from_str(&e))
-    }
-
-    pub fn card_count(&self) -> usize {
-        self.index.cards().len()
-    }
-
-    /// Searches cards by fuzzy card-name matching and returns a ranked JSON array of `CardSummary`
-    /// capped to `MAX_PAGE_DOWNLOAD_CARDS` (256) per page.
-    pub fn search_cards_json(&self, query: &str, limit: usize) -> String {
-        let max = if limit == 0 {
-            MAX_PAGE_DOWNLOAD_CARDS
-        } else {
-            limit.min(MAX_PAGE_DOWNLOAD_CARDS)
-        };
-        let (_, matched) = self.index.search_cards_by_name(query, None, max);
-        let results: Vec<CardSummary> = matched.into_iter().map(CardSummary::from).collect();
-        serde_json::to_string(&results).unwrap_or_else(|_| "[]".to_string())
-    }
-
-    /// Returns the O(1) `ArtPointer` (`{ chunk_id, offset, length }`) for a card as JSON.
-    pub fn get_art_pointer_json(&self, card_id: u32) -> String {
-        let ptr = self.index.get_card(card_id).and_then(|c| c.art);
-        serde_json::to_string(&ptr).unwrap_or_else(|_| "null".to_string())
-    }
-
-    /// Compiles a card by its 8-digit Passcode and returns the full `CompiledCardBundle` JSON.
-    pub fn compile_card_by_id_json(
-        &self,
-        card_id: u32,
-        art_url: Option<String>,
-    ) -> Result<String, JsValue> {
-        let card = self
-            .index
-            .get_card(card_id)
-            .ok_or_else(|| JsValue::from_str(&format!("Card ID {card_id} not found")))?;
-        let doc = compile_card(card, Some(&self.index));
-        let bundle = build_compiled_bundle(card, doc, art_url.as_deref(), &self.index);
-        serde_json::to_string(&bundle).map_err(|e| JsValue::from_str(&e.to_string()))
-    }
-
-    /// Compiles arbitrary custom PSCT text live and returns a `CompiledCardBundle` JSON.
-    pub fn compile_custom_text_json(
-        &self,
-        name: &str,
-        raw_text: &str,
-        card_type_bits: u32,
-        level: u32,
-        atk: i32,
-        def: i32,
-    ) -> String {
-        let card_type = CardType::from_bits_truncate(card_type_bits);
-        let synthetic_card = CardData {
-            id: 99999999,
-            alias: 0,
-            conditional_alias: None,
-            name: if name.trim().is_empty() {
-                "Custom PSCT Card".to_string()
-            } else {
-                name.to_string()
-            },
-            card_type,
-            atk,
-            def,
-            level,
-            race: Race::SPELLCASTER,
-            attribute: Attribute::DARK,
-            setcode: 0,
-            desc: raw_text.to_string(),
-            art: None,
-            release_date: 0,
-        };
-        let doc = compile_card_text(raw_text, Some(card_type), Some(&self.index));
-        let bundle = build_compiled_bundle(&synthetic_card, doc, None, &self.index);
-        serde_json::to_string(&bundle).unwrap_or_else(|_| "{}".to_string())
-    }
-
-    /// Evaluates a serialized `CardQuery` JSON against the in-memory `CardIndex`.
-    pub fn evaluate_query_json(&self, query_json: &str) -> Result<String, JsValue> {
-        let query: CardQuery = serde_json::from_str(query_json)
-            .map_err(|e| JsValue::from_str(&format!("Invalid CardQuery JSON: {e}")))?;
-        let cards = self.evaluate_query_summaries(&query);
-        serde_json::to_string(&cards).map_err(|e| JsValue::from_str(&e.to_string()))
-    }
-
-    /// Returns all cards in the index that mention `card_id` (`EntitySpan::Card`), enforcing *The Eye of Timaeus* rule.
-    pub fn query_mentions_card_json(&self, card_id: u32) -> String {
-        let cards = self.evaluate_query_summaries(&CardQuery::MentionsCard(card_id));
-        serde_json::to_string(&cards).unwrap_or_else(|_| "[]".to_string())
-    }
-
-    /// Returns all cards in the index belonging to the given archetype.
-    pub fn query_archetype_json(&self, name: &str, setcode: Option<u16>) -> String {
-        let cards = self.evaluate_query_summaries(&CardQuery::Archetype {
-            name: name.to_string(),
-            setcode,
-        });
-        serde_json::to_string(&cards).unwrap_or_else(|_| "[]".to_string())
-    }
+    app::set_preloaded_card_index(index, popularity_applied);
+    dioxus_web::launch::launch_cfg(app::App, dioxus_web::Config::new().rootname("app"));
+    Ok(())
 }
 
-#[cfg(not(target_arch = "wasm32"))]
-impl WasmPsctEngine {
-    fn evaluate_query_summaries(&self, query: &CardQuery) -> Vec<CardSummary> {
-        self.index
-            .evaluate_query(query)
-            .into_iter()
-            .map(CardSummary::from)
-            .collect()
-    }
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-pub fn build_compiled_bundle<'a>(
-    card: &'a CardData,
-    doc: CardDocument,
-    _art_url: Option<&str>,
-    index: &CardIndex,
-) -> CompiledCardBundle<'a> {
-    let reconstructed = doc.reconstruct();
-    let lossless_verified = reconstructed == doc.raw_text;
-    let reconstructed_len = reconstructed.len();
-    let leaf_span_count = doc.leaf_spans().len();
-    let effect_count = doc
-        .pendulum_blocks
-        .iter()
-        .chain(doc.monster_blocks.iter())
-        .filter(|b| matches!(b, Block::NumberedEffect { .. }))
-        .count();
-    let entity_count = doc.all_entities().len();
-
-    let svg_layout = compute_card_svg_layout(card);
-    let visual_steps: Vec<VisualStep> = doc.all_visual_steps().into_iter().cloned().collect();
-    let resolved_requirements = build_resolved_requirements(card, &doc, index);
-
-    CompiledCardBundle {
-        card,
-        card_type_bits: card.card_type.bits(),
-        attribute_name: card.attribute.display_name(),
-        race_name: card.race.display_name(),
-        document: doc,
-        lossless_verified,
-        reconstructed_len,
-        leaf_span_count,
-        effect_count,
-        entity_count,
-        svg_layout,
-        visual_steps,
-        resolved_requirements,
-    }
+/// Returns the binary `CardIndexSnapshot` schema version compiled into this WASM module.
+#[wasm_bindgen]
+pub fn card_index_snapshot_version() -> u32 {
+    ygo_psct_core::db::CARD_INDEX_SNAPSHOT_VERSION
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ygo_psct_core::query::CorpusCategoryFilter;
+    use ygo_psct_core::compile_card;
+    use ygo_psct_core::db::CardIndex;
+    use ygo_psct_core::query::{CardQuery, CorpusCategoryFilter};
+    use ygo_psct_core::rate_limiter::MAX_PAGE_DOWNLOAD_CARDS;
+    use ygo_psct_core::svg_card::compute_card_svg_layout;
+    use ygo_psct_core::types::{Attribute, Block, CardData, CardType, Race};
+    use ygo_psct_core::visualizer::VisualStep;
+
+    /// Curated card IDs covering all card frames (Normal, Effect, Ritual, Fusion, Synchro, Xyz,
+    /// Pendulum, Link, Spell, Trap) and key PSCT/ruling edge cases for fast debug-mode tests.
+    const REPRESENTATIVE_CARD_IDS: &[u32] = &[
+        46986414, // Dark Magician (Normal)
+        38033121, // Dark Magician Girl (Effect)
+        90960358, // Toon Dark Magician Girl (Toon)
+        7084129,  // Magician's Rod
+        23020408, // Soul Servant (Quick-Play Spell)
+        47222536, // Dark Magical Circle (Continuous Spell)
+        1784686,  // The Eye of Timaeus (Normal Spell)
+        41735184, // Dark Magic Inheritance
+        43898403, // Twin Twisters
+        74117290, // Dark World Dealings
+        70095154, // Cyber Dragon
+        23893227, // Cyber Dragon Core
+        24508238, // D.D. Crow
+        84013237, // Number 39: Utopia (Xyz)
+        76794549, // Astrograph Sorcerer (Pendulum)
+        86066372, // Accesscode Talker (Link)
+        92714517, // Big Welcome Labrynth (Normal Trap)
+        37818794, // Red-Eyes Dark Dragoon (Fusion)
+        44508094, // Stardust Dragon (Synchro)
+        64655485, // Elemental HERO Brave Neos (Fusion)
+        29301450, // S:P Little Knight (Link)
+        84815190, // Baronne de Fleur (Synchro)
+        14558127, // Ash Blossom & Joyous Spring (Tuner)
+        41420027, // Solemn Judgment (Counter Trap)
+        90448279, // Divine Arsenal AA-ZEUS - Sky Thunder (Xyz)
+        16195942, // Dark Rebellion Xyz Dragon (Xyz)
+        16178681, // Odd-Eyes Pendulum Dragon (Pendulum)
+        74677422, // Red-Eyes Black Dragon (Normal)
+        89631139, // Blue-Eyes White Dragon (Normal)
+        92731385, // Tearlaments Kitkallos (Fusion)
+        5405694,  // Black Luster Soldier (Ritual)
+    ];
+
+    fn representative_cards(index: &CardIndex) -> Vec<&CardData> {
+        let mut cards: Vec<&CardData> = REPRESENTATIVE_CARD_IDS
+            .iter()
+            .filter_map(|&id| index.get_card(id))
+            .collect();
+        for c in index.cards().iter().take(32) {
+            if !cards.iter().any(|existing| existing.id == c.id) {
+                cards.push(c);
+            }
+        }
+        cards
+    }
 
     #[test]
-    fn wasm_engine_compiles_card_and_resolves_requirements() {
-        let engine = WasmPsctEngine::new();
-        assert!(engine.card_count() >= 18);
+    fn corpus_index_compiles_cards_and_resolves_requirements() {
+        let index = CardIndex::cached_corpus_index();
+        assert!(index.cards().len() > 14_000);
 
-        let bundle_json = engine
-            .compile_card_by_id_json(23020408, None)
-            .expect("Soul Servant compiles");
-        assert!(bundle_json.contains("Soul Servant"));
-        assert!(bundle_json.contains("Cards mentioning \\\"Dark Magician\\\""));
-        assert!(bundle_json.contains("\\\"Palladium\\\" monsters"));
-        assert!(bundle_json.contains("svg_layout"));
-        assert!(!bundle_json.contains("monsterss"));
-        assert!(!bundle_json.contains("DARK monster"));
-        assert!(!bundle_json.contains("Cards mentioning \\\"Soul Servant\\\""));
+        let soul_servant = index.get_card(23020408).expect("Soul Servant exists");
+        let soul_doc = compile_card(soul_servant, Some(index));
+        assert_eq!(soul_doc.reconstruct(), soul_servant.desc);
+        let soul_layout = compute_card_svg_layout(soul_servant);
+        assert_eq!(soul_layout.card_id, 23020408);
+        let soul_reqs = build_resolved_requirements(soul_servant, &soul_doc, index);
+        let soul_labels: Vec<&str> = soul_reqs.iter().map(|r| r.label.as_str()).collect();
+        assert!(
+            soul_labels
+                .iter()
+                .any(|l| l.contains("Cards mentioning \"Dark Magician\"")),
+            "Soul Servant labels missing Dark Magician mentions: {soul_labels:?}"
+        );
+        assert!(
+            soul_labels
+                .iter()
+                .any(|l| l.contains("\"Palladium\" monsters")),
+            "Soul Servant labels missing Palladium monsters: {soul_labels:?}"
+        );
+        assert!(soul_labels.iter().all(|l| !l.contains("monsterss")));
+        assert!(soul_labels.iter().all(|l| !l.contains("DARK monster")));
+        assert!(soul_labels
+            .iter()
+            .all(|l| !l.contains("Cards mentioning \"Soul Servant\"")));
 
-        let timaeus_json = engine
-            .compile_card_by_id_json(1784686, None)
-            .expect("The Eye of Timaeus compiles");
-        assert!(timaeus_json.contains("Cost/Target Filter: \\\"Dark Magician\\\" monster"));
-        assert!(!timaeus_json.contains("DARK monster"));
-        assert!(!timaeus_json.contains("Cards mentioning \\\"The Eye of Timaeus\\\""));
+        let timaeus = index.get_card(1784686).expect("The Eye of Timaeus exists");
+        let timaeus_doc = compile_card(timaeus, Some(index));
+        let timaeus_reqs = build_resolved_requirements(timaeus, &timaeus_doc, index);
+        let timaeus_labels: Vec<&str> = timaeus_reqs.iter().map(|r| r.label.as_str()).collect();
+        assert!(timaeus_labels
+            .iter()
+            .any(|l| l.contains("Cost/Target Filter: \"Dark Magician\" monster")));
+        assert!(timaeus_labels.iter().all(|l| !l.contains("DARK monster")));
+        assert!(timaeus_labels
+            .iter()
+            .all(|l| !l.contains("Cards mentioning \"The Eye of Timaeus\"")));
 
-        let cyber_core_json = engine
-            .compile_card_by_id_json(23893227, None)
-            .expect("Cyber Dragon Core compiles");
-        assert!(cyber_core_json.contains("Resolution Filter: \\\"Cyber\\\" Spell/Trap"));
-        assert!(cyber_core_json.contains("Resolution Filter: \\\"Cyber Dragon\\\" monster"));
-        assert!(!cyber_core_json.contains("Dragon monster"));
-        assert!(!cyber_core_json.contains("Cards mentioning \\\"Cyber Dragon Core\\\""));
+        let cyber_core = index.get_card(23893227).expect("Cyber Dragon Core exists");
+        let cyber_doc = compile_card(cyber_core, Some(index));
+        let cyber_reqs = build_resolved_requirements(cyber_core, &cyber_doc, index);
+        let cyber_labels: Vec<&str> = cyber_reqs.iter().map(|r| r.label.as_str()).collect();
+        assert!(cyber_labels
+            .iter()
+            .any(|l| l.contains("Resolution Filter: \"Cyber\" Spell/Trap")));
+        assert!(cyber_labels
+            .iter()
+            .any(|l| l.contains("Resolution Filter: \"Cyber Dragon\" monster")));
+        assert!(cyber_labels.iter().all(|l| !l.contains("Dragon monster")));
+        assert!(cyber_labels
+            .iter()
+            .all(|l| !l.contains("Cards mentioning \"Cyber Dragon Core\"")));
 
-        let accesscode_json = engine
-            .compile_card_by_id_json(86066372, None)
-            .expect("Accesscode Talker compiles");
-        assert!(!accesscode_json.contains("Cards mentioning \\\"Accesscode Talker\\\""));
-        assert_eq!(engine.query_mentions_card_json(86066372), "[]");
+        let accesscode = index.get_card(86066372).expect("Accesscode Talker exists");
+        let accesscode_doc = compile_card(accesscode, Some(index));
+        let accesscode_reqs = build_resolved_requirements(accesscode, &accesscode_doc, index);
+        assert!(accesscode_reqs
+            .iter()
+            .all(|r| !r.label.contains("Cards mentioning \"Accesscode Talker\"")));
+        assert!(index
+            .evaluate_query(&CardQuery::MentionsCard(86066372))
+            .is_empty());
 
-        let mentions_dm = engine.query_mentions_card_json(46986414);
-        assert!(mentions_dm.contains("Soul Servant"));
-        assert!(!mentions_dm.contains("The Eye of Timaeus"));
+        let mentions_dm: Vec<&str> = index
+            .evaluate_query(&CardQuery::MentionsCard(46986414))
+            .into_iter()
+            .map(|c| c.name.as_str())
+            .collect();
+        assert!(mentions_dm.contains(&"Soul Servant"));
+        assert!(!mentions_dm.contains(&"The Eye of Timaeus"));
     }
 
     #[test]
     fn dioxus_ast_indexer_and_conjunction_frames_align_with_visual_steps() {
-        let index = CardIndex::builtin_demo_index();
-        for card in index.cards() {
-            let doc = compile_card(card, Some(&index));
+        let index = CardIndex::cached_corpus_index();
+        for card in representative_cards(index) {
+            let doc = compile_card(card, Some(index));
             let steps: Vec<VisualStep> = doc.all_visual_steps().into_iter().cloned().collect();
             let mut cursor = 0usize;
             let _pend = components::psct_inspector::index_blocks_with_offset(
@@ -317,11 +208,11 @@ mod tests {
 
     #[test]
     fn deduplicates_requirements_and_populates_material_line_query() {
-        let index = CardIndex::builtin_demo_index();
+        let index = CardIndex::cached_corpus_index();
 
         // 1. MaterialLine query populated on Number 39: Utopia ("2 Level 4 monsters")
         let utopia = index.get_card(84013237).expect("Utopia exists");
-        let utopia_doc = compile_card(utopia, Some(&index));
+        let utopia_doc = compile_card(utopia, Some(index));
         assert!(matches!(
             utopia_doc.monster_blocks.first(),
             Some(Block::MaterialLine { query: Some(_), .. })
@@ -427,8 +318,8 @@ mod tests {
 
         // 3. Category-scoped MentionsCard query includes category in label and suppresses redundant un-scoped MentionsCard
         let circle = index.get_card(47222536).expect("Dark Magical Circle");
-        let circle_doc = compile_card(circle, Some(&index));
-        let circle_reqs = build_resolved_requirements(circle, &circle_doc, &index);
+        let circle_doc = compile_card(circle, Some(index));
+        let circle_reqs = build_resolved_requirements(circle, &circle_doc, index);
         assert!(circle_reqs
             .iter()
             .any(|r| r.label == "Resolution Filter: Spell/Trap that mentions \"Dark Magician\""));
@@ -457,25 +348,24 @@ mod tests {
         let page_slice = ygo_psct_core::rate_limiter::paginate_items(&dm_req.cards, 0, 500);
         assert!(page_slice.items.len() <= MAX_PAGE_DOWNLOAD_CARDS);
 
-        // 6. Fuzzy name-only search in WasmPsctEngine::search_cards_json
-        let engine = WasmPsctEngine::new();
-        let sp_json = engine.search_cards_json("sp little knight", 5);
-        assert!(sp_json.contains("S:P Little Knight"));
-        let baronne_json = engine.search_cards_json("barone de fluer", 5);
-        assert!(baronne_json.contains("Baronne de Fleur"));
-        let desc_only_json = engine.search_cards_json("excavate", 10);
-        assert!(!desc_only_json.contains("Pot of Prosperity"));
+        // 6. Fuzzy name-only search in CardIndex::search_cards_by_name
+        let (_, sp_hits) = index.search_cards_by_name("sp little knight", None, 5);
+        assert!(sp_hits.iter().any(|c| c.name == "S:P Little Knight"));
+        let (_, baronne_hits) = index.search_cards_by_name("barone de fluer", None, 5);
+        assert!(baronne_hits.iter().any(|c| c.name == "Baronne de Fleur"));
+        let (_, desc_only_hits) = index.search_cards_by_name("excavate", None, 10);
+        assert!(!desc_only_hits.iter().any(|c| c.name == "Pot of Prosperity"));
     }
 
     #[test]
     fn astrograph_sorcerer_and_corpus_selectable_entities_open_related_cards_entries() {
-        let index = CardIndex::builtin_demo_index();
+        let index = CardIndex::cached_corpus_index();
         let astro = index.get_card(76794549).expect("Astrograph Sorcerer");
-        let astro_doc = compile_card(astro, Some(&index));
-        let astro_reqs = build_resolved_requirements(astro, &astro_doc, &index);
+        let astro_doc = compile_card(astro, Some(index));
+        let astro_reqs = build_resolved_requirements(astro, &astro_doc, index);
 
         // 1. Default Related Cards drawer for Astrograph Sorcerer includes all 4 Dragon groups + named cards
-        let default_drawer = expand_requirements_for_drawer(astro.id, &astro_reqs, None, &index);
+        let default_drawer = expand_requirements_for_drawer(astro.id, &astro_reqs, None, index);
         let default_titles: Vec<String> = default_drawer
             .iter()
             .map(|r| format_friendly_group_title(&r.label))
@@ -518,7 +408,7 @@ mod tests {
             let active_req = active_query_for_entity(&ann.entity)
                 .expect("Selectable entity must produce ActiveRequirementQuery");
             let expanded =
-                expand_requirements_for_drawer(astro.id, &astro_reqs, Some(&active_req), &index);
+                expand_requirements_for_drawer(astro.id, &astro_reqs, Some(&active_req), index);
             assert!(
                 !expanded.is_empty(),
                 "Selecting {:?} on Astrograph Sorcerer must produce Related Cards groups",
@@ -534,11 +424,10 @@ mod tests {
     }
 
     fn verify_corpus_selectable_entities_open_related_cards(full_index: &CardIndex) {
-        let index = CardIndex::builtin_demo_index();
         assert!(full_index.cards().len() > 14000);
 
         let mut unresolved_effect_cards = Vec::new();
-        for card in index.cards() {
+        for card in representative_cards(full_index) {
             if card.card_type.contains(CardType::NORMAL) && !card.card_type.is_pendulum() {
                 continue;
             }
@@ -600,15 +489,8 @@ mod tests {
 
     #[test]
     fn dark_magician_girl_and_mentions_cards_related_groups_invariants() {
-        let demo_index = CardIndex::builtin_demo_index();
-        let full_index_opt = CardIndex::try_cached_full_corpus_index();
-        #[cfg(not(target_arch = "wasm32"))]
-        assert!(
-            full_index_opt.is_some(),
-            "Full corpus index (web/public/data/cards-index.bin) must be present on host test runs"
-        );
-
-        for index in std::iter::once(&demo_index).chain(full_index_opt) {
+        let index = CardIndex::cached_corpus_index();
+        {
             // 1. Dark Magician Girl (`38033121`):
             //    Must have ONLY `"Specifically Named Cards"` containing Dark Magician (`46986414`)
             //    and Magician of Black Chaos (`30208479`), and NO `"Cards that mention ..."` groups.
@@ -880,11 +762,12 @@ mod tests {
             }
         };
 
-        for card in demo_index.cards() {
-            check_card_invariants(card, &demo_index);
+        for card in representative_cards(index) {
+            check_card_invariants(card, index);
         }
 
-        if let Some(full_index) = full_index_opt {
+        let full_index = index;
+        {
             // Defect 1: `name becomes "X"` classified as EntitySpan::Card and indexed in mentions_index
             for (card_id, target_id) in [
                 (26439287, 70095154), // Proto-Cyber Dragon -> Cyber Dragon

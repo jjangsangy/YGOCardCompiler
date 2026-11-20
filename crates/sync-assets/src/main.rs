@@ -10,13 +10,51 @@ pub use crate::pack::{
     YgoCardMiscRow, YgoImageEntry, YgoMiscEntry, YgoMiscResponse, MAX_PACK_CHUNK_BYTES,
 };
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
 use ygo_psct_core::compile_card;
 use ygo_psct_core::db::{ArchetypeEntry, CardIndex};
 use ygo_psct_core::types::CardData;
+
+fn load_archetypes_from_sources(
+    strings_conf_path: Option<&Path>,
+    strings_delta_path: Option<&Path>,
+) -> Result<Vec<ArchetypeEntry>, Box<dyn std::error::Error>> {
+    let conf_path = strings_conf_path.ok_or(
+        "Missing strings.conf input: pass --strings-conf <PATH> or place data/strings.conf",
+    )?;
+    let base_raw = fs::read_to_string(conf_path).map_err(|e| {
+        format!(
+            "Failed to read strings.conf at {}: {e}",
+            conf_path.display()
+        )
+    })?;
+    let delta_raw = strings_delta_path.and_then(|p| fs::read_to_string(p).ok());
+    Ok(ygo_psct_core::archetype::parse_strings_conf_layered(
+        &base_raw,
+        delta_raw.as_deref(),
+    ))
+}
+
+fn load_cards_from_sources(
+    cards_cdb_path: Option<&Path>,
+    cards_json_path: Option<&Path>,
+) -> Result<Vec<CardData>, Box<dyn std::error::Error>> {
+    if let Some(cdb_path) = cards_cdb_path {
+        load_cards_from_cdb(cdb_path)
+    } else if let Some(json_path) = cards_json_path {
+        let raw = fs::read_to_string(json_path)
+            .map_err(|e| format!("Failed to read cards JSON at {}: {e}", json_path.display()))?;
+        Ok(serde_json::from_str(&raw)?)
+    } else {
+        Err(
+            "Missing card corpus input: pass --cdb <PATH> or --cards-json <PATH>, or place data/cards.cdb"
+                .into(),
+        )
+    }
+}
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<String> = env::args().collect();
@@ -110,34 +148,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         manifest.version = 7;
     }
 
-    let demo = CardIndex::builtin_demo_index();
-    let archetypes: Vec<ArchetypeEntry> = if let Some(conf_path) = strings_conf_path {
-        let base_raw = fs::read_to_string(conf_path)?;
-        let delta_raw = strings_delta_path
-            .as_ref()
-            .and_then(|p| fs::read_to_string(p).ok());
-        let mut parsed =
-            ygo_psct_core::archetype::parse_strings_conf_layered(&base_raw, delta_raw.as_deref());
-        let existing_names: HashSet<String> =
-            parsed.iter().map(|a| a.name.to_ascii_lowercase()).collect();
-        for d_arch in demo.archetypes() {
-            if !existing_names.contains(&d_arch.name.to_ascii_lowercase()) {
-                parsed.push(d_arch.clone());
-            }
-        }
-        parsed
-    } else {
-        demo.archetypes().to_vec()
-    };
+    let archetypes =
+        load_archetypes_from_sources(strings_conf_path.as_deref(), strings_delta_path.as_deref())?;
 
-    let mut cards: Vec<CardData> = if let Some(ref cdb_path) = cards_cdb_path {
-        load_cards_from_cdb(cdb_path)?
-    } else if let Some(json_path) = cards_json_path {
-        let raw = fs::read_to_string(json_path)?;
-        serde_json::from_str(&raw)?
-    } else {
-        demo.cards().to_vec()
-    };
+    let mut cards = load_cards_from_sources(cards_cdb_path.as_deref(), cards_json_path.as_deref())?;
 
     for card in &mut cards {
         if art_dir.is_none() {
@@ -640,5 +654,17 @@ mod tests {
         let loaded_aliases = load_cdb_aliases(&tmp_db).expect("load_cdb_aliases via rusqlite");
         assert_eq!(loaded_aliases.get(&81439174), Some(&81439173));
         let _ = fs::remove_file(&tmp_db);
+    }
+
+    #[test]
+    fn sync_assets_requires_real_corpus_and_strings_conf_sources() {
+        let missing_arch_err = load_archetypes_from_sources(None, None)
+            .expect_err("missing strings.conf must error without falling back to demo archetypes");
+        assert!(missing_arch_err.to_string().contains("strings.conf"));
+
+        let missing_cards_err = load_cards_from_sources(None, None).expect_err(
+            "missing cards.cdb/cards.json must error without falling back to demo cards",
+        );
+        assert!(missing_cards_err.to_string().contains("cards.cdb"));
     }
 }

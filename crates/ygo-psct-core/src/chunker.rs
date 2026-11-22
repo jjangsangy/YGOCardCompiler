@@ -649,7 +649,9 @@ impl ChunkedSubClause {
                         ) {
                             continue;
                         }
-                        if m.anaphora.is_object_anaphora() {
+                        if m.anaphora.is_object_anaphora()
+                            && !is_comparative_property_modifier(tokens, m)
+                        {
                             is_anaphoric_object = true;
                         }
                         let is_subordinate = is_subordinate_relative_clause_modifier(tokens, m)
@@ -1108,6 +1110,73 @@ pub fn skip_leading_condition_clause<'a>(tokens: &'a [SpannedToken<'a>]) -> &'a 
     tokens
 }
 
+/// Returns `true` when `tokens[idx]` (within `..frame_end`) begins a genuine trailing
+/// subordinate conditional guard (`"... if you control ..."`, `"... while you control ..."`,
+/// `"... even if ..."`), excluding `"as if"`, `"for a while"`, coordinated branches
+/// (`", or if ..."`, `", and if ..."`), and inline conditions followed by a comma-delimited
+/// main action/oblique continuation (`"if ..., negate ..."`, `"if ..., from your Deck"`,
+/// `"or if ..., 1 monster in your GY"`).
+fn is_trailing_condition_guard_at(
+    tokens: &[SpannedToken<'_>],
+    idx: usize,
+    frame_end: usize,
+) -> bool {
+    if idx == 0 || idx >= frame_end {
+        return false;
+    }
+    let t = &tokens[idx];
+    if t.in_paren {
+        return false;
+    }
+    let is_even_if = t.is_word("even")
+        && tokens
+            .get(idx + 1)
+            .is_some_and(|n| !n.in_paren && n.is_word("if"));
+    let is_if_or_while = t.is_any_word(&["if", "while"]);
+    if !is_even_if && !is_if_or_while {
+        return false;
+    }
+    let prev = &tokens[idx - 1];
+    if !prev.in_paren
+        && (prev.is_any_word(&["as", "a", "or", "and"]) || (is_if_or_while && prev.is_word("even")))
+    {
+        return false;
+    }
+    if prev.tok == Token::Comma
+        && idx >= 2
+        && !tokens[idx - 2].in_paren
+        && tokens[idx - 2].is_any_word(&["or", "and"])
+    {
+        return false;
+    }
+    let tail_start = if is_even_if { idx + 2 } else { idx + 1 };
+    let has_closing_comma = tokens[tail_start..frame_end]
+        .iter()
+        .any(|ct| !ct.in_paren && ct.tok == Token::Comma);
+    !has_closing_comma
+}
+
+/// Strips a trailing subordinate conditional guard (`"... if you control ..."`,
+/// `"... while you control ..."`, `"... even if ..."`) from an action-clause token slice,
+/// while preserving coordinated disjunctive branches (`"..., or if ..., negate ..."`) and
+/// inline conditions followed by another main clause (`"..., if ..., from your Deck"`).
+pub fn strip_trailing_condition_clause<'a>(
+    tokens: &'a [SpannedToken<'a>],
+) -> &'a [SpannedToken<'a>] {
+    let len = tokens.len();
+    for i in 1..len {
+        if is_trailing_condition_guard_at(tokens, i, len) {
+            let cut = if tokens[i - 1].tok == Token::Comma {
+                i - 1
+            } else {
+                i
+            };
+            return &tokens[..cut];
+        }
+    }
+    tokens
+}
+
 fn scan_conditional_clause_end(tokens: &[SpannedToken<'_>], mut cur: usize) -> Option<usize> {
     while let Some(rel_comma) = tokens[cur..]
         .iter()
@@ -1121,8 +1190,16 @@ fn scan_conditional_clause_end(tokens: &[SpannedToken<'_>], mut cur: usize) -> O
         if matches!(next_tok.tok, Token::Or | Token::And)
             && tokens.get(after_comma + 1).is_some_and(|t2| {
                 t2.is_any_word(&["if", "when", "while", "whenever", "flipped", "a", "an"])
-                    || t2.tok == Token::Quoted
+                    || matches!(t2.tok, Token::Quoted | Token::Number(_) | Token::UpToKw)
             })
+        {
+            cur = after_comma + 1;
+            continue;
+        }
+        if matches!(next_tok.tok, Token::Except | Token::Including)
+            && tokens[after_comma..]
+                .iter()
+                .any(|ct| !ct.in_paren && ct.tok == Token::Comma)
         {
             cur = after_comma + 1;
             continue;
@@ -1139,9 +1216,10 @@ fn scan_conditional_clause_end(tokens: &[SpannedToken<'_>], mut cur: usize) -> O
             && tokens[after_comma..].iter().enumerate().any(|(r, ct)| {
                 !ct.in_paren
                     && ct.tok == Token::Comma
-                    && tokens
-                        .get(after_comma + r + 1)
-                        .is_some_and(|nt| nt.is_any_word(&["you", "your", "that", "it", "they"]))
+                    && tokens.get(after_comma + r + 1).is_some_and(|nt| {
+                        nt.is_any_word(&["you", "your", "that", "it", "they"])
+                            || matches!(nt.tok, Token::ActionVerb(_))
+                    })
             })
         {
             cur = after_comma + 1;
@@ -2036,6 +2114,12 @@ fn build_nominal_subject_chunk(
     } else {
         modifiers
             .iter()
+            .filter(|m| {
+                !matches!(
+                    m.kind,
+                    ModifierKind::ExclusionExcept | ModifierKind::IncludingClause
+                ) && !is_comparative_property_modifier(tokens, m)
+            })
             .find_map(|m| m.anaphora.is_anaphoric().then_some(m.anaphora))
             .unwrap_or(AnaphoraKind::None)
     };
@@ -4551,6 +4635,39 @@ fn is_subordinate_relative_clause_modifier(tokens: &[SpannedToken<'_>], m: &Modi
             || tokens[s].is_any_word(&["whose", "where", "which", "who"]))
 }
 
+/// Returns `true` when `m` is a comparative property filter (e.g., `"with the same name as that card"`,
+/// `"with that same original name"`, `"with lower ATK than that monster"`, `"whose name is the same as that card's"`)
+/// modifying a head NP rather than making the head NP itself anaphoric.
+fn is_comparative_property_modifier(tokens: &[SpannedToken<'_>], m: &ModifierChunk) -> bool {
+    let s = m.span.start as usize;
+    let e = (m.span.end as usize).min(tokens.len());
+    if s >= e {
+        return false;
+    }
+    let slice = &tokens[s..e];
+    let has_comparative_word = slice.iter().any(|t| {
+        !t.in_paren
+            && t.is_any_word(&[
+                "same",
+                "different",
+                "equal",
+                "equals",
+                "lower",
+                "higher",
+                "less",
+                "greater",
+            ])
+    });
+    if !has_comparative_word {
+        return false;
+    }
+    match m.kind {
+        ModifierKind::Prepositional => slice[0].tok == Token::With || slice[0].is_word("of"),
+        ModifierKind::RelativeClause => is_subordinate_relative_clause_modifier(tokens, m),
+        _ => false,
+    }
+}
+
 fn match_post_nominal_object_modifier_at(
     tokens: &[SpannedToken<'_>],
     idx: usize,
@@ -5179,7 +5296,7 @@ fn build_object_chunk(
             matches!(
                 m.kind,
                 ModifierKind::ExclusionExcept | ModifierKind::IncludingClause
-            )
+            ) || is_comparative_property_modifier(tokens, m)
         })
         .map(|m| m.span)
         .collect();
@@ -5193,7 +5310,7 @@ fn build_object_chunk(
                 !matches!(
                     m.kind,
                     ModifierKind::ExclusionExcept | ModifierKind::IncludingClause
-                )
+                ) && !is_comparative_property_modifier(tokens, m)
             })
             .find_map(|m| m.anaphora.is_anaphoric().then_some(m.anaphora))
             .unwrap_or(AnaphoraKind::None)
@@ -5249,6 +5366,8 @@ fn is_prenominal_demonstrative_modifier(t: &SpannedToken<'_>) -> bool {
         "revealed",
         "excavated",
         "declared",
+        "negated",
+        "activated",
         "other",
     ]) || (matches!(
         t.tok,
@@ -5260,6 +5379,7 @@ fn is_prenominal_demonstrative_modifier(t: &SpannedToken<'_>) -> bool {
                 | ActionVerbToken::Target
                 | ActionVerbToken::Destroy
                 | ActionVerbToken::Banish
+                | ActionVerbToken::Negate
                 | ActionVerbToken::Reveal
                 | ActionVerbToken::Excavate
                 | ActionVerbToken::Declare
@@ -5449,9 +5569,24 @@ fn detect_anaphora_in_range(
                     .get(idx + 2)
                     .is_some_and(|n2| n2.is_any_word(&["them", "those"])))
             || (t.is_word("the")
-                && tokens
-                    .get(idx + 1)
-                    .is_some_and(|n| n.is_any_word(&["rest", "remaining", "other"])))
+                && tokens.get(idx + 1).is_some_and(|n| {
+                    if n.is_word("rest") {
+                        let preceded_by_for = idx > 0 && tokens[idx - 1].is_word("for");
+                        let is_temporal_rest = preceded_by_for
+                            || (tokens.get(idx + 2).is_some_and(|n2| n2.is_word("of"))
+                                && tokens
+                                    .get(idx + 3..(idx + 6).min(tokens.len()))
+                                    .is_some_and(|tail| {
+                                        tail.iter().any(|nt| {
+                                            !nt.in_paren
+                                                && nt.is_any_word(&["turn", "duel", "phase"])
+                                        })
+                                    }));
+                        !is_temporal_rest
+                    } else {
+                        n.is_any_word(&["remaining", "other"])
+                    }
+                }))
         {
             return AnaphoraKind::PronounItThem;
         }
@@ -5655,6 +5790,8 @@ fn scan_phrase_controller_signals(
                 || (tokens.get(idx + 1).is_some_and(|n| n.is_word("currently"))
                     && tokens.get(idx + 2).is_some_and(|n| n.is_word("controls")))))
             || (t.is_word("opponent's") && !is_opponent_non_card_noun(tokens, idx))
+            || (t.is_word("activating")
+                && tokens.get(idx + 1).is_some_and(|n| n.is_word("player's")))
             || (t.is_word("attacking")
                 && tokens
                     .get(idx + 1)
@@ -7008,5 +7145,41 @@ mod tests {
         let steps5 = doc5.all_visual_steps();
         assert_eq!(steps5.len(), 1);
         assert_eq!(steps5[0].from_controller, TargetController::OpponentControl);
+    }
+
+    #[test]
+    fn the_rest_of_zone_and_temporal_anaphora_bounds_safety() {
+        // 1. `"the rest of your Deck"` where head NP ends at `"the rest"` before `"of"` must never panic
+        let text1 = "Send the rest of your Deck to the GY.";
+        let tokens1 = tokenize_psct(text1);
+        let chunk1 = chunk_sub_clause(&tokens1);
+        let obj1 = chunk1.predicates[0].object.as_ref().expect("object chunk");
+        assert_eq!(obj1.anaphora, AnaphoraKind::PronounItThem);
+        let doc1 = crate::compile_card_text(text1, None, None);
+        assert!(!doc1.all_visual_steps().is_empty());
+
+        // 2. Multi-clause `"Target 1 monster; destroy it, then send the rest of your hand to the GY."`
+        let text2 = "Target 1 monster; destroy it, then send the rest of your hand to the GY.";
+        let doc2 = crate::compile_card_text(text2, None, None);
+        let steps2 = doc2.all_visual_steps();
+        assert!(steps2.len() >= 3);
+
+        // 3. Temporal `"for the rest of this turn"` must NOT be classified as card anaphora
+        let text3 = "You cannot Special Summon monsters for the rest of this turn.";
+        let tokens3 = tokenize_psct(text3);
+        let chunk3 = chunk_sub_clause(&tokens3);
+        let obj3 = chunk3.predicates[0].object.as_ref().expect("object chunk");
+        assert_eq!(obj3.anaphora, AnaphoraKind::None);
+        assert_eq!(
+            detect_anaphora_in_range(&tokens3, 0, tokens3.len(), &[]),
+            AnaphoraKind::None
+        );
+
+        let text4 = "Apply this effect for the rest of this Duel.";
+        let tokens4 = tokenize_psct(text4);
+        assert_eq!(
+            detect_anaphora_in_range(&tokens4, 0, tokens4.len(), &[]),
+            AnaphoraKind::None
+        );
     }
 }

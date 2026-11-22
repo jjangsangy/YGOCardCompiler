@@ -166,16 +166,183 @@ pub fn resolve_highlighted_step_range(
     if steps.is_empty() {
         return (0, 0);
     }
-    let valid_start = start_index.min(steps.len() - 1);
+    let mut valid_start = start_index.min(steps.len() - 1);
     let mut valid_count = count.max(1).min(steps.len() - valid_start);
 
-    if valid_count == 1
-        && valid_start + 1 < steps.len()
-        && steps[valid_start].timing == StepTiming::Resolution
-        && is_simultaneous_conjunction(steps[valid_start + 1].conjunction)
-    {
-        valid_count = 2;
+    if valid_count == 1 && steps[valid_start].timing == StepTiming::Resolution {
+        while valid_start > 0
+            && steps[valid_start].timing == StepTiming::Resolution
+            && is_simultaneous_conjunction(steps[valid_start].conjunction)
+            && steps[valid_start - 1].timing == StepTiming::Resolution
+        {
+            valid_start -= 1;
+        }
+        while valid_start + valid_count < steps.len() {
+            let next = &steps[valid_start + valid_count];
+            if next.timing == StepTiming::Resolution
+                && is_simultaneous_conjunction(next.conjunction)
+            {
+                valid_count += 1;
+            } else {
+                break;
+            }
+        }
     }
 
     (valid_start, valid_count)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::resolve_highlighted_step_range;
+    use ygo_psct_core::types::{CardType, ConjunctionKind};
+    use ygo_psct_core::visualizer::{
+        build_conjunction_playback_frames, ActionKind, MoveReason, StepTiming, VisualStep,
+    };
+
+    #[test]
+    fn resolve_highlighted_step_range_groups_all_consecutive_simultaneous_resolution_steps() {
+        // 1. Red-Eyes Dark Dragoon (#37818794) Effect ④:
+        // Cost (Discard) -> Negate -> and if you do, Destroy -> and if you do, Gain 1000 ATK (3 simultaneous steps).
+        let dragoon_text = "\"Dark Magician\" + \"Red-Eyes Black Dragon\" or 1 Dragon Effect Monster\nCannot be destroyed by card effects. Neither player can target this card with card effects. During your Main Phase: You can destroy 1 monster your opponent controls, and if you do, inflict damage to your opponent equal to that monster's original ATK. You can use this effect a number of times per turn up to the number of Normal Monsters used as Fusion Material for this card. Once per turn, when a card or effect is activated (Quick Effect): You can discard 1 card; negate the activation, and if you do, destroy that card, and if you do, this card gains 1000 ATK.";
+        let dragoon_doc = ygo_psct_core::compile_card_text(
+            dragoon_text,
+            Some(CardType::MONSTER | CardType::FUSION | CardType::EFFECT),
+            None,
+        );
+        let dragoon_steps: Vec<VisualStep> = dragoon_doc
+            .all_visual_steps()
+            .into_iter()
+            .cloned()
+            .collect();
+        let discard_idx = dragoon_steps
+            .iter()
+            .position(|s| {
+                s.timing == StepTiming::Cost && s.move_reason == Some(MoveReason::Discard)
+            })
+            .expect("Dragoon Effect 4 Cost: Discard");
+        let negate_idx = discard_idx + 1;
+
+        assert_eq!(
+            resolve_highlighted_step_range(&dragoon_steps, discard_idx, 1),
+            (discard_idx, 1),
+            "Cost step must NOT merge into following Resolution steps"
+        );
+        assert_eq!(
+            resolve_highlighted_step_range(&dragoon_steps, negate_idx, 1),
+            (negate_idx, 3),
+            "Dragoon Effect 4 resolution must group all 3 simultaneous steps (Negate + Destroy + Gain ATK)"
+        );
+
+        // Invariant: for every index inside every playback frame (including non-leading indices
+        // such as `1`, `4`, and `5` hit by `◀ Prev` or clicking a later row in `#visual-steps-list`),
+        // `resolve_highlighted_step_range(_, idx, 1)` snaps to the exact canonical playback frame.
+        let dragoon_frames = build_conjunction_playback_frames(&dragoon_steps);
+        for frame in &dragoon_frames {
+            let start = frame.indices[0];
+            for &idx in &frame.indices {
+                assert_eq!(
+                    resolve_highlighted_step_range(&dragoon_steps, idx, 1),
+                    (start, frame.indices.len()),
+                    "resolve_highlighted_step_range must snap index {idx} to canonical frame ({start}, {})",
+                    frame.indices.len()
+                );
+            }
+        }
+        assert_eq!(resolve_highlighted_step_range(&dragoon_steps, 1, 1), (0, 2));
+        assert_eq!(
+            resolve_highlighted_step_range(&dragoon_steps, negate_idx + 1, 1),
+            (negate_idx, 3)
+        );
+        assert_eq!(
+            resolve_highlighted_step_range(&dragoon_steps, negate_idx + 2, 1),
+            (negate_idx, 3)
+        );
+
+        // Simulate `◀ Prev` stepping backward from `(0, 2)` around the entire Dragoon cycle:
+        // `(0, 2)` -> wrap to last index -> `(3, 3)` -> `(2, 1)` -> `(0, 2)`.
+        let mut cursor = resolve_highlighted_step_range(&dragoon_steps, 0, 1);
+        let mut visited_backward = Vec::new();
+        for _ in 0..dragoon_frames.len() {
+            let prev_idx = if cursor.0 == 0 {
+                dragoon_steps.len() - 1
+            } else {
+                cursor.0 - 1
+            };
+            cursor = resolve_highlighted_step_range(&dragoon_steps, prev_idx, 1);
+            visited_backward.push(cursor);
+        }
+        let expected_backward: Vec<(usize, usize)> = dragoon_frames
+            .iter()
+            .rev()
+            .map(|f| (f.indices[0], f.indices.len()))
+            .collect();
+        assert_eq!(
+            visited_backward, expected_backward,
+            "Stepping backward via Prev must visit canonical simultaneous frames in reverse order"
+        );
+
+        // 2. Crystal Wing Synchro Dragon (#50954680): 3 consecutive simultaneous resolution steps
+        // (Negate -> and if you do, Destroy -> and if you do that, Gain ATK).
+        let crystal_doc = ygo_psct_core::compile_card_text(
+            "1 Tuner + 1+ non-Tuner Synchro Monsters\nOnce per turn, when another monster's effect is activated (Quick Effect): You can negate the activation, and if you do, destroy that monster, and if you do that, this card gains ATK equal to the destroyed monster's original ATK until the end of this turn.",
+            Some(CardType::MONSTER | CardType::SYNCHRO | CardType::EFFECT),
+            None,
+        );
+        let crystal_steps: Vec<VisualStep> = crystal_doc
+            .all_visual_steps()
+            .into_iter()
+            .cloned()
+            .collect();
+        let crystal_neg_idx = crystal_steps
+            .iter()
+            .position(|s| s.action == ActionKind::Negate)
+            .expect("Crystal Wing negate step");
+        for frame in build_conjunction_playback_frames(&crystal_steps) {
+            for &idx in &frame.indices {
+                assert_eq!(
+                    resolve_highlighted_step_range(&crystal_steps, idx, 1),
+                    (frame.indices[0], frame.indices.len()),
+                    "Crystal Wing index {idx} must snap to canonical simultaneous frame"
+                );
+            }
+        }
+        assert_eq!(
+            resolve_highlighted_step_range(&crystal_steps, crystal_neg_idx, 1),
+            (crystal_neg_idx, 3)
+        );
+
+        // 3. Toadally Awesome (#90809975): Negate -> and if you do, Destroy -> then Set.
+        // Simultaneous grouping MUST stop before `, then` (sequential).
+        let toad_doc = ygo_psct_core::compile_card_text(
+            "2 Level 2 Aqua monsters\nOnce per turn, when your opponent activates a Spell/Trap Card, or monster effect (Quick Effect): You can send 1 Aqua monster from your hand or face-up field to the GY; negate the activation, and if you do, destroy that card, then you can Set it to your field.",
+            Some(CardType::MONSTER | CardType::XYZ | CardType::EFFECT),
+            None,
+        );
+        let toad_steps: Vec<VisualStep> =
+            toad_doc.all_visual_steps().into_iter().cloned().collect();
+        let toad_neg_idx = toad_steps
+            .iter()
+            .position(|s| s.action == ActionKind::Negate)
+            .expect("Toadally Awesome negate step");
+        assert_eq!(
+            resolve_highlighted_step_range(&toad_steps, toad_neg_idx, 1),
+            (toad_neg_idx, 2),
+            "Simultaneous grouping must include AndIfYouDo Destroy and stop before sequential Then Set"
+        );
+        assert_eq!(
+            resolve_highlighted_step_range(&toad_steps, toad_neg_idx + 1, 1),
+            (toad_neg_idx, 2),
+            "Selecting the chained Destroy step must snap back to the Negate+Destroy frame"
+        );
+        assert_eq!(
+            resolve_highlighted_step_range(&toad_steps, toad_neg_idx + 2, 1),
+            (toad_neg_idx + 2, 1),
+            "Selecting the sequential Then Set step must NOT merge backward into Negate+Destroy"
+        );
+        assert_eq!(
+            toad_steps[toad_neg_idx + 2].conjunction,
+            Some(ConjunctionKind::Then)
+        );
+    }
 }

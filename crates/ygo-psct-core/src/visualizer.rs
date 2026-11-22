@@ -386,11 +386,19 @@ pub struct VisualStep {
     #[serde(default)]
     pub negates_activation: bool,
     #[serde(default)]
+    pub is_any_zone_activation: bool,
+    #[serde(default)]
+    pub is_any_zone_activation_followup: bool,
+    #[serde(default)]
     pub is_self_summon_drawback: bool,
     #[serde(default)]
     pub is_removal: bool,
     #[serde(default)]
     pub is_disjunctive: bool,
+    #[serde(default)]
+    pub is_subclause_sibling: bool,
+    #[serde(default)]
+    pub is_anaphoric: bool,
     #[serde(default)]
     pub is_plural_anaphora: bool,
     #[serde(default)]
@@ -936,9 +944,13 @@ fn extract_inherent_summon_steps(
             negate_scope: NegateScope::None,
             negates_summon: false,
             negates_activation: false,
+            is_any_zone_activation: false,
+            is_any_zone_activation_followup: false,
             is_self_summon_drawback: false,
             is_removal: false,
             is_disjunctive,
+            is_subclause_sibling: false,
+            is_anaphoric: false,
             is_plural_anaphora: false,
             sub_detail: SubActionDetail::None,
         });
@@ -957,6 +969,646 @@ struct InheritedSentenceContext {
     target_controller: TargetController,
     anaphoric_source_zones: Vec<DuelZone>,
     anaphoric_pool_controller: TargetController,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ActivationConditionScope {
+    NotActivationEvent,
+    Unrestricted,
+    ZoneRestricted,
+}
+
+/// Returns true when `slice` is a self-card activation trigger (e.g., `"when this card is
+/// activated"`, `"if this card is activated"`, `"when you activate this card"`) rather than an
+/// external card/effect activation that mentions `"this card"` inside a relative clause (e.g.,
+/// `"when a Spell/Trap Card that targets this card is activated"`).
+fn is_self_card_activation_clause(slice: &[SpannedToken<'_>]) -> bool {
+    let slice_view = ClauseTokenView::from_tokens(slice);
+    let words = slice_view.words();
+    let subj = match words.first().copied() {
+        Some(w) if w.eq_ignore_ascii_case("when") || w.eq_ignore_ascii_case("if") => &words[1..],
+        _ => words,
+    };
+    let passive_self = subj.len() >= 4
+        && subj[0].eq_ignore_ascii_case("this")
+        && subj[1].eq_ignore_ascii_case("card")
+        && subj[2].eq_ignore_ascii_case("is")
+        && subj[3].eq_ignore_ascii_case("activated");
+    if passive_self {
+        return true;
+    }
+    slice_view.has_any_seq(&[
+        &["activate", "this", "card"],
+        &["activates", "this", "card"],
+    ])
+}
+
+/// Returns true if `slice` explicitly restricts the activation event to a specific zone,
+/// controller-owned field, column, or link-pointer region.
+fn slice_has_activation_zone_restriction(slice: &[SpannedToken<'_>]) -> bool {
+    if slice
+        .iter()
+        .any(|t| !t.in_paren && matches!(t.tok, Token::Zone(_)))
+    {
+        return true;
+    }
+    let event_view = ClauseTokenView::from_tokens(slice);
+    event_view.has_any_seq(&[
+        &["on", "the", "field"],
+        &["on", "either", "field"],
+        &["on", "your", "field"],
+        &["on", "their", "field"],
+        &["on", "your", "opponent's", "field"],
+        &["from", "the", "field"],
+        &["from", "either", "field"],
+        &["you", "control"],
+        &["opponent", "controls"],
+        &["they", "control"],
+        &["either", "player", "controls"],
+        &["player", "controls"],
+        &["points", "to"],
+        &["pointed", "to"],
+        &["co-linked"],
+        &["this", "card's", "column"],
+        &["same", "column"],
+        &["this", "column"],
+        &["a", "column"],
+    ])
+}
+
+/// Classifies an activation condition (`ConditionClause`) by inspecting its activation-response
+/// event segment(s):
+/// - `NotActivationEvent`: no external card/effect activation trigger (or only self card activation
+///   like `"When this card is activated:"`).
+/// - `ZoneRestricted`: the activation event explicitly restricts where the activated card/effect is
+///   located (e.g., `"on the field"`, `"in the GY"`, `"in the hand"`, `"banished"`,
+///   `"your opponent controls"`).
+/// - `Unrestricted`: responds to an activated card or effect without restricting its source zone
+///   (Field, Hand, GY, or Banished).
+///
+/// Comma-separated preconditions/self-location clauses (e.g., `"Once while face-up on the field,
+/// when a card or effect is activated"`), trailing board-state guards (`"while you control no
+/// monsters"`), comparative property modifiers (`"with the same name as one in your Graveyard"`),
+/// and relative effect-payload clauses (`"that targets 1 monster on the field is activated"`,
+/// `"that would destroy a card(s) on the field"`) are excluded so unrestricted activation
+/// omni-negates are never falsely treated as zone-restricted.
+fn classify_activation_condition(
+    cond: &crate::types::ConditionClause,
+    cond_tokens: &[SpannedToken<'_>],
+) -> ActivationConditionScope {
+    if cond.is_card_activation_window {
+        return ActivationConditionScope::NotActivationEvent;
+    }
+
+    let mut seg_start = 0usize;
+    let len = cond_tokens.len();
+    let mut saw_activation_segment = false;
+
+    while seg_start < len {
+        let mut seg_end = seg_start;
+        while seg_end < len
+            && !(!cond_tokens[seg_end].in_paren && cond_tokens[seg_end].tok == Token::Comma)
+        {
+            seg_end += 1;
+        }
+        let seg = &cond_tokens[seg_start..seg_end];
+        seg_start = seg_end + 1;
+
+        let act_pos = seg
+            .iter()
+            .position(|t| !t.in_paren && t.is_any_word(&["activated", "activates", "activate"]));
+
+        let (pre_slice, post_slice) = if let Some(act_idx) = act_pos {
+            let clause_start = seg[..act_idx]
+                .iter()
+                .rposition(|t| !t.in_paren && t.is_any_word(&["when", "if"]))
+                .unwrap_or(0);
+
+            // Exclude pre-verb relative effect-payload / property modifiers (`that ...`,
+            // `which ...`) and comparative `with` modifiers (`with the same ...`,
+            // `with ... as/than ...`) between `clause_start` and `act_idx` (e.g., passive-voice
+            // `"When a Spell Card that targets 1 monster on the field is activated"`), while
+            // preserving any genuine source-zone tokens before the modifier and preserving
+            // demonstrative `"when that ..."` or controller/location relatives (`"that you control"`,
+            // `"that is on the field"`).
+            let mut pre_end = act_idx;
+            for (rel_idx, tok) in seg[clause_start..act_idx].iter().enumerate() {
+                if tok.in_paren {
+                    continue;
+                }
+                let abs_idx = clause_start + rel_idx;
+                let is_with_comparison = tok.is_word("with")
+                    && (seg
+                        .get(abs_idx + 1..abs_idx + 3)
+                        .is_some_and(|w| w[0].is_word("the") && w[1].is_word("same"))
+                        || seg[abs_idx + 1..act_idx]
+                            .iter()
+                            .any(|t| !t.in_paren && t.is_any_word(&["as", "than"])));
+                let is_relative_modifier = if tok.is_any_word(&["that", "which"]) {
+                    let is_demonstrative = tok.is_word("that")
+                        && abs_idx == clause_start + 1
+                        && seg[clause_start].is_any_word(&["when", "if"]);
+                    let mut after_rel = seg[abs_idx + 1..act_idx].iter().filter(|t| !t.in_paren);
+                    let next1 = after_rel.next();
+                    let next2 = after_rel.next();
+                    let is_controller_or_location_rel = next1.is_some_and(|t| {
+                        t.is_any_word(&["you", "your", "they", "either", "neither"])
+                            || (t.is_any_word(&["is", "are"])
+                                && next2.is_some_and(|t2| {
+                                    t2.is_any_word(&["on", "in", "from", "banished"])
+                                        || matches!(t2.tok, Token::Zone(_))
+                                }))
+                    });
+                    !is_demonstrative && !is_controller_or_location_rel
+                } else {
+                    false
+                };
+                if is_relative_modifier || is_with_comparison {
+                    pre_end = abs_idx;
+                    break;
+                }
+            }
+
+            let mut clause_end = seg.len();
+            for (rel_idx, tok) in seg[act_idx + 1..].iter().enumerate() {
+                if tok.in_paren {
+                    continue;
+                }
+                let abs_idx = act_idx + 1 + rel_idx;
+                let is_with_comparison = tok.is_word("with")
+                    && (seg
+                        .get(abs_idx + 1..abs_idx + 3)
+                        .is_some_and(|w| w[0].is_word("the") && w[1].is_word("same"))
+                        || seg[abs_idx + 1..]
+                            .iter()
+                            .any(|t| !t.in_paren && t.is_any_word(&["as", "than"])));
+                if tok.is_any_word(&["while", "except", "if", "that", "which", "and"])
+                    || is_with_comparison
+                {
+                    clause_end = abs_idx;
+                    break;
+                }
+            }
+            let full_slice = &seg[clause_start..clause_end];
+            // Ignore self-card activation clauses (`"when this card is activated"`).
+            if is_self_card_activation_clause(full_slice) {
+                continue;
+            }
+            saw_activation_segment = true;
+            (&seg[clause_start..pre_end], &seg[act_idx..clause_end])
+        } else if saw_activation_segment
+            && seg
+                .iter()
+                .find(|t| !t.in_paren)
+                .is_some_and(|t| t.is_any_word(&["on", "in", "from"]))
+        {
+            // Trailing prepositional location modifier after a parenthetical comma, e.g.
+            // `"when a Spell/Trap Card, or monster effect, on the field"`.
+            (seg, &[][..])
+        } else {
+            continue;
+        };
+
+        if slice_has_activation_zone_restriction(pre_slice)
+            || slice_has_activation_zone_restriction(post_slice)
+        {
+            return ActivationConditionScope::ZoneRestricted;
+        }
+    }
+
+    if saw_activation_segment {
+        ActivationConditionScope::Unrestricted
+    } else {
+        ActivationConditionScope::NotActivationEvent
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum NegateActivationObjectKind {
+    /// Not a singular activation-response negate object (e.g. plural `"its effects"`,
+    /// `"the activated effects of monsters with..."`, `"their effects"`, `"this effect"`,
+    /// `"the effect of 1 monster"`, `"its attack"`).
+    None,
+    /// Singular activation-response negate object referring to the triggering card/effect
+    /// (e.g. `"that effect"`, `"the effect"`, `"its effect"`, `"that monster's effect"`,
+    /// `"that card's effect"`, `"that opponent's effect"`, `"that Spell/Trap's effect"`,
+    /// `"the first effect"`, `"the second effect"`).
+    SingularEffect,
+    /// Explicit activation or activated-effect phrasing that unambiguously targets the
+    /// triggering Chain Link even when the sentence targets an unrelated card as cost
+    /// (e.g. `"the activation"`, `"that activation"`, `"that activated effect"`,
+    /// `"that opponent's activated effect"`, `"the activated effect"`).
+    ExplicitActivationOrActivatedEffect,
+}
+
+#[inline]
+fn is_singular_possessive_owner_seq(tokens: &[&SpannedToken<'_>]) -> bool {
+    if tokens.is_empty() {
+        return false;
+    }
+    let Some(last) = tokens.last() else {
+        return false;
+    };
+    let last_is_possessive = last.is_any_word(&[
+        "opponent's",
+        "monster's",
+        "card's",
+        "spell's",
+        "trap's",
+        "spell/trap's",
+    ]);
+    if !last_is_possessive {
+        return false;
+    }
+    tokens[..tokens.len() - 1].iter().all(|t| {
+        t.tok == Token::Slash || t.is_any_word(&["spell", "trap", "card", "opponent", "monster"])
+    })
+}
+
+/// Classifies a head noun (`"activation"` or singular `"effect"`) and its preceding
+/// determiner/owner tokens for both active (`"negate <NP>"`) and passive (`"<NP> is negated"`)
+/// activation-negate clauses.
+fn classify_negate_np(
+    head: &SpannedToken<'_>,
+    pre: &[&SpannedToken<'_>],
+) -> NegateActivationObjectKind {
+    if pre.is_empty() || head.is_plural_head() {
+        return NegateActivationObjectKind::None;
+    }
+    let has_forbidden_ref = pre
+        .iter()
+        .any(|t| t.is_any_word(&["this", "target", "target's", "targeted"]));
+    if has_forbidden_ref {
+        return NegateActivationObjectKind::None;
+    }
+
+    if head.is_word("activation") {
+        if pre[0].is_any_word(&["the", "that", "its", "their"]) {
+            return NegateActivationObjectKind::ExplicitActivationOrActivatedEffect;
+        }
+        return NegateActivationObjectKind::None;
+    }
+
+    if pre.last().is_some_and(|t| t.is_word("activated")) {
+        let before_act = &pre[..pre.len() - 1];
+        let valid_before_act = (before_act.len() == 1
+            && before_act[0].is_any_word(&["that", "the", "its"]))
+            || (before_act.len() >= 2
+                && before_act[0].is_any_word(&["that", "the"])
+                && is_singular_possessive_owner_seq(&before_act[1..]));
+        if valid_before_act {
+            return NegateActivationObjectKind::ExplicitActivationOrActivatedEffect;
+        }
+        return NegateActivationObjectKind::None;
+    }
+
+    let is_singular_activation_effect = (pre.len() == 1
+        && pre[0].is_any_word(&["that", "the", "its"]))
+        || (pre.len() == 2 && pre[0].is_word("the") && pre[1].is_any_word(&["first", "second"]))
+        || (pre.len() >= 2
+            && pre[0].is_any_word(&["that", "the"])
+            && is_singular_possessive_owner_seq(&pre[1..]));
+    if is_singular_activation_effect {
+        NegateActivationObjectKind::SingularEffect
+    } else {
+        NegateActivationObjectKind::None
+    }
+}
+
+/// Structurally classifies the direct-object noun phrase immediately following an active
+/// `ActionVerbToken::Negate` verb (`"negate <NP>"`) or the subject noun phrase immediately
+/// preceding passive `"is negated"` (`"<NP> is negated"`), distinguishing explicit activation /
+/// `"activated effect"` negates and singular activation-response `"effect"` negates from
+/// plural/field/lingering negates (`"its effects"`, `"their effects are negated"`,
+/// `"the activated effects of ..."`, `"this card's effect"`, `"the effect of 1 ..."`).
+fn classify_negate_activation_object(tokens: &[SpannedToken<'_>]) -> NegateActivationObjectKind {
+    let mut best = NegateActivationObjectKind::None;
+    let len = tokens.len();
+
+    for (idx, tok) in tokens.iter().enumerate() {
+        if tok.in_paren {
+            continue;
+        }
+
+        // Passive voice: `"<NP> is negated"` (singular `"is"`, rejecting plural `"are negated"`).
+        if tok.is_word("negated") {
+            let Some(is_idx) = (0..idx).rev().find(|&j| !tokens[j].in_paren) else {
+                continue;
+            };
+            if !tokens[is_idx].is_word("is") {
+                continue;
+            }
+            let Some(h_idx) = (0..is_idx).rev().find(|&j| !tokens[j].in_paren) else {
+                continue;
+            };
+            let head = &tokens[h_idx];
+            if !head.is_any_word(&["activation", "effect"]) || head.is_plural_head() {
+                continue;
+            }
+
+            let mut pre: Vec<&SpannedToken<'_>> = Vec::new();
+            let mut cur = h_idx;
+            let mut boundary_tok: Option<&SpannedToken<'_>> = None;
+            while cur > 0 && pre.len() <= 8 {
+                cur -= 1;
+                let t = &tokens[cur];
+                if t.in_paren {
+                    continue;
+                }
+                if matches!(
+                    t.tok,
+                    Token::Comma
+                        | Token::Period
+                        | Token::Semicolon
+                        | Token::Colon
+                        | Token::Conjunction(_)
+                        | Token::Or
+                        | Token::And
+                        | Token::AndOr
+                ) || t.is_any_word(&[
+                    "effects",
+                    "attack",
+                    "attacks",
+                    "until",
+                    "during",
+                    "for",
+                    "of",
+                    "with",
+                    "on",
+                    "in",
+                    "from",
+                    "to",
+                    "by",
+                    "as",
+                    "than",
+                    "if",
+                    "while",
+                    "unless",
+                    "but",
+                    "then",
+                    "also",
+                    "otherwise",
+                    "or",
+                    "and",
+                ]) {
+                    boundary_tok = Some(t);
+                    break;
+                }
+                pre.push(t);
+            }
+            // Reject subject NPs nested inside a genitive/prepositional phrase (`"... of that effect is negated"`).
+            if boundary_tok.is_some_and(|bt| {
+                bt.is_any_word(&[
+                    "of", "for", "with", "on", "in", "from", "to", "by", "as", "than",
+                ])
+            }) {
+                continue;
+            }
+            pre.reverse();
+            match classify_negate_np(head, &pre) {
+                NegateActivationObjectKind::ExplicitActivationOrActivatedEffect => {
+                    return NegateActivationObjectKind::ExplicitActivationOrActivatedEffect;
+                }
+                NegateActivationObjectKind::SingularEffect => {
+                    best = NegateActivationObjectKind::SingularEffect;
+                }
+                NegateActivationObjectKind::None => {}
+            }
+            continue;
+        }
+
+        let is_negate_verb = tok.tok == Token::ActionVerb(ActionVerbToken::Negate)
+            || tok.is_any_word(&["negate", "negates"]);
+        if !is_negate_verb {
+            continue;
+        }
+
+        let mut pre: Vec<&SpannedToken<'_>> = Vec::new();
+        let mut head_idx: Option<usize> = None;
+        let mut cur = idx + 1;
+        while cur < len && pre.len() <= 8 {
+            let t = &tokens[cur];
+            if t.in_paren {
+                cur += 1;
+                continue;
+            }
+            if t.is_any_word(&["activation", "effect"]) {
+                head_idx = Some(cur);
+                break;
+            }
+            if matches!(
+                t.tok,
+                Token::Comma
+                    | Token::Period
+                    | Token::Semicolon
+                    | Token::Colon
+                    | Token::Conjunction(_)
+            ) || t.is_any_word(&[
+                "effects", "attack", "attacks", "until", "during", "for", "of", "with", "on", "in",
+                "from", "to", "if", "while", "unless", "but", "then",
+            ]) {
+                break;
+            }
+            pre.push(t);
+            cur += 1;
+        }
+
+        let Some(h_idx) = head_idx else {
+            continue;
+        };
+        let head = &tokens[h_idx];
+        // Singular `"effect"`: exclude genitive constructions like `"the effect of 1 monster"`.
+        if !head.is_word("activation") {
+            let next_non_paren = tokens[h_idx + 1..].iter().find(|t| !t.in_paren);
+            if next_non_paren.is_some_and(|nt| nt.is_word("of")) {
+                continue;
+            }
+        }
+
+        match classify_negate_np(head, &pre) {
+            NegateActivationObjectKind::ExplicitActivationOrActivatedEffect => {
+                return NegateActivationObjectKind::ExplicitActivationOrActivatedEffect;
+            }
+            NegateActivationObjectKind::SingularEffect => {
+                best = NegateActivationObjectKind::SingularEffect;
+            }
+            NegateActivationObjectKind::None => {}
+        }
+    }
+
+    best
+}
+
+/// Returns true when `tokens` contains a card-referring possessive pronoun (`"its"`, or `"their"`
+/// modifying a card/effect property rather than a player's zone or player-owned card noun).
+fn has_card_possessive_anaphora(tokens: &[SpannedToken<'_>]) -> bool {
+    tokens.windows(2).any(|w| {
+        !w[0].in_paren
+            && (w[0].is_word("its")
+                || (w[0].is_word("their")
+                    && !matches!(w[1].tok, Token::Zone(_))
+                    && !w[1].is_any_word(&[
+                        "field",
+                        "hand",
+                        "gy",
+                        "graveyard",
+                        "deck",
+                        "extra",
+                        "banished",
+                        "banishment",
+                        "pendulum",
+                        "control",
+                        "lp",
+                        "side",
+                        "own",
+                        "turn",
+                        "standby",
+                        "end",
+                        "main",
+                        "draw",
+                        "phase",
+                        "monster",
+                        "monsters",
+                        "spell",
+                        "spells",
+                        "trap",
+                        "traps",
+                        "card",
+                        "cards",
+                    ])))
+    }) || tokens
+        .last()
+        .is_some_and(|t| !t.in_paren && t.is_word("its"))
+}
+
+/// Returns `true` when the demonstrative phrase beginning at `idx` sits inside a comparative
+/// property filter (e.g., `"with the same name as that card"`, `"lower ATK than that monster"`,
+/// `"equal to that monster"`) rather than denoting the clause's own anaphoric object.
+fn is_in_comparative_benchmark(tokens: &[SpannedToken<'_>], idx: usize) -> bool {
+    let mut prev_idx = idx;
+    while prev_idx > 0 {
+        prev_idx -= 1;
+        if !tokens[prev_idx].in_paren {
+            let prev = &tokens[prev_idx];
+            if prev.is_any_word(&["as", "than"]) {
+                return true;
+            }
+            if prev.is_word("to") {
+                let mut eq_scan = prev_idx;
+                let mut steps = 0usize;
+                while eq_scan > 0 && steps < 3 {
+                    eq_scan -= 1;
+                    let et = &tokens[eq_scan];
+                    if et.in_paren {
+                        continue;
+                    }
+                    steps += 1;
+                    if et.is_any_word(&["equal", "equals"]) {
+                        return true;
+                    }
+                    if matches!(
+                        et.tok,
+                        Token::Comma | Token::Semicolon | Token::Colon | Token::ActionVerb(_)
+                    ) {
+                        break;
+                    }
+                }
+            }
+            break;
+        }
+    }
+    let mut back = idx;
+    let mut seen = 0usize;
+    while back > 0 && seen < 6 {
+        back -= 1;
+        let bt = &tokens[back];
+        if bt.in_paren {
+            continue;
+        }
+        if matches!(
+            bt.tok,
+            Token::Comma | Token::Semicolon | Token::Colon | Token::Period | Token::ActionVerb(_)
+        ) {
+            break;
+        }
+        seen += 1;
+        if bt.is_word("same") {
+            return true;
+        }
+    }
+    false
+}
+
+/// Returns `true` when `tokens` contains a demonstrative card-anaphoric phrase (`"that card"`,
+/// `"that negated card"`, `"those monsters"`, etc.) outside of comparative property filters.
+fn has_non_comparative_demonstrative_anaphora(tokens: &[SpannedToken<'_>]) -> bool {
+    const DEM_SEQS: &[&[&str]] = &[
+        &["that", "target"],
+        &["that", "targeted"],
+        &["that", "monster"],
+        &["that", "card"],
+        &["that", "negated", "card"],
+        &["that", "negated", "monster"],
+        &["that", "activated", "card"],
+        &["those", "targets"],
+        &["those", "targeted"],
+        &["those", "monsters"],
+        &["those", "cards"],
+        &["that", "chosen"],
+        &["the", "destroyed", "monster"],
+        &["that", "destroyed", "monster"],
+    ];
+
+    for idx in 0..tokens.len() {
+        if tokens[idx].in_paren {
+            continue;
+        }
+        let matches_any = DEM_SEQS.iter().any(|seq| {
+            let mut cur = idx;
+            for &word in *seq {
+                while cur < tokens.len() && tokens[cur].in_paren {
+                    cur += 1;
+                }
+                if cur >= tokens.len() || !tokens[cur].is_word(word) {
+                    return false;
+                }
+                cur += 1;
+            }
+            true
+        });
+        if matches_any && !is_in_comparative_benchmark(tokens, idx) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Returns `true` when `tokens` contains card-anaphoric `"the rest"` (e.g., `"send the rest to the GY"`),
+/// excluding temporal duration phrases like `"for the rest of this turn"` / `"for the rest of this Duel"`.
+fn has_card_anaphoric_the_rest(tokens: &[SpannedToken<'_>]) -> bool {
+    for idx in 0..tokens.len() {
+        if tokens[idx].in_paren || !tokens[idx].is_word("the") {
+            continue;
+        }
+        if !tokens
+            .get(idx + 1)
+            .is_some_and(|n| !n.in_paren && n.is_word("rest"))
+        {
+            continue;
+        }
+        let preceded_by_for = idx > 0 && tokens[idx - 1].is_word("for");
+        let is_temporal_rest = preceded_by_for
+            || (tokens
+                .get(idx + 2)
+                .is_some_and(|n2| !n2.in_paren && n2.is_word("of"))
+                && tokens[idx + 3..(idx + 6).min(tokens.len())]
+                    .iter()
+                    .any(|nt| !nt.in_paren && nt.is_any_word(&["turn", "duel", "phase"])));
+        if !is_temporal_rest {
+            return true;
+        }
+    }
+    false
 }
 
 fn enrich_sentence_steps_with_context(
@@ -1163,12 +1815,24 @@ fn enrich_sentence_steps_with_context(
         })
         .unwrap_or((sent_negates, false));
     let mut sentence_opp_context = cond_is_opp_context || inherited.opp_context;
+    let mut saw_any_zone_activation_negate = false;
 
     for sub in &mut sent.resolution.sub_clauses {
         let sub_tokens = slice_tokens_in_span(all_tokens, sub.body_span());
         let sub_view = ClauseTokenView::from_tokens(sub_tokens);
-        let action_tokens = skip_leading_condition_clause(sub_tokens);
+        let lead_stripped_tokens = skip_leading_condition_clause(sub_tokens);
+        let action_tokens = crate::chunker::strip_trailing_condition_clause(lead_stripped_tokens);
+        let stripped_trailing_cond = action_tokens.len() < lead_stripped_tokens.len();
         let action_view = ClauseTokenView::from_tokens(action_tokens);
+        let sub_refers_to_target = action_view.has_any_seq(&[
+            &["that", "target"],
+            &["that", "target's"],
+            &["those", "targets"],
+            &["those", "targets'"],
+            &["the", "target"],
+            &["the", "target's"],
+            &["the", "targeted"],
+        ]) || action_view.has_word("targeted");
 
         let targets_opponent = sent
             .cost_or_target
@@ -1425,33 +2089,24 @@ fn enrich_sentence_steps_with_context(
                 &["and", "any"],
             ]);
 
-        let is_anaphoric = (sub.location_semantics.is_anaphoric_object && !sub_view.has_self_ref())
+        let is_card_anaphoric = (sub.location_semantics.is_anaphoric_object
+            && !sub_view.has_self_ref())
             || sub_view.has_any_word(&["it", "them", "both", "revealed", "excavated"])
             || sub_tokens.windows(2).any(|w| {
                 !w[0].in_paren && w[0].tok == Token::AllKw && matches!(w[1].tok, Token::Number(_))
             })
             || (sent_targets && sub_view.has_seq(&["your", "monster"]))
             || (!sub_view.has_self_ref() && sub_view.has_seq(&["by", "this", "effect"]))
+            || has_non_comparative_demonstrative_anaphora(sub_tokens)
+            || has_card_anaphoric_the_rest(sub_tokens)
             || sub_view.has_any_seq(&[
-                &["that", "target"],
-                &["that", "targeted"],
-                &["that", "monster"],
-                &["that", "card"],
-                &["those", "targets"],
-                &["those", "targeted"],
-                &["those", "monsters"],
-                &["those", "cards"],
                 &["the", "targeted"],
                 &["the", "chosen"],
-                &["that", "chosen"],
-                &["the", "destroyed", "monster"],
-                &["that", "destroyed", "monster"],
                 &["all", "3"],
                 &["all", "of", "them"],
                 &["1", "of", "them"],
                 &["1", "of", "those"],
                 &["any", "number", "of", "them"],
-                &["the", "rest"],
                 &["the", "remaining"],
                 &["the", "other"],
                 &["card", "you", "drew"],
@@ -1462,6 +2117,7 @@ fn enrich_sentence_steps_with_context(
                 &["revealed", "card"],
                 &["revealed", "cards"],
             ]);
+        let is_anaphoric = is_card_anaphoric || sub_view.has_seq(&["the", "rest"]);
         let is_plural_anaphoric = sub_view.has_any_word(&["them", "both"])
             || (sub.location_semantics.is_anaphoric_object && sub_view.has_word("those"))
             || sub_view.has_any_seq(&[
@@ -1556,18 +2212,41 @@ fn enrich_sentence_steps_with_context(
                 ]));
 
         let only_own_cards = sub_only_own_cards || cost_only_own_cards;
+        let explicit_sub_sources = if stripped_trailing_cond {
+            infer_source_zones(action_tokens, &[])
+        } else {
+            infer_source_zones(sub_tokens, &[])
+        };
+        if stripped_trailing_cond {
+            let action_chunk = crate::chunker::chunk_sub_clause(action_tokens);
+            let action_sem =
+                action_chunk.resolve_location_semantics(action_tokens, action_tokens, false);
+            sub.location_semantics.explicit_from_controller = action_sem.explicit_from_controller;
+        }
+        let sub_has_negated_card_anaphoric_object = !sub_refers_to_target
+            && !explicit_own_anaphoric_target
+            && !explicit_own_hand_or_deck
+            && explicit_sub_sources.is_empty()
+            && !is_self_summon_cleanup
+            && !is_pure_self_disposition
+            && sub.location_semantics.explicit_from_controller != TargetController::SelfCard
+            && (is_card_anaphoric || sub.location_semantics.is_anaphoric_object);
+        let sub_is_any_zone_negate_followup =
+            saw_any_zone_activation_negate && sub_has_negated_card_anaphoric_object;
 
         if (is_anaphoric
             || sub.location_semantics.is_anaphoric_object
             || sub_view.has_any_word(&["its", "their"]))
             && !is_self_summon_cleanup
-            && !sub_only_own_cards
+            && (!sub_only_own_cards || sub_is_any_zone_negate_followup)
             && !sub
                 .location_semantics
                 .explicit_from_controller
                 .is_specified()
         {
-            if cost_target_controller.is_specified() {
+            if sub_is_any_zone_negate_followup {
+                sub.location_semantics.explicit_from_controller = TargetController::OpponentControl;
+            } else if cost_target_controller.is_specified() {
                 sub.location_semantics.explicit_from_controller = cost_target_controller;
             } else if anaphoric_pool_controller.is_specified() {
                 sub.location_semantics.explicit_from_controller = anaphoric_pool_controller;
@@ -1590,7 +2269,6 @@ fn enrich_sentence_steps_with_context(
             sub.is_deck_search = false;
             sub.is_grave_banish_recovery = false;
         }
-        let explicit_sub_sources = infer_source_zones(sub_tokens, &[]);
         for (step_idx, step) in sub.visual_steps.iter_mut().enumerate() {
             if step.timing != StepTiming::Resolution {
                 continue;
@@ -1626,7 +2304,7 @@ fn enrich_sentence_steps_with_context(
                 let cond_slice = effective_cond
                     .map(|c| slice_tokens_in_span(all_tokens, c.span))
                     .unwrap_or(&[]);
-                let lead_cond_len = sub_tokens.len().saturating_sub(action_tokens.len());
+                let lead_cond_len = sub_tokens.len().saturating_sub(lead_stripped_tokens.len());
                 let lead_cond_slice = &sub_tokens[..lead_cond_len];
                 let has_cond_zone = |z: DuelZone| -> bool {
                     cond_slice
@@ -1821,6 +2499,44 @@ fn enrich_sentence_steps_with_context(
                     {
                         step.from_controller = TargetController::OpponentControl;
                     }
+
+                    let act_cond_scope = effective_cond
+                        .map(|cond| {
+                            let c_toks = slice_tokens_in_span(all_tokens, cond.span);
+                            classify_activation_condition(cond, c_toks)
+                        })
+                        .unwrap_or(ActivationConditionScope::NotActivationEvent);
+                    let neg_obj_kind = classify_negate_activation_object(action_tokens);
+                    let is_explicit_activation_negate = step.negates_activation
+                        || neg_obj_kind
+                            == NegateActivationObjectKind::ExplicitActivationOrActivatedEffect;
+                    let is_activation_negate_clause = is_explicit_activation_negate
+                        || neg_obj_kind == NegateActivationObjectKind::SingularEffect;
+                    let sub_has_zone_restriction = !explicit_sub_sources.is_empty()
+                        || action_view.has_any_seq(&[
+                            &["on", "the", "field"],
+                            &["on", "either", "field"],
+                            &["you", "control"],
+                            &["opponent", "controls"],
+                            &["they", "control"],
+                            &["face-up", "monster"],
+                            &["face-up", "monsters"],
+                            &["face-up", "card"],
+                            &["face-up", "cards"],
+                        ]);
+                    if !is_inner_quote_step
+                        && !step.is_self_summon_drawback
+                        && !step.targets_self
+                        && step.negate_scope != NegateScope::Attack
+                        && (!sent_targets || is_explicit_activation_negate)
+                        && !sub_refers_to_target
+                        && act_cond_scope == ActivationConditionScope::Unrestricted
+                        && is_activation_negate_clause
+                        && !sub_has_zone_restriction
+                    {
+                        step.is_any_zone_activation = true;
+                        saw_any_zone_activation_negate = true;
+                    }
                 }
                 ActionKind::Move => {
                     let Some(reason) = step.move_reason else {
@@ -1884,7 +2600,13 @@ fn enrich_sentence_steps_with_context(
                                 )
                             }));
 
-                    if sub_only_own_cards {
+                    if sub_only_own_cards
+                        && !(saw_any_zone_activation_negate
+                            && !is_inner_quote_step
+                            && !step.targets_self
+                            && !step.is_self_summon_drawback
+                            && sub_has_negated_card_anaphoric_object)
+                    {
                         step.affected_controller = TargetController::SelfControl;
                     }
 
@@ -1949,7 +2671,7 @@ fn enrich_sentence_steps_with_context(
                                 }
                                 if step.from_zones.is_empty() {
                                     let lead_cond_len =
-                                        sub_tokens.len().saturating_sub(action_tokens.len());
+                                        sub_tokens.len().saturating_sub(lead_stripped_tokens.len());
                                     let lead_cond_view =
                                         ClauseTokenView::from_tokens(&sub_tokens[..lead_cond_len]);
                                     let eff_cond_view = effective_cond.map(|c| {
@@ -2316,13 +3038,41 @@ fn enrich_sentence_steps_with_context(
             let step_is_anaphoric = is_anaphoric
                 || sub_sem.is_anaphoric_object
                 || sub_view.has_any_word(&["its", "their"]);
+            let is_self_subject_or_target =
+                step.targets_self || sub_sem.explicit_from_controller == TargetController::SelfCard;
+            if !is_inner_quote_step
+                && step.action == ActionKind::ChangeStat
+                && sub_sem.explicit_from_controller == TargetController::SelfCard
+            {
+                step.targets_self = true;
+            }
+            let has_non_player_anaphora = (sub_sem.is_anaphoric_object && !sub_view.has_self_ref())
+                || has_card_possessive_anaphora(sub_tokens)
+                || (is_card_anaphoric
+                    && (!sub_view.has_word("both")
+                        || (!sub_view.has_any_seq(&[
+                            &["both", "players"],
+                            &["both", "players'"],
+                            &["both", "this"],
+                        ]))));
+            if !is_inner_quote_step && !is_self_subject_or_target && has_non_player_anaphora {
+                step.is_anaphoric = true;
+            }
+            let step_is_any_zone_negate_followup = saw_any_zone_activation_negate
+                && !is_inner_quote_step
+                && !step.is_any_zone_activation
+                && step.action != ActionKind::Negate
+                && !step.targets_self
+                && !step.is_self_summon_drawback
+                && sub_has_negated_card_anaphoric_object;
             if !is_inner_quote_step
                 && step_is_anaphoric
                 && !step.targets_self
                 && !step.is_self_summon_drawback
                 && !is_self_summon_cleanup
-                && !sub_only_own_cards
+                && (!sub_only_own_cards || step_is_any_zone_negate_followup)
                 && (!step.from_controller.is_specified()
+                    || step_is_any_zone_negate_followup
                     || (step.from_controller == TargetController::AllOnField
                         && !has_generic_on_the_field
                         && (matches!(
@@ -2340,7 +3090,21 @@ fn enrich_sentence_steps_with_context(
                             &["from", "it"],
                             &["from", "them"],
                         ]));
-                if prefers_pool {
+                if step_is_any_zone_negate_followup {
+                    step.from_controller = TargetController::OpponentControl;
+                    if step.action != ActionKind::ChangeControl {
+                        step.is_any_zone_activation_followup = true;
+                    }
+                    if step_idx > 0 && step.conjunction.is_none() {
+                        step.conjunction = Some(ConjunctionKind::And);
+                    }
+                    if step.move_reason == Some(MoveReason::Set)
+                        && !step.to_controller.is_specified()
+                        && !sub_sem.explicit_to_controller.is_specified()
+                    {
+                        step.to_controller = TargetController::OpponentControl;
+                    }
+                } else if prefers_pool {
                     step.from_controller = anaphoric_pool_controller;
                 } else if cost_target_controller.is_specified() {
                     step.from_controller = cost_target_controller;
@@ -2381,6 +3145,15 @@ fn enrich_sentence_steps_with_context(
                     step_explicit_to,
                     sub_sem.dest_inherits_source_owner,
                 );
+            }
+            if !is_inner_quote_step && !step.is_any_zone_activation {
+                if step_is_any_zone_negate_followup {
+                    if step.to_zone.is_some() {
+                        saw_any_zone_activation_negate = false;
+                    }
+                } else if !step.targets_self {
+                    saw_any_zone_activation_negate = false;
+                }
             }
             if step.from_controller == TargetController::OpponentControl
                 && matches!(
@@ -3615,9 +4388,13 @@ impl ClauseActionSpec {
             negate_scope: NegateScope::None,
             negates_summon,
             negates_activation,
+            is_any_zone_activation: false,
+            is_any_zone_activation_followup: false,
             is_self_summon_drawback: false,
             is_removal: false,
             is_disjunctive: false,
+            is_subclause_sibling: false,
+            is_anaphoric: false,
             is_plural_anaphora: false,
             sub_detail,
         }
@@ -6426,6 +7203,7 @@ fn materialize_clause_action_steps(
                 .iter()
                 .any(|t| !t.in_paren && matches!(t.tok, Token::Or | Token::AndOr));
         st.is_disjunctive = is_disjunctive || has_disjunctive_sources;
+        st.is_subclause_sibling = i > 0;
         had_explicit_source.push(explicit_verb_source);
         out_steps.push(st);
         out_spans.push(step_span);
@@ -6530,6 +7308,7 @@ fn materialize_clause_action_steps(
                         CountSpec::Exact(1),
                     );
                     neg_step.is_self_summon_drawback = true;
+                    neg_step.is_subclause_sibling = true;
                     out_steps.push(neg_step);
                     out_spans.push(None);
                 }
@@ -6572,6 +7351,7 @@ fn materialize_clause_action_steps(
                     }
                     cleanup_step.from_zones = vec![DuelZone::Field];
                     cleanup_step.is_self_summon_drawback = true;
+                    cleanup_step.is_subclause_sibling = true;
                     out_steps.push(cleanup_step);
                     out_spans.push(None);
                 }
@@ -6979,5 +7759,1229 @@ mod tests {
         assert_eq!(thrust_steps[0].to_zone, Some(DuelZone::SpellTrapZone));
         assert_eq!(thrust_steps[1].from_zones, vec![DuelZone::Deck]);
         assert_eq!(thrust_steps[1].to_zone, Some(DuelZone::Hand));
+    }
+
+    #[test]
+    fn test_same_card_anaphora_flag_invariants() {
+        // 1. Red-Eyes Dark Dragoon (#37818794) Effect ④:
+        // Cost Discard (false) -> Negate activation (false) -> Destroy that card (true) -> Self ATK gain (false)
+        let dragoon_text = "\"Dark Magician\" + \"Red-Eyes Black Dragon\" or 1 Dragon Effect Monster\nCannot be destroyed by card effects. Neither player can target this card with card effects. During your Main Phase: You can destroy 1 monster your opponent controls, and if you do, inflict damage to your opponent equal to that monster's original ATK. You can use this effect a number of times per turn up to the number of Normal Monsters used as Fusion Material for this card. Once per turn, when a card or effect is activated (Quick Effect): You can discard 1 card; negate the activation, and if you do, destroy that card, and if you do, this card gains 1000 ATK.";
+        let dragoon_doc = compile_card_text(
+            dragoon_text,
+            Some(CardType::MONSTER | CardType::FUSION | CardType::EFFECT),
+            None,
+        );
+        let dragoon_steps = dragoon_doc.all_visual_steps();
+        let discard_step = dragoon_steps
+            .iter()
+            .copied()
+            .find(|s| s.timing == StepTiming::Cost && s.move_reason == Some(MoveReason::Discard))
+            .expect("Dragoon Effect 4 cost discard step");
+        let negate_step = dragoon_steps
+            .iter()
+            .copied()
+            .find(|s| s.action == ActionKind::Negate)
+            .expect("Dragoon Effect 4 negate step");
+        let destroy_that_card_step = dragoon_steps
+            .iter()
+            .copied()
+            .rfind(|s| s.move_reason == Some(MoveReason::Destroy))
+            .expect("Dragoon Effect 4 destroy that card step");
+        let atk_gain_step = dragoon_steps
+            .iter()
+            .copied()
+            .find(|s| s.action == ActionKind::ChangeStat)
+            .expect("Dragoon Effect 4 self ATK gain step");
+
+        assert!(
+            !discard_step.is_anaphoric,
+            "Cost discard must not be anaphoric"
+        );
+        assert!(
+            !negate_step.is_anaphoric,
+            "Negate activation must not be anaphoric"
+        );
+        assert!(
+            destroy_that_card_step.is_anaphoric,
+            "'destroy that card' must be marked is_anaphoric == true"
+        );
+        assert!(
+            !atk_gain_step.is_anaphoric,
+            "Self ATK gain ('this card gains 1000 ATK') must not be anaphoric"
+        );
+        assert_eq!(atk_gain_step.from_controller, TargetController::SelfControl);
+
+        // Self stat gain referencing another card's stat ("this card gains ATK equal to its original ATK")
+        // must remain non-anaphoric because the stat change applies to this card itself.
+        let self_gain_cmp_doc = compile_card_text(
+            "Target 1 monster your opponent controls; destroy it, and if you do, this card gains ATK equal to its original ATK.",
+            Some(CardType::MONSTER | CardType::EFFECT),
+            None,
+        );
+        let self_gain_cmp_steps = self_gain_cmp_doc.all_visual_steps();
+        let cmp_destroy = self_gain_cmp_steps
+            .iter()
+            .copied()
+            .find(|s| s.move_reason == Some(MoveReason::Destroy))
+            .expect("destroy it step");
+        let cmp_gain = self_gain_cmp_steps
+            .iter()
+            .copied()
+            .find(|s| s.action == ActionKind::ChangeStat)
+            .expect("this card gains ATK step");
+        assert!(cmp_destroy.is_anaphoric);
+        assert!(
+            !cmp_gain.is_anaphoric,
+            "'this card gains ATK equal to its original ATK' must not be anaphoric"
+        );
+
+        // 2. Chained Target -> Negate its effects -> Destroy it
+        let chain_doc = compile_card_text(
+            "Target 1 face-up monster your opponent controls; negate its effects, and if you do, destroy it.",
+            Some(CardType::TRAP),
+            None,
+        );
+        let chain_steps = chain_doc.all_visual_steps();
+        assert_eq!(chain_steps.len(), 3);
+        assert_eq!(chain_steps[0].action, ActionKind::Target);
+        assert!(!chain_steps[0].is_anaphoric);
+        assert_eq!(chain_steps[1].action, ActionKind::Negate);
+        assert!(
+            chain_steps[1].is_anaphoric,
+            "'negate its effects' must be anaphoric"
+        );
+        assert_eq!(chain_steps[2].move_reason, Some(MoveReason::Destroy));
+        assert!(
+            chain_steps[2].is_anaphoric,
+            "'destroy it' must be anaphoric"
+        );
+
+        // 3. Chained Negate -> Banish it
+        let neg_banish_doc = compile_card_text(
+            "When a Spell/Trap Card is activated: Negate the activation, and if you do, banish it.",
+            Some(CardType::TRAP),
+            None,
+        );
+        let neg_banish_steps = neg_banish_doc.all_visual_steps();
+        assert_eq!(neg_banish_steps.len(), 2);
+        assert!(!neg_banish_steps[0].is_anaphoric);
+        assert!(neg_banish_steps[1].is_anaphoric);
+
+        // 4. Chained Target -> Destroy that target
+        let mst_doc = compile_card_text(
+            "Target 1 Spell/Trap on the field; destroy that target.",
+            Some(CardType::SPELL),
+            None,
+        );
+        let mst_steps = mst_doc.all_visual_steps();
+        assert_eq!(mst_steps.len(), 2);
+        assert!(!mst_steps[0].is_anaphoric);
+        assert!(mst_steps[1].is_anaphoric);
+
+        // 5. Independent multi-action clauses & player-possessive "their" / "both players" must NOT be anaphoric
+        let indep_doc = compile_card_text(
+            "Destroy 1 monster your opponent controls, then banish 1 monster your opponent controls.",
+            Some(CardType::SPELL),
+            None,
+        );
+        let indep_steps = indep_doc.all_visual_steps();
+        assert_eq!(indep_steps.len(), 2);
+        assert!(!indep_steps[0].is_anaphoric);
+        assert!(!indep_steps[1].is_anaphoric);
+
+        let player_their_doc = compile_card_text(
+            "Destroy 1 card your opponent controls, then your opponent sends 1 monster they control to their GY.",
+            Some(CardType::SPELL),
+            None,
+        );
+        let player_their_steps = player_their_doc.all_visual_steps();
+        assert_eq!(player_their_steps.len(), 2);
+        assert!(!player_their_steps[0].is_anaphoric);
+        assert!(
+            !player_their_steps[1].is_anaphoric,
+            "Player-possessive 'their GY' must not be treated as same-card anaphora"
+        );
+
+        let both_players_doc = compile_card_text(
+            "Destroy 1 card in your hand, then both players discard 1 card.",
+            Some(CardType::SPELL),
+            None,
+        );
+        let both_players_steps = both_players_doc.all_visual_steps();
+        assert_eq!(both_players_steps.len(), 2);
+        assert!(!both_players_steps[0].is_anaphoric);
+        assert!(
+            !both_players_steps[1].is_anaphoric,
+            "'both players' must not be treated as same-card anaphora"
+        );
+
+        // 6. Self-disposition ("banish this card") stays targets_self == true, is_anaphoric == false
+        let self_disp_doc = compile_card_text(
+            "Special Summon this card from your hand, and if you do, banish this card when it leaves the field.",
+            Some(CardType::MONSTER | CardType::EFFECT),
+            None,
+        );
+        for s in self_disp_doc.all_visual_steps() {
+            assert!(
+                !s.is_anaphoric,
+                "Self-referencing step {s:?} must not be marked is_anaphoric"
+            );
+        }
+    }
+
+    #[test]
+    fn test_any_zone_activation_negate_invariants() {
+        // 1. Red-Eyes Dark Dragoon (#37818794) Effect ④:
+        // Omni-negate sets is_any_zone_activation == true, chained destroy has is_anaphoric + AndIfYouDo,
+        // and self ATK gain has targets_self + AndIfYouDo.
+        let dragoon_doc = compile_card_text(
+            "\"Dark Magician\" + \"Red-Eyes Black Dragon\" or 1 Dragon Effect Monster\nCannot be destroyed by card effects. Neither player can target this card with card effects. During your Main Phase: You can destroy 1 monster your opponent controls, and if you do, inflict damage to your opponent equal to that monster's original ATK. You can use this effect a number of times per turn up to the number of Normal Monsters used as Fusion Material for this card. Once per turn, when a card or effect is activated (Quick Effect): You can discard 1 card; negate the activation, and if you do, destroy that card, and if you do, this card gains 1000 ATK.",
+            Some(CardType::MONSTER | CardType::FUSION | CardType::EFFECT),
+            None,
+        );
+        let dragoon_steps = dragoon_doc.all_visual_steps();
+        let dragoon_neg = dragoon_steps
+            .iter()
+            .copied()
+            .find(|s| s.action == ActionKind::Negate)
+            .expect("Dragoon negate step");
+        let dragoon_destroy = dragoon_steps
+            .iter()
+            .copied()
+            .rfind(|s| s.move_reason == Some(MoveReason::Destroy))
+            .expect("Dragoon destroy that card step");
+        let dragoon_atk = dragoon_steps
+            .iter()
+            .copied()
+            .find(|s| s.action == ActionKind::ChangeStat)
+            .expect("Dragoon ATK gain step");
+        assert!(dragoon_neg.is_any_zone_activation);
+        assert!(dragoon_destroy.is_anaphoric);
+        assert_eq!(
+            dragoon_destroy.conjunction,
+            Some(ConjunctionKind::AndIfYouDo)
+        );
+        assert!(dragoon_atk.targets_self);
+        assert_eq!(dragoon_atk.conjunction, Some(ConjunctionKind::AndIfYouDo));
+        assert_eq!(dragoon_atk.sub_detail, SubActionDetail::StatGain);
+
+        // 2. Baronne de Fleur (#84815190) — self-location precondition "Once while face-up on the field,"
+        // must NOT falsely restrict the activated card's zone.
+        let baronne_doc = compile_card_text(
+            "1 Tuner + 1+ non-Tuner monsters\nOnce per turn: You can target 1 card on the field; destroy it. Once while face-up on the field, when a card or effect is activated (Quick Effect): You can negate the activation, and if you do, destroy that card. You can only use the previous effect of \"Baronne de Fleur\" once per turn.",
+            Some(CardType::MONSTER | CardType::SYNCHRO | CardType::EFFECT),
+            None,
+        );
+        let baronne_steps = baronne_doc.all_visual_steps();
+        let baronne_neg = baronne_steps
+            .iter()
+            .copied()
+            .find(|s| s.action == ActionKind::Negate)
+            .expect("Baronne negate step");
+        let baronne_destroy = baronne_steps
+            .iter()
+            .copied()
+            .rfind(|s| s.move_reason == Some(MoveReason::Destroy))
+            .expect("Baronne chained destroy step");
+        assert!(
+            baronne_neg.is_any_zone_activation,
+            "Baronne omni-negate must be is_any_zone_activation == true despite self-location precondition"
+        );
+        assert!(baronne_destroy.is_anaphoric);
+        assert_eq!(
+            baronne_destroy.conjunction,
+            Some(ConjunctionKind::AndIfYouDo)
+        );
+
+        // 3. Other unrestricted activation negates: Borreload Savage, Herald of Ultimateness,
+        // Solemn Judgment, Solemn Strike, Apollousa, Ash Blossom, PSY-Framegear Gamma, Stardust Dragon.
+        let unrestricted_cases = [
+            (
+                "Borreload Savage Dragon",
+                "When your opponent activates a card or effect (Quick Effect): You can remove 1 Borrel Counter from this card; negate the activation.",
+                CardType::MONSTER | CardType::SYNCHRO | CardType::EFFECT,
+            ),
+            (
+                "Herald of Ultimateness",
+                "When your opponent would Special Summon a monster(s), OR activates a Spell/Trap Card, or a monster effect (Quick Effect): You can send 1 Fairy monster from your hand to the GY; negate the Special Summon or activation, and if you do, destroy that card.",
+                CardType::MONSTER | CardType::RITUAL | CardType::EFFECT,
+            ),
+            (
+                "Solemn Judgment",
+                "When a monster(s) would be Summoned, OR a Spell/Trap Card is activated: Pay half your LP; negate the Summon or activation, and if you do, destroy that card.",
+                CardType::TRAP | CardType::COUNTER,
+            ),
+            (
+                "Solemn Strike",
+                "When a monster(s) would be Special Summoned, OR a monster effect is activated: Pay 1500 LP; negate the Summon or activation, and if you do, destroy that card.",
+                CardType::TRAP | CardType::COUNTER,
+            ),
+            (
+                "Apollousa",
+                "Once per Chain, when your opponent activates a monster effect (Quick Effect): You can make this card lose exactly 800 ATK, and if you do, negate the activation.",
+                CardType::MONSTER | CardType::LINK | CardType::EFFECT,
+            ),
+            (
+                "Ash Blossom",
+                "When a card or effect is activated that includes any of these effects (Quick Effect): You can discard this card; negate that effect.\n● Add a card from the Deck to the hand.\n● Special Summon from the Deck.\n● Send a card from the Deck to the GY.",
+                CardType::MONSTER | CardType::EFFECT,
+            ),
+            (
+                "PSY-Framegear Gamma",
+                "When your opponent activates a monster effect while you control no monsters (Quick Effect): You can Special Summon both this card from your hand and 1 \"PSY-Frame Driver\" from your hand, Deck, or GY, and if you do, negate that activation, and if you do, destroy that monster.",
+                CardType::MONSTER | CardType::EFFECT,
+            ),
+            (
+                "Stardust Dragon",
+                "When a card or effect is activated that would destroy a card(s) on the field (Quick Effect): You can Tribute this card; negate the activation, and if you do, destroy it.",
+                CardType::MONSTER | CardType::SYNCHRO | CardType::EFFECT,
+            ),
+            (
+                "Witchcrafter Distortion",
+                "When a Spell/Trap Card, or monster effect, is activated and you control a Level 5 or higher \"Witchcrafter\" monster: Negate the activation, and if you do, destroy that card.",
+                CardType::TRAP | CardType::COUNTER,
+            ),
+            (
+                "Mist Valley Apex Avian",
+                "Once per Chain, when a card or effect is activated (Quick Effect): You can target 1 \"Mist Valley\" card you control; return that target to the hand, and if you do, negate the activation, and if you do that, destroy it.",
+                CardType::MONSTER | CardType::EFFECT,
+            ),
+            (
+                "Subterror Fiendess",
+                "When your opponent activates a card or effect (Quick Effect): You can send this card from your hand or field to the GY, then target 1 \"Subterror\" monster you control; negate the activation, then change the targeted monster to face-down Defense Position.",
+                CardType::MONSTER | CardType::EFFECT,
+            ),
+            (
+                "White Night Dragon",
+                "During either player's turn, when a Spell/Trap Card that targets this card is activated: Negate the activation, and if you do, destroy it.",
+                CardType::MONSTER | CardType::EFFECT,
+            ),
+            (
+                "Arcana Force EX - The Light Ruler",
+                "During either player's turn, when a Spell/Trap Card, or monster effect, that targets this card is activated: This card loses exactly 1000 ATK and you negate the activation, and if you do, destroy it.",
+                CardType::MONSTER | CardType::EFFECT,
+            ),
+            (
+                "Retort",
+                "When your opponent activates a Spell/Trap Card with the same name as one in your Graveyard: Negate the activation, and if you do, destroy that card. Then you can add 1 card with that name from your Graveyard to your hand.",
+                CardType::TRAP | CardType::COUNTER,
+            ),
+            (
+                "Magikey Mechmortar - Garesglasser",
+                "When your opponent activates an effect of a monster with the same Attribute as a monster in your GY (Quick Effect): You can negate the activation, and if you do, destroy that card.",
+                CardType::MONSTER | CardType::RITUAL | CardType::EFFECT,
+            ),
+            (
+                "Mannadium Reframing",
+                "When a Spell/Trap Card, or monster effect, is activated while you control a Synchro Monster: Negate the activation, then if you have \"Visas Starfrost\", or a monster with 1500 ATK/2100 DEF, on your field or in your GY, you can destroy that negated card.",
+                CardType::TRAP | CardType::COUNTER,
+            ),
+            (
+                "Time Thief Retrograde",
+                "When a Spell/Trap Card is activated while you control a \"Time Thief\" Xyz Monster: Negate the activation, and if you do, attach that card to a \"Time Thief\" Xyz Monster you control as material.",
+                CardType::TRAP | CardType::COUNTER,
+            ),
+            (
+                "Riryoku Field",
+                "When a Spell Card that targets exactly 1 monster on the field (and no other cards) is activated: Negate the activation, and if you do, destroy it.",
+                CardType::TRAP | CardType::COUNTER,
+            ),
+            (
+                "Graydle Combat",
+                "When a Spell/Trap Card, or monster effect, that targets exactly 1 \"Graydle\" monster you control (and no other cards) is activated: Activate 1 of these effects;\n● The activated effect becomes \"Destroy that monster\".\n● Negate the activation, and if you do, destroy that card.",
+                CardType::TRAP | CardType::COUNTER,
+            ),
+        ];
+        for (name, text, card_type) in unrestricted_cases {
+            let doc = compile_card_text(text, Some(card_type), None);
+            let neg = doc
+                .all_visual_steps()
+                .into_iter()
+                .find(|s| s.action == ActionKind::Negate)
+                .unwrap_or_else(|| panic!("{name} must emit a Negate step"));
+            assert!(
+                neg.is_any_zone_activation,
+                "{name} must be is_any_zone_activation == true (got step: {neg:?})"
+            );
+        }
+
+        // 4. Zone-restricted, targeted, attack, and self-summon-drawback negates MUST be false.
+        let restricted_cases = [
+            (
+                "Infinite Impermanence",
+                "Target 1 face-up monster your opponent controls; negate its effects (until the end of this turn), then, if this card was Set before activation and is on the field at resolution, for the rest of this turn all other Spell/Trap effects in this column are negated.",
+                CardType::TRAP,
+            ),
+            (
+                "Effect Veiler",
+                "During your opponent's Main Phase (Quick Effect): You can send this card from your hand to the GY, then target 1 Effect Monster your opponent controls; negate the effects of that face-up monster your opponent controls, until the end of this turn.",
+                CardType::MONSTER | CardType::EFFECT,
+            ),
+            (
+                "Field-Targeted Negate+Destroy",
+                "Target 1 face-up monster your opponent controls; negate its effects, and if you do, destroy it.",
+                CardType::TRAP,
+            ),
+            (
+                "Clear Wing Synchro Dragon",
+                "Once per turn, when another Level 5 or higher monster activates its effect on the field (Quick Effect): You can negate the activation, and if you do, destroy it.",
+                CardType::MONSTER | CardType::SYNCHRO | CardType::EFFECT,
+            ),
+            (
+                "Number 38 Hope Harbinger",
+                "Once per turn, when a Spell Card or effect is activated on the field (Quick Effect): You can negate that effect, and if you do, attach that card to this card as material.",
+                CardType::MONSTER | CardType::XYZ | CardType::EFFECT,
+            ),
+            (
+                "Skull Meister",
+                "When a card effect is activated in your opponent's GY (Quick Effect): You can send this card from your hand to the GY; negate that effect.",
+                CardType::MONSTER | CardType::EFFECT,
+            ),
+            (
+                "Debunk",
+                "When a monster effect is activated in the hand or GY: Negate the activation, and if you do, banish it.",
+                CardType::TRAP | CardType::COUNTER,
+            ),
+            (
+                "Attack Negate",
+                "When an opponent's monster declares an attack: You can detach 1 material from this card; negate the attack.",
+                CardType::MONSTER | CardType::XYZ | CardType::EFFECT,
+            ),
+            (
+                "Self Summon Drawback",
+                "Target 1 Level 4 or lower monster in your GY; Special Summon it, but negate its effects.",
+                CardType::SPELL,
+            ),
+            (
+                "Gouki Heel Ogre",
+                "2 \"Gouki\" monsters\nOnce per turn, when a monster this card points to activates its effect (Quick Effect): You can negate the activation, and if you do, destroy it, then, you can Special Summon 1 \"Gouki\" monster from your GY, except \"Gouki Heel Ogre\".",
+                CardType::MONSTER | CardType::LINK | CardType::EFFECT,
+            ),
+            (
+                "Broken Line",
+                "When a Spell/Trap Card, or monster effect, is activated in this card's column, while this card is Set: Negate the activation, and if you do, destroy that card.",
+                CardType::TRAP | CardType::COUNTER,
+            ),
+            (
+                "Pre-if Zone-Restricted Activation",
+                "Once per turn if a monster effect is activated on the field: Negate the activation, and if you do, destroy it.",
+                CardType::MONSTER | CardType::EFFECT,
+            ),
+            (
+                "World Legacy - \"World Crown\"",
+                "When a monster on the field that was Special Summoned from the Extra Deck activates its effect (Quick Effect): You can Tribute this card; negate the activation, and if you do, destroy it.",
+                CardType::MONSTER | CardType::EFFECT,
+            ),
+            (
+                "Ryu-Ge Realm - Dino Domains",
+                "Once per turn, when an effect of a monster on the field with less ATK than this card is activated (Quick Effect): You can place 1 \"Ryu-Ge\" Continuous Spell you control on the bottom of the Deck; negate the activation.",
+                CardType::SPELL | CardType::CONTINUOUS,
+            ),
+            (
+                "Blackbird Close",
+                "When a monster your opponent controls activates its effect: You can send 1 face-up \"Blackwing\" monster you control to the GY; negate the activation, and if you do, destroy it, then, you can Special Summon 1 \"Black-Winged Dragon\" from your Extra Deck.",
+                CardType::TRAP | CardType::COUNTER,
+            ),
+            (
+                "Traptrix Trap Hole Nightmare",
+                "When a monster that was Special Summoned this turn activates its effect on your opponent's field: Negate that effect, and if you do, destroy that card.",
+                CardType::TRAP,
+            ),
+        ];
+        for (name, text, card_type) in restricted_cases {
+            let doc = compile_card_text(text, Some(card_type), None);
+            for neg in doc
+                .all_visual_steps()
+                .into_iter()
+                .filter(|s| s.action == ActionKind::Negate)
+            {
+                assert!(
+                    !neg.is_any_zone_activation,
+                    "{name} must NOT be is_any_zone_activation (got step: {neg:?})"
+                );
+            }
+        }
+
+        // 5. Mist Valley Apex Avian (#29587993) chained `destroy it` after `negate the activation`
+        // must destroy the negated card (OpponentControl), NOT the player's returned Mist Valley card.
+        let apex_doc = compile_card_text(
+            "Once per Chain, when a card or effect is activated (Quick Effect): You can target 1 \"Mist Valley\" card you control; return that target to the hand, and if you do, negate the activation, and if you do that, destroy it.",
+            Some(CardType::MONSTER | CardType::EFFECT),
+            None,
+        );
+        let apex_steps = apex_doc.all_visual_steps();
+        let apex_destroy = apex_steps
+            .iter()
+            .copied()
+            .find(|s| s.move_reason == Some(MoveReason::Destroy))
+            .expect("Mist Valley Apex Avian destroy step");
+        assert_eq!(
+            apex_destroy.from_controller,
+            TargetController::OpponentControl,
+            "Chained `destroy it` after omni-negate must target OpponentControl, not the returned friendly card"
+        );
+        assert_eq!(
+            apex_destroy.to_controller,
+            TargetController::OpponentControl
+        );
+
+        // 6. Subterror Fiendess (#74762582) chained `change the targeted monster` explicitly refers
+        // to the targeted friendly monster (SelfControl), NOT the negated Chain Link.
+        let fiendess_doc = compile_card_text(
+            "When your opponent activates a card or effect (Quick Effect): You can send this card from your hand or field to the GY, then target 1 \"Subterror\" monster you control; negate the activation, then change the targeted monster to face-down Defense Position.",
+            Some(CardType::MONSTER | CardType::EFFECT),
+            None,
+        );
+        let fiendess_steps = fiendess_doc.all_visual_steps();
+        let fiendess_flip = fiendess_steps
+            .iter()
+            .copied()
+            .find(|s| s.action == ActionKind::ChangePosition)
+            .expect("Subterror Fiendess ChangePosition step");
+        assert_eq!(
+            fiendess_flip.from_controller,
+            TargetController::SelfControl,
+            "Explicit `the targeted monster` follow-up must remain SelfControl"
+        );
+
+        // 7. Mannadium Reframing (#18158393): multi-comma leading `if ..., or ..., on your field or in your GY,`
+        // guard and `"that negated card"` demonstrative must resolve as anaphoric OpponentControl -> OpponentControl.
+        let reframing_doc = compile_card_text(
+            "When a Spell/Trap Card, or monster effect, is activated while you control a Synchro Monster: Negate the activation, then if you have \"Visas Starfrost\", or a monster with 1500 ATK/2100 DEF, on your field or in your GY, you can destroy that negated card.",
+            Some(CardType::TRAP | CardType::COUNTER),
+            None,
+        );
+        let reframing_steps = reframing_doc.all_visual_steps();
+        let reframing_neg = reframing_steps
+            .iter()
+            .copied()
+            .find(|s| s.action == ActionKind::Negate)
+            .expect("Mannadium Reframing negate step");
+        let reframing_destroy = reframing_steps
+            .iter()
+            .copied()
+            .find(|s| s.move_reason == Some(MoveReason::Destroy))
+            .expect("Mannadium Reframing destroy step");
+        assert!(reframing_neg.is_any_zone_activation);
+        assert!(
+            reframing_destroy.is_anaphoric,
+            "Mannadium Reframing `destroy that negated card` must be anaphoric"
+        );
+        assert_eq!(reframing_destroy.conjunction, Some(ConjunctionKind::Then));
+        assert_eq!(
+            reframing_destroy.from_controller,
+            TargetController::OpponentControl,
+            "Mannadium Reframing `destroy that negated card` must resolve from OpponentControl"
+        );
+        assert_eq!(
+            reframing_destroy.to_controller,
+            TargetController::OpponentControl,
+            "Mannadium Reframing `destroy that negated card` must route to OpponentControl GY"
+        );
+
+        // 8. Time Thief Retrograde (#76587747): destination-scoped `"to a 'Time Thief' Xyz Monster you control"`
+        // must NOT turn `"attach that card"` into SelfControl source, while preserving SelfControl destination.
+        let retrograde_doc = compile_card_text(
+            "When a Spell/Trap Card is activated while you control a \"Time Thief\" Xyz Monster: Negate the activation, and if you do, attach that card to a \"Time Thief\" Xyz Monster you control as material.",
+            Some(CardType::TRAP | CardType::COUNTER),
+            None,
+        );
+        let retrograde_steps = retrograde_doc.all_visual_steps();
+        let retrograde_neg = retrograde_steps
+            .iter()
+            .copied()
+            .find(|s| s.action == ActionKind::Negate)
+            .expect("Time Thief Retrograde negate step");
+        let retrograde_attach = retrograde_steps
+            .iter()
+            .copied()
+            .find(|s| s.move_reason == Some(MoveReason::Attach))
+            .expect("Time Thief Retrograde attach step");
+        assert!(retrograde_neg.is_any_zone_activation);
+        assert!(retrograde_attach.is_anaphoric);
+        assert_eq!(
+            retrograde_attach.conjunction,
+            Some(ConjunctionKind::AndIfYouDo)
+        );
+        assert_eq!(
+            retrograde_attach.from_controller,
+            TargetController::OpponentControl,
+            "Time Thief Retrograde `attach that card` must originate from OpponentControl"
+        );
+        assert_eq!(
+            retrograde_attach.to_controller,
+            TargetController::SelfControl,
+            "Time Thief Retrograde `attach that card to a 'Time Thief' Xyz Monster you control` must attach to SelfControl"
+        );
+
+        // 9. Retort (#22747316): name-comparison `"with the same name as one in your Graveyard"` must NOT
+        // restrict activation scope; chained destroy targets OpponentControl while Sentence 2 GY add stays SelfControl.
+        let retort_doc = compile_card_text(
+            "When your opponent activates a Spell/Trap Card with the same name as one in your Graveyard: Negate the activation, and if you do, destroy that card. Then you can add 1 card with that name from your Graveyard to your hand.",
+            Some(CardType::TRAP | CardType::COUNTER),
+            None,
+        );
+        let retort_steps = retort_doc.all_visual_steps();
+        let retort_neg = retort_steps
+            .iter()
+            .copied()
+            .find(|s| s.action == ActionKind::Negate)
+            .expect("Retort negate step");
+        let retort_destroy = retort_steps
+            .iter()
+            .copied()
+            .find(|s| s.move_reason == Some(MoveReason::Destroy))
+            .expect("Retort destroy step");
+        let retort_add = retort_steps
+            .iter()
+            .copied()
+            .find(|s| s.move_reason == Some(MoveReason::AddToHand))
+            .expect("Retort add-to-hand step");
+        assert!(retort_neg.is_any_zone_activation);
+        assert!(retort_destroy.is_anaphoric);
+        assert_eq!(
+            retort_destroy.from_controller,
+            TargetController::OpponentControl
+        );
+        assert_eq!(retort_add.from_controller, TargetController::SelfControl);
+
+        // 10. Post-move reset: once an anaphoric chained step moves the negated card to a concrete destination
+        // (`to_zone.is_some()`), a later unrelated anaphoric clause in the same sentence must NOT inherit
+        // `saw_any_zone_activation_negate`.
+        let post_move_doc = compile_card_text(
+            "When a Spell/Trap Card is activated: Negate the activation, and if you do, destroy that card, then reveal 1 monster in your hand, and if you do, discard it.",
+            Some(CardType::TRAP | CardType::COUNTER),
+            None,
+        );
+        let post_move_steps = post_move_doc.all_visual_steps();
+        let post_move_discard = post_move_steps
+            .iter()
+            .copied()
+            .find(|s| s.move_reason == Some(MoveReason::Discard))
+            .expect("Post-move Discard step");
+        assert_eq!(
+            post_move_discard.from_controller,
+            TargetController::SelfControl,
+            "Anaphoric Discard of a revealed card from your hand after negated card already moved to GY must stay SelfControl"
+        );
+
+        // 11. Unqualified anaphoric `Set that card` follow-ups after an unrestricted activation negate
+        // (Red Reboot #23002292, Centaur Mina #33129626) must route to OpponentControl (Opponent's S&T),
+        // while explicit steals (`Set it to your field`, e.g., Toadally Awesome #90809975) stay SelfControl.
+        let red_reboot_doc = compile_card_text(
+            "When your opponent activates a Trap Card: Negate the activation, and if you do, Set that card face-down, then they can Set 1 other Trap directly from their Deck. For the rest of this turn after this card resolves, your opponent cannot activate Trap Cards. You can activate this card from your hand by paying half your LP.",
+            Some(CardType::TRAP | CardType::COUNTER),
+            None,
+        );
+        let red_reboot_steps = red_reboot_doc.all_visual_steps();
+        let red_reboot_neg = red_reboot_steps
+            .iter()
+            .copied()
+            .find(|s| s.action == ActionKind::Negate)
+            .expect("Red Reboot negate step");
+        let red_reboot_set = red_reboot_steps
+            .iter()
+            .copied()
+            .find(|s| s.move_reason == Some(MoveReason::Set) && s.is_anaphoric)
+            .expect("Red Reboot Set that card step");
+        assert!(red_reboot_neg.is_any_zone_activation);
+        assert_eq!(
+            red_reboot_set.from_controller,
+            TargetController::OpponentControl
+        );
+        assert_eq!(
+            red_reboot_set.to_controller,
+            TargetController::OpponentControl,
+            "Red Reboot `Set that card face-down` must route back to Opponent's Spell/Trap Zone"
+        );
+
+        let centaur_mina_doc = compile_card_text(
+            "1 LIGHT Warrior monster + 1 Beast monster\nOnce per turn, during your turn, when your opponent activates a Trap Card (Quick Effect): You can negate the activation, and if you do, Set that card.",
+            Some(CardType::MONSTER | CardType::FUSION | CardType::EFFECT),
+            None,
+        );
+        let centaur_mina_steps = centaur_mina_doc.all_visual_steps();
+        let centaur_mina_neg = centaur_mina_steps
+            .iter()
+            .copied()
+            .find(|s| s.action == ActionKind::Negate)
+            .expect("Centaur Mina negate step");
+        let centaur_mina_set = centaur_mina_steps
+            .iter()
+            .copied()
+            .find(|s| s.move_reason == Some(MoveReason::Set))
+            .expect("Centaur Mina Set that card step");
+        assert!(centaur_mina_neg.is_any_zone_activation);
+        assert!(centaur_mina_set.is_anaphoric);
+        assert_eq!(
+            centaur_mina_set.from_controller,
+            TargetController::OpponentControl
+        );
+        assert_eq!(
+            centaur_mina_set.to_controller,
+            TargetController::OpponentControl,
+            "Centaur Mina `Set that card` must route back to Opponent's Spell/Trap Zone"
+        );
+
+        let toad_steal_doc = compile_card_text(
+            "Once per turn, when your opponent activates a Spell/Trap Card, or monster effect (Quick Effect): You can send 1 Aqua monster from your hand or face-up field to the GY; negate the activation, and if you do, destroy that card, then you can Set it to your field.",
+            Some(CardType::MONSTER | CardType::XYZ | CardType::EFFECT),
+            None,
+        );
+        let toad_steal_set = toad_steal_doc
+            .all_visual_steps()
+            .into_iter()
+            .find(|s| s.move_reason == Some(MoveReason::Set))
+            .expect("Toadally Awesome Set it to your field step");
+        assert_eq!(
+            toad_steal_set.to_controller,
+            TargetController::SelfControl,
+            "Explicit `Set it to your field` steal must remain SelfControl"
+        );
+
+        let direct_steal_doc = compile_card_text(
+            "When your opponent activates a Trap Card: Negate the activation, and if you do, Set that card to your field.",
+            Some(CardType::TRAP | CardType::COUNTER),
+            None,
+        );
+        let direct_steal_set = direct_steal_doc
+            .all_visual_steps()
+            .into_iter()
+            .find(|s| s.move_reason == Some(MoveReason::Set))
+            .expect("Direct `Set that card to your field` step");
+        assert_eq!(
+            direct_steal_set.to_controller,
+            TargetController::SelfControl,
+            "Explicit `Set that card to your field` chained directly after omni-negate must remain SelfControl"
+        );
+
+        // 12. Comparative name-matching modifiers + explicit physical source zones after unrestricted
+        // activation negates must NOT be flagged as anaphoric references to the negated card:
+        // - Emergeroid Call (#70628672): `then send all cards with the same name as that card from the
+        //   activating player's Deck and Extra Deck to the GY`
+        // - Dark Magic Talisman (#71440209): `and if you do, for the rest of this turn, negate the
+        //   activated effects of monsters with that same original name`
+        let emergeroid_doc = compile_card_text(
+            "When a Spell/Trap Card, or monster effect, is activated while you control a \"roid\" Fusion Monster: Negate the activation, then send all cards with the same name as that card from the activating player's Deck and Extra Deck to the GY. You can banish this card from the GY, then target 1 \"roid\" monster in your GY; add it to your hand. You can only use this effect of \"Emergeroid Call\" once per turn.",
+            Some(CardType::TRAP | CardType::COUNTER),
+            None,
+        );
+        let emergeroid_steps = emergeroid_doc.all_visual_steps();
+        let emergeroid_neg = emergeroid_steps
+            .iter()
+            .copied()
+            .find(|s| s.action == ActionKind::Negate)
+            .expect("Emergeroid Call Negate step");
+        let emergeroid_send = emergeroid_steps
+            .iter()
+            .copied()
+            .find(|s| s.move_reason == Some(MoveReason::Send))
+            .expect("Emergeroid Call Send step");
+        assert!(
+            emergeroid_neg.is_any_zone_activation,
+            "Emergeroid Call activation negate must be unrestricted any-zone"
+        );
+        assert!(
+            !emergeroid_send.is_anaphoric,
+            "Emergeroid Call comparative `with the same name as that card` Send must NOT be anaphoric"
+        );
+        assert_eq!(
+            emergeroid_send.from_zones,
+            vec![DuelZone::Deck, DuelZone::ExtraDeck],
+            "Emergeroid Call Send must preserve Deck and ExtraDeck source zones"
+        );
+        assert_eq!(emergeroid_send.to_zone, Some(DuelZone::GY));
+        assert_eq!(
+            emergeroid_send.from_controller,
+            TargetController::OpponentControl,
+            "Emergeroid Call `from the activating player's Deck and Extra Deck` must route from OpponentControl"
+        );
+        assert_eq!(
+            emergeroid_send.to_controller,
+            TargetController::OpponentControl,
+            "Emergeroid Call Send destination GY must route to OpponentControl"
+        );
+
+        let talisman_doc = compile_card_text(
+            "You can activate this card the turn it was Set, by revealing 1 Spellcaster monster in your hand. When a monster effect is activated in response to the card or effect activation of a card that mentions \"Dark Magician\": Negate that effect, and if you do, for the rest of this turn, negate the activated effects of monsters with that same original name. If you Special Summon \"Dark Magician\" while this card is in your GY (except during the Damage Step): You can pay 2500 LP; Set this card.",
+            Some(CardType::TRAP),
+            None,
+        );
+        let talisman_negates: Vec<&VisualStep> = talisman_doc
+            .all_visual_steps()
+            .into_iter()
+            .filter(|s| s.action == ActionKind::Negate)
+            .collect();
+        assert_eq!(
+            talisman_negates.len(),
+            2,
+            "Dark Magic Talisman must emit 2 Negate steps (initial activation negate + lingering name-matched negate)"
+        );
+        assert!(
+            talisman_negates[0].is_any_zone_activation,
+            "Dark Magic Talisman initial `Negate that effect` must be unrestricted any-zone"
+        );
+        assert!(
+            !talisman_negates[1].is_any_zone_activation,
+            "Dark Magic Talisman lingering `negate the activated effects of monsters with that same original name` must NOT be is_any_zone_activation"
+        );
+        assert!(
+            !talisman_negates[1].is_anaphoric,
+            "Dark Magic Talisman `for the rest of this turn ... with that same original name` must NOT be flagged is_anaphoric"
+        );
+
+        // 13. Broadened structured activation-negate phrasings (singular `that monster's effect`,
+        // `that card's effect`, `that opponent's [activated] effect`, `that activated effect`,
+        // `the first/second effect`), including cards whose cost targets an unrelated card
+        // (Bystial Dis Pater, Libromancer Intervention, Branded Befallen, Mitsu the Insect Ninja).
+        let expanded_unrestricted_cases = [
+            (
+                "Number 90: Galaxy-Eyes Photon Lord",
+                "2 Level 8 monsters\nIf this card has a \"Photon\" card as material, it cannot be destroyed by card effects. You can only use each of the following effects of \"Number 90: Galaxy-Eyes Photon Lord\" once per turn.\n● When an opponent's monster activates its effect (Quick Effect): You can detach 1 material from this card; negate that monster's effect, and if the detached material was a \"Galaxy\" card, destroy that card.\n● During your opponent's turn (Quick Effect): You can take 1 \"Photon\" or \"Galaxy\" card from your Deck, and either add it to your hand or attach it to this card as material.",
+                CardType::MONSTER | CardType::XYZ | CardType::EFFECT,
+            ),
+            (
+                "Illusion of Chaos",
+                "You can Ritual Summon this card with \"Chaos Form\". You can reveal this card in your hand; add 1 \"Dark Magician\", or 1 non-Ritual Monster that mentions it, from your Deck to your hand, then place 1 card from your hand on top of the Deck. When your opponent activates a monster effect (Quick Effect): You can return this card to the hand, and if you do, Special Summon 1 \"Dark Magician\" from your GY, and if you do that, negate that activated effect. You can only use each effect of \"Illusion of Chaos\" once per turn.",
+                CardType::MONSTER | CardType::RITUAL | CardType::EFFECT,
+            ),
+            (
+                "Linguriboh",
+                "1 Level 4 or lower Cyberse monster\nWhen your opponent activates a Trap Card (Quick Effect): You can Tribute this card; negate that card's effect, and if you do, banish it. If this card is in your GY (Quick Effect): You can Tribute 1 \"@Ignister\" monster that was Summoned from the Extra Deck; Special Summon this card. You can only use each effect of \"Linguriboh\" once per turn.",
+                CardType::MONSTER | CardType::LINK | CardType::EFFECT,
+            ),
+            (
+                "Bystial Dis Pater",
+                "1 Tuner + 1+ non-Tuner Dragon monsters\nYou can target 1 banished LIGHT or DARK monster; Special Summon it to your field. When your opponent activates a monster effect (Quick Effect): You can target 1 banished card; shuffle it into the Deck, then if you shuffled it into your Deck, destroy that monster, or if you shuffled it into your opponent's Deck, negate that activated effect. You can only use each effect of \"Bystial Dis Pater\" once per turn.",
+                CardType::MONSTER | CardType::SYNCHRO | CardType::EFFECT,
+            ),
+            (
+                "Libromancer Intervention",
+                "When your opponent activates a card or effect: Target 1 \"Libromancer\" Ritual Monster you control; return it to the hand, and if you do, negate that activated effect, then you can Special Summon 1 \"Libromancer\" monster from your hand or GY. You can only activate 1 \"Libromancer Intervention\" per turn.",
+                CardType::TRAP,
+            ),
+            (
+                "Magicians' Combination",
+                "Once per turn, when a card or effect is activated (except during the Damage Step): You can Tribute 1 \"Dark Magician\" or 1 \"Dark Magician Girl\"; Special Summon 1 \"Dark Magician\" or 1 \"Dark Magician Girl\" from your hand or GY, with a different name from the Tributed monster, and if you do, negate that activated effect. If this face-up card is sent from the Spell & Trap Zone to the GY: You can destroy 1 card on the field.",
+                CardType::TRAP | CardType::CONTINUOUS,
+            ),
+            (
+                "Chain Hole",
+                "When your opponent activates a monster effect in response to a card or effect activation: Negate that opponent's effect, then, your opponent can banish 1 card from their hand or Deck with the same original name as that negated card. If they did not, you can banish 1 random card from their hand.",
+                CardType::TRAP,
+            ),
+            (
+                "Springans Interluder",
+                "When your opponent activates a card or effect: You can return 1 \"Springans\" Xyz Monster you control to the Extra Deck, then apply 1 of these effects.\n● Negate that activated effect.\n● Special Summon 1 Level 8 monster from your GY.",
+                CardType::TRAP | CardType::CONTINUOUS,
+            ),
+            (
+                "Branded Befallen",
+                "Once per turn, when your opponent activates a card or effect that targets 1 \"Bystial\" monster you control (and no other cards), or when your opponent activates a card or effect in response to the activation of your \"Bystial\" monster effect: You can target 1 LIGHT or DARK monster in either GY; banish it, and if you do, negate that activated effect.",
+                CardType::TRAP | CardType::CONTINUOUS,
+            ),
+            (
+                "Mitsu the Insect Ninja",
+                "If you control a \"Ninja\" card or a face-down Defense Position monster: You can Special Summon this card from your hand. When your opponent activates a monster effect (Quick Effect): You can target 1 face-down Defense Position monster you control; change it to face-up Defense Position, and if you do, change this card to face-down Defense Position, then, if the targeted monster was a \"Ninja\" monster, except \"Mitsu the Insect Ninja\", negate that opponent's activated effect. You can only use each effect of \"Mitsu the Insect Ninja\" once per turn.",
+                CardType::MONSTER | CardType::EFFECT,
+            ),
+            (
+                "Icy Breeze Refrain",
+                "Activate 1 of the following effects.\n● Target 1 \"Windwitch\" monster in your GY; Special Summon it in Defense Position.\n● When your opponent activates a card or effect in response to your \"Windwitch\" monster's effect activation: Negate that opponent's effect.\nYou can only activate 1 \"Icy Breeze Refrain\" per turn.",
+                CardType::TRAP,
+            ),
+            (
+                "Virakam, the Divine Spirit of Artifice",
+                "When your opponent activates a card or effect in response to your Fusion Monster's effect activation (Quick Effect): You can banish this card you control, and if you do, negate that opponent's effect, and if you do that, banish it.",
+                CardType::MONSTER | CardType::EFFECT,
+            ),
+            (
+                "Stardust Dragon - Victim Sanctuary",
+                "1 Tuner + 1+ non-Tuner monsters\nWhen your opponent activates a card or effect in response to your card or effect activation (Quick Effect): You can Tribute this card; negate that opponent's effect, and if you do, destroy that card.",
+                CardType::MONSTER | CardType::SYNCHRO | CardType::EFFECT,
+            ),
+            (
+                "Live☆Twin Lil-la Sweet",
+                "When your opponent activates a card or effect in response to your \"Live☆Twin\" card or effect activation (Quick Effect): You can discard this card; negate that opponent's effect.",
+                CardType::MONSTER | CardType::EFFECT,
+            ),
+        ];
+        for (name, text, card_type) in expanded_unrestricted_cases {
+            let doc = compile_card_text(text, Some(card_type), None);
+            let neg = doc
+                .all_visual_steps()
+                .into_iter()
+                .find(|s| s.action == ActionKind::Negate)
+                .unwrap_or_else(|| panic!("{name} must emit a Negate step"));
+            assert!(
+                neg.is_any_zone_activation,
+                "{name} must be is_any_zone_activation == true (got step: {neg:?})"
+            );
+        }
+
+        // Zalen the Shackled Dragon (#4891376): both `Negate the first effect` and `Negate the second effect`
+        let zalen_doc = compile_card_text(
+            "1 Tuner + 1+ Synchro Monsters\nIf this card you control would be used as Synchro Material, you can treat it as a non-Tuner. When a card or effect is activated in response to another card or effect activation (Quick Effect): You can activate 1 of these effects;\n● Negate the first effect, and if you do, destroy that card.\n● Negate the second effect, and if you do, destroy that card.\nYou can only use this effect of \"Zalen the Shackled Dragon\" once per turn.",
+            Some(CardType::MONSTER | CardType::SYNCHRO | CardType::EFFECT),
+            None,
+        );
+        let zalen_negates: Vec<&VisualStep> = zalen_doc
+            .all_visual_steps()
+            .into_iter()
+            .filter(|s| s.action == ActionKind::Negate)
+            .collect();
+        assert_eq!(zalen_negates.len(), 2);
+        assert!(
+            zalen_negates.iter().all(|n| n.is_any_zone_activation),
+            "Zalen's `Negate the first/second effect` bullets must both be is_any_zone_activation == true"
+        );
+
+        // Sinful Spoils of Betrayal - Silvera (#38511382): Effect 1 targeted `negate its effects`
+        // must stay false, while Effect 2 `negate that opponent's effect` must be true.
+        let silvera_doc = compile_card_text(
+            "Send 1 \"Diabellstar\" monster from your hand or face-up field to the GY, then target 1 face-up card on the field; negate its effects. When your opponent activates a card or effect in response to your \"Diabellstar\" monster effect or your \"Sinful Spoils\" Spell/Trap Card or effect activation: You can banish this card from your GY; negate that opponent's effect. You can only use 1 \"Sinful Spoils of Betrayal - Silvera\" effect per turn, and only once that turn.",
+            Some(CardType::TRAP),
+            None,
+        );
+        let silvera_negates: Vec<&VisualStep> = silvera_doc
+            .all_visual_steps()
+            .into_iter()
+            .filter(|s| s.action == ActionKind::Negate)
+            .collect();
+        assert_eq!(silvera_negates.len(), 2);
+        assert!(
+            !silvera_negates[0].is_any_zone_activation,
+            "Silvera Effect 1 targeted `negate its effects` must NOT be is_any_zone_activation"
+        );
+        assert!(
+            silvera_negates[1].is_any_zone_activation,
+            "Silvera Effect 2 `negate that opponent's effect` must be is_any_zone_activation == true"
+        );
+
+        // Number 90 (#8165596) follow-up `destroy that card` and Linguriboh (#24842059) follow-up `banish it`
+        let n90_doc = compile_card_text(
+            "2 Level 8 monsters\n● When an opponent's monster activates its effect (Quick Effect): You can detach 1 material from this card; negate that monster's effect, and if the detached material was a \"Galaxy\" card, destroy that card.",
+            Some(CardType::MONSTER | CardType::XYZ | CardType::EFFECT),
+            None,
+        );
+        let n90_destroy = n90_doc
+            .all_visual_steps()
+            .into_iter()
+            .find(|s| s.move_reason == Some(MoveReason::Destroy))
+            .expect("Number 90 destroy step");
+        assert!(n90_destroy.is_anaphoric);
+        assert_eq!(
+            n90_destroy.from_controller,
+            TargetController::OpponentControl
+        );
+        assert_eq!(n90_destroy.to_controller, TargetController::OpponentControl);
+        assert_eq!(n90_destroy.to_zone, Some(DuelZone::GY));
+
+        let linguri_doc = compile_card_text(
+            "1 Level 4 or lower Cyberse monster\nWhen your opponent activates a Trap Card (Quick Effect): You can Tribute this card; negate that card's effect, and if you do, banish it.",
+            Some(CardType::MONSTER | CardType::LINK | CardType::EFFECT),
+            None,
+        );
+        let linguri_banish = linguri_doc
+            .all_visual_steps()
+            .into_iter()
+            .find(|s| s.move_reason == Some(MoveReason::Banish))
+            .expect("Linguriboh banish step");
+        assert!(linguri_banish.is_anaphoric);
+        assert_eq!(
+            linguri_banish.from_controller,
+            TargetController::OpponentControl
+        );
+        assert_eq!(
+            linguri_banish.to_controller,
+            TargetController::OpponentControl
+        );
+        assert_eq!(linguri_banish.to_zone, Some(DuelZone::Banished));
+
+        // 14. Chef's Special Recipe (#87955518): trailing subordinate `if you control a monster...`
+        // guard must NOT leak SelfControl or physical MonsterZone source onto `destroy that card`.
+        let recipe_doc = compile_card_text(
+            "When a Spell/Trap Card, or monster effect, is activated while you control a \"Nouvelles\" Ritual Monster: Negate the activation, then you can destroy that card if you control a monster that was Special Summoned by the effect of a \"Nouvelles\" monster. If you Special Summon \"Hungry Burger\": You can banish this card from your GY; Tribute as many monsters your opponent controls as possible. You can only use each effect of \"Chef's Special Recipe\" once per turn.",
+            Some(CardType::TRAP | CardType::COUNTER),
+            None,
+        );
+        let recipe_steps = recipe_doc.all_visual_steps();
+        let recipe_neg = recipe_steps
+            .iter()
+            .copied()
+            .find(|s| s.action == ActionKind::Negate)
+            .expect("Chef's Special Recipe negate step");
+        let recipe_destroy = recipe_steps
+            .iter()
+            .copied()
+            .find(|s| s.move_reason == Some(MoveReason::Destroy))
+            .expect("Chef's Special Recipe destroy step");
+        assert!(
+            recipe_neg.is_any_zone_activation,
+            "Chef's Special Recipe Negate step must be is_any_zone_activation == true"
+        );
+        assert!(
+            recipe_destroy.is_anaphoric,
+            "Chef's Special Recipe `destroy that card if you control...` must remain is_anaphoric == true"
+        );
+        assert_eq!(recipe_destroy.conjunction, Some(ConjunctionKind::Then));
+        assert_eq!(
+            recipe_destroy.from_controller,
+            TargetController::OpponentControl,
+            "Trailing `if you control a monster...` must NOT force SelfControl onto `destroy that card`"
+        );
+        assert_eq!(
+            recipe_destroy.to_controller,
+            TargetController::OpponentControl,
+            "Chef's Special Recipe `destroy that card` must send to Opponent's GY"
+        );
+        assert_eq!(recipe_destroy.to_zone, Some(DuelZone::GY));
+
+        // 15. Passive-voice unrestricted activation omni-negate:
+        // Ame no Murakumo no Mitsurugi (#19899073): `"your opponent can discard 1 card, or that effect is negated."`
+        let murakumo_doc = compile_card_text(
+            "You can Ritual Summon this card with \"Mitsurugi Ritual\". If this card is Special Summoned: You can destroy all monsters your opponent controls. When your opponent activates a card or effect (Quick Effect): You can activate this effect; your opponent can discard 1 card, or that effect is negated. If this card is Tributed: You can add 1 \"Mitsurugi\" card from your Deck to your hand, except \"Ame no Murakumo no Mitsurugi\", then you can Special Summon this card. You can only use each effect of \"Ame no Murakumo no Mitsurugi\" once per turn.",
+            Some(CardType::MONSTER | CardType::RITUAL | CardType::EFFECT),
+            None,
+        );
+        let murakumo_neg = murakumo_doc
+            .all_visual_steps()
+            .into_iter()
+            .find(|s| s.action == ActionKind::Negate)
+            .expect("Ame no Murakumo no Mitsurugi negate step");
+        assert!(
+            murakumo_neg.is_any_zone_activation,
+            "Ame no Murakumo no Mitsurugi passive `that effect is negated` must set is_any_zone_activation == true"
+        );
+
+        // Passive-voice helper classification invariants (explicit, singular, and rejected forms)
+        for (clause, expected) in [
+            (
+                "the activation is negated.",
+                NegateActivationObjectKind::ExplicitActivationOrActivatedEffect,
+            ),
+            (
+                "that activation is negated.",
+                NegateActivationObjectKind::ExplicitActivationOrActivatedEffect,
+            ),
+            (
+                "its activation is negated.",
+                NegateActivationObjectKind::ExplicitActivationOrActivatedEffect,
+            ),
+            (
+                "that activated effect is negated.",
+                NegateActivationObjectKind::ExplicitActivationOrActivatedEffect,
+            ),
+            (
+                "that opponent's activated effect is negated.",
+                NegateActivationObjectKind::ExplicitActivationOrActivatedEffect,
+            ),
+            (
+                "the monster's activated effect is negated.",
+                NegateActivationObjectKind::ExplicitActivationOrActivatedEffect,
+            ),
+            (
+                "your opponent can discard 1 card, or that effect is negated.",
+                NegateActivationObjectKind::SingularEffect,
+            ),
+            (
+                "the effect is negated.",
+                NegateActivationObjectKind::SingularEffect,
+            ),
+            (
+                "its effect is negated.",
+                NegateActivationObjectKind::SingularEffect,
+            ),
+            (
+                "that card's effect is negated.",
+                NegateActivationObjectKind::SingularEffect,
+            ),
+            // Must reject plural, `(s)`, self, target, and genitive passive forms
+            (
+                "their effects are negated.",
+                NegateActivationObjectKind::None,
+            ),
+            (
+                "that Effect Monster's effects are negated.",
+                NegateActivationObjectKind::None,
+            ),
+            (
+                "its effect(s) is negated.",
+                NegateActivationObjectKind::None,
+            ),
+            ("this effect is negated.", NegateActivationObjectKind::None),
+            (
+                "that target's effect is negated.",
+                NegateActivationObjectKind::None,
+            ),
+            (
+                "the effect of 1 monster is negated.",
+                NegateActivationObjectKind::None,
+            ),
+        ] {
+            let toks = crate::lexer::tokenize_psct(clause);
+            assert_eq!(
+                classify_negate_activation_object(&toks),
+                expected,
+                "Passive negate classification mismatch for `{clause}`"
+            );
+        }
+
+        // Passive plural/field negates must remain is_any_zone_activation == false:
+        // Number 106: Giant Hand (#63746411) and Vampire Voivode (#4918855) Effect 1
+        let giant_hand_doc = compile_card_text(
+            "2 Level 4 monsters\nWhen a monster effect is activated on your opponent's field (Quick Effect): You can detach 2 materials from this card, then target 1 Effect Monster your opponent controls; while this monster is face-up on the field, that Effect Monster's effects are negated, also it cannot change its battle position.",
+            Some(CardType::MONSTER | CardType::XYZ | CardType::EFFECT),
+            None,
+        );
+        let giant_hand_neg = giant_hand_doc
+            .all_visual_steps()
+            .into_iter()
+            .find(|s| s.action == ActionKind::Negate)
+            .expect("Number 106: Giant Hand negate step");
+        assert!(
+            !giant_hand_neg.is_any_zone_activation,
+            "Number 106: Giant Hand passive plural field negate must stay is_any_zone_activation == false"
+        );
+
+        let voivode_doc = compile_card_text(
+            "If this card is Normal Summoned: You can target up to 2 monsters in your opponent's GY; Special Summon those monsters to your field in Defense Position, but their effects are negated. When a monster's effect is activated, while a monster(s) with its same name is in the GY(s) (Quick Effect): You can negate the activation.",
+            Some(CardType::MONSTER | CardType::EFFECT),
+            None,
+        );
+        let voivode_neg_steps: Vec<_> = voivode_doc
+            .all_visual_steps()
+            .into_iter()
+            .filter(|s| s.action == ActionKind::Negate)
+            .collect();
+        assert_eq!(voivode_neg_steps.len(), 2);
+        assert!(
+            !voivode_neg_steps[0].is_any_zone_activation,
+            "Vampire Voivode Effect 1 `but their effects are negated` must stay is_any_zone_activation == false"
+        );
+        assert!(
+            voivode_neg_steps[1].is_any_zone_activation,
+            "Vampire Voivode Effect 2 `negate the activation` must be is_any_zone_activation == true"
+        );
+
+        // 16. Trailing condition guard stripping must not corrupt leading condition slice calculation:
+        // When a self-targeting `PlaceInZone` has no leading condition, mentions a destination zone
+        // in its main action (`in your Spell & Trap Zone`), and has a long trailing `if ...` guard,
+        // `lead_cond_slice` must stay empty instead of slicing tokens from the main action clause.
+        let trailing_self_doc = compile_card_text(
+            "During your Main Phase: You can place this card face-up in your Spell & Trap Zone if you control a monster and your opponent controls a monster.",
+            Some(CardType::MONSTER | CardType::EFFECT),
+            None,
+        );
+        let trailing_self_step = trailing_self_doc
+            .all_visual_steps()
+            .into_iter()
+            .find(|s| s.to_zone == Some(DuelZone::SpellTrapZone))
+            .expect("trailing-condition self PlaceInZone step");
+        assert!(trailing_self_step.targets_self);
+        assert_eq!(
+            trailing_self_step.from_zones,
+            vec![DuelZone::Field],
+            "Main-action destination zone must not leak into lead_cond_slice when a trailing `if` guard is stripped"
+        );
+
+        // 17. Authoritative Chain Link follow-up persistence (`is_any_zone_activation_followup`):
+        // - True omni-negate follow-ups (`destroy that card` on Dragoon) persist `true`.
+        // - Follow-ups referring to an unrelated cost target (`banish that target` / `destroy that target`)
+        //   or naming an explicit opponent source zone (`from their GY`) must persist `false`.
+        assert!(
+            dragoon_destroy.is_any_zone_activation_followup,
+            "Dragoon `destroy that card` must persist is_any_zone_activation_followup == true"
+        );
+        assert!(
+            !dragoon_neg.is_any_zone_activation_followup,
+            "Dragoon negate step itself must keep is_any_zone_activation_followup == false"
+        );
+        assert!(
+            !dragoon_atk.is_any_zone_activation_followup,
+            "Dragoon self ATK gain must keep is_any_zone_activation_followup == false"
+        );
+
+        let unrelated_gy_target_doc = compile_card_text(
+            "When your opponent activates a card or effect (Quick Effect): Target 1 monster in your opponent's GY; negate the activation, and if you do, banish that target.",
+            Some(CardType::MONSTER | CardType::EFFECT),
+            None,
+        );
+        let unrelated_gy_steps = unrelated_gy_target_doc.all_visual_steps();
+        let unrelated_gy_neg = unrelated_gy_steps
+            .iter()
+            .copied()
+            .find(|s| s.action == ActionKind::Negate)
+            .expect("Unrelated GY target negate step");
+        let unrelated_gy_ban = unrelated_gy_steps
+            .iter()
+            .copied()
+            .find(|s| s.move_reason == Some(MoveReason::Banish))
+            .expect("Unrelated GY target banish step");
+        assert!(
+            unrelated_gy_neg.is_any_zone_activation,
+            "Step 2 (`negate the activation`) must be is_any_zone_activation == true"
+        );
+        assert!(
+            !unrelated_gy_ban.is_any_zone_activation_followup,
+            "Step 3 (`banish that target`) refers to the cost target in GY and must set is_any_zone_activation_followup == false"
+        );
+        assert_eq!(unrelated_gy_ban.from_zones, vec![DuelZone::GY]);
+        assert_eq!(unrelated_gy_ban.to_zone, Some(DuelZone::Banished));
+        assert_eq!(
+            unrelated_gy_ban.from_controller,
+            TargetController::OpponentControl
+        );
+        assert_eq!(
+            unrelated_gy_ban.to_controller,
+            TargetController::OpponentControl
+        );
+
+        let unrelated_field_target_doc = compile_card_text(
+            "When your opponent activates a card or effect (Quick Effect): Target 1 face-up monster your opponent controls; negate the activation, and if you do, destroy that target.",
+            Some(CardType::MONSTER | CardType::EFFECT),
+            None,
+        );
+        let unrelated_field_steps = unrelated_field_target_doc.all_visual_steps();
+        let unrelated_field_neg = unrelated_field_steps
+            .iter()
+            .copied()
+            .find(|s| s.action == ActionKind::Negate)
+            .expect("Unrelated field target negate step");
+        let unrelated_field_des = unrelated_field_steps
+            .iter()
+            .copied()
+            .find(|s| s.move_reason == Some(MoveReason::Destroy))
+            .expect("Unrelated field target destroy step");
+        assert!(unrelated_field_neg.is_any_zone_activation);
+        assert!(
+            !unrelated_field_des.is_any_zone_activation_followup,
+            "`destroy that target` must set is_any_zone_activation_followup == false"
+        );
+        assert_eq!(unrelated_field_des.from_zones, vec![DuelZone::MonsterZone]);
+        assert_eq!(unrelated_field_des.to_zone, Some(DuelZone::GY));
+
+        let explicit_gy_followup_doc = compile_card_text(
+            "When your opponent activates a card or effect (Quick Effect): Negate the activation, and if you do, banish that card from their GY.",
+            Some(CardType::MONSTER | CardType::EFFECT),
+            None,
+        );
+        let explicit_gy_steps = explicit_gy_followup_doc.all_visual_steps();
+        let explicit_gy_neg = explicit_gy_steps
+            .iter()
+            .copied()
+            .find(|s| s.action == ActionKind::Negate)
+            .expect("Explicit GY follow-up negate step");
+        let explicit_gy_ban = explicit_gy_steps
+            .iter()
+            .copied()
+            .find(|s| s.move_reason == Some(MoveReason::Banish))
+            .expect("Explicit GY follow-up banish step");
+        assert!(explicit_gy_neg.is_any_zone_activation);
+        assert!(
+            !explicit_gy_ban.is_any_zone_activation_followup,
+            "Anaphoric follow-up naming explicit opponent GY source must set is_any_zone_activation_followup == false"
+        );
+        assert_eq!(explicit_gy_ban.from_zones, vec![DuelZone::GY]);
     }
 }

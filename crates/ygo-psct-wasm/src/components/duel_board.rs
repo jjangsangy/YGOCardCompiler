@@ -132,6 +132,17 @@ pub const EMZ_SLOTS: [EmzSlotSpec; 2] = [
     },
 ];
 
+/// Center-corridor floating **Chain Link / Activated Card** (`Any Zone`) node for unrestricted
+/// activation negates (e.g., omni-negates responding to cards/effects activated from Field, Hand,
+/// GY, or Banished). Sits cleanly in the 124×108 px corridor between `EMZ Left` (`x..298`) and
+/// `EMZ Right` (`422..`), and between `OPP MZ` (`..286`) and `PLAYER MZ` (`394..`).
+pub const CHAIN_LINK_NODE_CX: i32 = PLAYMAT_CENTER_X;
+pub const CHAIN_LINK_NODE_CY: i32 = PLAYMAT_CENTER_Y;
+pub const CHAIN_LINK_NODE_W: i32 = 104;
+pub const CHAIN_LINK_NODE_H: i32 = 88;
+pub const CHAIN_LINK_NODE_X: i32 = CHAIN_LINK_NODE_CX - CHAIN_LINK_NODE_W / 2;
+pub const CHAIN_LINK_NODE_Y: i32 = CHAIN_LINK_NODE_CY - CHAIN_LINK_NODE_H / 2;
+
 /// Declarative geometry and rim-header layout for a single `(BoardSide, DuelZone)` on the 2-player playmat.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct BoardZoneSpec {
@@ -393,10 +404,10 @@ pub const BOARD_ZONE_SPECS: [BoardZoneSpec; 16] = [
     mirror_opponent_zone_spec(PLAYER_DECK_SPEC, "OPP DECK", "O.DCK", "Main Deck"),
 ];
 
-/// Looks up the physical `BoardZoneSpec` for `(side, zone)` in $O(1)$.
-/// `DuelZone::XyzMaterial` resolves directly onto `MonsterZone` without a standalone box.
+/// Maps `(side, zone)` to its physical slot index in `BOARD_ZONE_SPECS` (`0..16`).
+/// `DuelZone::XyzMaterial` maps directly onto `MonsterZone`.
 #[inline]
-pub const fn board_zone_spec(side: BoardSide, zone: DuelZone) -> &'static BoardZoneSpec {
+const fn board_zone_spec_index(side: BoardSide, zone: DuelZone) -> usize {
     let base = match zone {
         DuelZone::MonsterZone | DuelZone::XyzMaterial => 0,
         DuelZone::SpellTrapZone => 1,
@@ -411,7 +422,14 @@ pub const fn board_zone_spec(side: BoardSide, zone: DuelZone) -> &'static BoardZ
         BoardSide::Player => 0,
         BoardSide::Opponent => 8,
     };
-    &BOARD_ZONE_SPECS[base + offset]
+    base + offset
+}
+
+/// Looks up the physical `BoardZoneSpec` for `(side, zone)` in $O(1)$.
+/// `DuelZone::XyzMaterial` resolves directly onto `MonsterZone` without a standalone box.
+#[inline]
+pub const fn board_zone_spec(side: BoardSide, zone: DuelZone) -> &'static BoardZoneSpec {
+    &BOARD_ZONE_SPECS[board_zone_spec_index(side, zone)]
 }
 
 /// Multi-slot anchor port resolver that fans multiple arrows across adjacent card slots
@@ -890,17 +908,209 @@ fn is_step_disjunctive_multi_source(step: &VisualStep, route: &StepZoneRoute) ->
         && expand_step_board_zones(step, DuelZone::Field, false).len() > 1
 }
 
+/// Canonical single-step transition for the center-corridor **Chain Link / Activated Card**
+/// (`Any Zone`) state machine. Used identically across both `prior_steps` and `active_slice`
+/// so slice-level board rendering and full-list step summaries can never diverge.
+#[inline]
+fn advance_chain_link_state(step: &VisualStep, chain_anchor_active: &mut bool) -> bool {
+    if step.is_any_zone_activation {
+        *chain_anchor_active = step.to_zone.is_none();
+        true
+    } else if step.timing == StepTiming::Resolution
+        && step.conjunction.is_some()
+        && step.is_any_zone_activation_followup
+        && step.action != ActionKind::ChangeControl
+        && step.action != ActionKind::Negate
+        && !step
+            .from_zones
+            .iter()
+            .any(|z| matches!(z, DuelZone::Deck | DuelZone::ExtraDeck))
+        && step.from_controller != TargetController::SelfControl
+        && *chain_anchor_active
+    {
+        if step.to_zone.is_some() {
+            *chain_anchor_active = false;
+        }
+        true
+    } else {
+        if step.timing != StepTiming::Resolution || step.conjunction.is_none() || !step.targets_self
+        {
+            *chain_anchor_active = false;
+        }
+        false
+    }
+}
+
+/// Evaluates, per step in `active_slice`, whether its source is anchored on the center-corridor
+/// **Chain Link / Activated Card** (`Any Zone`) node rather than physical field zones.
+fn resolve_chain_link_step_flags(
+    prior_steps: &[VisualStep],
+    active_slice: &[VisualStep],
+) -> Vec<bool> {
+    let mut chain_anchor_active = false;
+    for step in prior_steps {
+        let _ = advance_chain_link_state(step, &mut chain_anchor_active);
+    }
+    let mut flags = Vec::with_capacity(active_slice.len());
+    for step in active_slice {
+        flags.push(advance_chain_link_state(step, &mut chain_anchor_active));
+    }
+    flags
+}
+
+/// Returns the prerequisite resolution step when `active_slice[step_offset]` is gated by a
+/// directional causal conjunction (`", and if you do,"` or `", then"`).
+///
+/// When the active step is a secondary intra-subclause disjunctive sibling
+/// Resolves the causal prerequisite resolution step for `step` when `step` carries a causal
+/// conjunction (`AndIfYouDo` / `Then`). For secondary steps emitted from the same
+/// `ResolutionSubClause` (`is_subclause_sibling == true`, whether disjunctive like
+/// `", then A, or B"` / `", then either A, or B"` or conjunctive/co-action like
+/// `", and if you do, A, and B"` / `", and if you do, A, but B, C"` / `", then A, and B"`),
+/// walks backward past all contiguous intra-subclause sibling steps and the leading step of that
+/// same sub-clause so every step within that sub-clause gates on the preceding sub-clause's
+/// resolution step rather than a sibling step.
+fn causal_predecessor_for_step<'a>(
+    prior_steps: &'a [VisualStep],
+    active_slice: &'a [VisualStep],
+    step_offset: usize,
+) -> Option<&'a VisualStep> {
+    let step = active_slice.get(step_offset)?;
+    if step.timing != StepTiming::Resolution
+        || !matches!(
+            step.conjunction,
+            Some(ConjunctionKind::AndIfYouDo | ConjunctionKind::Then)
+        )
+    {
+        return None;
+    }
+
+    let prior_len = prior_steps.len();
+    let step_at = |global_idx: usize| -> &'a VisualStep {
+        if global_idx < prior_len {
+            &prior_steps[global_idx]
+        } else {
+            &active_slice[global_idx - prior_len]
+        }
+    };
+
+    let mut cur = prior_len + step_offset;
+    if step.is_subclause_sibling {
+        while cur > 0 && step_at(cur).is_subclause_sibling {
+            cur -= 1;
+        }
+    }
+    if cur == 0 {
+        return None;
+    }
+    let prev = step_at(cur - 1);
+    if prev.timing == StepTiming::Resolution {
+        Some(prev)
+    } else {
+        None
+    }
+}
+
+/// Concise, player-friendly causal gate prefix derived from the prerequisite step in an
+/// `"and if you do"` or `"then"` sequence.
+#[inline]
+const fn causal_gate_prefix(prev: &VisualStep) -> &'static str {
+    match prev.move_reason {
+        Some(MoveReason::Destroy) => "If destroyed",
+        Some(MoveReason::Banish) => "If banished",
+        Some(MoveReason::Discard) => "If discarded",
+        Some(MoveReason::Tribute) => "If tributed",
+        Some(MoveReason::Send) => "If sent",
+        Some(MoveReason::SpecialSummon | MoveReason::NormalSummon) => "If summoned",
+        Some(MoveReason::Return) => "If returned",
+        Some(MoveReason::AddToHand) => "If added",
+        Some(MoveReason::Draw) => "If drawn",
+        Some(MoveReason::Set) => "If set",
+        Some(MoveReason::Attach) => "If attached",
+        Some(MoveReason::Detach) => "If detached",
+        Some(MoveReason::Equip) => "If equipped",
+        Some(MoveReason::Excavate) => "If excavated",
+        None => match prev.action {
+            ActionKind::Negate => "If negated",
+            ActionKind::ChangeStat
+            | ActionKind::ChangePosition
+            | ActionKind::ChangeLevelRankScale => "If changed",
+            ActionKind::ChangeControl => "If taken",
+            ActionKind::DamageLP => "If damaged",
+            ActionKind::RecoverLP => "If gained LP",
+            ActionKind::PayLP => "If paid",
+            ActionKind::RevealOrLook => "If revealed",
+            _ => "If resolved",
+        },
+    }
+}
+
+fn format_step_overlay_badge(
+    step: &VisualStep,
+    prev_causal_step: Option<&VisualStep>,
+    is_disjunctive_multi_src: bool,
+) -> String {
+    let verb = step_action_verb(step);
+    let or_suffix = if is_disjunctive_multi_src {
+        " (OR)"
+    } else {
+        ""
+    };
+    if let Some(prev) = prev_causal_step {
+        let gate = causal_gate_prefix(prev);
+        format!("{gate} → {verb}{or_suffix}")
+    } else {
+        let timing_label = if matches!(step.timing, StepTiming::Cost | StepTiming::Target) {
+            "Cost"
+        } else {
+            "Effect"
+        };
+        format!("{timing_label}: {verb}{or_suffix}")
+    }
+}
+
 /// Computes active-only zone states and delta/choice badges scoped strictly to `steps`.
 /// Inactive zones are omitted (`None`), eliminating all fake baseline counts.
 pub fn compute_active_zone_states(steps: &[VisualStep]) -> HashMap<BoardZoneKey, ZoneActiveState> {
+    let chain_flags = resolve_chain_link_step_flags(&[], steps);
+    compute_active_zone_states_with_flags(steps, &chain_flags)
+}
+
+#[cfg(test)]
+fn compute_active_zone_states_with_context(
+    prior_steps: &[VisualStep],
+    steps: &[VisualStep],
+) -> HashMap<BoardZoneKey, ZoneActiveState> {
+    let chain_flags = resolve_chain_link_step_flags(prior_steps, steps);
+    compute_active_zone_states_with_flags(steps, &chain_flags)
+}
+
+fn compute_active_zone_states_with_flags(
+    steps: &[VisualStep],
+    chain_flags: &[bool],
+) -> HashMap<BoardZoneKey, ZoneActiveState> {
     let mut states: HashMap<BoardZoneKey, ZoneActiveState> = HashMap::new();
 
-    for step in steps {
+    for (step, &is_chain_link) in steps.iter().zip(chain_flags.iter()) {
         if step.timing == StepTiming::Condition {
             continue;
         }
 
         let route = resolve_step_zone_route(step);
+
+        // Chain Link (`Any Zone`) steps originate from the center-corridor Chain Link node rather
+        // than physical field zones, so Opponent Monster/S&T zones must stay cleanly inactive while
+        // any destination zone (e.g., `O.GY` for `"destroy that card"`) still displays its delta.
+        if is_chain_link {
+            for &dst_key in &route.destinations {
+                let dst_entry = states.entry(dst_key).or_default();
+                dst_entry.is_to = true;
+                dst_entry.badge_label =
+                    format_destination_delta(step.count, &mut dst_entry.signed_delta);
+            }
+            continue;
+        }
+
         let is_disjunctive_multi_src = is_step_disjunctive_multi_source(step, &route);
 
         if step.action == ActionKind::ChangeControl
@@ -1016,11 +1226,20 @@ impl BadgeRect {
 /// Computes the pixel width of a floating transition or pulse pill badge for `text`.
 #[inline]
 pub const fn compute_floating_badge_width(text: &str) -> i32 {
-    let w = (text.len() as i32 * 56) / 10 + 18;
+    let bytes = text.as_bytes();
+    let mut chars = 0i32;
+    let mut i = 0;
+    while i < bytes.len() {
+        if (bytes[i] & 0xC0) != 0x80 {
+            chars += 1;
+        }
+        i += 1;
+    }
+    let w = (chars * 56) / 10 + 18;
     if w < 88 {
         88
-    } else if w > 212 {
-        212
+    } else if w > 224 {
+        224
     } else {
         w
     }
@@ -1109,9 +1328,18 @@ pub fn resolve_collision_free_badge_pos(
     best_pos
 }
 
+#[cfg_attr(test, derive(Debug))]
 #[derive(Clone, PartialEq)]
 struct ArcTransition {
     key: String,
+    #[cfg(test)]
+    src_x: i32,
+    #[cfg(test)]
+    src_y: i32,
+    #[cfg(test)]
+    dst_x: i32,
+    #[cfg(test)]
+    dst_y: i32,
     d_path: String,
     stroke_color: &'static str,
     marker_url: &'static str,
@@ -1124,16 +1352,569 @@ struct ArcTransition {
     show_badge: bool,
 }
 
+#[cfg_attr(test, derive(Debug))]
 #[derive(Clone, PartialEq)]
 struct PulseIndicator {
     key: String,
     cx: i32,
     cy: i32,
+    leader_y: i32,
+    is_chain_link: bool,
     badge_x: i32,
     badge_y: i32,
     badge_w: i32,
     stroke_color: &'static str,
     badge_text: String,
+}
+
+struct StepAnchorSlots {
+    port_totals: [usize; 16],
+    /// Flat list of `(src_slot, dst_slot)` for every transition across `step_routes`.
+    /// For Chain Link source transitions, `src_slot` is `0` (unused; origin is `(CHAIN_LINK_NODE_CX, CHAIN_LINK_NODE_CY)`).
+    transition_slots: Vec<(usize, usize)>,
+    /// Flat list of `src_slot` for every non-Chain-Link pulse source across `step_routes`.
+    pulse_slots: Vec<usize>,
+}
+
+/// Resolves per-step anchor port indices and per-zone port totals across `active_slice`.
+///
+/// - Chain Link steps (`chain_flags[i] == true`) anchor on the center-corridor Chain Link node
+///   and do not consume physical field-zone ports (only destination ports when moving a card).
+/// - When a physical-zone step is grammatically anaphoric (`step.is_anaphoric == true`) and shares
+///   a source physical zone with a preceding active step in `active_slice` (e.g., `Target -> Destroy`,
+///   `Target -> Negate -> Destroy`), it reuses the preceding step's exact slot index instead of
+///   allocating a new port so arrows originate directly from the same card slot.
+/// - Independent non-anaphoric steps sharing a zone continue to allocate distinct slots and fan out.
+fn resolve_step_anchor_slots(
+    active_slice: &[VisualStep],
+    step_routes: &[StepZoneRoute],
+    chain_flags: &[bool],
+) -> StepAnchorSlots {
+    let mut port_totals = [0usize; 16];
+    let mut prior_step_anchors: [Option<usize>; 16] = [None; 16];
+
+    let total_transitions: usize = step_routes
+        .iter()
+        .zip(chain_flags.iter())
+        .map(|(r, &is_cl)| {
+            if is_cl {
+                r.destinations.len()
+            } else {
+                r.transitions.len()
+            }
+        })
+        .sum();
+    let total_pulses: usize = step_routes
+        .iter()
+        .zip(chain_flags.iter())
+        .filter(|(r, &is_cl)| !is_cl && r.transitions.is_empty())
+        .map(|(r, _)| r.sources.len())
+        .sum();
+
+    let mut transition_slots = Vec::with_capacity(total_transitions);
+    let mut pulse_slots = Vec::with_capacity(total_pulses);
+
+    for ((step, route), &is_chain_link) in active_slice
+        .iter()
+        .zip(step_routes.iter())
+        .zip(chain_flags.iter())
+    {
+        if is_chain_link {
+            for &dst_k in &route.destinations {
+                let dst_zi = board_zone_spec_index(dst_k.side, dst_k.zone);
+                let dst_slot = port_totals[dst_zi];
+                port_totals[dst_zi] += 1;
+                transition_slots.push((0, dst_slot));
+            }
+            continue;
+        }
+
+        // Buffer anchors updated by this step so multiple transitions/sources inside the
+        // same step never collapse onto each other, while subsequent anaphoric steps inherit
+        // this step's exact slot index.
+        let mut step_anchors: [Option<usize>; 16] = [None; 16];
+
+        if !route.transitions.is_empty() {
+            for &(src_k, dst_k) in &route.transitions {
+                let src_zi = board_zone_spec_index(src_k.side, src_k.zone);
+                let src_slot = if step.is_anaphoric {
+                    if let Some(reused) = prior_step_anchors[src_zi] {
+                        reused
+                    } else {
+                        let slot = port_totals[src_zi];
+                        port_totals[src_zi] += 1;
+                        slot
+                    }
+                } else {
+                    let slot = port_totals[src_zi];
+                    port_totals[src_zi] += 1;
+                    slot
+                };
+                step_anchors[src_zi] = Some(src_slot);
+
+                let dst_zi = board_zone_spec_index(dst_k.side, dst_k.zone);
+                let dst_slot = port_totals[dst_zi];
+                port_totals[dst_zi] += 1;
+                step_anchors[dst_zi] = Some(dst_slot);
+
+                transition_slots.push((src_slot, dst_slot));
+            }
+        } else {
+            for &src_k in &route.sources {
+                let src_zi = board_zone_spec_index(src_k.side, src_k.zone);
+                let src_slot = if step.is_anaphoric {
+                    if let Some(reused) = prior_step_anchors[src_zi] {
+                        reused
+                    } else {
+                        let slot = port_totals[src_zi];
+                        port_totals[src_zi] += 1;
+                        slot
+                    }
+                } else {
+                    let slot = port_totals[src_zi];
+                    port_totals[src_zi] += 1;
+                    slot
+                };
+                step_anchors[src_zi] = Some(src_slot);
+                pulse_slots.push(src_slot);
+            }
+        }
+
+        for zi in 0..16 {
+            if let Some(slot) = step_anchors[zi] {
+                prior_step_anchors[zi] = Some(slot);
+            }
+        }
+    }
+
+    StepAnchorSlots {
+        port_totals,
+        transition_slots,
+        pulse_slots,
+    }
+}
+
+fn build_playmat_badge_obstacles(chain_link_active: bool) -> ([BadgeRect; 24], usize) {
+    // 1. Center-corridor side indicator (`▲ OPPONENT` / `▼ YOU`), shared EMZ slots, and optional Chain Link node
+    // 2. Every visible zone's rim header strip (protects all titles, subtitles, and corner delta pills)
+    let mut obstacles = [BadgeRect::new(0, 0, 0, 0); 24];
+    let mut obs_len = 0usize;
+    obstacles[obs_len] = BadgeRect::new(143, 322, 68, 36);
+    obs_len += 1;
+    for emz in EMZ_SLOTS {
+        obstacles[obs_len] = BadgeRect::new(emz.x, emz.y - 12, emz.w, emz.h + 14);
+        obs_len += 1;
+    }
+    if chain_link_active {
+        obstacles[obs_len] = BadgeRect::new(
+            CHAIN_LINK_NODE_X,
+            CHAIN_LINK_NODE_Y,
+            CHAIN_LINK_NODE_W,
+            CHAIN_LINK_NODE_H,
+        );
+        obs_len += 1;
+    }
+    for spec in BOARD_ZONE_SPECS.iter() {
+        obstacles[obs_len] = BadgeRect::new(spec.x, spec.rim_y, spec.w, spec.rim_h);
+        obs_len += 1;
+    }
+    (obstacles, obs_len)
+}
+
+#[cfg_attr(test, derive(Debug))]
+#[derive(Clone, PartialEq)]
+struct BoardOverlayGeometry {
+    arcs: Vec<ArcTransition>,
+    pulses: Vec<PulseIndicator>,
+    chain_link_active: bool,
+    #[cfg(test)]
+    port_totals: [usize; 16],
+}
+
+#[cfg(test)]
+fn build_board_overlays(active_slice: &[VisualStep]) -> BoardOverlayGeometry {
+    build_board_overlays_with_context(&[], active_slice)
+}
+
+/// Computes the SVG path `d` and floating-badge anchor `(anchor_x, anchor_y)` for a move/removal
+/// arc originating at the exact center of the Chain Link node `(CHAIN_LINK_NODE_CX, CHAIN_LINK_NODE_CY)`.
+///
+/// Every path exits horizontally out of the open middle band of `#chain-link-node` so neither the
+/// stroke nor its dark backdrop halo collides with `"CHAIN LINK"`, `"ANY ZONE"`, `EMZ Left`, the
+/// `"OPP MONSTER ZONES (1–5)"` rim title, or the center `▲ OPPONENT / ▼ YOU` divider badge.
+fn build_chain_link_arc_path(dst_x: i32, dst_y: i32, t_idx: usize) -> (String, (i32, i32)) {
+    let src_x = CHAIN_LINK_NODE_CX;
+    let src_y = CHAIN_LINK_NODE_CY;
+    let offset = (t_idx as i32) * 10;
+
+    if dst_x < 240 && dst_y > 286 && dst_y <= 388 {
+        // Left-flank Banish corridor (`O.BAN`): exit left from the Negate ring, thread the
+        // corridor below `EMZ Left` (`y..375`) and above `MAIN MONSTER ZONES` (`y=394..`), then
+        // sweep cleanly up into `O.BAN` while clearing `▲ OPPONENT / ▼ YOU` and `OPP MONSTER ZONES`.
+        let mid_y = (388 - offset).clamp(378, 390);
+        let c4_y = (385 - offset).clamp(368, 388);
+        let d_path = format!(
+            "M {src_x} {src_y} C 296 338, 312 394, 292 {mid_y} S 120 {c4_y}, {dst_x} {dst_y}"
+        );
+        // Midpoint of second cubic segment `(292, mid_y) -> (dst_x, dst_y)` with reflected c3 `(272, 2*mid_y - 394)`
+        let c3_y = 2 * mid_y - 394;
+        let anchor_x = (292 + 3 * 272 + 3 * 120 + dst_x) / 8;
+        let anchor_y = (mid_y + 3 * c3_y + 3 * c4_y + dst_y) / 8;
+        (d_path, (anchor_x, anchor_y))
+    } else if dst_x < 240 && dst_y < 184 {
+        // Left-flank upper Deck destination (`O.DCK`): exit horizontally left out of Chain Link,
+        // rise through the empty corridor between `EMZ Left` and `CHAIN LINK` and strictly to the
+        // right of both `OPP MONSTER ZONES (1–5)` and `OPP SPELL / TRAP & PENDULUM ZONES` rim titles
+        // (`x > 304` across `y=168..184`), then arch cleanly through the upper S&T slot band into `O.DCK`.
+        let c2_y = (220 - offset).clamp(206, 222);
+        let mid_y = (152 - offset).clamp(138, 154);
+        let c4_y = (124 - offset).clamp(108, 126);
+        let d_path = format!(
+            "M {src_x} {src_y} C 290 348, 306 {c2_y}, 316 {mid_y} S 210 {c4_y}, {dst_x} {dst_y}"
+        );
+        // Midpoint of second cubic segment `(316, mid_y) -> (dst_x, dst_y)` with reflected c3 `(326, 2*mid_y - c2_y)`
+        let c3_x = 2 * 316 - 306;
+        let c3_y = 2 * mid_y - c2_y;
+        let anchor_x = (316 + 3 * c3_x + 3 * 210 + dst_x) / 8;
+        let anchor_y = (mid_y + 3 * c3_y + 3 * c4_y + dst_y) / 8;
+        (d_path, (anchor_x, anchor_y))
+    } else if dst_x < 240 && dst_y <= 286 {
+        // Left-flank upper GY destination (`O.GY`): exit horizontally left out of Chain Link,
+        // rise through the gap between `EMZ Left` and `#chain-link-node`, cross the empty right half
+        // of the `OPP MONSTER ZONES` rim strictly clear of its left title, and arch into `O.GY`.
+        let (c1_x, c1_y, c2_x, c2_y) = (296, 344, 318, 178 - offset);
+        let d_path = format!("M {src_x} {src_y} C {c1_x} {c1_y}, {c2_x} {c2_y}, {dst_x} {dst_y}");
+        // Evaluate cubic Bezier at t = 0.72 so the floating badge sits cleanly along the upper arch
+        let t = 0.72_f32;
+        let u = 1.0 - t;
+        let ax = u * u * u * (src_x as f32)
+            + 3.0 * u * u * t * (c1_x as f32)
+            + 3.0 * u * t * t * (c2_x as f32)
+            + t * t * t * (dst_x as f32);
+        let ay = u * u * u * (src_y as f32)
+            + 3.0 * u * u * t * (c1_y as f32)
+            + 3.0 * u * t * t * (c2_y as f32)
+            + t * t * t * (dst_y as f32);
+        (d_path, (ax.round() as i32, ay.round() as i32))
+    } else if dst_x > 480 {
+        let (c1_x, c1_y, c2_x, c2_y) = if dst_y < PLAYMAT_CENTER_Y {
+            (424, 336, 402, 178 - offset)
+        } else {
+            (424, 344, 402, 502 + offset)
+        };
+        let d_path = format!("M {src_x} {src_y} C {c1_x} {c1_y}, {c2_x} {c2_y}, {dst_x} {dst_y}");
+        let anchor_x = (src_x + 3 * c1_x + 3 * c2_x + dst_x) / 8;
+        let anchor_y = (src_y + 3 * c1_y + 3 * c2_y + dst_y) / 8;
+        (d_path, (anchor_x, anchor_y))
+    } else {
+        let mid_y = (src_y + dst_y) / 2;
+        let (c1_x, c1_y, c2_x, c2_y) = if dst_y < PLAYMAT_CENTER_Y {
+            (302, 336, 302, mid_y - offset)
+        } else {
+            (418, 344, 418, mid_y + offset)
+        };
+        let d_path = format!("M {src_x} {src_y} C {c1_x} {c1_y}, {c2_x} {c2_y}, {dst_x} {dst_y}");
+        let anchor_x = (src_x + 3 * c1_x + 3 * c2_x + dst_x) / 8;
+        let anchor_y = (src_y + 3 * c1_y + 3 * c2_y + dst_y) / 8;
+        (d_path, (anchor_x, anchor_y))
+    }
+}
+
+#[cfg(test)]
+fn build_board_overlays_with_context(
+    prior_steps: &[VisualStep],
+    active_slice: &[VisualStep],
+) -> BoardOverlayGeometry {
+    let chain_flags = resolve_chain_link_step_flags(prior_steps, active_slice);
+    build_board_overlays_with_flags(prior_steps, active_slice, &chain_flags)
+}
+
+fn build_board_overlays_with_flags(
+    prior_steps: &[VisualStep],
+    active_slice: &[VisualStep],
+    chain_flags: &[bool],
+) -> BoardOverlayGeometry {
+    let step_routes: Vec<StepZoneRoute> =
+        active_slice.iter().map(resolve_step_zone_route).collect();
+    let chain_link_active = chain_flags.iter().any(|&f| f);
+    let anchor_slots = resolve_step_anchor_slots(active_slice, &step_routes, chain_flags);
+    let (obstacles, obs_len) = build_playmat_badge_obstacles(chain_link_active);
+    let obs_slice = &obstacles[..obs_len];
+
+    let mut placed_badges: Vec<BadgeRect> =
+        Vec::with_capacity(anchor_slots.pulse_slots.len() + active_slice.len() + 1);
+
+    // Pre-reserve every physical-zone pulse circle bounding box so neither sibling pulse badges
+    // nor co-located arc badges overlap any pulsing circle on the playmat.
+    let mut pre_pulse_cursor = 0usize;
+    for (route, &is_chain_link) in step_routes.iter().zip(chain_flags.iter()) {
+        if !is_chain_link && route.transitions.is_empty() {
+            for &src_key in &route.sources {
+                let slot_idx = anchor_slots.pulse_slots[pre_pulse_cursor];
+                pre_pulse_cursor += 1;
+                let total =
+                    anchor_slots.port_totals[board_zone_spec_index(src_key.side, src_key.zone)];
+                let (cx, cy) = resolve_zone_port(src_key.side, src_key.zone, slot_idx, total);
+                let circle_rect = BadgeRect::from_center(cx, cy, 40, 36);
+                if !placed_badges.contains(&circle_rect) {
+                    placed_badges.push(circle_rect);
+                }
+            }
+        }
+    }
+
+    let mut arcs: Vec<ArcTransition> = Vec::with_capacity(anchor_slots.transition_slots.len());
+    let mut pulses: Vec<PulseIndicator> =
+        Vec::with_capacity(anchor_slots.pulse_slots.len() + usize::from(chain_link_active));
+    let mut trans_cursor = 0usize;
+    let mut pulse_cursor = 0usize;
+
+    for (step_offset, ((step, route), &is_chain_link)) in active_slice
+        .iter()
+        .zip(step_routes.iter())
+        .zip(chain_flags.iter())
+        .enumerate()
+    {
+        let is_cost_or_target = matches!(step.timing, StepTiming::Cost | StepTiming::Target);
+        let stroke_color = if is_cost_or_target {
+            "#F59E0B"
+        } else {
+            "#38BDF8"
+        };
+        let marker_url = if is_cost_or_target {
+            "url(#arrow-cost)"
+        } else {
+            "url(#arrow-effect)"
+        };
+        let prev_causal = causal_predecessor_for_step(prior_steps, active_slice, step_offset);
+        let is_disjunctive = !is_chain_link && is_step_disjunctive_multi_source(step, route);
+        let badge_text = format_step_overlay_badge(step, prev_causal, is_disjunctive);
+        let badge_w = compute_floating_badge_width(&badge_text);
+        let mut badge_text_opt = Some(badge_text);
+
+        if is_chain_link {
+            let src_x = CHAIN_LINK_NODE_CX;
+            let src_y = CHAIN_LINK_NODE_CY;
+            if !route.destinations.is_empty() {
+                for (t_idx, &dst_key) in route.destinations.iter().enumerate() {
+                    let (_, dst_slot) = anchor_slots.transition_slots[trans_cursor];
+                    trans_cursor += 1;
+                    let dst_total =
+                        anchor_slots.port_totals[board_zone_spec_index(dst_key.side, dst_key.zone)];
+                    let (dst_x, dst_y) =
+                        resolve_zone_port(dst_key.side, dst_key.zone, dst_slot, dst_total);
+                    let (d_path, (anchor_x, anchor_y)) =
+                        build_chain_link_arc_path(dst_x, dst_y, t_idx);
+                    let show_badge = t_idx == 0;
+                    let (badge_x, badge_y) = if show_badge {
+                        let pos = resolve_collision_free_badge_pos(
+                            anchor_x,
+                            anchor_y,
+                            badge_w,
+                            18,
+                            obs_slice,
+                            &placed_badges,
+                        );
+                        placed_badges.push(BadgeRect::from_center(pos.0, pos.1, badge_w, 18));
+                        pos
+                    } else {
+                        (anchor_x, anchor_y)
+                    };
+
+                    arcs.push(ArcTransition {
+                        key: format!("arc-{step_offset}-{t_idx}"),
+                        #[cfg(test)]
+                        src_x,
+                        #[cfg(test)]
+                        src_y,
+                        #[cfg(test)]
+                        dst_x,
+                        #[cfg(test)]
+                        dst_y,
+                        d_path,
+                        stroke_color,
+                        marker_url,
+                        anchor_x,
+                        anchor_y,
+                        badge_x,
+                        badge_y,
+                        badge_w,
+                        badge_text: if show_badge {
+                            badge_text_opt.take().unwrap_or_default()
+                        } else {
+                            String::new()
+                        },
+                        show_badge,
+                    });
+                }
+            } else {
+                // Place Chain Link pulse badge cleanly in the clear Opponent MZ slot band directly
+                // above the Chain Link node (with a subtle vertical leader from the top rim).
+                let ideal_bx = CHAIN_LINK_NODE_CX;
+                let ideal_by = 235;
+                let (badge_x, badge_y) = resolve_collision_free_badge_pos(
+                    ideal_bx,
+                    ideal_by,
+                    badge_w,
+                    18,
+                    obs_slice,
+                    &placed_badges,
+                );
+                placed_badges.push(BadgeRect::from_center(badge_x, badge_y, badge_w, 18));
+                let leader_y = if badge_y < CHAIN_LINK_NODE_CY {
+                    CHAIN_LINK_NODE_Y
+                } else {
+                    CHAIN_LINK_NODE_Y + CHAIN_LINK_NODE_H
+                };
+                pulses.push(PulseIndicator {
+                    key: format!("pulse-{step_offset}-cl"),
+                    cx: src_x,
+                    cy: src_y,
+                    leader_y,
+                    is_chain_link: true,
+                    badge_x,
+                    badge_y,
+                    badge_w,
+                    stroke_color,
+                    badge_text: badge_text_opt.take().unwrap_or_default(),
+                });
+            }
+            continue;
+        }
+
+        if !route.transitions.is_empty() {
+            for (t_idx, &(src_key, dst_key)) in route.transitions.iter().enumerate() {
+                let (src_slot, dst_slot) = anchor_slots.transition_slots[trans_cursor];
+                trans_cursor += 1;
+                let src_total =
+                    anchor_slots.port_totals[board_zone_spec_index(src_key.side, src_key.zone)];
+                let dst_total =
+                    anchor_slots.port_totals[board_zone_spec_index(dst_key.side, dst_key.zone)];
+                let (src_x, src_y) =
+                    resolve_zone_port(src_key.side, src_key.zone, src_slot, src_total);
+                let (dst_x, dst_y) =
+                    resolve_zone_port(dst_key.side, dst_key.zone, dst_slot, dst_total);
+                let arc_offset = (step_offset as i32) * 18 + (t_idx as i32) * 12;
+                let mid_x = (src_x + dst_x) / 2;
+                let mid_y = (src_y + dst_y) / 2;
+
+                let (ctrl_x, ctrl_y) = if (src_y - dst_y).abs() <= 10 {
+                    let dy = if src_y >= PLAYMAT_CENTER_Y {
+                        -32 - arc_offset
+                    } else {
+                        32 + arc_offset
+                    };
+                    (mid_x, mid_y + dy)
+                } else if (src_x - dst_x).abs() <= 20 {
+                    let dx = if src_x >= PLAYMAT_CENTER_X {
+                        -38 - arc_offset
+                    } else {
+                        38 + arc_offset
+                    };
+                    (mid_x + dx, mid_y)
+                } else {
+                    let dy = if mid_y >= PLAYMAT_CENTER_Y {
+                        -26 - arc_offset
+                    } else {
+                        26 + arc_offset
+                    };
+                    (mid_x, mid_y + dy)
+                };
+
+                let d_path = format!("M {src_x} {src_y} Q {ctrl_x} {ctrl_y} {dst_x} {dst_y}");
+                let anchor_x = (src_x + 2 * ctrl_x + dst_x) / 4;
+                let anchor_y = (src_y + 2 * ctrl_y + dst_y) / 4;
+                let show_badge = t_idx == 0;
+                let (badge_x, badge_y) = if show_badge {
+                    let pos = resolve_collision_free_badge_pos(
+                        anchor_x,
+                        anchor_y,
+                        badge_w,
+                        18,
+                        obs_slice,
+                        &placed_badges,
+                    );
+                    placed_badges.push(BadgeRect::from_center(pos.0, pos.1, badge_w, 18));
+                    pos
+                } else {
+                    (anchor_x, anchor_y)
+                };
+
+                arcs.push(ArcTransition {
+                    key: format!("arc-{step_offset}-{t_idx}"),
+                    #[cfg(test)]
+                    src_x,
+                    #[cfg(test)]
+                    src_y,
+                    #[cfg(test)]
+                    dst_x,
+                    #[cfg(test)]
+                    dst_y,
+                    d_path,
+                    stroke_color,
+                    marker_url,
+                    anchor_x,
+                    anchor_y,
+                    badge_x,
+                    badge_y,
+                    badge_w,
+                    badge_text: if show_badge {
+                        badge_text_opt.take().unwrap_or_default()
+                    } else {
+                        String::new()
+                    },
+                    show_badge,
+                });
+            }
+        } else {
+            for (s_idx, &src_key) in route.sources.iter().enumerate() {
+                let slot_idx = anchor_slots.pulse_slots[pulse_cursor];
+                pulse_cursor += 1;
+                let total =
+                    anchor_slots.port_totals[board_zone_spec_index(src_key.side, src_key.zone)];
+                let (cx, cy) = resolve_zone_port(src_key.side, src_key.zone, slot_idx, total);
+                let show_pulse_badge = s_idx == 0;
+                let (badge_x, badge_y) = if show_pulse_badge {
+                    let pos = resolve_collision_free_badge_pos(
+                        cx,
+                        cy - 8,
+                        badge_w,
+                        18,
+                        obs_slice,
+                        &placed_badges,
+                    );
+                    placed_badges.push(BadgeRect::from_center(pos.0, pos.1, badge_w, 18));
+                    pos
+                } else {
+                    (cx, cy)
+                };
+                pulses.push(PulseIndicator {
+                    key: format!("pulse-{step_offset}-{s_idx}"),
+                    cx,
+                    cy,
+                    leader_y: cy,
+                    is_chain_link: false,
+                    badge_x,
+                    badge_y,
+                    badge_w,
+                    stroke_color,
+                    badge_text: if show_pulse_badge {
+                        badge_text_opt.take().unwrap_or_default()
+                    } else {
+                        String::new()
+                    },
+                });
+            }
+        }
+    }
+
+    BoardOverlayGeometry {
+        arcs,
+        pulses,
+        chain_link_active,
+        #[cfg(test)]
+        port_totals: anchor_slots.port_totals,
+    }
 }
 
 fn friendly_zone_name(z: DuelZone) -> &'static str {
@@ -1159,10 +1940,31 @@ fn step_action_verb(step: &VisualStep) -> &'static str {
         Some(MoveReason::Excavate) => "Excavate",
         Some(r) => r.as_str(),
         None => match step.action {
+            ActionKind::Negate => {
+                if step.is_any_zone_activation {
+                    if step.negates_summon && step.negates_activation {
+                        "Negate Summon/Act."
+                    } else if step.negates_activation {
+                        "Negate Activation"
+                    } else {
+                        "Negate Effect"
+                    }
+                } else {
+                    "Negate"
+                }
+            }
             ActionKind::PayLP => "Pay LP",
             ActionKind::DamageLP => "Burn Damage",
             ActionKind::RecoverLP => "Gain LP",
-            ActionKind::ChangeStat => "Change ATK/DEF",
+            ActionKind::ChangeStat => match step.sub_detail {
+                SubActionDetail::StatGain => "Gain ATK/DEF",
+                SubActionDetail::StatLose => "Lose ATK/DEF",
+                SubActionDetail::StatSetZero => "ATK/DEF to 0",
+                SubActionDetail::StatDouble => "Double ATK/DEF",
+                SubActionDetail::StatHalve => "Halve ATK/DEF",
+                SubActionDetail::StatSwitch => "Switch ATK/DEF",
+                _ => "Change ATK/DEF",
+            },
             ActionKind::ChangeLevelRankScale => "Modulate Lv/Rk/Scale",
             ActionKind::ChangePosition => "Change Position",
             ActionKind::ChangeControl => match step.sub_detail {
@@ -1255,6 +2057,11 @@ pub fn DuelBoardView(
         }
     };
 
+    let prior_steps: &[VisualStep] = if range_start <= total_steps {
+        &visual_steps[..range_start]
+    } else {
+        &[]
+    };
     let active_slice: &[VisualStep] = if range_count > 0 && range_start < total_steps {
         &visual_steps[range_start..range_start + range_count]
     } else {
@@ -1262,175 +2069,19 @@ pub fn DuelBoardView(
     };
 
     let active_indices: HashSet<usize> = (range_start..range_start + range_count).collect();
-    let zone_states = compute_active_zone_states(active_slice);
-
-    // Pre-count total anchor port usages per `BoardZoneKey` across `active_slice`
-    // so multiple arrows fan out cleanly across adjacent card slots.
-    let step_routes: Vec<StepZoneRoute> =
-        active_slice.iter().map(resolve_step_zone_route).collect();
-    let mut port_totals: HashMap<BoardZoneKey, usize> = HashMap::new();
-    for route in &step_routes {
-        if !route.transitions.is_empty() {
-            for &(src_k, dst_k) in &route.transitions {
-                *port_totals.entry(src_k).or_insert(0) += 1;
-                *port_totals.entry(dst_k).or_insert(0) += 1;
-            }
-        } else {
-            for &src_k in &route.sources {
-                *port_totals.entry(src_k).or_insert(0) += 1;
-            }
-        }
-    }
-    let mut port_cursors: HashMap<BoardZoneKey, usize> = HashMap::new();
-    let mut next_port_coords = |key: BoardZoneKey| -> (i32, i32) {
-        let total = port_totals.get(&key).copied().unwrap_or(1);
-        let cursor = port_cursors.entry(key).or_insert(0);
-        let idx = *cursor;
-        *cursor += 1;
-        resolve_zone_port(key.side, key.zone, idx, total)
+    let all_chain_link_flags = resolve_chain_link_step_flags(&[], &visual_steps);
+    let active_chain_link_flags: &[bool] = if range_count > 0 && range_start < total_steps {
+        &all_chain_link_flags[range_start..range_start + range_count]
+    } else {
+        &[]
     };
-
-    // Build stack-allocated obstacle list for collision-free floating badge placement:
-    // 1. Every visible zone's rim header strip (protects all titles, subtitles, and corner delta pills)
-    // 2. Center-corridor side indicator (`▲ OPPONENT` / `▼ YOU`) and shared EMZ slots (`EMZ L` / `EMZ R` + captions)
-    let mut obstacles = [BadgeRect::new(0, 0, 0, 0); 24];
-    let mut obs_len = 0usize;
-    obstacles[obs_len] = BadgeRect::new(143, 322, 68, 36);
-    obs_len += 1;
-    for emz in EMZ_SLOTS {
-        obstacles[obs_len] = BadgeRect::new(emz.x, emz.y - 12, emz.w, emz.h + 14);
-        obs_len += 1;
-    }
-    for spec in BOARD_ZONE_SPECS.iter() {
-        obstacles[obs_len] = BadgeRect::new(spec.x, spec.rim_y, spec.w, spec.rim_h);
-        obs_len += 1;
-    }
-    let mut placed_badges: Vec<BadgeRect> = Vec::with_capacity(8);
-
-    let mut arcs: Vec<ArcTransition> = Vec::new();
-    let mut pulses: Vec<PulseIndicator> = Vec::new();
-
-    for (step_offset, (step, route)) in active_slice.iter().zip(step_routes.iter()).enumerate() {
-        let is_cost_or_target = matches!(step.timing, StepTiming::Cost | StepTiming::Target);
-        let stroke_color = if is_cost_or_target {
-            "#F59E0B"
-        } else {
-            "#38BDF8"
-        };
-        let marker_url = if is_cost_or_target {
-            "url(#arrow-cost)"
-        } else {
-            "url(#arrow-effect)"
-        };
-        let reason_str = step_action_verb(step);
-        let timing_label = if is_cost_or_target { "Cost" } else { "Effect" };
-        let badge_text = if is_step_disjunctive_multi_source(step, route) {
-            format!("{timing_label}: {reason_str} (OR)")
-        } else {
-            format!("{timing_label}: {reason_str}")
-        };
-        let badge_w = compute_floating_badge_width(&badge_text);
-
-        if !route.transitions.is_empty() {
-            for (t_idx, &(src_key, dst_key)) in route.transitions.iter().enumerate() {
-                let (src_x, src_y) = next_port_coords(src_key);
-                let (dst_x, dst_y) = next_port_coords(dst_key);
-                let arc_offset = (step_offset as i32) * 18 + (t_idx as i32) * 12;
-                let mid_x = (src_x + dst_x) / 2;
-                let mid_y = (src_y + dst_y) / 2;
-
-                let (ctrl_x, ctrl_y) = if (src_y - dst_y).abs() <= 10 {
-                    let dy = if src_y >= PLAYMAT_CENTER_Y {
-                        -32 - arc_offset
-                    } else {
-                        32 + arc_offset
-                    };
-                    (mid_x, mid_y + dy)
-                } else if (src_x - dst_x).abs() <= 20 {
-                    let dx = if src_x >= PLAYMAT_CENTER_X {
-                        -38 - arc_offset
-                    } else {
-                        38 + arc_offset
-                    };
-                    (mid_x + dx, mid_y)
-                } else {
-                    let dy = if mid_y >= PLAYMAT_CENTER_Y {
-                        -26 - arc_offset
-                    } else {
-                        26 + arc_offset
-                    };
-                    (mid_x, mid_y + dy)
-                };
-
-                let d_path = format!("M {src_x} {src_y} Q {ctrl_x} {ctrl_y} {dst_x} {dst_y}");
-                let anchor_x = (src_x + 2 * ctrl_x + dst_x) / 4;
-                let anchor_y = (src_y + 2 * ctrl_y + dst_y) / 4;
-                let show_badge = t_idx == 0;
-                let (badge_x, badge_y) = if show_badge {
-                    let pos = resolve_collision_free_badge_pos(
-                        anchor_x,
-                        anchor_y,
-                        badge_w,
-                        18,
-                        &obstacles[..obs_len],
-                        &placed_badges,
-                    );
-                    placed_badges.push(BadgeRect::from_center(pos.0, pos.1, badge_w, 18));
-                    pos
-                } else {
-                    (anchor_x, anchor_y)
-                };
-
-                arcs.push(ArcTransition {
-                    key: format!("arc-{step_offset}-{t_idx}"),
-                    d_path,
-                    stroke_color,
-                    marker_url,
-                    anchor_x,
-                    anchor_y,
-                    badge_x,
-                    badge_y,
-                    badge_w,
-                    badge_text: badge_text.clone(),
-                    show_badge,
-                });
-            }
-        } else {
-            for (s_idx, &src_key) in route.sources.iter().enumerate() {
-                let (cx, cy) = next_port_coords(src_key);
-                placed_badges.push(BadgeRect::from_center(cx, cy, 40, 36));
-                let show_pulse_badge = s_idx == 0;
-                let (badge_x, badge_y) = if show_pulse_badge {
-                    let pos = resolve_collision_free_badge_pos(
-                        cx,
-                        cy - 8,
-                        badge_w,
-                        18,
-                        &obstacles[..obs_len],
-                        &placed_badges,
-                    );
-                    placed_badges.push(BadgeRect::from_center(pos.0, pos.1, badge_w, 18));
-                    pos
-                } else {
-                    (cx, cy)
-                };
-                pulses.push(PulseIndicator {
-                    key: format!("pulse-{step_offset}-{s_idx}"),
-                    cx,
-                    cy,
-                    badge_x,
-                    badge_y,
-                    badge_w,
-                    stroke_color,
-                    badge_text: if show_pulse_badge {
-                        badge_text.clone()
-                    } else {
-                        String::new()
-                    },
-                });
-            }
-        }
-    }
+    let zone_states = compute_active_zone_states_with_flags(active_slice, active_chain_link_flags);
+    let BoardOverlayGeometry {
+        arcs,
+        pulses,
+        chain_link_active,
+        ..
+    } = build_board_overlays_with_flags(prior_steps, active_slice, active_chain_link_flags);
 
     let emz_active = active_slice.iter().any(|st| {
         st.summon_mechanic.is_extra_deck_summon()
@@ -1686,14 +2337,16 @@ pub fn DuelBoardView(
                         "stroke-width": "1.2",
                         "stroke-dasharray": "5 4",
                     }
-                    line {
-                        x1: "306",
-                        y1: "{PLAYMAT_CENTER_Y}",
-                        x2: "414",
-                        y2: "{PLAYMAT_CENTER_Y}",
-                        stroke: "#334155",
-                        "stroke-width": "1.2",
-                        "stroke-dasharray": "5 4",
+                    if !chain_link_active {
+                        line {
+                            x1: "306",
+                            y1: "{PLAYMAT_CENTER_Y}",
+                            x2: "414",
+                            y2: "{PLAYMAT_CENTER_Y}",
+                            stroke: "#334155",
+                            "stroke-width": "1.2",
+                            "stroke-dasharray": "5 4",
+                        }
                     }
                     line {
                         x1: "488",
@@ -1927,6 +2580,37 @@ pub fn DuelBoardView(
                         }
                     }
 
+                    // Center-Corridor Floating Chain Link / Activated Card (`Any Zone`) Node frame
+                    // (Header & footer labels render above arc halos in `#chain-link-node-labels` below.)
+                    if chain_link_active {
+                        g {
+                            id: "chain-link-node",
+                            class: "chain-link-node",
+                            rect {
+                                x: "{CHAIN_LINK_NODE_X}",
+                                y: "{CHAIN_LINK_NODE_Y}",
+                                width: "{CHAIN_LINK_NODE_W}",
+                                height: "{CHAIN_LINK_NODE_H}",
+                                rx: "8",
+                                fill: "#0C1327",
+                                stroke: "#A78BFA",
+                                "stroke-width": "1.8",
+                            }
+                            // Subtle activated-card portrait silhouette centered under the Negate ring
+                            rect {
+                                x: "{CHAIN_LINK_NODE_CX - 12}",
+                                y: "{CHAIN_LINK_NODE_CY - 16}",
+                                width: "24",
+                                height: "30",
+                                rx: "3",
+                                fill: "rgba(30, 41, 59, 0.78)",
+                                stroke: "rgba(167, 139, 250, 0.48)",
+                                "stroke-width": "1.1",
+                                "stroke-dasharray": "3 2",
+                            }
+                        }
+                    }
+
                     // Dynamic Bezier Transition Overlay
                     g { id: "board-transition-layer",
                         for arc in arcs {
@@ -2012,20 +2696,26 @@ pub fn DuelBoardView(
                             {
                                 let bw = pulse.badge_w;
                                 let leader_dist_sq = (pulse.badge_x - pulse.cx).pow(2)
-                                    + (pulse.badge_y - pulse.cy).pow(2);
+                                    + (pulse.badge_y - pulse.leader_y).pow(2);
+                                let pulse_r = if pulse.is_chain_link { "14" } else { "18" };
+                                let pulse_anim = if pulse.is_chain_link {
+                                    "12;17;12"
+                                } else {
+                                    "14;24;14"
+                                };
                                 rsx! {
                                     g { key: "{pulse.key}",
                                         circle {
                                             cx: "{pulse.cx}",
                                             cy: "{pulse.cy}",
-                                            r: "18",
+                                            r: "{pulse_r}",
                                             fill: "none",
                                             stroke: "{pulse.stroke_color}",
                                             "stroke-width": "2.4",
                                             "stroke-dasharray": "5 3",
                                             animate {
                                                 "attributeName": "r",
-                                                values: "14;24;14",
+                                                values: "{pulse_anim}",
                                                 dur: "1.2s",
                                                 "repeatCount": "indefinite",
                                             }
@@ -2034,7 +2724,7 @@ pub fn DuelBoardView(
                                             if leader_dist_sq > 324 {
                                                 line {
                                                     x1: "{pulse.cx}",
-                                                    y1: "{pulse.cy}",
+                                                    y1: "{pulse.leader_y}",
                                                     x2: "{pulse.badge_x}",
                                                     y2: "{pulse.badge_y}",
                                                     stroke: "{pulse.stroke_color}",
@@ -2068,6 +2758,70 @@ pub fn DuelBoardView(
                             }
                         }
                     }
+
+                    // Render Chain Link header & footer labels above arc strokes/halos so text stays crisp
+                    if chain_link_active {
+                        g {
+                            id: "chain-link-node-labels",
+                            class: "chain-link-node-labels",
+                            rect {
+                                x: "{CHAIN_LINK_NODE_X + 1}",
+                                y: "{CHAIN_LINK_NODE_Y + 1}",
+                                width: "{CHAIN_LINK_NODE_W - 2}",
+                                height: "14",
+                                rx: "6",
+                                fill: "rgba(12, 19, 39, 0.92)",
+                                stroke: "none",
+                            }
+                            rect {
+                                x: "{CHAIN_LINK_NODE_X + 1}",
+                                y: "{CHAIN_LINK_NODE_Y + 1}",
+                                width: "{CHAIN_LINK_NODE_W - 2}",
+                                height: "14",
+                                rx: "6",
+                                fill: "rgba(167, 139, 250, 0.18)",
+                                stroke: "none",
+                            }
+                            text {
+                                x: "{CHAIN_LINK_NODE_CX}",
+                                y: "{CHAIN_LINK_NODE_Y + 11}",
+                                "text-anchor": "middle",
+                                fill: "#DDD6FE",
+                                "font-size": "7.2",
+                                "font-weight": "800",
+                                "letter-spacing": "0.08em",
+                                "CHAIN LINK"
+                            }
+                            rect {
+                                x: "{CHAIN_LINK_NODE_X + 2}",
+                                y: "{CHAIN_LINK_NODE_Y + CHAIN_LINK_NODE_H - 23}",
+                                width: "{CHAIN_LINK_NODE_W - 4}",
+                                height: "21",
+                                rx: "5",
+                                fill: "rgba(12, 19, 39, 0.92)",
+                                stroke: "none",
+                            }
+                            text {
+                                x: "{CHAIN_LINK_NODE_CX}",
+                                y: "{CHAIN_LINK_NODE_Y + CHAIN_LINK_NODE_H - 14}",
+                                "text-anchor": "middle",
+                                fill: "#7DD3FC",
+                                "font-size": "6.8",
+                                "font-weight": "800",
+                                "letter-spacing": "0.06em",
+                                "ANY ZONE"
+                            }
+                            text {
+                                x: "{CHAIN_LINK_NODE_CX}",
+                                y: "{CHAIN_LINK_NODE_Y + CHAIN_LINK_NODE_H - 4}",
+                                "text-anchor": "middle",
+                                fill: "#94A3B8",
+                                "font-size": "5.7",
+                                "font-weight": "600",
+                                "Field · Hand · GY · Banish"
+                            }
+                        }
+                    }
                 }
             }
 
@@ -2097,12 +2851,36 @@ pub fn DuelBoardView(
                                 StepTiming::Target => "Target",
                                 StepTiming::Resolution => "Effect",
                             };
-                            let step_heading = format_friendly_step_title(idx + 1, step);
-                            let from_str = format_zone_list(&step.from_zones, " / ");
-                            let zone_str = if let Some(tz) = step.to_zone {
-                                format!("{from_str} → {}", friendly_zone_name(tz))
+                            let is_cl_step = all_chain_link_flags.get(idx).copied().unwrap_or(false);
+                            let step_heading = if is_cl_step {
+                                let verb = step_action_verb(step);
+                                if step.is_any_zone_activation {
+                                    format!("Step {}: {verb} (Any Zone)", idx + 1)
+                                } else if let Some(tz) = step.to_zone {
+                                    format!(
+                                        "Step {}: {verb} Activated Card to {}",
+                                        idx + 1,
+                                        friendly_zone_name(tz)
+                                    )
+                                } else {
+                                    format!("Step {}: {verb} Activated Card", idx + 1)
+                                }
                             } else {
-                                from_str
+                                format_friendly_step_title(idx + 1, step)
+                            };
+                            let zone_str = if is_cl_step {
+                                if let Some(tz) = step.to_zone {
+                                    format!("Chain Link → {}", friendly_zone_name(tz))
+                                } else {
+                                    "Chain Link (Any Zone)".to_string()
+                                }
+                            } else {
+                                let from_str = format_zone_list(&step.from_zones, " / ");
+                                if let Some(tz) = step.to_zone {
+                                    format!("{from_str} → {}", friendly_zone_name(tz))
+                                } else {
+                                    from_str
+                                }
                             };
                             let conj_label = match step.conjunction {
                                 Some(ConjunctionKind::AndIfYouDo) => "and if you do (same time)",
@@ -2563,9 +3341,13 @@ mod tests {
             negate_scope: NegateScope::None,
             negates_summon: false,
             negates_activation: false,
+            is_any_zone_activation: false,
+            is_any_zone_activation_followup: false,
             is_self_summon_drawback: false,
             is_removal: false,
             is_disjunctive: false,
+            is_subclause_sibling: false,
+            is_anaphoric: false,
             is_plural_anaphora: false,
             sub_detail: SubActionDetail::None,
         }
@@ -3781,5 +4563,2178 @@ mod tests {
             }
             placed.push(rect);
         }
+    }
+
+    #[test]
+    fn same_card_anaphoric_anchoring_and_distinct_slot_fanout_invariants() {
+        let assert_overlay_badges_collision_free = |overlays: &BoardOverlayGeometry| {
+            let (obstacles, obs_len) = build_playmat_badge_obstacles(overlays.chain_link_active);
+            let obs_slice = &obstacles[..obs_len];
+            let mut pulse_rects: Vec<BadgeRect> = Vec::new();
+            for p in &overlays.pulses {
+                if !p.is_chain_link {
+                    let r = BadgeRect::from_center(p.cx, p.cy, 40, 36);
+                    if !pulse_rects.contains(&r) {
+                        pulse_rects.push(r);
+                    }
+                }
+            }
+            let mut label_rects: Vec<(String, BadgeRect)> = Vec::new();
+            for p in &overlays.pulses {
+                if !p.badge_text.is_empty() {
+                    label_rects.push((
+                        p.badge_text.clone(),
+                        BadgeRect::from_center(p.badge_x, p.badge_y, p.badge_w, 18),
+                    ));
+                }
+            }
+            for a in &overlays.arcs {
+                if a.show_badge && !a.badge_text.is_empty() {
+                    label_rects.push((
+                        a.badge_text.clone(),
+                        BadgeRect::from_center(a.badge_x, a.badge_y, a.badge_w, 18),
+                    ));
+                }
+            }
+            for (idx, (label, rect)) in label_rects.iter().enumerate() {
+                assert!(
+                    rect.x >= 14 && rect.x + rect.w <= PLAYMAT_WIDTH - 14,
+                    "Badge '{label}' X out of bounds: {rect:?}"
+                );
+                assert!(
+                    rect.y >= 14 && rect.y + rect.h <= PLAYMAT_HEIGHT - 14,
+                    "Badge '{label}' Y out of bounds: {rect:?}"
+                );
+                for obs in obs_slice {
+                    assert!(
+                        !rect.intersects(obs, 2),
+                        "Badge '{label}' at {rect:?} intersected rim/corridor/chain-link obstacle {obs:?}"
+                    );
+                }
+                for pr in &pulse_rects {
+                    assert!(
+                        !rect.intersects(pr, 4),
+                        "Badge '{label}' at {rect:?} intersected pulse circle {pr:?}"
+                    );
+                }
+                for (other_label, other_rect) in label_rects.iter().skip(idx + 1) {
+                    assert!(
+                        !rect.intersects(other_rect, 4),
+                        "Badge '{label}' at {rect:?} collided with '{other_label}' at {other_rect:?}"
+                    );
+                }
+            }
+        };
+
+        // 1. Red-Eyes Dark Dragoon (#37818794) Effect ④ end-to-end:
+        // Omni-negate uses the center-corridor Chain Link (`Any Zone`) node, emits ONE single
+        // Destroy arrow from the exact Chain Link Negate center into O.GY (with no false Opponent
+        // Field highlights), and surfaces `"If negated → Destroy"` & `"If destroyed → Gain ATK/DEF"`
+        // causal gates on dependent badges.
+        let dragoon_text = "\"Dark Magician\" + \"Red-Eyes Black Dragon\" or 1 Dragon Effect Monster\nCannot be destroyed by card effects. Neither player can target this card with card effects. During your Main Phase: You can destroy 1 monster your opponent controls, and if you do, inflict damage to your opponent equal to that monster's original ATK. You can use this effect a number of times per turn up to the number of Normal Monsters used as Fusion Material for this card. Once per turn, when a card or effect is activated (Quick Effect): You can discard 1 card; negate the activation, and if you do, destroy that card, and if you do, this card gains 1000 ATK.";
+        let dragoon_doc = ygo_psct_core::compile_card_text(
+            dragoon_text,
+            Some(
+                ygo_psct_core::types::CardType::MONSTER
+                    | ygo_psct_core::types::CardType::FUSION
+                    | ygo_psct_core::types::CardType::EFFECT,
+            ),
+            None,
+        );
+        let dragoon_steps: Vec<VisualStep> = dragoon_doc
+            .all_visual_steps()
+            .into_iter()
+            .cloned()
+            .collect();
+        let discard_pos = dragoon_steps
+            .iter()
+            .position(|s| {
+                s.timing == StepTiming::Cost && s.move_reason == Some(MoveReason::Discard)
+            })
+            .expect("Dragoon Effect 4 starts with Cost: Discard");
+        let effect4_full = &dragoon_steps[discard_pos..];
+        let effect4_resolution = &dragoon_steps[discard_pos + 1..];
+        assert_eq!(effect4_full.len(), 4);
+        assert_eq!(effect4_resolution.len(), 3);
+
+        let opp_mz_center = resolve_zone_port(BoardSide::Opponent, DuelZone::MonsterZone, 0, 1);
+        let opp_gy_center = resolve_zone_port(BoardSide::Opponent, DuelZone::GY, 0, 1);
+        let opp_mz_zi = board_zone_spec_index(BoardSide::Opponent, DuelZone::MonsterZone);
+        let opp_st_zi = board_zone_spec_index(BoardSide::Opponent, DuelZone::SpellTrapZone);
+        let cl_center = (CHAIN_LINK_NODE_CX, CHAIN_LINK_NODE_CY);
+
+        for slice in [effect4_resolution, effect4_full] {
+            let zone_states = compute_active_zone_states(slice);
+            assert_eq!(
+                zone_states.get(&BoardZoneKey::new(
+                    BoardSide::Opponent,
+                    DuelZone::MonsterZone
+                )),
+                None,
+                "Omni-negate must NOT falsely light up Opponent Monster Zones"
+            );
+            assert_eq!(
+                zone_states.get(&BoardZoneKey::new(
+                    BoardSide::Opponent,
+                    DuelZone::SpellTrapZone
+                )),
+                None,
+                "Omni-negate must NOT falsely light up Opponent Spell/Trap Zones"
+            );
+            assert_eq!(
+                zone_states
+                    .get(&BoardZoneKey::new(BoardSide::Opponent, DuelZone::GY))
+                    .and_then(|s| s.badge_label.as_deref()),
+                Some("+1"),
+                "Chained destroy must still mark Opponent GY as +1"
+            );
+
+            let overlays = build_board_overlays(slice);
+            assert!(overlays.chain_link_active);
+            assert_eq!(overlays.port_totals[opp_mz_zi], 0);
+            assert_eq!(overlays.port_totals[opp_st_zi], 0);
+
+            let negate_pulse = overlays
+                .pulses
+                .iter()
+                .find(|p| p.is_chain_link)
+                .expect("Negate pulse anchored on Chain Link node");
+            assert_eq!((negate_pulse.cx, negate_pulse.cy), cl_center);
+            assert_eq!(negate_pulse.badge_text, "Effect: Negate Activation");
+
+            let destroy_arcs: Vec<&ArcTransition> = overlays
+                .arcs
+                .iter()
+                .filter(|a| a.stroke_color == "#38BDF8")
+                .collect();
+            assert_eq!(
+                destroy_arcs.len(),
+                1,
+                "Omni-negate chained Destroy must emit ONE clean arrow from Chain Link to O.GY"
+            );
+            assert_eq!(
+                (destroy_arcs[0].src_x, destroy_arcs[0].src_y),
+                cl_center,
+                "Destroy arrow must originate directly from exact center of Chain Link Negate ring"
+            );
+            assert_eq!(
+                (destroy_arcs[0].dst_x, destroy_arcs[0].dst_y),
+                opp_gy_center
+            );
+            assert_eq!(destroy_arcs[0].badge_text, "If negated → Destroy");
+
+            let atk_pulse = overlays
+                .pulses
+                .iter()
+                .find(|p| !p.is_chain_link)
+                .expect("Self ATK gain pulse on Player MonsterZone");
+            assert_eq!(atk_pulse.badge_text, "If destroyed → Gain ATK/DEF");
+
+            assert_overlay_badges_collision_free(&overlays);
+        }
+
+        // 1a. Baronne de Fleur (#84815190) negate effect end-to-end:
+        let baronne_doc = ygo_psct_core::compile_card_text(
+            "1 Tuner + 1+ non-Tuner monsters\nOnce per turn: You can target 1 card on the field; destroy it. Once while face-up on the field, when a card or effect is activated (Quick Effect): You can negate the activation, and if you do, destroy that card.",
+            Some(
+                ygo_psct_core::types::CardType::MONSTER
+                    | ygo_psct_core::types::CardType::SYNCHRO
+                    | ygo_psct_core::types::CardType::EFFECT,
+            ),
+            None,
+        );
+        let baronne_steps: Vec<VisualStep> = baronne_doc
+            .all_visual_steps()
+            .into_iter()
+            .cloned()
+            .collect();
+        let baronne_neg_pos = baronne_steps
+            .iter()
+            .position(|s| s.action == ActionKind::Negate)
+            .expect("Baronne negate step");
+        let baronne_neg_slice = &baronne_steps[baronne_neg_pos..];
+        let baronne_overlays = build_board_overlays(baronne_neg_slice);
+        assert!(baronne_overlays.chain_link_active);
+        assert_eq!(baronne_overlays.pulses.len(), 1);
+        assert_eq!(
+            (baronne_overlays.pulses[0].cx, baronne_overlays.pulses[0].cy),
+            cl_center
+        );
+        assert_eq!(baronne_overlays.arcs.len(), 1);
+        assert_eq!(
+            (
+                baronne_overlays.arcs[0].src_x,
+                baronne_overlays.arcs[0].src_y
+            ),
+            cl_center
+        );
+        assert_eq!(
+            (
+                baronne_overlays.arcs[0].dst_x,
+                baronne_overlays.arcs[0].dst_y
+            ),
+            opp_gy_center
+        );
+        assert_eq!(baronne_overlays.arcs[0].badge_text, "If negated → Destroy");
+        assert_overlay_badges_collision_free(&baronne_overlays);
+
+        // 1b. Standalone sequential `, then destroy that card` frame inherits Chain Link + causal gate from prior_steps.
+        let mut neg_cl = make_step(
+            StepTiming::Resolution,
+            ActionKind::Negate,
+            None,
+            vec![DuelZone::Field],
+            None,
+            CountSpec::Exact(1),
+        );
+        neg_cl.negates_activation = true;
+        neg_cl.is_any_zone_activation = true;
+        neg_cl.from_controller = TargetController::OpponentControl;
+        let mut then_destroy = make_step(
+            StepTiming::Resolution,
+            ActionKind::Move,
+            Some(MoveReason::Destroy),
+            vec![DuelZone::Field],
+            Some(DuelZone::GY),
+            CountSpec::Exact(1),
+        );
+        then_destroy.conjunction = Some(ConjunctionKind::Then);
+        then_destroy.is_anaphoric = true;
+        then_destroy.is_any_zone_activation_followup = true;
+        then_destroy.from_controller = TargetController::OpponentControl;
+        then_destroy.to_controller = TargetController::OpponentControl;
+
+        let seq_overlays = build_board_overlays_with_context(&[neg_cl], &[then_destroy]);
+        assert!(seq_overlays.chain_link_active);
+        assert_eq!(seq_overlays.arcs.len(), 1);
+        assert_eq!(
+            (seq_overlays.arcs[0].src_x, seq_overlays.arcs[0].src_y),
+            cl_center
+        );
+        assert_eq!(
+            (seq_overlays.arcs[0].dst_x, seq_overlays.arcs[0].dst_y),
+            opp_gy_center
+        );
+        assert_eq!(seq_overlays.arcs[0].badge_text, "If negated → Destroy");
+        assert_overlay_badges_collision_free(&seq_overlays);
+
+        // 2. Generic 3-step zone-targeted chain: Target -> Negate -> Destroy on Opponent MonsterZone
+        // stays anchored on the board's Opponent MonsterZone center Slot 3 (NOT Chain Link).
+        let mut target_step = make_step(
+            StepTiming::Target,
+            ActionKind::Target,
+            None,
+            vec![DuelZone::MonsterZone],
+            None,
+            CountSpec::Exact(1),
+        );
+        target_step.from_controller = TargetController::OpponentControl;
+        target_step.affected_controller = TargetController::OpponentControl;
+
+        let mut negate_step = make_step(
+            StepTiming::Resolution,
+            ActionKind::Negate,
+            None,
+            vec![DuelZone::MonsterZone],
+            None,
+            CountSpec::Exact(1),
+        );
+        negate_step.from_controller = TargetController::OpponentControl;
+        negate_step.affected_controller = TargetController::OpponentControl;
+        negate_step.is_anaphoric = true;
+
+        let mut destroy_anaphoric = make_step(
+            StepTiming::Resolution,
+            ActionKind::Move,
+            Some(MoveReason::Destroy),
+            vec![DuelZone::MonsterZone],
+            Some(DuelZone::GY),
+            CountSpec::Exact(1),
+        );
+        destroy_anaphoric.from_controller = TargetController::OpponentControl;
+        destroy_anaphoric.to_controller = TargetController::OpponentControl;
+        destroy_anaphoric.affected_controller = TargetController::OpponentControl;
+        destroy_anaphoric.is_anaphoric = true;
+        destroy_anaphoric.conjunction = Some(ConjunctionKind::AndIfYouDo);
+
+        let chain_overlays = build_board_overlays(&[
+            target_step.clone(),
+            negate_step.clone(),
+            destroy_anaphoric.clone(),
+        ]);
+        assert!(!chain_overlays.chain_link_active);
+        assert_eq!(chain_overlays.port_totals[opp_mz_zi], 1);
+        assert_eq!(chain_overlays.pulses.len(), 2);
+        assert_eq!(chain_overlays.arcs.len(), 1);
+        assert_eq!(
+            (chain_overlays.pulses[0].cx, chain_overlays.pulses[0].cy),
+            opp_mz_center
+        );
+        assert_eq!(
+            (chain_overlays.pulses[1].cx, chain_overlays.pulses[1].cy),
+            opp_mz_center
+        );
+        assert_eq!(
+            (chain_overlays.arcs[0].src_x, chain_overlays.arcs[0].src_y),
+            opp_mz_center
+        );
+        assert_eq!(chain_overlays.arcs[0].badge_text, "If negated → Destroy");
+        assert_overlay_badges_collision_free(&chain_overlays);
+
+        // 3. Non-conditional simultaneous conjunctions (`Also` / `And`) must NOT emit `If ... →`.
+        let mut draw_also = make_step(
+            StepTiming::Resolution,
+            ActionKind::Move,
+            Some(MoveReason::Draw),
+            vec![DuelZone::Deck],
+            Some(DuelZone::Hand),
+            CountSpec::Exact(1),
+        );
+        draw_also.conjunction = Some(ConjunctionKind::Also);
+        let also_overlays = build_board_overlays(&[destroy_anaphoric.clone(), draw_also]);
+        let draw_also_arc = also_overlays
+            .arcs
+            .iter()
+            .find(|a| a.badge_text.ends_with("Draw"))
+            .expect("Also draw arc");
+        assert_eq!(draw_also_arc.badge_text, "Effect: Draw");
+
+        let mut draw_and = make_step(
+            StepTiming::Resolution,
+            ActionKind::Move,
+            Some(MoveReason::Draw),
+            vec![DuelZone::Deck],
+            Some(DuelZone::Hand),
+            CountSpec::Exact(1),
+        );
+        draw_and.conjunction = Some(ConjunctionKind::And);
+        let and_overlays = build_board_overlays(&[destroy_anaphoric.clone(), draw_and]);
+        let draw_and_arc = and_overlays
+            .arcs
+            .iter()
+            .find(|a| a.badge_text.ends_with("Draw"))
+            .expect("And draw arc");
+        assert_eq!(draw_and_arc.badge_text, "Effect: Draw");
+
+        // 4. Generic Target -> Destroy and Negate -> Banish pairs co-locate on center Slot 3
+        let td_overlays = build_board_overlays(&[target_step, destroy_anaphoric.clone()]);
+        assert_eq!(td_overlays.port_totals[opp_mz_zi], 1);
+        assert_eq!(
+            (td_overlays.pulses[0].cx, td_overlays.pulses[0].cy),
+            (td_overlays.arcs[0].src_x, td_overlays.arcs[0].src_y)
+        );
+        assert_overlay_badges_collision_free(&td_overlays);
+
+        let mut negate_first = negate_step;
+        negate_first.is_anaphoric = false;
+        let mut banish_anaphoric = destroy_anaphoric.clone();
+        banish_anaphoric.move_reason = Some(MoveReason::Banish);
+        banish_anaphoric.to_zone = Some(DuelZone::Banished);
+        let nb_overlays = build_board_overlays(&[negate_first.clone(), banish_anaphoric]);
+        assert_eq!(nb_overlays.port_totals[opp_mz_zi], 1);
+        assert_eq!(
+            (nb_overlays.pulses[0].cx, nb_overlays.pulses[0].cy),
+            (nb_overlays.arcs[0].src_x, nb_overlays.arcs[0].src_y)
+        );
+        assert_overlay_badges_collision_free(&nb_overlays);
+
+        // 5. Two independent non-anaphoric steps on the same zone MUST still allocate distinct slots and fan out
+        let mut indep_destroy = destroy_anaphoric.clone();
+        indep_destroy.is_anaphoric = false;
+        indep_destroy.conjunction = None;
+        let mut indep_banish = indep_destroy.clone();
+        indep_banish.move_reason = Some(MoveReason::Banish);
+        indep_banish.to_zone = Some(DuelZone::Banished);
+
+        let indep_overlays = build_board_overlays(&[indep_destroy, indep_banish.clone()]);
+        assert_eq!(indep_overlays.port_totals[opp_mz_zi], 2);
+        assert_eq!(indep_overlays.arcs.len(), 2);
+        assert_ne!(
+            (indep_overlays.arcs[0].src_x, indep_overlays.arcs[0].src_y),
+            (indep_overlays.arcs[1].src_x, indep_overlays.arcs[1].src_y),
+            "Independent non-anaphoric steps on the same zone must fan out to separate slots"
+        );
+        assert_eq!(
+            (indep_overlays.arcs[0].src_x, indep_overlays.arcs[0].src_y),
+            resolve_zone_port(BoardSide::Opponent, DuelZone::MonsterZone, 0, 2)
+        );
+        assert_eq!(
+            (indep_overlays.arcs[1].src_x, indep_overlays.arcs[1].src_y),
+            resolve_zone_port(BoardSide::Opponent, DuelZone::MonsterZone, 1, 2)
+        );
+
+        // 6. Mixed: co-located (Negate -> Destroy that card) + independent non-anaphoric Banish
+        // Negate & Destroy share slot 0 of 2, while independent Banish fans out to slot 1 of 2.
+        let mixed_overlays = build_board_overlays(&[negate_first, destroy_anaphoric, indep_banish]);
+        assert_eq!(mixed_overlays.port_totals[opp_mz_zi], 2);
+        assert_eq!(
+            (mixed_overlays.pulses[0].cx, mixed_overlays.pulses[0].cy),
+            (mixed_overlays.arcs[0].src_x, mixed_overlays.arcs[0].src_y)
+        );
+        assert_ne!(
+            (mixed_overlays.arcs[0].src_x, mixed_overlays.arcs[0].src_y),
+            (mixed_overlays.arcs[1].src_x, mixed_overlays.arcs[1].src_y)
+        );
+        assert_overlay_badges_collision_free(&mixed_overlays);
+
+        // 7. Toadally Awesome (#90809975): Negate -> and if you do, Destroy -> then Set.
+        // Once Destroy moves the negated card to GY (`to_zone.is_some()`), the subsequent `, then Set`
+        // step MUST NOT inherit Chain Link (both in full-card list flags and in standalone frame context).
+        let toad_doc = ygo_psct_core::compile_card_text(
+            "2 Level 2 Aqua monsters\nOnce per turn, during the Standby Phase: You can detach 1 material from this card; Special Summon 1 \"Frog\" monster from your Deck. Once per turn, when your opponent activates a Spell/Trap Card, or monster effect (Quick Effect): You can send 1 Aqua monster from your hand or face-up field to the GY; negate the activation, and if you do, destroy that card, then you can Set it to your field. If this card is sent to the GY: You can target 1 WATER monster in your GY; add it to your hand.",
+            Some(
+                ygo_psct_core::types::CardType::MONSTER
+                    | ygo_psct_core::types::CardType::XYZ
+                    | ygo_psct_core::types::CardType::EFFECT,
+            ),
+            None,
+        );
+        let toad_steps: Vec<VisualStep> =
+            toad_doc.all_visual_steps().into_iter().cloned().collect();
+        let toad_neg_idx = toad_steps
+            .iter()
+            .position(|s| s.action == ActionKind::Negate)
+            .expect("Toadally Awesome negate step");
+        let toad_destroy_idx = toad_neg_idx + 1;
+        let toad_set_idx = toad_neg_idx + 2;
+        assert_eq!(
+            toad_steps[toad_destroy_idx].move_reason,
+            Some(MoveReason::Destroy)
+        );
+        assert_eq!(toad_steps[toad_destroy_idx].to_zone, Some(DuelZone::GY));
+        assert_eq!(toad_steps[toad_set_idx].move_reason, Some(MoveReason::Set));
+        assert_eq!(
+            toad_steps[toad_set_idx].conjunction,
+            Some(ConjunctionKind::Then)
+        );
+
+        let all_toad_flags = resolve_chain_link_step_flags(&[], &toad_steps);
+        assert!(all_toad_flags[toad_neg_idx]);
+        assert!(all_toad_flags[toad_destroy_idx]);
+        assert!(
+            !all_toad_flags[toad_set_idx],
+            "Toadally Awesome `, then Set` must NOT inherit Chain Link after Destroy moved the card to GY"
+        );
+
+        let toad_set_overlays = build_board_overlays_with_context(
+            &toad_steps[..toad_set_idx],
+            &toad_steps[toad_set_idx..=toad_set_idx],
+        );
+        assert!(
+            !toad_set_overlays.chain_link_active,
+            "Standalone `, then Set` frame must NOT activate Chain Link after prior Destroy moved the card to GY"
+        );
+        assert_overlay_badges_collision_free(&toad_set_overlays);
+
+        // 8. Cross-effect boundary isolation: an independent subsequent effect starting with a
+        // non-targeted anaphoric resolution step (`conjunction == None`) right after a Chain Link
+        // negate with `to_zone == None` must NOT inherit Chain Link.
+        let mut neg_no_move = make_step(
+            StepTiming::Resolution,
+            ActionKind::Negate,
+            None,
+            vec![DuelZone::Field],
+            None,
+            CountSpec::Exact(1),
+        );
+        neg_no_move.is_any_zone_activation = true;
+        neg_no_move.negates_activation = true;
+
+        let mut next_effect_anaphoric = make_step(
+            StepTiming::Resolution,
+            ActionKind::Move,
+            Some(MoveReason::Banish),
+            vec![DuelZone::GY],
+            Some(DuelZone::Banished),
+            CountSpec::Exact(1),
+        );
+        next_effect_anaphoric.conjunction = None;
+        next_effect_anaphoric.is_anaphoric = true;
+        next_effect_anaphoric.is_any_zone_activation_followup = true;
+
+        let boundary_flags =
+            resolve_chain_link_step_flags(&[], &[neg_no_move, next_effect_anaphoric]);
+        assert_eq!(
+            boundary_flags,
+            vec![true, false],
+            "Anaphoric step with conjunction == None marks a new effect and must NOT bleed onto Chain Link"
+        );
+
+        // 9. Chain Link removal arc geometric clearance invariant (Dragoon -> O.GY, Invoked Mechaba -> O.BAN, and O.DCK):
+        // Every sampled point along the SVG cubic Bezier path must clear `"CHAIN LINK"` header text,
+        // `"ANY ZONE"` / `"Field · Hand · GY · Banish"` footer text, `EMZ Left`, `"OPP MONSTER ZONES (1–5)"`
+        // rim title, `▲ OPPONENT / ▼ YOU` center divider, `O.GY`/`O.BAN` rims, and `MAIN MONSTER ZONES (1–5)`.
+        type Pt = (f32, f32);
+        type CubicSeg = (Pt, Pt, Pt, Pt);
+        let eval_cubic = |p0: Pt, p1: Pt, p2: Pt, p3: Pt, t: f32| {
+            let u = 1.0 - t;
+            (
+                u * u * u * p0.0
+                    + 3.0 * u * u * t * p1.0
+                    + 3.0 * u * t * t * p2.0
+                    + t * t * t * p3.0,
+                u * u * u * p0.1
+                    + 3.0 * u * u * t * p1.1
+                    + 3.0 * u * t * t * p2.1
+                    + t * t * t * p3.1,
+            )
+        };
+        let parse_chain_link_cubic_segments = |d: &str| -> Vec<CubicSeg> {
+            let nums: Vec<f32> = d
+                .split(|c: char| !(c.is_ascii_digit() || c == '-' || c == '.'))
+                .filter(|s| !s.is_empty())
+                .map(|s| s.parse::<f32>().expect("numeric SVG coordinate"))
+                .collect();
+            match nums.as_slice() {
+                [x0, y0, x1, y1, x2, y2, mx, my, x4, y4, x3, y3] => {
+                    let p0 = (*x0, *y0);
+                    let c1 = (*x1, *y1);
+                    let c2 = (*x2, *y2);
+                    let mid = (*mx, *my);
+                    let c3 = (2.0 * mid.0 - c2.0, 2.0 * mid.1 - c2.1);
+                    let c4 = (*x4, *y4);
+                    let p3 = (*x3, *y3);
+                    vec![(p0, c1, c2, mid), (mid, c3, c4, p3)]
+                }
+                [x0, y0, x1, y1, x2, y2, x3, y3] => {
+                    vec![((*x0, *y0), (*x1, *y1), (*x2, *y2), (*x3, *y3))]
+                }
+                _ => panic!("Unexpected SVG cubic Bezier path `{d}`"),
+            }
+        };
+        let text_and_chrome_obstacles = [
+            ("CHAIN_LINK_TEXT", BadgeRect::new(326, 296, 68, 16)),
+            ("ANY_ZONE_TEXT", BadgeRect::new(332, 360, 56, 12)),
+            ("ANY_ZONE_SUB", BadgeRect::new(314, 373, 92, 11)),
+            ("EMZ_LEFT_FULL", BadgeRect::new(240, 293, 58, 82)),
+            ("OPP_MZ_TITLE", BadgeRect::new(130, 270, 148, 16)),
+            ("OPP_ST_TITLE", BadgeRect::new(130, 168, 170, 16)),
+            ("OPP_YOU_BADGE", BadgeRect::new(143, 322, 68, 36)),
+            ("PL_MZ_TITLE", BadgeRect::new(130, 394, 148, 16)),
+            ("O_GY_RIM", BadgeRect::new(22, 270, 96, 16)),
+            ("O_DCK_RIM", BadgeRect::new(22, 168, 96, 16)),
+            ("O_BAN_RIM", BadgeRect::new(22, 372, 96, 16)),
+        ];
+        let assert_chain_link_arc_clears_labels = |label: &str, d_path: &str| {
+            let segs = parse_chain_link_cubic_segments(d_path);
+            for (p0, p1, p2, p3) in segs {
+                for i in 0..=160 {
+                    let t = (i as f32) / 160.0;
+                    let (x, y) = eval_cubic(p0, p1, p2, p3, t);
+                    for (obs_name, obs) in &text_and_chrome_obstacles {
+                        let pad = 3.0_f32;
+                        let inside = x >= (obs.x as f32) - pad
+                            && x <= ((obs.x + obs.w) as f32) + pad
+                            && y >= (obs.y as f32) - pad
+                            && y <= ((obs.y + obs.h) as f32) + pad;
+                        assert!(
+                            !inside,
+                            "{label} arc `{d_path}` passed through {obs_name} ({obs:?}) at ({x:.1}, {y:.1})"
+                        );
+                    }
+                }
+            }
+        };
+
+        // Dragoon -> O.GY
+        let dragoon_res_overlays = build_board_overlays(effect4_resolution);
+        assert_chain_link_arc_clears_labels("Dragoon O.GY", &dragoon_res_overlays.arcs[0].d_path);
+
+        // Invoked Mechaba (#75286621) -> O.BAN
+        let mechaba_doc = ygo_psct_core::compile_card_text(
+            "\"Aleister the Invoker\" + 1 LIGHT monster\nOnce per turn, when a Spell/Trap Card, or monster effect, is activated (Quick Effect): You can send the same type of card (Monster, Spell, or Trap) from your hand to the GY; negate the activation, and if you do, banish that card.",
+            Some(
+                ygo_psct_core::types::CardType::MONSTER
+                    | ygo_psct_core::types::CardType::FUSION
+                    | ygo_psct_core::types::CardType::EFFECT,
+            ),
+            None,
+        );
+        let mechaba_steps: Vec<VisualStep> = mechaba_doc
+            .all_visual_steps()
+            .into_iter()
+            .cloned()
+            .collect();
+        let mechaba_neg_idx = mechaba_steps
+            .iter()
+            .position(|s| s.action == ActionKind::Negate)
+            .expect("Invoked Mechaba negate step");
+        let mechaba_overlays = build_board_overlays(&mechaba_steps[mechaba_neg_idx..]);
+        assert!(mechaba_overlays.chain_link_active);
+        assert_eq!(mechaba_overlays.arcs.len(), 1);
+        assert_eq!(mechaba_overlays.arcs[0].badge_text, "If negated → Banish");
+        assert_chain_link_arc_clears_labels(
+            "Invoked Mechaba O.BAN",
+            &mechaba_overlays.arcs[0].d_path,
+        );
+        assert_overlay_badges_collision_free(&mechaba_overlays);
+
+        // Chain Link -> O.DCK (including Tearlaments Cryme #1329620 live card path & clearance across OPP_ST_TITLE)
+        let opp_dck = resolve_zone_port(BoardSide::Opponent, DuelZone::Deck, 0, 1);
+        let (dck_path, _) = build_chain_link_arc_path(opp_dck.0, opp_dck.1, 0);
+        assert_chain_link_arc_clears_labels("Chain Link O.DCK (t_idx=0)", &dck_path);
+        let (dck_path_1, _) = build_chain_link_arc_path(opp_dck.0, opp_dck.1, 1);
+        assert_chain_link_arc_clears_labels("Chain Link O.DCK (t_idx=1)", &dck_path_1);
+
+        let cryme_doc = ygo_psct_core::compile_card_text(
+            "When a Spell/Trap Card, or monster effect, is activated, while you control a \"Tearlaments\" monster or \"Visas Starfrost\": Negate the activation, and if you do, shuffle that card into the Deck, then send 1 monster from your hand to the GY. If this card is sent to the GY by card effect: You can target 1 of your banished \"Tearlaments\" monsters; add it to your hand. You can only use 1 \"Tearlaments Cryme\" effect per turn, and only once that turn.",
+            Some(ygo_psct_core::types::CardType::TRAP | ygo_psct_core::types::CardType::COUNTER),
+            None,
+        );
+        let cryme_steps: Vec<VisualStep> =
+            cryme_doc.all_visual_steps().into_iter().cloned().collect();
+        let cryme_overlays = build_board_overlays(&cryme_steps[..2]);
+        assert!(cryme_overlays.chain_link_active);
+        assert_eq!(cryme_overlays.arcs.len(), 1);
+        assert_eq!(cryme_overlays.arcs[0].badge_text, "If negated → Return");
+        assert_eq!(
+            (cryme_overlays.arcs[0].dst_x, cryme_overlays.arcs[0].dst_y),
+            opp_dck
+        );
+        assert_chain_link_arc_clears_labels(
+            "Tearlaments Cryme O.DCK",
+            &cryme_overlays.arcs[0].d_path,
+        );
+        assert_overlay_badges_collision_free(&cryme_overlays);
+
+        // 10. Friendly-target activation omni-negates:
+        // Mist Valley Apex Avian (#29587993): Return friendly target (Field -> Hand) + Negate on Chain Link
+        // + Destroy from Chain Link -> O.GY (NOT player field -> P.GY).
+        let apex_doc = ygo_psct_core::compile_card_text(
+            "Once per Chain, when a card or effect is activated (Quick Effect): You can target 1 \"Mist Valley\" card you control; return that target to the hand, and if you do, negate the activation, and if you do that, destroy it.",
+            Some(
+                ygo_psct_core::types::CardType::MONSTER | ygo_psct_core::types::CardType::EFFECT,
+            ),
+            None,
+        );
+        let apex_steps: Vec<VisualStep> =
+            apex_doc.all_visual_steps().into_iter().cloned().collect();
+        let apex_ret_idx = apex_steps
+            .iter()
+            .position(|s| s.move_reason == Some(MoveReason::Return))
+            .expect("Apex Avian Return step");
+        let apex_res = &apex_steps[apex_ret_idx..];
+        let apex_flags = resolve_chain_link_step_flags(&apex_steps[..apex_ret_idx], apex_res);
+        assert_eq!(
+            apex_flags,
+            vec![false, true, true],
+            "Apex Avian: Return is physical field, Negate + Destroy are Chain Link"
+        );
+        let apex_overlays =
+            build_board_overlays_with_context(&apex_steps[..apex_ret_idx], apex_res);
+        assert!(apex_overlays.chain_link_active);
+        let apex_destroy_arc = apex_overlays
+            .arcs
+            .iter()
+            .find(|a| a.badge_text == "If negated → Destroy")
+            .expect("Apex Avian Chain Link destroy arc");
+        assert_eq!(
+            (apex_destroy_arc.src_x, apex_destroy_arc.src_y),
+            (CHAIN_LINK_NODE_CX, CHAIN_LINK_NODE_CY),
+            "Apex Avian Destroy arc must originate from Chain Link center"
+        );
+        assert!(
+            apex_destroy_arc.dst_y < PLAYMAT_CENTER_Y,
+            "Apex Avian Destroy arc must route to Opponent GY (upper half), got dst_y={}",
+            apex_destroy_arc.dst_y
+        );
+
+        // Subterror Fiendess (#74762582): Negate on Chain Link, then flip the targeted friendly monster
+        // on Player's Monster Zone (NOT Chain Link).
+        let fiendess_doc = ygo_psct_core::compile_card_text(
+            "When your opponent activates a card or effect (Quick Effect): You can send this card from your hand or field to the GY, then target 1 \"Subterror\" monster you control; negate the activation, then change the targeted monster to face-down Defense Position.",
+            Some(
+                ygo_psct_core::types::CardType::MONSTER | ygo_psct_core::types::CardType::EFFECT,
+            ),
+            None,
+        );
+        let fiendess_steps: Vec<VisualStep> = fiendess_doc
+            .all_visual_steps()
+            .into_iter()
+            .cloned()
+            .collect();
+        let fiendess_neg_idx = fiendess_steps
+            .iter()
+            .position(|s| s.action == ActionKind::Negate)
+            .expect("Subterror Fiendess Negate step");
+        let fiendess_flip_idx = fiendess_steps
+            .iter()
+            .position(|s| s.action == ActionKind::ChangePosition)
+            .expect("Subterror Fiendess ChangePosition step");
+        let fiendess_all_flags = resolve_chain_link_step_flags(&[], &fiendess_steps);
+        assert!(fiendess_all_flags[fiendess_neg_idx]);
+        assert!(
+            !fiendess_all_flags[fiendess_flip_idx],
+            "Subterror Fiendess `, then change the targeted monster` must NOT inherit Chain Link"
+        );
+        let fiendess_flip_standalone = resolve_chain_link_step_flags(
+            &fiendess_steps[..fiendess_flip_idx],
+            &fiendess_steps[fiendess_flip_idx..=fiendess_flip_idx],
+        );
+        assert_eq!(fiendess_flip_standalone, vec![false]);
+
+        // Canonical forward state-machine parity: an intervening non-self, `to_zone == None` step
+        // (e.g., `Negate -> then ChangePosition(SelfControl) -> then Destroy(anaphoric)`) must yield
+        // identical flags whether evaluated across the full slice or partitioned at any index `k`.
+        let mut parity_neg = make_step(
+            StepTiming::Resolution,
+            ActionKind::Negate,
+            None,
+            vec![DuelZone::Field],
+            None,
+            CountSpec::Exact(1),
+        );
+        parity_neg.negates_activation = true;
+        parity_neg.is_any_zone_activation = true;
+        parity_neg.from_controller = TargetController::OpponentControl;
+
+        let mut parity_flip = make_step(
+            StepTiming::Resolution,
+            ActionKind::ChangePosition,
+            None,
+            vec![DuelZone::MonsterZone],
+            None,
+            CountSpec::Exact(1),
+        );
+        parity_flip.conjunction = Some(ConjunctionKind::Then);
+        parity_flip.from_controller = TargetController::SelfControl;
+        parity_flip.targets_self = false;
+
+        let mut parity_destroy = make_step(
+            StepTiming::Resolution,
+            ActionKind::Move,
+            Some(MoveReason::Destroy),
+            vec![DuelZone::Field],
+            Some(DuelZone::GY),
+            CountSpec::Exact(1),
+        );
+        parity_destroy.conjunction = Some(ConjunctionKind::Then);
+        parity_destroy.is_anaphoric = true;
+        parity_destroy.is_any_zone_activation_followup = true;
+        parity_destroy.from_controller = TargetController::OpponentControl;
+        parity_destroy.to_controller = TargetController::OpponentControl;
+
+        let parity_steps = [parity_neg, parity_flip, parity_destroy];
+        let parity_full = resolve_chain_link_step_flags(&[], &parity_steps);
+        assert_eq!(
+            parity_full,
+            vec![true, false, false],
+            "Intervening non-self ChangePosition must break Chain Link inheritance for later steps"
+        );
+        for k in 0..=parity_steps.len() {
+            let split = resolve_chain_link_step_flags(&parity_steps[..k], &parity_steps[k..]);
+            assert_eq!(
+                split,
+                parity_full[k..],
+                "resolve_chain_link_step_flags must match full-list evaluation at split index {k}"
+            );
+        }
+
+        // Mannadium Reframing (#18158393): standalone `, then` destroy after multi-comma leading `if`
+        // guard must remain anchored on Chain Link and route to Opponent GY (never Player Field/GY).
+        let reframing_doc = ygo_psct_core::compile_card_text(
+            "When a Spell/Trap Card, or monster effect, is activated while you control a Synchro Monster: Negate the activation, then if you have \"Visas Starfrost\", or a monster with 1500 ATK/2100 DEF, on your field or in your GY, you can destroy that negated card.",
+            Some(ygo_psct_core::types::CardType::TRAP | ygo_psct_core::types::CardType::COUNTER),
+            None,
+        );
+        let reframing_steps: Vec<VisualStep> = reframing_doc
+            .all_visual_steps()
+            .into_iter()
+            .cloned()
+            .collect();
+        let reframing_destroy_idx = reframing_steps
+            .iter()
+            .position(|s| s.move_reason == Some(MoveReason::Destroy))
+            .expect("Mannadium Reframing Destroy step");
+        let reframing_prior = &reframing_steps[..reframing_destroy_idx];
+        let reframing_destroy_slice =
+            &reframing_steps[reframing_destroy_idx..=reframing_destroy_idx];
+        let reframing_states =
+            compute_active_zone_states_with_context(reframing_prior, reframing_destroy_slice);
+        assert_eq!(
+            reframing_states.get(&BoardZoneKey::new(BoardSide::Player, DuelZone::MonsterZone)),
+            None,
+            "Mannadium Reframing Step 2 must NOT light up Player MonsterZone"
+        );
+        assert_eq!(
+            reframing_states.get(&BoardZoneKey::new(
+                BoardSide::Player,
+                DuelZone::SpellTrapZone
+            )),
+            None,
+            "Mannadium Reframing Step 2 must NOT light up Player SpellTrapZone"
+        );
+        assert_eq!(
+            reframing_states.get(&BoardZoneKey::new(BoardSide::Player, DuelZone::GY)),
+            None,
+            "Mannadium Reframing Step 2 must NOT route into Player GY"
+        );
+        assert_eq!(
+            reframing_states
+                .get(&BoardZoneKey::new(BoardSide::Opponent, DuelZone::GY))
+                .and_then(|s| s.badge_label.as_deref()),
+            Some("+1"),
+            "Mannadium Reframing Step 2 must mark Opponent GY as +1"
+        );
+        let reframing_overlays =
+            build_board_overlays_with_context(reframing_prior, reframing_destroy_slice);
+        assert!(reframing_overlays.chain_link_active);
+        assert_eq!(reframing_overlays.arcs.len(), 1);
+        assert_eq!(
+            (
+                reframing_overlays.arcs[0].src_x,
+                reframing_overlays.arcs[0].src_y
+            ),
+            cl_center
+        );
+        assert_eq!(
+            (
+                reframing_overlays.arcs[0].dst_x,
+                reframing_overlays.arcs[0].dst_y
+            ),
+            opp_gy_center
+        );
+        assert_eq!(
+            reframing_overlays.arcs[0].badge_text,
+            "If negated → Destroy"
+        );
+        assert_overlay_badges_collision_free(&reframing_overlays);
+
+        // Time Thief Retrograde (#76587747): Negate + chained `attach that card to a "Time Thief"
+        // Xyz Monster you control as material` must route directly from Chain Link to Player MonsterZone
+        // (`+1`) with NO bogus Player GY source highlight.
+        let retrograde_doc = ygo_psct_core::compile_card_text(
+            "When a Spell/Trap Card is activated while you control a \"Time Thief\" Xyz Monster: Negate the activation, and if you do, attach that card to a \"Time Thief\" Xyz Monster you control as material.",
+            Some(ygo_psct_core::types::CardType::TRAP | ygo_psct_core::types::CardType::COUNTER),
+            None,
+        );
+        let retrograde_steps: Vec<VisualStep> = retrograde_doc
+            .all_visual_steps()
+            .into_iter()
+            .cloned()
+            .collect();
+        let retrograde_neg_idx = retrograde_steps
+            .iter()
+            .position(|s| s.action == ActionKind::Negate)
+            .expect("Time Thief Retrograde Negate step");
+        let retrograde_res = &retrograde_steps[retrograde_neg_idx..];
+        let retrograde_states = compute_active_zone_states(retrograde_res);
+        assert_eq!(
+            retrograde_states.get(&BoardZoneKey::new(BoardSide::Player, DuelZone::GY)),
+            None,
+            "Time Thief Retrograde must NOT falsely highlight Player GY"
+        );
+        assert_eq!(
+            retrograde_states
+                .get(&BoardZoneKey::new(BoardSide::Player, DuelZone::MonsterZone))
+                .and_then(|s| s.badge_label.as_deref()),
+            Some("+1"),
+            "Time Thief Retrograde must mark Player MonsterZone as +1"
+        );
+        let retrograde_overlays = build_board_overlays(retrograde_res);
+        assert!(retrograde_overlays.chain_link_active);
+        assert_eq!(retrograde_overlays.arcs.len(), 1);
+        assert_eq!(
+            (
+                retrograde_overlays.arcs[0].src_x,
+                retrograde_overlays.arcs[0].src_y
+            ),
+            cl_center,
+            "Time Thief Retrograde Attach arrow must exit directly from Chain Link center"
+        );
+        assert_eq!(
+            (
+                retrograde_overlays.arcs[0].dst_x,
+                retrograde_overlays.arcs[0].dst_y
+            ),
+            resolve_zone_port(BoardSide::Player, DuelZone::MonsterZone, 0, 1)
+        );
+        assert_eq!(
+            retrograde_overlays.arcs[0].badge_text,
+            "If negated → Attach"
+        );
+        assert_overlay_badges_collision_free(&retrograde_overlays);
+
+        // Retort (#22747316): name-comparison `"with the same name as one in your Graveyard"` must
+        // render Negate + Destroy on Chain Link -> Opponent GY without lighting up Opponent field zones.
+        let retort_doc = ygo_psct_core::compile_card_text(
+            "When your opponent activates a Spell/Trap Card with the same name as one in your Graveyard: Negate the activation, and if you do, destroy that card. Then you can add 1 card with that name from your Graveyard to your hand.",
+            Some(ygo_psct_core::types::CardType::TRAP | ygo_psct_core::types::CardType::COUNTER),
+            None,
+        );
+        let retort_steps: Vec<VisualStep> =
+            retort_doc.all_visual_steps().into_iter().cloned().collect();
+        let retort_neg_idx = retort_steps
+            .iter()
+            .position(|s| s.action == ActionKind::Negate)
+            .expect("Retort Negate step");
+        let retort_res = &retort_steps[retort_neg_idx..retort_neg_idx + 2];
+        let retort_states = compute_active_zone_states(retort_res);
+        assert_eq!(
+            retort_states.get(&BoardZoneKey::new(
+                BoardSide::Opponent,
+                DuelZone::MonsterZone
+            )),
+            None
+        );
+        assert_eq!(
+            retort_states.get(&BoardZoneKey::new(
+                BoardSide::Opponent,
+                DuelZone::SpellTrapZone
+            )),
+            None
+        );
+        assert_eq!(
+            retort_states
+                .get(&BoardZoneKey::new(BoardSide::Opponent, DuelZone::GY))
+                .and_then(|s| s.badge_label.as_deref()),
+            Some("+1")
+        );
+        let retort_overlays = build_board_overlays(retort_res);
+        assert!(retort_overlays.chain_link_active);
+        assert_eq!(retort_overlays.arcs.len(), 1);
+        assert_eq!(
+            (retort_overlays.arcs[0].src_x, retort_overlays.arcs[0].src_y),
+            cl_center
+        );
+        assert_eq!(
+            (retort_overlays.arcs[0].dst_x, retort_overlays.arcs[0].dst_y),
+            opp_gy_center
+        );
+        assert_eq!(retort_overlays.arcs[0].badge_text, "If negated → Destroy");
+        assert_overlay_badges_collision_free(&retort_overlays);
+
+        // Riryoku Field (#70344351) & Graydle Combat (#84442536): passive-voice activation conditions
+        // with pre-verb relative targeting clauses (`that targets ... on the field / you control ...
+        // is activated`) must activate Chain Link and route `If negated → Destroy` cleanly to O.GY
+        // without highlighting Opponent Monster or Spell/Trap Zones.
+        for (name, text) in [
+            (
+                "Riryoku Field",
+                "When a Spell Card that targets exactly 1 monster on the field (and no other cards) is activated: Negate the activation, and if you do, destroy it.",
+            ),
+            (
+                "Graydle Combat",
+                "When a Spell/Trap Card, or monster effect, that targets exactly 1 \"Graydle\" monster you control (and no other cards) is activated: Activate 1 of these effects;\n● The activated effect becomes \"Destroy that monster\".\n● Negate the activation, and if you do, destroy that card.",
+            ),
+        ] {
+            let doc = ygo_psct_core::compile_card_text(
+                text,
+                Some(
+                    ygo_psct_core::types::CardType::TRAP
+                        | ygo_psct_core::types::CardType::COUNTER,
+                ),
+                None,
+            );
+            let steps: Vec<VisualStep> = doc.all_visual_steps().into_iter().cloned().collect();
+            let neg_idx = steps
+                .iter()
+                .position(|s| s.action == ActionKind::Negate)
+                .unwrap_or_else(|| panic!("{name} must emit Negate step"));
+            let res_slice = &steps[neg_idx..neg_idx + 2];
+            let states = compute_active_zone_states(res_slice);
+            assert_eq!(
+                states.get(&BoardZoneKey::new(
+                    BoardSide::Opponent,
+                    DuelZone::MonsterZone
+                )),
+                None,
+                "{name} must NOT light up Opponent MonsterZone"
+            );
+            assert_eq!(
+                states.get(&BoardZoneKey::new(
+                    BoardSide::Opponent,
+                    DuelZone::SpellTrapZone
+                )),
+                None,
+                "{name} must NOT light up Opponent SpellTrapZone"
+            );
+            assert_eq!(
+                states
+                    .get(&BoardZoneKey::new(BoardSide::Opponent, DuelZone::GY))
+                    .and_then(|s| s.badge_label.as_deref()),
+                Some("+1"),
+                "{name} must mark Opponent GY as +1"
+            );
+            let overlays = build_board_overlays(res_slice);
+            assert!(
+                overlays.chain_link_active,
+                "{name} must activate Chain Link node"
+            );
+            assert_eq!(overlays.arcs.len(), 1);
+            assert_eq!((overlays.arcs[0].src_x, overlays.arcs[0].src_y), cl_center);
+            assert_eq!(
+                (overlays.arcs[0].dst_x, overlays.arcs[0].dst_y),
+                opp_gy_center
+            );
+            assert_eq!(overlays.arcs[0].badge_text, "If negated → Destroy");
+            assert_overlay_badges_collision_free(&overlays);
+        }
+
+        // Red Reboot (#23002292) & Centaur Mina (#33129626): unqualified `Set that card` follow-ups
+        // after omni-negate must route from Chain Link UP into Opponent's Spell/Trap Zone (`+1`),
+        // NOT down into Player's Spell/Trap Zone.
+        let opp_st_center = resolve_zone_port(BoardSide::Opponent, DuelZone::SpellTrapZone, 0, 1);
+        for (name, text, card_type) in [
+            (
+                "Red Reboot",
+                "When your opponent activates a Trap Card: Negate the activation, and if you do, Set that card face-down, then they can Set 1 other Trap directly from their Deck. For the rest of this turn after this card resolves, your opponent cannot activate Trap Cards. You can activate this card from your hand by paying half your LP.",
+                ygo_psct_core::types::CardType::TRAP | ygo_psct_core::types::CardType::COUNTER,
+            ),
+            (
+                "Centaur Mina",
+                "1 LIGHT Warrior monster + 1 Beast monster\nOnce per turn, during your turn, when your opponent activates a Trap Card (Quick Effect): You can negate the activation, and if you do, Set that card.",
+                ygo_psct_core::types::CardType::MONSTER
+                    | ygo_psct_core::types::CardType::FUSION
+                    | ygo_psct_core::types::CardType::EFFECT,
+            ),
+        ] {
+            let doc = ygo_psct_core::compile_card_text(text, Some(card_type), None);
+            let steps: Vec<VisualStep> = doc.all_visual_steps().into_iter().cloned().collect();
+            let neg_idx = steps
+                .iter()
+                .position(|s| s.action == ActionKind::Negate)
+                .unwrap_or_else(|| panic!("{name} Negate step"));
+            let res_slice = &steps[neg_idx..neg_idx + 2];
+            let states = compute_active_zone_states(res_slice);
+            assert_eq!(
+                states.get(&BoardZoneKey::new(
+                    BoardSide::Player,
+                    DuelZone::SpellTrapZone
+                )),
+                None,
+                "{name} must NOT light up Player Spell/Trap Zone"
+            );
+            assert_eq!(
+                states
+                    .get(&BoardZoneKey::new(
+                        BoardSide::Opponent,
+                        DuelZone::SpellTrapZone
+                    ))
+                    .and_then(|s| s.badge_label.as_deref()),
+                Some("+1"),
+                "{name} must mark Opponent Spell/Trap Zone as +1"
+            );
+            let overlays = build_board_overlays(res_slice);
+            assert!(overlays.chain_link_active);
+            assert_eq!(overlays.arcs.len(), 1);
+            assert_eq!((overlays.arcs[0].src_x, overlays.arcs[0].src_y), cl_center);
+            assert_eq!(
+                (overlays.arcs[0].dst_x, overlays.arcs[0].dst_y),
+                opp_st_center,
+                "{name} `If negated → Set` arc must land on Opponent Spell/Trap Zone"
+            );
+            assert_eq!(overlays.arcs[0].badge_text, "If negated → Set");
+            assert_overlay_badges_collision_free(&overlays);
+        }
+
+        // Number F0: Utopic Draco Future (#26973555): `, then, if that monster is on the field,
+        // gain control of it` (`ActionKind::ChangeControl`) must NOT inherit Chain Link; it must
+        // render a physical `OPP MONSTER ZONES -> MAIN MONSTER ZONES` transfer and reset the Chain
+        // Link state machine cleanly.
+        let draco_doc = ygo_psct_core::compile_card_text(
+            "3 Xyz Monsters with the same Rank, except \"Number\" monsters\n(This card's original Rank is always treated as 1. This card is always treated as a \"Utopic Future\" card.)\nYou can also Xyz Summon this card by using \"Number F0: Utopic Future\" you control as material. (Transfer its materials to this card.) Cannot be destroyed by battle or card effects. Once per turn, when your opponent activates a monster effect (Quick Effect): You can detach 1 material from this card; negate the activation, then, if that monster is on the field, gain control of it.",
+            Some(
+                ygo_psct_core::types::CardType::MONSTER
+                    | ygo_psct_core::types::CardType::XYZ
+                    | ygo_psct_core::types::CardType::EFFECT,
+            ),
+            None,
+        );
+        let draco_steps: Vec<VisualStep> =
+            draco_doc.all_visual_steps().into_iter().cloned().collect();
+        let draco_neg_idx = draco_steps
+            .iter()
+            .position(|s| s.action == ActionKind::Negate)
+            .expect("Utopic Draco Future Negate step");
+        let draco_ctrl_idx = draco_steps
+            .iter()
+            .position(|s| s.action == ActionKind::ChangeControl)
+            .expect("Utopic Draco Future ChangeControl step");
+        let draco_all_flags = resolve_chain_link_step_flags(&[], &draco_steps);
+        assert!(draco_all_flags[draco_neg_idx]);
+        assert!(
+            !draco_all_flags[draco_ctrl_idx],
+            "Utopic Draco Future ChangeControl step must NOT inherit Chain Link"
+        );
+        for k in 0..=draco_steps.len() {
+            assert_eq!(
+                resolve_chain_link_step_flags(&draco_steps[..k], &draco_steps[k..]),
+                draco_all_flags[k..],
+                "Utopic Draco Future split parity at index {k}"
+            );
+        }
+        let draco_ctrl_prior = &draco_steps[..draco_ctrl_idx];
+        let draco_ctrl_slice = &draco_steps[draco_ctrl_idx..=draco_ctrl_idx];
+        let draco_ctrl_states =
+            compute_active_zone_states_with_context(draco_ctrl_prior, draco_ctrl_slice);
+        assert!(
+            draco_ctrl_states.contains_key(&BoardZoneKey::new(
+                BoardSide::Opponent,
+                DuelZone::MonsterZone
+            )),
+            "Utopic Draco Future ChangeControl must highlight Opponent MonsterZone as source"
+        );
+        assert!(
+            draco_ctrl_states
+                .contains_key(&BoardZoneKey::new(BoardSide::Player, DuelZone::MonsterZone)),
+            "Utopic Draco Future ChangeControl must highlight Player MonsterZone as destination"
+        );
+        let draco_ctrl_overlays =
+            build_board_overlays_with_context(draco_ctrl_prior, draco_ctrl_slice);
+        assert!(
+            !draco_ctrl_overlays.chain_link_active,
+            "Utopic Draco Future ChangeControl must NOT activate Chain Link node"
+        );
+        assert_eq!(draco_ctrl_overlays.arcs.len(), 1);
+        assert_eq!(
+            (
+                draco_ctrl_overlays.arcs[0].src_x,
+                draco_ctrl_overlays.arcs[0].src_y
+            ),
+            opp_mz_center,
+            "Utopic Draco Future ChangeControl arc must originate from Opponent MonsterZone"
+        );
+        assert_eq!(
+            (
+                draco_ctrl_overlays.arcs[0].dst_x,
+                draco_ctrl_overlays.arcs[0].dst_y
+            ),
+            resolve_zone_port(BoardSide::Player, DuelZone::MonsterZone, 0, 1),
+            "Utopic Draco Future ChangeControl arc must land on Player MonsterZone"
+        );
+        assert_overlay_badges_collision_free(&draco_ctrl_overlays);
+
+        // Emergeroid Call (#70628672): `then send all cards with the same name as that card from the
+        // activating player's Deck and Extra Deck to the GY` must NOT inherit Chain Link; it must
+        // highlight OPP DECK and OPP EXTRA as physical sources with arcs routing to O.GY.
+        let emergeroid_doc = ygo_psct_core::compile_card_text(
+            "When a Spell/Trap Card, or monster effect, is activated while you control a \"roid\" Fusion Monster: Negate the activation, then send all cards with the same name as that card from the activating player's Deck and Extra Deck to the GY. You can banish this card from the GY, then target 1 \"roid\" monster in your GY; add it to your hand. You can only use this effect of \"Emergeroid Call\" once per turn.",
+            Some(ygo_psct_core::types::CardType::TRAP | ygo_psct_core::types::CardType::COUNTER),
+            None,
+        );
+        let emergeroid_steps: Vec<VisualStep> = emergeroid_doc
+            .all_visual_steps()
+            .into_iter()
+            .cloned()
+            .collect();
+        let emergeroid_neg_idx = emergeroid_steps
+            .iter()
+            .position(|s| s.action == ActionKind::Negate)
+            .expect("Emergeroid Call Negate step");
+        let emergeroid_send_idx = emergeroid_steps
+            .iter()
+            .position(|s| s.move_reason == Some(MoveReason::Send))
+            .expect("Emergeroid Call Send step");
+        let emergeroid_all_flags = resolve_chain_link_step_flags(&[], &emergeroid_steps);
+        assert!(emergeroid_all_flags[emergeroid_neg_idx]);
+        assert!(
+            !emergeroid_all_flags[emergeroid_send_idx],
+            "Emergeroid Call Deck/ExtraDeck Send step must NOT inherit Chain Link"
+        );
+        for k in 0..=emergeroid_steps.len() {
+            assert_eq!(
+                resolve_chain_link_step_flags(&emergeroid_steps[..k], &emergeroid_steps[k..]),
+                emergeroid_all_flags[k..],
+                "Emergeroid Call split parity at index {k}"
+            );
+        }
+        let emergeroid_send_prior = &emergeroid_steps[..emergeroid_send_idx];
+        let emergeroid_send_slice = &emergeroid_steps[emergeroid_send_idx..=emergeroid_send_idx];
+        let emergeroid_send_states =
+            compute_active_zone_states_with_context(emergeroid_send_prior, emergeroid_send_slice);
+        assert!(
+            emergeroid_send_states
+                .contains_key(&BoardZoneKey::new(BoardSide::Opponent, DuelZone::Deck)),
+            "Emergeroid Call Send must activate Opponent Deck as source"
+        );
+        assert!(
+            emergeroid_send_states
+                .contains_key(&BoardZoneKey::new(BoardSide::Opponent, DuelZone::ExtraDeck)),
+            "Emergeroid Call Send must activate Opponent Extra Deck as source"
+        );
+        assert!(
+            emergeroid_send_states
+                .contains_key(&BoardZoneKey::new(BoardSide::Opponent, DuelZone::GY)),
+            "Emergeroid Call Send must activate Opponent GY as destination"
+        );
+        let emergeroid_send_overlays =
+            build_board_overlays_with_context(emergeroid_send_prior, emergeroid_send_slice);
+        assert!(
+            !emergeroid_send_overlays.chain_link_active,
+            "Emergeroid Call Send must NOT activate Chain Link node"
+        );
+        assert_eq!(
+            emergeroid_send_overlays.arcs.len(),
+            2,
+            "Emergeroid Call Send must draw physical arcs from both OPP DECK and OPP EXTRA to O.GY"
+        );
+        assert!(
+            emergeroid_send_overlays
+                .arcs
+                .iter()
+                .all(|a| (a.src_x, a.src_y) != cl_center),
+            "Emergeroid Call Send arcs must NOT originate from Chain Link center"
+        );
+        assert_overlay_badges_collision_free(&emergeroid_send_overlays);
+
+        // Dark Magic Talisman (#71440209): `, and if you do, for the rest of this turn, negate the
+        // activated effects of monsters with that same original name` must NOT inherit Chain Link
+        // or stack a duplicate pulsing ring at `(360, 340)`.
+        let talisman_doc = ygo_psct_core::compile_card_text(
+            "You can activate this card the turn it was Set, by revealing 1 Spellcaster monster in your hand. When a monster effect is activated in response to the card or effect activation of a card that mentions \"Dark Magician\": Negate that effect, and if you do, for the rest of this turn, negate the activated effects of monsters with that same original name. If you Special Summon \"Dark Magician\" while this card is in your GY (except during the Damage Step): You can pay 2500 LP; Set this card.",
+            Some(ygo_psct_core::types::CardType::TRAP),
+            None,
+        );
+        let talisman_steps: Vec<VisualStep> = talisman_doc
+            .all_visual_steps()
+            .into_iter()
+            .cloned()
+            .collect();
+        let talisman_neg_indices: Vec<usize> = talisman_steps
+            .iter()
+            .enumerate()
+            .filter_map(|(i, s)| (s.action == ActionKind::Negate).then_some(i))
+            .collect();
+        assert_eq!(talisman_neg_indices.len(), 2);
+        let talisman_all_flags = resolve_chain_link_step_flags(&[], &talisman_steps);
+        assert!(talisman_all_flags[talisman_neg_indices[0]]);
+        assert!(
+            !talisman_all_flags[talisman_neg_indices[1]],
+            "Dark Magic Talisman lingering negate step must NOT inherit Chain Link"
+        );
+        for k in 0..=talisman_steps.len() {
+            assert_eq!(
+                resolve_chain_link_step_flags(&talisman_steps[..k], &talisman_steps[k..]),
+                talisman_all_flags[k..],
+                "Dark Magic Talisman split parity at index {k}"
+            );
+        }
+        let talisman_lingering_slice =
+            &talisman_steps[talisman_neg_indices[1]..=talisman_neg_indices[1]];
+        let talisman_lingering_overlays = build_board_overlays_with_context(
+            &talisman_steps[..talisman_neg_indices[1]],
+            talisman_lingering_slice,
+        );
+        assert!(
+            !talisman_lingering_overlays.chain_link_active,
+            "Dark Magic Talisman lingering negate step alone must NOT activate Chain Link"
+        );
+        let talisman_pair_overlays = build_board_overlays_with_context(
+            &talisman_steps[..talisman_neg_indices[0]],
+            &talisman_steps[talisman_neg_indices[0]..=talisman_neg_indices[1]],
+        );
+        let cl_pulses_on_pair = talisman_pair_overlays
+            .pulses
+            .iter()
+            .filter(|p| (p.cx, p.cy) == cl_center)
+            .count();
+        assert_eq!(
+            cl_pulses_on_pair, 1,
+            "Dark Magic Talisman simultaneous negate pair must emit exactly 1 pulse on Chain Link center (never stacked duplicates)"
+        );
+        assert_overlay_badges_collision_free(&talisman_pair_overlays);
+
+        // Chef's Special Recipe (#87955518): trailing `if you control a monster...` guard on Step 2
+        // (`then you can destroy that card if you control...`) must anchor Step 2 on `#chain-link-node`,
+        // route to Opponent's GY (`O.GY`), never highlight Player's MonsterZone/GY, and draw
+        // `If negated → Destroy` from Chain Link center `(360, 340)` to `O.GY`.
+        let recipe_doc = ygo_psct_core::compile_card_text(
+            "When a Spell/Trap Card, or monster effect, is activated while you control a \"Nouvelles\" Ritual Monster: Negate the activation, then you can destroy that card if you control a monster that was Special Summoned by the effect of a \"Nouvelles\" monster. If you Special Summon \"Hungry Burger\": You can banish this card from your GY; Tribute as many monsters your opponent controls as possible. You can only use each effect of \"Chef's Special Recipe\" once per turn.",
+            Some(ygo_psct_core::types::CardType::TRAP | ygo_psct_core::types::CardType::COUNTER),
+            None,
+        );
+        let recipe_steps: Vec<VisualStep> =
+            recipe_doc.all_visual_steps().into_iter().cloned().collect();
+        let recipe_neg_idx = recipe_steps
+            .iter()
+            .position(|s| s.action == ActionKind::Negate)
+            .expect("Chef's Special Recipe Negate step");
+        let recipe_des_idx = recipe_steps
+            .iter()
+            .position(|s| s.move_reason == Some(MoveReason::Destroy))
+            .expect("Chef's Special Recipe Destroy step");
+        let recipe_all_flags = resolve_chain_link_step_flags(&[], &recipe_steps);
+        assert!(recipe_all_flags[recipe_neg_idx]);
+        assert!(
+            recipe_all_flags[recipe_des_idx],
+            "Chef's Special Recipe Step 2 (`destroy that card if you control...`) must anchor on Chain Link"
+        );
+        for k in 0..=recipe_steps.len() {
+            assert_eq!(
+                resolve_chain_link_step_flags(&recipe_steps[..k], &recipe_steps[k..]),
+                recipe_all_flags[k..],
+                "Chef's Special Recipe split parity at index {k}"
+            );
+        }
+        let recipe_des_prior = &recipe_steps[..recipe_des_idx];
+        let recipe_des_slice = &recipe_steps[recipe_des_idx..=recipe_des_idx];
+        let recipe_des_states =
+            compute_active_zone_states_with_context(recipe_des_prior, recipe_des_slice);
+        assert!(
+            recipe_des_states.contains_key(&BoardZoneKey::new(BoardSide::Opponent, DuelZone::GY)),
+            "Chef's Special Recipe Step 2 must activate Opponent GY as destination"
+        );
+        assert!(
+            !recipe_des_states
+                .contains_key(&BoardZoneKey::new(BoardSide::Player, DuelZone::MonsterZone)),
+            "Chef's Special Recipe Step 2 must NOT highlight Player's Monster Zone"
+        );
+        assert!(
+            !recipe_des_states.contains_key(&BoardZoneKey::new(BoardSide::Player, DuelZone::GY)),
+            "Chef's Special Recipe Step 2 must NOT highlight Player's GY"
+        );
+        let recipe_des_overlays =
+            build_board_overlays_with_context(recipe_des_prior, recipe_des_slice);
+        assert!(
+            recipe_des_overlays.chain_link_active,
+            "Chef's Special Recipe Step 2 must activate `#chain-link-node`"
+        );
+        assert_eq!(recipe_des_overlays.arcs.len(), 1);
+        assert_eq!(
+            (
+                recipe_des_overlays.arcs[0].src_x,
+                recipe_des_overlays.arcs[0].src_y
+            ),
+            cl_center
+        );
+        assert_eq!(
+            recipe_des_overlays.arcs[0].badge_text, "If negated → Destroy",
+            "Chef's Special Recipe Step 2 arc must carry causal gate label `If negated → Destroy`"
+        );
+        assert_chain_link_arc_clears_labels(
+            "Chef's Special Recipe O.GY",
+            &recipe_des_overlays.arcs[0].d_path,
+        );
+        assert_overlay_badges_collision_free(&recipe_des_overlays);
+
+        // Number 90: Galaxy-Eyes Photon Lord (#8165596): `negate that monster's effect, and if the
+        // detached material was a "Galaxy" card, destroy that card` must activate `#chain-link-node`
+        // for both Negate and chained Destroy, routing directly from `(360, 340)` to `O.GY`.
+        let n90_doc = ygo_psct_core::compile_card_text(
+            "2 Level 8 monsters\nIf this card has a \"Photon\" card as material, it cannot be destroyed by card effects. You can only use each of the following effects of \"Number 90: Galaxy-Eyes Photon Lord\" once per turn.\n● When an opponent's monster activates its effect (Quick Effect): You can detach 1 material from this card; negate that monster's effect, and if the detached material was a \"Galaxy\" card, destroy that card.\n● During your opponent's turn (Quick Effect): You can take 1 \"Photon\" or \"Galaxy\" card from your Deck, and either add it to your hand or attach it to this card as material.",
+            Some(
+                ygo_psct_core::types::CardType::MONSTER
+                    | ygo_psct_core::types::CardType::XYZ
+                    | ygo_psct_core::types::CardType::EFFECT,
+            ),
+            None,
+        );
+        let n90_steps: Vec<VisualStep> = n90_doc.all_visual_steps().into_iter().cloned().collect();
+        let n90_neg_idx = n90_steps
+            .iter()
+            .position(|s| s.action == ActionKind::Negate)
+            .expect("Number 90 Negate step");
+        let n90_des_idx = n90_steps
+            .iter()
+            .position(|s| s.move_reason == Some(MoveReason::Destroy))
+            .expect("Number 90 Destroy step");
+        let n90_all_flags = resolve_chain_link_step_flags(&[], &n90_steps);
+        assert!(n90_all_flags[n90_neg_idx]);
+        assert!(n90_all_flags[n90_des_idx]);
+        let n90_overlays = build_board_overlays_with_context(
+            &n90_steps[..n90_neg_idx],
+            &n90_steps[n90_neg_idx..=n90_des_idx],
+        );
+        assert!(
+            n90_overlays.chain_link_active,
+            "Number 90 Negate+Destroy frame must activate `#chain-link-node`"
+        );
+        assert_eq!(n90_overlays.arcs.len(), 1);
+        assert_eq!(
+            (n90_overlays.arcs[0].src_x, n90_overlays.arcs[0].src_y),
+            cl_center
+        );
+        assert_overlay_badges_collision_free(&n90_overlays);
+
+        // Linguriboh (#24842059): `negate that card's effect, and if you do, banish it`
+        // must activate `#chain-link-node` and route `If negated → Banish` from `(360, 340)` to `O.BAN`.
+        let linguri_doc = ygo_psct_core::compile_card_text(
+            "1 Level 4 or lower Cyberse monster\nWhen your opponent activates a Trap Card (Quick Effect): You can Tribute this card; negate that card's effect, and if you do, banish it.",
+            Some(
+                ygo_psct_core::types::CardType::MONSTER
+                    | ygo_psct_core::types::CardType::LINK
+                    | ygo_psct_core::types::CardType::EFFECT,
+            ),
+            None,
+        );
+        let linguri_steps: Vec<VisualStep> = linguri_doc
+            .all_visual_steps()
+            .into_iter()
+            .cloned()
+            .collect();
+        let linguri_neg_idx = linguri_steps
+            .iter()
+            .position(|s| s.action == ActionKind::Negate)
+            .expect("Linguriboh Negate step");
+        let linguri_ban_idx = linguri_steps
+            .iter()
+            .position(|s| s.move_reason == Some(MoveReason::Banish))
+            .expect("Linguriboh Banish step");
+        let linguri_overlays = build_board_overlays_with_context(
+            &linguri_steps[..linguri_neg_idx],
+            &linguri_steps[linguri_neg_idx..=linguri_ban_idx],
+        );
+        assert!(linguri_overlays.chain_link_active);
+        assert_eq!(linguri_overlays.arcs.len(), 1);
+        assert_eq!(
+            (
+                linguri_overlays.arcs[0].src_x,
+                linguri_overlays.arcs[0].src_y
+            ),
+            cl_center
+        );
+        assert_eq!(linguri_overlays.arcs[0].badge_text, "If negated → Banish");
+        assert_overlay_badges_collision_free(&linguri_overlays);
+
+        // Bystial Dis Pater (#27572350), Libromancer Intervention (#44889144), Illusion of Chaos
+        // (#12266229), and Chain Hole (#9581215): each activation negate activates `#chain-link-node`,
+        // and Chain Hole's comparative Hand/Deck Banish follow-up stays off `#chain-link-node`.
+        let cl_negate_board_cases = [
+            (
+                "Bystial Dis Pater",
+                "1 Tuner + 1+ non-Tuner Dragon monsters\nYou can target 1 banished LIGHT or DARK monster; Special Summon it to your field. When your opponent activates a monster effect (Quick Effect): You can target 1 banished card; shuffle it into the Deck, then if you shuffled it into your Deck, destroy that monster, or if you shuffled it into your opponent's Deck, negate that activated effect. You can only use each effect of \"Bystial Dis Pater\" once per turn.",
+                ygo_psct_core::types::CardType::MONSTER
+                    | ygo_psct_core::types::CardType::SYNCHRO
+                    | ygo_psct_core::types::CardType::EFFECT,
+            ),
+            (
+                "Libromancer Intervention",
+                "When your opponent activates a card or effect: Target 1 \"Libromancer\" Ritual Monster you control; return it to the hand, and if you do, negate that activated effect, then you can Special Summon 1 \"Libromancer\" monster from your hand or GY. You can only activate 1 \"Libromancer Intervention\" per turn.",
+                ygo_psct_core::types::CardType::TRAP,
+            ),
+            (
+                "Illusion of Chaos",
+                "You can Ritual Summon this card with \"Chaos Form\". You can reveal this card in your hand; add 1 \"Dark Magician\", or 1 non-Ritual Monster that mentions it, from your Deck to your hand, then place 1 card from your hand on top of the Deck. When your opponent activates a monster effect (Quick Effect): You can return this card to the hand, and if you do, Special Summon 1 \"Dark Magician\" from your GY, and if you do that, negate that activated effect. You can only use each effect of \"Illusion of Chaos\" once per turn.",
+                ygo_psct_core::types::CardType::MONSTER
+                    | ygo_psct_core::types::CardType::RITUAL
+                    | ygo_psct_core::types::CardType::EFFECT,
+            ),
+        ];
+        for (name, text, card_type) in cl_negate_board_cases {
+            let doc = ygo_psct_core::compile_card_text(text, Some(card_type), None);
+            let steps: Vec<VisualStep> = doc.all_visual_steps().into_iter().cloned().collect();
+            let neg_idx = steps
+                .iter()
+                .position(|s| s.action == ActionKind::Negate)
+                .unwrap_or_else(|| panic!("{name} must emit a Negate step"));
+            let overlays =
+                build_board_overlays_with_context(&steps[..neg_idx], &steps[neg_idx..=neg_idx]);
+            assert!(
+                overlays.chain_link_active,
+                "{name} activation negate step must activate `#chain-link-node`"
+            );
+            assert_overlay_badges_collision_free(&overlays);
+        }
+
+        let chain_hole_doc = ygo_psct_core::compile_card_text(
+            "When your opponent activates a monster effect in response to a card or effect activation: Negate that opponent's effect, then, your opponent can banish 1 card from their hand or Deck with the same original name as that negated card. If they did not, you can banish 1 random card from their hand.",
+            Some(ygo_psct_core::types::CardType::TRAP),
+            None,
+        );
+        let chain_hole_steps: Vec<VisualStep> = chain_hole_doc
+            .all_visual_steps()
+            .into_iter()
+            .cloned()
+            .collect();
+        let ch_neg_idx = chain_hole_steps
+            .iter()
+            .position(|s| s.action == ActionKind::Negate)
+            .expect("Chain Hole Negate step");
+        let ch_ban_idx = chain_hole_steps
+            .iter()
+            .position(|s| s.move_reason == Some(MoveReason::Banish))
+            .expect("Chain Hole comparative Banish step");
+        let ch_flags = resolve_chain_link_step_flags(&[], &chain_hole_steps);
+        assert!(ch_flags[ch_neg_idx]);
+        assert!(
+            !ch_flags[ch_ban_idx],
+            "Chain Hole comparative Hand/Deck Banish follow-up must NOT inherit Chain Link"
+        );
+        let ch_neg_overlays = build_board_overlays_with_context(
+            &chain_hole_steps[..ch_neg_idx],
+            &chain_hole_steps[ch_neg_idx..=ch_neg_idx],
+        );
+        assert!(ch_neg_overlays.chain_link_active);
+        assert_overlay_badges_collision_free(&ch_neg_overlays);
+
+        // Unrelated cost target follow-ups after an omni-negate must NOT be hijacked onto `#chain-link-node`:
+        // Step 2 (`negate the activation`) activates Chain Link, while Step 3 (`banish that target` from
+        // Opponent's GY / `destroy that target` on Opponent's Monster Zone) routes from its physical zone.
+        let gy_target_doc = ygo_psct_core::compile_card_text(
+            "When your opponent activates a card or effect (Quick Effect): Target 1 monster in your opponent's GY; negate the activation, and if you do, banish that target.",
+            Some(ygo_psct_core::types::CardType::MONSTER | ygo_psct_core::types::CardType::EFFECT),
+            None,
+        );
+        let gy_target_steps: Vec<VisualStep> = gy_target_doc
+            .all_visual_steps()
+            .into_iter()
+            .cloned()
+            .collect();
+        let gy_neg_idx = gy_target_steps
+            .iter()
+            .position(|s| s.action == ActionKind::Negate)
+            .expect("Unrelated GY target Negate step");
+        let gy_ban_idx = gy_target_steps
+            .iter()
+            .position(|s| s.move_reason == Some(MoveReason::Banish))
+            .expect("Unrelated GY target Banish step");
+        assert!(gy_target_steps[gy_neg_idx].is_any_zone_activation);
+        assert!(!gy_target_steps[gy_ban_idx].is_any_zone_activation_followup);
+        let gy_all_flags = resolve_chain_link_step_flags(&[], &gy_target_steps);
+        assert!(gy_all_flags[gy_neg_idx]);
+        assert!(
+            !gy_all_flags[gy_ban_idx],
+            "Step 3 (`banish that target`) must NOT inherit Chain Link"
+        );
+        for k in 0..=gy_target_steps.len() {
+            assert_eq!(
+                resolve_chain_link_step_flags(&gy_target_steps[..k], &gy_target_steps[k..]),
+                gy_all_flags[k..],
+                "Unrelated GY target split parity at index {k}"
+            );
+        }
+        let opp_ban_center = resolve_zone_port(BoardSide::Opponent, DuelZone::Banished, 0, 1);
+        let gy_ban_prior = &gy_target_steps[..gy_ban_idx];
+        let gy_ban_slice = &gy_target_steps[gy_ban_idx..=gy_ban_idx];
+        let gy_ban_states = compute_active_zone_states_with_context(gy_ban_prior, gy_ban_slice);
+        assert_eq!(
+            gy_ban_states
+                .get(&BoardZoneKey::new(BoardSide::Opponent, DuelZone::GY))
+                .and_then(|s| s.badge_label.as_deref()),
+            Some("-1"),
+            "Step 3 (`banish that target`) must mark Opponent GY as -1"
+        );
+        assert_eq!(
+            gy_ban_states
+                .get(&BoardZoneKey::new(BoardSide::Opponent, DuelZone::Banished))
+                .and_then(|s| s.badge_label.as_deref()),
+            Some("+1"),
+            "Step 3 (`banish that target`) must mark Opponent Banished as +1"
+        );
+        let gy_ban_overlays = build_board_overlays_with_context(gy_ban_prior, gy_ban_slice);
+        assert!(
+            !gy_ban_overlays.chain_link_active,
+            "Standalone Step 3 (`banish that target`) must NOT activate `#chain-link-node`"
+        );
+        assert_eq!(gy_ban_overlays.arcs.len(), 1);
+        assert_eq!(
+            (gy_ban_overlays.arcs[0].src_x, gy_ban_overlays.arcs[0].src_y),
+            opp_gy_center,
+            "Step 3 (`banish that target`) must originate from Opponent GY, never `#chain-link-node`"
+        );
+        assert_eq!(
+            (gy_ban_overlays.arcs[0].dst_x, gy_ban_overlays.arcs[0].dst_y),
+            opp_ban_center,
+            "Step 3 (`banish that target`) must land on Opponent Banished"
+        );
+        assert_eq!(gy_ban_overlays.arcs[0].badge_text, "If negated → Banish");
+        assert_overlay_badges_collision_free(&gy_ban_overlays);
+
+        // Combined simultaneous resolution frame `[Negate, Banish that target]`:
+        // Negate stays on `#chain-link-node` while Banish routes physically `O.GY → O.BAN`.
+        let gy_res_overlays = build_board_overlays_with_context(
+            &gy_target_steps[..gy_neg_idx],
+            &gy_target_steps[gy_neg_idx..=gy_ban_idx],
+        );
+        assert!(gy_res_overlays.chain_link_active);
+        assert_eq!(gy_res_overlays.arcs.len(), 1);
+        assert_eq!(
+            (gy_res_overlays.arcs[0].src_x, gy_res_overlays.arcs[0].src_y),
+            opp_gy_center,
+            "Combined resolution frame must route `banish that target` from Opponent GY, never `#chain-link-node`"
+        );
+        assert_eq!(
+            (gy_res_overlays.arcs[0].dst_x, gy_res_overlays.arcs[0].dst_y),
+            opp_ban_center
+        );
+        assert_overlay_badges_collision_free(&gy_res_overlays);
+
+        let field_target_doc = ygo_psct_core::compile_card_text(
+            "When your opponent activates a card or effect (Quick Effect): Target 1 face-up monster your opponent controls; negate the activation, and if you do, destroy that target.",
+            Some(ygo_psct_core::types::CardType::MONSTER | ygo_psct_core::types::CardType::EFFECT),
+            None,
+        );
+        let field_target_steps: Vec<VisualStep> = field_target_doc
+            .all_visual_steps()
+            .into_iter()
+            .cloned()
+            .collect();
+        let ft_neg_idx = field_target_steps
+            .iter()
+            .position(|s| s.action == ActionKind::Negate)
+            .expect("Unrelated field target Negate step");
+        let ft_des_idx = field_target_steps
+            .iter()
+            .position(|s| s.move_reason == Some(MoveReason::Destroy))
+            .expect("Unrelated field target Destroy step");
+        assert!(field_target_steps[ft_neg_idx].is_any_zone_activation);
+        assert!(!field_target_steps[ft_des_idx].is_any_zone_activation_followup);
+        let ft_all_flags = resolve_chain_link_step_flags(&[], &field_target_steps);
+        assert!(ft_all_flags[ft_neg_idx]);
+        assert!(
+            !ft_all_flags[ft_des_idx],
+            "Step 3 (`destroy that target`) must NOT inherit Chain Link"
+        );
+        let ft_des_overlays = build_board_overlays_with_context(
+            &field_target_steps[..ft_des_idx],
+            &field_target_steps[ft_des_idx..=ft_des_idx],
+        );
+        assert!(!ft_des_overlays.chain_link_active);
+        assert_eq!(ft_des_overlays.arcs.len(), 1);
+        assert_eq!(
+            (ft_des_overlays.arcs[0].src_x, ft_des_overlays.arcs[0].src_y),
+            opp_mz_center,
+            "Step 3 (`destroy that target`) must originate from Opponent Monster Zone, never `#chain-link-node`"
+        );
+        assert_eq!(
+            (ft_des_overlays.arcs[0].dst_x, ft_des_overlays.arcs[0].dst_y),
+            opp_gy_center
+        );
+        assert_overlay_badges_collision_free(&ft_des_overlays);
+    }
+
+    #[test]
+    fn disjunctive_sibling_causal_gate_invariants() {
+        let collect_badges = |overlays: &BoardOverlayGeometry| -> Vec<String> {
+            overlays
+                .arcs
+                .iter()
+                .filter(|a| a.show_badge && !a.badge_text.is_empty())
+                .map(|a| a.badge_text.clone())
+                .chain(
+                    overlays
+                        .pulses
+                        .iter()
+                        .filter(|p| !p.badge_text.is_empty())
+                        .map(|p| p.badge_text.clone()),
+                )
+                .collect()
+        };
+
+        // 1. Bystial Dis Pater (#27572350): `shuffle it into the Deck, then if you shuffled it
+        // into your Deck, destroy that monster, or if you shuffled it into your opponent's Deck,
+        // negate that activated effect.` Both mutually exclusive branches must gate on `If returned`.
+        let dispater_doc = ygo_psct_core::compile_card_text(
+            "1 Tuner + 1+ non-Tuner Dragon monsters\nYou can target 1 banished LIGHT or DARK monster; Special Summon it to your field. When your opponent activates a monster effect (Quick Effect): You can target 1 banished card; shuffle it into the Deck, then if you shuffled it into your Deck, destroy that monster, or if you shuffled it into your opponent's Deck, negate that activated effect. You can only use each effect of \"Bystial Dis Pater\" once per turn.",
+            Some(
+                ygo_psct_core::types::CardType::MONSTER
+                    | ygo_psct_core::types::CardType::SYNCHRO
+                    | ygo_psct_core::types::CardType::EFFECT,
+            ),
+            None,
+        );
+        let dispater_steps: Vec<VisualStep> = dispater_doc
+            .all_visual_steps()
+            .into_iter()
+            .cloned()
+            .collect();
+        let dp_destroy_idx = dispater_steps
+            .iter()
+            .position(|s| s.move_reason == Some(MoveReason::Destroy))
+            .expect("Bystial Dis Pater Destroy step");
+        let dp_neg_idx = dispater_steps
+            .iter()
+            .position(|s| s.action == ActionKind::Negate)
+            .expect("Bystial Dis Pater Negate step");
+        assert!(!dispater_steps[dp_destroy_idx].is_subclause_sibling);
+        assert!(dispater_steps[dp_neg_idx].is_subclause_sibling);
+        let dp_destroy_overlays = build_board_overlays_with_context(
+            &dispater_steps[..dp_destroy_idx],
+            &dispater_steps[dp_destroy_idx..=dp_destroy_idx],
+        );
+        assert!(
+            collect_badges(&dp_destroy_overlays)
+                .iter()
+                .any(|b| b == "If returned → Destroy"),
+            "Bystial Dis Pater Destroy branch must emit `If returned → Destroy`, got {:?}",
+            collect_badges(&dp_destroy_overlays)
+        );
+        let dp_neg_overlays = build_board_overlays_with_context(
+            &dispater_steps[..dp_neg_idx],
+            &dispater_steps[dp_neg_idx..=dp_neg_idx],
+        );
+        assert!(dp_neg_overlays.chain_link_active);
+        assert!(
+            collect_badges(&dp_neg_overlays)
+                .iter()
+                .any(|b| b == "If returned → Negate Effect"),
+            "Bystial Dis Pater Negate branch must emit `If returned → Negate Effect`, got {:?}",
+            collect_badges(&dp_neg_overlays)
+        );
+
+        // 2. Number 3: Cicada King (#4997565): `negate its effects, then make 1 Insect monster on
+        // the field either gain 500 DEF, or change its battle position.` The second alternative
+        // must gate on `If negated`, never on the sibling stat change.
+        let cicada_doc = ygo_psct_core::compile_card_text(
+            "2 Level 3 monsters\nIf the battle position of this card is changed: You can Special Summon 1 Insect monster from your hand or GY in Defense Position. When a monster on the field activates its effect (Quick Effect): You can detach 1 material from this card, then target that monster; negate its effects, then make 1 Insect monster on the field either gain 500 DEF, or change its battle position. You can only use each effect of \"Number 3: Cicada King\" once per turn.",
+            Some(
+                ygo_psct_core::types::CardType::MONSTER
+                    | ygo_psct_core::types::CardType::XYZ
+                    | ygo_psct_core::types::CardType::EFFECT,
+            ),
+            None,
+        );
+        let cicada_steps: Vec<VisualStep> =
+            cicada_doc.all_visual_steps().into_iter().cloned().collect();
+        let cicada_pos_idx = cicada_steps
+            .iter()
+            .position(|s| s.action == ActionKind::ChangePosition)
+            .expect("Number 3: Cicada King ChangePosition step");
+        assert!(cicada_steps[cicada_pos_idx].is_subclause_sibling);
+        let cicada_pos_overlays = build_board_overlays_with_context(
+            &cicada_steps[..cicada_pos_idx],
+            &cicada_steps[cicada_pos_idx..=cicada_pos_idx],
+        );
+        assert!(
+            collect_badges(&cicada_pos_overlays)
+                .iter()
+                .any(|b| b == "If negated → Change Position"),
+            "Number 3: Cicada King must emit `If negated → Change Position`, got {:?}",
+            collect_badges(&cicada_pos_overlays)
+        );
+
+        // 3. The Continuing Epic of Charles (#11802691): `Special Summon ..., then either equip
+        // the revealed card to that monster, or send it to the GY.` The Send branch must gate on
+        // `If summoned`, never `If equipped`.
+        let charles_doc = ygo_psct_core::compile_card_text(
+            "Reveal 1 \"Noble Arms\" Equip Spell in your hand, and if you do, Special Summon 1 \"Infernoble Knight\" monster from your hand or Deck, then either equip the revealed card to that monster, or send it to the GY. You can banish this card from your GY, then target 1 \"Infernoble Knight Emperor Charles\" you control; equip 1 \"Noble Knight\" monster from your hand or Deck to that monster as an Equip Spell that gives it 500 ATK. You can only use each effect of \"The Continuing Epic of Charles\" once per turn.",
+            Some(ygo_psct_core::types::CardType::TRAP),
+            None,
+        );
+        let charles_steps: Vec<VisualStep> = charles_doc
+            .all_visual_steps()
+            .into_iter()
+            .cloned()
+            .collect();
+        let charles_send_idx = charles_steps
+            .iter()
+            .position(|s| s.move_reason == Some(MoveReason::Send))
+            .expect("The Continuing Epic of Charles Send step");
+        assert!(charles_steps[charles_send_idx].is_subclause_sibling);
+        let charles_send_overlays = build_board_overlays_with_context(
+            &charles_steps[..charles_send_idx],
+            &charles_steps[charles_send_idx..=charles_send_idx],
+        );
+        assert!(
+            collect_badges(&charles_send_overlays)
+                .iter()
+                .any(|b| b == "If summoned → Send"),
+            "The Continuing Epic of Charles must emit `If summoned → Send`, got {:?}",
+            collect_badges(&charles_send_overlays)
+        );
+
+        // 4. Rebound (#983995): single-step multi-zone disjunction (`from your opponent's hand
+        // (at random) or from their side of the field`) keeps `is_subclause_sibling == false`
+        // and preserves `If negated → Send (OR)`.
+        let rebound_doc = ygo_psct_core::compile_card_text(
+            "When your opponent activates a Spell Card, Trap Card, or monster effect that returns a card(s) from the field to the hand: Negate that effect, and if you do, send 1 card from your opponent's hand (at random) or from their side of the field to the GY. When this Set card is destroyed by your opponent's card effect and sent to the GY: Draw 1 card.",
+            Some(ygo_psct_core::types::CardType::TRAP | ygo_psct_core::types::CardType::COUNTER),
+            None,
+        );
+        let rebound_steps: Vec<VisualStep> = rebound_doc
+            .all_visual_steps()
+            .into_iter()
+            .cloned()
+            .collect();
+        let rebound_neg_idx = rebound_steps
+            .iter()
+            .position(|s| s.action == ActionKind::Negate)
+            .expect("Rebound Negate step");
+        let rebound_send_idx = rebound_steps
+            .iter()
+            .position(|s| s.move_reason == Some(MoveReason::Send))
+            .expect("Rebound Send step");
+        assert!(rebound_steps[rebound_send_idx].is_disjunctive);
+        assert!(
+            !rebound_steps[rebound_send_idx].is_subclause_sibling,
+            "Single-step multi-zone disjunction must NOT set is_subclause_sibling"
+        );
+        let rebound_overlays = build_board_overlays_with_context(
+            &rebound_steps[..rebound_neg_idx],
+            &rebound_steps[rebound_neg_idx..=rebound_send_idx],
+        );
+        assert!(
+            collect_badges(&rebound_overlays)
+                .iter()
+                .any(|b| b == "If negated → Send (OR)"),
+            "Rebound must preserve `If negated → Send (OR)`, got {:?}",
+            collect_badges(&rebound_overlays)
+        );
+
+        // 5. Varudras, the Final Bringer of the End Times (#70636044): consecutive separate
+        // `, then detach ..., then destroy ...` sub-clauses keep `is_disjunctive_sibling == false`
+        // and preserve `If detached → Destroy`.
+        let varudras_doc = ygo_psct_core::compile_card_text(
+            "2+ Level 10 monsters\nWhen your opponent activates a card or effect (Quick Effect): You can detach 1 material from this card; negate the activation, then you can detach 1 material from this card, then destroy 1 card on the field. At the start of the Damage Step, if this card attacks while it has material: You can destroy 1 card on the field. If this Xyz Summoned card is destroyed: You can destroy 1 card on the field. You can only use each effect of \"Varudras, the Final Bringer of the End Times\" once per turn.",
+            Some(
+                ygo_psct_core::types::CardType::MONSTER
+                    | ygo_psct_core::types::CardType::XYZ
+                    | ygo_psct_core::types::CardType::EFFECT,
+            ),
+            None,
+        );
+        let varudras_steps: Vec<VisualStep> = varudras_doc
+            .all_visual_steps()
+            .into_iter()
+            .cloned()
+            .collect();
+        let varudras_neg_idx = varudras_steps
+            .iter()
+            .position(|s| s.action == ActionKind::Negate)
+            .expect("Varudras Negate step");
+        let varudras_res_detach_idx = varudras_neg_idx + 1;
+        let varudras_res_destroy_idx = varudras_neg_idx + 2;
+        assert_eq!(
+            varudras_steps[varudras_res_detach_idx].move_reason,
+            Some(MoveReason::Detach)
+        );
+        assert_eq!(
+            varudras_steps[varudras_res_destroy_idx].move_reason,
+            Some(MoveReason::Destroy)
+        );
+        assert!(!varudras_steps[varudras_res_detach_idx].is_subclause_sibling);
+        assert!(!varudras_steps[varudras_res_destroy_idx].is_subclause_sibling);
+        assert_eq!(
+            causal_predecessor_for_step(
+                &varudras_steps[..varudras_res_destroy_idx],
+                &varudras_steps[varudras_res_destroy_idx..=varudras_res_destroy_idx],
+                0,
+            ),
+            Some(&varudras_steps[varudras_res_detach_idx]),
+            "Varudras second `, then` step must gate on the immediately preceding Detach step"
+        );
+        let varudras_destroy_overlays = build_board_overlays_with_context(
+            &varudras_steps[..varudras_res_destroy_idx],
+            &varudras_steps[varudras_res_destroy_idx..=varudras_res_destroy_idx],
+        );
+        assert!(
+            collect_badges(&varudras_destroy_overlays)
+                .iter()
+                .any(|b| b == "If detached → Destroy (OR)"),
+            "Varudras must preserve `If detached → Destroy (OR)`, got {:?}",
+            collect_badges(&varudras_destroy_overlays)
+        );
+
+        // 6. Red-Eyes Dark Dragoon (#37818794): consecutive `, and if you do, destroy ..., and if
+        // you do that, this card gains 1000 ATK` preserves `If destroyed → Gain ATK/DEF`.
+        let dragoon_doc = ygo_psct_core::compile_card_text(
+            "\"Dark Magician\" + \"Red-Eyes Black Dragon\" or 1 Dragon Effect Monster\nCannot be destroyed by card effects. Neither player can target this card with card effects. During your Main Phase: You can destroy 1 monster your opponent controls, and if you do, inflict damage to your opponent equal to that monster's original ATK. You can use this effect a number of times per turn up to the number of Normal Monsters used as Fusion Material for this card. Once per turn, when a card or effect is activated (Quick Effect): You can discard 1 card; negate the activation, and if you do, destroy that card, and if you do that, this card gains 1000 ATK.",
+            Some(
+                ygo_psct_core::types::CardType::MONSTER
+                    | ygo_psct_core::types::CardType::FUSION
+                    | ygo_psct_core::types::CardType::EFFECT,
+            ),
+            None,
+        );
+        let dragoon_steps: Vec<VisualStep> = dragoon_doc
+            .all_visual_steps()
+            .into_iter()
+            .cloned()
+            .collect();
+        let dragoon_neg_idx = dragoon_steps
+            .iter()
+            .position(|s| s.action == ActionKind::Negate)
+            .expect("Dragoon Negate step");
+        let dragoon_overlays = build_board_overlays_with_context(
+            &dragoon_steps[..dragoon_neg_idx],
+            &dragoon_steps[dragoon_neg_idx..dragoon_neg_idx + 3],
+        );
+        assert!(
+            collect_badges(&dragoon_overlays)
+                .iter()
+                .any(|b| b == "If destroyed → Gain ATK/DEF"),
+            "Red-Eyes Dark Dragoon must preserve `If destroyed → Gain ATK/DEF`, got {:?}",
+            collect_badges(&dragoon_overlays)
+        );
+
+        // 7. Synthetic 3-way disjunctive sibling chain (`Return -> then A, or B, or C`) across
+        // both split (`prior_steps` + standalone `active_slice`) and combined views must resolve
+        // all three alternatives against the preceding `Return` step.
+        let ret_step = make_step(
+            StepTiming::Resolution,
+            ActionKind::Move,
+            Some(MoveReason::Return),
+            vec![DuelZone::Banished],
+            Some(DuelZone::Deck),
+            CountSpec::Exact(1),
+        );
+        let mut opt_a = make_step(
+            StepTiming::Resolution,
+            ActionKind::Move,
+            Some(MoveReason::Destroy),
+            vec![DuelZone::MonsterZone],
+            Some(DuelZone::GY),
+            CountSpec::Exact(1),
+        );
+        opt_a.conjunction = Some(ConjunctionKind::Then);
+        let mut opt_b = make_step(
+            StepTiming::Resolution,
+            ActionKind::Move,
+            Some(MoveReason::Banish),
+            vec![DuelZone::MonsterZone],
+            Some(DuelZone::Banished),
+            CountSpec::Exact(1),
+        );
+        opt_b.conjunction = Some(ConjunctionKind::Then);
+        opt_b.is_disjunctive = true;
+        opt_b.is_subclause_sibling = true;
+        let mut opt_c = make_step(
+            StepTiming::Resolution,
+            ActionKind::Negate,
+            None,
+            vec![DuelZone::Field],
+            None,
+            CountSpec::Exact(1),
+        );
+        opt_c.conjunction = Some(ConjunctionKind::Then);
+        opt_c.is_disjunctive = true;
+        opt_c.is_subclause_sibling = true;
+
+        let three_way = [ret_step.clone(), opt_a, opt_b, opt_c];
+        for idx in 1..three_way.len() {
+            let split_prev =
+                causal_predecessor_for_step(&three_way[..idx], &three_way[idx..=idx], 0);
+            let combined_prev = causal_predecessor_for_step(&[], &three_way, idx);
+            assert_eq!(
+                split_prev,
+                Some(&ret_step),
+                "Split 3-way disjunctive branch {idx} must resolve to Return prerequisite"
+            );
+            assert_eq!(
+                combined_prev,
+                Some(&ret_step),
+                "Combined 3-way disjunctive branch {idx} must resolve to Return prerequisite"
+            );
+        }
+
+        // 8. Non-disjunctive intra-subclause co-action steps must gate on the preceding sub-clause's
+        // resolution step rather than sibling step `i - 1`:
+        // 8a. Phantom of Chaos (#30312361): `banish that target, and if you do, ... name and original ATK become ..., and replace this effect ...`
+        let phantom_doc = ygo_psct_core::compile_card_text(
+            "Your opponent takes no battle damage from attacks involving this card. Once per turn: You can target 1 Effect Monster in your GY; banish that target, and if you do, until the End Phase, this card's name and original ATK become that monster's name and original ATK, and replace this effect with that monster's original effects.",
+            Some(ygo_psct_core::types::CardType::MONSTER | ygo_psct_core::types::CardType::EFFECT),
+            None,
+        );
+        let phantom_steps: Vec<VisualStep> = phantom_doc
+            .all_visual_steps()
+            .into_iter()
+            .cloned()
+            .collect();
+        let phantom_banish_idx = phantom_steps
+            .iter()
+            .position(|s| s.move_reason == Some(MoveReason::Banish))
+            .expect("Phantom of Chaos Banish step");
+        let phantom_copy_idx = phantom_steps
+            .iter()
+            .position(|s| s.action == ActionKind::CopyOrChangeProperty)
+            .expect("Phantom of Chaos CopyOrChangeProperty step");
+        assert!(phantom_steps[phantom_copy_idx].is_subclause_sibling);
+        assert_eq!(
+            causal_predecessor_for_step(
+                &phantom_steps[..phantom_copy_idx],
+                &phantom_steps[phantom_copy_idx..=phantom_copy_idx],
+                0
+            ),
+            Some(&phantom_steps[phantom_banish_idx])
+        );
+        let phantom_copy_overlays = build_board_overlays_with_context(
+            &phantom_steps[..phantom_copy_idx],
+            &phantom_steps[phantom_copy_idx..=phantom_copy_idx],
+        );
+        let phantom_copy_badges = collect_badges(&phantom_copy_overlays);
+        assert!(
+            phantom_copy_badges
+                .iter()
+                .any(|b| b == "If banished → Modify Property / Copy"),
+            "Phantom of Chaos Copy step must render `If banished → Modify Property / Copy`, got {phantom_copy_badges:?}"
+        );
+        assert!(
+            !phantom_copy_badges
+                .iter()
+                .any(|b| b.starts_with("If changed →")),
+            "Phantom of Chaos Copy step must NOT gate on sibling ChangeStat step, got {phantom_copy_badges:?}"
+        );
+
+        // 8b. Supreme King Gate Infinity (#22211622): `destroy both it and this card, and if you do, Special Summon ..., but its ATK/DEF become 0, its effects are negated`
+        let skgi_doc = ygo_psct_core::compile_card_text(
+            "Once per turn: You can target 1 other face-up card you control; destroy both it and this card, and if you do, Special Summon 1 Dragon Xyz or Pendulum Monster from your Extra Deck, but its ATK/DEF become 0, its effects are negated, also it cannot be used as material for a Synchro or Xyz Summon. If this card in the Monster Zone is destroyed by battle or card effect: You can place this card in your Pendulum Zone.",
+            Some(
+                ygo_psct_core::types::CardType::MONSTER
+                    | ygo_psct_core::types::CardType::PENDULUM
+                    | ygo_psct_core::types::CardType::EFFECT,
+            ),
+            None,
+        );
+        let skgi_steps: Vec<VisualStep> =
+            skgi_doc.all_visual_steps().into_iter().cloned().collect();
+        let skgi_destroy_idx = skgi_steps
+            .iter()
+            .position(|s| s.move_reason == Some(MoveReason::Destroy))
+            .expect("Supreme King Gate Infinity Destroy step");
+        let skgi_neg_idx = skgi_steps
+            .iter()
+            .position(|s| s.action == ActionKind::Negate)
+            .expect("Supreme King Gate Infinity Negate step");
+        assert!(skgi_steps[skgi_neg_idx].is_subclause_sibling);
+        assert_eq!(
+            causal_predecessor_for_step(
+                &skgi_steps[..skgi_neg_idx],
+                &skgi_steps[skgi_neg_idx..=skgi_neg_idx],
+                0
+            ),
+            Some(&skgi_steps[skgi_destroy_idx])
+        );
+        let skgi_neg_overlays = build_board_overlays_with_context(
+            &skgi_steps[..skgi_neg_idx],
+            &skgi_steps[skgi_neg_idx..=skgi_neg_idx],
+        );
+        let skgi_neg_badges = collect_badges(&skgi_neg_overlays);
+        assert!(
+            skgi_neg_badges
+                .iter()
+                .any(|b| b.starts_with("If destroyed → Negate")),
+            "Supreme King Gate Infinity Negate step must gate on Destroy (`If destroyed → Negate...`), got {skgi_neg_badges:?}"
+        );
+        assert!(
+            !skgi_neg_badges
+                .iter()
+                .any(|b| b.starts_with("If changed →")),
+            "Supreme King Gate Infinity Negate step must NOT gate on sibling ChangeStat step, got {skgi_neg_badges:?}"
+        );
+
+        // 8c. Power Tool Dragon (#2403771): `reveal 3 Equip Spells from your Deck, then your opponent randomly adds 1 of them to your hand, and shuffle the other cards into the Deck.`
+        let ptd_doc = ygo_psct_core::compile_card_text(
+            "1 Tuner + 1+ non-Tuner monsters\nOnce per turn: You can reveal 3 Equip Spells from your Deck, then your opponent randomly adds 1 of them to your hand, and shuffle the other cards into the Deck. If this card would be destroyed while equipped with an Equip Spell(s), you can send 1 of those cards to the GY instead.",
+            Some(
+                ygo_psct_core::types::CardType::MONSTER
+                    | ygo_psct_core::types::CardType::SYNCHRO
+                    | ygo_psct_core::types::CardType::EFFECT,
+            ),
+            None,
+        );
+        let ptd_steps: Vec<VisualStep> = ptd_doc.all_visual_steps().into_iter().cloned().collect();
+        let ptd_reveal_idx = ptd_steps
+            .iter()
+            .position(|s| s.action == ActionKind::RevealOrLook)
+            .expect("Power Tool Dragon Reveal step");
+        let ptd_return_idx = ptd_steps
+            .iter()
+            .position(|s| s.move_reason == Some(MoveReason::Return))
+            .expect("Power Tool Dragon Return step");
+        assert!(ptd_steps[ptd_return_idx].is_subclause_sibling);
+        assert_eq!(
+            causal_predecessor_for_step(
+                &ptd_steps[..ptd_return_idx],
+                &ptd_steps[ptd_return_idx..=ptd_return_idx],
+                0
+            ),
+            Some(&ptd_steps[ptd_reveal_idx])
+        );
+        let ptd_return_overlays = build_board_overlays_with_context(
+            &ptd_steps[..ptd_return_idx],
+            &ptd_steps[ptd_return_idx..=ptd_return_idx],
+        );
+        let ptd_return_badges = collect_badges(&ptd_return_overlays);
+        assert!(
+            ptd_return_badges
+                .iter()
+                .any(|b| b == "If revealed → Return"),
+            "Power Tool Dragon Return step must render `If revealed → Return`, got {ptd_return_badges:?}"
+        );
+        assert!(
+            !ptd_return_badges
+                .iter()
+                .any(|b| b.starts_with("If added →")),
+            "Power Tool Dragon Return step must NOT gate on sibling AddToHand step, got {ptd_return_badges:?}"
+        );
+
+        // 9. Passive-voice unrestricted activation omni-negate board invariant:
+        // Ame no Murakumo no Mitsurugi (#19899073) activates `#chain-link-node` on Step 3 (`or that effect is negated`),
+        // whereas passive plural/field negates (Number 106: Giant Hand #63746411, Vampire Voivode #4918855 Effect 1) do NOT.
+        let murakumo_doc = ygo_psct_core::compile_card_text(
+            "You can Ritual Summon this card with \"Mitsurugi Ritual\". If this card is Special Summoned: You can destroy all monsters your opponent controls. When your opponent activates a card or effect (Quick Effect): You can activate this effect; your opponent can discard 1 card, or that effect is negated. If this card is Tributed: You can add 1 \"Mitsurugi\" card from your Deck to your hand, except \"Ame no Murakumo no Mitsurugi\", then you can Special Summon this card. You can only use each effect of \"Ame no Murakumo no Mitsurugi\" once per turn.",
+            Some(
+                ygo_psct_core::types::CardType::MONSTER
+                    | ygo_psct_core::types::CardType::RITUAL
+                    | ygo_psct_core::types::CardType::EFFECT,
+            ),
+            None,
+        );
+        let murakumo_steps: Vec<VisualStep> = murakumo_doc
+            .all_visual_steps()
+            .into_iter()
+            .cloned()
+            .collect();
+        let murakumo_neg_idx = murakumo_steps
+            .iter()
+            .position(|s| s.action == ActionKind::Negate)
+            .expect("Ame no Murakumo no Mitsurugi Negate step");
+        assert!(murakumo_steps[murakumo_neg_idx].is_any_zone_activation);
+        let murakumo_overlays = build_board_overlays_with_context(
+            &murakumo_steps[..murakumo_neg_idx],
+            &murakumo_steps[murakumo_neg_idx..=murakumo_neg_idx],
+        );
+        assert!(
+            murakumo_overlays.chain_link_active,
+            "Ame no Murakumo no Mitsurugi passive `that effect is negated` must render #chain-link-node"
+        );
+        assert!(
+            collect_badges(&murakumo_overlays)
+                .iter()
+                .any(|b| b == "Effect: Negate Effect"),
+            "Ame no Murakumo no Mitsurugi Negate step must render `Effect: Negate Effect`, got {:?}",
+            collect_badges(&murakumo_overlays)
+        );
+
+        let giant_hand_doc = ygo_psct_core::compile_card_text(
+            "2 Level 4 monsters\nWhen a monster effect is activated on your opponent's field (Quick Effect): You can detach 2 materials from this card, then target 1 Effect Monster your opponent controls; while this monster is face-up on the field, that Effect Monster's effects are negated, also it cannot change its battle position.",
+            Some(
+                ygo_psct_core::types::CardType::MONSTER
+                    | ygo_psct_core::types::CardType::XYZ
+                    | ygo_psct_core::types::CardType::EFFECT,
+            ),
+            None,
+        );
+        let giant_hand_steps: Vec<VisualStep> = giant_hand_doc
+            .all_visual_steps()
+            .into_iter()
+            .cloned()
+            .collect();
+        let gh_neg_idx = giant_hand_steps
+            .iter()
+            .position(|s| s.action == ActionKind::Negate)
+            .expect("Number 106: Giant Hand Negate step");
+        let gh_overlays = build_board_overlays_with_context(
+            &giant_hand_steps[..gh_neg_idx],
+            &giant_hand_steps[gh_neg_idx..=gh_neg_idx],
+        );
+        assert!(
+            !gh_overlays.chain_link_active,
+            "Number 106: Giant Hand must NOT activate #chain-link-node"
+        );
+
+        let voivode_doc = ygo_psct_core::compile_card_text(
+            "If this card is Normal Summoned: You can target up to 2 monsters in your opponent's GY; Special Summon those monsters to your field in Defense Position, but their effects are negated.",
+            Some(ygo_psct_core::types::CardType::MONSTER | ygo_psct_core::types::CardType::EFFECT),
+            None,
+        );
+        let voivode_steps: Vec<VisualStep> = voivode_doc
+            .all_visual_steps()
+            .into_iter()
+            .cloned()
+            .collect();
+        let vv_neg_idx = voivode_steps
+            .iter()
+            .position(|s| s.action == ActionKind::Negate)
+            .expect("Vampire Voivode Effect 1 Negate step");
+        let vv_overlays = build_board_overlays_with_context(
+            &voivode_steps[..vv_neg_idx],
+            &voivode_steps[vv_neg_idx..=vv_neg_idx],
+        );
+        assert!(
+            !vv_overlays.chain_link_active,
+            "Vampire Voivode Effect 1 `but their effects are negated` must NOT activate #chain-link-node"
+        );
     }
 }

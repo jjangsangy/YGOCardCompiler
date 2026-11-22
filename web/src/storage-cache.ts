@@ -421,18 +421,35 @@ export function measureGridLayoutMetrics(): Float64Array {
 
   let explorerW = 1246.0;
   let explorerH = 575.0;
-  const dialog = document.getElementById("view-corpus");
-  const cardList = document.getElementById("card-list");
-  if (
-    dialog instanceof HTMLElement &&
-    cardList instanceof HTMLElement &&
-    cardList.clientWidth > 0 &&
-    dialog.offsetHeight > 0
-  ) {
-    const dlgRect = dialog.getBoundingClientRect();
-    const listRect = cardList.getBoundingClientRect();
+  const expandedDialog = document.getElementById("expanded-section-dialog");
+  const expandedCardList = document.getElementById("expanded-section-card-list");
+  const corpusDialog = document.getElementById("view-corpus");
+  const corpusCardList = document.getElementById("card-list");
+  const isExpandedActive =
+    expandedDialog instanceof HTMLElement &&
+    expandedCardList instanceof HTMLElement &&
+    expandedCardList.clientWidth > 0 &&
+    expandedDialog.offsetHeight > 0;
+  const isCorpusActive =
+    corpusDialog instanceof HTMLElement &&
+    corpusCardList instanceof HTMLElement &&
+    corpusCardList.clientWidth > 0 &&
+    corpusDialog.offsetHeight > 0;
+  const activeDialog = isExpandedActive
+    ? expandedDialog
+    : isCorpusActive
+      ? corpusDialog
+      : null;
+  const activeCardList = isExpandedActive
+    ? expandedCardList
+    : isCorpusActive
+      ? corpusCardList
+      : null;
+  if (activeDialog && activeCardList) {
+    const dlgRect = activeDialog.getBoundingClientRect();
+    const listRect = activeCardList.getBoundingClientRect();
     explorerW = resolveGridElementWidth(
-      cardList.clientWidth || listRect.width,
+      activeCardList.clientWidth || listRect.width,
       vw,
       vh,
     );
@@ -454,13 +471,15 @@ export function measureGridLayoutMetrics(): Float64Array {
       vw,
       vh,
     );
-    cachedExplorerWidthByViewport.set(viewportKey, explorerW);
-    const heightCacheKey =
-      document.getElementById("explorer-facet-panel") !== null
-        ? `${viewportKey}:expanded`
-        : viewportKey;
-    cachedExplorerHeightByViewport.set(heightCacheKey, explorerH);
-    cachedExplorerHeightByViewport.set(`${viewportKey}:last`, explorerH);
+    if (!isExpandedActive) {
+      cachedExplorerWidthByViewport.set(viewportKey, explorerW);
+      const heightCacheKey =
+        document.getElementById("explorer-facet-panel") !== null
+          ? `${viewportKey}:expanded`
+          : viewportKey;
+      cachedExplorerHeightByViewport.set(heightCacheKey, explorerH);
+      cachedExplorerHeightByViewport.set(`${viewportKey}:last`, explorerH);
+    }
   } else {
     const cachedExpW = cachedExplorerWidthByViewport.get(viewportKey);
     if (cachedExpW !== undefined) {
@@ -560,10 +579,21 @@ function observeGridContainers(): void {
       gridResizeObserver.observe(el);
     }
   }
-  const facetPanel = document.getElementById("explorer-facet-panel");
-  if (facetPanel && !observedGridContainers.has(facetPanel)) {
-    observedGridContainers.add(facetPanel);
-    gridResizeObserver.observe(facetPanel);
+  const dynamicCandidates: (Element | null)[] = [
+    document.getElementById("explorer-facet-panel"),
+    document.getElementById("expanded-section-dialog"),
+    document.getElementById("expanded-section-card-list"),
+    document.getElementById("expanded-section-facet-panel"),
+    document.querySelector(
+      "#expanded-section-dialog .overlay-pagination-toolbar",
+    ),
+    document.querySelector("#expanded-section-dialog .ruling-tip-banner"),
+  ];
+  for (const el of dynamicCandidates) {
+    if (el && !observedGridContainers.has(el)) {
+      observedGridContainers.add(el);
+      gridResizeObserver.observe(el);
+    }
   }
   allCoreGridContainersObserved = allCorePresent;
 }
@@ -770,6 +800,109 @@ export function blurExplorerSearchInput(): void {
   }
 }
 
+let expandedSectionFocusRafId: number | null = null;
+
+function cancelPendingExpandedSectionFocus(): void {
+  if (
+    expandedSectionFocusRafId !== null &&
+    typeof window !== "undefined" &&
+    typeof window.cancelAnimationFrame === "function"
+  ) {
+    window.cancelAnimationFrame(expandedSectionFocusRafId);
+    expandedSectionFocusRafId = null;
+  }
+}
+
+function applyFocusToExpandedSectionModal(forceDialog = false): boolean {
+  if (typeof document === "undefined") {
+    return false;
+  }
+  const dialog = document.getElementById("expanded-section-dialog");
+  if (!(dialog instanceof HTMLElement)) {
+    return false;
+  }
+  const active = document.activeElement;
+  if (!forceDialog && active instanceof Element && dialog.contains(active)) {
+    return true;
+  }
+  try {
+    dialog.focus({ preventScroll: true });
+  } catch {
+    dialog.focus();
+  }
+  return document.activeElement === dialog;
+}
+
+export function focusExpandedSectionModal(): void {
+  if (typeof window === "undefined" || typeof document === "undefined") {
+    return;
+  }
+  cancelPendingExpandedSectionFocus();
+  applyFocusToExpandedSectionModal();
+  observeGridContainers();
+  scheduleGridResizeMeasurement(true);
+
+  queueMicrotask(() => {
+    applyFocusToExpandedSectionModal();
+    observeGridContainers();
+    scheduleGridResizeMeasurement(true);
+  });
+
+  if (typeof window.requestAnimationFrame === "function") {
+    expandedSectionFocusRafId = window.requestAnimationFrame(() => {
+      expandedSectionFocusRafId = null;
+      applyFocusToExpandedSectionModal();
+      observeGridContainers();
+      scheduleGridResizeMeasurement(true);
+    });
+  }
+}
+
+export function restoreExpandedSectionDialogFocus(): void {
+  if (typeof window === "undefined" || typeof document === "undefined") {
+    return;
+  }
+  cancelPendingExpandedSectionFocus();
+  applyFocusToExpandedSectionModal(true);
+
+  queueMicrotask(() => {
+    applyFocusToExpandedSectionModal(false);
+  });
+
+  if (typeof window.requestAnimationFrame === "function") {
+    expandedSectionFocusRafId = window.requestAnimationFrame(() => {
+      expandedSectionFocusRafId = null;
+      applyFocusToExpandedSectionModal(false);
+    });
+  }
+}
+
+export function restoreExpandedSectionTriggerFocus(
+  attrName: string,
+  sectionIdx: number,
+): void {
+  if (typeof document === "undefined") {
+    return;
+  }
+  cancelPendingExpandedSectionFocus();
+  if (
+    attrName === "data-expand-section" ||
+    attrName === "data-expand-archetype"
+  ) {
+    const trigger = document.querySelector(
+      `button[${attrName}="${sectionIdx}"]`,
+    );
+    if (trigger instanceof HTMLElement) {
+      try {
+        trigger.focus({ preventScroll: true });
+      } catch {
+        trigger.focus();
+      }
+    }
+  }
+  scheduleGridResizeMeasurement();
+}
+
 export function isCoarseTouchEnvironment(): boolean {
   if (lastPointerType === "touch") {
     return true;
@@ -925,8 +1058,15 @@ function resolveHoverAnchorElement(
     }
   }
 
-  const overlayModal = document.getElementById("search-overlay-modal");
-  const isModalOpen = overlayModal?.classList.contains("open") ?? false;
+  const expandedModal = document.getElementById(
+    "expanded-section-overlay-modal",
+  );
+  const corpusModal = document.getElementById("search-overlay-modal");
+  const activeOverlayModal = expandedModal?.classList.contains("open")
+    ? expandedModal
+    : corpusModal?.classList.contains("open")
+      ? corpusModal
+      : null;
   const candidates = document.querySelectorAll(HOVER_TARGET_SELECTOR);
   let best: Element | null = null;
   let bestScore = Number.POSITIVE_INFINITY;
@@ -936,7 +1076,7 @@ function resolveHoverAnchorElement(
     if (el.getAttribute("data-card-id") !== idStr) {
       continue;
     }
-    if (isModalOpen && overlayModal && !overlayModal.contains(el)) {
+    if (activeOverlayModal && !activeOverlayModal.contains(el)) {
       continue;
     }
     const r = el.getBoundingClientRect();
@@ -1359,7 +1499,9 @@ function computeHoverPlacementWithHeight(
     vh,
   );
   const allowDenseExpand =
-    isDenseCard && anchor.closest(".right-stage-container") === null;
+    isDenseCard &&
+    (anchor.closest("#expanded-section-overlay-modal") !== null ||
+      anchor.closest(".right-stage-container") === null);
 
   const box = computeHoverPlacementBox(
     rect,
@@ -1745,6 +1887,75 @@ function isDomNodeLike(val: unknown): val is Node {
   );
 }
 
+function isEditableActiveElement(active: Element | null): boolean {
+  if (!active) {
+    return false;
+  }
+  const tag =
+    typeof active.tagName === "string" ? active.tagName.toUpperCase() : "";
+  if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") {
+    return true;
+  }
+  return Boolean((active as HTMLElement).isContentEditable);
+}
+
+export function handleExpandedSectionArrowFallback(
+  evt: KeyboardEvent,
+  doc: Document = document,
+): boolean {
+  if (
+    evt.defaultPrevented ||
+    (evt.key !== "ArrowLeft" && evt.key !== "ArrowRight") ||
+    evt.ctrlKey ||
+    evt.metaKey ||
+    evt.altKey
+  ) {
+    return false;
+  }
+  const expandedModal = doc.getElementById("expanded-section-overlay-modal");
+  if (!expandedModal?.classList.contains("open")) {
+    return false;
+  }
+  const active = doc.activeElement;
+  if (isEditableActiveElement(active)) {
+    return false;
+  }
+  const expandedDialog = doc.getElementById("expanded-section-dialog");
+  if (expandedDialog && active && expandedDialog.contains(active)) {
+    return false;
+  }
+  const focusDialog = () => {
+    if (
+      expandedDialog &&
+      typeof (expandedDialog as HTMLElement).focus === "function"
+    ) {
+      try {
+        (expandedDialog as HTMLElement).focus({ preventScroll: true });
+      } catch {
+        (expandedDialog as HTMLElement).focus();
+      }
+    }
+  };
+  const btnId =
+    evt.key === "ArrowLeft"
+      ? "expanded-section-page-prev"
+      : "expanded-section-page-next";
+  const pageBtn = doc.getElementById(btnId) as HTMLButtonElement | null;
+  const isDisabled =
+    !pageBtn ||
+    Boolean(pageBtn.disabled) ||
+    (typeof pageBtn.hasAttribute === "function" &&
+      pageBtn.hasAttribute("disabled"));
+  if (!isDisabled && typeof pageBtn.click === "function") {
+    evt.preventDefault();
+    pageBtn.click();
+    focusDialog();
+    return true;
+  }
+  focusDialog();
+  return false;
+}
+
 export function installCardHoverController(targetDoc?: Document): void {
   const doc =
     targetDoc ?? (typeof document !== "undefined" ? document : undefined);
@@ -1947,6 +2158,25 @@ export function installCardHoverController(targetDoc?: Document): void {
       return;
     }
     if (evt.key === "Escape") {
+      const expandedModal = document.getElementById(
+        "expanded-section-overlay-modal",
+      );
+      if (expandedModal?.classList.contains("open")) {
+        const expandedDialog = document.getElementById(
+          "expanded-section-dialog",
+        );
+        const active = document.activeElement;
+        if (!expandedDialog || !active || !expandedDialog.contains(active)) {
+          const closeBtn = document.getElementById(
+            "close-expanded-section-modal-btn",
+          );
+          if (closeBtn instanceof HTMLElement) {
+            evt.preventDefault();
+            closeBtn.click();
+          }
+        }
+        return;
+      }
       const modal = document.getElementById("search-overlay-modal");
       if (modal?.classList.contains("open")) {
         const dialog = document.getElementById("view-corpus");
@@ -1961,6 +2191,9 @@ export function installCardHoverController(targetDoc?: Document): void {
       }
       return;
     }
+    if (handleExpandedSectionArrowFallback(evt, document)) {
+      return;
+    }
     if (evt.key === "/" && !evt.ctrlKey && !evt.metaKey && !evt.altKey) {
       const active = document.activeElement;
       const isEditable =
@@ -1970,6 +2203,22 @@ export function installCardHoverController(targetDoc?: Document): void {
         (active instanceof HTMLElement && active.isContentEditable);
       if (!isEditable) {
         evt.preventDefault();
+        const expandedModal = document.getElementById(
+          "expanded-section-overlay-modal",
+        );
+        if (expandedModal?.classList.contains("open")) {
+          const expandedSearch = document.getElementById(
+            "expanded-section-search-input",
+          );
+          if (expandedSearch instanceof HTMLElement) {
+            try {
+              expandedSearch.focus({ preventScroll: true });
+            } catch {
+              expandedSearch.focus();
+            }
+          }
+          return;
+        }
         const modal = document.getElementById("search-overlay-modal");
         if (modal?.classList.contains("open")) {
           focusExplorerSearchInput();
@@ -2624,7 +2873,12 @@ function installArtworkDomObserver(): void {
         for (let i = 0; i < m.removedNodes.length; i += 1) {
           const removed = m.removedNodes[i];
           if (removed instanceof Element) {
-            if (removed.id === "explorer-facet-panel") {
+            if (
+              removed.id === "explorer-facet-panel" ||
+              removed.id === "expanded-section-facet-panel" ||
+              removed.id === "expanded-section-overlay-modal" ||
+              removed.id === "expanded-section-dialog"
+            ) {
               shouldMeasureGrid = true;
             }
             if (
@@ -2640,7 +2894,10 @@ function installArtworkDomObserver(): void {
           if (node instanceof Element) {
             if (
               node.id === "explorer-facet-panel" ||
-              node.id === "view-corpus"
+              node.id === "view-corpus" ||
+              node.id === "expanded-section-overlay-modal" ||
+              node.id === "expanded-section-dialog" ||
+              node.id === "expanded-section-facet-panel"
             ) {
               shouldObserveGrid = true;
               shouldMeasureGrid = true;
@@ -2872,6 +3129,9 @@ declare global {
       loadBrowseSessionState: typeof loadBrowseSessionState;
       focusExplorerSearchInput: typeof focusExplorerSearchInput;
       blurExplorerSearchInput: typeof blurExplorerSearchInput;
+      focusExpandedSectionModal: typeof focusExpandedSectionModal;
+      restoreExpandedSectionDialogFocus: typeof restoreExpandedSectionDialogFocus;
+      restoreExpandedSectionTriggerFocus: typeof restoreExpandedSectionTriggerFocus;
       rateLimiter: YgoProDeckRateLimiter;
       sleepMs: typeof sleepMs;
       scheduleIdleTask: typeof scheduleIdleTask;
@@ -2912,6 +3172,9 @@ export function registerYgoStorageBridge(): void {
     loadBrowseSessionState,
     focusExplorerSearchInput,
     blurExplorerSearchInput,
+    focusExpandedSectionModal,
+    restoreExpandedSectionDialogFocus,
+    restoreExpandedSectionTriggerFocus,
     rateLimiter: globalRateLimiter,
     sleepMs,
     scheduleIdleTask,

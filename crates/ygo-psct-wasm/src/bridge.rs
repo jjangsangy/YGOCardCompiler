@@ -67,6 +67,18 @@ extern "C" {
 
     #[wasm_bindgen(js_namespace = ["window", "__YGO_STORAGE__"], js_name = blurExplorerSearchInput, catch)]
     fn blur_explorer_search_input_js() -> Result<(), JsValue>;
+
+    #[wasm_bindgen(js_namespace = ["window", "__YGO_STORAGE__"], js_name = focusExpandedSectionModal, catch)]
+    fn focus_expanded_section_modal_js() -> Result<(), JsValue>;
+
+    #[wasm_bindgen(js_namespace = ["window", "__YGO_STORAGE__"], js_name = restoreExpandedSectionDialogFocus, catch)]
+    fn restore_expanded_section_dialog_focus_js() -> Result<(), JsValue>;
+
+    #[wasm_bindgen(js_namespace = ["window", "__YGO_STORAGE__"], js_name = restoreExpandedSectionTriggerFocus, catch)]
+    fn restore_expanded_section_trigger_focus_js(
+        attr_name: &str,
+        section_idx: u32,
+    ) -> Result<(), JsValue>;
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -175,6 +187,30 @@ pub fn blur_explorer_search_input() {
 
 #[cfg(not(target_arch = "wasm32"))]
 pub fn blur_explorer_search_input() {}
+
+#[cfg(target_arch = "wasm32")]
+pub fn focus_expanded_section_modal() {
+    let _ = focus_expanded_section_modal_js();
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub fn focus_expanded_section_modal() {}
+
+#[cfg(target_arch = "wasm32")]
+pub fn restore_expanded_section_dialog_focus() {
+    let _ = restore_expanded_section_dialog_focus_js();
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub fn restore_expanded_section_dialog_focus() {}
+
+#[cfg(target_arch = "wasm32")]
+pub fn restore_expanded_section_trigger_focus(attr_name: &str, section_idx: usize) {
+    let _ = restore_expanded_section_trigger_focus_js(attr_name, section_idx as u32);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub fn restore_expanded_section_trigger_focus(_attr_name: &str, _section_idx: usize) {}
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct HoverPlacement {

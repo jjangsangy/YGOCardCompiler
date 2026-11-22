@@ -3,6 +3,7 @@ pub mod card_hover_preview;
 pub mod card_svg;
 pub mod card_tile;
 pub mod duel_board;
+pub mod expanded_section_modal;
 pub mod filter_panel;
 pub mod master_duel_badges;
 pub mod psct_inspector;

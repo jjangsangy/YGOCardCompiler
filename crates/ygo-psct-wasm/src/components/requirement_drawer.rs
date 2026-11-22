@@ -1,7 +1,14 @@
 use crate::app::{Route, WorkspaceTab};
-use crate::bridge::sleep_ms;
+use crate::bridge::{
+    focus_expanded_section_modal, restore_expanded_section_trigger_focus, sleep_ms,
+};
 use crate::components::card_hover_preview::{clear_hover_card_signal, HoveredCardState};
 use crate::components::card_tile::{CardListLoadingView, CardTileVariant, CardTileView};
+use crate::components::expanded_section_modal::{
+    flush_pending_section_search_signals, resolve_valid_expanded_section,
+    should_load_inline_section_artwork, should_mount_inline_filter_panel, ExpandedSectionModalView,
+    ExpandedSectionOrigin, SharedSectionFilterCache,
+};
 use crate::components::filter_panel::{CardFilterPanelView, PoolCapabilities};
 use crate::components::ActiveRequirementQuery;
 use crate::requirements::{matches_non_archetype_constraints, sort_card_summaries_default};
@@ -16,9 +23,10 @@ use ygo_psct_core::query::{
     CardSortField, CorpusCategoryFilter, SortableCard,
 };
 use ygo_psct_core::rate_limiter::{
-    compute_grid_columns, compute_retiled_page, compute_tiled_section_page_size, paginate_items,
-    CARD_GRID_GAP_PX, CARD_GRID_MIN_TILE_WIDTH_PX, DEFAULT_DRAWER_GRID_WIDTH_PX,
-    MAX_DRAWER_TOTAL_CARDS, MAX_PAGE_DOWNLOAD_CARDS,
+    compute_explorer_grid_tiling, compute_grid_columns, compute_retiled_page,
+    compute_tiled_section_page_size, paginate_items, GridTiling, CARD_GRID_GAP_PX,
+    CARD_GRID_MIN_TILE_WIDTH_PX, DEFAULT_DRAWER_GRID_WIDTH_PX, DEFAULT_EXPLORER_GRID_WIDTH_PX,
+    DEFAULT_VIEWPORT_HEIGHT_PX, MAX_DRAWER_TOTAL_CARDS, MAX_PAGE_DOWNLOAD_CARDS,
 };
 use ygo_psct_core::types::{CardData, CardType};
 
@@ -1062,7 +1070,7 @@ pub fn expand_requirements_for_drawer(
 }
 
 #[inline]
-fn vec_set<T: Default>(vec: &mut Vec<T>, idx: usize, val: T) {
+pub(crate) fn vec_set<T: Default>(vec: &mut Vec<T>, idx: usize, val: T) {
     if idx >= vec.len() {
         vec.resize_with(idx + 1, T::default);
     }
@@ -1070,14 +1078,14 @@ fn vec_set<T: Default>(vec: &mut Vec<T>, idx: usize, val: T) {
 }
 
 #[derive(Clone)]
-enum SectionPoolOwner {
+pub(crate) enum SectionPoolOwner {
     RequirementSets(Rc<[ResolvedRequirementSet]>, usize),
     SummarySlice(Rc<[CardSummary]>),
 }
 
 impl SectionPoolOwner {
     #[inline]
-    fn ptr_eq(&self, other: &Self) -> bool {
+    pub(crate) fn ptr_eq(&self, other: &Self) -> bool {
         match (self, other) {
             (Self::RequirementSets(a, a_idx), Self::RequirementSets(b, b_idx)) => {
                 a_idx == b_idx && Rc::ptr_eq(a, b)
@@ -1088,7 +1096,7 @@ impl SectionPoolOwner {
     }
 
     #[inline]
-    fn cards(&self) -> &[CardSummary] {
+    pub(crate) fn cards(&self) -> &[CardSummary] {
         match self {
             Self::RequirementSets(sets, idx) => {
                 sets.get(*idx).map(|s| s.cards.as_slice()).unwrap_or(&[])
@@ -1096,9 +1104,27 @@ impl SectionPoolOwner {
             Self::SummarySlice(cards) => cards,
         }
     }
+
+    #[inline]
+    pub(crate) fn to_summary_rc(&self) -> Rc<[CardSummary]> {
+        match self {
+            Self::RequirementSets(sets, idx) => sets
+                .get(*idx)
+                .map(|s| Rc::from(s.cards.as_slice()))
+                .unwrap_or_else(|| Rc::from(&[][..])),
+            Self::SummarySlice(cards) => Rc::clone(cards),
+        }
+    }
 }
 
-struct CachedSectionFilteredCards {
+impl PartialEq for SectionPoolOwner {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool {
+        self.ptr_eq(other)
+    }
+}
+
+pub(crate) struct CachedSectionFilteredCards {
     pool_owner: SectionPoolOwner,
     pool_len: usize,
     index: Rc<CardIndex>,
@@ -1132,15 +1158,15 @@ impl CachedSectionFilteredCards {
     }
 }
 
-struct SectionPageDisplay {
-    match_count: usize,
-    current_page: usize,
-    total_pages: usize,
-    has_prev: bool,
-    has_next: bool,
-    range_start: usize,
-    range_end: usize,
-    visible_cards: Vec<CardSummary>,
+pub(crate) struct SectionPageDisplay {
+    pub(crate) match_count: usize,
+    pub(crate) current_page: usize,
+    pub(crate) total_pages: usize,
+    pub(crate) has_prev: bool,
+    pub(crate) has_next: bool,
+    pub(crate) range_start: usize,
+    pub(crate) range_end: usize,
+    pub(crate) visible_cards: Vec<CardSummary>,
 }
 
 fn pending_pagination_metrics(
@@ -1179,7 +1205,7 @@ fn pending_pagination_metrics(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn resolve_section_page_cards(
+pub(crate) fn resolve_section_page_cards(
     pool_owner: SectionPoolOwner,
     sec_idx: usize,
     committed_query: &str,
@@ -1309,6 +1335,8 @@ pub fn RequirementDrawerView(
     search_query: String,
     is_visible: bool,
     #[props(default)] drawer_cols: Option<usize>,
+    #[props(default)] modal_tiling: Option<GridTiling>,
+    #[props(default)] browse_overlay_open: bool,
     #[props(default)] popularity_epoch: usize,
     #[props(default)] on_select_card: Option<EventHandler<u32>>,
 ) -> Element {
@@ -1317,11 +1345,8 @@ pub fn RequirementDrawerView(
     let mut section_filters = use_signal(Vec::<CardSearchFilter>::new);
     let mut section_filter_open = use_signal(Vec::<bool>::new);
     let mut section_reset_epochs = use_signal(Vec::<usize>::new);
-    let section_filter_cache = use_hook(|| {
-        Rc::new(std::cell::RefCell::new(Vec::<
-            Option<CachedSectionFilteredCards>,
-        >::new()))
-    });
+    let mut expanded_section = use_signal(|| None::<usize>);
+    let section_filter_cache = use_hook(SharedSectionFilterCache::new);
     let last_context =
         use_hook(|| Rc::new(std::cell::RefCell::new((current_card_id, None::<String>))));
     let expanded_cache =
@@ -1340,13 +1365,16 @@ pub fn RequirementDrawerView(
         if let Some(sig) = hovered_card {
             clear_hover_card_signal(sig);
         }
+        if expanded_section.peek().is_some() {
+            expanded_section.set(None);
+        }
         if !section_anchors.peek().is_empty() {
             section_anchors.write().clear();
         }
         if !section_searches.peek().is_empty() {
             section_searches.write().reset_all();
         }
-        section_filter_cache.borrow_mut().clear();
+        section_filter_cache.inner().borrow_mut().clear();
         if !section_filters.peek().is_empty() {
             section_filters.write().clear();
         }
@@ -1401,11 +1429,37 @@ pub fn RequirementDrawerView(
         }
         card_requirements
     };
-    if section_filter_cache.borrow().len() > expanded_requirements.len() {
+    if section_filter_cache.inner().borrow().len() > expanded_requirements.len() {
         section_filter_cache
+            .inner()
             .borrow_mut()
             .truncate(expanded_requirements.len());
     }
+
+    let raw_expanded = expanded_section();
+    let target_non_empty = raw_expanded
+        .and_then(|idx| expanded_requirements.get(idx))
+        .is_some_and(|s| !s.cards.is_empty());
+    let active_expanded_idx = resolve_valid_expanded_section(
+        raw_expanded,
+        is_visible,
+        browse_overlay_open,
+        expanded_requirements.len(),
+        None,
+        target_non_empty,
+    );
+    if let (Some(prev_idx), None) = (raw_expanded, active_expanded_idx) {
+        flush_pending_section_search_signals(section_searches, section_anchors, prev_idx);
+        expanded_section.set(None);
+        if let Some(sig) = hovered_card {
+            clear_hover_card_signal(sig);
+        }
+    }
+    let resolved_modal_tiling = modal_tiling.unwrap_or_else(|| {
+        compute_explorer_grid_tiling(DEFAULT_EXPLORER_GRID_WIDTH_PX, DEFAULT_VIEWPORT_HEIGHT_PX)
+    });
+    let allow_inline_artwork =
+        should_load_inline_section_artwork(is_visible, active_expanded_idx, browse_overlay_open);
 
     let group_count = expanded_requirements.len().max(1);
     let resolved_cols = drawer_cols.unwrap_or_else(|| {
@@ -1511,7 +1565,7 @@ pub fn RequirementDrawerView(
                                 section_page_size,
                                 &idx_rc,
                                 popularity_epoch,
-                                &section_filter_cache,
+                                section_filter_cache.inner(),
                             );
                             let count_word = if match_count == 1 { "card" } else { "cards" };
                             let total_count_word = if total_unfiltered == 1 { "card" } else { "cards" };
@@ -1529,6 +1583,26 @@ pub fn RequirementDrawerView(
                                                     "({match_count} {count_word})"
                                                 } else {
                                                     "({match_count} of {total_unfiltered} {total_count_word})"
+                                                }
+                                            }
+                                        }
+                                        if total_unfiltered > 0 {
+                                            div { class: "requirement-set-header-actions",
+                                                button {
+                                                    r#type: "button",
+                                                    class: "filter-chip section-expand-btn",
+                                                    "data-expand-section": "{set_idx}",
+                                                    "aria-label": "Expand {friendly_title} card list to full view",
+                                                    title: "Expand to full view",
+                                                    onclick: move |_| {
+                                                        if let Some(sig) = hovered_card {
+                                                            clear_hover_card_signal(sig);
+                                                        }
+                                                        expanded_section.set(Some(set_idx));
+                                                        focus_expanded_section_modal();
+                                                    },
+                                                    span { class: "section-expand-icon", "aria-hidden": "true", "⤢" }
+                                                    span { "Expand" }
                                                 }
                                             }
                                         }
@@ -1759,7 +1833,11 @@ pub fn RequirementDrawerView(
                                     }
 
                                     // Unified Single-Click Multi-Faceted Filter Panel
-                                    if is_filter_open {
+                                    if should_mount_inline_filter_panel(
+                                        is_filter_open,
+                                        active_expanded_idx,
+                                        set_idx,
+                                    ) {
                                         {
                                             let pool_caps = PoolCapabilities::from_summaries(&set.cards);
                                             let sec_reset_ep = section_reset_epochs.read().get(set_idx).copied().unwrap_or(0);
@@ -1835,7 +1913,7 @@ pub fn RequirementDrawerView(
                                                             key: "req-pill-{cid}",
                                                             card: c,
                                                             variant: CardTileVariant::RequirementPill,
-                                                            load_artwork: is_visible,
+                                                            load_artwork: allow_inline_artwork,
                                                             to: Route::CardTab {
                                                                 card_id: cid,
                                                                 tab: WorkspaceTab::Matches,
@@ -1854,6 +1932,57 @@ pub fn RequirementDrawerView(
                                     }
                                 }
                             }
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(exp_idx) = active_expanded_idx {
+            if let Some(exp_set) = expanded_requirements.get(exp_idx) {
+                {
+                    let exp_title = format_friendly_group_title(&exp_set.label);
+                    let exp_placeholder = format!("Filter {exp_title} by name...");
+                    let exp_tip = friendly_ruling_tip(&exp_set.query, &exp_set.rule_note);
+                    rsx! {
+                        ExpandedSectionModalView {
+                            origin: ExpandedSectionOrigin::RelatedCards,
+                            section_idx: exp_idx,
+                            title: exp_title,
+                            search_placeholder: exp_placeholder,
+                            ruling_tip: exp_tip,
+                            pool_owner: SectionPoolOwner::RequirementSets(
+                                Rc::clone(&expanded_requirements),
+                                exp_idx,
+                            ),
+                            card_index,
+                            popularity_epoch,
+                            search_query: search_query.clone(),
+                            current_card_id,
+                            modal_tiling: resolved_modal_tiling,
+                            section_anchors,
+                            section_searches,
+                            section_filters,
+                            section_filter_open,
+                            section_reset_epochs,
+                            section_filter_cache: section_filter_cache.clone(),
+                            on_close: move |restore_focus: bool| {
+                                flush_pending_section_search_signals(
+                                    section_searches,
+                                    section_anchors,
+                                    exp_idx,
+                                );
+                                if let Some(sig) = hovered_card {
+                                    clear_hover_card_signal(sig);
+                                }
+                                expanded_section.set(None);
+                                if restore_focus {
+                                    restore_expanded_section_trigger_focus(
+                                        ExpandedSectionOrigin::RelatedCards.trigger_attr_name(),
+                                        exp_idx,
+                                    );
+                                }
+                            },
+                            on_select_card,
                         }
                     }
                 }
@@ -1921,6 +2050,8 @@ pub fn ArchetypeMembershipView(
     search_query: String,
     is_visible: bool,
     #[props(default)] drawer_cols: Option<usize>,
+    #[props(default)] modal_tiling: Option<GridTiling>,
+    #[props(default)] browse_overlay_open: bool,
     #[props(default)] popularity_epoch: usize,
     #[props(default)] on_select_card: Option<EventHandler<u32>>,
 ) -> Element {
@@ -1929,11 +2060,8 @@ pub fn ArchetypeMembershipView(
     let mut section_filters = use_signal(Vec::<CardSearchFilter>::new);
     let mut section_filter_open = use_signal(Vec::<bool>::new);
     let mut section_reset_epochs = use_signal(Vec::<usize>::new);
-    let section_filter_cache = use_hook(|| {
-        Rc::new(std::cell::RefCell::new(Vec::<
-            Option<CachedSectionFilteredCards>,
-        >::new()))
-    });
+    let mut expanded_section = use_signal(|| None::<usize>);
+    let section_filter_cache = use_hook(SharedSectionFilterCache::new);
     let mut focused_archetype = use_signal(|| None::<usize>);
     let last_card_context = use_hook(|| {
         Rc::new(std::cell::RefCell::new((
@@ -1953,6 +2081,9 @@ pub fn ArchetypeMembershipView(
         if let Some(sig) = hovered_card {
             clear_hover_card_signal(sig);
         }
+        if expanded_section.peek().is_some() {
+            expanded_section.set(None);
+        }
         if focused_archetype.peek().is_some() {
             focused_archetype.set(None);
         }
@@ -1962,7 +2093,7 @@ pub fn ArchetypeMembershipView(
         if !section_searches.peek().is_empty() {
             section_searches.write().reset_all();
         }
-        section_filter_cache.borrow_mut().clear();
+        section_filter_cache.inner().borrow_mut().clear();
         if !section_filters.peek().is_empty() {
             section_filters.write().clear();
         }
@@ -1976,10 +2107,37 @@ pub fn ArchetypeMembershipView(
 
     let idx_rc = card_index();
     let total_archetypes = archetype_sections.len();
-    if section_filter_cache.borrow().len() > total_archetypes {
-        section_filter_cache.borrow_mut().truncate(total_archetypes);
+    if section_filter_cache.inner().borrow().len() > total_archetypes {
+        section_filter_cache
+            .inner()
+            .borrow_mut()
+            .truncate(total_archetypes);
     }
     let active_focus = focused_archetype().filter(|&idx| idx < total_archetypes);
+    let raw_expanded = expanded_section();
+    let target_non_empty = raw_expanded
+        .and_then(|idx| archetype_sections.get(idx))
+        .is_some_and(|s| !s.cards.is_empty());
+    let active_expanded_idx = resolve_valid_expanded_section(
+        raw_expanded,
+        is_visible,
+        browse_overlay_open,
+        total_archetypes,
+        active_focus,
+        target_non_empty,
+    );
+    if let (Some(prev_idx), None) = (raw_expanded, active_expanded_idx) {
+        flush_pending_section_search_signals(section_searches, section_anchors, prev_idx);
+        expanded_section.set(None);
+        if let Some(sig) = hovered_card {
+            clear_hover_card_signal(sig);
+        }
+    }
+    let resolved_modal_tiling = modal_tiling.unwrap_or_else(|| {
+        compute_explorer_grid_tiling(DEFAULT_EXPLORER_GRID_WIDTH_PX, DEFAULT_VIEWPORT_HEIGHT_PX)
+    });
+    let allow_inline_artwork =
+        should_load_inline_section_artwork(is_visible, active_expanded_idx, browse_overlay_open);
     let visible_group_count = if active_focus.is_some() {
         1
     } else {
@@ -2219,7 +2377,7 @@ pub fn ArchetypeMembershipView(
                                 section_page_size,
                                 &idx_rc,
                                 popularity_epoch,
-                                &section_filter_cache,
+                                section_filter_cache.inner(),
                             );
                             let count_word = if match_count == 1 { "card" } else { "cards" };
                             let total_count_word = if total_unfiltered == 1 { "card" } else { "cards" };
@@ -2243,9 +2401,29 @@ pub fn ArchetypeMembershipView(
                                                 }
                                             }
                                         }
-                                        div { class: "archetype-section-badges",
-                                            span { class: "archetype-role-badge", "{role_badge}" }
-                                            span { class: "archetype-code-badge", "{kind_badge}" }
+                                        div { class: "requirement-set-header-actions",
+                                            div { class: "archetype-section-badges",
+                                                span { class: "archetype-role-badge", "{role_badge}" }
+                                                span { class: "archetype-code-badge", "{kind_badge}" }
+                                            }
+                                            if total_unfiltered > 0 {
+                                                button {
+                                                    r#type: "button",
+                                                    class: "filter-chip section-expand-btn",
+                                                    "data-expand-archetype": "{sec_idx}",
+                                                    "aria-label": "Expand {arch_title} card list to full view",
+                                                    title: "Expand to full view",
+                                                    onclick: move |_| {
+                                                        if let Some(sig) = hovered_card {
+                                                            clear_hover_card_signal(sig);
+                                                        }
+                                                        expanded_section.set(Some(sec_idx));
+                                                        focus_expanded_section_modal();
+                                                    },
+                                                    span { class: "section-expand-icon", "aria-hidden": "true", "⤢" }
+                                                    span { "Expand" }
+                                                }
+                                            }
                                         }
                                     }
 
@@ -2474,7 +2652,11 @@ pub fn ArchetypeMembershipView(
                                     }
 
                                     // Unified Single-Click Multi-Faceted Filter Panel
-                                    if is_filter_open {
+                                    if should_mount_inline_filter_panel(
+                                        is_filter_open,
+                                        active_expanded_idx,
+                                        sec_idx,
+                                    ) {
                                         {
                                             let sec_reset_ep = section_reset_epochs.read().get(sec_idx).copied().unwrap_or(0);
                                             rsx! {
@@ -2543,7 +2725,7 @@ pub fn ArchetypeMembershipView(
                                                             key: "arch-pill-{sec_idx}-{cid}",
                                                             card: c,
                                                             variant: CardTileVariant::Drawer,
-                                                            load_artwork: is_visible,
+                                                            load_artwork: allow_inline_artwork,
                                                             to: Route::CardTab {
                                                                 card_id: cid,
                                                                 tab: WorkspaceTab::Archetype,
@@ -2562,6 +2744,65 @@ pub fn ArchetypeMembershipView(
                                     }
                                 }
                             }
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(exp_idx) = active_expanded_idx {
+            if let Some(exp_arch) = archetype_sections.get(exp_idx) {
+                {
+                    let exp_title = format!("\"{}\" Archetype", exp_arch.name);
+                    let exp_placeholder = format!("Filter {} cards by name...", exp_arch.name);
+                    let exp_role_badge = if exp_arch.is_direct_member {
+                        "Direct Member"
+                    } else {
+                        "Support Card"
+                    };
+                    let exp_kind_badge = if exp_arch.primary_setcode != 0 {
+                        "Official Archetype"
+                    } else {
+                        "Card Series"
+                    };
+                    rsx! {
+                        ExpandedSectionModalView {
+                            origin: ExpandedSectionOrigin::Archetype,
+                            section_idx: exp_idx,
+                            title: exp_title,
+                            search_placeholder: exp_placeholder,
+                            role_badge: Some(exp_role_badge),
+                            kind_badge: Some(exp_kind_badge),
+                            precomputed_capabilities: Some(exp_arch.capabilities),
+                            pool_owner: SectionPoolOwner::SummarySlice(Rc::clone(&exp_arch.cards)),
+                            card_index,
+                            popularity_epoch,
+                            search_query: search_query.clone(),
+                            current_card_id,
+                            modal_tiling: resolved_modal_tiling,
+                            section_anchors,
+                            section_searches,
+                            section_filters,
+                            section_filter_open,
+                            section_reset_epochs,
+                            section_filter_cache: section_filter_cache.clone(),
+                            on_close: move |restore_focus: bool| {
+                                flush_pending_section_search_signals(
+                                    section_searches,
+                                    section_anchors,
+                                    exp_idx,
+                                );
+                                if let Some(sig) = hovered_card {
+                                    clear_hover_card_signal(sig);
+                                }
+                                expanded_section.set(None);
+                                if restore_focus {
+                                    restore_expanded_section_trigger_focus(
+                                        ExpandedSectionOrigin::Archetype.trigger_attr_name(),
+                                        exp_idx,
+                                    );
+                                }
+                            },
+                            on_select_card,
                         }
                     }
                 }

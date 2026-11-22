@@ -38,7 +38,8 @@ pub use ygo_psct_core::query::{
 };
 use ygo_psct_core::rate_limiter::{
     compute_explorer_grid_tiling, compute_grid_columns, compute_retiled_page, paginate_items,
-    TiledPaginationState, CARD_GRID_GAP_PX, CARD_GRID_MIN_TILE_WIDTH_PX, MAX_PAGE_DOWNLOAD_CARDS,
+    GridTiling, TiledPaginationState, CARD_GRID_GAP_PX, CARD_GRID_MIN_TILE_WIDTH_PX,
+    MAX_PAGE_DOWNLOAD_CARDS,
 };
 use ygo_psct_core::types::{
     Attribute, CardData, CardType, ConjunctionKind, LinkMarkers, Race, Span,
@@ -535,6 +536,8 @@ pub(crate) struct AppContext {
     active_query: Signal<Option<ActiveRequirementQuery>>,
     is_playing: Signal<bool>,
     drawer_cols: Signal<usize>,
+    explorer_tiling: Signal<GridTiling>,
+    browse_overlay_open: Signal<bool>,
     popularity_epoch: Signal<usize>,
 }
 
@@ -651,6 +654,7 @@ pub fn AppShell() -> Element {
     });
 
     let initial_overlay_open = current_route.is_browse_open();
+    let mut browse_overlay_open_sig = use_signal(|| initial_overlay_open);
     let initial_requested_page = current_route.browse_page();
     let initial_q = current_route.search_query().to_string();
     let mut explorer_search_debounce = use_signal(|| {
@@ -704,6 +708,8 @@ pub fn AppShell() -> Element {
         active_query,
         is_playing,
         drawer_cols: drawer_cols_sig,
+        explorer_tiling: explorer_tiling_sig,
+        browse_overlay_open: browse_overlay_open_sig,
         popularity_epoch,
     });
 
@@ -830,6 +836,9 @@ pub fn AppShell() -> Element {
         ExplorerFocusAction::None => {}
     }
     let is_home_route = matches!(current_route, Route::Home { .. });
+    if *browse_overlay_open_sig.peek() != overlay_is_open {
+        browse_overlay_open_sig.set(overlay_is_open);
+    }
     if is_home_route && last_corpus_card_id.peek().is_some() {
         last_corpus_card_id.set(None);
     }
@@ -2231,6 +2240,8 @@ fn WorkspaceRouteContent(
                             search_query: q.clone(),
                             is_visible: show_matches_pane,
                             drawer_cols: Some((ctx.drawer_cols)()),
+                            modal_tiling: Some((ctx.explorer_tiling)()),
+                            browse_overlay_open: (ctx.browse_overlay_open)(),
                             popularity_epoch: (ctx.popularity_epoch)(),
                         }
                     }
@@ -2247,6 +2258,8 @@ fn WorkspaceRouteContent(
                             search_query: q.clone(),
                             is_visible: show_archetype_pane,
                             drawer_cols: Some((ctx.drawer_cols)()),
+                            modal_tiling: Some((ctx.explorer_tiling)()),
+                            browse_overlay_open: (ctx.browse_overlay_open)(),
                             popularity_epoch: (ctx.popularity_epoch)(),
                         }
                     }

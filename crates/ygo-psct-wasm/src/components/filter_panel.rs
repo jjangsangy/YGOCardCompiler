@@ -283,6 +283,36 @@ where
     (total, out)
 }
 
+pub(crate) fn archetype_combobox_dom_ids(
+    scope_key: &str,
+    section_idx: Option<usize>,
+) -> (String, String, String) {
+    if scope_key.starts_with("archetype-") || scope_key.starts_with("modal-") {
+        (
+            format!("{scope_key}-archetype-combobox"),
+            format!("{scope_key}-archetype-input"),
+            format!("{scope_key}-archetype-dropdown"),
+        )
+    } else {
+        let box_id = match section_idx {
+            None => "explorer-archetype-combobox".to_string(),
+            Some(0) => "req-archetype-combobox".to_string(),
+            Some(idx) => format!("req-archetype-combobox-{idx}"),
+        };
+        let input_id = match section_idx {
+            None => "explorer-archetype-input".to_string(),
+            Some(0) => "req-archetype-input".to_string(),
+            Some(idx) => format!("req-archetype-input-{idx}"),
+        };
+        let drop_id = match section_idx {
+            None => "explorer-archetype-dropdown".to_string(),
+            Some(0) => "req-archetype-dropdown".to_string(),
+            Some(idx) => format!("req-archetype-dropdown-{idx}"),
+        };
+        (box_id, input_id, drop_id)
+    }
+}
+
 #[component]
 fn ArchetypeComboboxView(
     scope_key: String,
@@ -312,30 +342,8 @@ fn ArchetypeComboboxView(
     }
 
     let sec_attr = section_idx.map(|idx| idx.to_string()).unwrap_or_default();
-    let (combobox_id, arch_input_id, dropdown_id) = if scope_key.starts_with("archetype-") {
-        (
-            format!("{scope_key}-archetype-combobox"),
-            format!("{scope_key}-archetype-input"),
-            format!("{scope_key}-archetype-dropdown"),
-        )
-    } else {
-        let box_id = match section_idx {
-            None => "explorer-archetype-combobox".to_string(),
-            Some(0) => "req-archetype-combobox".to_string(),
-            Some(idx) => format!("req-archetype-combobox-{idx}"),
-        };
-        let input_id = match section_idx {
-            None => "explorer-archetype-input".to_string(),
-            Some(0) => "req-archetype-input".to_string(),
-            Some(idx) => format!("req-archetype-input-{idx}"),
-        };
-        let drop_id = match section_idx {
-            None => "explorer-archetype-dropdown".to_string(),
-            Some(0) => "req-archetype-dropdown".to_string(),
-            Some(idx) => format!("req-archetype-dropdown-{idx}"),
-        };
-        (box_id, input_id, drop_id)
-    };
+    let (combobox_id, arch_input_id, dropdown_id) =
+        archetype_combobox_dom_ids(&scope_key, section_idx);
 
     let selected_archetypes = filter.selected_archetypes();
     let has_selections = !selected_archetypes.is_empty();
@@ -1506,6 +1514,8 @@ pub fn CardFilterPanelView(
     on_change: EventHandler<CardSearchFilter>,
     #[props(default)] section_idx: Option<usize>,
     #[props(default)] scope_prefix: Option<&'static str>,
+    #[props(default)] panel_id_override: Option<&'static str>,
+    #[props(default)] modal_mode: bool,
     #[props(default)] capabilities: PoolCapabilities,
     #[props(default)] card_index: Option<Signal<Rc<CardIndex>>>,
     #[props(default)] pool_cards: Option<Rc<[CardSummary]>>,
@@ -1517,12 +1527,12 @@ pub fn CardFilterPanelView(
         None => "explorer".to_string(),
     };
     let sec_attr = section_idx.map(|idx| idx.to_string()).unwrap_or_default();
-    let panel_id = if section_idx.is_none() {
+    let panel_id = panel_id_override.unwrap_or(if section_idx.is_none() {
         "explorer-facet-panel"
     } else {
         ""
-    };
-    let panel_cls = if section_idx.is_some() {
+    });
+    let panel_cls = if section_idx.is_some() && !modal_mode {
         "mdm-facet-panel drawer-facet-panel"
     } else {
         "mdm-facet-panel"
@@ -2100,5 +2110,78 @@ pub fn CardFilterPanelView(
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::archetype_combobox_dom_ids;
+    use std::collections::HashSet;
+
+    #[test]
+    fn modal_and_inline_archetype_combobox_dom_ids_never_collide() {
+        let mut seen_ids = HashSet::new();
+        let cases: &[(&str, Option<usize>)] = &[
+            ("explorer", None),
+            ("drawer-0", Some(0)),
+            ("drawer-1", Some(1)),
+            ("drawer-2", Some(2)),
+            ("archetype-0", Some(0)),
+            ("archetype-1", Some(1)),
+            ("archetype-2", Some(2)),
+            ("modal-drawer-0", Some(0)),
+            ("modal-drawer-1", Some(1)),
+            ("modal-drawer-2", Some(2)),
+            ("modal-archetype-0", Some(0)),
+            ("modal-archetype-1", Some(1)),
+            ("modal-archetype-2", Some(2)),
+        ];
+
+        for &(scope_key, sec_idx) in cases {
+            let (box_id, input_id, drop_id) = archetype_combobox_dom_ids(scope_key, sec_idx);
+            if scope_key.starts_with("modal-") || scope_key.starts_with("archetype-") {
+                assert_eq!(box_id, format!("{scope_key}-archetype-combobox"));
+                assert_eq!(input_id, format!("{scope_key}-archetype-input"));
+                assert_eq!(drop_id, format!("{scope_key}-archetype-dropdown"));
+            }
+            assert!(
+                seen_ids.insert(box_id.clone()),
+                "duplicate combobox DOM id `{box_id}` for scope `{scope_key}`"
+            );
+            assert!(
+                seen_ids.insert(input_id.clone()),
+                "duplicate input DOM id `{input_id}` for scope `{scope_key}`"
+            );
+            assert!(
+                seen_ids.insert(drop_id.clone()),
+                "duplicate dropdown DOM id `{drop_id}` for scope `{scope_key}`"
+            );
+        }
+
+        // Preserve existing non-modal Explorer and Related Cards inline IDs
+        assert_eq!(
+            archetype_combobox_dom_ids("explorer", None),
+            (
+                "explorer-archetype-combobox".to_string(),
+                "explorer-archetype-input".to_string(),
+                "explorer-archetype-dropdown".to_string(),
+            )
+        );
+        assert_eq!(
+            archetype_combobox_dom_ids("drawer-0", Some(0)),
+            (
+                "req-archetype-combobox".to_string(),
+                "req-archetype-input".to_string(),
+                "req-archetype-dropdown".to_string(),
+            )
+        );
+        assert_eq!(
+            archetype_combobox_dom_ids("drawer-2", Some(2)),
+            (
+                "req-archetype-combobox-2".to_string(),
+                "req-archetype-input-2".to_string(),
+                "req-archetype-dropdown-2".to_string(),
+            )
+        );
     }
 }

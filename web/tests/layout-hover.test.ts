@@ -10,6 +10,7 @@ import {
   coupleDualLoreBoxFontSizes,
   ensureHoverPreviewResizeObserver,
   fitHoverPreviewStageToViewport,
+  handleExpandedSectionArrowFallback,
   HOVER_COMPACT_LAYOUT_WIDTH_PX,
   HOVER_COMPACT_SPLIT_WIDTH_PX,
   HOVER_MIN_SPLIT_WIDTH_PX,
@@ -1200,6 +1201,252 @@ describe("installCardHoverController pointerdown dismissal sync", () => {
       globalThis.window = origWin;
       globalThis.document = origDoc;
     }
+  });
+
+  it("allows wide dense-card expansion inside #expanded-section-overlay-modal even when mounted within .right-stage-container", () => {
+    const origWin = globalThis.window;
+    const origDoc = globalThis.document;
+    try {
+      const anchorRect = makeRect(43, 108, 158, 185);
+      const makeScopedAnchor = (inExpandedModal: boolean) => {
+        const anchor = {
+          classList: { contains: () => false },
+          closest: (selector: string) => {
+            if (selector === ".right-stage-container") return {};
+            if (selector === "#expanded-section-overlay-modal") {
+              return inExpandedModal ? {} : null;
+            }
+            return null;
+          },
+          getAttribute: (k: string) => (k === "data-card-id" ? "3611830" : null),
+          getBoundingClientRect: () => anchorRect,
+          contains: (n: unknown) => n === anchor,
+        };
+        return anchor;
+      };
+      const hiddenPreview = {
+        getAttribute: (k: string) =>
+          k === "data-hover-visible" ? "false" : null,
+      };
+      globalThis.window = {
+        innerWidth: 1280,
+        innerHeight: 720,
+        matchMedia: () => ({ matches: false }),
+      } as unknown as Window & typeof globalThis;
+
+      // 1. Inline tile inside .right-stage-container (not inside expanded modal) stays at standard 762px width
+      const inlineAnchor = makeScopedAnchor(false);
+      globalThis.document = {
+        getElementById: (id: string) =>
+          id === "card-hover-preview" ? hiddenPreview : null,
+        elementFromPoint: () => inlineAnchor,
+        querySelectorAll: () => [inlineAnchor],
+      } as unknown as Document;
+      clearHoverTargetTracking();
+      const inlineDense = computeHoverPlacement(3611830, 122, 200, true);
+      assert.ok(inlineDense !== null);
+      assert.equal(inlineDense[2], 762);
+
+      // 2. Expanded section modal tile mounted inside .right-stage-container expands to 980px like #view-corpus
+      const expandedModalAnchor = makeScopedAnchor(true);
+      globalThis.document = {
+        getElementById: (id: string) =>
+          id === "card-hover-preview" ? hiddenPreview : null,
+        elementFromPoint: () => expandedModalAnchor,
+        querySelectorAll: () => [expandedModalAnchor],
+      } as unknown as Document;
+      clearHoverTargetTracking();
+      const modalDense = computeHoverPlacement(3611830, 122, 200, true);
+      assert.ok(modalDense !== null);
+      assert.equal(modalDense[2], 980);
+    } finally {
+      clearHoverTargetTracking();
+      globalThis.window = origWin;
+      globalThis.document = origDoc;
+    }
+  });
+
+  it("handles ArrowLeft/ArrowRight pagination fallback when focus drops outside #expanded-section-dialog and restores dialog focus", () => {
+    const makeHarness = (opts: {
+      modalOpen?: boolean;
+      prevDisabled?: boolean;
+      nextDisabled?: boolean;
+      activeElement?: Record<string, unknown> | null;
+      activeInsideDialog?: boolean;
+    }) => {
+      let prevClicks = 0;
+      let nextClicks = 0;
+      let dialogFocusCalls = 0;
+      let currentActive: unknown = opts.activeElement ?? { tagName: "BODY" };
+      let insideDialog = opts.activeInsideDialog ?? false;
+
+      const modal = {
+        classList: {
+          contains: (cls: string) =>
+            cls === "open" && (opts.modalOpen ?? true),
+        },
+      };
+      const dialog = {
+        id: "expanded-section-dialog",
+        contains: (node: unknown) =>
+          node === dialog || (insideDialog && node === currentActive),
+        focus: () => {
+          dialogFocusCalls += 1;
+          currentActive = dialog;
+          insideDialog = true;
+        },
+      };
+      const prevBtn = {
+        disabled: opts.prevDisabled ?? false,
+        hasAttribute: (attr: string) =>
+          attr === "disabled" && Boolean(opts.prevDisabled),
+        click: () => {
+          prevClicks += 1;
+        },
+      };
+      const nextBtn = {
+        disabled: opts.nextDisabled ?? false,
+        hasAttribute: (attr: string) =>
+          attr === "disabled" && Boolean(opts.nextDisabled),
+        click: () => {
+          nextClicks += 1;
+        },
+      };
+
+      const mockDoc = {
+        get activeElement() {
+          return currentActive;
+        },
+        getElementById: (id: string) => {
+          if (id === "expanded-section-overlay-modal") return modal;
+          if (id === "expanded-section-dialog") return dialog;
+          if (id === "expanded-section-page-prev") return prevBtn;
+          if (id === "expanded-section-page-next") return nextBtn;
+          return null;
+        },
+      } as unknown as Document;
+
+      const dispatchKey = (
+        key: string,
+        mods: Partial<{
+          ctrlKey: boolean;
+          metaKey: boolean;
+          altKey: boolean;
+          defaultPrevented: boolean;
+        }> = {},
+      ) => {
+        let prevented = mods.defaultPrevented ?? false;
+        const evt = {
+          key,
+          ctrlKey: mods.ctrlKey ?? false,
+          metaKey: mods.metaKey ?? false,
+          altKey: mods.altKey ?? false,
+          get defaultPrevented() {
+            return prevented;
+          },
+          preventDefault: () => {
+            prevented = true;
+          },
+        } as unknown as KeyboardEvent;
+        const handled = handleExpandedSectionArrowFallback(evt, mockDoc);
+        return { handled, prevented };
+      };
+
+      return {
+        dispatchKey,
+        getStats: () => ({
+          prevClicks,
+          nextClicks,
+          dialogFocusCalls,
+          activeIsDialog: currentActive === dialog,
+        }),
+      };
+    };
+
+    // 1. Focus dropped to BODY on Page 1 -> ArrowRight clicks Next, prevents default scroll, and restores dialog focus
+    const onBody = makeHarness({ prevDisabled: true, nextDisabled: false });
+    const rightRes = onBody.dispatchKey("ArrowRight");
+    assert.equal(rightRes.handled, true);
+    assert.equal(rightRes.prevented, true);
+    assert.deepEqual(onBody.getStats(), {
+      prevClicks: 0,
+      nextClicks: 1,
+      dialogFocusCalls: 1,
+      activeIsDialog: true,
+    });
+
+    // 2. Focus dropped to BODY on Page 2 -> ArrowLeft clicks Prev, prevents default scroll, and restores dialog focus
+    const onPage2Body = makeHarness({
+      prevDisabled: false,
+      nextDisabled: true,
+    });
+    const leftRes = onPage2Body.dispatchKey("ArrowLeft");
+    assert.equal(leftRes.handled, true);
+    assert.equal(leftRes.prevented, true);
+    assert.deepEqual(onPage2Body.getStats(), {
+      prevClicks: 1,
+      nextClicks: 0,
+      dialogFocusCalls: 1,
+      activeIsDialog: true,
+    });
+
+    // 3. Disabled boundary button (ArrowLeft on Page 1) does not click, but still recaptures dialog focus
+    const boundaryDisabled = makeHarness({
+      prevDisabled: true,
+      nextDisabled: false,
+    });
+    const disabledRes = boundaryDisabled.dispatchKey("ArrowLeft");
+    assert.equal(disabledRes.handled, false);
+    assert.equal(disabledRes.prevented, false);
+    assert.deepEqual(boundaryDisabled.getStats(), {
+      prevClicks: 0,
+      nextClicks: 0,
+      dialogFocusCalls: 1,
+      activeIsDialog: true,
+    });
+
+    // 4. Focus already inside #expanded-section-dialog defers to Dioxus dialog onkeydown (no double-click)
+    const insideDialog = makeHarness({ activeInsideDialog: true });
+    const insideRes = insideDialog.dispatchKey("ArrowRight");
+    assert.equal(insideRes.handled, false);
+    assert.equal(insideRes.prevented, false);
+    assert.equal(insideDialog.getStats().nextClicks, 0);
+
+    // 5. Editable active elements (INPUT/TEXTAREA/SELECT/contentEditable) are ignored
+    for (const activeElement of [
+      { tagName: "INPUT" },
+      { tagName: "TEXTAREA" },
+      { tagName: "SELECT" },
+      { tagName: "DIV", isContentEditable: true },
+    ]) {
+      const editable = makeHarness({ activeElement });
+      const res = editable.dispatchKey("ArrowRight");
+      assert.equal(res.handled, false);
+      assert.equal(res.prevented, false);
+      assert.equal(editable.getStats().nextClicks, 0);
+      assert.equal(editable.getStats().dialogFocusCalls, 0);
+    }
+
+    // 6. Modifier keys (Ctrl/Meta/Alt) and closed modal are ignored
+    const modified = makeHarness({});
+    assert.equal(
+      modified.dispatchKey("ArrowRight", { metaKey: true }).handled,
+      false,
+    );
+    assert.equal(
+      modified.dispatchKey("ArrowLeft", { ctrlKey: true }).handled,
+      false,
+    );
+    assert.equal(
+      modified.dispatchKey("ArrowLeft", { altKey: true }).handled,
+      false,
+    );
+    assert.equal(modified.getStats().nextClicks, 0);
+    assert.equal(modified.getStats().prevClicks, 0);
+
+    const closedModal = makeHarness({ modalOpen: false });
+    assert.equal(closedModal.dispatchKey("ArrowRight").handled, false);
+    assert.equal(closedModal.getStats().nextClicks, 0);
   });
 });
 

@@ -3498,6 +3498,138 @@ body:has(.search-overlay-backdrop.open) {
   stroke: rgba(56, 189, 248, 0.72);
 }
 
+/* 2D Duel Board: Living Mechanic Animations (LP Rails, Center-Stage, Phase Strip) */
+.duel-anim-coin-flip {
+  transform-box: fill-box;
+  transform-origin: center;
+  animation: duel-coin-flip 1.35s ease-in-out infinite;
+}
+
+.duel-anim-die-tumble {
+  transform-box: fill-box;
+  transform-origin: center;
+  animation: duel-die-tumble 1.5s cubic-bezier(0.35, 0.05, 0.45, 0.95) infinite;
+}
+
+.duel-anim-sunburst-spin {
+  transform-box: fill-box;
+  transform-origin: center;
+  animation: duel-sunburst-spin 9s linear infinite;
+}
+
+.duel-anim-clock-sweep {
+  transform-box: fill-box;
+  transform-origin: center bottom;
+  animation: duel-clock-sweep 2.4s linear infinite;
+}
+
+.duel-anim-shield-pulse {
+  transform-box: fill-box;
+  transform-origin: center;
+  animation: duel-shield-pulse 1.5s ease-in-out infinite;
+}
+
+.duel-anim-delta-pulse {
+  animation: duel-delta-pulse 0.9s ease-in-out infinite;
+}
+
+.duel-anim-mirror-shimmer {
+  animation: duel-mirror-shimmer 0.95s ease-in-out infinite;
+}
+
+.duel-anim-countdown-ring {
+  animation: duel-countdown-ring 2.4s linear infinite;
+}
+
+@keyframes duel-coin-flip {
+  0%,
+  100% {
+    transform: translateY(3px) scaleY(1);
+  }
+  25% {
+    transform: translateY(-7px) scaleY(0.14);
+  }
+  50% {
+    transform: translateY(-9px) scaleY(1);
+  }
+  75% {
+    transform: translateY(-4px) scaleY(0.14);
+  }
+}
+
+@keyframes duel-die-tumble {
+  0%,
+  100% {
+    transform: translate(0, 3px) rotate(0deg);
+  }
+  25% {
+    transform: translate(-5px, -6px) rotate(90deg);
+  }
+  50% {
+    transform: translate(0, -8px) rotate(180deg);
+  }
+  75% {
+    transform: translate(5px, -4px) rotate(270deg);
+  }
+}
+
+@keyframes duel-sunburst-spin {
+  from {
+    transform: rotate(0deg);
+  }
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+@keyframes duel-clock-sweep {
+  from {
+    transform: rotate(0deg);
+  }
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+@keyframes duel-shield-pulse {
+  0%,
+  100% {
+    opacity: 0.55;
+  }
+  50% {
+    opacity: 0.95;
+  }
+}
+
+@keyframes duel-delta-pulse {
+  0%,
+  100% {
+    opacity: 0.95;
+  }
+  50% {
+    opacity: 0.25;
+  }
+}
+
+@keyframes duel-mirror-shimmer {
+  0%,
+  100% {
+    stroke-opacity: 0.45;
+  }
+  50% {
+    stroke-opacity: 1;
+  }
+}
+
+@keyframes duel-countdown-ring {
+  from {
+    stroke-dashoffset: 88;
+  }
+  to {
+    stroke-dashoffset: 0;
+  }
+}
+
 .visual-steps-list {
   display: flex;
   flex-direction: column;

@@ -3680,13 +3680,13 @@ pub(crate) mod tests {
     }
 
     #[derive(Debug)]
-    struct ParsedCssRule<'a> {
-        media: Option<&'a str>,
-        selectors: Vec<&'a str>,
-        declarations: Vec<(&'a str, &'a str)>,
+    pub(crate) struct ParsedCssRule<'a> {
+        pub(crate) media: Option<&'a str>,
+        pub(crate) selectors: Vec<&'a str>,
+        pub(crate) declarations: Vec<(&'a str, &'a str)>,
     }
 
-    fn strip_css_comments(raw: &str) -> String {
+    pub(crate) fn strip_css_comments(raw: &str) -> String {
         let bytes = raw.as_bytes();
         let mut out = String::with_capacity(raw.len());
         let mut idx = 0usize;
@@ -3781,7 +3781,7 @@ pub(crate) mod tests {
         decls
     }
 
-    fn parse_css_blocks_in_scope<'a>(
+    pub(crate) fn parse_css_blocks_in_scope<'a>(
         scope: &'a str,
         media: Option<&'a str>,
         out: &mut Vec<ParsedCssRule<'a>>,
@@ -3970,7 +3970,7 @@ pub(crate) mod tests {
         a.split_whitespace().eq(b.split_whitespace())
     }
 
-    fn find_rule_prop<'a>(
+    pub(crate) fn find_rule_prop<'a>(
         rules: &'a [ParsedCssRule<'a>],
         media: Option<&str>,
         selector: &str,

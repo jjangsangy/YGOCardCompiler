@@ -129,6 +129,122 @@ pub enum SubActionDetail {
     TemporaryBanishUntilEndPhase,
     ByBanishingMaterials,
     ByShufflingMaterials,
+    /// Reflects battle or effect damage back to the opponent (e.g., Dimension Wall, Mikanko).
+    ReflectDamage,
+}
+
+/// Structured LP delta magnitude extracted from PSCT tokens during Pass 3B.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+pub enum LpAmountSpec {
+    #[default]
+    Unspecified,
+    /// Fixed LP amount (e.g., `1000`, `2000`, `500`).
+    Exact(u32),
+    /// Distinct fixed LP amounts applied simultaneously to Player and Opponent
+    /// (e.g., `Tremendous Fire`: 1000 to opponent and 500 to yourself).
+    Split { self_lp: u32, opp_lp: u32 },
+    /// Per-card / per-monster LP multiplier (e.g., `500` for each Effect Monster on Ceasefire).
+    PerItem(u32),
+    /// Half of a player's current LP (e.g., `Pay half your LP` on Solemn Judgment).
+    HalfLp,
+    /// Derived from a monster's ATK (e.g., Magic Cylinder, Ring of Destruction, Time Wizard).
+    EqualAtk,
+    /// Derived from a monster's DEF (e.g., Cyber Angel Benten, Barrier Wave, Earthbound Immortal Chacu Challhua).
+    EqualDef,
+    /// Derived from both ATK and DEF or an unspecified stat.
+    EqualStat,
+    /// Variable or reflected battle/effect damage (e.g., Dimension Wall, Mikanko).
+    Variable,
+}
+
+/// Canonical turn phases of a Yu-Gi-Oh! Duel.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum DuelPhase {
+    Draw,
+    Standby,
+    Main1,
+    Battle,
+    Main2,
+    End,
+}
+
+impl DuelPhase {
+    pub const ALL: [DuelPhase; 6] = [
+        DuelPhase::Draw,
+        DuelPhase::Standby,
+        DuelPhase::Main1,
+        DuelPhase::Battle,
+        DuelPhase::Main2,
+        DuelPhase::End,
+    ];
+
+    #[inline]
+    pub const fn short_label(self) -> &'static str {
+        match self {
+            DuelPhase::Draw => "DP",
+            DuelPhase::Standby => "SP",
+            DuelPhase::Main1 => "MP1",
+            DuelPhase::Battle => "BP",
+            DuelPhase::Main2 => "MP2",
+            DuelPhase::End => "EP",
+        }
+    }
+
+    #[inline]
+    pub const fn index(self) -> usize {
+        match self {
+            DuelPhase::Draw => 0,
+            DuelPhase::Standby => 1,
+            DuelPhase::Main1 => 2,
+            DuelPhase::Battle => 3,
+            DuelPhase::Main2 => 4,
+            DuelPhase::End => 5,
+        }
+    }
+}
+
+/// Structured phase/turn timing metadata for phase skips, Battle Phase stops,
+/// delayed Standby/End Phase triggers, and turn-countdown win conditions.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+pub struct PhaseTimingSpec {
+    /// Phase skipped by `SkipPhaseOrTurn` or terminated by `EndBattlePhase`.
+    #[serde(default)]
+    pub target_phase: Option<DuelPhase>,
+    /// `true` when the effect skips an entire turn rather than a single phase.
+    #[serde(default)]
+    pub skips_whole_turn: bool,
+    /// Delayed resolution/trigger phase marker (e.g., Standby Phase on Snatch Steal, End Phase on Destiny Board).
+    #[serde(default)]
+    pub delayed_phase: Option<DuelPhase>,
+    /// Optional turn countdown target (e.g., `20` on Final Countdown).
+    #[serde(default)]
+    pub turn_countdown: Option<u8>,
+}
+
+/// Kind of property or identifier declared by `SubActionDetail::DeclareCardOrType`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+pub enum DeclarationKind {
+    #[default]
+    Unspecified,
+    CardName,
+    MonsterType,
+    Attribute,
+    LevelOrNumber,
+    CardCategory,
+}
+
+impl DeclarationKind {
+    #[inline]
+    pub const fn label(self) -> &'static str {
+        match self {
+            DeclarationKind::Unspecified => "CARD / PROP",
+            DeclarationKind::CardName => "CARD NAME",
+            DeclarationKind::MonsterType => "MONSTER TYPE",
+            DeclarationKind::Attribute => "ATTRIBUTE",
+            DeclarationKind::LevelOrNumber => "LEVEL / NUM",
+            DeclarationKind::CardCategory => "CARD TYPE",
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -403,6 +519,12 @@ pub struct VisualStep {
     pub is_plural_anaphora: bool,
     #[serde(default)]
     pub sub_detail: SubActionDetail,
+    #[serde(default)]
+    pub lp_amount: LpAmountSpec,
+    #[serde(default)]
+    pub phase_timing: PhaseTimingSpec,
+    #[serde(default)]
+    pub declaration_kind: DeclarationKind,
 }
 
 /// Returns true if `step` is a pre-semicolon `StepTiming::Cost` returning a non-self card to the hand.
@@ -588,6 +710,11 @@ pub(crate) fn populate_visual_steps_with_tokens(
                 }
 
                 if !is_umbrella_negator {
+                    let intro_has_symmetric_activator = !bullets.is_empty()
+                        && sentences.iter().any(|s| {
+                            let s_toks = slice_tokens_in_span(all_tokens, s.span);
+                            has_symmetric_bullet_activator(s_toks)
+                        });
                     for bullet in bullets.iter_mut() {
                         let bullet_summons = bullet.all_sentences().any(|s| {
                             s.resolution.sub_clauses.iter().any(|sub| {
@@ -597,6 +724,7 @@ pub(crate) fn populate_visual_steps_with_tokens(
                             })
                         });
                         let mut bullet_ctx = inherited_ctx.clone();
+                        bullet_ctx.bullet_symmetric_activator |= intro_has_symmetric_activator;
                         for sent in bullet.all_sentences_mut() {
                             enrich_sentence_steps_with_context(
                                 raw_text,
@@ -953,6 +1081,9 @@ fn extract_inherent_summon_steps(
             is_anaphoric: false,
             is_plural_anaphora: false,
             sub_detail: SubActionDetail::None,
+            lp_amount: LpAmountSpec::Unspecified,
+            phase_timing: PhaseTimingSpec::default(),
+            declaration_kind: DeclarationKind::Unspecified,
         });
     }
     steps
@@ -964,6 +1095,7 @@ struct InheritedSentenceContext {
     target_gy_or_banished: bool,
     is_gy_self: bool,
     opp_context: bool,
+    bullet_symmetric_activator: bool,
     target_zones: Vec<DuelZone>,
     target_item_class: AffectedItemClass,
     target_controller: TargetController,
@@ -1636,6 +1768,26 @@ fn enrich_sentence_steps_with_context(
         .unwrap_or(&[]);
     let cost_view = ClauseTokenView::from_tokens(cost_tokens_slice);
 
+    let cond_mentions_opp = effective_cond.is_some_and(|cond| {
+        let c_toks = slice_tokens_in_span(all_tokens, cond.span);
+        let c_view = ClauseTokenView::from_tokens(c_toks);
+        c_view.has_any_word(&["opponent", "opponent's"])
+            && !c_view.has_any_seq(&[&["both", "players"], &["each", "player"]])
+    });
+    let cond_symmetric_player = effective_cond.is_some_and(|cond| {
+        let c_toks = slice_tokens_in_span(all_tokens, cond.span);
+        let c_view = ClauseTokenView::from_tokens(c_toks);
+        has_symmetric_player_antecedent(&c_view)
+            && !c_view.has_any_word(&["opponent", "opponent's"])
+    });
+    let cost_symmetric_player = sent.cost_or_target.as_ref().is_some_and(|_| {
+        has_symmetric_player_antecedent(&cost_view)
+            && !cost_view.has_any_word(&["opponent", "opponent's"])
+    });
+    let mut sentence_symmetric_player_context =
+        (cond_symmetric_player || cost_symmetric_player || inherited.bullet_symmetric_activator)
+            && !cond_mentions_opp;
+
     let mut cost_target_zones: Vec<DuelZone> = inherited.target_zones.clone();
     let mut cost_target_item_class: AffectedItemClass = inherited.target_item_class;
     let mut cost_target_controller: TargetController = inherited.target_controller;
@@ -1721,6 +1873,17 @@ fn enrich_sentence_steps_with_context(
                         step.is_removal = true;
                     }
                     _ => {}
+                }
+                if step.action == ActionKind::PayLP {
+                    if let Some(ctrl) = detect_pay_lp_subject(
+                        cost_tokens_slice,
+                        cond_mentions_opp,
+                        sentence_symmetric_player_context,
+                    ) {
+                        step.affected_controller = ctrl;
+                    } else if inherited.bullet_symmetric_activator {
+                        step.affected_controller = TargetController::AllOnField;
+                    }
                 }
             }
             let step_to = step.to_controller;
@@ -1814,12 +1977,26 @@ fn enrich_sentence_steps_with_context(
             )
         })
         .unwrap_or((sent_negates, false));
+    let cond_delayed_phase = effective_cond.and_then(|cond| {
+        let c_toks = slice_tokens_in_span(all_tokens, cond.span);
+        let c_view = ClauseTokenView::from_tokens(c_toks);
+        detect_delayed_phase_in_view(&c_view)
+    });
     let mut sentence_opp_context = cond_is_opp_context || inherited.opp_context;
     let mut saw_any_zone_activation_negate = false;
 
     for sub in &mut sent.resolution.sub_clauses {
         let sub_tokens = slice_tokens_in_span(all_tokens, sub.body_span());
         let sub_view = ClauseTokenView::from_tokens(sub_tokens);
+        if has_symmetric_player_antecedent(&sub_view)
+            && !sub_view.has_any_word(&["opponent", "opponent's"])
+        {
+            sentence_symmetric_player_context = true;
+        } else if sub_view.has_any_word(&["opponent", "opponent's"])
+            && !has_symmetric_player_antecedent(&sub_view)
+        {
+            sentence_symmetric_player_context = false;
+        }
         let lead_stripped_tokens = skip_leading_condition_clause(sub_tokens);
         let action_tokens = crate::chunker::strip_trailing_condition_clause(lead_stripped_tokens);
         let stripped_trailing_cond = action_tokens.len() < lead_stripped_tokens.len();
@@ -2964,21 +3141,31 @@ fn enrich_sentence_steps_with_context(
                     }
                 }
                 ActionKind::DamageLP => {
-                    if sub.location_semantics.actor == crate::types::ClauseActor::Both
+                    if step.sub_detail == SubActionDetail::ReflectDamage {
+                        step.affected_controller = TargetController::OpponentControl;
+                    } else if sub.location_semantics.actor == crate::types::ClauseActor::Both
                         || sub
                             .location_semantics
                             .explicit_to_controller
                             .is_either_or_both()
                         || step.affected_controller.is_either_or_both()
+                        || sub_view.has_any_seq(&[
+                            &["both", "players", "take"],
+                            &["both", "players", "lose"],
+                            &["each", "player", "takes"],
+                            &["each", "player", "loses"],
+                        ])
                     {
                         step.affected_controller = TargetController::AllOnField;
-                    } else if sub.location_semantics.actor == crate::types::ClauseActor::Opponent {
-                        step.affected_controller = TargetController::OpponentControl;
-                    } else if sub_view.has_any_word(&["take", "lose"])
-                        && !sub_view.has_verb(ActionVerbToken::Inflict)
-                    {
-                        step.affected_controller = TargetController::SelfControl;
-                        if sent_view.starts_with_seq(&["during", "the", "end", "phase"])
+                    } else if let Some(ctrl) = detect_damage_lp_controller(
+                        sub_tokens,
+                        sub.location_semantics.actor,
+                        cond_mentions_opp || sentence_opp_context,
+                        sentence_symmetric_player_context,
+                    ) {
+                        step.affected_controller = ctrl;
+                        if ctrl == TargetController::SelfControl
+                            && sent_view.starts_with_seq(&["during", "the", "end", "phase"])
                             && sent_view.has_seq(&["by", "this", "effect"])
                         {
                             step.is_self_summon_drawback = true;
@@ -2989,15 +3176,151 @@ fn enrich_sentence_steps_with_context(
                 }
                 ActionKind::RecoverLP => {
                     if !is_inner_quote_step {
-                        step.affected_controller = match sub.location_semantics.actor {
-                            crate::types::ClauseActor::Both => TargetController::AllOnField,
-                            crate::types::ClauseActor::Opponent => {
-                                TargetController::OpponentControl
-                            }
-                            crate::types::ClauseActor::You => TargetController::SelfControl,
-                        };
+                        if let Some(ctrl) = detect_recover_lp_subject(
+                            sub_tokens,
+                            cond_mentions_opp || sentence_opp_context,
+                            sentence_symmetric_player_context,
+                        ) {
+                            step.affected_controller = ctrl;
+                        } else {
+                            step.affected_controller = match sub.location_semantics.actor {
+                                crate::types::ClauseActor::Both => TargetController::AllOnField,
+                                crate::types::ClauseActor::Opponent => {
+                                    TargetController::OpponentControl
+                                }
+                                crate::types::ClauseActor::You => TargetController::SelfControl,
+                            };
+                        }
                     }
                 }
+                ActionKind::PayLP => {
+                    if !is_inner_quote_step {
+                        if let Some(ctrl) = detect_pay_lp_subject(
+                            sub_tokens,
+                            cond_mentions_opp || sentence_opp_context,
+                            sentence_symmetric_player_context,
+                        ) {
+                            step.affected_controller = ctrl;
+                        } else {
+                            step.affected_controller = match sub.location_semantics.actor {
+                                crate::types::ClauseActor::Both => TargetController::AllOnField,
+                                crate::types::ClauseActor::Opponent => {
+                                    TargetController::OpponentControl
+                                }
+                                crate::types::ClauseActor::You => TargetController::SelfControl,
+                            };
+                        }
+                    }
+                }
+                ActionKind::BattleModifier => match step.sub_detail {
+                    SubActionDetail::PreventDamage => {
+                        step.affected_controller = detect_prevent_damage_controller(
+                            sub_tokens,
+                            cond_mentions_opp || sentence_opp_context,
+                            sentence_symmetric_player_context,
+                        );
+                    }
+                    SubActionDetail::DirectAttack => {
+                        step.affected_controller = detect_direct_attack_target_controller(
+                            sub_tokens,
+                            &sub_view,
+                            effective_cond.map(|c| slice_tokens_in_span(all_tokens, c.span)),
+                        );
+                    }
+                    SubActionDetail::PiercingDamage => {
+                        if !step.affected_controller.is_specified() {
+                            step.affected_controller = TargetController::OpponentControl;
+                        }
+                    }
+                    SubActionDetail::DoubleBattleDamage => {
+                        if sub_view.has_any_seq(&[
+                            &["both", "players"],
+                            &["either", "player"],
+                            &["a", "player"],
+                        ]) {
+                            step.affected_controller = TargetController::AllOnField;
+                        } else if sub_view.has_any_seq(&[
+                            &["to", "your", "opponent"],
+                            &["opponent", "takes"],
+                            &["opponent", "take"],
+                            &["to", "them"],
+                            &["opponent's", "life", "points"],
+                            &["opponent's", "lp"],
+                            &["inflict", "double", "piercing"],
+                        ]) {
+                            step.affected_controller = TargetController::OpponentControl;
+                        } else if sub_view.has_any_seq(&[&["you", "take"], &["to", "you"]]) {
+                            step.affected_controller = TargetController::SelfControl;
+                        } else if cond_mentions_opp
+                            || sub_view.has_any_word(&["opponent", "opponent's"])
+                        {
+                            step.affected_controller = TargetController::OpponentControl;
+                        } else {
+                            step.affected_controller = TargetController::AllOnField;
+                        }
+                    }
+                    SubActionDetail::HalveBattleDamage => {
+                        if sub_view.has_any_seq(&[
+                            &["both", "players"],
+                            &["either", "player"],
+                            &["a", "player"],
+                        ]) {
+                            step.affected_controller = TargetController::AllOnField;
+                        } else if sub_view.has_any_seq(&[
+                            &["opponent", "takes"],
+                            &["opponent", "take"],
+                            &["to", "your", "opponent"],
+                            &["to", "them"],
+                            &["opponent's", "life", "points"],
+                            &["opponent's", "lp"],
+                        ]) {
+                            step.is_self_summon_drawback = true;
+                            step.affected_controller = TargetController::OpponentControl;
+                        } else if sub_view.has_any_seq(&[&["you", "take"], &["to", "you"]]) {
+                            step.affected_controller = TargetController::SelfControl;
+                        } else if sent_view.has_seq(&["to", "your", "opponent"])
+                            && (sub_view.has_any_seq(&[
+                                &["the", "damage", "is", "halved"],
+                                &["that", "damage", "is", "halved"],
+                                &["damage", "is", "halved"],
+                            ]) || sent_view
+                                .has_seq(&["inflict", "damage", "to", "your", "opponent"]))
+                        {
+                            step.is_self_summon_drawback = true;
+                            step.affected_controller = TargetController::OpponentControl;
+                        } else if sub_view.has_any_word(&["you", "your"]) {
+                            step.affected_controller = TargetController::SelfControl;
+                        } else {
+                            step.affected_controller = TargetController::AllOnField;
+                        }
+                    }
+                    SubActionDetail::EndBattlePhase if step.phase_timing.target_phase.is_none() => {
+                        step.phase_timing.target_phase = Some(DuelPhase::Battle);
+                    }
+                    _ => {}
+                },
+                ActionKind::DeclareOrRule => match step.sub_detail {
+                    SubActionDetail::SkipPhaseOrTurn => {
+                        if sub_view.has_any_seq(&[&["both", "players"], &["each", "player"]]) {
+                            step.affected_controller = TargetController::AllOnField;
+                        } else if sub_view.has_any_word(&["opponent", "opponent's"])
+                            || (sub_view.has_any_word(&["their", "they"])
+                                && (cond_mentions_opp || sentence_opp_context))
+                        {
+                            step.affected_controller = TargetController::OpponentControl;
+                        } else {
+                            step.affected_controller = TargetController::SelfControl;
+                        }
+                    }
+                    SubActionDetail::WinDuel => {
+                        if sub_view.has_any_seq(&[&["opponent", "wins"], &["opponent", "win"]]) {
+                            step.affected_controller = TargetController::OpponentControl;
+                        } else {
+                            step.affected_controller = TargetController::SelfControl;
+                        }
+                    }
+                    _ => {}
+                },
                 ActionKind::ChangeStat
                     if step.sub_detail == SubActionDetail::StatSetZero
                         && effect_summons_monster
@@ -3012,14 +3335,11 @@ fn enrich_sentence_steps_with_context(
                 {
                     step.is_self_summon_drawback = true;
                 }
-                ActionKind::BattleModifier
-                    if step.sub_detail == SubActionDetail::HalveBattleDamage
-                        && sub_view
-                            .has_any_seq(&[&["opponent", "takes"], &["opponent", "take"]]) =>
-                {
-                    step.is_self_summon_drawback = true;
-                }
                 _ => {}
+            }
+            if step.phase_timing.delayed_phase.is_none() {
+                step.phase_timing.delayed_phase =
+                    detect_delayed_phase_in_view(&sub_view).or(cond_delayed_phase);
             }
 
             if is_mass_wipe
@@ -4281,12 +4601,8 @@ impl ClauseActionSpec {
                     neg_act,
                 )
             }
-            Self::PayLp
-            | Self::DamageLp { .. }
-            | Self::RecoverLp
-            | Self::RollOrCoin { .. }
-            | Self::DeclareOrRule { .. } => (
-                vec![DuelZone::Field],
+            Self::PayLp | Self::DamageLp { .. } | Self::RecoverLp | Self::RollOrCoin { .. } => (
+                Vec::new(),
                 None,
                 CountSpec::Exact(1),
                 None,
@@ -4296,10 +4612,42 @@ impl ClauseActionSpec {
                 false,
                 false,
             ),
-            Self::ChangeStat { .. }
-            | Self::ChangePosition { .. }
-            | Self::ChangeControl { .. }
-            | Self::BattleModifier { .. } => (
+            Self::DeclareOrRule { sub_detail } => {
+                let zones = match sub_detail {
+                    SubActionDetail::MoveMonsterZone => vec![DuelZone::MonsterZone],
+                    SubActionDetail::ActivateFromHandRule => vec![DuelZone::Hand],
+                    _ => Vec::new(),
+                };
+                (
+                    zones,
+                    None,
+                    CountSpec::Exact(1),
+                    None,
+                    SummonMechanic::Standard,
+                    false,
+                    false,
+                    false,
+                    false,
+                )
+            }
+            Self::BattleModifier { sub_detail } => {
+                let zones = match sub_detail {
+                    SubActionDetail::PreventDamage | SubActionDetail::EndBattlePhase => Vec::new(),
+                    _ => vec![DuelZone::MonsterZone],
+                };
+                (
+                    zones,
+                    None,
+                    CountSpec::Exact(1),
+                    None,
+                    SummonMechanic::Standard,
+                    false,
+                    false,
+                    false,
+                    false,
+                )
+            }
+            Self::ChangeStat { .. } | Self::ChangePosition { .. } | Self::ChangeControl { .. } => (
                 vec![DuelZone::MonsterZone],
                 None,
                 CountSpec::Exact(1),
@@ -4365,6 +4713,10 @@ impl ClauseActionSpec {
                 is_extra_summon,
             );
 
+        let lp_amount = extract_lp_amount_spec(tokens, full_tokens, action, sub_detail);
+        let phase_timing = extract_phase_timing_spec(tokens, full_tokens, action, sub_detail);
+        let declaration_kind = extract_declaration_kind(tokens, action, sub_detail);
+
         VisualStep {
             timing: effective_timing,
             conjunction,
@@ -4397,7 +4749,1978 @@ impl ClauseActionSpec {
             is_anaphoric: false,
             is_plural_anaphora: false,
             sub_detail,
+            lp_amount,
+            phase_timing,
+            declaration_kind,
         }
+    }
+}
+
+fn detect_phase_in_view(view: &ClauseTokenView<'_>) -> Option<DuelPhase> {
+    if view.has_seq(&["main", "phase", "1"]) {
+        Some(DuelPhase::Main1)
+    } else if view.has_seq(&["main", "phase", "2"]) {
+        Some(DuelPhase::Main2)
+    } else if view.has_any_seq(&[&["main", "phase"], &["main", "phases"]]) {
+        Some(DuelPhase::Main1)
+    } else if view.has_any_seq(&[&["battle", "phase"], &["battle", "phases"]]) {
+        Some(DuelPhase::Battle)
+    } else if view.has_any_seq(&[&["standby", "phase"], &["standby", "phases"]]) {
+        Some(DuelPhase::Standby)
+    } else if view.has_any_seq(&[&["draw", "phase"], &["draw", "phases"]]) {
+        Some(DuelPhase::Draw)
+    } else if view.has_any_seq(&[&["end", "phase"], &["end", "phases"]]) {
+        Some(DuelPhase::End)
+    } else {
+        None
+    }
+}
+
+fn detect_direct_attack_target_controller(
+    sub_tokens: &[SpannedToken<'_>],
+    sub_view: &ClauseTokenView<'_>,
+    cond_tokens: Option<&[SpannedToken<'_>]>,
+) -> TargetController {
+    // Explicit target "your opponent" always routes to Opponent LP.
+    if sub_view.has_any_seq(&[
+        &["attack", "your", "opponent", "directly"],
+        &["attacks", "your", "opponent", "directly"],
+        &["opponent's", "life", "points", "directly"],
+        &["opponent's", "lp", "directly"],
+    ]) {
+        return TargetController::OpponentControl;
+    }
+
+    // Explicit target "you" or explicit opponent attacker ("your opponent's attack a direct attack",
+    // "opponent's monster(s) can attack directly") routes to Player LP (`SelfControl`).
+    if sub_view.has_any_seq(&[
+        &["attack", "you", "directly"],
+        &["attacks", "you", "directly"],
+        &["attacking", "you", "directly"],
+        &["opponent's", "attack", "a", "direct", "attack"],
+        &["opponent's", "monster", "can", "attack", "directly"],
+        &["opponent's", "monsters", "can", "attack", "directly"],
+        &["opponent", "can", "attack", "directly"],
+        &["opponent", "can", "make", "a", "direct", "attack"],
+    ]) {
+        return TargetController::SelfControl;
+    }
+
+    // Anaphoric attack-redirect clauses ("make the attack a direct attack instead" on Astral Barrier /
+    // Toon Defense) route to Player LP when the triggering condition specifies an opponent's attack.
+    if sub_view.has_any_seq(&[
+        &["make", "the", "attack", "a", "direct", "attack"],
+        &["change", "the", "attack", "to", "a", "direct", "attack"],
+    ]) {
+        if let Some(ctoks) = cond_tokens {
+            let cview = ClauseTokenView::from_tokens(ctoks);
+            if cview.has_any_seq(&[
+                &["opponent's", "monster", "declares", "an", "attack"],
+                &["opponent's", "monster", "attacks"],
+                &["opponent", "declares", "an", "attack"],
+            ]) {
+                return TargetController::SelfControl;
+            }
+        }
+    }
+
+    // Check the immediate grammatical attacker subject before `attack[s] ... directly`:
+    // e.g. "monsters your opponent controls can attack directly" -> Player LP (`SelfControl`).
+    for (idx, t) in sub_tokens.iter().enumerate() {
+        if t.in_paren || !t.is_any_word(&["attack", "attacks"]) {
+            continue;
+        }
+        let next_end = (idx + 4).min(sub_tokens.len());
+        let has_directly_after = sub_tokens[idx + 1..next_end]
+            .iter()
+            .any(|nt| !nt.in_paren && nt.is_word("directly"));
+        if !has_directly_after {
+            continue;
+        }
+        let subj = slice_immediate_subject(sub_tokens, idx);
+        let subj_view = ClauseTokenView::from_tokens(subj);
+        if subj_view.has_any_word(&["opponent", "opponent's"]) {
+            return TargetController::SelfControl;
+        }
+    }
+
+    TargetController::OpponentControl
+}
+
+fn detect_delayed_phase_in_view(view: &ClauseTokenView<'_>) -> Option<DuelPhase> {
+    // Bounded grammatical pattern:
+    // ("during" | "until" | "at") + 1..=5 determiner/possessor/quantifier/ordinal tokens
+    // + ("end" | "standby") + ("phase" | "phases").
+    // Covers Modern PSCT delayed triggers and durations such as:
+    // - "during your 1st/2nd Standby Phase", "during your next End Phase"
+    // - "during your opponent's next End Phase", "during each of your End Phases"
+    // - "until the End Phase", "at the End Phase", "at the start of the End Phase"
+    // - "until the Standby Phase of your next turn", "until your next Standby Phase"
+    // - "until your next End Phase", "until your opponent's next End Phase"
+    const DETERMINERS: &[&str] = &[
+        "the",
+        "each",
+        "of",
+        "your",
+        "their",
+        "opponent's",
+        "next",
+        "either",
+        "both",
+        "turn",
+        "that",
+        "player's",
+        "players'",
+        "1st",
+        "2nd",
+        "3rd",
+        "4th",
+        "5th",
+        "start",
+    ];
+
+    let words = view.words();
+    let mut found_standby = false;
+    for (i, &w) in words.iter().enumerate() {
+        if !w.eq_ignore_ascii_case("during")
+            && !w.eq_ignore_ascii_case("until")
+            && !w.eq_ignore_ascii_case("at")
+        {
+            continue;
+        }
+        let mut j = i + 1;
+        let max_det = (i + 6).min(words.len());
+        while j < max_det && DETERMINERS.iter().any(|d| words[j].eq_ignore_ascii_case(d)) {
+            j += 1;
+        }
+        if j == i + 1 || j + 1 >= words.len() {
+            continue;
+        }
+        let phase_word = words[j];
+        let phase_noun = words[j + 1];
+        if !phase_noun.eq_ignore_ascii_case("phase") && !phase_noun.eq_ignore_ascii_case("phases") {
+            continue;
+        }
+        if phase_word.eq_ignore_ascii_case("end") {
+            return Some(DuelPhase::End);
+        }
+        if phase_word.eq_ignore_ascii_case("standby") {
+            found_standby = true;
+        }
+    }
+
+    if found_standby {
+        Some(DuelPhase::Standby)
+    } else {
+        None
+    }
+}
+
+/// Slices the immediate subject window preceding a verb token (`verb_pos`), stopping at
+/// structural punctuation or subordinating/coordinating clause boundaries.
+fn slice_immediate_subject<'a>(
+    tokens: &'a [SpannedToken<'a>],
+    verb_pos: usize,
+) -> &'a [SpannedToken<'a>] {
+    let mut start = verb_pos;
+    let limit = verb_pos.saturating_sub(5);
+    while start > limit {
+        let prev = &tokens[start - 1];
+        let is_demonstrative_that_player = prev.is_word("that")
+            && tokens
+                .get(start)
+                .is_some_and(|nt| !nt.in_paren && nt.is_any_word(&["player", "player's"]));
+        if prev.in_paren
+            || matches!(
+                prev.tok,
+                Token::Comma | Token::Semicolon | Token::Colon | Token::Period
+            )
+            || (!is_demonstrative_that_player
+                && prev.is_any_word(&[
+                    "and", "then", "also", "but", "if", "when", "while", "unless", "or", "that",
+                    "which", "do", "make", "makes",
+                ]))
+        {
+            break;
+        }
+        start -= 1;
+    }
+    &tokens[start..verb_pos]
+}
+
+/// Returns `true` when the `"damage"` token at `damage_idx` is part of a battle timing
+/// phrase (`"damage calculation"` or `"damage step"`) rather than an LP damage event.
+#[inline]
+fn is_damage_timing_phrase(tokens: &[SpannedToken<'_>], damage_idx: usize) -> bool {
+    tokens
+        .get(damage_idx + 1)
+        .is_some_and(|nt| !nt.in_paren && nt.is_any_word(&["calculation", "step"]))
+}
+
+/// Returns `true` when `tokens` contains a non-parenthetical `"damage"` token that is NOT
+/// part of `"damage calculation"` or `"damage step"`.
+fn has_non_timing_damage_token(tokens: &[SpannedToken<'_>]) -> bool {
+    tokens
+        .iter()
+        .enumerate()
+        .any(|(i, t)| !t.in_paren && t.is_word("damage") && !is_damage_timing_phrase(tokens, i))
+}
+
+/// Structured token-window check for damage-negation clauses (`PreventDamage`):
+/// - `no [further|more|any|battle|effect|piercing|additional]* damage` (e.g., `Eco`, `Waboku`)
+/// - `0 [battle|effect]* damage`
+/// - `neither player [can] take[s] [any|further|more|all|battle|effect]* damage` (e.g., `One Day of Peace`)
+/// - `do/does not take` / `don't/doesn't take` `[any|further|more|battle|effect|piercing|additional]* damage`
+///   (e.g., `Clock Tower Prison`, `Synchro Barrier`)
+/// - `<damage> ... becomes/become 0` or `reduce[s] ... <damage> ... to 0`
+fn is_damage_negated_clause(tokens: &[SpannedToken<'_>]) -> bool {
+    for (idx, t) in tokens.iter().enumerate() {
+        if t.in_paren {
+            continue;
+        }
+        // Pattern 1: `"neither player [can] take[s] ... damage"`
+        if t.is_word("neither")
+            && tokens
+                .get(idx + 1)
+                .is_some_and(|nt| !nt.in_paren && nt.is_word("player"))
+        {
+            let take_end = (idx + 5).min(tokens.len());
+            if let Some(take_rel) = tokens[idx + 2..take_end]
+                .iter()
+                .position(|nt| !nt.in_paren && nt.is_any_word(&["take", "takes"]))
+            {
+                let take_idx = idx + 2 + take_rel;
+                let dmg_end = (take_idx + 6).min(tokens.len());
+                for (d_rel, dt) in tokens[take_idx + 1..dmg_end].iter().enumerate() {
+                    if dt.in_paren {
+                        continue;
+                    }
+                    if matches!(
+                        dt.tok,
+                        Token::Period
+                            | Token::Semicolon
+                            | Token::Colon
+                            | Token::Comma
+                            | Token::Conjunction(_)
+                            | Token::StatKw(_)
+                    ) {
+                        break;
+                    }
+                    let d_idx = take_idx + 1 + d_rel;
+                    if dt.is_word("damage") && !is_damage_timing_phrase(tokens, d_idx) {
+                        return true;
+                    }
+                }
+            }
+        }
+
+        // Pattern 1b: `"do/does not take"` or `"don't/doesn't take"` followed by optional damage
+        // modifiers and a non-timing `"damage"` token within the same clause.
+        let neg_take_after = if t.is_any_word(&["do", "does"])
+            && tokens
+                .get(idx + 1)
+                .is_some_and(|nt| !nt.in_paren && nt.is_word("not"))
+            && tokens
+                .get(idx + 2)
+                .is_some_and(|nt| !nt.in_paren && nt.is_word("take"))
+        {
+            Some(idx + 3)
+        } else if t.is_any_word(&["don't", "doesn't"])
+            && tokens
+                .get(idx + 1)
+                .is_some_and(|nt| !nt.in_paren && nt.is_word("take"))
+        {
+            Some(idx + 2)
+        } else {
+            None
+        };
+        if let Some(after_take) = neg_take_after {
+            for (d_rel, dt) in tokens[after_take..].iter().enumerate() {
+                if dt.in_paren {
+                    continue;
+                }
+                if matches!(
+                    dt.tok,
+                    Token::Period
+                        | Token::Semicolon
+                        | Token::Colon
+                        | Token::Comma
+                        | Token::Conjunction(_)
+                        | Token::And
+                        | Token::StatKw(_)
+                ) {
+                    break;
+                }
+                let d_idx = after_take + d_rel;
+                if dt.is_word("damage") && !is_damage_timing_phrase(tokens, d_idx) {
+                    return true;
+                }
+                if !dt.is_any_word(&[
+                    "any",
+                    "further",
+                    "more",
+                    "battle",
+                    "effect",
+                    "piercing",
+                    "additional",
+                ]) {
+                    break;
+                }
+            }
+        }
+
+        if !t.is_word("damage") || is_damage_timing_phrase(tokens, idx) {
+            continue;
+        }
+
+        // Pattern 2: `no|0 [further|more|any|battle|effect|piercing|additional]* damage`
+        let back_start = idx.saturating_sub(4);
+        for b_idx in (back_start..idx).rev() {
+            let bt = &tokens[b_idx];
+            if bt.in_paren {
+                break;
+            }
+            if bt.is_word("no") || matches!(bt.tok, Token::Number(0)) {
+                return true;
+            }
+            if !bt.is_any_word(&[
+                "further",
+                "more",
+                "other",
+                "any",
+                "battle",
+                "effect",
+                "piercing",
+                "additional",
+            ]) {
+                break;
+            }
+        }
+
+        // Pattern 3: `<damage> ... becomes/become 0`, `reduce <damage> ... to 0`,
+        // or `make[s]/making <damage> ... 0` (scanning up to the next clause boundary).
+        let mut has_make_before = false;
+        for m_idx in (idx.saturating_sub(6)..idx).rev() {
+            let mt = &tokens[m_idx];
+            if mt.in_paren {
+                continue;
+            }
+            if matches!(
+                mt.tok,
+                Token::Period
+                    | Token::Semicolon
+                    | Token::Colon
+                    | Token::Comma
+                    | Token::Conjunction(_)
+                    | Token::And
+                    | Token::StatKw(_)
+            ) {
+                break;
+            }
+            if mt.is_any_word(&["make", "makes", "making"])
+                && !is_negated_token_window(tokens, m_idx)
+            {
+                has_make_before = true;
+                break;
+            }
+        }
+        for f_idx in idx + 1..tokens.len() {
+            let ft = &tokens[f_idx];
+            if ft.in_paren {
+                continue;
+            }
+            if matches!(
+                ft.tok,
+                Token::Period
+                    | Token::Semicolon
+                    | Token::Colon
+                    | Token::Comma
+                    | Token::Conjunction(_)
+                    | Token::And
+                    | Token::StatKw(_)
+            ) {
+                break;
+            }
+            if ft.is_any_word(&["becomes", "become"])
+                && tokens
+                    .get(f_idx + 1)
+                    .is_some_and(|nt| !nt.in_paren && matches!(nt.tok, Token::Number(0)))
+                && !tokens
+                    .get(f_idx + 2)
+                    .is_some_and(|nt| !nt.in_paren && matches!(nt.tok, Token::StatKw(_)))
+            {
+                return true;
+            }
+            if ft.is_word("to")
+                && tokens
+                    .get(f_idx + 1)
+                    .is_some_and(|nt| !nt.in_paren && matches!(nt.tok, Token::Number(0)))
+                && !tokens
+                    .get(f_idx + 2)
+                    .is_some_and(|nt| !nt.in_paren && matches!(nt.tok, Token::StatKw(_)))
+            {
+                let has_reduce = tokens[idx.saturating_sub(5)..f_idx].iter().any(|rt| {
+                    !rt.in_paren && rt.is_any_word(&["reduce", "reduces", "reduced", "change"])
+                });
+                if has_reduce {
+                    return true;
+                }
+            }
+            if has_make_before
+                && matches!(ft.tok, Token::Number(0))
+                && !tokens
+                    .get(f_idx + 1)
+                    .is_some_and(|nt| !nt.in_paren && matches!(nt.tok, Token::StatKw(_)))
+            {
+                let is_clause_final = tokens.get(f_idx + 1).is_none_or(|nt| {
+                    matches!(
+                        nt.tok,
+                        Token::Period
+                            | Token::Semicolon
+                            | Token::Colon
+                            | Token::Comma
+                            | Token::Conjunction(_)
+                            | Token::And
+                            | Token::Or
+                    ) || nt.is_any_word(&["instead", "this", "during", "until", "for", "also"])
+                });
+                if is_clause_final {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Structured token-window detector for active and passive damage halving/doubling modifiers
+/// (`HalveBattleDamage` / `DoubleBattleDamage`), ensuring `"halve/double"` governs damage
+/// rather than `Token::StatKw` (e.g., `Battlewasp - Halberd the Charge` `"halve the ATK ... during that damage calculation only"`).
+fn detect_damage_scale_modifier(tokens: &[SpannedToken<'_>]) -> Option<SubActionDetail> {
+    if !has_non_timing_damage_token(tokens) {
+        return None;
+    }
+
+    // 1. Active voice: `halve[s] / double[s] [all|any|the|that|battle|effect]* damage`
+    // (stops immediately at `Token::StatKw`, `lp`/`life`, or clause boundaries).
+    for (idx, t) in tokens.iter().enumerate() {
+        if t.in_paren || is_negated_token_window(tokens, idx) {
+            continue;
+        }
+        let scale_kind = if t.is_any_word(&["halve", "halves"]) {
+            Some(SubActionDetail::HalveBattleDamage)
+        } else if t.is_any_word(&["double", "doubles"]) {
+            Some(SubActionDetail::DoubleBattleDamage)
+        } else {
+            None
+        };
+        if let Some(detail) = scale_kind {
+            // Skip `"equal to double that amount"` / `"equal to half ..."` burn formulas.
+            let preceded_by_equal = tokens[idx.saturating_sub(2)..idx]
+                .iter()
+                .any(|pt| !pt.in_paren && pt.is_word("equal"));
+            if preceded_by_equal {
+                continue;
+            }
+            let obj_end = (idx + 7).min(tokens.len());
+            for j in idx + 1..obj_end {
+                let nt = &tokens[j];
+                if nt.in_paren {
+                    continue;
+                }
+                if matches!(
+                    nt.tok,
+                    Token::Period
+                        | Token::Semicolon
+                        | Token::Colon
+                        | Token::Comma
+                        | Token::Conjunction(_)
+                        | Token::And
+                        | Token::StatKw(_)
+                ) || nt.is_any_word(&["lp", "life"])
+                {
+                    break;
+                }
+                if nt.is_word("damage") && !is_damage_timing_phrase(tokens, j) {
+                    return Some(detail);
+                }
+            }
+        }
+    }
+
+    // 2. Passive / predicate voice anchored on a real `"damage"` token:
+    // - `"half [the|of|as much] [battle|effect] damage"` (not preceded by `"equal"`)
+    // - `"<damage> ... is/are/becomes/become halved/half/doubled/double"`
+    for (d_idx, dt) in tokens.iter().enumerate() {
+        if dt.in_paren || !dt.is_word("damage") || is_damage_timing_phrase(tokens, d_idx) {
+            continue;
+        }
+
+        // 2a. Pre-nominal `"half ... damage"` (e.g., `"you take half the battle damage"`).
+        let back_start = d_idx.saturating_sub(4);
+        for b_idx in (back_start..d_idx).rev() {
+            let bt = &tokens[b_idx];
+            if bt.in_paren {
+                break;
+            }
+            if bt.is_word("half") && !is_negated_token_window(tokens, b_idx) {
+                let preceded_by_equal = tokens[b_idx.saturating_sub(2)..b_idx]
+                    .iter()
+                    .any(|pt| !pt.in_paren && pt.is_word("equal"));
+                if !preceded_by_equal {
+                    return Some(SubActionDetail::HalveBattleDamage);
+                }
+                break;
+            }
+            if !bt.is_any_word(&["the", "of", "all", "any", "as", "much", "battle", "effect"]) {
+                break;
+            }
+        }
+
+        // 2b. Post-nominal predicate: `"<damage> ... is/are/becomes/become [also] halved/doubled"`.
+        for f_idx in d_idx + 1..tokens.len() {
+            let ft = &tokens[f_idx];
+            if ft.in_paren {
+                continue;
+            }
+            if matches!(
+                ft.tok,
+                Token::Period
+                    | Token::Semicolon
+                    | Token::Colon
+                    | Token::Conjunction(_)
+                    | Token::StatKw(_)
+            ) || ft.is_word("equal")
+            {
+                break;
+            }
+            if ft.is_any_word(&["lp", "life"]) {
+                // Allow `"lp"` / `"life"` inside a prepositional/participial recipient phrase
+                // modifying the damage subject (e.g., Susa Soldier `"to your opponent's Life
+                // Points"`, Piranha Army `"by attacking your opponent's Life Points directly"`),
+                // while still stopping if a fresh LP subject begins.
+                let mut back = f_idx;
+                let back_limit = f_idx.saturating_sub(6).max(d_idx + 1);
+                let mut in_recipient_phrase = false;
+                while back > back_limit {
+                    let prev = &tokens[back - 1];
+                    if prev.in_paren {
+                        back -= 1;
+                        continue;
+                    }
+                    if prev.is_any_word(&["to", "attacking"]) {
+                        in_recipient_phrase = true;
+                        break;
+                    }
+                    if !prev.is_any_word(&[
+                        "your",
+                        "opponent's",
+                        "opponent",
+                        "their",
+                        "both",
+                        "either",
+                        "each",
+                        "a",
+                        "the",
+                        "player's",
+                        "players'",
+                        "its",
+                        "owner's",
+                        "controller's",
+                    ]) {
+                        break;
+                    }
+                    back -= 1;
+                }
+                if in_recipient_phrase {
+                    continue;
+                }
+                break;
+            }
+            if ft.is_any_word(&["is", "are", "becomes", "become"])
+                && !is_negated_token_window(tokens, f_idx)
+            {
+                let mut k = f_idx + 1;
+                while k < tokens.len()
+                    && (tokens[k].in_paren || tokens[k].is_any_word(&["also", "instead"]))
+                {
+                    k += 1;
+                }
+                if let Some(pt) = tokens.get(k) {
+                    if pt.is_any_word(&["halved", "half"]) {
+                        return Some(SubActionDetail::HalveBattleDamage);
+                    }
+                    if pt.is_any_word(&["doubled", "double"]) {
+                        return Some(SubActionDetail::DoubleBattleDamage);
+                    }
+                }
+            }
+        }
+    }
+
+    None
+}
+
+/// Structured token-window check for damage reflection clauses (`ReflectDamage`), covering
+/// `Dimension Wall`, `Ohime the Manifested Mikanko`, `Barrel Behind the Door`, `Spell of Pain`,
+/// and multiplied reflection clauses such as `Crimson Fire`.
+fn is_damage_reflection_clause(tokens: &[SpannedToken<'_>], view: &ClauseTokenView<'_>) -> bool {
+    if is_damage_negated_clause(tokens) {
+        return false;
+    }
+    if view.has_seq(&["inflicted", "to", "your", "opponent", "instead"]) {
+        return true;
+    }
+    let has_scale_mod = detect_damage_scale_modifier(tokens).is_some();
+    let has_reflect_confirmation = view.has_word("instead")
+        || view.has_any_seq(&[
+            &["you", "would", "have", "taken"],
+            &["you", "would", "take"],
+        ]);
+    for (idx, t) in tokens.iter().enumerate() {
+        if t.in_paren || !t.is_word("opponent") {
+            continue;
+        }
+        let mut cursor = idx + 1;
+        if tokens
+            .get(cursor)
+            .is_some_and(|at| !at.in_paren && at.is_word("also"))
+        {
+            cursor += 1;
+        }
+        let Some(verb_tok) = tokens.get(cursor) else {
+            continue;
+        };
+        if verb_tok.in_paren || !verb_tok.is_word("takes") {
+            continue;
+        }
+        cursor += 1;
+        let has_leading_mult = tokens
+            .get(cursor)
+            .is_some_and(|mt| !mt.in_paren && mt.is_any_word(&["twice", "double", "half"]));
+        if has_leading_mult {
+            cursor += 1;
+        }
+        let Some(det_tok) = tokens.get(cursor) else {
+            continue;
+        };
+        if det_tok.in_paren || !det_tok.is_any_word(&["any", "all", "the", "that"]) {
+            continue;
+        }
+        let mut d_idx = cursor + 1;
+        if tokens
+            .get(d_idx)
+            .is_some_and(|mt| !mt.in_paren && mt.is_any_word(&["battle", "effect"]))
+        {
+            d_idx += 1;
+        }
+        let hits_damage = tokens.get(d_idx).is_some_and(|dt| {
+            !dt.in_paren && dt.is_word("damage") && !is_damage_timing_phrase(tokens, d_idx)
+        });
+        if hits_damage {
+            if !has_leading_mult && !has_scale_mod && det_tok.is_any_word(&["any", "all"]) {
+                return true;
+            }
+            // `"opponent [also] takes [twice|double|half] the/that/any/all [battle|effect] damage ... instead / you would [have] take[n]"`
+            if has_reflect_confirmation {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Returns `true` when `view` introduces a symmetric player antecedent (`"a player"`,
+/// `"a player's"`, `"either player"`, `"each player"`, `"both players"`, `"turn player"`,
+/// `"summoning player"`, and possessives).
+#[inline]
+fn has_symmetric_player_antecedent(view: &ClauseTokenView<'_>) -> bool {
+    view.has_any_seq(&[
+        &["a", "player"],
+        &["a", "player's"],
+        &["either", "player"],
+        &["either", "player's"],
+        &["each", "player"],
+        &["each", "player's"],
+        &["both", "players"],
+        &["both", "players'"],
+        &["turn", "player"],
+        &["turn", "player's"],
+        &["summoning", "player"],
+        &["summoning", "player's"],
+    ])
+}
+
+/// Returns `true` when a bullet intro sentence affirmatively grants bullet activation/effects
+/// to a symmetric player (e.g. `"The turn player can activate these effect(s)."` on
+/// Mausoleum of the Emperor, or `"Each player receives effects..."` on Clear World),
+/// excluding negated prohibitions like `"Neither player can activate cards..."`.
+fn has_symmetric_bullet_activator(tokens: &[SpannedToken<'_>]) -> bool {
+    for (idx, t) in tokens.iter().enumerate() {
+        if t.in_paren {
+            continue;
+        }
+        if t.is_any_word(&[
+            "activate",
+            "activates",
+            "apply",
+            "applies",
+            "receive",
+            "receives",
+        ]) {
+            let subj = slice_immediate_subject(tokens, idx);
+            if subj.is_empty() {
+                continue;
+            }
+            let subj_view = ClauseTokenView::from_tokens(subj);
+            if subj_view.has_any_word(&["cannot", "can't", "neither", "not"]) {
+                continue;
+            }
+            if has_symmetric_player_antecedent(&subj_view) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Verb-anchored controller resolution for `SubActionDetail::PreventDamage`, inspecting
+/// the clause subject around `take`/`takes`/`receive`/`receives` (including negated
+/// auxiliaries like `"opponent doesn't take"` / `"opponent does not take"` and relativized
+/// objects like `"damage your opponent takes becomes 0"`) or the prepositional recipient
+/// after `"damage"` (`"damage to <player> becomes 0"`).
+fn detect_prevent_damage_controller(
+    tokens: &[SpannedToken<'_>],
+    opp_ctx: bool,
+    sym_player_ctx: bool,
+) -> TargetController {
+    let classify_player_phrase = |view: &ClauseTokenView<'_>,
+                                  before_slice: &[SpannedToken<'_>]|
+     -> Option<TargetController> {
+        if has_symmetric_player_antecedent(view)
+            || view.has_any_seq(&[
+                &["neither", "player"],
+                &["1", "player"],
+                &["the", "player", "with"],
+                &["the", "player", "who"],
+                &["the", "player", "whose"],
+            ])
+        {
+            return Some(TargetController::AllOnField);
+        }
+        if view.has_any_seq(&[
+            &["this", "card's", "controller"],
+            &["controller", "of", "this", "card"],
+        ]) {
+            return Some(TargetController::SelfControl);
+        }
+        if view.has_any_word(&["opponent", "opponent's"]) {
+            return Some(TargetController::OpponentControl);
+        }
+        if view.has_word("they") || view.has_seq(&["that", "player"]) {
+            let before_view = ClauseTokenView::from_tokens(before_slice);
+            let before_has_opp = before_view.has_any_word(&["opponent", "opponent's"]);
+            let before_has_sym = has_symmetric_player_antecedent(&before_view);
+            if before_has_opp && !before_has_sym {
+                return Some(TargetController::OpponentControl);
+            }
+            if before_has_sym || sym_player_ctx {
+                return Some(TargetController::AllOnField);
+            }
+            if opp_ctx {
+                return Some(TargetController::OpponentControl);
+            }
+            return Some(TargetController::SelfControl);
+        }
+        if view.has_any_word(&["you", "your"]) {
+            return Some(TargetController::SelfControl);
+        }
+        None
+    };
+
+    // 1. Anchor on a damage-taking verb (`take`/`takes`/`receive`/`receives`), skipping any
+    //    intervening negated auxiliaries (`doesn't`, `does not`, `do not`, `don't`, `cannot`, etc.)
+    //    and scanning the subject phrase up to the nearest clause boundary or relativized `damage`.
+    let verb_pos = tokens.iter().enumerate().position(|(idx, t)| {
+        if t.in_paren || !t.is_any_word(&["take", "takes", "receive", "receives"]) {
+            return false;
+        }
+        let after_has_damage = tokens[idx + 1..(idx + 8).min(tokens.len())]
+            .iter()
+            .enumerate()
+            .any(|(off, nt)| {
+                !nt.in_paren
+                    && nt.is_word("damage")
+                    && !is_damage_timing_phrase(tokens, idx + 1 + off)
+            });
+        let before_has_damage =
+            tokens[idx.saturating_sub(6)..idx]
+                .iter()
+                .enumerate()
+                .any(|(off, pt)| {
+                    let abs = idx.saturating_sub(6) + off;
+                    !pt.in_paren && pt.is_word("damage") && !is_damage_timing_phrase(tokens, abs)
+                });
+        after_has_damage || before_has_damage
+    });
+
+    if let Some(vpos) = verb_pos {
+        let mut subj_end = vpos;
+        while subj_end > 0 {
+            let prev = &tokens[subj_end - 1];
+            if prev.in_paren {
+                subj_end -= 1;
+                continue;
+            }
+            if prev.is_any_word(&[
+                "not", "do", "does", "don't", "doesn't", "cannot", "can't", "will", "won't",
+                "would", "wouldn't", "never", "also", "still", "can", "may", "must",
+            ]) {
+                subj_end -= 1;
+            } else {
+                break;
+            }
+        }
+        let tight = slice_immediate_subject(tokens, subj_end);
+        let tight_no_damage = !tight.iter().any(|t| !t.in_paren && t.is_word("damage"));
+        if tight_no_damage && !tight.is_empty() {
+            let tight_view = ClauseTokenView::from_tokens(tight);
+            let tight_start = subj_end.saturating_sub(tight.len());
+            if let Some(ctrl) = classify_player_phrase(&tight_view, &tokens[..tight_start]) {
+                return ctrl;
+            }
+        }
+        let mut subj_start = subj_end;
+        let limit = subj_end.saturating_sub(10);
+        while subj_start > limit {
+            let prev = &tokens[subj_start - 1];
+            let is_demonstrative_that_player = prev.is_word("that")
+                && tokens
+                    .get(subj_start)
+                    .is_some_and(|nt| !nt.in_paren && nt.is_any_word(&["player", "player's"]));
+            if prev.in_paren
+                || matches!(
+                    prev.tok,
+                    Token::Comma | Token::Semicolon | Token::Colon | Token::Period
+                )
+                || (prev.is_word("damage") && !is_damage_timing_phrase(tokens, subj_start - 1))
+                || (!is_demonstrative_that_player
+                    && prev.is_any_word(&[
+                        "and", "then", "also", "but", "if", "when", "while", "unless", "or",
+                        "that", "which", "make", "makes",
+                    ]))
+            {
+                break;
+            }
+            subj_start -= 1;
+        }
+        if subj_start < subj_end {
+            let wide = &tokens[subj_start..subj_end];
+            let wide_view = ClauseTokenView::from_tokens(wide);
+            if let Some(ctrl) = classify_player_phrase(&wide_view, &tokens[..subj_start]) {
+                return ctrl;
+            }
+        }
+    }
+
+    // 2. Prepositional recipient after a non-timing `"damage"` token (e.g., `"Any battle damage
+    //    to your opponent becomes 0"`, `"Battle damage to either player ... becomes 0"`).
+    for (idx, t) in tokens.iter().enumerate() {
+        if !t.in_paren
+            && t.is_word("damage")
+            && !is_damage_timing_phrase(tokens, idx)
+            && tokens
+                .get(idx + 1)
+                .is_some_and(|nt| !nt.in_paren && nt.is_word("to"))
+        {
+            let mut end = (idx + 2).min(tokens.len());
+            let max_end = (idx + 8).min(tokens.len());
+            while end < max_end {
+                let et = &tokens[end];
+                if !et.in_paren
+                    && (matches!(
+                        et.tok,
+                        Token::Comma | Token::Semicolon | Token::Colon | Token::Period
+                    ) || et.is_any_word(&["from", "becomes", "become", "is", "are", "reduced"]))
+                {
+                    break;
+                }
+                end += 1;
+            }
+            let recip_view = ClauseTokenView::from_tokens(&tokens[idx + 2..end]);
+            if let Some(ctrl) = classify_player_phrase(&recip_view, &tokens[..idx]) {
+                return ctrl;
+            }
+        }
+    }
+
+    // 3. Clause-level fallback for explicit symmetric antecedents without a `take` verb.
+    let sub_view = ClauseTokenView::from_tokens(tokens);
+    if has_symmetric_player_antecedent(&sub_view) || sub_view.has_seq(&["neither", "player"]) {
+        return TargetController::AllOnField;
+    }
+
+    TargetController::SelfControl
+}
+
+/// Verb-anchored controller resolution for `ActionKind::DamageLP`, avoiding unanchored
+/// `"your opponent"` matches when a self-damage clause merely references opponent cards.
+fn detect_damage_lp_controller(
+    tokens: &[SpannedToken<'_>],
+    actor: crate::types::ClauseActor,
+    opp_ctx: bool,
+    sym_player_ctx: bool,
+) -> Option<TargetController> {
+    if let Some(inflict_pos) = tokens
+        .iter()
+        .position(|t| !t.in_paren && t.is_any_word(&["inflict", "inflicts", "inflicting"]))
+    {
+        let after_view = ClauseTokenView::from_tokens(&tokens[inflict_pos + 1..]);
+        if after_view.has_any_seq(&[&["both", "players"], &["each", "player"]]) {
+            return Some(TargetController::AllOnField);
+        }
+        let hits_opp = after_view.has_any_seq(&[
+            &["to", "your", "opponent"],
+            &["to", "your", "opponent's"],
+            &["to", "them"],
+            &["to", "their", "opponent"],
+        ]);
+        let hits_self = after_view.has_any_seq(&[
+            &["to", "you"],
+            &["to", "yourself"],
+            &["to", "your", "lp"],
+            &["to", "your", "life"],
+        ]);
+        if hits_opp && hits_self {
+            return Some(TargetController::AllOnField);
+        }
+        if hits_opp {
+            return Some(TargetController::OpponentControl);
+        }
+        if hits_self {
+            return Some(TargetController::SelfControl);
+        }
+        return Some(TargetController::OpponentControl);
+    }
+
+    let find_take_lose = |require_lp_tail: bool| -> Option<usize> {
+        tokens.iter().enumerate().position(|(idx, t)| {
+            if t.in_paren || !t.is_any_word(&["take", "takes", "lose", "loses"]) {
+                return false;
+            }
+            if !require_lp_tail {
+                return true;
+            }
+            let tail_end = (idx + 6).min(tokens.len());
+            tokens[idx + 1..tail_end].iter().any(|nt| {
+                !nt.in_paren && nt.is_any_word(&["damage", "lp", "life", "battle", "effect"])
+            })
+        })
+    };
+
+    if let Some(verb_pos) = find_take_lose(true).or_else(|| find_take_lose(false)) {
+        let subj = slice_immediate_subject(tokens, verb_pos);
+        let subj_view = ClauseTokenView::from_tokens(subj);
+        if subj_view.has_any_seq(&[
+            &["both", "players"],
+            &["each", "player"],
+            &["either", "player"],
+            &["a", "player"],
+            &["1", "player"],
+            &["turn", "player"],
+            &["summoning", "player"],
+        ]) {
+            return Some(TargetController::AllOnField);
+        }
+        if subj_view.has_any_seq(&[
+            &["this", "card's", "controller"],
+            &["controller", "of", "this", "card"],
+        ]) {
+            return Some(TargetController::SelfControl);
+        }
+        if subj_view.has_any_word(&["opponent", "opponent's"]) {
+            return Some(TargetController::OpponentControl);
+        }
+        if subj_view.has_word("you") {
+            return Some(TargetController::SelfControl);
+        }
+        if subj_view.has_word("they") || subj_view.has_seq(&["that", "player"]) {
+            let before_view = ClauseTokenView::from_tokens(&tokens[..verb_pos]);
+            let before_has_opp = before_view.has_any_word(&["opponent", "opponent's"]);
+            let before_has_sym = has_symmetric_player_antecedent(&before_view);
+            if before_has_opp && !before_has_sym {
+                return Some(TargetController::OpponentControl);
+            }
+            if before_has_sym || sym_player_ctx {
+                return Some(TargetController::AllOnField);
+            }
+            if opp_ctx {
+                return Some(TargetController::OpponentControl);
+            }
+        }
+        // When the tight 5-token subject window does not identify a player, expand back to the
+        // nearest clause boundary (up to 10 tokens, matching `detect_prevent_damage_controller`)
+        // to handle longer role-possessor subjects such as `"the controller of that Equip Spell
+        // Card takes 1000 points of damage"` (Morale Boost #93671934).
+        let mut wide_start = verb_pos;
+        let wide_limit = verb_pos.saturating_sub(10);
+        while wide_start > wide_limit {
+            let prev = &tokens[wide_start - 1];
+            let is_demonstrative_that = prev.is_word("that")
+                && (tokens
+                    .get(wide_start)
+                    .is_some_and(|nt| !nt.in_paren && nt.is_any_word(&["player", "player's"]))
+                    || (wide_start >= 2
+                        && !tokens[wide_start - 2].in_paren
+                        && tokens[wide_start - 2]
+                            .is_any_word(&["of", "by", "from", "in", "on", "to", "with", "for"])));
+            if prev.in_paren
+                || matches!(
+                    prev.tok,
+                    Token::Comma | Token::Semicolon | Token::Colon | Token::Period
+                )
+                || (!is_demonstrative_that
+                    && prev.is_any_word(&[
+                        "and", "then", "also", "but", "if", "when", "while", "unless", "or",
+                        "that", "which", "do", "make", "makes",
+                    ]))
+            {
+                break;
+            }
+            wide_start -= 1;
+        }
+        let wide_subj = &tokens[wide_start..verb_pos];
+        if wide_subj.len() > subj.len() {
+            let wide_view = ClauseTokenView::from_tokens(wide_subj);
+            if wide_view.has_any_seq(&[
+                &["both", "players"],
+                &["each", "player"],
+                &["either", "player"],
+                &["a", "player"],
+                &["1", "player"],
+                &["turn", "player"],
+                &["summoning", "player"],
+            ]) {
+                return Some(TargetController::AllOnField);
+            }
+            if wide_view.has_any_seq(&[
+                &["this", "card's", "controller"],
+                &["controller", "of", "this", "card"],
+                &["this", "card's", "owner"],
+                &["owner", "of", "this", "card"],
+            ]) {
+                return Some(TargetController::SelfControl);
+            }
+            if wide_view.has_any_word(&["opponent", "opponent's"]) {
+                return Some(TargetController::OpponentControl);
+            }
+            if wide_view.has_any_seq(&[&["the", "controller", "of"], &["the", "owner", "of"]]) {
+                if wide_view.has_any_word(&["you", "your"]) {
+                    return Some(TargetController::SelfControl);
+                }
+                let before_view = ClauseTokenView::from_tokens(&tokens[..wide_start]);
+                let before_has_opp = before_view.has_any_word(&["opponent", "opponent's"]);
+                let before_has_sym = has_symmetric_player_antecedent(&before_view);
+                if before_has_opp && !before_has_sym {
+                    return Some(TargetController::OpponentControl);
+                }
+                if before_has_sym || sym_player_ctx {
+                    return Some(TargetController::AllOnField);
+                }
+                if opp_ctx {
+                    return Some(TargetController::OpponentControl);
+                }
+                if before_view.has_any_word(&["you", "your"]) {
+                    return Some(TargetController::SelfControl);
+                }
+                return Some(TargetController::AllOnField);
+            }
+        }
+        if tokens[verb_pos].is_any_word(&["take", "lose"]) {
+            // Base/imperative `take`/`lose` with no third-person subject defaults to You
+            // unless the clause actor is explicitly Opponent with a non-empty subject.
+            if actor == crate::types::ClauseActor::Opponent && !subj.is_empty() {
+                return Some(TargetController::OpponentControl);
+            }
+            return Some(TargetController::SelfControl);
+        }
+        return Some(TargetController::OpponentControl);
+    }
+
+    if let Some(ctrl) = detect_active_halve_lp_controller(tokens, opp_ctx, sym_player_ctx) {
+        return Some(ctrl);
+    }
+
+    if actor == crate::types::ClauseActor::Opponent {
+        return Some(TargetController::OpponentControl);
+    }
+    None
+}
+
+/// Object-possessor controller resolution for active LP halving (`"halve <possessor>'s LP"`),
+/// shared between `ActionKind::PayLP` and `ActionKind::DamageLP` (`StatHalve`).
+fn detect_active_halve_lp_controller(
+    tokens: &[SpannedToken<'_>],
+    opp_ctx: bool,
+    sym_player_ctx: bool,
+) -> Option<TargetController> {
+    for (idx, t) in tokens.iter().enumerate() {
+        if !t.in_paren && t.is_any_word(&["halve", "halves"]) {
+            let mut obj_end = idx + 1;
+            let mut found_lp = false;
+            while obj_end < tokens.len() {
+                let nt = &tokens[obj_end];
+                if !nt.in_paren {
+                    if nt.is_any_word(&["lp", "life"]) {
+                        found_lp = true;
+                        break;
+                    }
+                    if matches!(
+                        nt.tok,
+                        Token::Period
+                            | Token::Semicolon
+                            | Token::Colon
+                            | Token::Comma
+                            | Token::Conjunction(_)
+                    ) {
+                        break;
+                    }
+                }
+                obj_end += 1;
+            }
+            if found_lp {
+                let obj_view = ClauseTokenView::from_tokens(&tokens[idx + 1..obj_end]);
+                if has_symmetric_player_antecedent(&obj_view)
+                    || obj_view.has_any_seq(&[
+                        &["its", "owner's"],
+                        &["their", "owner's"],
+                        &["its", "controller's"],
+                        &["their", "controller's"],
+                    ])
+                {
+                    return Some(TargetController::AllOnField);
+                }
+                if obj_view.has_any_seq(&[
+                    &["this", "card's", "controller"],
+                    &["this", "card's", "controller's"],
+                    &["controller", "of", "this", "card"],
+                ]) {
+                    return Some(TargetController::SelfControl);
+                }
+                if obj_view.has_any_word(&["opponent", "opponent's"]) {
+                    return Some(TargetController::OpponentControl);
+                }
+                if obj_view.has_word("their")
+                    || obj_view.has_any_seq(&[&["that", "player's"], &["that", "player"]])
+                {
+                    let before_view = ClauseTokenView::from_tokens(&tokens[..idx]);
+                    let before_has_opp = before_view.has_any_word(&["opponent", "opponent's"]);
+                    let before_has_sym = has_symmetric_player_antecedent(&before_view);
+                    if before_has_opp && !before_has_sym {
+                        return Some(TargetController::OpponentControl);
+                    }
+                    if before_has_sym || sym_player_ctx {
+                        return Some(TargetController::AllOnField);
+                    }
+                    if opp_ctx {
+                        return Some(TargetController::OpponentControl);
+                    }
+                    return Some(TargetController::SelfControl);
+                }
+                if obj_view.has_word("your") {
+                    return Some(TargetController::SelfControl);
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Verb-anchored subject resolution for `ActionKind::PayLP`, inspecting the immediate subject
+/// preceding `pay`/`pays`/`paying` (or `LP are/is halved`) before falling back to outer clause actor.
+fn detect_pay_lp_subject(
+    tokens: &[SpannedToken<'_>],
+    opp_ctx: bool,
+    sym_player_ctx: bool,
+) -> Option<TargetController> {
+    if let Some(pay_pos) = tokens
+        .iter()
+        .position(|t| !t.in_paren && t.is_any_word(&["pay", "pays", "paying"]))
+    {
+        let subj = slice_immediate_subject(tokens, pay_pos);
+        if !subj.is_empty() {
+            let subj_view = ClauseTokenView::from_tokens(subj);
+            if subj_view.has_any_seq(&[
+                &["both", "players"],
+                &["each", "player"],
+                &["either", "player"],
+                &["a", "player"],
+                &["1", "player"],
+                &["turn", "player"],
+                &["summoning", "player"],
+            ]) {
+                return Some(TargetController::AllOnField);
+            }
+            if subj_view.has_any_seq(&[
+                &["this", "card's", "controller"],
+                &["controller", "of", "this", "card"],
+            ]) {
+                return Some(TargetController::SelfControl);
+            }
+            if subj_view.has_any_word(&["opponent", "opponent's"]) {
+                return Some(TargetController::OpponentControl);
+            }
+            if subj_view.has_word("they") || subj_view.has_seq(&["that", "player"]) {
+                let before_view = ClauseTokenView::from_tokens(&tokens[..pay_pos]);
+                let before_has_opp = before_view.has_any_word(&["opponent", "opponent's"]);
+                let before_has_sym = has_symmetric_player_antecedent(&before_view);
+                if before_has_opp && !before_has_sym {
+                    return Some(TargetController::OpponentControl);
+                }
+                if before_has_sym || sym_player_ctx {
+                    return Some(TargetController::AllOnField);
+                }
+                if opp_ctx {
+                    return Some(TargetController::OpponentControl);
+                }
+            }
+            if subj_view.has_any_word(&["you", "your"]) {
+                return Some(TargetController::SelfControl);
+            }
+        }
+    }
+
+    // Handle active LP halving (e.g., `"halve its owner's LP"`, `"halve both players' LP"`,
+    // `"halve your opponent's LP"`, `"halve your LP"`).
+    if let Some(ctrl) = detect_active_halve_lp_controller(tokens, opp_ctx, sym_player_ctx) {
+        return Some(ctrl);
+    }
+
+    // Handle passive LP halving (e.g., `"your LP are halved"`, `"your opponent's LP is halved"`)
+    for (idx, t) in tokens.iter().enumerate() {
+        if !t.in_paren && t.is_any_word(&["lp", "life"]) {
+            let tail_end = (idx + 4).min(tokens.len());
+            let tail_view = ClauseTokenView::from_tokens(&tokens[idx + 1..tail_end]);
+            if tail_view.has_any_word(&["halved", "half"]) {
+                let subj = slice_immediate_subject(tokens, idx);
+                let subj_view = ClauseTokenView::from_tokens(subj);
+                if subj_view.has_any_seq(&[&["both", "players'"], &["each", "player's"]]) {
+                    return Some(TargetController::AllOnField);
+                }
+                if subj_view.has_any_word(&["opponent", "opponent's"]) {
+                    return Some(TargetController::OpponentControl);
+                }
+                if subj_view.has_word("their") && sym_player_ctx {
+                    return Some(TargetController::AllOnField);
+                }
+                if subj_view.has_word("your") {
+                    return Some(TargetController::SelfControl);
+                }
+            }
+        }
+    }
+
+    None
+}
+
+/// Verb-anchored subject resolution for `ActionKind::RecoverLP`, inspecting the immediate subject
+/// preceding `gain`/`recover`/`increase`/`restore` before falling back to the outer clause actor.
+fn detect_recover_lp_subject(
+    tokens: &[SpannedToken<'_>],
+    opp_ctx: bool,
+    sym_player_ctx: bool,
+) -> Option<TargetController> {
+    let find_recover_verb = |require_lp_tail: bool| -> Option<usize> {
+        tokens.iter().enumerate().position(|(idx, t)| {
+            if t.in_paren {
+                return false;
+            }
+            if t.is_any_word(&["recover", "recovers", "recovering", "restore", "restores"]) {
+                return true;
+            }
+            if t.is_any_word(&[
+                "gain",
+                "gains",
+                "gaining",
+                "increase",
+                "increases",
+                "increasing",
+            ]) {
+                if !require_lp_tail {
+                    return true;
+                }
+                let tail_end = (idx + 6).min(tokens.len());
+                return tokens[idx + 1..tail_end]
+                    .iter()
+                    .any(|nt| !nt.in_paren && nt.is_any_word(&["lp", "life"]));
+            }
+            false
+        })
+    };
+
+    let verb_pos = find_recover_verb(true).or_else(|| find_recover_verb(false))?;
+
+    // Transitive `"increase <possessor>'s LP / Life Points"` (e.g. Burning Algae, Prime Material
+    // Dragon): resolve the possessor in the structured object slice up to `"lp"` / `"life"`.
+    if tokens[verb_pos].is_any_word(&["increase", "increases", "increasing"]) {
+        let mut obj_end = verb_pos + 1;
+        let mut found_lp = false;
+        while obj_end < tokens.len() {
+            let t = &tokens[obj_end];
+            if !t.in_paren {
+                if t.is_any_word(&["lp", "life"]) {
+                    found_lp = true;
+                    break;
+                }
+                if matches!(
+                    t.tok,
+                    Token::Period | Token::Semicolon | Token::Colon | Token::Comma
+                ) {
+                    break;
+                }
+            }
+            obj_end += 1;
+        }
+        if found_lp {
+            let obj_view = ClauseTokenView::from_tokens(&tokens[verb_pos + 1..obj_end]);
+            if has_symmetric_player_antecedent(&obj_view) {
+                return Some(TargetController::AllOnField);
+            }
+            if obj_view.has_any_seq(&[
+                &["this", "card's", "controller"],
+                &["this", "card's", "controller's"],
+                &["controller", "of", "this", "card"],
+            ]) {
+                return Some(TargetController::SelfControl);
+            }
+            if obj_view.has_any_word(&["opponent", "opponent's"]) {
+                return Some(TargetController::OpponentControl);
+            }
+            if obj_view.has_word("their")
+                || obj_view.has_any_seq(&[&["that", "player's"], &["that", "player"]])
+            {
+                let before_view = ClauseTokenView::from_tokens(&tokens[..verb_pos]);
+                let before_has_opp = before_view.has_any_word(&["opponent", "opponent's"]);
+                let before_has_sym = has_symmetric_player_antecedent(&before_view);
+                if before_has_opp && !before_has_sym {
+                    return Some(TargetController::OpponentControl);
+                }
+                if before_has_sym || sym_player_ctx {
+                    return Some(TargetController::AllOnField);
+                }
+                if opp_ctx {
+                    return Some(TargetController::OpponentControl);
+                }
+                return Some(TargetController::SelfControl);
+            }
+            if obj_view.has_word("your") {
+                return Some(TargetController::SelfControl);
+            }
+
+            // Post-nominal prepositional possessor immediately following `"LP"` / `"Life Points"`
+            // when introduced by `"of"` (e.g., Rain of Mercy `"increase the Life Points of both
+            // players by 1000 points"`, Morale Boost `"increase the Life Points of the controller
+            // of that Equip Spell Card by 1000 points"`).
+            let mut post_start = obj_end + 1;
+            if tokens[obj_end].is_word("life")
+                && tokens
+                    .get(post_start)
+                    .is_some_and(|t| !t.in_paren && t.is_any_word(&["point", "points"]))
+            {
+                post_start += 1;
+            }
+            if tokens
+                .get(post_start)
+                .is_some_and(|t| !t.in_paren && t.is_word("of"))
+            {
+                let mut post_end = post_start + 1;
+                while post_end < tokens.len() {
+                    let t = &tokens[post_end];
+                    if !t.in_paren
+                        && (t.is_word("by")
+                            || matches!(
+                                t.tok,
+                                Token::Period
+                                    | Token::Semicolon
+                                    | Token::Colon
+                                    | Token::Comma
+                                    | Token::Conjunction(_)
+                            ))
+                    {
+                        break;
+                    }
+                    post_end += 1;
+                }
+                let post_view = ClauseTokenView::from_tokens(&tokens[post_start + 1..post_end]);
+                if has_symmetric_player_antecedent(&post_view) {
+                    return Some(TargetController::AllOnField);
+                }
+                if post_view.has_any_seq(&[
+                    &["this", "card's", "controller"],
+                    &["controller", "of", "this", "card"],
+                ]) {
+                    return Some(TargetController::SelfControl);
+                }
+                if post_view.has_any_word(&["opponent", "opponent's"]) {
+                    return Some(TargetController::OpponentControl);
+                }
+                if post_view.has_any_seq(&[
+                    &["the", "controller", "of"],
+                    &["the", "owner", "of"],
+                    &["that", "player"],
+                    &["that", "player's"],
+                ]) || post_view.has_any_word(&["their", "them"])
+                {
+                    let before_view = ClauseTokenView::from_tokens(&tokens[..verb_pos]);
+                    let before_has_opp = before_view.has_any_word(&["opponent", "opponent's"]);
+                    let before_has_sym = has_symmetric_player_antecedent(&before_view);
+                    if before_has_opp && !before_has_sym {
+                        return Some(TargetController::OpponentControl);
+                    }
+                    if before_has_sym || sym_player_ctx {
+                        return Some(TargetController::AllOnField);
+                    }
+                    if opp_ctx {
+                        return Some(TargetController::OpponentControl);
+                    }
+                    return Some(TargetController::SelfControl);
+                }
+                if post_view.has_any_word(&["you", "your"]) {
+                    return Some(TargetController::SelfControl);
+                }
+            }
+        }
+    }
+
+    let subj = slice_immediate_subject(tokens, verb_pos);
+    if subj.is_empty() {
+        return None;
+    }
+    let subj_view = ClauseTokenView::from_tokens(subj);
+    if subj_view.has_any_seq(&[
+        &["both", "players"],
+        &["each", "player"],
+        &["either", "player"],
+        &["a", "player"],
+        &["1", "player"],
+        &["turn", "player"],
+        &["summoning", "player"],
+    ]) {
+        return Some(TargetController::AllOnField);
+    }
+    if subj_view.has_any_seq(&[
+        &["this", "card's", "controller"],
+        &["controller", "of", "this", "card"],
+    ]) {
+        return Some(TargetController::SelfControl);
+    }
+    if subj_view.has_any_word(&["opponent", "opponent's"]) {
+        return Some(TargetController::OpponentControl);
+    }
+    if subj_view.has_word("they") || subj_view.has_seq(&["that", "player"]) {
+        let before_view = ClauseTokenView::from_tokens(&tokens[..verb_pos]);
+        let before_has_opp = before_view.has_any_word(&["opponent", "opponent's"]);
+        let before_has_sym = has_symmetric_player_antecedent(&before_view);
+        if before_has_opp && !before_has_sym {
+            return Some(TargetController::OpponentControl);
+        }
+        if before_has_sym || sym_player_ctx {
+            return Some(TargetController::AllOnField);
+        }
+        if opp_ctx {
+            return Some(TargetController::OpponentControl);
+        }
+        return Some(TargetController::SelfControl);
+    }
+    if subj_view.has_word("you")
+        && !tokens[verb_pos].is_any_word(&["increase", "increases", "increasing"])
+    {
+        return Some(TargetController::SelfControl);
+    }
+
+    None
+}
+
+/// Isolates the local token span anchored at the LP verb for `action` so stat filters or
+/// separate stat-gain clauses (e.g., `"monster with lower ATK can pay 500 LP for that monster
+/// to gain 500 ATK"`) never hijack LP amount extraction.
+fn slice_lp_verb_span<'a>(
+    toks: &'a [SpannedToken<'a>],
+    action: ActionKind,
+) -> &'a [SpannedToken<'a>] {
+    let start_opt = match action {
+        ActionKind::PayLP => toks.iter().position(|t| {
+            !t.in_paren
+                && t.is_any_word(&[
+                    "pay", "pays", "paying", "halve", "halves", "halved", "lose", "loses", "losing",
+                ])
+        }),
+        ActionKind::DamageLP => toks.iter().position(|t| {
+            !t.in_paren
+                && t.is_any_word(&[
+                    "inflict",
+                    "inflicts",
+                    "inflicting",
+                    "take",
+                    "takes",
+                    "taking",
+                    "lose",
+                    "loses",
+                    "losing",
+                    "damage",
+                ])
+        }),
+        ActionKind::RecoverLP => toks.iter().enumerate().position(|(idx, t)| {
+            if t.in_paren {
+                return false;
+            }
+            if t.is_any_word(&["recover", "recovers", "recovering", "restore", "restores"]) {
+                return true;
+            }
+            if t.is_any_word(&[
+                "gain",
+                "gains",
+                "gaining",
+                "increase",
+                "increases",
+                "increasing",
+            ]) {
+                let tail_end = (idx + 5).min(toks.len());
+                return toks[idx + 1..tail_end]
+                    .iter()
+                    .any(|nt| !nt.in_paren && nt.is_any_word(&["lp", "life"]));
+            }
+            false
+        }),
+        _ => None,
+    };
+
+    let start = start_opt.unwrap_or(0);
+    let mut end = toks.len();
+    for i in (start + 1)..toks.len() {
+        let t = &toks[i];
+        if t.in_paren {
+            continue;
+        }
+        if matches!(t.tok, Token::Period | Token::Semicolon) {
+            end = i;
+            break;
+        }
+        // Stop before a subsequent stat-change clause (e.g., `"to gain 500 ATK"` after `"pay 500 LP"`)
+        if t.is_any_word(&["gain", "gains", "lose", "loses"]) {
+            let look_end = (i + 5).min(toks.len());
+            let has_stat_obj = toks[i + 1..look_end]
+                .iter()
+                .any(|nt| !nt.in_paren && matches!(nt.tok, Token::StatKw(_)));
+            let has_lp_obj = toks[i + 1..look_end]
+                .iter()
+                .any(|nt| !nt.in_paren && nt.is_any_word(&["lp", "life", "damage"]));
+            if has_stat_obj && !has_lp_obj {
+                end = i;
+                break;
+            }
+        }
+    }
+    &toks[start..end]
+}
+
+fn extract_lp_amount_spec(
+    tokens: &[SpannedToken<'_>],
+    full_tokens: &[SpannedToken<'_>],
+    action: ActionKind,
+    sub_detail: SubActionDetail,
+) -> LpAmountSpec {
+    if !matches!(
+        action,
+        ActionKind::DamageLP | ActionKind::RecoverLP | ActionKind::PayLP
+    ) {
+        return LpAmountSpec::Unspecified;
+    }
+    if sub_detail == SubActionDetail::ReflectDamage {
+        return LpAmountSpec::Variable;
+    }
+    let scan = |toks: &[SpannedToken<'_>]| -> LpAmountSpec {
+        let view = ClauseTokenView::from_tokens(toks);
+        let has_active_halve_lp = toks.iter().enumerate().any(|(idx, t)| {
+            if t.in_paren || !t.is_any_word(&["halve", "halves", "half"]) {
+                return false;
+            }
+            let limit = (idx + 7).min(toks.len());
+            for nt in &toks[idx + 1..limit] {
+                if nt.in_paren {
+                    continue;
+                }
+                if matches!(
+                    nt.tok,
+                    Token::StatKw(_)
+                        | Token::Period
+                        | Token::Semicolon
+                        | Token::Colon
+                        | Token::Comma
+                        | Token::Conjunction(_)
+                ) || nt.is_any_word(&[
+                    "damage", "battle", "effect", "less", "more", "than", "greater", "lower",
+                    "higher",
+                ]) {
+                    return false;
+                }
+                if nt.is_any_word(&["lp", "life"]) {
+                    return true;
+                }
+            }
+            false
+        });
+        if sub_detail == SubActionDetail::StatHalve
+            || has_active_halve_lp
+            || view.has_any_seq(&[
+                &["lp", "is", "halved"],
+                &["lp", "are", "halved"],
+                &["lp", "becomes", "half"],
+                &["lp", "become", "half"],
+                &["lp", "becomes", "halved"],
+                &["lp", "become", "halved"],
+                &["life", "points", "are", "halved"],
+                &["life", "points", "become", "half"],
+                &["life", "points", "becomes", "halved"],
+                &["life", "points", "become", "halved"],
+            ])
+        {
+            return LpAmountSpec::HalfLp;
+        }
+
+        let lp_toks = slice_lp_verb_span(toks, action);
+        let lp_view = ClauseTokenView::from_tokens(lp_toks);
+
+        // 1. Explicit LP numbers & `x N` / `× N` multipliers anchored to the LP verb span
+        // (must run BEFORE `EqualAtk`/`EqualDef`/`EqualStat` so `"with lower ATK can pay 500 LP"` yields `Exact(500)`).
+        let mut explicit_nums: Vec<(usize, u32)> = Vec::new();
+        for (idx, t) in lp_toks.iter().enumerate() {
+            if t.in_paren {
+                continue;
+            }
+            if let Token::Number(n) = t.tok {
+                if n < 50 {
+                    continue;
+                }
+                let next_is_stat = lp_toks
+                    .get(idx + 1)
+                    .is_some_and(|nt| !nt.in_paren && matches!(nt.tok, Token::StatKw(_)));
+                if next_is_stat {
+                    continue;
+                }
+                let prev_is_mult = idx > 0
+                    && !lp_toks[idx - 1].in_paren
+                    && lp_toks[idx - 1].is_any_word(&["x", "×"]);
+                let next_is_mult = lp_toks
+                    .get(idx + 1)
+                    .is_some_and(|nt| !nt.in_paren && nt.is_any_word(&["x", "×"]));
+                let prev_is_in_multiples_of = idx >= 3
+                    && !lp_toks[idx - 3].in_paren
+                    && !lp_toks[idx - 2].in_paren
+                    && !lp_toks[idx - 1].in_paren
+                    && lp_toks[idx - 3].is_word("in")
+                    && lp_toks[idx - 2].is_word("multiples")
+                    && lp_toks[idx - 1].is_word("of");
+                if prev_is_mult || next_is_mult || prev_is_in_multiples_of {
+                    return LpAmountSpec::PerItem(n);
+                }
+                let next_is_lp_or_dmg = lp_toks.get(idx + 1).is_some_and(|nt| {
+                    !nt.in_paren
+                        && nt.is_any_word(&["lp", "life", "damage", "effect", "battle", "points"])
+                });
+                let prev_is_by_or_verb = idx > 0
+                    && !lp_toks[idx - 1].in_paren
+                    && lp_toks[idx - 1].is_any_word(&[
+                        "by", "pay", "paying", "pays", "gain", "gains", "recover", "recovers",
+                        "inflict", "inflicts", "take", "takes", "lose", "loses",
+                    ]);
+                if next_is_lp_or_dmg || prev_is_by_or_verb {
+                    explicit_nums.push((idx, n));
+                }
+            }
+        }
+
+        if let Some(&(first_idx, first_n)) = explicit_nums.first() {
+            // Check for asymmetric dual-recipient single-clause LP amounts
+            // (e.g., Tremendous Fire: `"Inflict 1000 points of damage to your opponent's Life Points and 500 points of damage to your Life Points."`).
+            if action == ActionKind::DamageLP && explicit_nums.len() >= 2 {
+                let mut opp_lp: Option<u32> = None;
+                let mut self_lp: Option<u32> = None;
+                for (k, &(n_idx, val)) in explicit_nums.iter().enumerate() {
+                    let span_end = explicit_nums
+                        .get(k + 1)
+                        .map_or(lp_toks.len(), |&(next_idx, _)| next_idx);
+                    let mut seg_end = span_end;
+                    for (rel, st) in lp_toks[n_idx + 1..span_end].iter().enumerate() {
+                        if !st.in_paren
+                            && matches!(
+                                st.tok,
+                                Token::Period | Token::Semicolon | Token::Conjunction(_)
+                            )
+                        {
+                            seg_end = n_idx + 1 + rel;
+                            break;
+                        }
+                    }
+                    let seg_view = ClauseTokenView::from_tokens(&lp_toks[n_idx + 1..seg_end]);
+                    let hits_opp = seg_view.has_any_seq(&[
+                        &["to", "your", "opponent"],
+                        &["to", "your", "opponent's"],
+                        &["to", "them"],
+                        &["to", "their", "opponent"],
+                    ]);
+                    let hits_self = seg_view.has_any_seq(&[
+                        &["to", "you"],
+                        &["to", "yourself"],
+                        &["to", "your", "lp"],
+                        &["to", "your", "life"],
+                    ]);
+                    if hits_opp && !hits_self && opp_lp.is_none() {
+                        opp_lp = Some(val);
+                    } else if hits_self && !hits_opp && self_lp.is_none() {
+                        self_lp = Some(val);
+                    }
+                }
+                if let (Some(s_val), Some(o_val)) = (self_lp, opp_lp) {
+                    if s_val != o_val {
+                        return LpAmountSpec::Split {
+                            self_lp: s_val,
+                            opp_lp: o_val,
+                        };
+                    }
+                }
+            }
+
+            let per_window_end = (first_idx + 8).min(lp_toks.len());
+            let has_per_countable = (first_idx + 1..per_window_end).any(|p_idx| {
+                let pt = &lp_toks[p_idx];
+                if pt.in_paren || !pt.is_word("per") {
+                    return false;
+                }
+                // Exclude timing/frequency phrases like `"once per turn"` / `"per duel"`.
+                let prev_is_freq = p_idx > 0
+                    && !lp_toks[p_idx - 1].in_paren
+                    && lp_toks[p_idx - 1].is_any_word(&["once", "twice", "thrice"]);
+                if prev_is_freq {
+                    return false;
+                }
+                lp_toks.get(p_idx + 1).is_some_and(|nt| {
+                    !nt.in_paren
+                        && !matches!(
+                            nt.tok,
+                            Token::Period | Token::Semicolon | Token::Colon | Token::Comma
+                        )
+                        && !nt.is_any_word(&["turn", "turns", "duel", "chain", "battle", "phase"])
+                })
+            });
+            let is_per_item = has_per_countable
+                || lp_view.has_any_seq(&[
+                    &["for", "each"],
+                    &["each", "card"],
+                    &["each", "monster"],
+                    &["times", "the"],
+                ]);
+            return if is_per_item {
+                LpAmountSpec::PerItem(first_n)
+            } else {
+                LpAmountSpec::Exact(first_n)
+            };
+        }
+
+        // 2. Stat-derived LP amount (`EqualAtk` / `EqualDef` / `EqualStat`) ONLY when ATK/DEF is
+        // grammatically attached after `"equal"` or `"half"` inside the LP verb's object span.
+        for (idx, t) in lp_toks.iter().enumerate() {
+            if !t.in_paren && t.is_any_word(&["equal", "half"]) {
+                let obj_end = (idx + 13).min(lp_toks.len());
+                let mut saw_atk = false;
+                let mut saw_def = false;
+                for nt in &lp_toks[idx + 1..obj_end] {
+                    if nt.in_paren {
+                        continue;
+                    }
+                    if matches!(
+                        nt.tok,
+                        Token::Period | Token::Semicolon | Token::Conjunction(_)
+                    ) || (matches!(nt.tok, Token::Comma) && (saw_atk || saw_def))
+                    {
+                        break;
+                    }
+                    if let Token::StatKw(kind) = nt.tok {
+                        match kind {
+                            crate::query::StatKind::Atk => saw_atk = true,
+                            crate::query::StatKind::Def => saw_def = true,
+                        }
+                    }
+                }
+                match (saw_atk, saw_def) {
+                    (true, true) => return LpAmountSpec::EqualStat,
+                    (true, false) => return LpAmountSpec::EqualAtk,
+                    (false, true) => return LpAmountSpec::EqualDef,
+                    (false, false) => {}
+                }
+            }
+        }
+
+        if lp_view.has_any_word(&["equal", "difference", "same"]) {
+            LpAmountSpec::Variable
+        } else {
+            LpAmountSpec::Unspecified
+        }
+    };
+
+    let primary = scan(tokens);
+    if primary != LpAmountSpec::Unspecified {
+        primary
+    } else {
+        scan(full_tokens)
+    }
+}
+
+fn extract_phase_timing_spec(
+    tokens: &[SpannedToken<'_>],
+    full_tokens: &[SpannedToken<'_>],
+    _action: ActionKind,
+    sub_detail: SubActionDetail,
+) -> PhaseTimingSpec {
+    let view = ClauseTokenView::from_tokens(tokens);
+    let full_view = ClauseTokenView::from_tokens(full_tokens);
+
+    let mut target_phase = None;
+    let mut skips_whole_turn = false;
+    let mut turn_countdown = None;
+
+    match sub_detail {
+        SubActionDetail::EndBattlePhase => {
+            target_phase = Some(DuelPhase::Battle);
+        }
+        SubActionDetail::SkipPhaseOrTurn => {
+            fn find_skip_slice<'a, 'b>(
+                toks: &'a [SpannedToken<'b>],
+            ) -> Option<&'a [SpannedToken<'b>]> {
+                toks.iter()
+                    .position(|t| !t.in_paren && t.is_any_word(&["skip", "skips", "skipping"]))
+                    .map(|pos| {
+                        let tail = &toks[pos..];
+                        let end = tail
+                            .iter()
+                            .enumerate()
+                            .skip(1)
+                            .find_map(|(i, t)| {
+                                (!t.in_paren
+                                    && (matches!(
+                                        t.tok,
+                                        Token::Period | Token::Semicolon | Token::Colon
+                                    ) || t.is_word("during")))
+                                .then_some(i)
+                            })
+                            .unwrap_or(tail.len());
+                        &tail[..end]
+                    })
+            }
+            let skip_slice = find_skip_slice(tokens)
+                .or_else(|| find_skip_slice(full_tokens))
+                .unwrap_or(tokens);
+            let skip_view = ClauseTokenView::from_tokens(skip_slice);
+            target_phase = detect_phase_in_view(&skip_view).or_else(|| {
+                find_skip_slice(full_tokens)
+                    .map(ClauseTokenView::from_tokens)
+                    .and_then(|fv| detect_phase_in_view(&fv))
+            });
+            if target_phase.is_none()
+                && (skip_view.has_any_word(&["turn", "turns"])
+                    || find_skip_slice(full_tokens).is_some_and(|fs| {
+                        ClauseTokenView::from_tokens(fs).has_any_word(&["turn", "turns"])
+                    }))
+            {
+                skips_whole_turn = true;
+            }
+        }
+        SubActionDetail::WinDuel => {
+            for (idx, t) in full_tokens.iter().enumerate() {
+                if let Token::Number(n) = t.tok {
+                    if full_tokens
+                        .get(idx + 1)
+                        .is_some_and(|nt| !nt.in_paren && nt.is_any_word(&["turn", "turns"]))
+                    {
+                        turn_countdown = u8::try_from(n).ok();
+                        break;
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+
+    let delayed_phase = if sub_detail == SubActionDetail::TemporaryBanishUntilEndPhase {
+        Some(DuelPhase::End)
+    } else {
+        detect_delayed_phase_in_view(&view).or_else(|| detect_delayed_phase_in_view(&full_view))
+    };
+
+    PhaseTimingSpec {
+        target_phase,
+        skips_whole_turn,
+        delayed_phase,
+        turn_countdown,
+    }
+}
+
+fn extract_declaration_kind(
+    tokens: &[SpannedToken<'_>],
+    action: ActionKind,
+    sub_detail: SubActionDetail,
+) -> DeclarationKind {
+    if action != ActionKind::DeclareOrRule || sub_detail != SubActionDetail::DeclareCardOrType {
+        return DeclarationKind::Unspecified;
+    }
+    let start = find_active_verb_in_tokens(tokens, ActionVerbToken::Declare)
+        .map(|p| p + 1)
+        .unwrap_or(0);
+    let max_end = tokens.len().min(start + 8);
+    let mut end = start;
+    while end < max_end {
+        let t = &tokens[end];
+        if !t.in_paren
+            && matches!(
+                t.tok,
+                Token::Period
+                    | Token::Semicolon
+                    | Token::Colon
+                    | Token::Comma
+                    | Token::Conjunction(_)
+            )
+        {
+            break;
+        }
+        end += 1;
+    }
+    let tail = &tokens[start..end];
+    let tail_view = ClauseTokenView::from_tokens(tail);
+    let has_spell = tail_view.has_any_word(&["spell", "spells"]);
+    let has_trap = tail_view.has_any_word(&["trap", "traps"]);
+    let has_monster = tail_view.has_any_word(&["monster", "monsters"]);
+    if tail_view.has_any_word(&["name", "names"]) {
+        DeclarationKind::CardName
+    } else if tail_view.has_any_word(&["attribute", "attributes"]) {
+        DeclarationKind::Attribute
+    } else if tail_view.has_any_word(&[
+        "level", "levels", "rank", "ranks", "number", "numbers", "scale", "scales",
+    ]) {
+        DeclarationKind::LevelOrNumber
+    } else if tail_view.has_any_seq(&[
+        &["card", "type"],
+        &["card", "types"],
+        &["type", "of", "card"],
+        &["types", "of", "card"],
+        &["types", "of", "cards"],
+    ]) || (has_spell && has_trap)
+        || (has_monster && (has_spell || has_trap))
+    {
+        DeclarationKind::CardCategory
+    } else if tail_view.has_any_word(&["type", "types"]) {
+        DeclarationKind::MonsterType
+    } else {
+        DeclarationKind::Unspecified
     }
 }
 
@@ -4627,6 +6950,97 @@ pub(crate) fn is_negated_token_window(tokens: &[SpannedToken<'_>], idx: usize) -
         ) || t.is_any_word(&["then", "but", "also"])
         {
             break;
+        }
+        if t.tok == Token::And {
+            // Break across `and` when it introduces a new independent clause subject:
+            // - player subject (`"cannot be destroyed by battle and your opponent takes any battle damage..."`)
+            // - damage nominal subject (`"cannot be destroyed and the battle damage you take is halved"`)
+            // - LP nominal subject (`"cannot be destroyed and your LP is halved"`)
+            let next1 = tokens.get(pos + 1);
+            let next2 = tokens.get(pos + 2);
+            let introduces_player_subject = next1.is_some_and(|n1| {
+                !n1.in_paren
+                    && (n1.is_word("you")
+                        || (n1.is_word("your")
+                            && next2.is_some_and(|n2| !n2.in_paren && n2.is_word("opponent")))
+                        || (n1.is_word("both")
+                            && next2.is_some_and(|n2| !n2.in_paren && n2.is_word("players")))
+                        || (n1.is_word("each")
+                            && next2.is_some_and(|n2| !n2.in_paren && n2.is_word("player")))
+                        || (n1.is_word("neither")
+                            && next2.is_some_and(|n2| !n2.in_paren && n2.is_word("player"))))
+            });
+            let introduces_damage_subject = next1.is_some_and(|n1| {
+                !n1.in_paren && n1.is_any_word(&["the", "any", "all", "that", "battle", "effect"])
+            }) && {
+                let mut k = pos + 1;
+                let limit = (pos + 6).min(tokens.len());
+                let mut saw_damage = false;
+                while k < limit {
+                    let kt = &tokens[k];
+                    if kt.in_paren {
+                        k += 1;
+                        continue;
+                    }
+                    if kt.is_word("damage") && !is_damage_timing_phrase(tokens, k) {
+                        saw_damage = true;
+                        break;
+                    }
+                    if !kt.is_any_word(&[
+                        "the",
+                        "any",
+                        "all",
+                        "that",
+                        "further",
+                        "more",
+                        "battle",
+                        "effect",
+                        "piercing",
+                        "additional",
+                    ]) {
+                        break;
+                    }
+                    k += 1;
+                }
+                saw_damage
+            };
+            let introduces_lp_subject = {
+                let mut k = pos + 1;
+                let limit = (pos + 5).min(tokens.len());
+                let mut saw_possessor = false;
+                let mut saw_lp = false;
+                while k < limit {
+                    let kt = &tokens[k];
+                    if kt.in_paren {
+                        k += 1;
+                        continue;
+                    }
+                    if saw_possessor && kt.is_any_word(&["lp", "life"]) {
+                        saw_lp = true;
+                        break;
+                    }
+                    if kt.is_any_word(&[
+                        "your",
+                        "their",
+                        "opponent's",
+                        "both",
+                        "each",
+                        "either",
+                        "neither",
+                        "player's",
+                        "players'",
+                    ]) {
+                        saw_possessor = true;
+                        k += 1;
+                        continue;
+                    }
+                    break;
+                }
+                saw_lp
+            };
+            if introduces_player_subject || introduces_damage_subject || introduces_lp_subject {
+                break;
+            }
         }
         if t.tok == Token::Comma {
             // Only continue across a comma when `idx` is part of a `cannot X, Y, or Z` coordination
@@ -4964,7 +7378,9 @@ fn is_active_verb_at_token(
         ActionVerbToken::Draw => {
             t.tok == Token::ActionVerb(ActionVerbToken::Draw)
                 && !t.slice.eq_ignore_ascii_case("drew")
-                && !tokens.get(idx + 1).is_some_and(|n| n.is_word("phase"))
+                && !tokens
+                    .get(idx + 1)
+                    .is_some_and(|n| n.is_any_word(&["phase", "phases"]))
                 && !tokens
                     .get(idx.wrapping_sub(1))
                     .is_some_and(|p| p.is_any_word(&["normal", "your", "their", "its", "a", "the"]))
@@ -5679,6 +8095,8 @@ fn extract_steps_and_spans_from_clause_with_tokens(
         && mentions_lp
         && recover_pos.is_some();
 
+    let damage_scale_mod = detect_damage_scale_modifier(tokens);
+
     if let (true, Some(pos)) = (is_recover_lp, recover_pos) {
         specs.push((pos, ClauseActionSpec::RecoverLp));
     } else if mentions_lp {
@@ -5686,11 +8104,13 @@ fn extract_steps_and_spans_from_clause_with_tokens(
             specs.push((pos, ClauseActionSpec::PayLp));
         } else if timing == StepTiming::Resolution {
             if let Some((pos, is_halve)) = tokens.iter().enumerate().find_map(|(idx, t)| {
+                let is_halve_word = t.is_any_word(&["halve", "halves", "halved"]);
                 (!t.in_paren
-                    && t.is_any_word(&["lose", "loses", "halve", "halves", "halved"])
+                    && (t.is_any_word(&["lose", "loses"])
+                        || (is_halve_word && damage_scale_mod.is_none()))
                     && !is_negated_token_window(tokens, idx)
                     && verb_modifies_lp(tokens, idx))
-                .then(|| (idx, t.is_any_word(&["halve", "halves", "halved"])))
+                .then_some((idx, is_halve_word))
             }) {
                 let modifies_opp_lp = view.has_any_seq(&[
                     &["opponent's", "lp"],
@@ -5730,34 +8150,33 @@ fn extract_steps_and_spans_from_clause_with_tokens(
         .position(|t| !t.in_paren && t.is_word("equal"))
         .unwrap_or(tokens.len());
     let pre_eq_dmg_view = ClauseTokenView::from_tokens(&tokens[..dmg_eq_pos]);
-    let is_damage_reflection = view.has_any_seq(&[
-        &["opponent", "takes", "any", "battle", "damage"],
-        &["opponent", "takes", "any", "damage"],
-        &["inflicted", "to", "your", "opponent", "instead"],
-    ]);
-    let is_damage_halved_or_zeroed =
-        view.has_any_seq(&[
-            &["opponent", "takes"],
-            &["you", "take"],
-            &["player", "takes"],
-        ]) && view.has_any_seq(&[&["is", "halved"], &["becomes", "0"], &["is", "doubled"]]);
+    let is_damage_reflection = is_damage_reflection_clause(tokens, &view);
+    let is_damage_negated = is_damage_negated_clause(tokens);
+    // True when `inflict` is the main burn verb preceding its object `"damage"` (e.g., Volcanic Emission:
+    // `"inflict damage to your opponent equal to ..., or if ..., the damage is halved"`), rather than
+    // a relative clause inside a damage-modifier subject (`"any battle damage this card inflicts ... is halved"`).
+    let active_inflict_is_main_burn =
+        find_active_verb(ActionVerbToken::Inflict).is_some_and(|inf_idx| {
+            !tokens[..inf_idx].iter().enumerate().any(|(i, t)| {
+                !t.in_paren && t.is_word("damage") && !is_damage_timing_phrase(tokens, i)
+            }) && tokens[inf_idx + 1..]
+                .iter()
+                .take(4)
+                .enumerate()
+                .any(|(rel, t)| {
+                    !t.in_paren
+                        && t.is_word("damage")
+                        && !is_damage_timing_phrase(tokens, inf_idx + 1 + rel)
+                })
+        });
     if !matches!(timing, StepTiming::Target | StepTiming::Condition)
         && dmg_verb_pos.is_some()
-        && view.has_word("damage")
+        && has_non_timing_damage_token(tokens)
         && !view.has_word("piercing")
         && (!pre_eq_dmg_view.has_seq(&["battle", "damage"]) || is_damage_reflection)
-        && !is_damage_halved_or_zeroed
-        && !view.has_any_seq(&[
-            &["no", "damage"],
-            &["no", "further", "damage"],
-            &["no", "battle", "damage"],
-            &["no", "effect", "damage"],
-            &["0", "damage"],
-            &["0", "battle", "damage"],
-            &["reduce", "the", "battle", "damage"],
-            &["takes", "is", "halved"],
-            &["neither", "player", "takes"],
-        ])
+        && !is_damage_negated
+        && (damage_scale_mod.is_none() || active_inflict_is_main_burn || is_damage_reflection)
+        && !view.has_seq(&["reduce", "the", "battle", "damage"])
         && (has_active_verb(ActionVerbToken::Inflict)
             || view.has_any_seq(&[
                 &["take"],
@@ -5772,7 +8191,11 @@ fn extract_steps_and_spans_from_clause_with_tokens(
         specs.push((
             dmg_verb_pos.unwrap_or(0),
             ClauseActionSpec::DamageLp {
-                sub_detail: SubActionDetail::None,
+                sub_detail: if is_damage_reflection {
+                    SubActionDetail::ReflectDamage
+                } else {
+                    SubActionDetail::None
+                },
             },
         ));
     }
@@ -6464,6 +8887,8 @@ fn append_secondary_clause_action_specs(
         let direct_atk_pos = tokens.iter().enumerate().find_map(|(idx, t)| {
             (!t.in_paren && t.is_any_word(&["directly", "direct"])).then_some(idx)
         });
+        let mut emitted_battle_mod = false;
+        let mut prevent_or_end_bp = false;
         if !view.has_seq(&["cannot", "inflict", "piercing"])
             && (view.has_word("piercing")
                 || view.has_seq(&["inflict", "the", "difference", "as", "battle", "damage"]))
@@ -6474,11 +8899,15 @@ fn append_secondary_clause_action_specs(
                     sub_detail: SubActionDetail::PiercingDamage,
                 },
             ));
+            emitted_battle_mod = true;
         } else if direct_atk_pos.is_some_and(|idx| !is_negated_token_window(tokens, idx))
+            && !view.has_seq(&["by", "attacking"])
             && view.has_any_seq(&[
                 &["attack", "directly"],
                 &["attacks", "directly"],
                 &["attack", "your", "opponent", "directly"],
+                &["attack", "you", "directly"],
+                &["attacks", "you", "directly"],
                 &["opponent's", "life", "points", "directly"],
                 &["opponent's", "lp", "directly"],
                 &["direct", "attack"],
@@ -6491,6 +8920,7 @@ fn append_secondary_clause_action_specs(
                     sub_detail: SubActionDetail::DirectAttack,
                 },
             ));
+            emitted_battle_mod = true;
         } else if !view.has_any_seq(&[
             &["cannot", "make", "a", "second", "attack"],
             &["cannot", "attack", "twice"],
@@ -6530,91 +8960,91 @@ fn append_secondary_clause_action_specs(
                     sub_detail: SubActionDetail::MultiAttack,
                 },
             ));
-        } else if view.has_any_seq(&[
-            &["no", "battle", "damage"],
-            &["no", "effect", "damage"],
-            &["takes", "no", "damage"],
-            &["take", "no", "damage"],
-            &["0", "battle", "damage"],
-            &["neither", "player", "takes", "any", "battle", "damage"],
-            &["neither", "player", "takes", "any", "effect", "damage"],
-        ]) {
+            emitted_battle_mod = true;
+        } else if is_damage_negated_clause(tokens) {
             specs.push((
                 b_pos,
                 ClauseActionSpec::BattleModifier {
                     sub_detail: SubActionDetail::PreventDamage,
                 },
             ));
-        } else if view.has_seq(&["end", "the", "battle", "phase"]) {
+            emitted_battle_mod = true;
+            prevent_or_end_bp = true;
+        } else if view.has_any_seq(&[
+            &["end", "the", "battle", "phase"],
+            &["end", "this", "battle", "phase"],
+        ]) {
             specs.push((
                 b_pos,
                 ClauseActionSpec::BattleModifier {
                     sub_detail: SubActionDetail::EndBattlePhase,
                 },
             ));
-        } else if !view.has_word("cannot")
-            && view.has_seq(&["battle", "damage"])
-            && view.has_any_word(&["double", "doubled", "doubles"])
-        {
-            specs.push((
-                b_pos,
-                ClauseActionSpec::BattleModifier {
-                    sub_detail: SubActionDetail::DoubleBattleDamage,
-                },
-            ));
-        } else if !view.has_word("cannot")
-            && view.has_word("damage")
-            && view.has_any_word(&["halve", "halved", "halves", "half"])
-        {
-            specs.push((
-                b_pos,
-                ClauseActionSpec::BattleModifier {
-                    sub_detail: SubActionDetail::HalveBattleDamage,
-                },
-            ));
-        } else if !view.has_word("cannot")
-            && view.has_any_word(&["attack", "attacks"])
-            && view.has_any_seq(&[
-                &["while", "in", "face-up", "defense", "position"],
-                &["while", "in", "defense", "position"],
-            ])
-        {
-            let applies_def = view.has_word("apply")
-                && view.has_seq(&["damage", "calculation"])
-                && tokens.iter().any(|t| matches!(t.tok, Token::StatKw(_)));
-            specs.push((
-                b_pos,
-                ClauseActionSpec::BattleModifier {
-                    sub_detail: if applies_def {
-                        SubActionDetail::DefensePositionAttackApplyDef
-                    } else {
-                        SubActionDetail::DefensePositionAttack
+            emitted_battle_mod = true;
+            prevent_or_end_bp = true;
+        }
+
+        // Decoupled from PiercingDamage/DirectAttack/MultiAttack so clauses combining
+        // e.g. DirectAttack + HalveBattleDamage (Crystal Beast Amethyst Cat, Dragunity Pilum)
+        // or PiercingDamage + DoubleBattleDamage (Blue-Eyes Chaos MAX Dragon, Metalfoes Orichalc)
+        // emit both modifiers instead of dropping the damage-scale modifier.
+        if !prevent_or_end_bp && !is_damage_reflection_clause(tokens, view) {
+            if let Some(scale_detail) = detect_damage_scale_modifier(tokens) {
+                specs.push((
+                    b_pos,
+                    ClauseActionSpec::BattleModifier {
+                        sub_detail: scale_detail,
                     },
-                },
-            ));
-        } else if (!view.has_word("cannot")
-            && (view.has_any_seq(&[
-                &["change", "the", "attack", "target"],
-                &["must", "attack"],
-                &["attacks", "instead"],
-                &["proceed", "to", "damage", "calculation"],
-                &["perform", "damage", "calculation"],
-                &["conduct", "damage", "calculation"],
-            ]) || (view.has_seq(&["can", "only", "attack"])
-                && !view.has_seq(&["you", "can", "only", "attack"]))))
-            || (!view.has_self_ref()
+                ));
+                emitted_battle_mod = true;
+            }
+        }
+
+        if !emitted_battle_mod {
+            if !view.has_word("cannot")
+                && view.has_any_word(&["attack", "attacks"])
                 && view.has_any_seq(&[
-                    &["cannot", "attack"],
-                    &["cannot", "declare", "an", "attack"],
+                    &["while", "in", "face-up", "defense", "position"],
+                    &["while", "in", "defense", "position"],
                 ])
-                && view.has_any_word(&["opponent", "opponent's", "that", "those", "target"]))
-        {
-            specs.push((
-                b_pos,
-                ClauseActionSpec::BattleModifier {
-                    sub_detail: SubActionDetail::RedirectOrForceAttack,
-                },
-            ));
+            {
+                let applies_def = view.has_word("apply")
+                    && view.has_seq(&["damage", "calculation"])
+                    && tokens.iter().any(|t| matches!(t.tok, Token::StatKw(_)));
+                specs.push((
+                    b_pos,
+                    ClauseActionSpec::BattleModifier {
+                        sub_detail: if applies_def {
+                            SubActionDetail::DefensePositionAttackApplyDef
+                        } else {
+                            SubActionDetail::DefensePositionAttack
+                        },
+                    },
+                ));
+            } else if (!view.has_word("cannot")
+                && (view.has_any_seq(&[
+                    &["change", "the", "attack", "target"],
+                    &["must", "attack"],
+                    &["attacks", "instead"],
+                    &["proceed", "to", "damage", "calculation"],
+                    &["perform", "damage", "calculation"],
+                    &["conduct", "damage", "calculation"],
+                ]) || (view.has_seq(&["can", "only", "attack"])
+                    && !view.has_seq(&["you", "can", "only", "attack"]))))
+                || (!view.has_self_ref()
+                    && view.has_any_seq(&[
+                        &["cannot", "attack"],
+                        &["cannot", "declare", "an", "attack"],
+                    ])
+                    && view.has_any_word(&["opponent", "opponent's", "that", "those", "target"]))
+            {
+                specs.push((
+                    b_pos,
+                    ClauseActionSpec::BattleModifier {
+                        sub_detail: SubActionDetail::RedirectOrForceAttack,
+                    },
+                ));
+            }
         }
     }
 
@@ -6886,37 +9316,47 @@ fn append_secondary_clause_action_specs(
                     sub_detail: SubActionDetail::MoveMonsterZone,
                 },
             ));
-        } else if specs.is_empty() {
-            if view.has_any_seq(&[&["win", "the", "duel"], &["wins", "the", "duel"]]) {
-                specs.push((
-                    0,
-                    ClauseActionSpec::DeclareOrRule {
-                        sub_detail: SubActionDetail::WinDuel,
-                    },
-                ));
-            } else if view.has_any_word(&["skip", "skips"])
-                && view.has_any_word(&[
-                    "phase", "phases", "turn", "draw", "standby", "main", "battle",
-                ])
-            {
-                specs.push((
-                    0,
-                    ClauseActionSpec::DeclareOrRule {
-                        sub_detail: SubActionDetail::SkipPhaseOrTurn,
-                    },
-                ));
-            } else if !view.has_word("cannot")
-                && view.has_any_word(&["activate", "activates", "activated"])
-                && view.has_seq(&["from", "your", "hand"])
-                && view.has_any_word(&["spell", "spells", "trap", "traps", "spell/trap"])
-            {
-                specs.push((
-                    0,
-                    ClauseActionSpec::DeclareOrRule {
-                        sub_detail: SubActionDetail::ActivateFromHandRule,
-                    },
-                ));
-            }
+        } else if !view.has_word("cannot")
+            && view.has_any_seq(&[&["win", "the", "duel"], &["wins", "the", "duel"]])
+        {
+            let win_pos = tokens
+                .iter()
+                .position(|t| !t.in_paren && t.is_any_word(&["win", "wins"]))
+                .unwrap_or(0);
+            specs.push((
+                win_pos,
+                ClauseActionSpec::DeclareOrRule {
+                    sub_detail: SubActionDetail::WinDuel,
+                },
+            ));
+        } else if !view.has_word("cannot")
+            && view.has_any_word(&["skip", "skips"])
+            && view.has_any_word(&[
+                "phase", "phases", "turn", "draw", "standby", "main", "battle",
+            ])
+        {
+            let skip_pos = tokens
+                .iter()
+                .position(|t| !t.in_paren && t.is_any_word(&["skip", "skips"]))
+                .unwrap_or(0);
+            specs.push((
+                skip_pos,
+                ClauseActionSpec::DeclareOrRule {
+                    sub_detail: SubActionDetail::SkipPhaseOrTurn,
+                },
+            ));
+        } else if specs.is_empty()
+            && !view.has_word("cannot")
+            && view.has_any_word(&["activate", "activates", "activated"])
+            && view.has_seq(&["from", "your", "hand"])
+            && view.has_any_word(&["spell", "spells", "trap", "traps", "spell/trap"])
+        {
+            specs.push((
+                0,
+                ClauseActionSpec::DeclareOrRule {
+                    sub_detail: SubActionDetail::ActivateFromHandRule,
+                },
+            ));
         }
     }
 }
@@ -8983,5 +11423,2428 @@ mod tests {
             "Anaphoric follow-up naming explicit opponent GY source must set is_any_zone_activation_followup == false"
         );
         assert_eq!(explicit_gy_ban.from_zones, vec![DuelZone::GY]);
+    }
+
+    #[test]
+    fn test_player_hud_lp_rng_phase_declare_and_win_invariants() {
+        use crate::compile_card_text;
+        use crate::types::CardType;
+
+        // 1. Opponent burn: Ceasefire, Trickstar Lycoris, Mound of the Bound Creator, Magic Cylinder
+        // Must target OpponentControl and NOT fall back to DuelZone::Field.
+        let ceasefire = compile_card_text(
+            "If a face-down Defense Position monster or an Effect Monster is on the field: Change all face-down Defense Position monsters on the field to face-up Defense Position (Flip monsters' effects are not activated at this time), also inflict 500 damage to your opponent for each Effect Monster on the field.",
+            Some(CardType::TRAP),
+            None,
+        );
+        let cf_burn = ceasefire
+            .all_visual_steps()
+            .into_iter()
+            .find(|s| s.action == ActionKind::DamageLP)
+            .expect("Ceasefire DamageLP step");
+        assert_eq!(
+            cf_burn.affected_controller,
+            TargetController::OpponentControl
+        );
+        assert_eq!(cf_burn.from_controller, TargetController::OpponentControl);
+        assert!(cf_burn.from_zones.is_empty());
+        assert_eq!(cf_burn.lp_amount, LpAmountSpec::PerItem(500));
+
+        let lycoris = compile_card_text(
+            "(Quick Effect): You can reveal this card in your hand, then target 1 \"Trickstar\" monster you control, except \"Trickstar Lycoris\"; Special Summon this card, and if you do, return that monster to the hand. Each time a card(s) is added to your opponent's hand, inflict 200 damage to them for each.",
+            Some(CardType::MONSTER | CardType::EFFECT),
+            None,
+        );
+        let lyc_burn = lycoris
+            .all_visual_steps()
+            .into_iter()
+            .find(|s| s.action == ActionKind::DamageLP)
+            .expect("Trickstar Lycoris DamageLP step");
+        assert_eq!(
+            lyc_burn.affected_controller,
+            TargetController::OpponentControl
+        );
+        assert_eq!(lyc_burn.from_controller, TargetController::OpponentControl);
+        assert!(lyc_burn.from_zones.is_empty());
+        assert_eq!(lyc_burn.lp_amount, LpAmountSpec::PerItem(200));
+
+        let mound = compile_card_text(
+            "Level 10 or higher monsters on the field cannot be targeted or destroyed by card effects. If a Level 10 or higher monster destroys a monster by battle and sends it to the GY: The player who controlled the destroyed monster takes 1000 damage.",
+            Some(CardType::SPELL | CardType::FIELD),
+            None,
+        );
+        let mound_burn = mound
+            .all_visual_steps()
+            .into_iter()
+            .find(|s| s.action == ActionKind::DamageLP)
+            .expect("Mound of the Bound Creator DamageLP step");
+        assert_eq!(
+            mound_burn.affected_controller,
+            TargetController::OpponentControl
+        );
+        assert!(mound_burn.from_zones.is_empty());
+        assert_eq!(mound_burn.lp_amount, LpAmountSpec::Exact(1000));
+
+        let cylinder = compile_card_text(
+            "When an opponent's monster declares an attack: Target the attacking monster; negate the attack, and if you do, inflict damage to your opponent equal to its ATK.",
+            Some(CardType::TRAP),
+            None,
+        );
+        let cyl_burn = cylinder
+            .all_visual_steps()
+            .into_iter()
+            .find(|s| s.action == ActionKind::DamageLP)
+            .expect("Magic Cylinder DamageLP step");
+        assert_eq!(
+            cyl_burn.affected_controller,
+            TargetController::OpponentControl
+        );
+        assert!(cyl_burn.from_zones.is_empty());
+        assert_eq!(cyl_burn.lp_amount, LpAmountSpec::EqualAtk);
+
+        // 2. Self burn vs opponent burn in sequence (Ring of Destruction) & both-players burn
+        let ring = compile_card_text(
+            "During your opponent's turn: Target 1 face-up monster your opponent controls whose ATK is less than or equal to their LP; destroy that face-up monster, and if you do, take damage equal to its original ATK, then inflict damage to your opponent, equal to the damage you took.",
+            Some(CardType::TRAP),
+            None,
+        );
+        let ring_burns: Vec<_> = ring
+            .all_visual_steps()
+            .into_iter()
+            .filter(|s| s.action == ActionKind::DamageLP)
+            .collect();
+        assert_eq!(ring_burns.len(), 2);
+        assert_eq!(
+            ring_burns[0].affected_controller,
+            TargetController::SelfControl
+        );
+        assert_eq!(
+            ring_burns[1].affected_controller,
+            TargetController::OpponentControl
+        );
+
+        let both_burn = compile_card_text(
+            "Both players take 1000 damage.",
+            Some(CardType::SPELL),
+            None,
+        );
+        let bb_step = both_burn
+            .all_visual_steps()
+            .into_iter()
+            .find(|s| s.action == ActionKind::DamageLP)
+            .expect("Both-players DamageLP step");
+        assert_eq!(bb_step.affected_controller, TargetController::AllOnField);
+        assert_eq!(bb_step.lp_amount, LpAmountSpec::Exact(1000));
+
+        // 2b. Classic burn spells & dual-player single-clause burn (Sparks, Ookazi, Hinotama,
+        // Tremendous Fire, Dark Strike Fighter, Chain Strike, Poison of the Old Man, Wave-Motion Cannon)
+        for (card_name, text, card_type, expected_ctrl, expected_amt) in [
+            (
+                "Sparks",
+                "Inflict 200 points of damage to your opponent's Life Points.",
+                CardType::SPELL,
+                TargetController::OpponentControl,
+                LpAmountSpec::Exact(200),
+            ),
+            (
+                "Ookazi",
+                "Inflict 800 points of damage to your opponent's Life Points.",
+                CardType::SPELL,
+                TargetController::OpponentControl,
+                LpAmountSpec::Exact(800),
+            ),
+            (
+                "Hinotama",
+                "Inflict 500 damage to your opponent.",
+                CardType::SPELL,
+                TargetController::OpponentControl,
+                LpAmountSpec::Exact(500),
+            ),
+            (
+                "Tremendous Fire",
+                "Inflict 1000 points of damage to your opponent's Life Points and 500 points of damage to your Life Points.",
+                CardType::SPELL,
+                TargetController::AllOnField,
+                LpAmountSpec::Split {
+                    self_lp: 500,
+                    opp_lp: 1000,
+                },
+            ),
+            (
+                "Dark Strike Fighter",
+                "During your Main Phase 1: You can Tribute 1 monster; inflict damage to your opponent equal to the Tributed monster's Level on the field x 200.",
+                CardType::MONSTER | CardType::SYNCHRO | CardType::EFFECT,
+                TargetController::OpponentControl,
+                LpAmountSpec::PerItem(200),
+            ),
+            (
+                "Chain Strike",
+                "Activate only as Chain Link 2 or higher; inflict 400 damage to your opponent times the Chain Link number of this card.",
+                CardType::SPELL | CardType::QUICKPLAY,
+                TargetController::OpponentControl,
+                LpAmountSpec::PerItem(400),
+            ),
+            (
+                "Poison of the Old Man",
+                "Activate 1 of these effects;\n● Gain 1200 LP.\n● Inflict 800 damage to your opponent.",
+                CardType::SPELL | CardType::QUICKPLAY,
+                TargetController::OpponentControl,
+                LpAmountSpec::Exact(800),
+            ),
+            (
+                "Wave-Motion Cannon",
+                "During your Main Phase: You can send this face-up card to the GY; inflict 1000 damage to your opponent for each of your Standby Phases that have passed since this card was activated.",
+                CardType::SPELL | CardType::CONTINUOUS,
+                TargetController::OpponentControl,
+                LpAmountSpec::PerItem(1000),
+            ),
+        ] {
+            let doc = compile_card_text(text, Some(card_type), None);
+            let burn = doc
+                .all_visual_steps()
+                .into_iter()
+                .find(|s| s.action == ActionKind::DamageLP)
+                .unwrap_or_else(|| panic!("{card_name} must extract ActionKind::DamageLP"));
+            assert_eq!(
+                burn.affected_controller, expected_ctrl,
+                "{card_name} affected_controller mismatch"
+            );
+            assert!(
+                burn.from_zones.is_empty(),
+                "{card_name} burn step must not carry bogus board source zones"
+            );
+            assert_eq!(
+                burn.lp_amount, expected_amt,
+                "{card_name} lp_amount mismatch"
+            );
+        }
+
+        // 3. Damage Reflection: Dimension Wall & Ohime the Manifested Mikanko
+        let dim_wall = compile_card_text(
+            "Activate only when an opponent's monster declares an attack. Instead of you, your opponent takes the Battle Damage you would have taken from this battle.",
+            Some(CardType::TRAP),
+            None,
+        );
+        let dw_step = dim_wall
+            .all_visual_steps()
+            .into_iter()
+            .find(|s| s.action == ActionKind::DamageLP)
+            .expect("Dimension Wall DamageLP step");
+        assert_eq!(dw_step.sub_detail, SubActionDetail::ReflectDamage);
+        assert_eq!(
+            dw_step.affected_controller,
+            TargetController::OpponentControl
+        );
+        assert!(dw_step.from_zones.is_empty());
+
+        let ohime = compile_card_text(
+            "You can Ritual Summon this card with \"Mikanko Kagura\". Cannot be destroyed by battle, also your opponent takes any battle damage you would have taken from battles involving this card.",
+            Some(CardType::MONSTER | CardType::RITUAL | CardType::EFFECT),
+            None,
+        );
+        let ohime_step = ohime
+            .all_visual_steps()
+            .into_iter()
+            .find(|s| s.action == ActionKind::DamageLP)
+            .expect("Ohime reflect step");
+        assert_eq!(ohime_step.sub_detail, SubActionDetail::ReflectDamage);
+        assert_eq!(
+            ohime_step.affected_controller,
+            TargetController::OpponentControl
+        );
+
+        for (refl_name, refl_text, refl_ct) in [
+            (
+                "Barrel Behind the Door",
+                "When a Spell/Trap Card, or monster effect, is activated that would inflict damage to you: Your opponent takes the damage instead.",
+                CardType::TRAP | CardType::COUNTER,
+            ),
+            (
+                "Spell of Pain",
+                "When your opponent activates a card or effect that would inflict effect damage to you: Your opponent takes the effect damage from that card or effect, instead.",
+                CardType::SPELL | CardType::QUICKPLAY,
+            ),
+        ] {
+            let doc = compile_card_text(refl_text, Some(refl_ct), None);
+            let step = doc
+                .all_visual_steps()
+                .into_iter()
+                .find(|s| s.action == ActionKind::DamageLP)
+                .unwrap_or_else(|| panic!("{refl_name} must emit DamageLP ReflectDamage"));
+            assert_eq!(
+                step.sub_detail,
+                SubActionDetail::ReflectDamage,
+                "{refl_name} must classify as SubActionDetail::ReflectDamage"
+            );
+            assert_eq!(
+                step.affected_controller,
+                TargetController::OpponentControl,
+                "{refl_name} must target OpponentControl"
+            );
+        }
+
+        // 3b. DEF-based burn (Cyber Angel Benten, Barrier Wave, Earthbound Immortal Chacu Challhua)
+        for (def_name, def_text, def_ct) in [
+            (
+                "Cyber Angel Benten",
+                "You can Ritual Summon this card with \"Machine Angel Ritual\". If this card destroys a monster by battle and sends it to the GY: Inflict damage to your opponent equal to that monster's original DEF in the GY. If this card is Tributed: You can add 1 LIGHT Fairy monster from your Deck to your hand.",
+                CardType::MONSTER | CardType::RITUAL | CardType::EFFECT,
+            ),
+            (
+                "Barrier Wave",
+                "Activate by Tributing 1 Synchro Monster when an opponent's monster declares an attack. Change all Attack Position monsters your opponent controls to Defense Position. Then, inflict damage to your opponent equal to the attacking monster's DEF.",
+                CardType::TRAP,
+            ),
+            (
+                "Earthbound Immortal Chacu Challhua",
+                "Once per turn: You can inflict damage to your opponent equal to half this card's DEF on the field.",
+                CardType::MONSTER | CardType::EFFECT,
+            ),
+        ] {
+            let doc = compile_card_text(def_text, Some(def_ct), None);
+            let burn = doc
+                .all_visual_steps()
+                .into_iter()
+                .find(|s| s.action == ActionKind::DamageLP)
+                .unwrap_or_else(|| panic!("{def_name} must emit DamageLP"));
+            assert_eq!(
+                burn.lp_amount,
+                LpAmountSpec::EqualDef,
+                "{def_name} must extract LpAmountSpec::EqualDef"
+            );
+            assert_eq!(burn.affected_controller, TargetController::OpponentControl);
+        }
+
+        // 3c. Damage halving, damage prevention, and ATK-halving during damage calculation must NOT emit bogus DamageLP or HalveBattleDamage
+        for (hd_name, hd_text, hd_ct) in [
+            (
+                "Damage Diet",
+                "Halve all damage you take this turn. You can banish this card from your Graveyard; halve all effect damage you take this turn. (You cannot halve the same damage twice with this effect.)",
+                CardType::TRAP,
+            ),
+            (
+                "Damage Translation",
+                "Halve all effect damage you take this turn. During the End Phase this turn, Special Summon 1 \"Ghost Token\" (Fiend-Type/DARK/Level 1/ATK 0/DEF 0) in Defense Position for each time you took effect damage this turn.",
+                CardType::TRAP,
+            ),
+        ] {
+            let doc = compile_card_text(hd_text, Some(hd_ct), None);
+            let steps = doc.all_visual_steps();
+            assert!(
+                steps.iter().all(|s| s.action != ActionKind::DamageLP),
+                "{hd_name} must NOT emit spurious DamageLP, got {:?}",
+                steps
+            );
+            let halve_steps: Vec<_> = steps
+                .iter()
+                .filter(|s| s.sub_detail == SubActionDetail::HalveBattleDamage)
+                .collect();
+            assert!(
+                !halve_steps.is_empty(),
+                "{hd_name} must emit BattleModifier::HalveBattleDamage"
+            );
+            assert!(halve_steps
+                .iter()
+                .all(|s| s.affected_controller == TargetController::SelfControl));
+        }
+
+        let eco = compile_card_text(
+            "When you take damage from an opponent's card effect: You can Special Summon this card from your hand, and if you do, inflict damage to your opponent equal to the damage you took, also both players take no further effect damage this turn.",
+            Some(CardType::MONSTER | CardType::EFFECT),
+            None,
+        );
+        let eco_steps = eco.all_visual_steps();
+        let eco_burns: Vec<_> = eco_steps
+            .iter()
+            .filter(|s| s.action == ActionKind::DamageLP)
+            .collect();
+        assert_eq!(
+            eco_burns.len(),
+            1,
+            "Eco must emit exactly 1 DamageLP (inflict damage to opponent), not a second burn for 'no further effect damage'"
+        );
+        assert_eq!(
+            eco_burns[0].affected_controller,
+            TargetController::OpponentControl
+        );
+        let eco_prevent = eco_steps
+            .iter()
+            .find(|s| s.sub_detail == SubActionDetail::PreventDamage)
+            .expect("Eco must emit BattleModifier::PreventDamage for 'both players take no further effect damage'");
+        assert_eq!(
+            eco_prevent.affected_controller,
+            TargetController::AllOnField
+        );
+
+        let one_day = compile_card_text(
+            "Each player draws 1 card, and neither player takes damage until the end of the opponent's next turn.",
+            Some(CardType::SPELL),
+            None,
+        );
+        let one_day_steps = one_day.all_visual_steps();
+        assert!(
+            one_day_steps
+                .iter()
+                .all(|s| s.action != ActionKind::DamageLP),
+            "One Day of Peace must NOT emit DamageLP"
+        );
+        let one_day_prevent = one_day_steps
+            .iter()
+            .find(|s| s.sub_detail == SubActionDetail::PreventDamage)
+            .expect("One Day of Peace must emit BattleModifier::PreventDamage");
+        assert_eq!(
+            one_day_prevent.affected_controller,
+            TargetController::AllOnField
+        );
+
+        let halberd = compile_card_text(
+            "1 Insect Tuner + 1+ non-Tuner monsters\nOnce per battle, during damage calculation, if this card attacks an opponent's monster with equal or higher ATK (Quick Effect): You can halve the ATK of that opponent's monster, during that damage calculation only. When this card inflicts battle damage to your opponent: You can inflict 200 damage to your opponent for each \"Battlewasp\" monster you control. You can only use this effect of \"Battlewasp - Halberd the Charge\" once per turn.",
+            Some(CardType::MONSTER | CardType::SYNCHRO | CardType::EFFECT),
+            None,
+        );
+        let halberd_steps = halberd.all_visual_steps();
+        assert!(
+            halberd_steps
+                .iter()
+                .all(|s| s.sub_detail != SubActionDetail::HalveBattleDamage),
+            "Battlewasp - Halberd the Charge must NOT emit HalveBattleDamage for ATK-halving during damage calculation"
+        );
+        assert!(
+            halberd_steps
+                .iter()
+                .any(|s| s.action == ActionKind::ChangeStat
+                    && s.sub_detail == SubActionDetail::StatHalve),
+            "Battlewasp - Halberd the Charge must classify ATK-halving as ChangeStat::StatHalve"
+        );
+
+        // 3d. Per-card PayLP multiplier (Chain Energy)
+        let chain_energy = compile_card_text(
+            "Each player must pay 500 Life Points per card to Normal Summon, Special Summon, Set or activate cards from his/her respective hand.",
+            Some(CardType::SPELL | CardType::CONTINUOUS),
+            None,
+        );
+        let ce_pay = chain_energy
+            .all_visual_steps()
+            .into_iter()
+            .find(|s| s.action == ActionKind::PayLP)
+            .expect("Chain Energy PayLP step");
+        assert_eq!(ce_pay.lp_amount, LpAmountSpec::PerItem(500));
+        assert_eq!(ce_pay.affected_controller, TargetController::AllOnField);
+
+        // 4. LP Recovery: Self (Dian Keto) vs Opponent + Delayed Standby Phase (Snatch Steal)
+        let dian_keto = compile_card_text(
+            "Increase your Life Points by 1000 points.",
+            Some(CardType::SPELL),
+            None,
+        );
+        let dk_heal = dian_keto
+            .all_visual_steps()
+            .into_iter()
+            .find(|s| s.action == ActionKind::RecoverLP)
+            .expect("Dian Keto RecoverLP step");
+        assert_eq!(dk_heal.affected_controller, TargetController::SelfControl);
+        assert!(dk_heal.from_zones.is_empty());
+        assert_eq!(dk_heal.lp_amount, LpAmountSpec::Exact(1000));
+
+        let snatch = compile_card_text(
+            "Equip only to a monster your opponent controls. Take control of the equipped monster. During each of your opponent's Standby Phases: They gain 1000 Life Points.",
+            Some(CardType::SPELL | CardType::EQUIP),
+            None,
+        );
+        let snatch_heal = snatch
+            .all_visual_steps()
+            .into_iter()
+            .find(|s| s.action == ActionKind::RecoverLP)
+            .expect("Snatch Steal RecoverLP step");
+        assert_eq!(
+            snatch_heal.affected_controller,
+            TargetController::OpponentControl
+        );
+        assert_eq!(
+            snatch_heal.from_controller,
+            TargetController::OpponentControl
+        );
+        assert!(snatch_heal.from_zones.is_empty());
+        assert_eq!(snatch_heal.lp_amount, LpAmountSpec::Exact(1000));
+        assert_eq!(
+            snatch_heal.phase_timing.delayed_phase,
+            Some(DuelPhase::Standby)
+        );
+
+        // 5. Pay LP Cost vs Resolution: Solemn Judgment (half LP) & Skill Drain (1000 LP)
+        let solemn = compile_card_text(
+            "When a monster(s) would be Summoned, OR a Spell/Trap Card is activated: Pay half your LP; negate the Summon or activation, and if you do, destroy that card.",
+            Some(CardType::TRAP | CardType::COUNTER),
+            None,
+        );
+        let solemn_pay = solemn
+            .all_visual_steps()
+            .into_iter()
+            .find(|s| s.action == ActionKind::PayLP)
+            .expect("Solemn Judgment PayLP step");
+        assert_eq!(solemn_pay.timing, StepTiming::Cost);
+        assert_eq!(
+            solemn_pay.affected_controller,
+            TargetController::SelfControl
+        );
+        assert!(solemn_pay.from_zones.is_empty());
+        assert_eq!(solemn_pay.lp_amount, LpAmountSpec::HalfLp);
+
+        let skill_drain = compile_card_text(
+            "Activate this card by paying 1000 LP. Negate the effects of all face-up monsters while they are face-up on the field.",
+            Some(CardType::TRAP | CardType::CONTINUOUS),
+            None,
+        );
+        let sd_pay = skill_drain
+            .all_visual_steps()
+            .into_iter()
+            .find(|s| s.action == ActionKind::PayLP)
+            .expect("Skill Drain PayLP step");
+        assert_eq!(sd_pay.affected_controller, TargetController::SelfControl);
+        assert!(sd_pay.from_zones.is_empty());
+        assert_eq!(sd_pay.lp_amount, LpAmountSpec::Exact(1000));
+
+        // 6. Combat-to-LP: DirectAttack, PiercingDamage, PreventDamage
+        let inaba = compile_card_text(
+            "This monster attacks your opponent's Life Points directly.",
+            Some(CardType::MONSTER | CardType::EFFECT),
+            None,
+        );
+        let direct = inaba
+            .all_visual_steps()
+            .into_iter()
+            .find(|s| s.sub_detail == SubActionDetail::DirectAttack)
+            .expect("Inaba White Rabbit DirectAttack step");
+        assert_eq!(
+            direct.affected_controller,
+            TargetController::OpponentControl
+        );
+
+        let fairy_crush = compile_card_text(
+            "If the equipped monster attacks a Defense Position monster, inflict piercing battle damage to your opponent.",
+            Some(CardType::SPELL | CardType::EQUIP),
+            None,
+        );
+        let pierce = fairy_crush
+            .all_visual_steps()
+            .into_iter()
+            .find(|s| s.sub_detail == SubActionDetail::PiercingDamage)
+            .expect("Fairy Meteor Crush PiercingDamage step");
+        assert_eq!(
+            pierce.affected_controller,
+            TargetController::OpponentControl
+        );
+
+        let waboku = compile_card_text(
+            "You take no battle damage this turn. Your monsters cannot be destroyed by battle this turn.",
+            Some(CardType::TRAP),
+            None,
+        );
+        let prevent = waboku
+            .all_visual_steps()
+            .into_iter()
+            .find(|s| s.sub_detail == SubActionDetail::PreventDamage)
+            .expect("Waboku PreventDamage step");
+        assert_eq!(prevent.affected_controller, TargetController::SelfControl);
+        assert!(prevent.from_zones.is_empty());
+
+        // 7. RNG: CoinToss (Time Wizard) & DiceRoll (Snipe Hunter)
+        let time_wizard = compile_card_text(
+            "Once per turn: You can toss a coin and call it. If you call it right, destroy all monsters your opponent controls.",
+            Some(CardType::MONSTER | CardType::EFFECT),
+            None,
+        );
+        let coin = time_wizard
+            .all_visual_steps()
+            .into_iter()
+            .find(|s| s.action == ActionKind::RollOrCoin)
+            .expect("Time Wizard CoinToss step");
+        assert_eq!(coin.sub_detail, SubActionDetail::CoinToss);
+        assert!(coin.from_zones.is_empty());
+
+        let snipe = compile_card_text(
+            "You can discard 1 card, then target 1 card on the field; roll a six-sided die, and destroy that target unless you roll a 1 or 6.",
+            Some(CardType::MONSTER | CardType::EFFECT),
+            None,
+        );
+        let die = snipe
+            .all_visual_steps()
+            .into_iter()
+            .find(|s| s.action == ActionKind::RollOrCoin)
+            .expect("Snipe Hunter DiceRoll step");
+        assert_eq!(die.sub_detail, SubActionDetail::DiceRoll);
+        assert!(die.from_zones.is_empty());
+
+        // 8. Declarations: Prohibition & Crossout Designator
+        let prohibition = compile_card_text(
+            "Activate this card by declaring 1 card name.",
+            Some(CardType::SPELL | CardType::CONTINUOUS),
+            None,
+        );
+        let proh_decl = prohibition
+            .all_visual_steps()
+            .into_iter()
+            .find(|s| s.sub_detail == SubActionDetail::DeclareCardOrType)
+            .expect("Prohibition DeclareCardOrType step");
+        assert!(proh_decl.from_zones.is_empty());
+        assert_eq!(proh_decl.declaration_kind, DeclarationKind::CardName);
+
+        let crossout = compile_card_text(
+            "Declare 1 card name; banish 1 of that declared card from your Main Deck, and if you do, negate its effects.",
+            Some(CardType::SPELL | CardType::QUICKPLAY),
+            None,
+        );
+        let co_decl = crossout
+            .all_visual_steps()
+            .into_iter()
+            .find(|s| s.sub_detail == SubActionDetail::DeclareCardOrType)
+            .expect("Crossout Designator DeclareCardOrType step");
+        assert!(co_decl.from_zones.is_empty());
+        assert_eq!(co_decl.declaration_kind, DeclarationKind::CardName);
+
+        // 9. Win Conditions: Exodia, Final Countdown (20 turns), Destiny Board
+        let exodia = compile_card_text(
+            "If you have \"Right Leg of the Forbidden One\", \"Left Leg of the Forbidden One\", \"Right Arm of the Forbidden One\" and \"Left Arm of the Forbidden One\" in addition to this card in your hand, you win the Duel.",
+            Some(CardType::MONSTER | CardType::EFFECT),
+            None,
+        );
+        let exodia_win = exodia
+            .all_visual_steps()
+            .into_iter()
+            .find(|s| s.sub_detail == SubActionDetail::WinDuel)
+            .expect("Exodia WinDuel step");
+        assert!(exodia_win.from_zones.is_empty());
+
+        let final_cd = compile_card_text(
+            "Pay 2000 Life Points. After 20 turns have passed after you activate this card (counting the turn you activate this card as the 1st turn), you win the Duel.",
+            Some(CardType::SPELL),
+            None,
+        );
+        let fc_pay = final_cd
+            .all_visual_steps()
+            .into_iter()
+            .find(|s| s.action == ActionKind::PayLP)
+            .expect("Final Countdown PayLP step");
+        assert_eq!(fc_pay.lp_amount, LpAmountSpec::Exact(2000));
+        let fc_win = final_cd
+            .all_visual_steps()
+            .into_iter()
+            .find(|s| s.sub_detail == SubActionDetail::WinDuel)
+            .expect("Final Countdown WinDuel step");
+        assert_eq!(fc_win.phase_timing.turn_countdown, Some(20));
+
+        let destiny_board = compile_card_text(
+            "When this card and all 4 \"Spirit Message\" cards with different names are placed on your field, you win the Duel. Once per turn, during your opponent's End Phase: Place 1 \"Spirit Message\" card from your hand or Deck face-up in your Spell & Trap Zone.",
+            Some(CardType::TRAP | CardType::CONTINUOUS),
+            None,
+        );
+        assert!(
+            destiny_board
+                .all_visual_steps()
+                .iter()
+                .any(|s| s.sub_detail == SubActionDetail::WinDuel),
+            "Destiny Board must emit WinDuel step"
+        );
+        assert!(
+            destiny_board
+                .all_visual_steps()
+                .iter()
+                .any(|s| s.phase_timing.delayed_phase == Some(DuelPhase::End)),
+            "Destiny Board End Phase step must carry delayed_phase = Some(End)"
+        );
+
+        // 10. Phase/Turn Skips: Amorphactor Pain (Skip MP1) & Battle Fader (End Battle Phase)
+        let amorphactor = compile_card_text(
+            "If this card is Ritual Summoned, skip the Main Phase 1 of your opponent's next turn.",
+            Some(CardType::MONSTER | CardType::RITUAL | CardType::EFFECT),
+            None,
+        );
+        let am_skip = amorphactor
+            .all_visual_steps()
+            .into_iter()
+            .find(|s| s.sub_detail == SubActionDetail::SkipPhaseOrTurn)
+            .expect("Amorphactor Pain SkipPhaseOrTurn step");
+        assert!(am_skip.from_zones.is_empty());
+        assert_eq!(
+            am_skip.affected_controller,
+            TargetController::OpponentControl
+        );
+        assert_eq!(am_skip.phase_timing.target_phase, Some(DuelPhase::Main1));
+
+        let battle_fader = compile_card_text(
+            "When an opponent's monster declares a direct attack: You can Special Summon this card from your hand, then end the Battle Phase.",
+            Some(CardType::MONSTER | CardType::EFFECT),
+            None,
+        );
+        let bf_end = battle_fader
+            .all_visual_steps()
+            .into_iter()
+            .find(|s| s.sub_detail == SubActionDetail::EndBattlePhase)
+            .expect("Battle Fader EndBattlePhase step");
+        assert!(bf_end.from_zones.is_empty());
+        assert_eq!(bf_end.phase_timing.target_phase, Some(DuelPhase::Battle));
+
+        // 11. DoubleBattleDamage controller routing: Opponent vs Self vs Both/Either
+        let odd_eyes = compile_card_text(
+            "If this card battles an opponent's monster, any battle damage this card inflicts to your opponent is doubled.",
+            Some(CardType::MONSTER | CardType::PENDULUM | CardType::EFFECT),
+            None,
+        );
+        let oe_dbl = odd_eyes
+            .all_visual_steps()
+            .into_iter()
+            .find(|s| s.sub_detail == SubActionDetail::DoubleBattleDamage)
+            .expect("Odd-Eyes DoubleBattleDamage step");
+        assert_eq!(
+            oe_dbl.affected_controller,
+            TargetController::OpponentControl
+        );
+
+        let garura = compile_card_text(
+            "Any battle damage your opponent takes from battles involving this card is doubled.",
+            Some(CardType::MONSTER | CardType::FUSION | CardType::EFFECT),
+            None,
+        );
+        let garura_dbl = garura
+            .all_visual_steps()
+            .into_iter()
+            .find(|s| s.sub_detail == SubActionDetail::DoubleBattleDamage)
+            .expect("Garura DoubleBattleDamage step");
+        assert_eq!(
+            garura_dbl.affected_controller,
+            TargetController::OpponentControl
+        );
+
+        let smile_action = compile_card_text(
+            "You can randomly add 1 of your banished cards to your hand, then you can discard it and negate that attack, but if you do not discard that added card, any battle damage you take this turn is doubled.",
+            Some(CardType::SPELL | CardType::FIELD),
+            None,
+        );
+        let smile_dbl = smile_action
+            .all_visual_steps()
+            .into_iter()
+            .find(|s| s.sub_detail == SubActionDetail::DoubleBattleDamage)
+            .expect("Smile Action DoubleBattleDamage step");
+        assert_eq!(smile_dbl.affected_controller, TargetController::SelfControl);
+
+        // 12. SkipPhaseOrTurn: Arcana Force XXI - The World (whole turn, NOT End Phase),
+        // Yata-Garasu (anaphoric "their" -> OpponentControl), Terminal World (both players -> AllOnField)
+        let the_world = compile_card_text(
+            "When this card is Summoned, toss a coin:\n● Heads: During your End Phase, you can send 2 monsters you control to the Graveyard to skip your opponent's next turn.\n● Tails: During your opponent's Draw Phase, add the top card of their Graveyard to their hand.",
+            Some(CardType::MONSTER | CardType::EFFECT),
+            None,
+        );
+        let world_skip = the_world
+            .all_visual_steps()
+            .into_iter()
+            .find(|s| s.sub_detail == SubActionDetail::SkipPhaseOrTurn)
+            .expect("Arcana Force XXI - The World SkipPhaseOrTurn step");
+        assert_eq!(
+            world_skip.affected_controller,
+            TargetController::OpponentControl
+        );
+        assert_eq!(world_skip.phase_timing.target_phase, None);
+        assert!(world_skip.phase_timing.skips_whole_turn);
+        assert_eq!(world_skip.phase_timing.delayed_phase, Some(DuelPhase::End));
+
+        let yata = compile_card_text(
+            "If this card inflicts battle damage to your opponent: Skip the Draw Phase of their next turn.",
+            Some(CardType::MONSTER | CardType::SPIRIT | CardType::EFFECT),
+            None,
+        );
+        let yata_skip = yata
+            .all_visual_steps()
+            .into_iter()
+            .find(|s| s.sub_detail == SubActionDetail::SkipPhaseOrTurn)
+            .expect("Yata-Garasu SkipPhaseOrTurn step");
+        assert_eq!(
+            yata_skip.affected_controller,
+            TargetController::OpponentControl
+        );
+        assert_eq!(yata_skip.phase_timing.target_phase, Some(DuelPhase::Draw));
+        assert!(!yata_skip.phase_timing.skips_whole_turn);
+
+        let terminal_world = compile_card_text(
+            "Activate only during Main Phase 1. While this card is on the field, both players skip their Main Phase 2.",
+            Some(CardType::SPELL | CardType::CONTINUOUS),
+            None,
+        );
+        let tw_skip = terminal_world
+            .all_visual_steps()
+            .into_iter()
+            .find(|s| s.sub_detail == SubActionDetail::SkipPhaseOrTurn)
+            .expect("Terminal World SkipPhaseOrTurn step");
+        assert_eq!(tw_skip.affected_controller, TargetController::AllOnField);
+        assert_eq!(tw_skip.phase_timing.target_phase, Some(DuelPhase::Main2));
+        assert!(!tw_skip.phase_timing.skips_whole_turn);
+
+        // 13. LpAmountSpec: Clashing Souls (Exact(500), NOT EqualStat), `x N` multipliers
+        // (Dark Strike Fighter, Parallel Teleport, Fairy Wind, Sunvine Healer, Dice Jar),
+        // and plural PSCT `"LP are halved"` (Ghost Sister & Spooky Dogwood).
+        let clashing = compile_card_text(
+            "During damage calculation, if your Attack Position monster battles an opponent's Attack Position monster with higher ATK: The controller of the battling monster with lower ATK can pay 500 LP for that monster to gain 500 ATK during damage calculation only.",
+            Some(CardType::SPELL | CardType::QUICKPLAY),
+            None,
+        );
+        let clash_pay = clashing
+            .all_visual_steps()
+            .into_iter()
+            .find(|s| s.action == ActionKind::PayLP)
+            .expect("Clashing Souls PayLP step");
+        assert_eq!(clash_pay.lp_amount, LpAmountSpec::Exact(500));
+
+        let dark_strike = compile_card_text(
+            "During your Main Phase 1: You can Tribute 1 monster; inflict damage to your opponent equal to the Tributed monster's Level on the field x 200.",
+            Some(CardType::MONSTER | CardType::SYNCHRO | CardType::EFFECT),
+            None,
+        );
+        let dsf_burn = dark_strike
+            .all_visual_steps()
+            .into_iter()
+            .find(|s| s.action == ActionKind::DamageLP)
+            .expect("Dark Strike Fighter DamageLP step");
+        assert_eq!(dsf_burn.lp_amount, LpAmountSpec::PerItem(200));
+
+        let parallel_tp = compile_card_text(
+            "Tribute 1 Psychic monster with a Level; Special Summon 1 Level 7 or lower Psychic monster from your Deck or Extra Deck, then if the original Level of the Tributed monster is different from that of the Special Summoned monster on the field, you lose LP equal to the difference x 1000.",
+            Some(CardType::SPELL | CardType::QUICKPLAY),
+            None,
+        );
+        let ptp_burn = parallel_tp
+            .all_visual_steps()
+            .into_iter()
+            .find(|s| matches!(s.action, ActionKind::PayLP | ActionKind::DamageLP))
+            .expect("Parallel Teleport LP-loss step");
+        assert_eq!(ptp_burn.lp_amount, LpAmountSpec::PerItem(1000));
+        assert_eq!(ptp_burn.affected_controller, TargetController::SelfControl);
+
+        let sunvine = compile_card_text(
+            "If this card is Special Summoned: You can target 1 \"Sunavalon\" Link Monster on the field; gain LP equal to its Link Rating x 300.",
+            Some(CardType::MONSTER | CardType::LINK | CardType::EFFECT),
+            None,
+        );
+        let sun_heal = sunvine
+            .all_visual_steps()
+            .into_iter()
+            .find(|s| s.action == ActionKind::RecoverLP)
+            .expect("Sunvine Healer RecoverLP step");
+        assert_eq!(sun_heal.lp_amount, LpAmountSpec::PerItem(300));
+
+        let ghost_sister = compile_card_text(
+            "Each time your opponent Special Summons an Effect Monster(s) during the Main Phase or Battle Phase, you gain LP equal to that monster's ATK. If you did not gain LP by this effect, your LP are halved during the End Phase.",
+            Some(CardType::MONSTER | CardType::EFFECT),
+            None,
+        );
+        let gs_heal = ghost_sister
+            .all_visual_steps()
+            .into_iter()
+            .find(|s| s.action == ActionKind::RecoverLP)
+            .expect("Ghost Sister RecoverLP step");
+        assert_eq!(gs_heal.lp_amount, LpAmountSpec::EqualAtk);
+        let gs_half = ghost_sister
+            .all_visual_steps()
+            .into_iter()
+            .find(|s| {
+                matches!(s.action, ActionKind::PayLP | ActionKind::DamageLP)
+                    && s.lp_amount == LpAmountSpec::HalfLp
+            })
+            .expect("Ghost Sister LP-are-halved step must extract HalfLp");
+        assert_eq!(gs_half.affected_controller, TargetController::SelfControl);
+
+        // 14. Verb-anchored DamageLP & PayLP controller routing:
+        // Self-damage referencing opponent cards stays SelfControl; opponent-pay sub-clause
+        // (Number 44: Sky Pegasus) resolves to OpponentControl.
+        let self_burn_opp_ref = compile_card_text(
+            "Destroy all monsters on the field, and if you do, take 500 damage for each monster your opponent controlled.",
+            Some(CardType::TRAP),
+            None,
+        );
+        let sb_step = self_burn_opp_ref
+            .all_visual_steps()
+            .into_iter()
+            .find(|s| s.action == ActionKind::DamageLP)
+            .expect("Self-burn referencing opponent cards DamageLP step");
+        assert_eq!(sb_step.affected_controller, TargetController::SelfControl);
+
+        let aiza = compile_card_text(
+            "After this card was flipped face-up, while it is in the Monster Zone, each time your opponent adds a card(s) to their hand by their card effect, they take 900 damage for each card.",
+            Some(CardType::MONSTER | CardType::EFFECT),
+            None,
+        );
+        let aiza_burn = aiza
+            .all_visual_steps()
+            .into_iter()
+            .find(|s| s.action == ActionKind::DamageLP)
+            .expect("Enneacraft - Aiza.LEON DamageLP step");
+        assert_eq!(
+            aiza_burn.affected_controller,
+            TargetController::OpponentControl
+        );
+        assert_eq!(aiza_burn.lp_amount, LpAmountSpec::PerItem(900));
+
+        let sky_pegasus = compile_card_text(
+            "Once per turn: You can detach 1 Xyz Material from this card, then target 1 face-up monster your opponent controls; destroy it, unless your opponent pays 1000 LP to negate this effect.",
+            Some(CardType::MONSTER | CardType::XYZ | CardType::EFFECT),
+            None,
+        );
+        let pegasus_pay = sky_pegasus
+            .all_visual_steps()
+            .into_iter()
+            .find(|s| s.action == ActionKind::PayLP)
+            .expect("Number 44: Sky Pegasus PayLP step");
+        assert_eq!(
+            pegasus_pay.affected_controller,
+            TargetController::OpponentControl
+        );
+        assert_eq!(pegasus_pay.lp_amount, LpAmountSpec::Exact(1000));
+
+        // 15. Damage prevention: `make ... <damage> ... 0` & long `reduce <damage> ... to 0`
+        // (Cyber Kirin, Ring of Defense, Hero Spirit, Defense Draw, Spirit Force, Bubble Blaster,
+        // Odd-Eyes Pendulum Dragon). None of these may emit bogus DamageLP.
+        for (prev_name, prev_text, prev_ct) in [
+            (
+                "Cyber Kirin",
+                "You can Tribute this card to make any effect damage you take this turn 0.",
+                CardType::MONSTER | CardType::EFFECT,
+            ),
+            (
+                "Ring of Defense",
+                "When a Trap effect that inflicts damage is activated: Make that effect damage 0.",
+                CardType::SPELL | CardType::QUICKPLAY,
+            ),
+            (
+                "Hero Spirit",
+                "During the Battle Phase, if an \"Elemental HERO\" monster you controlled was destroyed by battle this turn: Make the Battle Damage from 1 of your opponent's monsters 0.",
+                CardType::TRAP,
+            ),
+            (
+                "Defense Draw",
+                "During your opponent's turn, at damage calculation: Make the battle damage you take from this battle 0, and if you do, draw 1 card.",
+                CardType::TRAP,
+            ),
+            (
+                "Spirit Force",
+                "During your opponent's turn, at damage calculation: Make the battle damage you take from this battle 0, then you can add 1 Warrior-Type Tuner monster with 1500 or less DEF from your Graveyard to your hand.",
+                CardType::TRAP,
+            ),
+            (
+                "Bubble Blaster",
+                "You can only equip this card to \"Elemental HERO Bubbleman\". Increase the ATK of the equipped monster by 800 points. If the equipped monster would be destroyed as a result of battle, destroy this card instead, and make the Battle Damage to the controller of the equipped monster 0.",
+                CardType::SPELL | CardType::EQUIP,
+            ),
+            (
+                "Odd-Eyes Pendulum Dragon (Pendulum)",
+                "[ Pendulum Effect ]\nYou can reduce the battle damage you take from an attack involving a Pendulum Monster you control to 0. During your End Phase: You can destroy this card, and if you do, add 1 Pendulum Monster with 1500 or less ATK from your Deck to your hand. You can only use each Pendulum Effect of \"Odd-Eyes Pendulum Dragon\" once per turn.\n----------------------------------------\n[ Monster Effect ]\nIf this card battles an opponent's monster, any battle damage this card inflicts to your opponent is doubled.",
+                CardType::MONSTER | CardType::PENDULUM | CardType::EFFECT,
+            ),
+        ] {
+            let doc = compile_card_text(prev_text, Some(prev_ct), None);
+            let steps = doc.all_visual_steps();
+            assert!(
+                steps.iter().all(|s| s.action != ActionKind::DamageLP),
+                "{prev_name} must NOT emit bogus DamageLP, got {:?}",
+                steps
+            );
+            assert!(
+                steps
+                    .iter()
+                    .any(|s| s.action == ActionKind::BattleModifier
+                        && s.sub_detail == SubActionDetail::PreventDamage),
+                "{prev_name} must emit BattleModifier::PreventDamage, got {:?}",
+                steps
+            );
+        }
+
+        // 16. HalveBattleDamage opponent-controller routing:
+        // Galaxy-Eyes Antimatter Dragon, Arsenal Audit, Majespecter Sonics, Volcanic Emission.
+        for (opp_halve_name, opp_halve_text, opp_halve_ct) in [
+            (
+                "Galaxy-Eyes Antimatter Dragon",
+                "2 Level 9 monsters\nOnce per turn, you can also Xyz Summon \"Galaxy-Eyes Antimatter Dragon\" by using an Xyz Monster you control with 3 or more materials (transfer its materials). Any battle damage this card with material inflicts to your opponent is halved. You can detach 1 material from this card; this card gains the ability this turn to make up to 2 attacks on monsters during each Battle Phase, then if the detached material was a monster, you can send 1 monster with its same Type from your Deck to the GY.",
+                CardType::MONSTER | CardType::XYZ | CardType::EFFECT,
+            ),
+            (
+                "Arsenal Audit",
+                "Send up to 2 Equip Spells with different names from your Deck to the GY. You can banish this card from your GY, then target 1 face-up monster you control; equip it with up to 2 Equip Spells with different names from your hand and/or GY that can equip to it, but any battle damage it inflicts to your opponent is halved while equipped with a card by this effect. You can only use 1 \"Arsenal Audit\" effect per turn, and only once that turn.",
+                CardType::TRAP,
+            ),
+            (
+                "Majespecter Sonics",
+                "Target 1 \"Majespecter\" monster you control; until the end of this turn, its ATK/DEF become double its current ATK/DEF, and if they do, any battle damage it inflicts to your opponent is halved.",
+                CardType::SPELL | CardType::QUICKPLAY,
+            ),
+        ] {
+            let doc = compile_card_text(opp_halve_text, Some(opp_halve_ct), None);
+            let steps = doc.all_visual_steps();
+            let halve = steps
+                .iter()
+                .find(|s| s.sub_detail == SubActionDetail::HalveBattleDamage)
+                .unwrap_or_else(|| panic!("{opp_halve_name} must emit HalveBattleDamage"));
+            assert_eq!(
+                halve.affected_controller,
+                TargetController::OpponentControl,
+                "{opp_halve_name} HalveBattleDamage must target OpponentControl"
+            );
+            assert!(
+                steps.iter().all(|s| s.action != ActionKind::DamageLP),
+                "{opp_halve_name} must NOT emit bogus DamageLP"
+            );
+        }
+
+        let volcanic_emission = compile_card_text(
+            "Activate 1 of these effects (but you can only use each effect of \"Volcanic Emission\" once per turn);\n● Take 1 \"Volcanic\" monster from your Deck, and either add it to your hand or Special Summon it, ignoring its Summoning conditions, but return it to the hand during the End Phase.\n● Target 1 Pyro monster on the field; inflict damage to your opponent equal to that monster's original ATK, or if you targeted a monster you control, the damage is halved.",
+            Some(CardType::TRAP),
+            None,
+        );
+        let ve_steps = volcanic_emission.all_visual_steps();
+        let ve_burn = ve_steps
+            .iter()
+            .find(|s| s.action == ActionKind::DamageLP)
+            .expect("Volcanic Emission must preserve main DamageLP burn step");
+        assert_eq!(
+            ve_burn.affected_controller,
+            TargetController::OpponentControl
+        );
+        let ve_halve = ve_steps
+            .iter()
+            .find(|s| s.sub_detail == SubActionDetail::HalveBattleDamage)
+            .expect("Volcanic Emission must emit HalveBattleDamage for conditional halving tail");
+        assert_eq!(
+            ve_halve.affected_controller,
+            TargetController::OpponentControl,
+            "Volcanic Emission HalveBattleDamage must inherit OpponentControl"
+        );
+
+        // 17. Damage reflection across `cannot ... and your opponent takes ...` (Mikanko)
+        // and `takes that damage instead` (Curse Reflection Doll).
+        let hu_li = compile_card_text(
+            "If this card is not equipped with an Equip Card, you take no damage from battles involving this card. If this card is equipped with an Equip Card, it cannot be destroyed by battle and your opponent takes any battle damage you would have taken from battles involving this card. While you control an Equip Card, your opponent cannot target \"Mikanko\" cards you control with card effects. If either player equips an Equip Card(s) to this card: You can add 1 \"Mikanko\" Trap from your Deck to your hand. You can only use this effect of \"Hu-Li the Jewel Mikanko\" once per turn.",
+            Some(CardType::MONSTER | CardType::EFFECT),
+            None,
+        );
+        let hu_li_steps = hu_li.all_visual_steps();
+        assert!(
+            hu_li_steps
+                .iter()
+                .any(|s| s.sub_detail == SubActionDetail::PreventDamage
+                    && s.affected_controller == TargetController::SelfControl),
+            "Hu-Li the Jewel Mikanko must emit SelfControl PreventDamage"
+        );
+        let hu_li_reflect = hu_li_steps
+            .iter()
+            .find(|s| s.sub_detail == SubActionDetail::ReflectDamage)
+            .expect("Hu-Li the Jewel Mikanko must emit ReflectDamage");
+        assert_eq!(hu_li_reflect.action, ActionKind::DamageLP);
+        assert_eq!(
+            hu_li_reflect.affected_controller,
+            TargetController::OpponentControl
+        );
+
+        let curse_reflection = compile_card_text(
+            "When a monster effect is activated that would inflict damage to you: Your opponent takes that damage instead. When you take battle damage, while this card is in your GY: You can Set this card. You can only use this effect of \"Curse Reflection Doll\" once per turn.",
+            Some(CardType::SPELL | CardType::QUICKPLAY),
+            None,
+        );
+        let cr_steps = curse_reflection.all_visual_steps();
+        let cr_reflect = cr_steps
+            .iter()
+            .find(|s| s.sub_detail == SubActionDetail::ReflectDamage)
+            .expect("Curse Reflection Doll must emit ReflectDamage");
+        assert_eq!(cr_reflect.action, ActionKind::DamageLP);
+        assert_eq!(
+            cr_reflect.affected_controller,
+            TargetController::OpponentControl
+        );
+        assert!(
+            cr_steps
+                .iter()
+                .all(|s| !(s.action == ActionKind::DamageLP
+                    && s.sub_detail == SubActionDetail::None)),
+            "Curse Reflection Doll must NOT emit plain Burn DamageLP"
+        );
+
+        // 18. Plural `Draw Phases` in SkipPhaseOrTurn must NOT emit a duplicate Draw step
+        // and must preserve target_phase == Some(DuelPhase::Draw) (Reckless Greed).
+        let reckless_greed = compile_card_text(
+            "Draw 2 cards and skip your next 2 Draw Phases.",
+            Some(CardType::TRAP),
+            None,
+        );
+        let rg_steps = reckless_greed.all_visual_steps();
+        assert_eq!(
+            rg_steps.len(),
+            2,
+            "Reckless Greed must emit exactly 2 steps (Draw + SkipPhaseOrTurn), got {:?}",
+            rg_steps
+        );
+        assert_eq!(
+            rg_steps[0].action,
+            ActionKind::Move,
+            "Reckless Greed step 0 must be Move (Draw)"
+        );
+        assert_eq!(
+            rg_steps[0].move_reason,
+            Some(MoveReason::Draw),
+            "Reckless Greed step 0 move_reason must be Draw"
+        );
+        assert_eq!(rg_steps[1].action, ActionKind::DeclareOrRule);
+        assert_eq!(rg_steps[1].sub_detail, SubActionDetail::SkipPhaseOrTurn);
+        assert_eq!(rg_steps[1].phase_timing.target_phase, Some(DuelPhase::Draw));
+        assert_eq!(
+            rg_steps[1].affected_controller,
+            TargetController::SelfControl
+        );
+
+        // 19. "declare 1 type of card (Monster, Spell, or Trap)" -> DeclarationKind::CardCategory
+        // (Vendread Battlelord #3909436), not MonsterType.
+        let vendread_battlelord = compile_card_text(
+            "You can Ritual Summon this card with any \"Vendread\" Ritual Spell. You can banish 1 \"Vendread\" card from your GY and declare 1 type of card (Monster, Spell, or Trap); for the rest of this turn, your opponent cannot activate cards or effects of that type. If this Ritual Summoned card is sent to the GY: You can add 1 Ritual Monster from your Deck to your hand, and if you do, send 1 \"Vendread\" monster from your Deck to the GY. You can only use each effect of \"Vendread Battlelord\" once per turn.",
+            Some(CardType::MONSTER | CardType::RITUAL | CardType::EFFECT),
+            None,
+        );
+        let vb_decl = vendread_battlelord
+            .all_visual_steps()
+            .into_iter()
+            .find(|s| s.sub_detail == SubActionDetail::DeclareCardOrType)
+            .expect("Vendread Battlelord must emit DeclareCardOrType");
+        assert_eq!(
+            vb_decl.declaration_kind,
+            DeclarationKind::CardCategory,
+            "Vendread Battlelord 'declare 1 type of card' must classify as CardCategory"
+        );
+
+        // 20. Auxiliary negation "do/does not take [any] [battle|effect] damage"
+        // (Clock Tower Prison #75041269, Synchro Barrier #21879581) must emit PreventDamage
+        // and must NOT emit bogus DamageLP.
+        for (aux_name, aux_text, aux_ct) in [
+            (
+                "Clock Tower Prison",
+                "Once per turn, during your opponent's Standby Phase: Place 1 Clock Counter on this card. While there are 4 or more Clock Counters on this card, you do not take any battle damage. If this card with 4 or more Clock Counters is destroyed and sent to the GY: Special Summon 1 \"Destiny HERO - Dreadmaster\" from your hand or Deck.",
+                CardType::SPELL | CardType::FIELD,
+            ),
+            (
+                "Synchro Barrier",
+                "Tribute 1 Synchro Monster you control. You do not take any damage until the End Phase of the next turn.",
+                CardType::TRAP,
+            ),
+        ] {
+            let doc = compile_card_text(aux_text, Some(aux_ct), None);
+            let steps = doc.all_visual_steps();
+            assert!(
+                steps.iter().all(|s| s.action != ActionKind::DamageLP),
+                "{aux_name} must NOT emit bogus DamageLP, got {:?}",
+                steps
+            );
+            let prev = steps
+                .iter()
+                .find(|s| {
+                    s.action == ActionKind::BattleModifier
+                        && s.sub_detail == SubActionDetail::PreventDamage
+                })
+                .unwrap_or_else(|| {
+                    panic!("{aux_name} must emit BattleModifier::PreventDamage, got {:?}", steps)
+                });
+            assert_eq!(
+                prev.affected_controller,
+                TargetController::SelfControl,
+                "{aux_name} PreventDamage must target SelfControl"
+            );
+        }
+        assert!(is_damage_negated_clause(&crate::lexer::tokenize_psct(
+            "You don't take any further effect damage this turn."
+        )));
+        assert!(is_damage_negated_clause(&crate::lexer::tokenize_psct(
+            "Your opponent doesn't take battle damage this turn."
+        )));
+        assert!(!is_damage_negated_clause(&crate::lexer::tokenize_psct(
+            "You do not take control of that monster, and your opponent takes 500 damage."
+        )));
+        assert!(!is_damage_negated_clause(&crate::lexer::tokenize_psct(
+            "You do not take cards from your Deck during damage calculation."
+        )));
+
+        // 21. Symmetric / unspecified-player damage-halving and damage-prevention clauses
+        // must route to Both Players (TargetController::AllOnField):
+        // Garden of Talistones (#10307853), Giant Starfall (#43986064), Cocoon Veil (#56641453).
+        for (sym_halve_name, sym_halve_text, sym_halve_ct) in [
+            (
+                "Garden of Talistones",
+                "While you control 5 cards in your Spell & Trap Zone, any battle damage a player takes is halved, also once per turn, you can activate 1 Continuous Trap Card the turn it was Set. During the Standby Phase: You can reveal 5 Continuous Traps from your Deck with different names, your opponent randomly picks 1 for you to Set, and shuffle the rest into the Deck. You can only use this effect of \"Garden of Talistones\" once per turn.",
+                CardType::TRAP | CardType::CONTINUOUS,
+            ),
+            (
+                "Giant Starfall",
+                "Neither player can activate the effects of monsters without a Level in response to this card's activation. Target 1 face-up monster without a Level on the field; for the rest of this turn, any battle damage from battles involving that target is halved, it cannot activate its effects or be destroyed by battle, also its ATK becomes 0.",
+                CardType::TRAP,
+            ),
+        ] {
+            let doc = compile_card_text(sym_halve_text, Some(sym_halve_ct), None);
+            let steps = doc.all_visual_steps();
+            assert!(
+                steps.iter().all(|s| s.action != ActionKind::DamageLP),
+                "{sym_halve_name} must NOT emit bogus DamageLP, got {:?}",
+                steps
+            );
+            let halve = steps
+                .iter()
+                .find(|s| s.sub_detail == SubActionDetail::HalveBattleDamage)
+                .unwrap_or_else(|| {
+                    panic!(
+                        "{sym_halve_name} must emit BattleModifier::HalveBattleDamage, got {:?}",
+                        steps
+                    )
+                });
+            assert_eq!(
+                halve.affected_controller,
+                TargetController::AllOnField,
+                "{sym_halve_name} HalveBattleDamage must route to AllOnField (both players)"
+            );
+        }
+
+        let cocoon_veil = compile_card_text(
+            "Activate by Tributing 1 face-up \"Chrysalis\" monster. This turn, any damage to a player caused by an effect becomes 0. Special Summon 1 \"Neo-Spacian\" monster written on the \"Chrysalis\" monster you Tributed from your hand, Deck or from either player's Graveyard.",
+            Some(CardType::TRAP),
+            None,
+        );
+        let cv_steps = cocoon_veil.all_visual_steps();
+        assert!(
+            cv_steps.iter().all(|s| s.action != ActionKind::DamageLP),
+            "Cocoon Veil must NOT emit bogus DamageLP, got {:?}",
+            cv_steps
+        );
+        let cv_prev = cv_steps
+            .iter()
+            .find(|s| {
+                s.action == ActionKind::BattleModifier
+                    && s.sub_detail == SubActionDetail::PreventDamage
+            })
+            .expect("Cocoon Veil must emit BattleModifier::PreventDamage");
+        assert_eq!(
+            cv_prev.affected_controller,
+            TargetController::AllOnField,
+            "Cocoon Veil 'damage to a player ... becomes 0' must route to AllOnField (both players)"
+        );
+
+        // 22. Symmetric anaphoric 'a player / a player's ... they take/gain' LP clauses
+        // must route to Both Players (TargetController::AllOnField):
+        // Chain Burst (#48276469), Greed (#89405199), The Paths of Destiny (#50470982),
+        // Muscle Medic (#4848423).
+        let chain_burst = compile_card_text(
+            "Each time a player activates a Trap Card, they take 1000 damage immediately after it resolves.",
+            Some(CardType::TRAP | CardType::CONTINUOUS),
+            None,
+        );
+        let cb_burn = chain_burst
+            .all_visual_steps()
+            .into_iter()
+            .find(|s| s.action == ActionKind::DamageLP)
+            .expect("Chain Burst must emit DamageLP");
+        assert_eq!(
+            cb_burn.affected_controller,
+            TargetController::AllOnField,
+            "Chain Burst 'a player ... they take 1000 damage' must route to AllOnField"
+        );
+        assert_eq!(cb_burn.lp_amount, LpAmountSpec::Exact(1000));
+
+        let greed = compile_card_text(
+            "Each time a player draws cards because of a card effect, they take 500 damage during the End Phase for each card drawn by the card effect.",
+            Some(CardType::TRAP | CardType::CONTINUOUS),
+            None,
+        );
+        let greed_burn = greed
+            .all_visual_steps()
+            .into_iter()
+            .find(|s| s.action == ActionKind::DamageLP)
+            .expect("Greed must emit DamageLP");
+        assert_eq!(
+            greed_burn.affected_controller,
+            TargetController::AllOnField,
+            "Greed 'a player ... they take 500 damage' must route to AllOnField"
+        );
+        assert_eq!(greed_burn.lp_amount, LpAmountSpec::PerItem(500));
+
+        let paths_of_destiny = compile_card_text(
+            "Both players toss a coin once. If a player's result is Heads, they gain 2000 Life Points, and if their result is Tails, they take 2000 damage.",
+            Some(CardType::TRAP),
+            None,
+        );
+        let pod_steps = paths_of_destiny.all_visual_steps();
+        let pod_heal = pod_steps
+            .iter()
+            .find(|s| s.action == ActionKind::RecoverLP)
+            .expect("The Paths of Destiny must emit RecoverLP");
+        assert_eq!(
+            pod_heal.affected_controller,
+            TargetController::AllOnField,
+            "The Paths of Destiny 'a player's result is Heads, they gain 2000 LP' must route to AllOnField"
+        );
+        assert_eq!(pod_heal.lp_amount, LpAmountSpec::Exact(2000));
+        let pod_burn = pod_steps
+            .iter()
+            .find(|s| s.action == ActionKind::DamageLP)
+            .expect("The Paths of Destiny must emit DamageLP");
+        assert_eq!(
+            pod_burn.affected_controller,
+            TargetController::AllOnField,
+            "The Paths of Destiny 'and if their result is Tails, they take 2000 damage' must route to AllOnField"
+        );
+        assert_eq!(pod_burn.lp_amount, LpAmountSpec::Exact(2000));
+
+        let muscle_medic = compile_card_text(
+            "If a player would take damage from a battle involving this card, they gain that much LP, instead.",
+            Some(CardType::MONSTER | CardType::EFFECT),
+            None,
+        );
+        let mm_steps = muscle_medic.all_visual_steps();
+        let mm_heal = mm_steps
+            .iter()
+            .find(|s| s.action == ActionKind::RecoverLP)
+            .expect("Muscle Medic must emit RecoverLP");
+        assert_eq!(
+            mm_heal.affected_controller,
+            TargetController::AllOnField,
+            "Muscle Medic 'If a player would take damage ..., they gain that much LP' must route to AllOnField"
+        );
+
+        // Guard: opponent-only anaphora must still route to OpponentControl (never AllOnField).
+        let opp_anaphora = compile_card_text(
+            "If your opponent activates a Spell Card: They take 500 damage.",
+            Some(CardType::TRAP | CardType::CONTINUOUS),
+            None,
+        );
+        let opp_anaphora_burn = opp_anaphora
+            .all_visual_steps()
+            .into_iter()
+            .find(|s| s.action == ActionKind::DamageLP)
+            .expect("Opponent anaphora must emit DamageLP");
+        assert_eq!(
+            opp_anaphora_burn.affected_controller,
+            TargetController::OpponentControl,
+            "Opponent-only 'your opponent ... They take 500 damage' must stay OpponentControl"
+        );
+
+        // 23. Long passive '<damage> ... is doubled' clause without 14-token truncation
+        // (Trickstar Band Sweet Guitar #91272072).
+        let sweet_guitar = compile_card_text(
+            "1 \"Trickstar\" Link Monster + 1 \"Trickstar\" monster\nEffect damage inflicted to your opponent by your \"Trickstar\" Link Monster linked to this card is doubled. Each time your opponent takes damage by a \"Trickstar\" monster's effect: This card gains ATK equal to the damage they took. Once per turn, during the End Phase, if this card attacked this turn: The ATK gained from this effect returns to 0, then you can add 1 \"Trickstar\" monster from your GY to your hand.",
+            Some(CardType::MONSTER | CardType::FUSION | CardType::EFFECT),
+            None,
+        );
+        let sg_double = sweet_guitar
+            .all_visual_steps()
+            .into_iter()
+            .find(|s| {
+                s.action == ActionKind::BattleModifier
+                    && s.sub_detail == SubActionDetail::DoubleBattleDamage
+            })
+            .expect("Trickstar Band Sweet Guitar must emit BattleModifier::DoubleBattleDamage");
+        assert_eq!(
+            sg_double.affected_controller,
+            TargetController::OpponentControl,
+            "Trickstar Band Sweet Guitar DoubleBattleDamage must target OpponentControl"
+        );
+
+        // Parity guard: symmetric 'a player' DoubleBattleDamage routes to AllOnField.
+        let sym_double = compile_card_text(
+            "Any battle damage a player takes from battles involving this card is doubled.",
+            Some(CardType::MONSTER | CardType::EFFECT),
+            None,
+        );
+        let sym_double_step = sym_double
+            .all_visual_steps()
+            .into_iter()
+            .find(|s| s.sub_detail == SubActionDetail::DoubleBattleDamage)
+            .expect("Symmetric DoubleBattleDamage clause must emit DoubleBattleDamage");
+        assert_eq!(
+            sym_double_step.affected_controller,
+            TargetController::AllOnField,
+            "'Any battle damage a player takes ... is doubled' must route to AllOnField"
+        );
+
+        // 24. Self-referential `"this card's controller"` / `"controller of this card"` burn
+        // must route to SelfControl (Samsara Lotus #5592689, Storm Caller #15935204), while
+        // `"its controller"` on opponent tokens/monsters stays OpponentControl (Ojama Trio,
+        // Ghost Mourner & Moonlit Chill), and symmetric role subjects (`"the turn player"`,
+        // `"the Summoning player"`) route to AllOnField (Burning Land #24294108,
+        // Sargasso the D.D. Battlefield #1127737).
+        let samsara_lotus = compile_card_text(
+            "During your End Phase, if you control no Spell or Trap Cards, you can Special Summon this card from your Graveyard in face-up Attack Position. This card's controller takes 1000 damage during each of their Standby Phases.",
+            Some(CardType::MONSTER | CardType::EFFECT),
+            None,
+        );
+        let samsara_burn = samsara_lotus
+            .all_visual_steps()
+            .into_iter()
+            .find(|s| s.action == ActionKind::DamageLP)
+            .expect("Samsara Lotus must emit DamageLP");
+        assert_eq!(
+            samsara_burn.affected_controller,
+            TargetController::SelfControl,
+            "Samsara Lotus 'This card's controller takes 1000 damage' must route to SelfControl"
+        );
+        assert_eq!(samsara_burn.lp_amount, LpAmountSpec::Exact(1000));
+
+        let storm_caller = compile_card_text(
+            "You can put your opponent's monsters that are destroyed by battle with other Psychic-Type monsters on top of their owner's Deck instead of sending them to the Graveyard. When this card is destroyed by a card effect, this card's controller takes damage equal to its original ATK.",
+            Some(CardType::MONSTER | CardType::EFFECT),
+            None,
+        );
+        let storm_burn = storm_caller
+            .all_visual_steps()
+            .into_iter()
+            .find(|s| s.action == ActionKind::DamageLP)
+            .expect("Storm Caller must emit DamageLP");
+        assert_eq!(
+            storm_burn.affected_controller,
+            TargetController::SelfControl,
+            "Storm Caller 'this card's controller takes damage equal to its original ATK' must route to SelfControl"
+        );
+        assert_eq!(storm_burn.lp_amount, LpAmountSpec::EqualAtk);
+
+        let ojama_trio = compile_card_text(
+            "Special Summon 3 \"Ojama Tokens\" (Beast/LIGHT/Level 2/ATK 0/DEF 1000) to your opponent's field in Defense Position. They cannot be Tributed for a Tribute Summon, and each time 1 is destroyed, its controller takes 300 damage.",
+            Some(CardType::TRAP),
+            None,
+        );
+        let ojama_burn = ojama_trio
+            .all_visual_steps()
+            .into_iter()
+            .find(|s| s.action == ActionKind::DamageLP)
+            .expect("Ojama Trio must emit DamageLP");
+        assert_eq!(
+            ojama_burn.affected_controller,
+            TargetController::OpponentControl,
+            "Ojama Trio 'its controller takes 300 damage' must remain OpponentControl"
+        );
+
+        let burning_land = compile_card_text(
+            "When this card is activated: If there are any Field Spell Cards on the field, destroy them. During each player's Standby Phase: The turn player takes 500 damage.",
+            Some(CardType::SPELL | CardType::CONTINUOUS),
+            None,
+        );
+        let bl_burn = burning_land
+            .all_visual_steps()
+            .into_iter()
+            .find(|s| s.action == ActionKind::DamageLP)
+            .expect("Burning Land must emit DamageLP");
+        assert_eq!(
+            bl_burn.affected_controller,
+            TargetController::AllOnField,
+            "Burning Land 'The turn player takes 500 damage' must route to AllOnField"
+        );
+        assert_eq!(bl_burn.lp_amount, LpAmountSpec::Exact(500));
+
+        let sargasso = compile_card_text(
+            "Each time a monster is Xyz Summoned: The Summoning player takes 500 damage. During each player's End Phase, the turn player takes 500 damage if they control a face-up Xyz Monster.",
+            Some(CardType::SPELL | CardType::FIELD),
+            None,
+        );
+        let sargasso_burns: Vec<_> = sargasso
+            .all_visual_steps()
+            .into_iter()
+            .filter(|s| s.action == ActionKind::DamageLP)
+            .collect();
+        assert_eq!(
+            sargasso_burns.len(),
+            2,
+            "Sargasso the D.D. Battlefield must emit 2 DamageLP steps"
+        );
+        for (idx, step) in sargasso_burns.iter().enumerate() {
+            assert_eq!(
+                step.affected_controller,
+                TargetController::AllOnField,
+                "Sargasso step {idx} must route to AllOnField"
+            );
+            assert_eq!(step.lp_amount, LpAmountSpec::Exact(500));
+        }
+
+        // PayLP parity for `"this card's controller"`, `"the turn player"`, and `"that player"`.
+        let ctrl_pay = compile_card_text(
+            "Once per turn, during your Standby Phase, the controller of this card must pay 500 LP.",
+            Some(CardType::SPELL | CardType::CONTINUOUS),
+            None,
+        );
+        let ctrl_pay_step = ctrl_pay
+            .all_visual_steps()
+            .into_iter()
+            .find(|s| s.action == ActionKind::PayLP)
+            .expect("Controller-of-this-card PayLP must emit PayLP");
+        assert_eq!(
+            ctrl_pay_step.affected_controller,
+            TargetController::SelfControl
+        );
+
+        let sym_pay = compile_card_text(
+            "During each player's Standby Phase: That player pays 500 LP.",
+            Some(CardType::SPELL | CardType::CONTINUOUS),
+            None,
+        );
+        let sym_pay_step = sym_pay
+            .all_visual_steps()
+            .into_iter()
+            .find(|s| s.action == ActionKind::PayLP)
+            .expect("Symmetric 'That player pays 500 LP' must emit PayLP");
+        assert_eq!(
+            sym_pay_step.affected_controller,
+            TargetController::AllOnField
+        );
+
+        // 25. Symmetric RecoverLP clauses (`"1 player"`, `"the turn player"`, `"that player"`)
+        // must route to AllOnField (Cooling Embers #83819309).
+        let cooling_embers = compile_card_text(
+            "If a player gains LP (except during the Damage Step): You can Special Summon this card from your hand. Once per turn, if a player gains LP while this card is in the Monster Zone (except during the Damage Step): You can make 1 player gain 1000 LP.",
+            Some(CardType::MONSTER | CardType::EFFECT),
+            None,
+        );
+        let ce_heal = cooling_embers
+            .all_visual_steps()
+            .into_iter()
+            .find(|s| s.action == ActionKind::RecoverLP)
+            .expect("Cooling Embers must emit RecoverLP");
+        assert_eq!(
+            ce_heal.affected_controller,
+            TargetController::AllOnField,
+            "Cooling Embers 'You can make 1 player gain 1000 LP' must route to AllOnField"
+        );
+        assert_eq!(ce_heal.lp_amount, LpAmountSpec::Exact(1000));
+
+        // 26. Multiplied damage reflection (`"takes twice/double/half the ... damage you would have taken, instead"`)
+        // must classify as SubActionDetail::ReflectDamage (Crimson Fire #24566654).
+        let crimson_fire = compile_card_text(
+            "When your opponent activates a Spell/Trap Card that would inflict damage to you, while you control a \"Red Dragon Archfiend\": Your opponent takes twice the effect damage you would have taken, instead.",
+            Some(CardType::TRAP | CardType::COUNTER),
+            None,
+        );
+        let cf_steps = crimson_fire.all_visual_steps();
+        let cf_reflect = cf_steps
+            .iter()
+            .find(|s| s.sub_detail == SubActionDetail::ReflectDamage)
+            .expect("Crimson Fire must emit SubActionDetail::ReflectDamage");
+        assert_eq!(cf_reflect.action, ActionKind::DamageLP);
+        assert_eq!(
+            cf_reflect.affected_controller,
+            TargetController::OpponentControl
+        );
+        assert!(
+            cf_steps
+                .iter()
+                .all(|s| !(s.action == ActionKind::DamageLP
+                    && s.sub_detail == SubActionDetail::None)),
+            "Crimson Fire must NOT emit plain Burn DamageLP"
+        );
+
+        // 27. Chicken Game (#67616300): Step 1 `"The player with the lowest LP takes no damage."`
+        // must route PreventDamage to AllOnField, Step 2 `"The turn player can pay 1000 LP, ...;"`
+        // must route Cost PayLP to AllOnField with Exact(1000), and Bullet 3 `"Your opponent gains
+        // 1000 LP."` must still route RecoverLP to OpponentControl.
+        let chicken_game = compile_card_text(
+            "The player with the lowest LP takes no damage. Once per turn, during the Main Phase: The turn player can pay 1000 LP, then activate 1 of these effects;\n● Draw 1 card.\n● Destroy this card.\n● Your opponent gains 1000 LP.\nNeither player can activate cards or effects in response to this effect's activation.",
+            Some(CardType::SPELL | CardType::FIELD),
+            None,
+        );
+        let cg_steps = chicken_game.all_visual_steps();
+        let cg_prevent = cg_steps
+            .iter()
+            .find(|s| {
+                s.action == ActionKind::BattleModifier
+                    && s.sub_detail == SubActionDetail::PreventDamage
+            })
+            .expect("Chicken Game must emit PreventDamage");
+        assert_eq!(
+            cg_prevent.affected_controller,
+            TargetController::AllOnField,
+            "Chicken Game Step 1 'The player with the lowest LP takes no damage' must route to AllOnField"
+        );
+        let cg_pay = cg_steps
+            .iter()
+            .find(|s| s.action == ActionKind::PayLP && s.timing == StepTiming::Cost)
+            .expect("Chicken Game must emit Cost PayLP");
+        assert_eq!(
+            cg_pay.affected_controller,
+            TargetController::AllOnField,
+            "Chicken Game Step 2 'The turn player can pay 1000 LP' must route to AllOnField"
+        );
+        assert_eq!(cg_pay.lp_amount, LpAmountSpec::Exact(1000));
+        let cg_heal = cg_steps
+            .iter()
+            .find(|s| s.action == ActionKind::RecoverLP)
+            .expect("Chicken Game bullet 3 must emit RecoverLP");
+        assert_eq!(
+            cg_heal.affected_controller,
+            TargetController::OpponentControl,
+            "Chicken Game bullet 3 'Your opponent gains 1000 LP' must route to OpponentControl"
+        );
+        assert_eq!(cg_heal.lp_amount, LpAmountSpec::Exact(1000));
+
+        // 28. Mausoleum of the Emperor (#80921533): symmetric bullet intro `"The turn player can
+        // activate these effect(s)."` must propagate to bare Cost PayLP bullets, whereas a
+        // symmetric condition alone (`Exchange of the Spirit` #17484499) keeps bare `Pay 1000 LP;`
+        // on SelfControl, and an explicit opponent Cost PayLP routes to OpponentControl.
+        let mausoleum = compile_card_text(
+            "During the Main Phase: The turn player can activate these effect(s).\n● Pay 1000 LP; immediately after this effect resolves, Normal Summon/Set 1 monster from your hand that requires 1 Tribute, without Tributing.\n● Pay 2000 LP; immediately after this effect resolves, Normal Summon/Set 1 monster from your hand that requires 2 Tributes, without Tributing.",
+            Some(CardType::SPELL | CardType::FIELD),
+            None,
+        );
+        let maus_pays: Vec<_> = mausoleum
+            .all_visual_steps()
+            .into_iter()
+            .filter(|s| s.action == ActionKind::PayLP && s.timing == StepTiming::Cost)
+            .collect();
+        assert_eq!(
+            maus_pays.len(),
+            2,
+            "Mausoleum of the Emperor must emit 2 Cost PayLP steps"
+        );
+        assert_eq!(
+            maus_pays[0].affected_controller,
+            TargetController::AllOnField
+        );
+        assert_eq!(maus_pays[0].lp_amount, LpAmountSpec::Exact(1000));
+        assert_eq!(
+            maus_pays[1].affected_controller,
+            TargetController::AllOnField
+        );
+        assert_eq!(maus_pays[1].lp_amount, LpAmountSpec::Exact(2000));
+
+        let exchange = compile_card_text(
+            "If both players have 15 or more cards in their GYs: Pay 1000 LP; each player swaps the cards in their GY with the cards in their Deck, then shuffles their Deck.",
+            Some(CardType::TRAP),
+            None,
+        );
+        let ex_pay = exchange
+            .all_visual_steps()
+            .into_iter()
+            .find(|s| s.action == ActionKind::PayLP && s.timing == StepTiming::Cost)
+            .expect("Exchange of the Spirit must emit Cost PayLP");
+        assert_eq!(
+            ex_pay.affected_controller,
+            TargetController::SelfControl,
+            "Exchange of the Spirit bare 'Pay 1000 LP;' must stay SelfControl"
+        );
+
+        let opp_cost_pay = compile_card_text(
+            "Once per turn: Your opponent can pay 1000 LP; draw 1 card.",
+            Some(CardType::SPELL | CardType::CONTINUOUS),
+            None,
+        );
+        let opp_pay_step = opp_cost_pay
+            .all_visual_steps()
+            .into_iter()
+            .find(|s| s.action == ActionKind::PayLP && s.timing == StepTiming::Cost)
+            .expect("Opponent-subject Cost PayLP must emit PayLP");
+        assert_eq!(
+            opp_pay_step.affected_controller,
+            TargetController::OpponentControl
+        );
+        assert_eq!(opp_pay_step.lp_amount, LpAmountSpec::Exact(1000));
+
+        // 29. Transitive `"increase <possessor>'s LP / Life Points"` (Burning Algae #41859700,
+        // Prime Material Dragon #12298909, symmetric & self possessors).
+        let burning_algae = compile_card_text(
+            "When this card is sent to the Graveyard, increase your opponent's Life Points by 1000 points.",
+            Some(CardType::MONSTER | CardType::EFFECT),
+            None,
+        );
+        let ba_heal = burning_algae
+            .all_visual_steps()
+            .into_iter()
+            .find(|s| s.action == ActionKind::RecoverLP)
+            .expect("Burning Algae must emit RecoverLP");
+        assert_eq!(
+            ba_heal.affected_controller,
+            TargetController::OpponentControl,
+            "Burning Algae 'increase your opponent's Life Points by 1000' must route to OpponentControl"
+        );
+        assert_eq!(ba_heal.lp_amount, LpAmountSpec::Exact(1000));
+
+        let sym_their_inc = compile_card_text(
+            "When a player draws a card: Increase their Life Points by 500 points.",
+            Some(CardType::SPELL | CardType::CONTINUOUS),
+            None,
+        );
+        let st_heal = sym_their_inc
+            .all_visual_steps()
+            .into_iter()
+            .find(|s| s.action == ActionKind::RecoverLP)
+            .expect("Symmetric 'increase their Life Points' must emit RecoverLP");
+        assert_eq!(
+            st_heal.affected_controller,
+            TargetController::AllOnField,
+            "'When a player draws a card: Increase their Life Points' must route to AllOnField"
+        );
+        assert_eq!(st_heal.lp_amount, LpAmountSpec::Exact(500));
+
+        let self_inc = compile_card_text(
+            "Increase your Life Points by 1000 points.",
+            Some(CardType::SPELL),
+            None,
+        );
+        let self_inc_step = self_inc
+            .all_visual_steps()
+            .into_iter()
+            .find(|s| s.action == ActionKind::RecoverLP)
+            .expect("Self 'increase your Life Points' must emit RecoverLP");
+        assert_eq!(
+            self_inc_step.affected_controller,
+            TargetController::SelfControl
+        );
+        assert_eq!(self_inc_step.lp_amount, LpAmountSpec::Exact(1000));
+
+        let sym_inc = compile_card_text(
+            "Increase both players' LP by 1000.",
+            Some(CardType::SPELL),
+            None,
+        );
+        let sym_inc_step = sym_inc
+            .all_visual_steps()
+            .into_iter()
+            .find(|s| s.action == ActionKind::RecoverLP)
+            .expect("Symmetric increase must emit RecoverLP");
+        assert_eq!(
+            sym_inc_step.affected_controller,
+            TargetController::AllOnField
+        );
+        assert_eq!(sym_inc_step.lp_amount, LpAmountSpec::Exact(1000));
+
+        // 30. PreventDamage negated-auxiliary, relativized opponent, and symmetric turn-player forms.
+        for (label, text, expected_ctrl) in [
+            (
+                "opponent doesn't take",
+                "Your opponent doesn't take any battle damage from this battle.",
+                TargetController::OpponentControl,
+            ),
+            (
+                "opponent does not take",
+                "Your opponent does not take effect damage for the rest of this turn.",
+                TargetController::OpponentControl,
+            ),
+            (
+                "damage your opponent takes becomes 0",
+                "Any battle damage your opponent takes from battles involving this card becomes 0.",
+                TargetController::OpponentControl,
+            ),
+            (
+                "turn player takes no damage",
+                "The turn player takes no battle damage this turn.",
+                TargetController::AllOnField,
+            ),
+        ] {
+            let compiled =
+                compile_card_text(text, Some(CardType::SPELL | CardType::CONTINUOUS), None);
+            let prev = compiled
+                .all_visual_steps()
+                .into_iter()
+                .find(|s| {
+                    s.action == ActionKind::BattleModifier
+                        && s.sub_detail == SubActionDetail::PreventDamage
+                })
+                .unwrap_or_else(|| panic!("{label} must emit PreventDamage"));
+            assert_eq!(
+                prev.affected_controller, expected_ctrl,
+                "{label} PreventDamage controller mismatch"
+            );
+        }
+
+        // 31. Vesper Girsu (#97345699) `"● 0: Your LP becomes halved."` and `"half of their/your
+        // opponent's LP"` must extract LpAmountSpec::HalfLp.
+        let vesper_girsu = compile_card_text(
+            "If your opponent controls 2 or more monsters than you do: They can send any number of monsters they control to the GY, after which you apply the following effect based on the number of monsters your opponent controls.\n● 0: Your LP becomes halved.\n● 1: Your opponent gains 2000 LP.\n● 2: Banish your opponent's hand face-up until the End Phase.\n● 3+: Your opponent cannot activate monster effects this turn.",
+            Some(CardType::TRAP),
+            None,
+        );
+        let vg_half = vesper_girsu
+            .all_visual_steps()
+            .into_iter()
+            .find(|s| s.action == ActionKind::PayLP)
+            .expect("Vesper Girsu bullet 0 must emit PayLP");
+        assert_eq!(vg_half.affected_controller, TargetController::SelfControl);
+        assert_eq!(
+            vg_half.lp_amount,
+            LpAmountSpec::HalfLp,
+            "Vesper Girsu 'Your LP becomes halved.' must extract LpAmountSpec::HalfLp"
+        );
+
+        for (label, text) in [
+            ("half of their LP", "Both players pay half of their LP."),
+            (
+                "half of your opponent's LP",
+                "Your opponent pays half of your opponent's LP.",
+            ),
+        ] {
+            let compiled = compile_card_text(text, Some(CardType::SPELL), None);
+            let pay = compiled
+                .all_visual_steps()
+                .into_iter()
+                .find(|s| s.action == ActionKind::PayLP)
+                .unwrap_or_else(|| panic!("{label} must emit PayLP"));
+            assert_eq!(
+                pay.lp_amount,
+                LpAmountSpec::HalfLp,
+                "{label} must extract HalfLp"
+            );
+        }
+
+        // 32. Post-nominal transitive LP recovery (`"increase the Life Points of <possessor>"`):
+        // Rain of Mercy (#66719324) and Morale Boost (#93671934) must route to AllOnField,
+        // while opponent/self post-nominal possessors route accurately.
+        let rain_of_mercy = compile_card_text(
+            "Increase the Life Points of both players by 1000 points.",
+            Some(CardType::SPELL),
+            None,
+        );
+        let rom_heal = rain_of_mercy
+            .all_visual_steps()
+            .into_iter()
+            .find(|s| s.action == ActionKind::RecoverLP)
+            .expect("Rain of Mercy must emit RecoverLP");
+        assert_eq!(
+            rom_heal.affected_controller,
+            TargetController::AllOnField,
+            "Rain of Mercy 'Increase the Life Points of both players by 1000 points.' must route to AllOnField"
+        );
+        assert_eq!(rom_heal.lp_amount, LpAmountSpec::Exact(1000));
+
+        let morale_boost = compile_card_text(
+            "Each time a player equips an Equip Spell Card, increase the Life Points of the controller of that Equip Spell Card by 1000 points. Each time an Equip Spell Card is removed from the field, the controller of that Equip Spell Card takes 1000 points of damage.",
+            Some(CardType::SPELL),
+            None,
+        );
+        let mb_heal = morale_boost
+            .all_visual_steps()
+            .into_iter()
+            .find(|s| s.action == ActionKind::RecoverLP)
+            .expect("Morale Boost must emit RecoverLP");
+        assert_eq!(
+            mb_heal.affected_controller,
+            TargetController::AllOnField,
+            "Morale Boost 'increase the Life Points of the controller of that Equip Spell Card' under symmetric context must route to AllOnField"
+        );
+        assert_eq!(mb_heal.lp_amount, LpAmountSpec::Exact(1000));
+
+        let post_nom_opp = compile_card_text(
+            "Increase the Life Points of your opponent by 1000 points.",
+            Some(CardType::SPELL),
+            None,
+        );
+        let pno_heal = post_nom_opp
+            .all_visual_steps()
+            .into_iter()
+            .find(|s| s.action == ActionKind::RecoverLP)
+            .expect("post-nominal opponent heal must emit RecoverLP");
+        assert_eq!(
+            pno_heal.affected_controller,
+            TargetController::OpponentControl
+        );
+
+        let post_nom_self = compile_card_text(
+            "Increase the Life Points of the controller of this card by 1000 points.",
+            Some(CardType::SPELL),
+            None,
+        );
+        let pns_heal = post_nom_self
+            .all_visual_steps()
+            .into_iter()
+            .find(|s| s.action == ActionKind::RecoverLP)
+            .expect("post-nominal self heal must emit RecoverLP");
+        assert_eq!(pns_heal.affected_controller, TargetController::SelfControl);
+
+        // 33. Active `"halve <possessor>'s LP"` routing and `LpAmountSpec::HalfLp` extraction:
+        // Dirge of the Lost Dragon (#40971261) plus symmetric/opponent/self active halving.
+        let dirge_dragon = compile_card_text(
+            "Activate this card by declaring 1 card name. Each time the declared card, or its effect, is activated, halve its owner's LP immediately after it resolves. During the End Phase, if this card halved a player's LP this turn, send this card to the GY. While your opponent controls a monster, this card cannot be destroyed by card effects.",
+            Some(CardType::TRAP),
+            None,
+        );
+        let dirge_halve = dirge_dragon
+            .all_visual_steps()
+            .into_iter()
+            .find(|s| s.action == ActionKind::PayLP)
+            .expect("Dirge of the Lost Dragon must emit PayLP for 'halve its owner's LP'");
+        assert_eq!(
+            dirge_halve.affected_controller,
+            TargetController::AllOnField,
+            "Dirge of the Lost Dragon 'halve its owner's LP' must route to AllOnField"
+        );
+        assert_eq!(
+            dirge_halve.lp_amount,
+            LpAmountSpec::HalfLp,
+            "Dirge of the Lost Dragon 'halve its owner's LP' must extract LpAmountSpec::HalfLp"
+        );
+
+        for (label, text, expected_ctrl) in [
+            (
+                "halve both players' LP",
+                "Halve both players' LP.",
+                TargetController::AllOnField,
+            ),
+            (
+                "halve your opponent's LP",
+                "Halve your opponent's LP.",
+                TargetController::OpponentControl,
+            ),
+            (
+                "halve your LP",
+                "Halve your LP.",
+                TargetController::SelfControl,
+            ),
+            (
+                "halve each player's LP",
+                "Halve each player's LP.",
+                TargetController::AllOnField,
+            ),
+        ] {
+            let compiled = compile_card_text(text, Some(CardType::SPELL), None);
+            let step = compiled
+                .all_visual_steps()
+                .into_iter()
+                .find(|s| matches!(s.action, ActionKind::PayLP | ActionKind::DamageLP))
+                .unwrap_or_else(|| panic!("{label} must emit PayLP or DamageLP"));
+            assert_eq!(
+                step.affected_controller, expected_ctrl,
+                "{label} controller routing mismatch"
+            );
+            assert_eq!(
+                step.lp_amount,
+                LpAmountSpec::HalfLp,
+                "{label} must extract HalfLp"
+            );
+        }
+
+        // 34. Bare `"Main Phase"` skip: Master Peace, the True Dracoverlord (#12800564)
+        // must map `"your opponent skips their next Main Phase"` to `Some(DuelPhase::Main1)`.
+        let master_peace = compile_card_text(
+            "Requires 3 Tributes to Normal Summon (cannot be Normal Set). To Tribute Summon this card face-up, you can Tribute Continuous Spells/Traps you control, as well as monsters. You can only use each of the following effects of \"Master Peace, the True Dracoverlord\" once per turn. When your opponent activates a monster effect in their hand or field and you control this Tribute Summoned card (Quick Effect): You can negate the activation, and if you do, destroy that monster. If this Tribute Summoned card is destroyed by battle, or is destroyed by an opponent's card effect while in its owner's Monster Zone: You can activate this effect; your opponent skips their next Main Phase.",
+            Some(CardType::MONSTER),
+            None,
+        );
+        let mp_skip = master_peace
+            .all_visual_steps()
+            .into_iter()
+            .find(|s| s.sub_detail == SubActionDetail::SkipPhaseOrTurn)
+            .expect("Master Peace, the True Dracoverlord must emit SkipPhaseOrTurn");
+        assert_eq!(
+            mp_skip.phase_timing.target_phase,
+            Some(DuelPhase::Main1),
+            "Bare 'Main Phase' skip must resolve to Some(DuelPhase::Main1)"
+        );
+        assert_eq!(
+            mp_skip.affected_controller,
+            TargetController::OpponentControl
+        );
+
+        // 35. Explicit Spell/Trap and Pendulum Scale declarations + clause-boundary truncation:
+        // Chow Len the Prophet (#95905259), The Despair Uranus (#32588805), Pendulum Shift (#69982329).
+        let chow_len = compile_card_text(
+            "Once per turn: You can declare either Spell or Trap, then target 1 Set card in your opponent's Spell & Trap Zone; look at that target, and if it is the declared card type, that card cannot be activated this turn.",
+            Some(CardType::MONSTER),
+            None,
+        );
+        let cl_decl = chow_len
+            .all_visual_steps()
+            .into_iter()
+            .find(|s| {
+                s.action == ActionKind::DeclareOrRule
+                    && s.sub_detail == SubActionDetail::DeclareCardOrType
+            })
+            .expect("Chow Len the Prophet must emit DeclareCardOrType");
+        assert_eq!(
+            cl_decl.declaration_kind,
+            DeclarationKind::CardCategory,
+            "Chow Len 'declare either Spell or Trap' must classify as CardCategory"
+        );
+
+        let despair_uranus = compile_card_text(
+            "When this card is Tribute Summoned while you control no Spells/Traps: You can activate this effect; your opponent declares either Continuous Spell or Continuous Trap, then you Set 1 card of that type directly from your Deck. This card gains 300 ATK for each face-up Spell/Trap you control. Face-up cards in your Spell & Trap Zone cannot be destroyed by card effects.",
+            Some(CardType::MONSTER),
+            None,
+        );
+        let du_decl = despair_uranus
+            .all_visual_steps()
+            .into_iter()
+            .find(|s| {
+                s.action == ActionKind::DeclareOrRule
+                    && s.sub_detail == SubActionDetail::DeclareCardOrType
+            })
+            .expect("The Despair Uranus must emit DeclareCardOrType");
+        assert_eq!(
+            du_decl.declaration_kind,
+            DeclarationKind::CardCategory,
+            "The Despair Uranus 'declares either Continuous Spell or Continuous Trap' must classify as CardCategory"
+        );
+
+        let pendulum_shift = compile_card_text(
+            "Target 1 card in either player's Pendulum Zone and declare a Pendulum Scale from 1 to 10; this turn, that card becomes that Pendulum Scale.",
+            Some(CardType::SPELL),
+            None,
+        );
+        let ps_decl = pendulum_shift
+            .all_visual_steps()
+            .into_iter()
+            .find(|s| {
+                s.action == ActionKind::DeclareOrRule
+                    && s.sub_detail == SubActionDetail::DeclareCardOrType
+            })
+            .expect("Pendulum Shift must emit DeclareCardOrType");
+        assert_eq!(
+            ps_decl.declaration_kind,
+            DeclarationKind::LevelOrNumber,
+            "Pendulum Shift 'declare a Pendulum Scale from 1 to 10' must classify as LevelOrNumber"
+        );
+
+        let bounded_type_decl = compile_card_text(
+            "Declare 1 Monster Type; destroy all Spell and Trap Cards on the field.",
+            Some(CardType::SPELL),
+            None,
+        );
+        let btd_decl = bounded_type_decl
+            .all_visual_steps()
+            .into_iter()
+            .find(|s| {
+                s.action == ActionKind::DeclareOrRule
+                    && s.sub_detail == SubActionDetail::DeclareCardOrType
+            })
+            .expect("Clause-bounded Monster Type declaration must emit DeclareCardOrType");
+        assert_eq!(
+            btd_decl.declaration_kind,
+            DeclarationKind::MonsterType,
+            "Clause boundary ';' must prevent subsequent 'Spell and Trap' from overriding MonsterType"
+        );
+
+        // 36. Passive Battle Damage halving/doubling with prepositional Life Points recipients:
+        // Susa Soldier (#40473581) and Piranha Army (#50823978) must emit BattleModifier
+        // (`HalveBattleDamage` / `DoubleBattleDamage`) rather than falling into passive LP halving
+        // or DirectAttack.
+        let susa_soldier = compile_card_text(
+            "This card cannot be Special Summoned. This card returns to the owner's hand during the End Phase of the turn that this card is Normal Summoned or flipped face-up. The Battle Damage this card inflicts to your opponent's Life Points is halved.",
+            Some(CardType::MONSTER),
+            None,
+        );
+        let susa_steps = susa_soldier.all_visual_steps();
+        let susa_halve = susa_steps
+            .iter()
+            .find(|s| {
+                s.action == ActionKind::BattleModifier
+                    && s.sub_detail == SubActionDetail::HalveBattleDamage
+            })
+            .expect("Susa Soldier must emit BattleModifier(HalveBattleDamage)");
+        assert_eq!(
+            susa_halve.affected_controller,
+            TargetController::OpponentControl,
+            "Susa Soldier 'The Battle Damage this card inflicts to your opponent's Life Points is halved.' must target OpponentControl"
+        );
+        assert!(
+            !susa_steps
+                .iter()
+                .any(|s| matches!(s.action, ActionKind::DamageLP | ActionKind::PayLP)),
+            "Susa Soldier must not emit DamageLP(StatHalve) or PayLP"
+        );
+
+        let piranha_army = compile_card_text(
+            "The Battle Damage this card inflicts by attacking your opponent's Life Points directly is doubled.",
+            Some(CardType::MONSTER),
+            None,
+        );
+        let piranha_steps = piranha_army.all_visual_steps();
+        let piranha_double = piranha_steps
+            .iter()
+            .find(|s| {
+                s.action == ActionKind::BattleModifier
+                    && s.sub_detail == SubActionDetail::DoubleBattleDamage
+            })
+            .expect("Piranha Army must emit BattleModifier(DoubleBattleDamage)");
+        assert_eq!(
+            piranha_double.affected_controller,
+            TargetController::OpponentControl,
+            "Piranha Army 'The Battle Damage this card inflicts by attacking your opponent's Life Points directly is doubled.' must target OpponentControl"
+        );
+
+        // 37. Role-possessor subjects in `detect_damage_lp_controller` (expanded clause-bounded
+        // subject scan): Morale Boost (#93671934) Step 2 must route to AllOnField, while
+        // self/opponent role-possessor subjects route to SelfControl / OpponentControl.
+        let mb_burn = morale_boost
+            .all_visual_steps()
+            .into_iter()
+            .find(|s| s.action == ActionKind::DamageLP)
+            .expect("Morale Boost Step 2 must emit DamageLP");
+        assert_eq!(
+            mb_burn.affected_controller,
+            TargetController::AllOnField,
+            "Morale Boost Step 2 'the controller of that Equip Spell Card takes 1000 points of damage.' must route to AllOnField"
+        );
+        assert_eq!(mb_burn.lp_amount, LpAmountSpec::Exact(1000));
+
+        let aegis_of_gaia = compile_card_text(
+            "Gain 3000 LP. If this face-up card leaves the field, the controller of this card takes 3000 damage.",
+            Some(CardType::TRAP),
+            None,
+        );
+        let aegis_burn = aegis_of_gaia
+            .all_visual_steps()
+            .into_iter()
+            .find(|s| s.action == ActionKind::DamageLP)
+            .expect("Aegis of Gaia must emit DamageLP");
+        assert_eq!(
+            aegis_burn.affected_controller,
+            TargetController::SelfControl,
+            "Aegis of Gaia 'the controller of this card takes 3000 damage' must route to SelfControl"
+        );
+
+        let opp_role_burn = compile_card_text(
+            "When an opponent's Equip Spell Card leaves the field, the controller of your opponent's Equip Spell Card takes 1000 damage.",
+            Some(CardType::SPELL),
+            None,
+        );
+        let orb_step = opp_role_burn
+            .all_visual_steps()
+            .into_iter()
+            .find(|s| s.action == ActionKind::DamageLP)
+            .expect("Opponent role-possessor damage clause must emit DamageLP");
+        assert_eq!(
+            orb_step.affected_controller,
+            TargetController::OpponentControl
+        );
+
+        // 38. Demonstrative `"end this Battle Phase"`: Photon Jumper (#97639441) must emit both
+        // SkipPhaseOrTurn(Battle) and EndBattlePhase(Battle).
+        let photon_jumper = compile_card_text(
+            "When an opponent's monster declares an attack: You can activate this effect; skip your next Battle Phase, also Special Summon this card from your hand, then end this Battle Phase. If this card is sent to the GY: You can add 1 \"Photon\" or \"Galaxy\" Spell/Trap from your Deck to your hand. You can only use each effect of \"Photon Jumper\" once per turn.",
+            Some(CardType::MONSTER),
+            None,
+        );
+        let pj_steps = photon_jumper.all_visual_steps();
+        let pj_skip = pj_steps
+            .iter()
+            .find(|s| {
+                s.action == ActionKind::DeclareOrRule
+                    && s.sub_detail == SubActionDetail::SkipPhaseOrTurn
+            })
+            .expect("Photon Jumper must emit SkipPhaseOrTurn");
+        assert_eq!(pj_skip.phase_timing.target_phase, Some(DuelPhase::Battle));
+        assert_eq!(pj_skip.affected_controller, TargetController::SelfControl);
+
+        let pj_end_bp = pj_steps
+            .iter()
+            .find(|s| {
+                s.action == ActionKind::BattleModifier
+                    && s.sub_detail == SubActionDetail::EndBattlePhase
+            })
+            .expect("Photon Jumper 'then end this Battle Phase' must emit EndBattlePhase");
+        assert_eq!(pj_end_bp.phase_timing.target_phase, Some(DuelPhase::Battle));
+
+        // 39. Delayed Standby/End Phase triggers across Modern PSCT possessor/quantifier/next forms:
+        // Artifact Dagda (#7480763), Cynet Backdoor (#43839002), Elemental HERO Lady Heat (#95362816),
+        // Box of Friends (#81587028), and Blast Sphere (#26302522).
+        for (name, text, ct, expected_phase) in [
+            (
+                "Artifact Dagda (#7480763)",
+                "2 monsters with different names\nWhen an effect of another card on the field is activated (Quick Effect): You can Set 1 \"Artifact\" monster from your hand or Deck to your Spell & Trap Zone as a Spell, but destroy it during your opponent's next End Phase.",
+                CardType::MONSTER | CardType::LINK | CardType::EFFECT,
+                DuelPhase::End,
+            ),
+            (
+                "Cynet Backdoor (#43839002)",
+                "Target 1 Cyberse monster you control; banish it, and if you do, add 1 Cyberse monster from your Deck to your hand, whose ATK is lower than that monster's original ATK. During your next Standby Phase, return that monster banished by this effect to the field, and it can attack directly that turn.",
+                CardType::SPELL | CardType::QUICKPLAY,
+                DuelPhase::Standby,
+            ),
+            (
+                "Elemental HERO Lady Heat (#95362816)",
+                "During each of your End Phases: Inflict 200 damage to your opponent for each face-up \"Elemental HERO\" monster you control.",
+                CardType::MONSTER | CardType::EFFECT,
+                DuelPhase::End,
+            ),
+            (
+                "Box of Friends (#81587028)",
+                "If this card is destroyed and sent to the GY: You can Special Summon 2 Normal Monsters with 0 ATK or DEF and different names from your Deck in Defense Position, but they cannot be used as Synchro Material, also they are destroyed during your next End Phase.",
+                CardType::MONSTER | CardType::EFFECT,
+                DuelPhase::End,
+            ),
+            (
+                "Blast Sphere (#26302522)",
+                "If this face-down Defense Position card was attacked by an opponent's monster, before damage calculation: Equip this card to the attacking monster. Then, during your opponent's next Standby Phase: Destroy the monster this card is equipped to, and if you do, inflict damage to your opponent equal to its ATK.",
+                CardType::MONSTER | CardType::EFFECT,
+                DuelPhase::Standby,
+            ),
+        ] {
+            let compiled = compile_card_text(text, Some(ct), None);
+            assert!(
+                compiled
+                    .all_visual_steps()
+                    .iter()
+                    .any(|s| s.phase_timing.delayed_phase == Some(expected_phase)),
+                "{name} must populate PhaseTimingSpec.delayed_phase = Some({expected_phase:?}), got {:?}",
+                compiled.all_visual_steps()
+            );
+        }
+
+        // 40. Independent damage/LP clause subject barrier across `and` inside `is_negated_token_window`:
+        // Dinowrestler Martial Ampelo (#54446813) must emit BattleModifier::HalveBattleDamage
+        // with TargetController::SelfControl rather than letting `cannot` bleed past `and the battle damage`.
+        let martial_ampelo = compile_card_text(
+            "During damage calculation, if your other \"Dinowrestler\" monster battles an opponent's monster with an equal or higher ATK (Quick Effect): You can send this card from your hand or field to the GY; for that battle, your monster cannot be destroyed and the battle damage you take is halved.",
+            Some(CardType::MONSTER | CardType::EFFECT),
+            None,
+        );
+        let ampelo_halve = martial_ampelo
+            .all_visual_steps()
+            .into_iter()
+            .find(|s| {
+                s.action == ActionKind::BattleModifier
+                    && s.sub_detail == SubActionDetail::HalveBattleDamage
+            })
+            .expect("Dinowrestler Martial Ampelo must emit BattleModifier::HalveBattleDamage");
+        assert_eq!(
+            ampelo_halve.affected_controller,
+            TargetController::SelfControl,
+            "Dinowrestler Martial Ampelo HalveBattleDamage must route to SelfControl"
+        );
+
+        let lp_subject_barrier = compile_card_text(
+            "For that battle, your monster cannot be destroyed and your LP is halved.",
+            Some(CardType::TRAP),
+            None,
+        );
+        let lp_barrier_half = lp_subject_barrier
+            .all_visual_steps()
+            .into_iter()
+            .find(|s| matches!(s.action, ActionKind::PayLP | ActionKind::DamageLP))
+            .expect("Independent LP clause after 'cannot ... and your LP' must not be swallowed");
+        assert_eq!(lp_barrier_half.lp_amount, LpAmountSpec::HalfLp);
+
+        // 41. Modern PSCT `"pay LP in multiples of N"` extraction into `LpAmountSpec::PerItem(N)`:
+        // Final Light (#17956906), The Agent of Destruction - Venus (#99054885),
+        // Vampire Fraulein (#6039967), and Cosmic Tree Irmistil (#74139959).
+        for (name, text, ct, expected_step_amount) in [
+            (
+                "Final Light (#17956906)",
+                "Pay LP in multiples of 1000, then target 1 \"Valkyrie\" monster in your GY with a different name for every 1000 LP paid; Special Summon them, then your opponent can Special Summon monsters with 2000 or less ATK from their GY, up to the number of monsters you Special Summoned by this effect.",
+                CardType::SPELL,
+                1000u32,
+            ),
+            (
+                "The Agent of Destruction - Venus (#99054885)",
+                "You can banish 1 \"The Agent of Creation - Venus\" from your GY; Special Summon this card from your hand. You can pay LP in multiples of 500, then for every 500 LP paid, target 1 of your \"Mystical Shine Ball\" that is banished or in your GY; Special Summon them, but place them on the bottom of the Deck when they leave the field.",
+                CardType::MONSTER | CardType::EFFECT,
+                500u32,
+            ),
+            (
+                "Vampire Fraulein (#6039967)",
+                "When a monster declares an attack: You can Special Summon this card from your hand in Defense Position. You can only use this effect of \"Vampire Fraulein\" once per turn. Once per battle, if your Zombie monster battles an opponent's monster, during that damage calculation (Quick Effect): You can pay LP in multiples of 100 (max. 3000); your battling monster gains that much ATK/DEF during that damage calculation only.",
+                CardType::MONSTER | CardType::EFFECT,
+                100u32,
+            ),
+            (
+                "Cosmic Tree Irmistil (#74139959)",
+                "3+ Effect Monsters\nYou can only control 1 \"Cosmic Tree Irmistil\". Each time your opponent Special Summons a monster(s) face-up during the Main Phase, you gain LP equal to their ATK. Once per turn (Quick Effect): You can pay LP in multiples of 1000 (max. 3000); this card gains that much ATK.",
+                CardType::MONSTER | CardType::LINK | CardType::EFFECT,
+                1000u32,
+            ),
+        ] {
+            let compiled = compile_card_text(text, Some(ct), None);
+            let pay = compiled
+                .all_visual_steps()
+                .into_iter()
+                .find(|s| s.action == ActionKind::PayLP)
+                .unwrap_or_else(|| panic!("{name} must emit ActionKind::PayLP"));
+            assert_eq!(
+                pay.lp_amount,
+                LpAmountSpec::PerItem(expected_step_amount),
+                "{name} 'pay LP in multiples of {expected_step_amount}' must extract LpAmountSpec::PerItem({expected_step_amount})"
+            );
+        }
+
+        // 42. Generalized delayed Standby/End Phase detection across ordinals (`1st`, `2nd`, `3rd`)
+        // and `until`/`at` determiner chains: Gold Sarcophagus (#75500286), Future Fusion (#77565204),
+        // Fortune Fairy Swee (#5298175), Appointer of the Red Lotus (#43262273), Blustering Winds (#22346472).
+        for (name, text, ct, expected_phase) in [
+            (
+                "Gold Sarcophagus (#75500286)",
+                "Banish 1 card from your Deck, face-up. During your 2nd Standby Phase after this card's activation, add that card to the hand.",
+                CardType::SPELL,
+                DuelPhase::Standby,
+            ),
+            (
+                "Future Fusion (#77565204)",
+                "During your 1st Standby Phase after this card's activation: Show 1 Fusion Monster in your Extra Deck and send the Fusion Materials listed on it from your Main Deck to the GY. During your 2nd Standby Phase after this card's activation: Fusion Summon 1 Fusion Monster from your Extra Deck with the same name as the monster you showed, and target it with this card.",
+                CardType::SPELL | CardType::CONTINUOUS,
+                DuelPhase::Standby,
+            ),
+            (
+                "Fortune Fairy Swee (#5298175)",
+                "When you draw this card: You can reveal it; Special Summon it from your hand. If this card is Special Summoned from the hand: You can target 1 other face-up monster on the field; banish it until the Standby Phase of your next turn. You can only use each effect of \"Fortune Fairy Swee\" once per turn.",
+                CardType::MONSTER | CardType::EFFECT,
+                DuelPhase::Standby,
+            ),
+            (
+                "Appointer of the Red Lotus (#43262273)",
+                "Pay 2000 LP and reveal your entire hand; look at your opponent's hand and banish 1 card from their hand, until your opponent's next End Phase.",
+                CardType::TRAP,
+                DuelPhase::End,
+            ),
+            (
+                "Blustering Winds (#22346472)",
+                "Target 1 face-up monster you control; it gains 1000 ATK and DEF until your next Standby Phase.",
+                CardType::SPELL,
+                DuelPhase::Standby,
+            ),
+            (
+                "Electromagnetic Bagworm (#7914843)",
+                "FLIP: Target 1 Machine-Type monster your opponent controls; take control of that target until your next End Phase.",
+                CardType::MONSTER | CardType::FLIP | CardType::EFFECT,
+                DuelPhase::End,
+            ),
+        ] {
+            let compiled = compile_card_text(text, Some(ct), None);
+            assert!(
+                compiled
+                    .all_visual_steps()
+                    .iter()
+                    .any(|s| s.phase_timing.delayed_phase == Some(expected_phase)),
+                "{name} must detect delayed_phase = Some({expected_phase:?}), got {:?}",
+                compiled.all_visual_steps()
+            );
+        }
+        // Negative boundary: `"until the end of this turn"` has no Phase noun and must NOT set delayed_phase.
+        let end_of_turn_only = compile_card_text(
+            "Target 1 face-up monster you control; it gains 500 ATK until the end of this turn.",
+            Some(CardType::SPELL | CardType::QUICKPLAY),
+            None,
+        );
+        assert!(
+            end_of_turn_only
+                .all_visual_steps()
+                .iter()
+                .all(|s| s.phase_timing.delayed_phase.is_none()),
+            "'until the end of this turn' must not falsely set delayed_phase"
+        );
+
+        // 43. Decoupled combat damage-scale modifiers coexisting with DirectAttack / PiercingDamage:
+        // Crystal Beast Amethyst Cat (#32933942), Dragunity Pilum (#52977572),
+        // Blue-Eyes Chaos MAX Dragon (#55410871), and Metalfoes Orichalc (#28016193).
+        for (name, text, ct, primary_detail, scale_detail) in [
+            (
+                "Crystal Beast Amethyst Cat (#32933942)",
+                "This card can attack your opponent directly, but when it uses this effect, any battle damage it inflicts to your opponent is halved. If this face-up card is destroyed in a Monster Zone, you can place it face-up in your Spell & Trap Zone as a Continuous Spell, instead of sending it to the GY.",
+                CardType::MONSTER | CardType::EFFECT,
+                SubActionDetail::DirectAttack,
+                SubActionDetail::HalveBattleDamage,
+            ),
+            (
+                "Dragunity Pilum (#52977572)",
+                "When this card is Normal Summoned: You can Special Summon 1 Winged Beast \"Dragunity\" monster from your hand, then equip it with this card. While this card is equipped to a monster, that monster can attack your opponent directly, but when it does so using this effect, the battle damage inflicted to your opponent is halved.",
+                CardType::MONSTER | CardType::TUNER | CardType::EFFECT,
+                SubActionDetail::DirectAttack,
+                SubActionDetail::HalveBattleDamage,
+            ),
+            (
+                "Blue-Eyes Chaos MAX Dragon (#55410871)",
+                "You can Ritual Summon this card with \"Chaos Form\". Must be Ritual Summoned. Your opponent cannot target this card with card effects, also it cannot be destroyed by your opponent's card effects. If this card attacks a Defense Position monster, inflict double piercing battle damage.",
+                CardType::MONSTER | CardType::RITUAL | CardType::EFFECT,
+                SubActionDetail::PiercingDamage,
+                SubActionDetail::DoubleBattleDamage,
+            ),
+            (
+                "Metalfoes Orichalc (#28016193)",
+                "2 \"Metalfoes\" monsters\nIf a \"Metalfoes\" monster you control attacks a Defense Position monster, inflict double piercing battle damage to your opponent. If this card is sent from the field to the GY: You can target 1 card on the field; destroy it.",
+                CardType::MONSTER | CardType::FUSION | CardType::EFFECT,
+                SubActionDetail::PiercingDamage,
+                SubActionDetail::DoubleBattleDamage,
+            ),
+        ] {
+            let compiled = compile_card_text(text, Some(ct), None);
+            let steps = compiled.all_visual_steps();
+            let primary = steps
+                .iter()
+                .find(|s| s.action == ActionKind::BattleModifier && s.sub_detail == primary_detail)
+                .unwrap_or_else(|| {
+                    panic!("{name} must emit BattleModifier::{primary_detail:?}, got {steps:?}")
+                });
+            let scale = steps
+                .iter()
+                .find(|s| s.action == ActionKind::BattleModifier && s.sub_detail == scale_detail)
+                .unwrap_or_else(|| {
+                    panic!("{name} must also emit BattleModifier::{scale_detail:?}, got {steps:?}")
+                });
+            assert_eq!(
+                primary.affected_controller,
+                TargetController::OpponentControl,
+                "{name} {primary_detail:?} must target OpponentControl"
+            );
+            assert_eq!(
+                scale.affected_controller,
+                TargetController::OpponentControl,
+                "{name} {scale_detail:?} must target OpponentControl"
+            );
+        }
+
+        // 44. DirectAttack attacker-subject routing: opponent-owned direct attacks route to
+        // TargetController::SelfControl (#player-lp-hud), while player-owned direct attacks route
+        // to TargetController::OpponentControl (#opp-lp-hud).
+        let doble_passe = compile_card_text(
+            "When an opponent's monster declares an attack on a face-up Attack Position monster you control: Make your opponent's attack a direct attack instead and inflict damage to your opponent equal to the ATK of the attack target you control. Also, that monster you control can attack your opponent directly this turn.",
+            Some(CardType::TRAP),
+            None,
+        );
+        let dp_steps = doble_passe.all_visual_steps();
+        let dp_directs: Vec<_> = dp_steps
+            .iter()
+            .filter(|s| s.sub_detail == SubActionDetail::DirectAttack)
+            .collect();
+        assert_eq!(
+            dp_directs.len(),
+            2,
+            "Doble Passe must emit 2 DirectAttack steps (opponent's redirected direct attack + your monster's direct attack), got {dp_steps:?}"
+        );
+        assert_eq!(
+            dp_directs[0].affected_controller,
+            TargetController::SelfControl,
+            "Doble Passe 'Make your opponent's attack a direct attack instead' must route to SelfControl (#player-lp-hud)"
+        );
+        assert_eq!(
+            dp_directs[1].affected_controller,
+            TargetController::OpponentControl,
+            "Doble Passe 'that monster you control can attack your opponent directly' must route to OpponentControl (#opp-lp-hud)"
+        );
+        let dp_burn = dp_steps
+            .iter()
+            .find(|s| s.action == ActionKind::DamageLP)
+            .expect("Doble Passe must emit DamageLP");
+        assert_eq!(
+            dp_burn.affected_controller,
+            TargetController::OpponentControl,
+            "Doble Passe burn damage must route to OpponentControl"
+        );
+
+        let astral_barrier = compile_card_text(
+            "If your opponent's monster attacks a monster you control: You can make the attack a direct attack instead.",
+            Some(CardType::TRAP | CardType::CONTINUOUS),
+            None,
+        );
+        let ab_direct = astral_barrier
+            .all_visual_steps()
+            .into_iter()
+            .find(|s| s.sub_detail == SubActionDetail::DirectAttack)
+            .expect("Astral Barrier must emit DirectAttack");
+        assert_eq!(
+            ab_direct.affected_controller,
+            TargetController::SelfControl,
+            "Astral Barrier opponent attack redirected to direct attack must route to SelfControl"
+        );
+
+        let glow_moss = compile_card_text(
+            "If this card is attacking, you can change it to a direct attack instead.",
+            Some(CardType::MONSTER | CardType::EFFECT),
+            None,
+        );
+        let gm_direct = glow_moss
+            .all_visual_steps()
+            .into_iter()
+            .find(|s| s.sub_detail == SubActionDetail::DirectAttack)
+            .expect("Neo-Spacian Glow Moss must emit DirectAttack");
+        assert_eq!(
+            gm_direct.affected_controller,
+            TargetController::OpponentControl,
+            "Neo-Spacian Glow Moss player-owned attacking monster must stay OpponentControl"
+        );
     }
 }

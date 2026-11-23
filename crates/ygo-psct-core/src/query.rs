@@ -14350,6 +14350,19 @@ pub fn resolve_step_controllers_with_chunk(
         StepTiming::Cost => {
             if from_controller == TargetController::OpponentControl {
                 TargetController::OpponentControl
+            } else if action == ActionKind::PayLP {
+                if sem.actor == ClauseActor::Both
+                    || from_controller.is_either_or_both()
+                    || to_controller.is_either_or_both()
+                {
+                    TargetController::AllOnField
+                } else if sem.actor == ClauseActor::Opponent
+                    || to_controller == TargetController::OpponentControl
+                {
+                    TargetController::OpponentControl
+                } else {
+                    TargetController::SelfControl
+                }
             } else {
                 TargetController::Any
             }
@@ -14419,7 +14432,6 @@ pub fn finalize_step_controllers(
                 _ => TargetController::OpponentControl,
             };
         } else if step.affected_controller.is_specified()
-            && !matches!(step.action, ActionKind::DamageLP | ActionKind::RecoverLP)
             && !matches!(
                 step.move_reason,
                 Some(MoveReason::Draw | MoveReason::AddToHand | MoveReason::SpecialSummon)

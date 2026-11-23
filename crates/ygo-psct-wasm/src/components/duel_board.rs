@@ -6,8 +6,8 @@ use std::rc::Rc;
 use ygo_psct_core::db::CardIndex;
 use ygo_psct_core::types::{AffectedItemClass, ConjunctionKind, TargetController};
 use ygo_psct_core::visualizer::{
-    build_conjunction_playback_frames, ActionKind, CountSpec, DuelZone, MoveReason, StepTiming,
-    SubActionDetail, VisualStep,
+    build_conjunction_playback_frames, ActionKind, CountSpec, DeclarationKind, DuelPhase, DuelZone,
+    LpAmountSpec, MoveReason, StepTiming, SubActionDetail, VisualStep,
 };
 
 pub use ygo_psct_core::visualizer::is_xyz_material_active;
@@ -142,6 +142,282 @@ pub const CHAIN_LINK_NODE_W: i32 = 104;
 pub const CHAIN_LINK_NODE_H: i32 = 88;
 pub const CHAIN_LINK_NODE_X: i32 = CHAIN_LINK_NODE_CX - CHAIN_LINK_NODE_W / 2;
 pub const CHAIN_LINK_NODE_Y: i32 = CHAIN_LINK_NODE_CY - CHAIN_LINK_NODE_H / 2;
+
+/// Geometry for a corner HUD rail panel (Player LP, Opponent LP, or Turn/Phase Strip)
+/// positioned cleanly in the open corners flanking the Hand docks (`y = 14..80` and `y = 600..666`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HudPanelSpec {
+    pub x: i32,
+    pub y: i32,
+    pub w: i32,
+    pub h: i32,
+    pub cx: i32,
+    pub cy: i32,
+    /// Rim port where animated LP projectiles/siphons/lances attach cleanly.
+    pub port_x: i32,
+    pub port_y: i32,
+}
+
+/// Player LP HUD Rail in the bottom-left corner (below Extra Deck, left of Hand).
+pub const PLAYER_LP_HUD: HudPanelSpec = HudPanelSpec {
+    x: 22,
+    y: 600,
+    w: 186,
+    h: 66,
+    cx: 115,
+    cy: 633,
+    port_x: 115,
+    port_y: 600,
+};
+
+/// Opponent LP HUD Rail in the top-right corner (exact 180° point-symmetric mirror of `PLAYER_LP_HUD`).
+pub const OPP_LP_HUD: HudPanelSpec = HudPanelSpec {
+    x: PLAYMAT_WIDTH - 22 - 186,
+    y: PLAYMAT_HEIGHT - 600 - 66,
+    w: 186,
+    h: 66,
+    cx: PLAYMAT_WIDTH - 115,
+    cy: PLAYMAT_HEIGHT - 633,
+    port_x: PLAYMAT_WIDTH - 115,
+    port_y: (PLAYMAT_HEIGHT - 600 - 66) + 66,
+};
+
+/// Compact 6-phase Turn / Phase Strip (`DP · SP · MP1 · BP · MP2 · EP`) in the bottom-right corner
+/// directly below Player Deck and right of Player Hand.
+pub const PHASE_STRIP_HUD: HudPanelSpec = HudPanelSpec {
+    x: 512,
+    y: 600,
+    w: 186,
+    h: 66,
+    cx: 605,
+    cy: 633,
+    port_x: 605,
+    port_y: 600,
+};
+
+#[inline]
+pub const fn lp_hud_spec(side: BoardSide) -> HudPanelSpec {
+    match side {
+        BoardSide::Player => PLAYER_LP_HUD,
+        BoardSide::Opponent => OPP_LP_HUD,
+    }
+}
+
+/// Horizontal center of each phase pill (`DP`, `SP`, `MP1`, `BP`, `MP2`, `EP`) inside `PHASE_STRIP_HUD`.
+#[inline]
+pub const fn phase_pill_cx(phase: DuelPhase) -> i32 {
+    const PILL_CX: [i32; 6] = [532, 561, 590, 619, 648, 677];
+    PILL_CX[phase.index()]
+}
+
+/// Visual routing channel for a `VisualStep` so player-level LP actions, combat-to-LP mechanics,
+/// tabletop Center-Stage actions, and Turn/Phase manipulations never fall back to bogus MZ+S/T pulses.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LpRailVisualKind {
+    Burn,
+    Reflect,
+    Heal,
+    PayCost,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CombatLpVisualKind {
+    DirectAttack,
+    PiercingDamage,
+    PreventDamage,
+    DoubleDamage,
+    HalveDamage,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CenterStageWidgetKind {
+    CoinToss,
+    DiceRoll,
+    Declaration(DeclarationKind),
+    WinDuel {
+        turn_countdown: Option<u8>,
+        winner: BoardSide,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PhaseStripTarget {
+    Player,
+    Opponent,
+    Both,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PhaseStripVisualKind {
+    SkipPhase {
+        target_phase: Option<DuelPhase>,
+        skips_whole_turn: bool,
+        affected_players: PhaseStripTarget,
+    },
+    EndBattlePhase,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StepVisualChannel {
+    ZoneBoard,
+    LpRail(LpRailVisualKind),
+    CombatToLp(CombatLpVisualKind),
+    CenterStage(CenterStageWidgetKind),
+    PhaseStrip(PhaseStripVisualKind),
+}
+
+/// Classifies a `VisualStep` into its dedicated rendering channel on the 2D Duel Board.
+#[inline]
+pub const fn classify_step_visual_channel(step: &VisualStep) -> StepVisualChannel {
+    match step.action {
+        ActionKind::DamageLP => {
+            if matches!(step.sub_detail, SubActionDetail::ReflectDamage) {
+                StepVisualChannel::LpRail(LpRailVisualKind::Reflect)
+            } else {
+                StepVisualChannel::LpRail(LpRailVisualKind::Burn)
+            }
+        }
+        ActionKind::RecoverLP => StepVisualChannel::LpRail(LpRailVisualKind::Heal),
+        ActionKind::PayLP => StepVisualChannel::LpRail(LpRailVisualKind::PayCost),
+        ActionKind::RollOrCoin => {
+            if matches!(step.sub_detail, SubActionDetail::DiceRoll) {
+                StepVisualChannel::CenterStage(CenterStageWidgetKind::DiceRoll)
+            } else {
+                StepVisualChannel::CenterStage(CenterStageWidgetKind::CoinToss)
+            }
+        }
+        ActionKind::DeclareOrRule => match step.sub_detail {
+            SubActionDetail::DeclareCardOrType => StepVisualChannel::CenterStage(
+                CenterStageWidgetKind::Declaration(step.declaration_kind),
+            ),
+            SubActionDetail::WinDuel => {
+                let winner = match step.affected_controller {
+                    TargetController::OpponentControl => BoardSide::Opponent,
+                    _ => BoardSide::Player,
+                };
+                StepVisualChannel::CenterStage(CenterStageWidgetKind::WinDuel {
+                    turn_countdown: step.phase_timing.turn_countdown,
+                    winner,
+                })
+            }
+            SubActionDetail::SkipPhaseOrTurn => {
+                let affected_players = match step.affected_controller {
+                    TargetController::OpponentControl => PhaseStripTarget::Opponent,
+                    TargetController::AllOnField | TargetController::Either => {
+                        PhaseStripTarget::Both
+                    }
+                    _ => PhaseStripTarget::Player,
+                };
+                StepVisualChannel::PhaseStrip(PhaseStripVisualKind::SkipPhase {
+                    target_phase: step.phase_timing.target_phase,
+                    skips_whole_turn: step.phase_timing.skips_whole_turn,
+                    affected_players,
+                })
+            }
+            _ => StepVisualChannel::ZoneBoard,
+        },
+        ActionKind::BattleModifier => match step.sub_detail {
+            SubActionDetail::DirectAttack => {
+                StepVisualChannel::CombatToLp(CombatLpVisualKind::DirectAttack)
+            }
+            SubActionDetail::PiercingDamage => {
+                StepVisualChannel::CombatToLp(CombatLpVisualKind::PiercingDamage)
+            }
+            SubActionDetail::PreventDamage => {
+                StepVisualChannel::CombatToLp(CombatLpVisualKind::PreventDamage)
+            }
+            SubActionDetail::DoubleBattleDamage => {
+                StepVisualChannel::CombatToLp(CombatLpVisualKind::DoubleDamage)
+            }
+            SubActionDetail::HalveBattleDamage => {
+                StepVisualChannel::CombatToLp(CombatLpVisualKind::HalveDamage)
+            }
+            SubActionDetail::EndBattlePhase => {
+                StepVisualChannel::PhaseStrip(PhaseStripVisualKind::EndBattlePhase)
+            }
+            _ => StepVisualChannel::ZoneBoard,
+        },
+        _ => StepVisualChannel::ZoneBoard,
+    }
+}
+
+/// Resolves which player LP HUD rail(s) a player-level LP or combat-to-LP step targets,
+/// honoring `step.affected_controller` without falling back to Player zones on opponent burn/heal.
+#[inline]
+pub const fn resolve_lp_target_sides(step: &VisualStep) -> &'static [BoardSide] {
+    match step.affected_controller {
+        TargetController::OpponentControl => &[BoardSide::Opponent],
+        TargetController::SelfControl | TargetController::SelfCard => &[BoardSide::Player],
+        TargetController::Either | TargetController::AllOnField => &BoardSide::ALL,
+        TargetController::Any => match step.action {
+            ActionKind::DamageLP => &[BoardSide::Opponent],
+            ActionKind::BattleModifier => match step.sub_detail {
+                SubActionDetail::PreventDamage | SubActionDetail::HalveBattleDamage => {
+                    &[BoardSide::Player]
+                }
+                _ => &[BoardSide::Opponent],
+            },
+            _ => &[BoardSide::Player],
+        },
+    }
+}
+
+fn format_lp_delta_pill(step: &VisualStep, kind: LpRailVisualKind, side: BoardSide) -> String {
+    match kind {
+        LpRailVisualKind::Reflect => "REFLECT".to_string(),
+        LpRailVisualKind::Burn => match step.lp_amount {
+            LpAmountSpec::Exact(n) => format!("-{n} LP"),
+            LpAmountSpec::Split { self_lp, opp_lp } => {
+                let n = if side == BoardSide::Player {
+                    self_lp
+                } else {
+                    opp_lp
+                };
+                format!("-{n} LP")
+            }
+            LpAmountSpec::PerItem(n) => format!("-{n}× LP"),
+            LpAmountSpec::HalfLp => "-½ LP".to_string(),
+            LpAmountSpec::EqualAtk => "-ATK LP".to_string(),
+            LpAmountSpec::EqualDef => "-DEF LP".to_string(),
+            LpAmountSpec::EqualStat => "-STAT LP".to_string(),
+            LpAmountSpec::Variable | LpAmountSpec::Unspecified => "-LP".to_string(),
+        },
+        LpRailVisualKind::Heal => match step.lp_amount {
+            LpAmountSpec::Exact(n) => format!("+{n} LP"),
+            LpAmountSpec::Split { self_lp, opp_lp } => {
+                let n = if side == BoardSide::Player {
+                    self_lp
+                } else {
+                    opp_lp
+                };
+                format!("+{n} LP")
+            }
+            LpAmountSpec::PerItem(n) => format!("+{n}× LP"),
+            LpAmountSpec::HalfLp => "+½ LP".to_string(),
+            LpAmountSpec::EqualAtk => "+ATK LP".to_string(),
+            LpAmountSpec::EqualDef => "+DEF LP".to_string(),
+            LpAmountSpec::EqualStat => "+STAT LP".to_string(),
+            LpAmountSpec::Variable | LpAmountSpec::Unspecified => "+LP".to_string(),
+        },
+        LpRailVisualKind::PayCost => match step.lp_amount {
+            LpAmountSpec::Exact(n) => format!("-{n} LP"),
+            LpAmountSpec::Split { self_lp, opp_lp } => {
+                let n = if side == BoardSide::Player {
+                    self_lp
+                } else {
+                    opp_lp
+                };
+                format!("-{n} LP")
+            }
+            LpAmountSpec::PerItem(n) => format!("-{n}× LP"),
+            LpAmountSpec::HalfLp => "-½ LP".to_string(),
+            LpAmountSpec::EqualAtk => "-ATK LP".to_string(),
+            LpAmountSpec::EqualDef => "-DEF LP".to_string(),
+            LpAmountSpec::EqualStat => "-STAT LP".to_string(),
+            LpAmountSpec::Variable | LpAmountSpec::Unspecified => "PAY LP".to_string(),
+        },
+    }
+}
 
 /// Declarative geometry and rim-header layout for a single `(BoardSide, DuelZone)` on the 2-player playmat.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -611,6 +887,17 @@ pub fn expand_step_board_zones(
 
 /// Maps a `VisualStep` to its active source `(BoardSide, DuelZone)` set and destination `Option<(BoardSide, DuelZone)>`.
 pub fn resolve_step_zone_route(step: &VisualStep) -> StepZoneRoute {
+    // 0. Player-level LP, Combat-to-LP, Center-Stage tabletop, and Turn/Phase steps render on
+    // dedicated HUD rails / overlays and must never fall back to pulsing Monster + Spell/Trap zones.
+    if classify_step_visual_channel(step) != StepVisualChannel::ZoneBoard {
+        return StepZoneRoute {
+            sources: Vec::new(),
+            destination: None,
+            destinations: Vec::new(),
+            transitions: Vec::new(),
+        };
+    }
+
     // 1. Control change steps transition directly between Opponent and Player Monster Zones.
     if step.action == ActionKind::ChangeControl {
         let p_mz = BoardZoneKey::new(BoardSide::Player, DuelZone::MonsterZone);
@@ -1494,10 +1781,14 @@ fn resolve_step_anchor_slots(
     }
 }
 
-fn build_playmat_badge_obstacles(chain_link_active: bool) -> ([BadgeRect; 24], usize) {
-    // 1. Center-corridor side indicator (`▲ OPPONENT` / `▼ YOU`), shared EMZ slots, and optional Chain Link node
+fn build_playmat_badge_obstacles(
+    chain_link_active: bool,
+    center_stage_rect: Option<BadgeRect>,
+) -> ([BadgeRect; 28], usize) {
+    // 1. Center-corridor side indicator (`▲ OPPONENT` / `▼ YOU`), shared EMZ slots, optional Chain Link node,
+    //    optional Center-Stage tabletop widget, and the 3 corner HUD panels (Player LP, Opp LP, Phase Strip)
     // 2. Every visible zone's rim header strip (protects all titles, subtitles, and corner delta pills)
-    let mut obstacles = [BadgeRect::new(0, 0, 0, 0); 24];
+    let mut obstacles = [BadgeRect::new(0, 0, 0, 0); 28];
     let mut obs_len = 0usize;
     obstacles[obs_len] = BadgeRect::new(143, 322, 68, 36);
     obs_len += 1;
@@ -1514,11 +1805,128 @@ fn build_playmat_badge_obstacles(chain_link_active: bool) -> ([BadgeRect; 24], u
         );
         obs_len += 1;
     }
+    if let Some(cs_rect) = center_stage_rect {
+        obstacles[obs_len] = cs_rect;
+        obs_len += 1;
+    }
+    for hud in [PLAYER_LP_HUD, OPP_LP_HUD, PHASE_STRIP_HUD] {
+        obstacles[obs_len] = BadgeRect::new(hud.x, hud.y, hud.w, hud.h);
+        obs_len += 1;
+    }
     for spec in BOARD_ZONE_SPECS.iter() {
         obstacles[obs_len] = BadgeRect::new(spec.x, spec.rim_y, spec.w, spec.rim_h);
         obs_len += 1;
     }
     (obstacles, obs_len)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LpHudMood {
+    Idle,
+    Burn,
+    Reflect,
+    Heal,
+    PayCost,
+    Shield,
+    DirectHit,
+    PierceHit,
+    DoubleHit,
+    HalveHit,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LpHudState {
+    pub side: BoardSide,
+    pub mood: LpHudMood,
+    pub delta_label: Option<String>,
+    /// Visual LP gauge fill percentage (`0..=100`).
+    pub gauge_pct: u8,
+    /// Animated damage/drain/heal preview chunk percentage inside the LP gauge bar.
+    pub delta_pct: u8,
+}
+
+impl LpHudState {
+    const fn idle(side: BoardSide) -> Self {
+        Self {
+            side,
+            mood: LpHudMood::Idle,
+            delta_label: None,
+            gauge_pct: 100,
+            delta_pct: 0,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LpOverlayVisualKind {
+    Burn,
+    Reflect,
+    Heal,
+    PayCost,
+    DirectAttack,
+    PiercingDamage,
+    PreventDamage,
+    DoubleDamage,
+    HalveDamage,
+}
+
+impl LpOverlayVisualKind {
+    pub const fn id_slug(self) -> &'static str {
+        match self {
+            Self::Burn => "burn",
+            Self::Reflect => "reflect",
+            Self::Heal => "heal",
+            Self::PayCost => "pay",
+            Self::DirectAttack => "direct",
+            Self::PiercingDamage => "pierce",
+            Self::PreventDamage => "shield",
+            Self::DoubleDamage => "double",
+            Self::HalveDamage => "halve",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct LpTrajectoryOverlay {
+    pub key: String,
+    pub kind: LpOverlayVisualKind,
+    pub target_side: BoardSide,
+    pub d_path: String,
+    /// Mirror barrier reflection point `(x, y)` for `LpOverlayVisualKind::Reflect`.
+    pub mirror_pt: Option<(i32, i32)>,
+    /// Pierced horizontal DEF monster coordinate `(x, y)` for `LpOverlayVisualKind::PiercingDamage`.
+    pub pierce_def_pt: Option<(i32, i32)>,
+    /// Optional midpoint modifier coordinate `(x, y)` for `DoubleDamage` / `HalveDamage`.
+    pub modifier_pt: Option<(i32, i32)>,
+    pub impact_x: i32,
+    pub impact_y: i32,
+    pub stroke_color: &'static str,
+    pub badge_x: i32,
+    pub badge_y: i32,
+    pub badge_w: i32,
+    pub badge_text: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CenterStageOverlay {
+    pub kind: CenterStageWidgetKind,
+    pub rect: BadgeRect,
+    pub cx: i32,
+    pub cy: i32,
+    pub title: &'static str,
+    pub subtitle: String,
+    pub accent_color: &'static str,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct PhaseStripState {
+    pub active: bool,
+    pub skipped_phase: Option<DuelPhase>,
+    pub skips_whole_turn: bool,
+    pub ends_battle_phase: bool,
+    pub delayed_phase: Option<DuelPhase>,
+    pub affected_players: Option<PhaseStripTarget>,
+    pub header_label: String,
 }
 
 #[cfg_attr(test, derive(Debug))]
@@ -1527,6 +1935,11 @@ struct BoardOverlayGeometry {
     arcs: Vec<ArcTransition>,
     pulses: Vec<PulseIndicator>,
     chain_link_active: bool,
+    player_lp: LpHudState,
+    opp_lp: LpHudState,
+    lp_trajectories: Vec<LpTrajectoryOverlay>,
+    center_stage: Option<CenterStageOverlay>,
+    phase_strip: PhaseStripState,
     #[cfg(test)]
     port_totals: [usize; 16],
 }
@@ -1629,6 +2042,56 @@ fn build_board_overlays_with_context(
     build_board_overlays_with_flags(prior_steps, active_slice, &chain_flags)
 }
 
+fn compute_reflect_mirror_pt(side: BoardSide) -> (i32, i32) {
+    if side == BoardSide::Opponent {
+        // Centered in Player MZ slot body (`y = 410..488`), clearing the rim header (`394..410`) and EMZ (`305..375`).
+        (290, 438)
+    } else {
+        (PLAYMAT_WIDTH - 290, PLAYMAT_HEIGHT - 438)
+    }
+}
+
+fn compute_pierce_def_pt(side: BoardSide) -> (i32, i32) {
+    if side == BoardSide::Opponent {
+        (451, 235)
+    } else {
+        (269, 445)
+    }
+}
+
+fn compute_combat_modifier_ctrl_pt(side: BoardSide) -> (i32, i32) {
+    if side == BoardSide::Opponent {
+        (560, 210)
+    } else {
+        (160, 470)
+    }
+}
+
+fn compute_combat_modifier_pt(side: BoardSide) -> (i32, i32) {
+    let hud = lp_hud_spec(side);
+    let (sx, sy) = if side == BoardSide::Opponent {
+        (360, 445)
+    } else {
+        (360, 235)
+    };
+    let (dx, dy) = (hud.port_x, hud.port_y);
+    let (cx, cy) = compute_combat_modifier_ctrl_pt(side);
+    ((sx + 2 * cx + dx) / 4, (sy + 2 * cy + dy) / 4)
+}
+
+/// Bounding box covering the animated deflected incoming-damage sparks outside
+/// `#player-lp-hud` / `#opp-lp-hud` when `LpHudMood::Shield` (`PreventDamage`) is active.
+fn compute_prevent_damage_spark_rect(side: BoardSide) -> BadgeRect {
+    let hud = lp_hud_spec(side);
+    if side == BoardSide::Player {
+        // Sparks launch from `hud.y - 20` (with r=3.2 + stroke -> top ~`hud.y - 24`) down to `hud.y`.
+        BadgeRect::from_center(hud.cx, hud.y - 12, 98, 28)
+    } else {
+        // Mirrored: sparks launch from `hud.y + hud.h + 20` (bottom ~`hud.y + hud.h + 24`) up to `hud.y + hud.h`.
+        BadgeRect::from_center(hud.cx, hud.y + hud.h + 12, 98, 28)
+    }
+}
+
 fn build_board_overlays_with_flags(
     prior_steps: &[VisualStep],
     active_slice: &[VisualStep],
@@ -1637,12 +2100,76 @@ fn build_board_overlays_with_flags(
     let step_routes: Vec<StepZoneRoute> =
         active_slice.iter().map(resolve_step_zone_route).collect();
     let chain_link_active = chain_flags.iter().any(|&f| f);
+
+    // Pre-scan active_slice for any Center-Stage tabletop widget (Coin, Die, Declare, WinDuel)
+    // so its bounding rect is reserved in badge obstacles before placing floating pills.
+    let mut center_stage: Option<CenterStageOverlay> = None;
+    for step in active_slice {
+        if let StepVisualChannel::CenterStage(kind) = classify_step_visual_channel(step) {
+            let (cx, cy) = if chain_link_active {
+                (540, PLAYMAT_CENTER_Y)
+            } else {
+                (CHAIN_LINK_NODE_CX, CHAIN_LINK_NODE_CY)
+            };
+            let rect = BadgeRect::from_center(cx, cy, CHAIN_LINK_NODE_W, CHAIN_LINK_NODE_H);
+            let (title, subtitle, accent_color) = match kind {
+                CenterStageWidgetKind::CoinToss => {
+                    ("COIN TOSS", "HEADS / TAILS".to_string(), "#FBBF24")
+                }
+                CenterStageWidgetKind::DiceRoll => {
+                    ("DICE ROLL", "1D6 RESULT".to_string(), "#818CF8")
+                }
+                CenterStageWidgetKind::Declaration(dk) => {
+                    ("DECLARE", dk.label().to_string(), "#C084FC")
+                }
+                CenterStageWidgetKind::WinDuel {
+                    turn_countdown,
+                    winner: BoardSide::Opponent,
+                } => (
+                    "OPP VICTORY",
+                    match turn_countdown {
+                        Some(n) => format!("{n} TURNS • OPP WIN"),
+                        None => "OPPONENT WINS".to_string(),
+                    },
+                    "#FB7185",
+                ),
+                CenterStageWidgetKind::WinDuel {
+                    turn_countdown,
+                    winner: BoardSide::Player,
+                } => (
+                    "VICTORY",
+                    match turn_countdown {
+                        Some(n) => format!("{n} TURNS • WIN"),
+                        None => "WIN THE DUEL".to_string(),
+                    },
+                    "#FACC15",
+                ),
+            };
+            center_stage = Some(CenterStageOverlay {
+                kind,
+                rect,
+                cx,
+                cy,
+                title,
+                subtitle,
+                accent_color,
+            });
+            break;
+        }
+    }
+
     let anchor_slots = resolve_step_anchor_slots(active_slice, &step_routes, chain_flags);
-    let (obstacles, obs_len) = build_playmat_badge_obstacles(chain_link_active);
+    let (obstacles, obs_len) =
+        build_playmat_badge_obstacles(chain_link_active, center_stage.as_ref().map(|c| c.rect));
     let obs_slice = &obstacles[..obs_len];
 
+    let mut player_lp = LpHudState::idle(BoardSide::Player);
+    let mut opp_lp = LpHudState::idle(BoardSide::Opponent);
+    let mut lp_trajectories: Vec<LpTrajectoryOverlay> = Vec::new();
+    let mut phase_strip = PhaseStripState::default();
+
     let mut placed_badges: Vec<BadgeRect> =
-        Vec::with_capacity(anchor_slots.pulse_slots.len() + active_slice.len() + 1);
+        Vec::with_capacity(anchor_slots.pulse_slots.len() + active_slice.len() + 2);
 
     // Pre-reserve every physical-zone pulse circle bounding box so neither sibling pulse badges
     // nor co-located arc badges overlap any pulsing circle on the playmat.
@@ -1660,6 +2187,52 @@ fn build_board_overlays_with_flags(
                     placed_badges.push(circle_rect);
                 }
             }
+        }
+    }
+
+    // Pre-reserve every LP / Combat-to-LP midpoint anchor widget (`mirror_pt`, `pierce_def_pt`,
+    // `modifier_pt`) across `active_slice` so earlier steps' floating badges (which paint on the
+    // top-most `#board-lp-badge-layer`) never occlude a later sibling step's midpoint graphic.
+    for step in active_slice {
+        match classify_step_visual_channel(step) {
+            StepVisualChannel::LpRail(LpRailVisualKind::Reflect) => {
+                for &side in resolve_lp_target_sides(step) {
+                    let (mx, my) = compute_reflect_mirror_pt(side);
+                    let rect = BadgeRect::from_center(mx, my, 56, 34);
+                    if !placed_badges.contains(&rect) {
+                        placed_badges.push(rect);
+                    }
+                }
+            }
+            StepVisualChannel::CombatToLp(CombatLpVisualKind::PiercingDamage) => {
+                for &side in resolve_lp_target_sides(step) {
+                    let (px, py) = compute_pierce_def_pt(side);
+                    let rect = BadgeRect::from_center(px, py, 52, 36);
+                    if !placed_badges.contains(&rect) {
+                        placed_badges.push(rect);
+                    }
+                }
+            }
+            StepVisualChannel::CombatToLp(
+                CombatLpVisualKind::DoubleDamage | CombatLpVisualKind::HalveDamage,
+            ) => {
+                for &side in resolve_lp_target_sides(step) {
+                    let (mx, my) = compute_combat_modifier_pt(side);
+                    let rect = BadgeRect::from_center(mx, my, 38, 38);
+                    if !placed_badges.contains(&rect) {
+                        placed_badges.push(rect);
+                    }
+                }
+            }
+            StepVisualChannel::CombatToLp(CombatLpVisualKind::PreventDamage) => {
+                for &side in resolve_lp_target_sides(step) {
+                    let rect = compute_prevent_damage_spark_rect(side);
+                    if !placed_badges.contains(&rect) {
+                        placed_badges.push(rect);
+                    }
+                }
+            }
+            _ => {}
         }
     }
 
@@ -1691,6 +2264,425 @@ fn build_board_overlays_with_flags(
         let badge_text = format_step_overlay_badge(step, prev_causal, is_disjunctive);
         let badge_w = compute_floating_badge_width(&badge_text);
         let mut badge_text_opt = Some(badge_text);
+
+        // Always record delayed Standby/End Phase markers on the Turn/Phase Strip when present.
+        if let Some(dp) = step.phase_timing.delayed_phase {
+            phase_strip.active = true;
+            phase_strip.delayed_phase = Some(dp);
+            if phase_strip.header_label.is_empty() {
+                phase_strip.header_label = format!("DELAYED: {}", dp.short_label());
+            }
+        }
+
+        // Handle dedicated Player HUD Rail, Combat-to-LP, Center-Stage, and Phase Strip channels
+        // so they never fall through into generic zone pulses.
+        match classify_step_visual_channel(step) {
+            StepVisualChannel::LpRail(lp_kind) => {
+                let target_sides = resolve_lp_target_sides(step);
+                for (s_idx, &side) in target_sides.iter().enumerate() {
+                    let delta_pill = format_lp_delta_pill(step, lp_kind, side);
+                    let delta_pct: u8 = match step.lp_amount {
+                        LpAmountSpec::HalfLp => 50,
+                        LpAmountSpec::Exact(n) => ((n / 80).clamp(10, 50)) as u8,
+                        LpAmountSpec::Split { self_lp, opp_lp } => {
+                            let n = if side == BoardSide::Player {
+                                self_lp
+                            } else {
+                                opp_lp
+                            };
+                            ((n / 80).clamp(10, 50)) as u8
+                        }
+                        LpAmountSpec::PerItem(_) => 25,
+                        LpAmountSpec::EqualAtk
+                        | LpAmountSpec::EqualDef
+                        | LpAmountSpec::EqualStat => 30,
+                        LpAmountSpec::Variable | LpAmountSpec::Unspecified => 20,
+                    };
+                    let hud = lp_hud_spec(side);
+                    let lp_state = if side == BoardSide::Player {
+                        &mut player_lp
+                    } else {
+                        &mut opp_lp
+                    };
+                    lp_state.delta_label = Some(delta_pill);
+                    lp_state.delta_pct = delta_pct;
+                    match lp_kind {
+                        LpRailVisualKind::Burn => {
+                            lp_state.mood = LpHudMood::Burn;
+                            lp_state.gauge_pct = 100u8.saturating_sub(delta_pct);
+                        }
+                        LpRailVisualKind::Reflect => {
+                            lp_state.mood = LpHudMood::Reflect;
+                            lp_state.gauge_pct = 100u8.saturating_sub(delta_pct);
+                        }
+                        LpRailVisualKind::Heal => {
+                            lp_state.mood = LpHudMood::Heal;
+                            lp_state.gauge_pct = 100;
+                        }
+                        LpRailVisualKind::PayCost => {
+                            lp_state.mood = LpHudMood::PayCost;
+                            lp_state.gauge_pct = 100u8.saturating_sub(delta_pct);
+                        }
+                    }
+
+                    let (vis_kind, traj_color, d_path, mirror_pt, anchor_x, anchor_y) =
+                        match lp_kind {
+                            LpRailVisualKind::Burn => {
+                                let (sx, sy) = if target_sides.len() > 1 {
+                                    (PLAYMAT_CENTER_X, PLAYMAT_CENTER_Y)
+                                } else if side == BoardSide::Opponent {
+                                    (PLAYMAT_CENTER_X, 445)
+                                } else {
+                                    (PLAYMAT_CENTER_X, 235)
+                                };
+                                let (dx, dy) = (hud.port_x, hud.port_y);
+                                let (cx, cy) = if side == BoardSide::Opponent {
+                                    (520, 260)
+                                } else {
+                                    (200, 420)
+                                };
+                                (
+                                    LpOverlayVisualKind::Burn,
+                                    "#F43F5E",
+                                    format!("M {sx} {sy} Q {cx} {cy} {dx} {dy}"),
+                                    None,
+                                    (sx + 2 * cx + dx) / 4,
+                                    (sy + 2 * cy + dy) / 4,
+                                )
+                            }
+                            LpRailVisualKind::Reflect => {
+                                let (dx, dy) = (hud.port_x, hud.port_y);
+                                let mpt = compute_reflect_mirror_pt(side);
+                                if side == BoardSide::Opponent {
+                                    (
+                                        LpOverlayVisualKind::Reflect,
+                                        "#C084FC",
+                                        format!(
+                                            "M 360 235 L {} {} Q 470 250 {dx} {dy}",
+                                            mpt.0, mpt.1
+                                        ),
+                                        Some(mpt),
+                                        456,
+                                        252,
+                                    )
+                                } else {
+                                    (
+                                        LpOverlayVisualKind::Reflect,
+                                        "#C084FC",
+                                        format!(
+                                            "M 360 445 L {} {} Q 250 430 {dx} {dy}",
+                                            mpt.0, mpt.1
+                                        ),
+                                        Some(mpt),
+                                        PLAYMAT_WIDTH - 456,
+                                        PLAYMAT_HEIGHT - 252,
+                                    )
+                                }
+                            }
+                            LpRailVisualKind::Heal => {
+                                let (dx, dy) = (hud.port_x, hud.port_y);
+                                let (sx, sy, cx, cy) = if side == BoardSide::Player {
+                                    (160, 520, 128, 558)
+                                } else {
+                                    (560, 160, 592, 122)
+                                };
+                                (
+                                    LpOverlayVisualKind::Heal,
+                                    "#10B981",
+                                    format!("M {sx} {sy} Q {cx} {cy} {dx} {dy}"),
+                                    None,
+                                    (sx + 2 * cx + dx) / 4,
+                                    (sy + 2 * cy + dy) / 4,
+                                )
+                            }
+                            LpRailVisualKind::PayCost => {
+                                let (sx, sy) = (hud.port_x, hud.port_y);
+                                let (dx, dy, cx, cy) = if side == BoardSide::Player {
+                                    (360, 536, 224, 542)
+                                } else {
+                                    (360, 144, 496, 138)
+                                };
+                                (
+                                    LpOverlayVisualKind::PayCost,
+                                    "#F59E0B",
+                                    format!("M {sx} {sy} Q {cx} {cy} {dx} {dy}"),
+                                    None,
+                                    (sx + 2 * cx + dx) / 4,
+                                    (sy + 2 * cy + dy) / 4,
+                                )
+                            }
+                        };
+
+                    let show_b = s_idx == 0;
+                    let b_txt = if show_b {
+                        badge_text_opt.take().unwrap_or_default()
+                    } else {
+                        String::new()
+                    };
+                    let bw = if show_b {
+                        compute_floating_badge_width(&b_txt)
+                    } else {
+                        0
+                    };
+                    let (bx, by) = if show_b {
+                        let pos = resolve_collision_free_badge_pos(
+                            anchor_x,
+                            anchor_y,
+                            bw,
+                            18,
+                            obs_slice,
+                            &placed_badges,
+                        );
+                        placed_badges.push(BadgeRect::from_center(pos.0, pos.1, bw, 18));
+                        pos
+                    } else {
+                        (anchor_x, anchor_y)
+                    };
+
+                    lp_trajectories.push(LpTrajectoryOverlay {
+                        key: format!(
+                            "lp-traj-{step_offset}-{s_idx}-{}-{}",
+                            vis_kind.id_slug(),
+                            side.id_prefix()
+                        ),
+                        kind: vis_kind,
+                        target_side: side,
+                        d_path,
+                        mirror_pt,
+                        pierce_def_pt: None,
+                        modifier_pt: None,
+                        impact_x: hud.port_x,
+                        impact_y: hud.port_y,
+                        stroke_color: traj_color,
+                        badge_x: bx,
+                        badge_y: by,
+                        badge_w: bw,
+                        badge_text: b_txt,
+                    });
+                }
+                continue;
+            }
+            StepVisualChannel::CombatToLp(combat_kind) => {
+                let target_sides = resolve_lp_target_sides(step);
+                for (s_idx, &side) in target_sides.iter().enumerate() {
+                    let hud = lp_hud_spec(side);
+                    let lp_state = if side == BoardSide::Player {
+                        &mut player_lp
+                    } else {
+                        &mut opp_lp
+                    };
+                    let (vis_kind, traj_color, pill, mood, d_path, pierce_pt, mod_pt, ax, ay) =
+                        match combat_kind {
+                            CombatLpVisualKind::DirectAttack => {
+                                let (sx, sy) = if side == BoardSide::Opponent {
+                                    (360, 445)
+                                } else {
+                                    (360, 235)
+                                };
+                                let (dx, dy) = (hud.port_x, hud.port_y);
+                                let (cx, cy) = if side == BoardSide::Opponent {
+                                    (540, 230)
+                                } else {
+                                    (180, 450)
+                                };
+                                (
+                                    LpOverlayVisualKind::DirectAttack,
+                                    "#38BDF8",
+                                    "DIRECT ATK",
+                                    LpHudMood::DirectHit,
+                                    format!("M {sx} {sy} Q {cx} {cy} {dx} {dy}"),
+                                    None,
+                                    None,
+                                    (sx + 2 * cx + dx) / 4,
+                                    (sy + 2 * cy + dy) / 4,
+                                )
+                            }
+                            CombatLpVisualKind::PiercingDamage => {
+                                let def_pt = compute_pierce_def_pt(side);
+                                let (sx, sy) = if side == BoardSide::Opponent {
+                                    (360, 445)
+                                } else {
+                                    (360, 235)
+                                };
+                                let (ax, ay) = if side == BoardSide::Opponent {
+                                    (490, 168)
+                                } else {
+                                    (PLAYMAT_WIDTH - 490, PLAYMAT_HEIGHT - 168)
+                                };
+                                let (dx, dy) = (hud.port_x, hud.port_y);
+                                (
+                                    LpOverlayVisualKind::PiercingDamage,
+                                    "#F43F5E",
+                                    "PIERCE",
+                                    LpHudMood::PierceHit,
+                                    format!("M {sx} {sy} L {} {} L {dx} {dy}", def_pt.0, def_pt.1),
+                                    Some(def_pt),
+                                    None,
+                                    ax,
+                                    ay,
+                                )
+                            }
+                            CombatLpVisualKind::PreventDamage => (
+                                LpOverlayVisualKind::PreventDamage,
+                                "#22D3EE",
+                                "0 DMG",
+                                LpHudMood::Shield,
+                                String::new(),
+                                None,
+                                None,
+                                hud.cx,
+                                if side == BoardSide::Player { 556 } else { 124 },
+                            ),
+                            CombatLpVisualKind::DoubleDamage => {
+                                let (sx, sy) = if side == BoardSide::Opponent {
+                                    (360, 445)
+                                } else {
+                                    (360, 235)
+                                };
+                                let (dx, dy) = (hud.port_x, hud.port_y);
+                                let (cx, cy) = compute_combat_modifier_ctrl_pt(side);
+                                let (mx, my) = compute_combat_modifier_pt(side);
+                                let ay = if side == BoardSide::Opponent {
+                                    my - 32
+                                } else {
+                                    my + 32
+                                };
+                                (
+                                    LpOverlayVisualKind::DoubleDamage,
+                                    "#FB923C",
+                                    "×2 DMG",
+                                    LpHudMood::DoubleHit,
+                                    format!("M {sx} {sy} Q {cx} {cy} {dx} {dy}"),
+                                    None,
+                                    Some((mx, my)),
+                                    mx,
+                                    ay,
+                                )
+                            }
+                            CombatLpVisualKind::HalveDamage => {
+                                let (sx, sy) = if side == BoardSide::Opponent {
+                                    (360, 445)
+                                } else {
+                                    (360, 235)
+                                };
+                                let (dx, dy) = (hud.port_x, hud.port_y);
+                                let (cx, cy) = compute_combat_modifier_ctrl_pt(side);
+                                let (mx, my) = compute_combat_modifier_pt(side);
+                                let ay = if side == BoardSide::Opponent {
+                                    my - 32
+                                } else {
+                                    my + 32
+                                };
+                                (
+                                    LpOverlayVisualKind::HalveDamage,
+                                    "#818CF8",
+                                    "÷2 DMG",
+                                    LpHudMood::HalveHit,
+                                    format!("M {sx} {sy} Q {cx} {cy} {dx} {dy}"),
+                                    None,
+                                    Some((mx, my)),
+                                    mx,
+                                    ay,
+                                )
+                            }
+                        };
+
+                    lp_state.mood = mood;
+                    lp_state.delta_label = Some(pill.to_string());
+                    lp_state.delta_pct = match combat_kind {
+                        CombatLpVisualKind::PreventDamage => 0,
+                        CombatLpVisualKind::DoubleDamage => 45,
+                        CombatLpVisualKind::HalveDamage => 15,
+                        _ => 30,
+                    };
+                    lp_state.gauge_pct = 100u8.saturating_sub(lp_state.delta_pct);
+
+                    let show_b = s_idx == 0;
+                    let b_txt = if show_b {
+                        badge_text_opt.take().unwrap_or_default()
+                    } else {
+                        String::new()
+                    };
+                    let bw = if show_b {
+                        compute_floating_badge_width(&b_txt)
+                    } else {
+                        0
+                    };
+                    let (bx, by) = if show_b {
+                        let pos = resolve_collision_free_badge_pos(
+                            ax,
+                            ay,
+                            bw,
+                            18,
+                            obs_slice,
+                            &placed_badges,
+                        );
+                        placed_badges.push(BadgeRect::from_center(pos.0, pos.1, bw, 18));
+                        pos
+                    } else {
+                        (ax, ay)
+                    };
+
+                    lp_trajectories.push(LpTrajectoryOverlay {
+                        key: format!(
+                            "combat-lp-{step_offset}-{s_idx}-{}-{}",
+                            vis_kind.id_slug(),
+                            side.id_prefix()
+                        ),
+                        kind: vis_kind,
+                        target_side: side,
+                        d_path,
+                        mirror_pt: None,
+                        pierce_def_pt: pierce_pt,
+                        modifier_pt: mod_pt,
+                        impact_x: hud.port_x,
+                        impact_y: hud.port_y,
+                        stroke_color: traj_color,
+                        badge_x: bx,
+                        badge_y: by,
+                        badge_w: bw,
+                        badge_text: b_txt,
+                    });
+                }
+                continue;
+            }
+            StepVisualChannel::CenterStage(_) => {
+                // Center-Stage widget itself renders in `#center-stage-widget`; skip bogus zone pulse.
+                continue;
+            }
+            StepVisualChannel::PhaseStrip(ps_kind) => {
+                phase_strip.active = true;
+                match ps_kind {
+                    PhaseStripVisualKind::SkipPhase {
+                        target_phase,
+                        skips_whole_turn,
+                        affected_players,
+                    } => {
+                        phase_strip.skipped_phase = target_phase;
+                        phase_strip.skips_whole_turn = skips_whole_turn;
+                        phase_strip.affected_players = Some(affected_players);
+                        let who = match affected_players {
+                            PhaseStripTarget::Opponent => "OPP ",
+                            PhaseStripTarget::Both => "BOTH ",
+                            PhaseStripTarget::Player => "",
+                        };
+                        phase_strip.header_label = if skips_whole_turn {
+                            format!("{who}SKIP TURN")
+                        } else if let Some(tp) = target_phase {
+                            format!("{who}SKIP: {}", tp.short_label())
+                        } else {
+                            format!("{who}SKIP PHASE")
+                        };
+                    }
+                    PhaseStripVisualKind::EndBattlePhase => {
+                        phase_strip.ends_battle_phase = true;
+                        phase_strip.header_label = "END BATTLE PHASE".to_string();
+                    }
+                }
+                continue;
+            }
+            StepVisualChannel::ZoneBoard => {}
+        }
 
         if is_chain_link {
             let src_x = CHAIN_LINK_NODE_CX;
@@ -1912,6 +2904,11 @@ fn build_board_overlays_with_flags(
         arcs,
         pulses,
         chain_link_active,
+        player_lp,
+        opp_lp,
+        lp_trajectories,
+        center_stage,
+        phase_strip,
         #[cfg(test)]
         port_totals: anchor_slots.port_totals,
     }
@@ -1954,7 +2951,13 @@ fn step_action_verb(step: &VisualStep) -> &'static str {
                 }
             }
             ActionKind::PayLP => "Pay LP",
-            ActionKind::DamageLP => "Burn Damage",
+            ActionKind::DamageLP => {
+                if step.sub_detail == SubActionDetail::ReflectDamage {
+                    "Reflect Damage"
+                } else {
+                    "Burn Damage"
+                }
+            }
             ActionKind::RecoverLP => "Gain LP",
             ActionKind::ChangeStat => match step.sub_detail {
                 SubActionDetail::StatGain => "Gain ATK/DEF",
@@ -1974,11 +2977,34 @@ fn step_action_verb(step: &VisualStep) -> &'static str {
                 _ => "Change Control",
             },
             ActionKind::CounterAction => "Counter Action",
-            ActionKind::BattleModifier => "Battle Modifier",
+            ActionKind::BattleModifier => match step.sub_detail {
+                SubActionDetail::DirectAttack => "Direct Attack",
+                SubActionDetail::PiercingDamage => "Piercing Damage",
+                SubActionDetail::PreventDamage => "Prevent Damage",
+                SubActionDetail::DoubleBattleDamage => "Double Battle Damage",
+                SubActionDetail::HalveBattleDamage => "Halve Battle Damage",
+                SubActionDetail::EndBattlePhase => "End Battle Phase",
+                _ => "Battle Modifier",
+            },
             ActionKind::RevealOrLook => "Reveal / Inspect",
-            ActionKind::RollOrCoin => "Dice / Coin Effect",
+            ActionKind::RollOrCoin => match step.sub_detail {
+                SubActionDetail::CoinToss => "Toss a Coin",
+                SubActionDetail::DiceRoll => "Roll a Die",
+                _ => "Dice / Coin Effect",
+            },
             ActionKind::CopyOrChangeProperty => "Modify Property / Copy",
-            ActionKind::DeclareOrRule => "Declare / Rule Effect",
+            ActionKind::DeclareOrRule => match step.sub_detail {
+                SubActionDetail::DeclareCardOrType => "Declare Card / Property",
+                SubActionDetail::WinDuel => {
+                    if step.affected_controller == TargetController::OpponentControl {
+                        "Opponent Wins the Duel"
+                    } else {
+                        "Win the Duel"
+                    }
+                }
+                SubActionDetail::SkipPhaseOrTurn => "Skip Phase / Turn",
+                _ => "Declare / Rule Effect",
+            },
             a => a.as_str(),
         },
     }
@@ -2000,27 +3026,118 @@ pub fn format_friendly_step_title(step_num: usize, step: &VisualStep) -> String 
     let verb = step_action_verb(step);
     let from_str = format_zone_list(&step.from_zones, " or ");
 
-    if step.action == ActionKind::PayLP {
-        format!("Step {step_num}: Pay LP")
-    } else if step.action == ActionKind::RollOrCoin {
-        format!("Step {step_num}: Dice / Coin Effect")
-    } else if step.action == ActionKind::ChangeControl {
-        format!("Step {step_num}: {verb} on Monster Zone")
-    } else if step.move_reason == Some(MoveReason::SpecialSummon) {
-        format!("Step {step_num}: Special Summon from {from_str}")
-    } else if step.move_reason == Some(MoveReason::NormalSummon) {
-        format!("Step {step_num}: Normal Summon from {from_str}")
-    } else if step.move_reason == Some(MoveReason::AddToHand) {
-        format!("Step {step_num}: Add from {from_str} to Hand")
-    } else if step.move_reason == Some(MoveReason::Draw) {
-        format!("Step {step_num}: Draw from Deck to Hand")
-    } else if let Some(tz) = step.to_zone {
-        format!(
-            "Step {step_num}: {verb} from {from_str} to {}",
-            friendly_zone_name(tz)
-        )
-    } else {
-        format!("Step {step_num}: {verb} on {from_str}")
+    match classify_step_visual_channel(step) {
+        StepVisualChannel::LpRail(lp_kind) => {
+            let sides = resolve_lp_target_sides(step);
+            let who = match sides {
+                [BoardSide::Opponent] => "Opponent LP",
+                [BoardSide::Player] => "Player LP",
+                _ => "Both Players' LP",
+            };
+            match lp_kind {
+                LpRailVisualKind::PayCost => format!("Step {step_num}: Pay LP ({who})"),
+                LpRailVisualKind::Heal => format!("Step {step_num}: Gain LP ({who})"),
+                LpRailVisualKind::Reflect => format!("Step {step_num}: Reflect Damage → {who}"),
+                LpRailVisualKind::Burn => format!("Step {step_num}: Burn Damage → {who}"),
+            }
+        }
+        StepVisualChannel::CombatToLp(_) => format!("Step {step_num}: {verb}"),
+        StepVisualChannel::CenterStage(_) => format!("Step {step_num}: {verb}"),
+        StepVisualChannel::PhaseStrip(_) => format!("Step {step_num}: {verb}"),
+        StepVisualChannel::ZoneBoard => {
+            if step.action == ActionKind::ChangeControl {
+                format!("Step {step_num}: {verb} on Monster Zone")
+            } else if step.move_reason == Some(MoveReason::SpecialSummon) {
+                format!("Step {step_num}: Special Summon from {from_str}")
+            } else if step.move_reason == Some(MoveReason::NormalSummon) {
+                format!("Step {step_num}: Normal Summon from {from_str}")
+            } else if step.move_reason == Some(MoveReason::AddToHand) {
+                format!("Step {step_num}: Add from {from_str} to Hand")
+            } else if step.move_reason == Some(MoveReason::Draw) {
+                format!("Step {step_num}: Draw from Deck to Hand")
+            } else if let Some(tz) = step.to_zone {
+                format!(
+                    "Step {step_num}: {verb} from {from_str} to {}",
+                    friendly_zone_name(tz)
+                )
+            } else {
+                format!("Step {step_num}: {verb} on {from_str}")
+            }
+        }
+    }
+}
+
+fn format_step_zone_tag(step: &VisualStep, is_cl_step: bool) -> String {
+    if is_cl_step {
+        return if let Some(tz) = step.to_zone {
+            format!("Chain Link → {}", friendly_zone_name(tz))
+        } else {
+            "Chain Link (Any Zone)".to_string()
+        };
+    }
+    match classify_step_visual_channel(step) {
+        StepVisualChannel::LpRail(lp_kind) => {
+            let sides = resolve_lp_target_sides(step);
+            let who = match sides {
+                [BoardSide::Opponent] => "Opponent LP",
+                [BoardSide::Player] => "Player LP",
+                _ => "Both LP",
+            };
+            match lp_kind {
+                LpRailVisualKind::PayCost => format!("{who} → Cost"),
+                LpRailVisualKind::Reflect => format!("Reflect → {who}"),
+                LpRailVisualKind::Heal => format!("Heal → {who}"),
+                LpRailVisualKind::Burn => format!("Burn → {who}"),
+            }
+        }
+        StepVisualChannel::CombatToLp(ck) => {
+            let sides = resolve_lp_target_sides(step);
+            let who = match sides {
+                [BoardSide::Opponent] => "Opponent LP",
+                [BoardSide::Player] => "Player LP",
+                _ => "Both LP",
+            };
+            match ck {
+                CombatLpVisualKind::DirectAttack => format!("Monster → {who}"),
+                CombatLpVisualKind::PiercingDamage => format!("DEF Monster → {who}"),
+                CombatLpVisualKind::PreventDamage => "LP Shield (0 DMG)".to_string(),
+                CombatLpVisualKind::DoubleDamage => "Combat → LP (×2)".to_string(),
+                CombatLpVisualKind::HalveDamage => "Combat → LP (÷2)".to_string(),
+            }
+        }
+        StepVisualChannel::CenterStage(kind) => match kind {
+            CenterStageWidgetKind::CoinToss => "Center Stage • Coin Toss".to_string(),
+            CenterStageWidgetKind::DiceRoll => "Center Stage • Dice Roll".to_string(),
+            CenterStageWidgetKind::Declaration(dk) => format!("Center Stage • {}", dk.label()),
+            CenterStageWidgetKind::WinDuel {
+                winner: BoardSide::Opponent,
+                ..
+            } => "Center Stage • Opponent Wins".to_string(),
+            CenterStageWidgetKind::WinDuel {
+                winner: BoardSide::Player,
+                ..
+            } => "Center Stage • Win Duel".to_string(),
+        },
+        StepVisualChannel::PhaseStrip(ps) => match ps {
+            PhaseStripVisualKind::EndBattlePhase => "Phase Strip • End BP".to_string(),
+            PhaseStripVisualKind::SkipPhase {
+                target_phase: Some(p),
+                ..
+            } => format!("Phase Strip • Skip {}", p.short_label()),
+            PhaseStripVisualKind::SkipPhase {
+                skips_whole_turn: true,
+                ..
+            } => "Phase Strip • Skip Turn".to_string(),
+            PhaseStripVisualKind::SkipPhase { .. } => "Phase Strip • Skip Phase".to_string(),
+        },
+        StepVisualChannel::ZoneBoard => {
+            let from_str = format_zone_list(&step.from_zones, " / ");
+            if let Some(tz) = step.to_zone {
+                format!("{from_str} → {}", friendly_zone_name(tz))
+            } else {
+                from_str
+            }
+        }
     }
 }
 
@@ -2080,6 +3197,11 @@ pub fn DuelBoardView(
         arcs,
         pulses,
         chain_link_active,
+        player_lp,
+        opp_lp,
+        lp_trajectories,
+        center_stage,
+        phase_strip,
         ..
     } = build_board_overlays_with_flags(prior_steps, active_slice, active_chain_link_flags);
 
@@ -2281,6 +3403,83 @@ pub fn DuelBoardView(
                             orient: "auto-start-reverse",
                             path { d: "M 0 1 L 10 5 L 0 9 z", fill: "#38BDF8" }
                         }
+                        marker {
+                            id: "arrow-burn",
+                            view_box: "0 0 10 10",
+                            "refX": "7",
+                            "refY": "5",
+                            "markerWidth": "6",
+                            "markerHeight": "6",
+                            orient: "auto-start-reverse",
+                            path { d: "M 0 1 L 10 5 L 0 9 z", fill: "#F43F5E" }
+                        }
+                        marker {
+                            id: "arrow-heal",
+                            view_box: "0 0 10 10",
+                            "refX": "7",
+                            "refY": "5",
+                            "markerWidth": "6",
+                            "markerHeight": "6",
+                            orient: "auto-start-reverse",
+                            path { d: "M 0 1 L 10 5 L 0 9 z", fill: "#10B981" }
+                        }
+                        marker {
+                            id: "arrow-reflect",
+                            view_box: "0 0 10 10",
+                            "refX": "7",
+                            "refY": "5",
+                            "markerWidth": "6",
+                            "markerHeight": "6",
+                            orient: "auto-start-reverse",
+                            path { d: "M 0 1 L 10 5 L 0 9 z", fill: "#C084FC" }
+                        }
+                        marker {
+                            id: "arrow-double",
+                            view_box: "0 0 10 10",
+                            "refX": "7",
+                            "refY": "5",
+                            "markerWidth": "6",
+                            "markerHeight": "6",
+                            orient: "auto-start-reverse",
+                            path { d: "M 0 1 L 10 5 L 0 9 z", fill: "#FB923C" }
+                        }
+                        marker {
+                            id: "arrow-halve",
+                            view_box: "0 0 10 10",
+                            "refX": "7",
+                            "refY": "5",
+                            "markerWidth": "6",
+                            "markerHeight": "6",
+                            orient: "auto-start-reverse",
+                            path { d: "M 0 1 L 10 5 L 0 9 z", fill: "#818CF8" }
+                        }
+                        radialGradient {
+                            id: "burn-orb-grad",
+                            cx: "50%",
+                            cy: "50%",
+                            r: "50%",
+                            stop { offset: "0%", "stop-color": "#FEF08A" }
+                            stop { offset: "45%", "stop-color": "#FB7185" }
+                            stop { offset: "100%", "stop-color": "#E11D48", "stop-opacity": "0" }
+                        }
+                        radialGradient {
+                            id: "victory-sun-grad",
+                            cx: "50%",
+                            cy: "50%",
+                            r: "50%",
+                            stop { offset: "0%", "stop-color": "#FEF08A", "stop-opacity": "0.95" }
+                            stop { offset: "55%", "stop-color": "#F59E0B", "stop-opacity": "0.4" }
+                            stop { offset: "100%", "stop-color": "#F59E0B", "stop-opacity": "0" }
+                        }
+                        radialGradient {
+                            id: "opp-victory-sun-grad",
+                            cx: "50%",
+                            cy: "50%",
+                            r: "50%",
+                            stop { offset: "0%", "stop-color": "#FDA4AF", "stop-opacity": "0.95" }
+                            stop { offset: "55%", "stop-color": "#E11D48", "stop-opacity": "0.42" }
+                            stop { offset: "100%", "stop-color": "#E11D48", "stop-opacity": "0" }
+                        }
                     }
 
                     // Outer 2-Player Playmat Frame & Bevel
@@ -2337,7 +3536,7 @@ pub fn DuelBoardView(
                         "stroke-width": "1.2",
                         "stroke-dasharray": "5 4",
                     }
-                    if !chain_link_active {
+                    if !chain_link_active && center_stage.is_none() {
                         line {
                             x1: "306",
                             y1: "{PLAYMAT_CENTER_Y}",
@@ -2580,6 +3779,11 @@ pub fn DuelBoardView(
                         }
                     }
 
+                    // Dedicated Player & Opponent LP HUD Rails + Compact Turn/Phase Strip
+                    {render_lp_hud_svg(&opp_lp)}
+                    {render_lp_hud_svg(&player_lp)}
+                    {render_phase_strip_svg(&phase_strip)}
+
                     // Center-Corridor Floating Chain Link / Activated Card (`Any Zone`) Node frame
                     // (Header & footer labels render above arc halos in `#chain-link-node-labels` below.)
                     if chain_link_active {
@@ -2759,6 +3963,30 @@ pub fn DuelBoardView(
                         }
                     }
 
+                    // Animated LP, Burn/Heal/Pay, Reflect & Combat-to-LP Overlay Layer
+                    // First pass renders all trajectory geometry, halos, and kinetic projectiles;
+                    // second pass renders all floating badge pills on top so no sibling arrow or
+                    // dark backdrop halo can ever occlude a badge label.
+                    if !lp_trajectories.is_empty() {
+                        g { id: "board-lp-overlay-layer",
+                            for traj in &lp_trajectories {
+                                {render_lp_trajectory_svg(traj)}
+                            }
+                            g { id: "board-lp-badge-layer",
+                                for traj in &lp_trajectories {
+                                    if !traj.badge_text.is_empty() {
+                                        {render_lp_trajectory_badge_svg(traj)}
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    // Center-Stage Tabletop Overlay Widget (Coin Toss, Dice Roll, Declare, Win Condition)
+                    if let Some(cs) = center_stage {
+                        {render_center_stage_svg(&cs)}
+                    }
+
                     // Render Chain Link header & footer labels above arc strokes/halos so text stays crisp
                     if chain_link_active {
                         g {
@@ -2868,20 +4096,7 @@ pub fn DuelBoardView(
                             } else {
                                 format_friendly_step_title(idx + 1, step)
                             };
-                            let zone_str = if is_cl_step {
-                                if let Some(tz) = step.to_zone {
-                                    format!("Chain Link → {}", friendly_zone_name(tz))
-                                } else {
-                                    "Chain Link (Any Zone)".to_string()
-                                }
-                            } else {
-                                let from_str = format_zone_list(&step.from_zones, " / ");
-                                if let Some(tz) = step.to_zone {
-                                    format!("{from_str} → {}", friendly_zone_name(tz))
-                                } else {
-                                    from_str
-                                }
-                            };
+                            let zone_str = format_step_zone_tag(step, is_cl_step);
                             let conj_label = match step.conjunction {
                                 Some(ConjunctionKind::AndIfYouDo) => "and if you do (same time)",
                                 Some(ConjunctionKind::Then) => "then (next step)",
@@ -2936,6 +4151,1271 @@ pub fn DuelBoardView(
             }
 
             {children}
+        }
+    }
+}
+
+/// Renders a dedicated Opponent (top-right) or Player (bottom-left) LP HUD Rail with animated
+/// LP gauge bar, delta flash pill, and hexagonal damage-prevention shield when active.
+fn render_lp_hud_svg(state: &LpHudState) -> Element {
+    let hud = lp_hud_spec(state.side);
+    let is_opp = state.side == BoardSide::Opponent;
+    let dom_id = if is_opp {
+        "opp-lp-hud"
+    } else {
+        "player-lp-hud"
+    };
+    let header_title = if is_opp { "OPPONENT LP" } else { "PLAYER LP" };
+    let is_active = state.mood != LpHudMood::Idle;
+
+    let (stroke_col, bar_col, delta_bg, delta_fg, mood_slug) = match state.mood {
+        LpHudMood::Idle => (
+            if is_opp { "#5B3256" } else { "#274463" },
+            if is_opp { "#E11D48" } else { "#0284C7" },
+            "#0F172A",
+            "#94A3B8",
+            "idle",
+        ),
+        LpHudMood::Burn | LpHudMood::DirectHit | LpHudMood::PierceHit => {
+            ("#F43F5E", "#F43F5E", "#3B0A18", "#FDA4AF", "burn")
+        }
+        LpHudMood::Reflect => ("#C084FC", "#A855F7", "#2A1042", "#E9D5FF", "reflect"),
+        LpHudMood::Heal => ("#10B981", "#10B981", "#052E23", "#6EE7B7", "heal"),
+        LpHudMood::PayCost => ("#F59E0B", "#F59E0B", "#311C06", "#FDE68A", "pay"),
+        LpHudMood::Shield => ("#22D3EE", "#06B6D4", "#082F49", "#67E8F9", "shield"),
+        LpHudMood::DoubleHit => ("#FB923C", "#F97316", "#381605", "#FDBA74", "double"),
+        LpHudMood::HalveHit => ("#818CF8", "#6366F1", "#1B1B4B", "#C7D2FE", "halve"),
+    };
+
+    let track_x = hud.x + 12;
+    let track_y = hud.y + 42;
+    let track_w = hud.w - 24;
+    let track_h = 11;
+    let fill_w = ((track_w as u32 * state.gauge_pct as u32) / 100) as i32;
+    let delta_w = ((track_w as u32 * state.delta_pct as u32) / 100) as i32;
+    let delta_x = match state.mood {
+        LpHudMood::Heal => (track_x + track_w - delta_w).max(track_x),
+        _ => (track_x + fill_w).min(track_x + track_w - delta_w),
+    };
+    let delta_chunk_fill = match state.mood {
+        LpHudMood::Heal => "#34D399",
+        LpHudMood::PayCost => "#FBBF24",
+        LpHudMood::Reflect => "#C084FC",
+        LpHudMood::DoubleHit => "#FB923C",
+        LpHudMood::HalveHit => "#818CF8",
+        _ => "#FB7185",
+    };
+
+    rsx! {
+        g {
+            id: "{dom_id}",
+            class: if is_active { "lp-hud-rail lp-hud-active" } else { "lp-hud-rail" },
+            "data-lp-side": "{state.side.id_prefix()}",
+            "data-lp-mood": "{mood_slug}",
+            "data-lp-delta": "{state.delta_label.as_deref().unwrap_or(\"\")}",
+
+            // Rail Panel Body
+            rect {
+                x: "{hud.x}",
+                y: "{hud.y}",
+                width: "{hud.w}",
+                height: "{hud.h}",
+                rx: "8",
+                fill: if is_opp { "rgba(24, 14, 32, 0.92)" } else { "rgba(11, 22, 40, 0.92)" },
+                stroke: "{stroke_col}",
+                "stroke-width": if is_active { "2.2" } else { "1.3" },
+            }
+            // Rim Header Strip
+            rect {
+                x: "{hud.x + 1}",
+                y: "{hud.y + 1}",
+                width: "{hud.w - 2}",
+                height: "17",
+                rx: "6",
+                fill: "rgba(6, 10, 20, 0.85)",
+                stroke: "none",
+            }
+            // Heart / Life-Meter Emblem
+            circle {
+                cx: "{hud.x + 13}",
+                cy: "{hud.y + 10}",
+                r: "4",
+                fill: "{bar_col}",
+            }
+            text {
+                x: "{hud.x + 22}",
+                y: "{hud.y + 13}",
+                "text-anchor": "start",
+                fill: if is_opp { "#FCE7F3" } else { "#E0F2FE" },
+                "font-size": "8",
+                "font-weight": "800",
+                "letter-spacing": "0.05em",
+                "{header_title}"
+            }
+
+            // Baseline 8000 LP Readout
+            text {
+                x: "{hud.x + 12}",
+                y: "{hud.y + 34}",
+                "text-anchor": "start",
+                fill: if is_active { "#F8FAFC" } else { "#CBD5E1" },
+                "font-size": "13",
+                "font-family": "monospace",
+                "font-weight": "800",
+                "8000"
+            }
+            text {
+                x: "{hud.x + 50}",
+                y: "{hud.y + 34}",
+                "text-anchor": "start",
+                fill: "#64748B",
+                "font-size": "7.5",
+                "font-weight": "700",
+                "LP"
+            }
+
+            // Active Delta / Status Pill
+            if let Some(delta_txt) = state.delta_label.as_deref() {
+                {
+                    let char_len = delta_txt.chars().count() as i32;
+                    let pw = (char_len * 6 + 12).clamp(44, 84);
+                    let px = hud.x + hud.w - pw - 8;
+                    let py = hud.y + 21;
+                    rsx! {
+                        rect {
+                            x: "{px}",
+                            y: "{py}",
+                            width: "{pw}",
+                            height: "16",
+                            rx: "4",
+                            fill: "{delta_bg}",
+                            stroke: "{stroke_col}",
+                            "stroke-width": "1.2",
+                        }
+                        text {
+                            x: "{px + pw / 2}",
+                            y: "{py + 11}",
+                            "text-anchor": "middle",
+                            fill: "{delta_fg}",
+                            "font-size": "8.2",
+                            "font-family": "monospace",
+                            "font-weight": "800",
+                            "{delta_txt}"
+                        }
+                    }
+                }
+            }
+
+            // Segmented LP Gauge Track & Animated Delta Bar
+            rect {
+                x: "{track_x}",
+                y: "{track_y}",
+                width: "{track_w}",
+                height: "{track_h}",
+                rx: "3.5",
+                fill: "rgba(15, 23, 42, 0.95)",
+                stroke: "rgba(71, 85, 105, 0.65)",
+                "stroke-width": "1",
+            }
+            if fill_w > 0 {
+                rect {
+                    x: "{track_x + 1}",
+                    y: "{track_y + 1}",
+                    width: "{(fill_w - 2).max(2)}",
+                    height: "{track_h - 2}",
+                    rx: "2.5",
+                    fill: "{bar_col}",
+                    "fill-opacity": if is_active { "0.92" } else { "0.62" },
+                }
+            }
+            if is_active && delta_w > 0 {
+                rect {
+                    class: "duel-anim-delta-pulse",
+                    x: "{delta_x}",
+                    y: "{track_y + 1}",
+                    width: "{delta_w.max(4)}",
+                    height: "{track_h - 2}",
+                    rx: "2.5",
+                    fill: "{delta_chunk_fill}",
+                    opacity: "0.85",
+                }
+            }
+
+            // Shimmering Hexagonal Energy Barrier Overlay for PreventDamage (`0 DMG`)
+            if state.mood == LpHudMood::Shield {
+                g { class: "duel-anim-shield-pulse",
+                    polygon {
+                        points: "{hud.x + 6},{hud.cy} {hud.x + 28},{hud.y + 4} {hud.x + hud.w - 28},{hud.y + 4} {hud.x + hud.w - 6},{hud.cy} {hud.x + hud.w - 28},{hud.y + hud.h - 4} {hud.x + 28},{hud.y + hud.h - 4}",
+                        fill: "rgba(34, 211, 238, 0.14)",
+                        stroke: "#22D3EE",
+                        "stroke-width": "1.8",
+                        "stroke-dasharray": "6 3",
+                    }
+                    // Deflected incoming damage sparks bouncing off the hexagonal shield
+                    g { class: "duel-kinetic-layer",
+                        circle {
+                            r: "3.2",
+                            fill: "#FB7185",
+                            stroke: "#FEF08A",
+                            "stroke-width": "0.8",
+                            animateMotion {
+                                dur: "1.05s",
+                                "repeatCount": "indefinite",
+                                path: if is_opp {
+                                    format!("M {} {} L {} {} L {} {}", hud.cx - 30, hud.y + hud.h + 20, hud.cx - 10, hud.y + hud.h, hud.cx - 44, hud.y + hud.h + 11)
+                                } else {
+                                    format!("M {} {} L {} {} L {} {}", hud.cx + 30, hud.y - 20, hud.cx + 10, hud.y, hud.cx + 44, hud.y - 11)
+                                },
+                            }
+                            animate {
+                                "attributeName": "opacity",
+                                values: "0;1;1;0",
+                                dur: "1.05s",
+                                "repeatCount": "indefinite",
+                            }
+                        }
+                        circle {
+                            r: "2.8",
+                            fill: "#F43F5E",
+                            animateMotion {
+                                dur: "1.05s",
+                                begin: "-0.6s",
+                                "repeatCount": "indefinite",
+                                path: if is_opp {
+                                    format!("M {} {} L {} {} L {} {}", hud.cx + 28, hud.y + hud.h + 20, hud.cx + 12, hud.y + hud.h, hud.cx + 44, hud.y + hud.h + 10)
+                                } else {
+                                    format!("M {} {} L {} {} L {} {}", hud.cx - 28, hud.y - 20, hud.cx - 12, hud.y, hud.cx - 44, hud.y - 10)
+                                },
+                            }
+                            animate {
+                                "attributeName": "opacity",
+                                values: "0;1;1;0",
+                                dur: "1.05s",
+                                begin: "-0.6s",
+                                "repeatCount": "indefinite",
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Renders living SVG trajectory animations for Burn, Heal, Pay LP, Damage Reflection,
+/// Direct Attack, Piercing Damage, Prevent Damage, Double Damage, and Halve Damage.
+fn render_lp_trajectory_svg(traj: &LpTrajectoryOverlay) -> Element {
+    let burn_orb_dur = if traj.kind == LpOverlayVisualKind::Reflect {
+        "1.3s"
+    } else {
+        "1.1s"
+    };
+    let burn_trail_begin = if traj.kind == LpOverlayVisualKind::Reflect {
+        "-1.16s"
+    } else {
+        "-0.96s"
+    };
+    let heal_delays = ["0s", "-0.77s", "-0.39s"];
+    let pay_delays = ["0s", "-0.58s"];
+    let marker_url = match traj.kind {
+        LpOverlayVisualKind::Burn | LpOverlayVisualKind::PiercingDamage => "url(#arrow-burn)",
+        LpOverlayVisualKind::Heal => "url(#arrow-heal)",
+        LpOverlayVisualKind::PayCost => "url(#arrow-cost)",
+        LpOverlayVisualKind::Reflect => "url(#arrow-reflect)",
+        LpOverlayVisualKind::DirectAttack => "url(#arrow-effect)",
+        LpOverlayVisualKind::DoubleDamage => "url(#arrow-double)",
+        LpOverlayVisualKind::HalveDamage => "url(#arrow-halve)",
+        LpOverlayVisualKind::PreventDamage => "",
+    };
+
+    let stroke_w = match traj.kind {
+        LpOverlayVisualKind::DoubleDamage => "4.4",
+        LpOverlayVisualKind::HalveDamage => "2.4",
+        _ => "3.2",
+    };
+
+    rsx! {
+        g { key: "{traj.key}", class: "lp-trajectory-group",
+            // Main trajectory path (omitted for pure PreventDamage shield)
+            if !traj.d_path.is_empty() {
+                path {
+                    d: "{traj.d_path}",
+                    fill: "none",
+                    stroke: "rgba(7, 11, 20, 0.85)",
+                    "stroke-width": "6.5",
+                    "stroke-linecap": "round",
+                }
+                path {
+                    d: "{traj.d_path}",
+                    fill: "none",
+                    stroke: "{traj.stroke_color}",
+                    "stroke-width": "{stroke_w}",
+                    "stroke-dasharray": if matches!(traj.kind, LpOverlayVisualKind::PayCost | LpOverlayVisualKind::Heal) { "5 4" } else { "none" },
+                    "stroke-linecap": "round",
+                    "marker-end": "{marker_url}",
+                }
+            }
+
+            // Shimmering Mirror Barrier for Damage Reflection (Dimension Wall, Mikanko)
+            if let Some((mx, my)) = traj.mirror_pt {
+                g { class: "lp-mirror-barrier",
+                    line {
+                        class: "duel-anim-mirror-shimmer",
+                        x1: "{mx - 24}",
+                        y1: "{my + 12}",
+                        x2: "{mx + 24}",
+                        y2: "{my - 12}",
+                        stroke: "#E0F2FE",
+                        "stroke-width": "5",
+                        "stroke-linecap": "round",
+                        "stroke-opacity": "0.85",
+                    }
+                    line {
+                        x1: "{mx - 24}",
+                        y1: "{my + 12}",
+                        x2: "{mx + 24}",
+                        y2: "{my - 12}",
+                        stroke: "#38BDF8",
+                        "stroke-width": "2",
+                        "stroke-linecap": "round",
+                    }
+                    circle {
+                        class: "duel-kinetic-layer",
+                        cx: "{mx}",
+                        cy: "{my}",
+                        r: "5",
+                        fill: "none",
+                        stroke: "#E9D5FF",
+                        "stroke-width": "1.8",
+                        animate {
+                            "attributeName": "r",
+                            values: "3;15;3",
+                            dur: "1.3s",
+                            "repeatCount": "indefinite",
+                        }
+                        animate {
+                            "attributeName": "opacity",
+                            values: "0.95;0;0.95",
+                            dur: "1.3s",
+                            "repeatCount": "indefinite",
+                        }
+                    }
+                }
+            }
+
+            // Horizontal DEF-Position Monster Card + Shatter Burst for PiercingDamage
+            if let Some((px, py)) = traj.pierce_def_pt {
+                g { class: "lp-pierce-def-slot",
+                    rect {
+                        x: "{px - 22}",
+                        y: "{py - 14}",
+                        width: "44",
+                        height: "28",
+                        rx: "3",
+                        fill: "rgba(30, 41, 59, 0.92)",
+                        stroke: "#FDA4AF",
+                        "stroke-width": "1.5",
+                    }
+                    text {
+                        x: "{px}",
+                        y: "{py + 3}",
+                        "text-anchor": "middle",
+                        fill: "#FECDD3",
+                        "font-size": "7.5",
+                        "font-weight": "800",
+                        "DEF"
+                    }
+                    // Shatter cross lines & burst ring
+                    line {
+                        x1: "{px - 10}",
+                        y1: "{py - 10}",
+                        x2: "{px + 10}",
+                        y2: "{py + 10}",
+                        stroke: "#FEF08A",
+                        "stroke-width": "1.6",
+                    }
+                    line {
+                        x1: "{px + 10}",
+                        y1: "{py - 10}",
+                        x2: "{px - 10}",
+                        y2: "{py + 10}",
+                        stroke: "#FEF08A",
+                        "stroke-width": "1.6",
+                    }
+                    circle {
+                        class: "duel-kinetic-layer",
+                        cx: "{px}",
+                        cy: "{py}",
+                        r: "6",
+                        fill: "none",
+                        stroke: "#F43F5E",
+                        "stroke-width": "2",
+                        animate {
+                            "attributeName": "r",
+                            values: "4;20;4",
+                            dur: "1.1s",
+                            "repeatCount": "indefinite",
+                        }
+                        animate {
+                            "attributeName": "opacity",
+                            values: "0.95;0;0.95",
+                            dur: "1.1s",
+                            "repeatCount": "indefinite",
+                        }
+                    }
+                }
+            }
+
+            // Multiplier Surge (`×2`) or Dampening Ring (`÷2`) at Combat Midpoint
+            if let Some((mx, my)) = traj.modifier_pt {
+                {
+                    let label = if traj.kind == LpOverlayVisualKind::DoubleDamage {
+                        "×2"
+                    } else {
+                        "÷2"
+                    };
+                    rsx! {
+                        g { class: "lp-damage-mod-ring",
+                            circle {
+                                cx: "{mx}",
+                                cy: "{my}",
+                                r: "14",
+                                fill: "#0B1120",
+                                stroke: "{traj.stroke_color}",
+                                "stroke-width": "2",
+                            }
+                            circle {
+                                class: "duel-kinetic-layer",
+                                cx: "{mx}",
+                                cy: "{my}",
+                                r: "14",
+                                fill: "none",
+                                stroke: "{traj.stroke_color}",
+                                "stroke-width": "1.5",
+                                animate {
+                                    "attributeName": "r",
+                                    values: if traj.kind == LpOverlayVisualKind::DoubleDamage { "14;24;14" } else { "22;12;22" },
+                                    dur: "1.15s",
+                                    "repeatCount": "indefinite",
+                                }
+                                animate {
+                                    "attributeName": "opacity",
+                                    values: "0.9;0.1;0.9",
+                                    dur: "1.15s",
+                                    "repeatCount": "indefinite",
+                                }
+                            }
+                            text {
+                                x: "{mx}",
+                                y: "{my + 4}",
+                                "text-anchor": "middle",
+                                fill: "#F8FAFC",
+                                "font-size": "9.5",
+                                "font-family": "monospace",
+                                "font-weight": "800",
+                                "{label}"
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Living Kinetic Projectiles & Impact Shockwaves
+            if !traj.d_path.is_empty() {
+                g { class: "duel-kinetic-layer",
+                    match traj.kind {
+                        LpOverlayVisualKind::Burn | LpOverlayVisualKind::Reflect => rsx! {
+                            // Fireball / Ricochet Plasma Bolt + Trailing Ember
+                            g {
+                                circle { r: "10", fill: "url(#burn-orb-grad)" }
+                                circle { r: "4.5", fill: "#FEF08A", stroke: "{traj.stroke_color}", "stroke-width": "1.4" }
+                                animateMotion {
+                                    dur: "{burn_orb_dur}",
+                                    "repeatCount": "indefinite",
+                                    path: "{traj.d_path}",
+                                }
+                            }
+                            circle {
+                                r: "3.2",
+                                fill: "{traj.stroke_color}",
+                                opacity: "0.78",
+                                animateMotion {
+                                    dur: "{burn_orb_dur}",
+                                    begin: "{burn_trail_begin}",
+                                    "repeatCount": "indefinite",
+                                    path: "{traj.d_path}",
+                                }
+                            }
+                            // Impact Shockwave Ring at Target LP Bar
+                            circle {
+                                cx: "{traj.impact_x}",
+                                cy: "{traj.impact_y}",
+                                r: "6",
+                                fill: "none",
+                                stroke: "{traj.stroke_color}",
+                                "stroke-width": "2.2",
+                                animate {
+                                    "attributeName": "r",
+                                    values: "4;22;4",
+                                    dur: "1.1s",
+                                    "repeatCount": "indefinite",
+                                }
+                                animate {
+                                    "attributeName": "opacity",
+                                    values: "0.95;0;0.95",
+                                    dur: "1.1s",
+                                    "repeatCount": "indefinite",
+                                }
+                            }
+                        },
+                        LpOverlayVisualKind::Heal => rsx! {
+                            // 3 Staggered Rising Emerald Heal Motes (`+` sparkle)
+                            for (idx, delay) in heal_delays.iter().enumerate() {
+                                g { key: "heal-mote-{idx}",
+                                    circle { r: "5.5", fill: "rgba(16, 185, 129, 0.28)", stroke: "#34D399", "stroke-width": "1.2" }
+                                    line { x1: "-3", y1: "0", x2: "3", y2: "0", stroke: "#ECFDF5", "stroke-width": "1.5" }
+                                    line { x1: "0", y1: "-3", x2: "0", y2: "3", stroke: "#ECFDF5", "stroke-width": "1.5" }
+                                    animateMotion {
+                                        dur: "1.15s",
+                                        begin: "{delay}",
+                                        "repeatCount": "indefinite",
+                                        path: "{traj.d_path}",
+                                    }
+                                }
+                            }
+                            circle {
+                                cx: "{traj.impact_x}",
+                                cy: "{traj.impact_y}",
+                                r: "8",
+                                fill: "none",
+                                stroke: "#34D399",
+                                "stroke-width": "1.8",
+                                animate {
+                                    "attributeName": "r",
+                                    values: "5;19;5",
+                                    dur: "1.25s",
+                                    "repeatCount": "indefinite",
+                                }
+                                animate {
+                                    "attributeName": "opacity",
+                                    values: "0.85;0;0.85",
+                                    dur: "1.25s",
+                                    "repeatCount": "indefinite",
+                                }
+                            }
+                        },
+                        LpOverlayVisualKind::PayCost => rsx! {
+                            // Amber Energy Siphon Orbs Draining OUT of LP Bar
+                            for (idx, delay) in pay_delays.iter().enumerate() {
+                                circle {
+                                    key: "pay-orb-{idx}",
+                                    r: "4.6",
+                                    fill: "#FDE68A",
+                                    stroke: "#F59E0B",
+                                    "stroke-width": "1.5",
+                                    animateMotion {
+                                        dur: "1.15s",
+                                        begin: "{delay}",
+                                        "repeatCount": "indefinite",
+                                        path: "{traj.d_path}",
+                                    }
+                                }
+                            }
+                            circle {
+                                cx: "{traj.impact_x}",
+                                cy: "{traj.impact_y}",
+                                r: "6",
+                                fill: "none",
+                                stroke: "#F59E0B",
+                                "stroke-width": "1.8",
+                                animate {
+                                    "attributeName": "r",
+                                    values: "16;4;16",
+                                    dur: "1.15s",
+                                    "repeatCount": "indefinite",
+                                }
+                                animate {
+                                    "attributeName": "opacity",
+                                    values: "0.2;0.9;0.2",
+                                    dur: "1.15s",
+                                    "repeatCount": "indefinite",
+                                }
+                            }
+                        },
+                        LpOverlayVisualKind::DirectAttack
+                        | LpOverlayVisualKind::PiercingDamage
+                        | LpOverlayVisualKind::DoubleDamage
+                        | LpOverlayVisualKind::HalveDamage => rsx! {
+                            // Combat Lance / Spearhead Streaking Along Path into LP
+                            polygon {
+                                points: "11,0 -7,-6 -3,0 -7,6",
+                                fill: "#FEF08A",
+                                stroke: "{traj.stroke_color}",
+                                "stroke-width": "1.4",
+                                animateMotion {
+                                    dur: "1.1s",
+                                    "repeatCount": "indefinite",
+                                    rotate: "auto",
+                                    path: "{traj.d_path}",
+                                }
+                            }
+                            circle {
+                                cx: "{traj.impact_x}",
+                                cy: "{traj.impact_y}",
+                                r: "5",
+                                fill: "none",
+                                stroke: "{traj.stroke_color}",
+                                "stroke-width": "2.2",
+                                animate {
+                                    "attributeName": "r",
+                                    values: "4;21;4",
+                                    dur: "1.1s",
+                                    "repeatCount": "indefinite",
+                                }
+                                animate {
+                                    "attributeName": "opacity",
+                                    values: "0.95;0;0.95",
+                                    dur: "1.1s",
+                                    "repeatCount": "indefinite",
+                                }
+                            }
+                        },
+                        LpOverlayVisualKind::PreventDamage => rsx! {},
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Renders a single floating LP trajectory mechanic pill badge inside the top-most
+/// `#board-lp-badge-layer` so sibling trajectory paths/halos never paint over badge text.
+fn render_lp_trajectory_badge_svg(traj: &LpTrajectoryOverlay) -> Element {
+    rsx! {
+        g {
+            key: "{traj.key}-badge",
+            class: "lp-trajectory-badge",
+            rect {
+                x: "{traj.badge_x - traj.badge_w / 2}",
+                y: "{traj.badge_y - 9}",
+                width: "{traj.badge_w}",
+                height: "18",
+                rx: "4",
+                fill: "#0B1120",
+                stroke: "{traj.stroke_color}",
+                "stroke-width": "1.3",
+            }
+            text {
+                x: "{traj.badge_x}",
+                y: "{traj.badge_y + 3}",
+                "text-anchor": "middle",
+                fill: "#F8FAFC",
+                "font-size": "8.5",
+                "font-weight": "800",
+                "{traj.badge_text}"
+            }
+        }
+    }
+}
+
+/// Renders the Center-Stage Tabletop Overlay Widget (Coin Toss, Dice Roll, Card/Property
+/// Declaration Seal, or Radiant Alternate Win Condition Sunburst / Countdown Ring).
+fn render_center_stage_svg(cs: &CenterStageOverlay) -> Element {
+    let r = cs.rect;
+    let cx = cs.cx;
+    let cy = cs.cy;
+    let kind_slug = match cs.kind {
+        CenterStageWidgetKind::CoinToss => "coin-toss",
+        CenterStageWidgetKind::DiceRoll => "dice-roll",
+        CenterStageWidgetKind::Declaration(_) => "declare",
+        CenterStageWidgetKind::WinDuel {
+            winner: BoardSide::Opponent,
+            ..
+        } => "opp-win-duel",
+        CenterStageWidgetKind::WinDuel {
+            winner: BoardSide::Player,
+            ..
+        } => "win-duel",
+    };
+
+    rsx! {
+        g {
+            id: "center-stage-widget",
+            class: "center-stage-widget",
+            "data-widget-kind": "{kind_slug}",
+
+            // Dark Glassmorphic Center-Stage Frame
+            rect {
+                x: "{r.x}",
+                y: "{r.y}",
+                width: "{r.w}",
+                height: "{r.h}",
+                rx: "8",
+                fill: "#0C1327",
+                stroke: "{cs.accent_color}",
+                "stroke-width": "1.9",
+            }
+            // Top Header Strip
+            rect {
+                x: "{r.x + 1}",
+                y: "{r.y + 1}",
+                width: "{r.w - 2}",
+                height: "15",
+                rx: "6",
+                fill: "rgba(15, 23, 42, 0.94)",
+                stroke: "none",
+            }
+            text {
+                x: "{cx}",
+                y: "{r.y + 12}",
+                "text-anchor": "middle",
+                fill: "{cs.accent_color}",
+                "font-size": "7.4",
+                "font-weight": "800",
+                "letter-spacing": "0.08em",
+                "{cs.title}"
+            }
+
+            // Mechanic-Specific Living Tabletop SVG Animation
+            match cs.kind {
+                CenterStageWidgetKind::CoinToss => rsx! {
+                    g {
+                        circle {
+                            cx: "{cx}",
+                            cy: "{cy + 1}",
+                            r: "22",
+                            fill: "none",
+                            stroke: "rgba(251, 191, 36, 0.35)",
+                            "stroke-width": "1.1",
+                            "stroke-dasharray": "4 3",
+                        }
+                        g { class: "duel-anim-coin-flip",
+                            circle {
+                                cx: "{cx}",
+                                cy: "{cy + 1}",
+                                r: "16",
+                                fill: "#D97706",
+                                stroke: "#FEF08A",
+                                "stroke-width": "2.2",
+                            }
+                            circle {
+                                cx: "{cx}",
+                                cy: "{cy + 1}",
+                                r: "11.5",
+                                fill: "none",
+                                stroke: "#FDE68A",
+                                "stroke-width": "1",
+                                "stroke-dasharray": "2 2",
+                            }
+                            text {
+                                x: "{cx}",
+                                y: "{cy + 5}",
+                                "text-anchor": "middle",
+                                fill: "#FFFBEB",
+                                "font-size": "10",
+                                "font-weight": "900",
+                                "H/T"
+                            }
+                        }
+                    }
+                },
+                CenterStageWidgetKind::DiceRoll => rsx! {
+                    g {
+                        circle {
+                            cx: "{cx}",
+                            cy: "{cy + 1}",
+                            r: "22",
+                            fill: "none",
+                            stroke: "rgba(129, 140, 248, 0.35)",
+                            "stroke-width": "1.1",
+                            "stroke-dasharray": "4 3",
+                        }
+                        g { class: "duel-anim-die-tumble",
+                            rect {
+                                x: "{cx - 14}",
+                                y: "{cy - 13}",
+                                width: "28",
+                                height: "28",
+                                rx: "5.5",
+                                fill: "#1E1B4B",
+                                stroke: "#A5B4FC",
+                                "stroke-width": "2",
+                            }
+                            // 5-pip die face
+                            circle { cx: "{cx - 7}", cy: "{cy - 6}", r: "2.3", fill: "#F8FAFC" }
+                            circle { cx: "{cx + 7}", cy: "{cy - 6}", r: "2.3", fill: "#F8FAFC" }
+                            circle { cx: "{cx}", cy: "{cy + 1}", r: "2.3", fill: "#818CF8" }
+                            circle { cx: "{cx - 7}", cy: "{cy + 8}", r: "2.3", fill: "#F8FAFC" }
+                            circle { cx: "{cx + 7}", cy: "{cy + 8}", r: "2.3", fill: "#F8FAFC" }
+                        }
+                    }
+                },
+                CenterStageWidgetKind::Declaration(_) => rsx! {
+                    g {
+                        // Expanding Concentric Decree Ripple Waves
+                        circle {
+                            class: "duel-kinetic-layer",
+                            cx: "{cx}",
+                            cy: "{cy + 1}",
+                            r: "10",
+                            fill: "none",
+                            stroke: "#C084FC",
+                            "stroke-width": "1.8",
+                            animate {
+                                "attributeName": "r",
+                                values: "8;26",
+                                dur: "1.4s",
+                                "repeatCount": "indefinite",
+                            }
+                            animate {
+                                "attributeName": "opacity",
+                                values: "0.9;0",
+                                dur: "1.4s",
+                                "repeatCount": "indefinite",
+                            }
+                        }
+                        circle {
+                            class: "duel-kinetic-layer",
+                            cx: "{cx}",
+                            cy: "{cy + 1}",
+                            r: "10",
+                            fill: "none",
+                            stroke: "#E9D5FF",
+                            "stroke-width": "1.4",
+                            animate {
+                                "attributeName": "r",
+                                values: "8;26",
+                                dur: "1.4s",
+                                begin: "-0.7s",
+                                "repeatCount": "indefinite",
+                            }
+                            animate {
+                                "attributeName": "opacity",
+                                values: "0.85;0",
+                                dur: "1.4s",
+                                begin: "-0.7s",
+                                "repeatCount": "indefinite",
+                            }
+                        }
+                        // Proclamation Seal Stamp
+                        polygon {
+                            points: "{cx},{cy - 15} {cx + 14},{cy - 7} {cx + 14},{cy + 9} {cx},{cy + 17} {cx - 14},{cy + 9} {cx - 14},{cy - 7}",
+                            fill: "rgba(88, 28, 135, 0.72)",
+                            stroke: "#E9D5FF",
+                            "stroke-width": "1.7",
+                        }
+                        text {
+                            x: "{cx}",
+                            y: "{cy + 5}",
+                            "text-anchor": "middle",
+                            fill: "#FAF5FF",
+                            "font-size": "11",
+                            "font-weight": "900",
+                            "§"
+                        }
+                    }
+                },
+                CenterStageWidgetKind::WinDuel {
+                    turn_countdown,
+                    winner,
+                } => {
+                    let is_opp = winner == BoardSide::Opponent;
+                    let grad_url = if is_opp {
+                        "url(#opp-victory-sun-grad)"
+                    } else {
+                        "url(#victory-sun-grad)"
+                    };
+                    let ray_primary = if is_opp { "#FDA4AF" } else { "#FDE047" };
+                    let ray_secondary = if is_opp { "#E11D48" } else { "#F59E0B" };
+                    let ring_bg = if is_opp { "#240812" } else { "#1C1404" };
+                    let ring_track = if is_opp {
+                        "rgba(251, 113, 133, 0.35)"
+                    } else {
+                        "rgba(250, 204, 21, 0.32)"
+                    };
+                    let ring_stroke = if is_opp { "#FB7185" } else { "#FACC15" };
+                    let text_fill = if is_opp { "#FFE4E6" } else { "#FEF08A" };
+                    let emblem_fill = if is_opp { "#FDA4AF" } else { "#FEF08A" };
+                    let emblem_stroke = if is_opp { "#BE123C" } else { "#D97706" };
+                    rsx! {
+                        g {
+                            circle {
+                                cx: "{cx}",
+                                cy: "{cy + 1}",
+                                r: "26",
+                                fill: "{grad_url}",
+                            }
+                            // Rotating 8-Ray Sunburst (Golden for Player Win, Crimson for Opponent Win)
+                            g { class: "duel-anim-sunburst-spin",
+                                line { x1: "{cx}", y1: "{cy - 21}", x2: "{cx}", y2: "{cy + 23}", stroke: "{ray_primary}", "stroke-width": "1.8", "stroke-opacity": "0.8" }
+                                line { x1: "{cx - 22}", y1: "{cy + 1}", x2: "{cx + 22}", y2: "{cy + 1}", stroke: "{ray_primary}", "stroke-width": "1.8", "stroke-opacity": "0.8" }
+                                line { x1: "{cx - 15}", y1: "{cy - 14}", x2: "{cx + 15}", y2: "{cy + 16}", stroke: "{ray_secondary}", "stroke-width": "1.5", "stroke-opacity": "0.75" }
+                                line { x1: "{cx + 15}", y1: "{cy - 14}", x2: "{cx - 15}", y2: "{cy + 16}", stroke: "{ray_secondary}", "stroke-width": "1.5", "stroke-opacity": "0.75" }
+                            }
+                            if let Some(turns) = turn_countdown {
+                                circle {
+                                    cx: "{cx}",
+                                    cy: "{cy + 1}",
+                                    r: "14",
+                                    fill: "{ring_bg}",
+                                    stroke: "{ring_track}",
+                                    "stroke-width": "2.2",
+                                }
+                                circle {
+                                    class: "duel-anim-countdown-ring",
+                                    cx: "{cx}",
+                                    cy: "{cy + 1}",
+                                    r: "14",
+                                    fill: "none",
+                                    stroke: "{ring_stroke}",
+                                    "stroke-width": "2.2",
+                                    "stroke-dasharray": "88",
+                                    "stroke-dashoffset": "0",
+                                }
+                                text {
+                                    x: "{cx}",
+                                    y: "{cy + 5}",
+                                    "text-anchor": "middle",
+                                    fill: "{text_fill}",
+                                    "font-size": "11.5",
+                                    "font-family": "monospace",
+                                    "font-weight": "900",
+                                    "{turns}"
+                                }
+                            } else {
+                                // Radiant Star Emblem (Gold for Player Win, Crimson for Opponent Win)
+                                polygon {
+                                    points: "{cx},{cy - 13} {cx + 4},{cy - 3} {cx + 14},{cy - 3} {cx + 6},{cy + 3} {cx + 9},{cy + 13} {cx},{cy + 7} {cx - 9},{cy + 13} {cx - 6},{cy + 3} {cx - 14},{cy - 3} {cx - 4},{cy - 3}",
+                                    fill: "{emblem_fill}",
+                                    stroke: "{emblem_stroke}",
+                                    "stroke-width": "1.4",
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Bottom Caption Strip
+            rect {
+                x: "{r.x + 2}",
+                y: "{r.y + r.h - 17}",
+                width: "{r.w - 4}",
+                height: "15",
+                rx: "5",
+                fill: "rgba(12, 19, 39, 0.94)",
+                stroke: "none",
+            }
+            text {
+                x: "{cx}",
+                y: "{r.y + r.h - 6}",
+                "text-anchor": "middle",
+                fill: "#F8FAFC",
+                "font-size": "7.2",
+                "font-weight": "800",
+                "letter-spacing": "0.04em",
+                "{cs.subtitle}"
+            }
+        }
+    }
+}
+
+/// Computes the skip-over jump arc horizontal span `(from_x, to_x)` and SVG path `d` for
+/// `PHASE_STRIP_HUD`, if a phase skip, whole-turn skip, or End Battle Phase is active.
+fn compute_phase_strip_jump_arc(ps: &PhaseStripState) -> Option<(i32, i32, String)> {
+    let hud = PHASE_STRIP_HUD;
+    if ps.skips_whole_turn {
+        let from_x = phase_pill_cx(DuelPhase::Draw);
+        let to_x = phase_pill_cx(DuelPhase::End);
+        Some((
+            from_x,
+            to_x,
+            format!("M {from_x} 638 Q {} 614 {to_x} 638", hud.cx),
+        ))
+    } else if let Some(skip_p) = ps.skipped_phase {
+        let idx = skip_p.index();
+        let from_x = if idx > 0 {
+            phase_pill_cx(DuelPhase::ALL[idx - 1])
+        } else {
+            hud.x + 8
+        };
+        let to_x = if idx + 1 < 6 {
+            phase_pill_cx(DuelPhase::ALL[idx + 1])
+        } else {
+            hud.x + hud.w - 8
+        };
+        let mid_x = (from_x + to_x) / 2;
+        Some((
+            from_x,
+            to_x,
+            format!("M {from_x} 638 Q {mid_x} 615 {to_x} 638"),
+        ))
+    } else if ps.ends_battle_phase {
+        // Ending the Battle Phase advances directly to Main Phase 2 (`MP2`), never skipping `MP2` to `EP`.
+        let bp_x = phase_pill_cx(DuelPhase::Battle);
+        let mp2_x = phase_pill_cx(DuelPhase::Main2);
+        let mid_x = (bp_x + mp2_x) / 2;
+        Some((
+            bp_x,
+            mp2_x,
+            format!("M {bp_x} 638 Q {mid_x} 615 {mp2_x} 638"),
+        ))
+    } else {
+        None
+    }
+}
+
+/// Resolves the delayed-resolution clock center `(cx, cy)` and whether it docks inside the
+/// right edge of the header strip to avoid colliding with an active skip-over jump arc.
+fn compute_phase_strip_clock_pos(ps: &PhaseStripState, phase: DuelPhase) -> (i32, i32, bool) {
+    let hud = PHASE_STRIP_HUD;
+    let px_center = phase_pill_cx(phase);
+    let collides_with_arc = compute_phase_strip_jump_arc(ps)
+        .is_some_and(|(ax0, ax1, _)| px_center >= ax0 - 12 && px_center <= ax1 + 12);
+    if collides_with_arc {
+        (hud.x + hud.w - 11, hud.y + 9, true)
+    } else {
+        (px_center, 627, false)
+    }
+}
+
+/// Renders the compact 6-phase Turn / Phase Strip (`DP · SP · MP1 · BP · MP2 · EP`) with
+/// animated skip-over jump arcs (`SkipPhaseOrTurn` / `EndBattlePhase`) and pulsing delayed
+/// resolution clock markers (`Standby Phase` / `End Phase`).
+fn render_phase_strip_svg(ps: &PhaseStripState) -> Element {
+    let hud = PHASE_STRIP_HUD;
+    let is_skip_or_end = ps.skipped_phase.is_some()
+        || ps.skips_whole_turn
+        || ps.ends_battle_phase
+        || ps.affected_players.is_some();
+    let stroke_col = if is_skip_or_end {
+        "#FB7185"
+    } else if ps.delayed_phase.is_some() {
+        "#F59E0B"
+    } else {
+        "#274463"
+    };
+    let header_txt = if ps.header_label.is_empty() {
+        "TURN PHASES"
+    } else {
+        ps.header_label.as_str()
+    };
+
+    let jump_arc_path = compute_phase_strip_jump_arc(ps).map(|(_, _, d)| d);
+    let header_clock_docked = ps
+        .delayed_phase
+        .is_some_and(|dp| compute_phase_strip_clock_pos(ps, dp).2);
+    let header_text_x = if header_clock_docked {
+        hud.cx - 8
+    } else {
+        hud.cx
+    };
+
+    rsx! {
+        g {
+            id: "turn-phase-strip",
+            class: if ps.active { "turn-phase-strip phase-strip-active" } else { "turn-phase-strip" },
+            "data-phase-active": "{ps.active}",
+            "data-phase-header": "{header_txt}",
+
+            // Strip Frame
+            rect {
+                x: "{hud.x}",
+                y: "{hud.y}",
+                width: "{hud.w}",
+                height: "{hud.h}",
+                rx: "8",
+                fill: "rgba(11, 20, 36, 0.92)",
+                stroke: "{stroke_col}",
+                "stroke-width": if ps.active { "2" } else { "1.3" },
+            }
+            rect {
+                x: "{hud.x + 1}",
+                y: "{hud.y + 1}",
+                width: "{hud.w - 2}",
+                height: "16",
+                rx: "6",
+                fill: "rgba(6, 10, 20, 0.85)",
+                stroke: "none",
+            }
+            text {
+                x: "{header_text_x}",
+                y: "{hud.y + 12}",
+                "text-anchor": "middle",
+                fill: if is_skip_or_end { "#FDA4AF" } else if ps.delayed_phase.is_some() { "#FDE68A" } else { "#94A3B8" },
+                "font-size": "7.5",
+                "font-weight": "800",
+                "letter-spacing": "0.06em",
+                "{header_txt}"
+            }
+
+            // 6 Phase Pills: DP · SP · MP1 · BP · MP2 · EP
+            for phase in DuelPhase::ALL {
+                {
+                    let px_center = phase_pill_cx(phase);
+                    let px = px_center - 13;
+                    let py = 639;
+                    let is_skipped = ps.skips_whole_turn || ps.skipped_phase == Some(phase);
+                    let is_ended_bp = ps.ends_battle_phase && phase == DuelPhase::Battle;
+                    let is_delayed = ps.delayed_phase == Some(phase);
+                    let (clock_cx, clock_cy, clock_docked) = compute_phase_strip_clock_pos(ps, phase);
+                    let clock_r = if clock_docked { "5.2" } else { "6.5" };
+                    let clock_pulse_vals = if clock_docked { "5;7.8;5" } else { "6;11;6" };
+                    let clock_hour_x2 = if clock_docked {
+                        format!("{:.1}", f64::from(clock_cx) + 2.2)
+                    } else {
+                        format!("{}", clock_cx + 3)
+                    };
+                    let clock_min_y2 = if clock_docked {
+                        format!("{:.1}", f64::from(clock_cy) - 3.4)
+                    } else {
+                        format!("{:.1}", f64::from(clock_cy) - 4.5)
+                    };
+                    let (pill_fill, pill_stroke, pill_text) = if is_skipped || is_ended_bp {
+                        ("#3B0A18", "#FB7185", "#FDA4AF")
+                    } else if is_delayed {
+                        ("#311C06", "#F59E0B", "#FDE68A")
+                    } else {
+                        ("rgba(15, 23, 42, 0.88)", "#334155", "#94A3B8")
+                    };
+                    rsx! {
+                        g { key: "phase-pill-{phase.short_label()}",
+                            rect {
+                                x: "{px}",
+                                y: "{py}",
+                                width: "26",
+                                height: "20",
+                                rx: "3.5",
+                                fill: "{pill_fill}",
+                                stroke: "{pill_stroke}",
+                                "stroke-width": if is_skipped || is_ended_bp || is_delayed { "1.5" } else { "1" },
+                            }
+                            text {
+                                x: "{px_center}",
+                                y: "{py + 13}",
+                                "text-anchor": "middle",
+                                fill: "{pill_text}",
+                                "font-size": "7.2",
+                                "font-family": "monospace",
+                                "font-weight": "800",
+                                "{phase.short_label()}"
+                            }
+                            // Crimson X Slash Over Skipped Phase
+                            if is_skipped {
+                                line {
+                                    x1: "{px + 4}",
+                                    y1: "{py + 3}",
+                                    x2: "{px + 22}",
+                                    y2: "{py + 17}",
+                                    stroke: "#F43F5E",
+                                    "stroke-width": "1.6",
+                                    "stroke-opacity": "0.85",
+                                }
+                                line {
+                                    x1: "{px + 22}",
+                                    y1: "{py + 3}",
+                                    x2: "{px + 4}",
+                                    y2: "{py + 17}",
+                                    stroke: "#F43F5E",
+                                    "stroke-width": "1.6",
+                                    "stroke-opacity": "0.85",
+                                }
+                            }
+                            // End Battle Phase Stop-Gate Bar
+                            if is_ended_bp {
+                                line {
+                                    x1: "{px + 26}",
+                                    y1: "{py - 3}",
+                                    x2: "{px + 26}",
+                                    y2: "{py + 22}",
+                                    stroke: "#F43F5E",
+                                    "stroke-width": "2.4",
+                                    "stroke-linecap": "round",
+                                }
+                            }
+                            // Pulsing Delayed Resolution Clock Marker (docks in header corner when a skip arc crosses this pill)
+                            if is_delayed {
+                                g { class: "phase-delayed-clock",
+                                    circle {
+                                        class: "duel-kinetic-layer",
+                                        cx: "{clock_cx}",
+                                        cy: "{clock_cy}",
+                                        r: "{clock_r}",
+                                        fill: "none",
+                                        stroke: "#F59E0B",
+                                        "stroke-width": "1.1",
+                                        animate {
+                                            "attributeName": "r",
+                                            values: "{clock_pulse_vals}",
+                                            dur: "1.4s",
+                                            "repeatCount": "indefinite",
+                                        }
+                                        animate {
+                                            "attributeName": "opacity",
+                                            values: "0.9;0.1;0.9",
+                                            dur: "1.4s",
+                                            "repeatCount": "indefinite",
+                                        }
+                                    }
+                                    circle {
+                                        cx: "{clock_cx}",
+                                        cy: "{clock_cy}",
+                                        r: "{clock_r}",
+                                        fill: "#1E1405",
+                                        stroke: "#FBBF24",
+                                        "stroke-width": "1.2",
+                                    }
+                                    // Static hour hand
+                                    line {
+                                        x1: "{clock_cx}",
+                                        y1: "{clock_cy}",
+                                        x2: "{clock_hour_x2}",
+                                        y2: "{clock_cy}",
+                                        stroke: "#FDE68A",
+                                        "stroke-width": "1.1",
+                                        "stroke-linecap": "round",
+                                    }
+                                    // Sweeping minute hand
+                                    line {
+                                        class: "duel-anim-clock-sweep",
+                                        x1: "{clock_cx}",
+                                        y1: "{clock_cy}",
+                                        x2: "{clock_cx}",
+                                        y2: "{clock_min_y2}",
+                                        stroke: "#FEF08A",
+                                        "stroke-width": "1.1",
+                                        "stroke-linecap": "round",
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Animated Skip-Over Jump Arc
+            if let Some(arc_d) = jump_arc_path {
+                path {
+                    d: "{arc_d}",
+                    fill: "none",
+                    stroke: "#FB7185",
+                    "stroke-width": "2.2",
+                    "stroke-dasharray": "4 2.5",
+                    "marker-end": "url(#arrow-burn)",
+                }
+                circle {
+                    class: "duel-kinetic-layer",
+                    r: "3.4",
+                    fill: "#FEF08A",
+                    stroke: "#F43F5E",
+                    "stroke-width": "1.2",
+                    animateMotion {
+                        dur: "1.15s",
+                        "repeatCount": "indefinite",
+                        path: "{arc_d}",
+                    }
+                }
+            }
         }
     }
 }
@@ -3350,6 +5830,9 @@ mod tests {
             is_anaphoric: false,
             is_plural_anaphora: false,
             sub_detail: SubActionDetail::None,
+            lp_amount: LpAmountSpec::Unspecified,
+            phase_timing: ygo_psct_core::visualizer::PhaseTimingSpec::default(),
+            declaration_kind: DeclarationKind::Unspecified,
         }
     }
 
@@ -4568,7 +7051,10 @@ mod tests {
     #[test]
     fn same_card_anaphoric_anchoring_and_distinct_slot_fanout_invariants() {
         let assert_overlay_badges_collision_free = |overlays: &BoardOverlayGeometry| {
-            let (obstacles, obs_len) = build_playmat_badge_obstacles(overlays.chain_link_active);
+            let (obstacles, obs_len) = build_playmat_badge_obstacles(
+                overlays.chain_link_active,
+                overlays.center_stage.as_ref().map(|c| c.rect),
+            );
             let obs_slice = &obstacles[..obs_len];
             let mut pulse_rects: Vec<BadgeRect> = Vec::new();
             for p in &overlays.pulses {
@@ -6736,5 +9222,1629 @@ mod tests {
             !vv_overlays.chain_link_active,
             "Vampire Voivode Effect 1 `but their effects are negated` must NOT activate #chain-link-node"
         );
+    }
+
+    #[test]
+    fn player_hud_rails_center_stage_and_phase_strip_invariants() {
+        use ygo_psct_core::types::CardType;
+
+        // 1. HUD Panel geometry invariants: strict 720x680 bounds, 180-degree point symmetry for
+        // Player vs Opponent LP rails, zero overlap with all 16 playmat zones & EMZ slots.
+        assert_eq!(PLAYER_LP_HUD.w, OPP_LP_HUD.w);
+        assert_eq!(PLAYER_LP_HUD.h, OPP_LP_HUD.h);
+        assert_eq!(
+            PLAYER_LP_HUD.x + OPP_LP_HUD.x + PLAYER_LP_HUD.w,
+            PLAYMAT_WIDTH
+        );
+        assert_eq!(
+            PLAYER_LP_HUD.y + OPP_LP_HUD.y + PLAYER_LP_HUD.h,
+            PLAYMAT_HEIGHT
+        );
+        assert_eq!(PLAYER_LP_HUD.cx + OPP_LP_HUD.cx, PLAYMAT_WIDTH);
+        assert_eq!(PLAYER_LP_HUD.cy + OPP_LP_HUD.cy, PLAYMAT_HEIGHT);
+        for hud in [PLAYER_LP_HUD, OPP_LP_HUD, PHASE_STRIP_HUD] {
+            let hud_rect = BadgeRect::new(hud.x, hud.y, hud.w, hud.h);
+            assert!(hud.x >= 8 && hud.x + hud.w <= PLAYMAT_WIDTH - 8);
+            assert!(hud.y >= 8 && hud.y + hud.h <= PLAYMAT_HEIGHT - 8);
+            for spec in &BOARD_ZONE_SPECS {
+                let z_rect = BadgeRect::new(spec.x, spec.y, spec.w, spec.h);
+                assert!(
+                    !hud_rect.intersects(&z_rect, 0),
+                    "HUD panel {hud_rect:?} overlaps playmat zone {:?} ({z_rect:?})",
+                    spec.key
+                );
+            }
+            for emz in EMZ_SLOTS {
+                let emz_rect = BadgeRect::new(emz.x, emz.y, emz.w, emz.h);
+                assert!(!hud_rect.intersects(&emz_rect, 0));
+            }
+        }
+        // Phase pill horizontal centers lie inside PHASE_STRIP_HUD in strictly ascending order.
+        let mut prev_x = PHASE_STRIP_HUD.x;
+        for phase in DuelPhase::ALL {
+            let cx = phase_pill_cx(phase);
+            assert!(cx > prev_x && cx < PHASE_STRIP_HUD.x + PHASE_STRIP_HUD.w);
+            prev_x = cx;
+        }
+
+        // Helper: verify all floating badges across arcs, pulses, and LP trajectories stay in-bounds
+        // and collision-free against all obstacles (including HUD rails and Center-Stage widget).
+        let assert_all_badges_collision_free = |overlays: &BoardOverlayGeometry| {
+            let (obstacles, obs_len) = build_playmat_badge_obstacles(
+                overlays.chain_link_active,
+                overlays.center_stage.as_ref().map(|c| c.rect),
+            );
+            let obs_slice = &obstacles[..obs_len];
+            let mut label_rects: Vec<(String, BadgeRect)> = Vec::new();
+            for p in &overlays.pulses {
+                if !p.badge_text.is_empty() {
+                    label_rects.push((
+                        p.badge_text.clone(),
+                        BadgeRect::from_center(p.badge_x, p.badge_y, p.badge_w, 18),
+                    ));
+                }
+            }
+            for a in &overlays.arcs {
+                if a.show_badge && !a.badge_text.is_empty() {
+                    label_rects.push((
+                        a.badge_text.clone(),
+                        BadgeRect::from_center(a.badge_x, a.badge_y, a.badge_w, 18),
+                    ));
+                }
+            }
+            for t in &overlays.lp_trajectories {
+                if !t.badge_text.is_empty() {
+                    label_rects.push((
+                        t.badge_text.clone(),
+                        BadgeRect::from_center(t.badge_x, t.badge_y, t.badge_w, 18),
+                    ));
+                }
+            }
+            let mut traj_widget_rects: Vec<(&'static str, BadgeRect)> = Vec::new();
+            for t in &overlays.lp_trajectories {
+                if let Some((mx, my)) = t.mirror_pt {
+                    traj_widget_rects.push(("mirror_pt", BadgeRect::from_center(mx, my, 56, 34)));
+                }
+                if let Some((px, py)) = t.pierce_def_pt {
+                    traj_widget_rects
+                        .push(("pierce_def_pt", BadgeRect::from_center(px, py, 52, 36)));
+                }
+                if let Some((mx, my)) = t.modifier_pt {
+                    traj_widget_rects.push(("modifier_pt", BadgeRect::from_center(mx, my, 38, 38)));
+                }
+            }
+            for (idx, (label, rect)) in label_rects.iter().enumerate() {
+                assert!(rect.x >= 14 && rect.x + rect.w <= PLAYMAT_WIDTH - 14);
+                assert!(rect.y >= 14 && rect.y + rect.h <= PLAYMAT_HEIGHT - 14);
+                for obs in obs_slice {
+                    assert!(
+                        !rect.intersects(obs, 2),
+                        "Badge '{label}' at {rect:?} intersected obstacle {obs:?}"
+                    );
+                }
+                for (wname, wrect) in &traj_widget_rects {
+                    assert!(
+                        !rect.intersects(wrect, 4),
+                        "Badge '{label}' at {rect:?} collided with {wname} at {wrect:?}"
+                    );
+                }
+                for (other_label, other_rect) in label_rects.iter().skip(idx + 1) {
+                    assert!(
+                        !rect.intersects(other_rect, 4),
+                        "Badge '{label}' at {rect:?} collided with '{other_label}' at {other_rect:?}"
+                    );
+                }
+            }
+        };
+
+        // 2. Opponent Burn (Ceasefire, Trickstar Lycoris, Mound of the Bound Creator, Magic Cylinder):
+        // Routes strictly to OPP_LP_HUD with ZERO MonsterZone/SpellTrapZone fallback pulses.
+        for (name, text, ct, expected_delta) in [
+            (
+                "Ceasefire",
+                "If a face-down Defense Position monster or an Effect Monster is on the field: Change all face-down Defense Position monsters on the field to face-up Defense Position (Flip monsters' effects are not activated at this time), also inflict 500 damage to your opponent for each Effect Monster on the field.",
+                CardType::TRAP,
+                "-500× LP",
+            ),
+            (
+                "Trickstar Lycoris",
+                "(Quick Effect): You can reveal this card in your hand, then target 1 \"Trickstar\" monster you control, except \"Trickstar Lycoris\"; Special Summon this card, and if you do, return that monster to the hand. Each time a card(s) is added to your opponent's hand, inflict 200 damage to them for each.",
+                CardType::MONSTER | CardType::EFFECT,
+                "-200× LP",
+            ),
+            (
+                "Mound of the Bound Creator",
+                "Level 10 or higher monsters on the field cannot be targeted or destroyed by card effects. If a Level 10 or higher monster destroys a monster by battle and sends it to the GY: The player who controlled the destroyed monster takes 1000 damage.",
+                CardType::SPELL | CardType::FIELD,
+                "-1000 LP",
+            ),
+            (
+                "Magic Cylinder",
+                "When an opponent's monster declares an attack: Target the attacking monster; negate the attack, and if you do, inflict damage to your opponent equal to its ATK.",
+                CardType::TRAP,
+                "-ATK LP",
+            ),
+        ] {
+            let doc = ygo_psct_core::compile_card_text(text, Some(ct), None);
+            let steps: Vec<VisualStep> = doc.all_visual_steps().into_iter().cloned().collect();
+            let burn_idx = steps
+                .iter()
+                .position(|s| s.action == ActionKind::DamageLP)
+                .unwrap_or_else(|| panic!("{name} must emit DamageLP"));
+            let burn_step = &steps[burn_idx];
+            assert!(
+                compute_active_zone_states(std::slice::from_ref(burn_step)).is_empty(),
+                "{name} DamageLP must emit 0 MZ+S/T fallback zone highlights"
+            );
+            let ov = build_board_overlays(std::slice::from_ref(burn_step));
+            assert!(ov.pulses.is_empty(), "{name} DamageLP must emit 0 zone pulses");
+            assert_eq!(ov.opp_lp.mood, LpHudMood::Burn, "{name} must target Opp LP");
+            assert_eq!(ov.player_lp.mood, LpHudMood::Idle, "{name} must not invert onto Player LP");
+            assert_eq!(ov.opp_lp.delta_label.as_deref(), Some(expected_delta));
+            assert_eq!(ov.lp_trajectories.len(), 1);
+            assert_eq!(ov.lp_trajectories[0].target_side, BoardSide::Opponent);
+            assert_eq!(
+                (ov.lp_trajectories[0].impact_x, ov.lp_trajectories[0].impact_y),
+                (OPP_LP_HUD.port_x, OPP_LP_HUD.port_y)
+            );
+            assert_all_badges_collision_free(&ov);
+        }
+
+        // 3. Self burn vs opponent burn vs both-players burn
+        let ring_doc = ygo_psct_core::compile_card_text(
+            "During your opponent's turn: Target 1 face-up monster your opponent controls whose ATK is less than or equal to their LP; destroy that face-up monster, and if you do, take damage equal to its original ATK, then inflict damage to your opponent, equal to the damage you took.",
+            Some(CardType::TRAP),
+            None,
+        );
+        let ring_burns: Vec<VisualStep> = ring_doc
+            .all_visual_steps()
+            .into_iter()
+            .filter(|s| s.action == ActionKind::DamageLP)
+            .cloned()
+            .collect();
+        assert_eq!(ring_burns.len(), 2);
+        let ring_self_ov = build_board_overlays(&ring_burns[0..1]);
+        assert_eq!(ring_self_ov.player_lp.mood, LpHudMood::Burn);
+        assert_eq!(ring_self_ov.opp_lp.mood, LpHudMood::Idle);
+        let ring_opp_ov = build_board_overlays(&ring_burns[1..2]);
+        assert_eq!(ring_opp_ov.opp_lp.mood, LpHudMood::Burn);
+        assert_eq!(ring_opp_ov.player_lp.mood, LpHudMood::Idle);
+
+        let both_doc = ygo_psct_core::compile_card_text(
+            "Both players take 1000 damage.",
+            Some(CardType::SPELL),
+            None,
+        );
+        let both_steps: Vec<VisualStep> =
+            both_doc.all_visual_steps().into_iter().cloned().collect();
+        let both_ov = build_board_overlays(&both_steps);
+        assert_eq!(both_ov.player_lp.mood, LpHudMood::Burn);
+        assert_eq!(both_ov.opp_lp.mood, LpHudMood::Burn);
+        assert_eq!(both_ov.lp_trajectories.len(), 2);
+        assert_all_badges_collision_free(&both_ov);
+
+        // 4. Damage Reflection (Dimension Wall, Ohime): mirror barrier + ricochet into Opp LP
+        let dw_doc = ygo_psct_core::compile_card_text(
+            "Activate only when an opponent's monster declares an attack. Instead of you, your opponent takes the Battle Damage you would have taken from this battle.",
+            Some(CardType::TRAP),
+            None,
+        );
+        let dw_steps: Vec<VisualStep> = dw_doc.all_visual_steps().into_iter().cloned().collect();
+        let dw_ov = build_board_overlays(&dw_steps);
+        assert!(dw_ov.pulses.is_empty());
+        assert_eq!(dw_ov.opp_lp.mood, LpHudMood::Reflect);
+        assert_eq!(dw_ov.opp_lp.delta_label.as_deref(), Some("REFLECT"));
+        assert_eq!(dw_ov.lp_trajectories[0].kind, LpOverlayVisualKind::Reflect);
+        assert!(dw_ov.lp_trajectories[0].mirror_pt.is_some());
+        assert_all_badges_collision_free(&dw_ov);
+
+        // 5. LP Recovery (Player: Dian Keto vs Opponent + Delayed Standby Phase: Snatch Steal)
+        let dk_doc = ygo_psct_core::compile_card_text(
+            "Increase your Life Points by 1000 points.",
+            Some(CardType::SPELL),
+            None,
+        );
+        let dk_steps: Vec<VisualStep> = dk_doc.all_visual_steps().into_iter().cloned().collect();
+        let dk_ov = build_board_overlays(&dk_steps);
+        assert!(compute_active_zone_states(&dk_steps).is_empty());
+        assert_eq!(dk_ov.player_lp.mood, LpHudMood::Heal);
+        assert_eq!(dk_ov.player_lp.delta_label.as_deref(), Some("+1000 LP"));
+        assert_eq!(dk_ov.opp_lp.mood, LpHudMood::Idle);
+        assert_all_badges_collision_free(&dk_ov);
+
+        let snatch_doc = ygo_psct_core::compile_card_text(
+            "Equip only to a monster your opponent controls. Take control of the equipped monster. During each of your opponent's Standby Phases: They gain 1000 Life Points.",
+            Some(CardType::SPELL | CardType::EQUIP),
+            None,
+        );
+        let snatch_heal: Vec<VisualStep> = snatch_doc
+            .all_visual_steps()
+            .into_iter()
+            .filter(|s| s.action == ActionKind::RecoverLP)
+            .cloned()
+            .collect();
+        let snatch_ov = build_board_overlays(&snatch_heal);
+        assert_eq!(snatch_ov.opp_lp.mood, LpHudMood::Heal);
+        assert_eq!(snatch_ov.opp_lp.delta_label.as_deref(), Some("+1000 LP"));
+        assert_eq!(
+            snatch_ov.phase_strip.delayed_phase,
+            Some(DuelPhase::Standby)
+        );
+        assert!(snatch_ov.phase_strip.active);
+        assert_all_badges_collision_free(&snatch_ov);
+
+        // 6. Pay LP Cost (Solemn Judgment half LP; Skill Drain 1000 LP)
+        let sj_doc = ygo_psct_core::compile_card_text(
+            "When a monster(s) would be Summoned, OR a Spell/Trap Card is activated: Pay half your LP; negate the Summon or activation, and if you do, destroy that card.",
+            Some(CardType::TRAP | CardType::COUNTER),
+            None,
+        );
+        let sj_pay: Vec<VisualStep> = sj_doc
+            .all_visual_steps()
+            .into_iter()
+            .filter(|s| s.action == ActionKind::PayLP)
+            .cloned()
+            .collect();
+        let sj_ov = build_board_overlays(&sj_pay);
+        assert!(compute_active_zone_states(&sj_pay).is_empty());
+        assert_eq!(sj_ov.player_lp.mood, LpHudMood::PayCost);
+        assert_eq!(sj_ov.player_lp.delta_label.as_deref(), Some("-½ LP"));
+        assert_eq!(sj_ov.lp_trajectories[0].kind, LpOverlayVisualKind::PayCost);
+        assert_all_badges_collision_free(&sj_ov);
+
+        // 7. Combat-to-LP: DirectAttack, PiercingDamage, PreventDamage, Double/Halve
+        let inaba_doc = ygo_psct_core::compile_card_text(
+            "This monster attacks your opponent's Life Points directly.",
+            Some(CardType::MONSTER | CardType::EFFECT),
+            None,
+        );
+        let inaba_steps: Vec<VisualStep> =
+            inaba_doc.all_visual_steps().into_iter().cloned().collect();
+        let inaba_ov = build_board_overlays(&inaba_steps);
+        assert_eq!(inaba_ov.opp_lp.mood, LpHudMood::DirectHit);
+        assert_eq!(
+            inaba_ov.lp_trajectories[0].kind,
+            LpOverlayVisualKind::DirectAttack
+        );
+        assert_all_badges_collision_free(&inaba_ov);
+
+        let pierce_doc = ygo_psct_core::compile_card_text(
+            "If the equipped monster attacks a Defense Position monster, inflict piercing battle damage to your opponent.",
+            Some(CardType::SPELL | CardType::EQUIP),
+            None,
+        );
+        let pierce_steps: Vec<VisualStep> =
+            pierce_doc.all_visual_steps().into_iter().cloned().collect();
+        let pierce_ov = build_board_overlays(&pierce_steps);
+        assert_eq!(pierce_ov.opp_lp.mood, LpHudMood::PierceHit);
+        assert!(pierce_ov.lp_trajectories[0].pierce_def_pt.is_some());
+        assert_all_badges_collision_free(&pierce_ov);
+
+        let waboku_doc = ygo_psct_core::compile_card_text(
+            "You take no battle damage this turn. Your monsters cannot be destroyed by battle this turn.",
+            Some(CardType::TRAP),
+            None,
+        );
+        let waboku_steps: Vec<VisualStep> =
+            waboku_doc.all_visual_steps().into_iter().cloned().collect();
+        let waboku_ov = build_board_overlays(&waboku_steps);
+        assert_eq!(waboku_ov.player_lp.mood, LpHudMood::Shield);
+        assert_eq!(waboku_ov.player_lp.delta_label.as_deref(), Some("0 DMG"));
+        assert!(waboku_ov.pulses.is_empty());
+        assert_all_badges_collision_free(&waboku_ov);
+
+        let mut dbl_step = make_step(
+            StepTiming::Resolution,
+            ActionKind::BattleModifier,
+            None,
+            vec![DuelZone::MonsterZone],
+            None,
+            CountSpec::Exact(1),
+        );
+        dbl_step.sub_detail = SubActionDetail::DoubleBattleDamage;
+        dbl_step.affected_controller = TargetController::OpponentControl;
+        let dbl_ov = build_board_overlays(std::slice::from_ref(&dbl_step));
+        assert_eq!(dbl_ov.opp_lp.mood, LpHudMood::DoubleHit);
+        assert!(dbl_ov.lp_trajectories[0].modifier_pt.is_some());
+        assert_all_badges_collision_free(&dbl_ov);
+
+        let mut halve_step = dbl_step;
+        halve_step.sub_detail = SubActionDetail::HalveBattleDamage;
+        halve_step.affected_controller = TargetController::SelfControl;
+        let halve_ov = build_board_overlays(std::slice::from_ref(&halve_step));
+        assert_eq!(halve_ov.player_lp.mood, LpHudMood::HalveHit);
+        assert!(halve_ov.lp_trajectories[0].modifier_pt.is_some());
+        assert_all_badges_collision_free(&halve_ov);
+
+        // 8. Center-Stage Tabletop Widgets: CoinToss, DiceRoll, Declaration, WinDuel
+        let tw_doc = ygo_psct_core::compile_card_text(
+            "Once per turn: You can toss a coin and call it. If you call it right, destroy all monsters your opponent controls.",
+            Some(CardType::MONSTER | CardType::EFFECT),
+            None,
+        );
+        let tw_coin: Vec<VisualStep> = tw_doc
+            .all_visual_steps()
+            .into_iter()
+            .filter(|s| s.action == ActionKind::RollOrCoin)
+            .cloned()
+            .collect();
+        let tw_ov = build_board_overlays(&tw_coin);
+        assert!(compute_active_zone_states(&tw_coin).is_empty());
+        assert!(tw_ov.pulses.is_empty());
+        assert_eq!(
+            tw_ov.center_stage.as_ref().map(|c| c.kind),
+            Some(CenterStageWidgetKind::CoinToss)
+        );
+
+        let sh_doc = ygo_psct_core::compile_card_text(
+            "You can discard 1 card, then target 1 card on the field; roll a six-sided die, and destroy that target unless you roll a 1 or 6.",
+            Some(CardType::MONSTER | CardType::EFFECT),
+            None,
+        );
+        let sh_die: Vec<VisualStep> = sh_doc
+            .all_visual_steps()
+            .into_iter()
+            .filter(|s| s.action == ActionKind::RollOrCoin)
+            .cloned()
+            .collect();
+        let sh_ov = build_board_overlays(&sh_die);
+        assert!(sh_ov.pulses.is_empty());
+        assert_eq!(
+            sh_ov.center_stage.as_ref().map(|c| c.kind),
+            Some(CenterStageWidgetKind::DiceRoll)
+        );
+
+        let proh_doc = ygo_psct_core::compile_card_text(
+            "Activate this card by declaring 1 card name.",
+            Some(CardType::SPELL | CardType::CONTINUOUS),
+            None,
+        );
+        let proh_steps: Vec<VisualStep> =
+            proh_doc.all_visual_steps().into_iter().cloned().collect();
+        let proh_ov = build_board_overlays(&proh_steps);
+        assert!(compute_active_zone_states(&proh_steps).is_empty());
+        assert_eq!(
+            proh_ov.center_stage.as_ref().map(|c| c.kind),
+            Some(CenterStageWidgetKind::Declaration(
+                DeclarationKind::CardName
+            ))
+        );
+
+        let fc_doc = ygo_psct_core::compile_card_text(
+            "Pay 2000 Life Points. After 20 turns have passed after you activate this card (counting the turn you activate this card as the 1st turn), you win the Duel.",
+            Some(CardType::SPELL),
+            None,
+        );
+        let fc_win: Vec<VisualStep> = fc_doc
+            .all_visual_steps()
+            .into_iter()
+            .filter(|s| s.sub_detail == SubActionDetail::WinDuel)
+            .cloned()
+            .collect();
+        let fc_ov = build_board_overlays(&fc_win);
+        assert!(compute_active_zone_states(&fc_win).is_empty());
+        let fc_cs = fc_ov
+            .center_stage
+            .as_ref()
+            .expect("Final Countdown must render WinDuel center-stage overlay");
+        assert_eq!(
+            fc_cs.kind,
+            CenterStageWidgetKind::WinDuel {
+                turn_countdown: Some(20),
+                winner: BoardSide::Player,
+            }
+        );
+        assert_eq!(fc_cs.title, "VICTORY");
+        assert_eq!(fc_cs.subtitle, "20 TURNS • WIN");
+        assert_eq!(fc_cs.accent_color, "#FACC15");
+
+        // 8b. Opponent-win alternate victory effects (True Exodia #37984331, Relay Soul #42776960)
+        // must render distinct crimson/rose Opponent Victory presentation instead of golden Player Victory.
+        for (opp_win_name, opp_win_text, opp_win_ct) in [
+            (
+                "True Exodia",
+                "If the only monsters on the field are this card you control and 4 \"Forbidden One\" Normal Monsters with different names, your opponent wins the Duel.",
+                CardType::MONSTER | CardType::EFFECT,
+            ),
+            (
+                "Relay Soul",
+                "Special Summon 1 monster from your hand. While it is face-up on your field, you take no damage. When it leaves the field, your opponent wins the Duel.",
+                CardType::TRAP,
+            ),
+        ] {
+            let doc = ygo_psct_core::compile_card_text(opp_win_text, Some(opp_win_ct), None);
+            let win_steps: Vec<VisualStep> = doc
+                .all_visual_steps()
+                .into_iter()
+                .filter(|s| s.sub_detail == SubActionDetail::WinDuel)
+                .cloned()
+                .collect();
+            assert_eq!(
+                win_steps.len(),
+                1,
+                "{opp_win_name} must emit 1 WinDuel step, got {:?}",
+                win_steps
+            );
+            let ov = build_board_overlays(&win_steps);
+            let cs = ov
+                .center_stage
+                .as_ref()
+                .unwrap_or_else(|| panic!("{opp_win_name} must render CenterStage WinDuel overlay"));
+            assert_eq!(
+                cs.kind,
+                CenterStageWidgetKind::WinDuel {
+                    turn_countdown: None,
+                    winner: BoardSide::Opponent,
+                },
+                "{opp_win_name} must classify winner as BoardSide::Opponent"
+            );
+            assert_eq!(cs.title, "OPP VICTORY");
+            assert_eq!(cs.subtitle, "OPPONENT WINS");
+            assert_eq!(cs.accent_color, "#FB7185");
+            assert_eq!(
+                format_friendly_step_title(1, &win_steps[0]),
+                "Step 1: Opponent Wins the Duel"
+            );
+            assert_eq!(
+                format_step_zone_tag(&win_steps[0], false),
+                "Center Stage • Opponent Wins"
+            );
+        }
+
+        // 9. Turn / Phase Strip: Amorphactor Pain (Skip MP1) & Battle Fader (End Battle Phase)
+        let am_doc = ygo_psct_core::compile_card_text(
+            "If this card is Ritual Summoned, skip the Main Phase 1 of your opponent's next turn.",
+            Some(CardType::MONSTER | CardType::RITUAL | CardType::EFFECT),
+            None,
+        );
+        let am_steps: Vec<VisualStep> = am_doc.all_visual_steps().into_iter().cloned().collect();
+        let am_ov = build_board_overlays(&am_steps);
+        assert!(compute_active_zone_states(&am_steps).is_empty());
+        assert!(am_ov.pulses.is_empty());
+        assert!(am_ov.phase_strip.active);
+        assert_eq!(am_ov.phase_strip.skipped_phase, Some(DuelPhase::Main1));
+        assert_eq!(
+            am_ov.phase_strip.affected_players,
+            Some(PhaseStripTarget::Opponent)
+        );
+
+        // 9b. SkipPhaseOrTurn regression checks:
+        // - Arcana Force XXI - The World: whole-turn skip (`OPP SKIP TURN`), clock docked cleanly
+        //   in header corner (y < 617) so skip arc (y >= 624) cannot cross it.
+        // - Yata-Garasu: `OPP SKIP: DP`.
+        // - Terminal World: `BOTH SKIP: MP2`.
+        let world_doc = ygo_psct_core::compile_card_text(
+            "When this card is Summoned, toss a coin:\n● Heads: During your End Phase, you can send 2 monsters you control to the Graveyard to skip your opponent's next turn.",
+            Some(CardType::MONSTER | CardType::EFFECT),
+            None,
+        );
+        let world_skip: Vec<VisualStep> = world_doc
+            .all_visual_steps()
+            .into_iter()
+            .filter(|s| s.sub_detail == SubActionDetail::SkipPhaseOrTurn)
+            .cloned()
+            .collect();
+        let world_ov = build_board_overlays(&world_skip);
+        assert!(world_ov.phase_strip.skips_whole_turn);
+        assert_eq!(world_ov.phase_strip.skipped_phase, None);
+        assert_eq!(world_ov.phase_strip.header_label, "OPP SKIP TURN");
+        assert_eq!(world_ov.phase_strip.delayed_phase, Some(DuelPhase::End));
+        let (clk_x, clk_y, clk_docked) =
+            compute_phase_strip_clock_pos(&world_ov.phase_strip, DuelPhase::End);
+        assert!(
+            clk_docked,
+            "Delayed EP clock must dock cleanly in header when whole-turn skip arc spans EP"
+        );
+        assert!(clk_y <= PHASE_STRIP_HUD.y + 12 && clk_x > PHASE_STRIP_HUD.cx + 50);
+
+        let tw_skip_doc = ygo_psct_core::compile_card_text(
+            "Activate only during Main Phase 1. While this card is on the field, both players skip their Main Phase 2.",
+            Some(CardType::SPELL | CardType::CONTINUOUS),
+            None,
+        );
+        let tw_skip_steps: Vec<VisualStep> = tw_skip_doc
+            .all_visual_steps()
+            .into_iter()
+            .filter(|s| s.sub_detail == SubActionDetail::SkipPhaseOrTurn)
+            .cloned()
+            .collect();
+        let tw_skip_ov = build_board_overlays(&tw_skip_steps);
+        assert_eq!(
+            tw_skip_ov.phase_strip.affected_players,
+            Some(PhaseStripTarget::Both)
+        );
+        assert_eq!(tw_skip_ov.phase_strip.header_label, "BOTH SKIP: MP2");
+
+        // 9c. Odd-Eyes Pendulum Dragon DoubleBattleDamage routes strictly to Opponent LP (1 trajectory,
+        // badge clears ×2 modifier ring), and Player-side PiercingDamage + Reflect mirror cleanly.
+        let oe_doc = ygo_psct_core::compile_card_text(
+            "If this card battles an opponent's monster, any battle damage this card inflicts to your opponent is doubled.",
+            Some(CardType::MONSTER | CardType::PENDULUM | CardType::EFFECT),
+            None,
+        );
+        let oe_steps: Vec<VisualStep> = oe_doc
+            .all_visual_steps()
+            .into_iter()
+            .filter(|s| s.sub_detail == SubActionDetail::DoubleBattleDamage)
+            .cloned()
+            .collect();
+        let oe_ov = build_board_overlays(&oe_steps);
+        assert_eq!(oe_ov.opp_lp.mood, LpHudMood::DoubleHit);
+        assert_eq!(oe_ov.player_lp.mood, LpHudMood::Idle);
+        assert_eq!(oe_ov.lp_trajectories.len(), 1);
+        assert_all_badges_collision_free(&oe_ov);
+
+        let mut player_pierce = make_step(
+            StepTiming::Resolution,
+            ActionKind::BattleModifier,
+            None,
+            vec![],
+            None,
+            CountSpec::Exact(1),
+        );
+        player_pierce.sub_detail = SubActionDetail::PiercingDamage;
+        player_pierce.affected_controller = TargetController::SelfControl;
+        let pp_ov = build_board_overlays(std::slice::from_ref(&player_pierce));
+        assert_eq!(pp_ov.player_lp.mood, LpHudMood::PierceHit);
+        assert!(pp_ov.lp_trajectories[0].badge_y > PLAYMAT_CENTER_Y);
+        assert_all_badges_collision_free(&pp_ov);
+
+        let mut player_reflect = make_step(
+            StepTiming::Resolution,
+            ActionKind::DamageLP,
+            None,
+            vec![],
+            None,
+            CountSpec::Exact(1),
+        );
+        player_reflect.sub_detail = SubActionDetail::ReflectDamage;
+        player_reflect.affected_controller = TargetController::SelfControl;
+        let pr_ov = build_board_overlays(std::slice::from_ref(&player_reflect));
+        assert_eq!(pr_ov.player_lp.mood, LpHudMood::Reflect);
+        assert_eq!(
+            pr_ov.lp_trajectories[0].mirror_pt,
+            Some((PLAYMAT_WIDTH - 290, PLAYMAT_HEIGHT - 438))
+        );
+        assert_all_badges_collision_free(&pr_ov);
+
+        // Mirror barrier geometry invariant: neither Opponent-targeted nor Player-targeted
+        // ReflectDamage mirror barrier bounding boxes (`56 × 34` around `mirror_pt`) may intersect
+        // any `BOARD_ZONE_SPECS` rim header or any `EMZ_SLOTS` box.
+        for (side_label, refl_ov) in [("Opponent-target", &dw_ov), ("Player-target", &pr_ov)] {
+            let (mx, my) = refl_ov.lp_trajectories[0]
+                .mirror_pt
+                .expect("ReflectDamage must set mirror_pt");
+            let mirror_rect = BadgeRect::from_center(mx, my, 56, 34);
+            for spec in &BOARD_ZONE_SPECS {
+                let rim_rect = BadgeRect::new(spec.x, spec.rim_y, spec.w, spec.rim_h);
+                assert!(
+                    !mirror_rect.intersects(&rim_rect, 0),
+                    "{side_label} mirror barrier {mirror_rect:?} intersects rim header of {:?} ({rim_rect:?})",
+                    spec.key
+                );
+            }
+            for emz in EMZ_SLOTS {
+                let emz_rect = BadgeRect::new(emz.x, emz.y, emz.w, emz.h);
+                assert!(
+                    !mirror_rect.intersects(&emz_rect, 0),
+                    "{side_label} mirror barrier {mirror_rect:?} intersects EMZ ({emz_rect:?})"
+                );
+            }
+        }
+
+        let bf_doc = ygo_psct_core::compile_card_text(
+            "When an opponent's monster declares a direct attack: You can Special Summon this card from your hand, then end the Battle Phase.",
+            Some(CardType::MONSTER | CardType::EFFECT),
+            None,
+        );
+        let bf_end: Vec<VisualStep> = bf_doc
+            .all_visual_steps()
+            .into_iter()
+            .filter(|s| s.sub_detail == SubActionDetail::EndBattlePhase)
+            .cloned()
+            .collect();
+        let bf_ov = build_board_overlays(&bf_end);
+        assert!(compute_active_zone_states(&bf_end).is_empty());
+        assert!(bf_ov.phase_strip.active);
+        assert!(bf_ov.phase_strip.ends_battle_phase);
+        assert_eq!(
+            bf_ov.phase_strip.skipped_phase, None,
+            "EndBattlePhase must leave MP2 unskipped"
+        );
+        let (bp_arc_from, bp_arc_to, _) = compute_phase_strip_jump_arc(&bf_ov.phase_strip)
+            .expect("EndBattlePhase must emit a BP -> MP2 transition arc");
+        assert_eq!(bp_arc_from, phase_pill_cx(DuelPhase::Battle));
+        assert_eq!(
+            bp_arc_to,
+            phase_pill_cx(DuelPhase::Main2),
+            "EndBattlePhase arc must land on MP2 (not EP)"
+        );
+
+        let scarecrow_doc = ygo_psct_core::compile_card_text(
+            "When an opponent's monster declares a direct attack (Quick Effect): You can discard this card; negate the attack, then end the Battle Phase.",
+            Some(CardType::MONSTER | CardType::EFFECT),
+            None,
+        );
+        let scarecrow_end: Vec<VisualStep> = scarecrow_doc
+            .all_visual_steps()
+            .into_iter()
+            .filter(|s| s.sub_detail == SubActionDetail::EndBattlePhase)
+            .cloned()
+            .collect();
+        let scarecrow_ov = build_board_overlays(&scarecrow_end);
+        let (sc_from, sc_to, _) = compute_phase_strip_jump_arc(&scarecrow_ov.phase_strip)
+            .expect("Swift Scarecrow EndBattlePhase jump arc");
+        assert_eq!(
+            (sc_from, sc_to),
+            (
+                phase_pill_cx(DuelPhase::Battle),
+                phase_pill_cx(DuelPhase::Main2)
+            )
+        );
+
+        // 10. Mixed simultaneous frame: Ceasefire (Flip Face-Up + Opponent Burn) must keep all
+        // badges collision-free and route burn strictly to Opp LP.
+        let cf_full_doc = ygo_psct_core::compile_card_text(
+            "If a face-down Defense Position monster or an Effect Monster is on the field: Change all face-down Defense Position monsters on the field to face-up Defense Position (Flip monsters' effects are not activated at this time), also inflict 500 damage to your opponent for each Effect Monster on the field.",
+            Some(CardType::TRAP),
+            None,
+        );
+        let cf_all: Vec<VisualStep> = cf_full_doc
+            .all_visual_steps()
+            .into_iter()
+            .cloned()
+            .collect();
+        let cf_ov = build_board_overlays(&cf_all);
+        assert_eq!(cf_ov.opp_lp.mood, LpHudMood::Burn);
+        assert_all_badges_collision_free(&cf_ov);
+
+        // 11. Full Burn Corpus Routing + Kind/Side-Scoped Trajectory Key Invariants:
+        // Every burn card must emit a non-empty LpOverlayVisualKind::Burn trajectory path,
+        // and Tremendous Fire must burn BOTH Opponent LP and Player LP with distinct keys.
+        for (card_name, text, card_type, expected_sides) in [
+            (
+                "Sparks",
+                "Inflict 200 points of damage to your opponent's Life Points.",
+                CardType::SPELL,
+                &[BoardSide::Opponent][..],
+            ),
+            (
+                "Ookazi",
+                "Inflict 800 points of damage to your opponent's Life Points.",
+                CardType::SPELL,
+                &[BoardSide::Opponent][..],
+            ),
+            (
+                "Hinotama",
+                "Inflict 500 damage to your opponent.",
+                CardType::SPELL,
+                &[BoardSide::Opponent][..],
+            ),
+            (
+                "Tremendous Fire",
+                "Inflict 1000 points of damage to your opponent's Life Points and 500 points of damage to your Life Points.",
+                CardType::SPELL,
+                &BoardSide::ALL[..],
+            ),
+            (
+                "Dark Strike Fighter",
+                "During your Main Phase 1: You can Tribute 1 monster; inflict damage to your opponent equal to the Tributed monster's Level on the field x 200.",
+                CardType::MONSTER | CardType::SYNCHRO | CardType::EFFECT,
+                &[BoardSide::Opponent][..],
+            ),
+            (
+                "Chain Strike",
+                "Activate only as Chain Link 2 or higher; inflict 400 damage to your opponent times the Chain Link number of this card.",
+                CardType::SPELL | CardType::QUICKPLAY,
+                &[BoardSide::Opponent][..],
+            ),
+            (
+                "Poison of the Old Man",
+                "Activate 1 of these effects;\n● Gain 1200 LP.\n● Inflict 800 damage to your opponent.",
+                CardType::SPELL | CardType::QUICKPLAY,
+                &[BoardSide::Opponent][..],
+            ),
+            (
+                "Wave-Motion Cannon",
+                "During your Main Phase: You can send this face-up card to the GY; inflict 1000 damage to your opponent for each of your Standby Phases that have passed since this card was activated.",
+                CardType::SPELL | CardType::CONTINUOUS,
+                &[BoardSide::Opponent][..],
+            ),
+        ] {
+            let doc = ygo_psct_core::compile_card_text(text, Some(card_type), None);
+            let burn_steps: Vec<VisualStep> = doc
+                .all_visual_steps()
+                .into_iter()
+                .filter(|s| s.action == ActionKind::DamageLP)
+                .cloned()
+                .collect();
+            assert!(
+                !burn_steps.is_empty(),
+                "{card_name} must produce a DamageLP visual step"
+            );
+            let ov = build_board_overlays(&burn_steps);
+            let sides: Vec<BoardSide> = ov
+                .lp_trajectories
+                .iter()
+                .map(|t| t.target_side)
+                .collect();
+            assert_eq!(
+                sides.as_slice(),
+                expected_sides,
+                "{card_name} burn trajectory target sides mismatch"
+            );
+            for traj in &ov.lp_trajectories {
+                assert_eq!(traj.kind, LpOverlayVisualKind::Burn);
+                assert!(
+                    !traj.d_path.is_empty(),
+                    "{card_name} burn trajectory must carry a non-empty SVG path for <animateMotion>"
+                );
+                assert!(
+                    traj.key.ends_with(&format!("-burn-{}", traj.target_side.id_prefix())),
+                    "{card_name} trajectory key `{}` must encode kind and target side",
+                    traj.key
+                );
+            }
+            assert_all_badges_collision_free(&ov);
+        }
+
+        // Switching between different LP kinds on step 0 (e.g., Poison of the Old Man Heal -> Burn)
+        // must produce distinct DOM keys so Dioxus mounts a fresh SMIL <animateMotion> element.
+        let pom_doc = ygo_psct_core::compile_card_text(
+            "Activate 1 of these effects;\n● Gain 1200 LP.\n● Inflict 800 damage to your opponent.",
+            Some(CardType::SPELL | CardType::QUICKPLAY),
+            None,
+        );
+        let pom_steps: Vec<VisualStep> = pom_doc.all_visual_steps().into_iter().cloned().collect();
+        let pom_heal_ov = build_board_overlays(std::slice::from_ref(&pom_steps[0]));
+        let pom_burn_ov = build_board_overlays(std::slice::from_ref(&pom_steps[1]));
+        assert_ne!(
+            pom_heal_ov.lp_trajectories[0].key, pom_burn_ov.lp_trajectories[0].key,
+            "Different LP trajectory kinds at step_offset 0 must never share a DOM key"
+        );
+
+        // 12. LP delta precision, DEF burn, Reflection, Per-Card Pay, and Damage-Prevention / Halving board checks:
+        // - Tremendous Fire: Opponent LP shows `-1000 LP`, Player LP shows `-500 LP`.
+        let tf_doc = ygo_psct_core::compile_card_text(
+            "Inflict 1000 points of damage to your opponent's Life Points and 500 points of damage to your Life Points.",
+            Some(CardType::SPELL),
+            None,
+        );
+        let tf_steps: Vec<VisualStep> = tf_doc.all_visual_steps().into_iter().cloned().collect();
+        let tf_ov = build_board_overlays(&tf_steps);
+        assert_eq!(tf_ov.opp_lp.delta_label.as_deref(), Some("-1000 LP"));
+        assert_eq!(tf_ov.player_lp.delta_label.as_deref(), Some("-500 LP"));
+        assert_all_badges_collision_free(&tf_ov);
+
+        // - Cyber Angel Benten: DEF-based burn renders `-DEF LP` (never `-ATK LP`).
+        let benten_doc = ygo_psct_core::compile_card_text(
+            "You can Ritual Summon this card with \"Machine Angel Ritual\". If this card destroys a monster by battle and sends it to the GY: Inflict damage to your opponent equal to that monster's original DEF in the GY. If this card is Tributed: You can add 1 LIGHT Fairy monster from your Deck to your hand.",
+            Some(CardType::MONSTER | CardType::RITUAL | CardType::EFFECT),
+            None,
+        );
+        let benten_burn: Vec<VisualStep> = benten_doc
+            .all_visual_steps()
+            .into_iter()
+            .filter(|s| s.action == ActionKind::DamageLP)
+            .cloned()
+            .collect();
+        let benten_ov = build_board_overlays(&benten_burn);
+        assert_eq!(benten_ov.opp_lp.delta_label.as_deref(), Some("-DEF LP"));
+
+        // - Barrel Behind the Door & Spell of Pain: purple ReflectDamage with mirror barrier.
+        for (rname, rtext, rct) in [
+            (
+                "Barrel Behind the Door",
+                "When a Spell/Trap Card, or monster effect, is activated that would inflict damage to you: Your opponent takes the damage instead.",
+                CardType::TRAP | CardType::COUNTER,
+            ),
+            (
+                "Spell of Pain",
+                "When your opponent activates a card or effect that would inflict effect damage to you: Your opponent takes the effect damage from that card or effect, instead.",
+                CardType::SPELL | CardType::QUICKPLAY,
+            ),
+        ] {
+            let rdoc = ygo_psct_core::compile_card_text(rtext, Some(rct), None);
+            let rsteps: Vec<VisualStep> = rdoc.all_visual_steps().into_iter().cloned().collect();
+            let rov = build_board_overlays(&rsteps);
+            assert_eq!(rov.opp_lp.mood, LpHudMood::Reflect, "{rname} must reflect onto Opp LP");
+            assert_eq!(rov.opp_lp.delta_label.as_deref(), Some("REFLECT"));
+            assert_eq!(rov.lp_trajectories[0].kind, LpOverlayVisualKind::Reflect);
+            assert!(rov.lp_trajectories[0].mirror_pt.is_some());
+            assert_all_badges_collision_free(&rov);
+        }
+
+        // - Chain Energy: per-card LP cost renders `-500× LP` on both LP rails.
+        let ce_doc = ygo_psct_core::compile_card_text(
+            "Each player must pay 500 Life Points per card to Normal Summon, Special Summon, Set or activate cards from his/her respective hand.",
+            Some(CardType::SPELL | CardType::CONTINUOUS),
+            None,
+        );
+        let ce_pay: Vec<VisualStep> = ce_doc
+            .all_visual_steps()
+            .into_iter()
+            .filter(|s| s.action == ActionKind::PayLP)
+            .cloned()
+            .collect();
+        let ce_ov = build_board_overlays(&ce_pay);
+        assert_eq!(ce_ov.player_lp.delta_label.as_deref(), Some("-500× LP"));
+        assert_eq!(ce_ov.opp_lp.delta_label.as_deref(), Some("-500× LP"));
+        assert_all_badges_collision_free(&ce_ov);
+
+        // - Damage Diet: HalveHit on Player LP with zero Burn trajectories.
+        let dd_doc = ygo_psct_core::compile_card_text(
+            "Halve all damage you take this turn. You can banish this card from your Graveyard; halve all effect damage you take this turn. (You cannot halve the same damage twice with this effect.)",
+            Some(CardType::TRAP),
+            None,
+        );
+        let dd_steps: Vec<VisualStep> = dd_doc.all_visual_steps().into_iter().cloned().collect();
+        let dd_ov = build_board_overlays(&dd_steps[0..1]);
+        assert_eq!(dd_ov.player_lp.mood, LpHudMood::HalveHit);
+        assert!(dd_ov
+            .lp_trajectories
+            .iter()
+            .all(|t| t.kind == LpOverlayVisualKind::HalveDamage));
+
+        // - Eco, Mystical Spirit of the Forest: Burn onto Opp LP + PreventDamage shields on BOTH LP rails.
+        let eco_doc = ygo_psct_core::compile_card_text(
+            "When you take damage from an opponent's card effect: You can Special Summon this card from your hand, and if you do, inflict damage to your opponent equal to the damage you took, also both players take no further effect damage this turn.",
+            Some(CardType::MONSTER | CardType::EFFECT),
+            None,
+        );
+        let eco_steps: Vec<VisualStep> = eco_doc.all_visual_steps().into_iter().cloned().collect();
+        let eco_ov = build_board_overlays(&eco_steps);
+        assert_eq!(
+            eco_ov
+                .lp_trajectories
+                .iter()
+                .filter(|t| t.kind == LpOverlayVisualKind::Burn)
+                .count(),
+            1
+        );
+        assert_eq!(
+            eco_ov
+                .lp_trajectories
+                .iter()
+                .filter(|t| t.kind == LpOverlayVisualKind::PreventDamage)
+                .count(),
+            2
+        );
+        assert_all_badges_collision_free(&eco_ov);
+
+        // - One Day of Peace: PreventDamage shields on both LP rails.
+        let odp_doc = ygo_psct_core::compile_card_text(
+            "Each player draws 1 card, and neither player takes damage until the end of the opponent's next turn.",
+            Some(CardType::SPELL),
+            None,
+        );
+        let odp_prevent: Vec<VisualStep> = odp_doc
+            .all_visual_steps()
+            .into_iter()
+            .filter(|s| s.sub_detail == SubActionDetail::PreventDamage)
+            .cloned()
+            .collect();
+        let odp_ov = build_board_overlays(&odp_prevent);
+        assert_eq!(odp_ov.player_lp.mood, LpHudMood::Shield);
+        assert_eq!(odp_ov.opp_lp.mood, LpHudMood::Shield);
+        assert_eq!(odp_ov.lp_trajectories.len(), 2);
+        assert_all_badges_collision_free(&odp_ov);
+
+        // - Battlewasp - Halberd the Charge Effect 1: ATK halving produces ZERO LP trajectories.
+        let halberd_doc = ygo_psct_core::compile_card_text(
+            "1 Insect Tuner + 1+ non-Tuner monsters\nOnce per battle, during damage calculation, if this card attacks an opponent's monster with equal or higher ATK (Quick Effect): You can halve the ATK of that opponent's monster, during that damage calculation only.",
+            Some(CardType::MONSTER | CardType::SYNCHRO | CardType::EFFECT),
+            None,
+        );
+        let halberd_steps: Vec<VisualStep> = halberd_doc
+            .all_visual_steps()
+            .into_iter()
+            .cloned()
+            .collect();
+        let halberd_ov = build_board_overlays(&halberd_steps);
+        assert!(halberd_ov.lp_trajectories.is_empty());
+        assert_eq!(halberd_ov.player_lp.mood, LpHudMood::Idle);
+        assert_eq!(halberd_ov.opp_lp.mood, LpHudMood::Idle);
+
+        // 13. End-to-end board overlay checks for make-0 / long reduce-to-0 prevention,
+        // opponent HalveBattleDamage routing, Mikanko & Curse Reflection Doll reflection,
+        // and Reckless Greed plural Draw Phases skip.
+        let kirin_doc = ygo_psct_core::compile_card_text(
+            "You can Tribute this card to make any effect damage you take this turn 0.",
+            Some(CardType::MONSTER | CardType::EFFECT),
+            None,
+        );
+        let kirin_steps: Vec<VisualStep> =
+            kirin_doc.all_visual_steps().into_iter().cloned().collect();
+        let kirin_ov = build_board_overlays(&kirin_steps);
+        assert_eq!(kirin_ov.player_lp.mood, LpHudMood::Shield);
+        assert!(kirin_ov
+            .lp_trajectories
+            .iter()
+            .all(|t| t.kind == LpOverlayVisualKind::PreventDamage));
+        assert_all_badges_collision_free(&kirin_ov);
+
+        let antimatter_doc = ygo_psct_core::compile_card_text(
+            "2 Level 9 monsters\nAny battle damage this card with material inflicts to your opponent is halved.",
+            Some(CardType::MONSTER | CardType::XYZ | CardType::EFFECT),
+            None,
+        );
+        let antimatter_steps: Vec<VisualStep> = antimatter_doc
+            .all_visual_steps()
+            .into_iter()
+            .cloned()
+            .collect();
+        let antimatter_ov = build_board_overlays(&antimatter_steps);
+        assert_eq!(antimatter_ov.opp_lp.mood, LpHudMood::HalveHit);
+        assert_eq!(antimatter_ov.player_lp.mood, LpHudMood::Idle);
+        assert_all_badges_collision_free(&antimatter_ov);
+
+        for (rname, rtext, rct) in [
+            (
+                "Hu-Li the Jewel Mikanko",
+                "If this card is equipped with an Equip Card, it cannot be destroyed by battle and your opponent takes any battle damage you would have taken from battles involving this card.",
+                CardType::MONSTER | CardType::EFFECT,
+            ),
+            (
+                "Curse Reflection Doll",
+                "When a monster effect is activated that would inflict damage to you: Your opponent takes that damage instead.",
+                CardType::SPELL | CardType::QUICKPLAY,
+            ),
+        ] {
+            let rdoc = ygo_psct_core::compile_card_text(rtext, Some(rct), None);
+            let rsteps: Vec<VisualStep> = rdoc.all_visual_steps().into_iter().cloned().collect();
+            let rov = build_board_overlays(&rsteps);
+            assert_eq!(rov.opp_lp.mood, LpHudMood::Reflect, "{rname} must reflect onto Opp LP");
+            assert!(rov.lp_trajectories[0].mirror_pt.is_some());
+            assert_all_badges_collision_free(&rov);
+        }
+
+        let rg_doc = ygo_psct_core::compile_card_text(
+            "Draw 2 cards and skip your next 2 Draw Phases.",
+            Some(CardType::TRAP),
+            None,
+        );
+        let rg_steps: Vec<VisualStep> = rg_doc.all_visual_steps().into_iter().cloned().collect();
+        assert_eq!(rg_steps.len(), 2);
+        let rg_ov = build_board_overlays(&rg_steps);
+        assert!(rg_ov.phase_strip.active);
+        assert_eq!(rg_ov.phase_strip.skipped_phase, Some(DuelPhase::Draw));
+        assert!(compute_phase_strip_jump_arc(&rg_ov.phase_strip).is_some());
+
+        // 14. End-to-end board overlay checks for post-nominal symmetric heal (Rain of Mercy,
+        // Morale Boost), active halve owner LP (Dirge of the Lost Dragon), bare Main Phase skip
+        // (Master Peace, the True Dracoverlord), and Spell/Trap + Pendulum Scale declarations.
+        let rom_doc = ygo_psct_core::compile_card_text(
+            "Increase the Life Points of both players by 1000 points.",
+            Some(CardType::SPELL),
+            None,
+        );
+        let rom_steps: Vec<VisualStep> = rom_doc.all_visual_steps().into_iter().cloned().collect();
+        let rom_ov = build_board_overlays(&rom_steps);
+        assert_eq!(rom_ov.player_lp.mood, LpHudMood::Heal);
+        assert_eq!(rom_ov.opp_lp.mood, LpHudMood::Heal);
+        assert_eq!(rom_ov.player_lp.delta_label.as_deref(), Some("+1000 LP"));
+        assert_eq!(rom_ov.opp_lp.delta_label.as_deref(), Some("+1000 LP"));
+        assert_eq!(rom_ov.lp_trajectories.len(), 2);
+        assert_all_badges_collision_free(&rom_ov);
+
+        let dirge_doc = ygo_psct_core::compile_card_text(
+            "Activate this card by declaring 1 card name. Each time the declared card, or its effect, is activated, halve its owner's LP immediately after it resolves. During the End Phase, if this card halved a player's LP this turn, send this card to the GY. While your opponent controls a monster, this card cannot be destroyed by card effects.",
+            Some(CardType::TRAP | CardType::CONTINUOUS),
+            None,
+        );
+        let dirge_pay: Vec<VisualStep> = dirge_doc
+            .all_visual_steps()
+            .into_iter()
+            .filter(|s| s.action == ActionKind::PayLP)
+            .cloned()
+            .collect();
+        let dirge_ov = build_board_overlays(&dirge_pay);
+        assert_eq!(dirge_ov.player_lp.mood, LpHudMood::PayCost);
+        assert_eq!(dirge_ov.opp_lp.mood, LpHudMood::PayCost);
+        assert_eq!(dirge_ov.player_lp.delta_label.as_deref(), Some("-½ LP"));
+        assert_eq!(dirge_ov.opp_lp.delta_label.as_deref(), Some("-½ LP"));
+        assert_eq!(dirge_ov.lp_trajectories.len(), 2);
+        assert_all_badges_collision_free(&dirge_ov);
+
+        let mp_doc = ygo_psct_core::compile_card_text(
+            "Requires 3 Tributes to Normal Summon (cannot be Normal Set). To Tribute Summon this card face-up, you can Tribute Continuous Spells/Traps you control, as well as monsters. You can only use each of the following effects of \"Master Peace, the True Dracoverlord\" once per turn. When your opponent activates a monster effect in their hand or field and you control this Tribute Summoned card (Quick Effect): You can negate the activation, and if you do, destroy that monster. If this Tribute Summoned card is destroyed by battle, or is destroyed by an opponent's card effect while in its owner's Monster Zone: You can activate this effect; your opponent skips their next Main Phase.",
+            Some(CardType::MONSTER | CardType::EFFECT),
+            None,
+        );
+        let mp_skip: Vec<VisualStep> = mp_doc
+            .all_visual_steps()
+            .into_iter()
+            .filter(|s| s.sub_detail == SubActionDetail::SkipPhaseOrTurn)
+            .cloned()
+            .collect();
+        let mp_ov = build_board_overlays(&mp_skip);
+        assert!(mp_ov.phase_strip.active);
+        assert_eq!(mp_ov.phase_strip.skipped_phase, Some(DuelPhase::Main1));
+        assert_eq!(
+            mp_ov.phase_strip.affected_players,
+            Some(PhaseStripTarget::Opponent)
+        );
+        assert_eq!(mp_ov.phase_strip.header_label, "OPP SKIP: MP1");
+        let (mp_from, mp_to, _) = compute_phase_strip_jump_arc(&mp_ov.phase_strip)
+            .expect("Master Peace bare Main Phase skip must emit SP -> BP skip-over arc");
+        assert_eq!(
+            (mp_from, mp_to),
+            (
+                phase_pill_cx(DuelPhase::Standby),
+                phase_pill_cx(DuelPhase::Battle)
+            )
+        );
+
+        for (dname, dtext, dct, expected_kind) in [
+            (
+                "Chow Len the Prophet",
+                "Once per turn: You can declare either Spell or Trap, then target 1 Set card in your opponent's Spell & Trap Zone; look at that target, and if it is the declared card type, that card cannot be activated this turn.",
+                CardType::MONSTER | CardType::EFFECT,
+                DeclarationKind::CardCategory,
+            ),
+            (
+                "The Despair Uranus",
+                "When this card is Tribute Summoned while you control no Spells/Traps: You can activate this effect; your opponent declares either Continuous Spell or Continuous Trap, then you Set 1 card of that type directly from your Deck. This card gains 300 ATK for each face-up Spell/Trap you control. Face-up cards in your Spell & Trap Zone cannot be destroyed by card effects.",
+                CardType::MONSTER | CardType::EFFECT,
+                DeclarationKind::CardCategory,
+            ),
+            (
+                "Pendulum Shift",
+                "Target 1 card in either player's Pendulum Zone and declare a Pendulum Scale from 1 to 10; this turn, that card becomes that Pendulum Scale.",
+                CardType::SPELL,
+                DeclarationKind::LevelOrNumber,
+            ),
+        ] {
+            let doc = ygo_psct_core::compile_card_text(dtext, Some(dct), None);
+            let decl_steps: Vec<VisualStep> = doc
+                .all_visual_steps()
+                .into_iter()
+                .filter(|s| s.sub_detail == SubActionDetail::DeclareCardOrType)
+                .cloned()
+                .collect();
+            let ov = build_board_overlays(&decl_steps);
+            assert_eq!(
+                ov.center_stage.as_ref().map(|c| c.kind),
+                Some(CenterStageWidgetKind::Declaration(expected_kind)),
+                "{dname} must render Declaration widget with {expected_kind:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn duel_board_living_animations_css_invariants() {
+        use crate::components::requirement_drawer::tests::{
+            find_rule_prop, parse_css_blocks_in_scope, strip_css_comments, ParsedCssRule,
+        };
+
+        let css_raw = include_str!("../../../../web/styles.css");
+        let css_clean = strip_css_comments(css_raw);
+        let mut rules: Vec<ParsedCssRule<'_>> = Vec::new();
+        parse_css_blocks_in_scope(&css_clean, None, &mut rules);
+
+        let reduced_media = Some("(prefers-reduced-motion: reduce)");
+
+        // 1. Living kinetic SVG layers (burn fireball, heal motes, pay orbs, reflect bolt,
+        // combat lances, shield sparks, decree ripples, phase jump arcs) must NEVER be hidden
+        // with `display: none` under base CSS or `prefers-reduced-motion: reduce`.
+        for kinetic_sel in [".duel-kinetic-only", ".duel-kinetic-layer"] {
+            assert_eq!(
+                find_rule_prop(&rules, None, kinetic_sel, "display"),
+                None,
+                "{kinetic_sel} must not set display in base CSS"
+            );
+            assert_eq!(
+                find_rule_prop(&rules, reduced_media, kinetic_sel, "display"),
+                None,
+                "{kinetic_sel} must never be hidden with display: none under prefers-reduced-motion: reduce"
+            );
+        }
+
+        // 2. All 8 living Duel Board CSS mechanic animations must remain active at their
+        // normal snappy 1.0x durations, and `@media (prefers-reduced-motion: reduce)` must
+        // neither disable, hide, nor slow them down.
+        let parse_css_seconds = |token: &str| -> Option<f64> {
+            let trimmed = token.trim();
+            if let Some(ms) = trimmed.strip_suffix("ms") {
+                ms.parse::<f64>().ok().map(|v| v / 1000.0)
+            } else if let Some(s) = trimmed.strip_suffix('s') {
+                s.parse::<f64>().ok()
+            } else {
+                None
+            }
+        };
+
+        for (anim_sel, expected_base_secs) in [
+            (".duel-anim-coin-flip", 1.35),
+            (".duel-anim-die-tumble", 1.5),
+            (".duel-anim-sunburst-spin", 9.0),
+            (".duel-anim-clock-sweep", 2.4),
+            (".duel-anim-shield-pulse", 1.5),
+            (".duel-anim-delta-pulse", 0.9),
+            (".duel-anim-mirror-shimmer", 0.95),
+            (".duel-anim-countdown-ring", 2.4),
+        ] {
+            let base_anim = find_rule_prop(&rules, None, anim_sel, "animation");
+            let base_anim_val = base_anim.unwrap_or_else(|| {
+                panic!("{anim_sel} must define a live base animation");
+            });
+            assert!(
+                !base_anim_val.starts_with("none"),
+                "{anim_sel} must define a live base animation"
+            );
+            // In CSS `animation` shorthand, the first `<time>` token is `animation-duration`.
+            let base_secs = base_anim_val
+                .split_whitespace()
+                .find_map(parse_css_seconds)
+                .unwrap_or_else(|| {
+                    panic!(
+                        "{anim_sel} base `animation` must include a parseable duration, got `{base_anim_val}`"
+                    )
+                });
+            assert!(
+                (base_secs - expected_base_secs).abs() < 1e-6,
+                "{anim_sel} base animation duration must remain at normal speed ({expected_base_secs}s), got {base_secs}s (`{base_anim_val}`)"
+            );
+            for forbidden_prop in [
+                "animation",
+                "animation-duration",
+                "animation-play-state",
+                "display",
+            ] {
+                assert_eq!(
+                    find_rule_prop(&rules, reduced_media, anim_sel, forbidden_prop),
+                    None,
+                    "{anim_sel} must not override `{forbidden_prop}` under prefers-reduced-motion: reduce"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn coexisting_lp_and_combat_modifier_badges_never_occlude_anchor_widgets() {
+        use ygo_psct_core::types::CardType;
+
+        let assert_no_badge_occludes_anchor_widgets =
+            |label: &str, overlays: &BoardOverlayGeometry| {
+                let mut badge_rects: Vec<(String, BadgeRect)> = Vec::new();
+                for p in &overlays.pulses {
+                    if !p.badge_text.is_empty() {
+                        badge_rects.push((
+                            p.badge_text.clone(),
+                            BadgeRect::from_center(p.badge_x, p.badge_y, p.badge_w, 18),
+                        ));
+                    }
+                }
+                for a in &overlays.arcs {
+                    if a.show_badge && !a.badge_text.is_empty() {
+                        badge_rects.push((
+                            a.badge_text.clone(),
+                            BadgeRect::from_center(a.badge_x, a.badge_y, a.badge_w, 18),
+                        ));
+                    }
+                }
+                for t in &overlays.lp_trajectories {
+                    if !t.badge_text.is_empty() {
+                        badge_rects.push((
+                            t.badge_text.clone(),
+                            BadgeRect::from_center(t.badge_x, t.badge_y, t.badge_w, 18),
+                        ));
+                    }
+                }
+
+                let mut anchor_rects: Vec<(&'static str, BadgeRect)> = Vec::new();
+                for t in &overlays.lp_trajectories {
+                    if let Some((mx, my)) = t.mirror_pt {
+                        anchor_rects.push(("mirror_pt", BadgeRect::from_center(mx, my, 56, 34)));
+                    }
+                    if let Some((px, py)) = t.pierce_def_pt {
+                        anchor_rects
+                            .push(("pierce_def_pt", BadgeRect::from_center(px, py, 52, 36)));
+                    }
+                    if let Some((mx, my)) = t.modifier_pt {
+                        anchor_rects.push(("modifier_pt", BadgeRect::from_center(mx, my, 38, 38)));
+                    }
+                    if t.kind == LpOverlayVisualKind::PreventDamage {
+                        anchor_rects.push((
+                            "prevent_damage_sparks",
+                            compute_prevent_damage_spark_rect(t.target_side),
+                        ));
+                    }
+                }
+
+                for (a_idx, (a_name, a_rect)) in anchor_rects.iter().enumerate() {
+                    for (b_name, b_rect) in anchor_rects.iter().skip(a_idx + 1) {
+                        assert!(
+                            !a_rect.intersects(b_rect, 2),
+                            "{label}: anchor widget {a_name} at {a_rect:?} collided with {b_name} at {b_rect:?}"
+                        );
+                    }
+                }
+
+                for (b_idx, (b_text, b_rect)) in badge_rects.iter().enumerate() {
+                    for (w_name, w_rect) in &anchor_rects {
+                        assert!(
+                            !b_rect.intersects(w_rect, 4),
+                            "{label}: floating badge '{b_text}' at {b_rect:?} occluded {w_name} at {w_rect:?}"
+                        );
+                    }
+                    for (o_text, o_rect) in badge_rects.iter().skip(b_idx + 1) {
+                        assert!(
+                            !b_rect.intersects(o_rect, 4),
+                            "{label}: floating badge '{b_text}' at {b_rect:?} collided with '{o_text}' at {o_rect:?}"
+                        );
+                    }
+                }
+            };
+
+        for (name, text, ct, expected_mod) in [
+            (
+                "Split Mirror of the Underworld (#42952160)",
+                "When you take damage from your opponent's card effect or their monster's attack: Apply the appropriate effect based on the type of damage.\n● Battle: Special Summon 1 monster from your GY, with ATK less than or equal to the damage, and if you do, end the Battle Phase after the Damage Step.\n● Effect: Inflict double the damage you took to your opponent.\nYou can only activate 1 \"Split Mirror of the Underworld\" per turn.",
+                CardType::TRAP,
+                LpOverlayVisualKind::DoubleDamage,
+            ),
+            (
+                "Volcanic Emission (#58143766)",
+                "Activate 1 of these effects (but you can only use each effect of \"Volcanic Emission\" once per turn);\n● Take 1 \"Volcanic\" monster from your Deck, and either add it to your hand or Special Summon it, ignoring its Summoning conditions, but return it to the hand during the End Phase.\n● Target 1 Pyro monster on the field; inflict damage to your opponent equal to that monster's original ATK, or if you targeted a monster you control, the damage is halved.",
+                CardType::TRAP,
+                LpOverlayVisualKind::HalveDamage,
+            ),
+        ] {
+            let doc = ygo_psct_core::compile_card_text(text, Some(ct), None);
+            let all_steps: Vec<VisualStep> = doc.all_visual_steps().into_iter().cloned().collect();
+
+            // Verify every conjunction playback frame is collision-free.
+            for (f_idx, frame) in build_conjunction_playback_frames(&all_steps)
+                .iter()
+                .enumerate()
+            {
+                let start = frame.indices.first().copied().unwrap_or(0);
+                let count = frame.indices.len();
+                let ov = build_board_overlays_with_context(
+                    &all_steps[..start],
+                    &all_steps[start..start + count],
+                );
+                assert_no_badge_occludes_anchor_widgets(
+                    &format!("{name} playback frame {f_idx}"),
+                    &ov,
+                );
+            }
+
+            // Verify every sub-clause and sentence active_slice (matching PsctInspectorView /
+            // CardDossierView clause selection) is collision-free and confirm Burn + modifier coexist.
+            let mut saw_coexisting_slice = false;
+            for (b_idx, block) in doc.all_blocks().enumerate() {
+                for (s_idx, sent) in block.all_sentences().enumerate() {
+                    let mut sent_steps = Vec::new();
+                    sent.collect_visual_steps(&mut sent_steps);
+                    let sent_owned: Vec<VisualStep> = sent_steps.into_iter().cloned().collect();
+                    if !sent_owned.is_empty() {
+                        let ov = build_board_overlays(&sent_owned);
+                        assert_no_badge_occludes_anchor_widgets(
+                            &format!("{name} block {b_idx} sentence {s_idx}"),
+                            &ov,
+                        );
+                        let has_burn = ov
+                            .lp_trajectories
+                            .iter()
+                            .any(|t| t.kind == LpOverlayVisualKind::Burn);
+                        let has_mod = ov
+                            .lp_trajectories
+                            .iter()
+                            .any(|t| t.kind == expected_mod && t.modifier_pt.is_some());
+                        if has_burn && has_mod {
+                            saw_coexisting_slice = true;
+                        }
+                    }
+                    for (sc_idx, sub) in sent.resolution.sub_clauses.iter().enumerate() {
+                        if !sub.visual_steps.is_empty() {
+                            let ov = build_board_overlays(&sub.visual_steps);
+                            assert_no_badge_occludes_anchor_widgets(
+                                &format!("{name} block {b_idx} sentence {s_idx} sub {sc_idx}"),
+                                &ov,
+                            );
+                        }
+                    }
+                }
+            }
+
+            assert!(
+                saw_coexisting_slice,
+                "{name} must have a sentence active_slice where DamageLP (Burn) and {expected_mod:?} coexist; steps = {all_steps:#?}"
+            );
+
+            // Also verify the full combined step list remains collision-free.
+            let combined_ov = build_board_overlays(&all_steps);
+            assert_no_badge_occludes_anchor_widgets(&format!("{name} combined"), &combined_ov);
+        }
+
+        // Also verify pre-reservation for `mirror_pt` (ReflectDamage) and `pierce_def_pt`
+        // (PiercingDamage) when preceded by a sibling DamageLP step in the same `active_slice`.
+        let burn_doc = ygo_psct_core::compile_card_text(
+            "Inflict 1000 damage to your opponent.",
+            Some(CardType::SPELL),
+            None,
+        );
+        let burn_step = burn_doc
+            .all_visual_steps()
+            .into_iter()
+            .find(|s| s.action == ActionKind::DamageLP)
+            .cloned()
+            .expect("burn step");
+        let reflect_doc = ygo_psct_core::compile_card_text(
+            "When an opponent's monster declares an attack: Your opponent takes any battle damage you would have taken from this battle instead.",
+            Some(CardType::TRAP),
+            None,
+        );
+        let reflect_step = reflect_doc
+            .all_visual_steps()
+            .into_iter()
+            .find(|s| s.sub_detail == SubActionDetail::ReflectDamage)
+            .cloned()
+            .expect("reflect step");
+        let pierce_doc = ygo_psct_core::compile_card_text(
+            "If this card attacks a Defense Position monster, inflict piercing battle damage to your opponent.",
+            Some(CardType::MONSTER | CardType::EFFECT),
+            None,
+        );
+        let pierce_step = pierce_doc
+            .all_visual_steps()
+            .into_iter()
+            .find(|s| s.sub_detail == SubActionDetail::PiercingDamage)
+            .cloned()
+            .expect("pierce step");
+
+        let burn_plus_reflect = build_board_overlays(&[burn_step.clone(), reflect_step]);
+        assert!(burn_plus_reflect
+            .lp_trajectories
+            .iter()
+            .any(|t| t.mirror_pt.is_some()));
+        assert_no_badge_occludes_anchor_widgets("Burn + ReflectDamage", &burn_plus_reflect);
+
+        let burn_plus_pierce = build_board_overlays(&[burn_step, pierce_step]);
+        assert!(burn_plus_pierce
+            .lp_trajectories
+            .iter()
+            .any(|t| t.pierce_def_pt.is_some()));
+        assert_no_badge_occludes_anchor_widgets("Burn + PiercingDamage", &burn_plus_pierce);
+
+        // Coexisting DirectAttack + HalveBattleDamage (Crystal Beast Amethyst Cat, Dragunity Pilum)
+        // and PiercingDamage + DoubleBattleDamage (Blue-Eyes Chaos MAX Dragon) must render without
+        // badge or anchor collisions (including `pierce_def_pt` vs `modifier_pt`).
+        for (name, text, ct, primary_kind, scale_kind) in [
+            (
+                "Crystal Beast Amethyst Cat (#32933942)",
+                "This card can attack your opponent directly, but when it uses this effect, any battle damage it inflicts to your opponent is halved. If this face-up card is destroyed in a Monster Zone, you can place it face-up in your Spell & Trap Zone as a Continuous Spell, instead of sending it to the GY.",
+                CardType::MONSTER | CardType::EFFECT,
+                LpOverlayVisualKind::DirectAttack,
+                LpOverlayVisualKind::HalveDamage,
+            ),
+            (
+                "Dragunity Pilum (#52977572)",
+                "When this card is Normal Summoned: You can Special Summon 1 Winged Beast \"Dragunity\" monster from your hand, then equip it with this card. While this card is equipped to a monster, that monster can attack your opponent directly, but when it does so using this effect, the battle damage inflicted to your opponent is halved.",
+                CardType::MONSTER | CardType::TUNER | CardType::EFFECT,
+                LpOverlayVisualKind::DirectAttack,
+                LpOverlayVisualKind::HalveDamage,
+            ),
+            (
+                "Blue-Eyes Chaos MAX Dragon (#55410871)",
+                "You can Ritual Summon this card with \"Chaos Form\". Must be Ritual Summoned. Your opponent cannot target this card with card effects, also it cannot be destroyed by your opponent's card effects. If this card attacks a Defense Position monster, inflict double piercing battle damage.",
+                CardType::MONSTER | CardType::RITUAL | CardType::EFFECT,
+                LpOverlayVisualKind::PiercingDamage,
+                LpOverlayVisualKind::DoubleDamage,
+            ),
+        ] {
+            let doc = ygo_psct_core::compile_card_text(text, Some(ct), None);
+            let steps: Vec<VisualStep> = doc.all_visual_steps().into_iter().cloned().collect();
+            for (f_idx, frame) in build_conjunction_playback_frames(&steps).iter().enumerate() {
+                let start = frame.indices.first().copied().unwrap_or(0);
+                let count = frame.indices.len();
+                let ov = build_board_overlays_with_context(
+                    &steps[..start],
+                    &steps[start..start + count],
+                );
+                assert_no_badge_occludes_anchor_widgets(&format!("{name} frame {f_idx}"), &ov);
+            }
+            let mut saw_coexisting = false;
+            for (b_idx, block) in doc.all_blocks().enumerate() {
+                for (s_idx, sent) in block.all_sentences().enumerate() {
+                    let mut sent_steps = Vec::new();
+                    sent.collect_visual_steps(&mut sent_steps);
+                    let sent_owned: Vec<VisualStep> = sent_steps.into_iter().cloned().collect();
+                    if !sent_owned.is_empty() {
+                        let ov = build_board_overlays(&sent_owned);
+                        assert_no_badge_occludes_anchor_widgets(
+                            &format!("{name} block {b_idx} sentence {s_idx}"),
+                            &ov,
+                        );
+                        let has_primary = ov.lp_trajectories.iter().any(|t| t.kind == primary_kind);
+                        let has_scale = ov
+                            .lp_trajectories
+                            .iter()
+                            .any(|t| t.kind == scale_kind && t.modifier_pt.is_some());
+                        if has_primary && has_scale {
+                            saw_coexisting = true;
+                        }
+                    }
+                    for (sc_idx, sub) in sent.resolution.sub_clauses.iter().enumerate() {
+                        if !sub.visual_steps.is_empty() {
+                            let ov = build_board_overlays(&sub.visual_steps);
+                            assert_no_badge_occludes_anchor_widgets(
+                                &format!("{name} block {b_idx} sentence {s_idx} sub {sc_idx}"),
+                                &ov,
+                            );
+                        }
+                    }
+                }
+            }
+            assert!(
+                saw_coexisting,
+                "{name} must render coexisting {primary_kind:?} + {scale_kind:?} in the same sentence active_slice"
+            );
+            let combined_ov = build_board_overlays(&steps);
+            assert_no_badge_occludes_anchor_widgets(&format!("{name} combined"), &combined_ov);
+        }
+
+        // Doble Passe (#79997591): Sentence 1 routes DirectAttack lance to Player LP (#player-lp-hud)
+        // and Burn to Opponent LP (#opp-lp-hud); Sentence 2 routes DirectAttack lance to Opponent LP.
+        let doble_doc = ygo_psct_core::compile_card_text(
+            "When an opponent's monster declares an attack on a face-up Attack Position monster you control: Make your opponent's attack a direct attack instead and inflict damage to your opponent equal to the ATK of the attack target you control. Also, that monster you control can attack your opponent directly this turn.",
+            Some(CardType::TRAP),
+            None,
+        );
+        let doble_steps: Vec<VisualStep> =
+            doble_doc.all_visual_steps().into_iter().cloned().collect();
+        let doble_frames = build_conjunction_playback_frames(&doble_steps);
+        let mut saw_player_direct = false;
+        let mut saw_opp_direct = false;
+        for (f_idx, frame) in doble_frames.iter().enumerate() {
+            let start = frame.indices.first().copied().unwrap_or(0);
+            let count = frame.indices.len();
+            let ov = build_board_overlays_with_context(
+                &doble_steps[..start],
+                &doble_steps[start..start + count],
+            );
+            assert_no_badge_occludes_anchor_widgets(&format!("Doble Passe frame {f_idx}"), &ov);
+            for t in &ov.lp_trajectories {
+                if t.kind == LpOverlayVisualKind::DirectAttack {
+                    if t.target_side == BoardSide::Player {
+                        saw_player_direct = true;
+                    } else if t.target_side == BoardSide::Opponent {
+                        saw_opp_direct = true;
+                    }
+                }
+            }
+        }
+        assert!(
+            saw_player_direct && saw_opp_direct,
+            "Doble Passe must route Step 1 DirectAttack to Player LP and Step 2 DirectAttack to Opponent LP"
+        );
+    }
+
+    #[test]
+    fn prevent_damage_badge_clears_deflected_spark_trajectory_box() {
+        use ygo_psct_core::types::CardType;
+
+        // 1. Verify spark bounding boxes strictly cover the animated spark trajectories on both sides.
+        for side in BoardSide::ALL {
+            let hud = lp_hud_spec(side);
+            let spark_rect = compute_prevent_damage_spark_rect(side);
+            if side == BoardSide::Player {
+                // Spark 1/2 launch at y = hud.y - 20 with r <= 3.6 -> top >= hud.y - 24 = 576
+                assert!(spark_rect.y <= hud.y - 24);
+                assert!(spark_rect.y + spark_rect.h >= hud.y);
+            } else {
+                // Mirrored: launch at y = hud.y + hud.h + 20 with r <= 3.6 -> bottom <= hud.y + hud.h + 24 = 104
+                assert!(spark_rect.y <= hud.y + hud.h);
+                assert!(spark_rect.y + spark_rect.h >= hud.y + hud.h + 24);
+            }
+            assert!(spark_rect.x <= hud.cx - 48);
+            assert!(spark_rect.x + spark_rect.w >= hud.cx + 48);
+        }
+
+        // 2. Hu-Li the Jewel Mikanko (#6327734) Step 0 (Player PreventDamage), Opponent PreventDamage,
+        // and One Day of Peace (Both sides PreventDamage): zero intersection between PreventDamage
+        // floating badge rect and deflected spark trajectory bounding box.
+        for (name, text, ct) in [
+            (
+                "Hu-Li the Jewel Mikanko (#6327734)",
+                "If this card is not equipped with an Equip Card, you take no damage from battles involving this card. If this card is equipped with an Equip Card, it cannot be destroyed by battle and your opponent takes any battle damage you would have taken from battles involving this card.",
+                CardType::MONSTER | CardType::EFFECT,
+            ),
+            (
+                "Opponent PreventDamage",
+                "Your opponent takes no battle damage from attacks involving this card.",
+                CardType::MONSTER | CardType::EFFECT,
+            ),
+            (
+                "One Day of Peace (#73628505)",
+                "Each player draws 1 card, and neither player takes damage until the end of the opponent's next turn.",
+                CardType::SPELL,
+            ),
+        ] {
+            let doc = ygo_psct_core::compile_card_text(text, Some(ct), None);
+            let prev_steps: Vec<VisualStep> = doc
+                .all_visual_steps()
+                .into_iter()
+                .filter(|s| s.sub_detail == SubActionDetail::PreventDamage)
+                .cloned()
+                .collect();
+            assert!(!prev_steps.is_empty(), "{name} must emit PreventDamage");
+            let ov = build_board_overlays(&prev_steps);
+            for traj in &ov.lp_trajectories {
+                assert_eq!(traj.kind, LpOverlayVisualKind::PreventDamage);
+                let spark_rect = compute_prevent_damage_spark_rect(traj.target_side);
+                if !traj.badge_text.is_empty() {
+                    let badge_rect =
+                        BadgeRect::from_center(traj.badge_x, traj.badge_y, traj.badge_w, 18);
+                    assert!(
+                        !badge_rect.intersects(&spark_rect, 4),
+                        "{name}: PreventDamage badge {badge_rect:?} overlaps deflected spark zone {spark_rect:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn combat_to_lp_step_zone_tag_matches_resolved_target_sides() {
+        use ygo_psct_core::types::CardType;
+
+        // 1. Real Modern PSCT card: Doble Passe (#79997591)
+        // Step 2 (index 1) routes opponent's direct attack into Player LP;
+        // Step 3 (index 2) lets your monster attack Opponent LP directly.
+        let doble_doc = ygo_psct_core::compile_card_text(
+            "When an opponent's monster declares an attack on a face-up Attack Position monster you control: Make your opponent's attack a direct attack instead and inflict damage to your opponent equal to the ATK of the attack target you control. Also, that monster you control can attack your opponent directly this turn.",
+            Some(CardType::TRAP),
+            None,
+        );
+        let doble_steps: Vec<VisualStep> =
+            doble_doc.all_visual_steps().into_iter().cloned().collect();
+        assert!(
+            doble_steps.len() >= 3,
+            "Doble Passe must produce at least 3 visual steps, got {}",
+            doble_steps.len()
+        );
+        assert_eq!(
+            format_step_zone_tag(&doble_steps[1], false),
+            "Monster → Player LP",
+            "Doble Passe Step 2 must route DirectAttack zone tag to Player LP"
+        );
+        assert_eq!(
+            format_step_zone_tag(&doble_steps[2], false),
+            "Monster → Opponent LP",
+            "Doble Passe Step 3 must route DirectAttack zone tag to Opponent LP"
+        );
+
+        // 2. Invariant across all target controllers for both DirectAttack and PiercingDamage:
+        // `format_step_zone_tag` must always agree with `resolve_lp_target_sides`.
+        let make_combat_step = |sub_detail: SubActionDetail, controller: TargetController| {
+            let mut s = doble_steps[1].clone();
+            s.action = ActionKind::BattleModifier;
+            s.sub_detail = sub_detail;
+            s.affected_controller = controller;
+            s
+        };
+
+        for (controller, expected_who) in [
+            (TargetController::SelfControl, "Player LP"),
+            (TargetController::OpponentControl, "Opponent LP"),
+            (TargetController::Either, "Both LP"),
+        ] {
+            let direct = make_combat_step(SubActionDetail::DirectAttack, controller);
+            assert_eq!(
+                format_step_zone_tag(&direct, false),
+                format!("Monster → {expected_who}"),
+                "DirectAttack zone tag must match resolved side for {controller:?}"
+            );
+
+            let piercing = make_combat_step(SubActionDetail::PiercingDamage, controller);
+            assert_eq!(
+                format_step_zone_tag(&piercing, false),
+                format!("DEF Monster → {expected_who}"),
+                "PiercingDamage zone tag must match resolved side for {controller:?}"
+            );
+        }
     }
 }

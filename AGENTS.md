@@ -55,6 +55,17 @@ cp -rf source dest          # NOT: cp -r source dest
 - **Never Write Brittle Keyword-Presence (`contains`) Heuristics**: Code in both `crates/` and `tests/` must **never** use `.contains(...)` / `!lower.contains(...)` chains—or any pattern in the same category (unanchored keyword-bag checks, substring exclusion sieves over sentences/clauses, or scanning a whole sentence for a word and hoping it carries a specific role)—to infer meaning, clause roles, or domain constraints.
 - **Text Matching vs. Language Understanding**: Text matching in general is *not* forbidden (for example, lexing bounded tokens at a cursor, matching exact syntax delimiters, or user text-search filtering). What is strictly forbidden is treating language as a flat bag of substrings and hoping that the presence or absence of certain keywords somewhere inside a sentence means a specific thing. Natural language and PSCT are nuanced: meaning depends on syntactic structure, clause boundaries, verb-argument attachment, negation, modifiers, and scope. Always model and test language through structured lexing, grammatical relationships, and AST representations rather than keyword-presence assumptions.
 
+## Card Corpus Scope: Modern PSCT Only (Do Not Spend Time on Pre-PSCT Cards)
+
+- **Target `PsctCohort::ModernPsct` Only**: Do **not** spend time on pre-PSCT / Legacy cards. Compiler rules, visualizer mechanics, regression tests, and adversarial audits must target **Modern PSCT (`PsctCohort::ModernPsct`)** cards—matching `oracle-report`'s default cohort.
+- **Do Not Chase Legacy Wordings**: Do not add special-case parser branches, visualizers, tests, or audit defects for outdated pre-PSCT phrasing (such as `"Life Points"`, `"points of damage"`, `"Battle Damage"`, `"Equip Spell Card"`, `"Graveyard"` without modern PSCT colon/semicolon structure, etc.). When querying `data/cards.cdb` for examples or edge cases, filter to Modern PSCT cards only.
+
+## Strict Compiler vs. Visualizer Separation (Non-Negotiable)
+
+- **All Card-Effect Semantics Belong Exclusively in the Compiler**: Determining what happens to cards—parsing PSCT text, inferring mechanics, resolving zones, controllers, targets, LP amounts, phases, declarations, modifiers, and transitions—**must happen exclusively in the compiler** (`crates/ygo-psct-core`). Compiler work must never leak into the visualizer.
+- **No String Matching in the Visualizer**: The visualizer (`crates/ygo-psct-wasm`, e.g., `duel_board.rs` and any UI rendering component) must **never** perform string matching, regex matching, or text re-parsing on card text or clause strings to determine what a card does. It must strictly render the structured IR/data types emitted by the compiler.
+- **Keep Visualizer Tasks Scoped Strictly to the Visualizer**: When working on visualizer tasks or auditing visualizer changes, **do not perform compiler work**. If issues are discovered during visualizer work or audits that are actually problems in the compiler (e.g., wrong parsed `ActionKind`, `TargetController`, zone, or missing/misclassified step from card text), **leave the compiler alone**—do not patch compiler parsing logic or block visualizer sign-off on compiler bugs. Only fix visualizer bugs (rendering, SVG animations, layout, geometry, and visual mapping of what the compiler provides).
+
 ## Rust Testing (`cargo nextest`)
 
 - **Always use `cargo nextest` instead of `cargo test`**, configured so that only failures/errors are propagated to stdout/stderr (preventing passing-test output from flooding the context window):

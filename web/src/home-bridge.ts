@@ -9,6 +9,73 @@ export function resolveBootMode(pathname: string): BootMode {
   return isHomePath(pathname) ? "home" : "app";
 }
 
+export type StaticHomeShortcutAction =
+  | "open-browse"
+  | "open-shortcuts"
+  | null;
+
+export interface KeyEventLike {
+  key: string;
+  code?: string;
+  defaultPrevented?: boolean;
+  ctrlKey?: boolean;
+  metaKey?: boolean;
+  altKey?: boolean;
+  shiftKey?: boolean;
+}
+
+export interface ActiveElementLike {
+  tagName?: string;
+  isContentEditable?: boolean;
+}
+
+export function isEditableElementLike(
+  active: ActiveElementLike | null | undefined,
+): boolean {
+  if (!active) {
+    return false;
+  }
+  const tag =
+    typeof active.tagName === "string" ? active.tagName.toUpperCase() : "";
+  if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") {
+    return true;
+  }
+  return Boolean(active.isContentEditable);
+}
+
+/**
+ * Resolves static-home keyboard shortcuts (`/`, `Cmd/Ctrl+K`, `?`) before WASM mounts,
+ * honoring editable-element suppression and native browser modifier guards.
+ */
+export function resolveStaticHomeShortcut(
+  event: KeyEventLike,
+  activeElement: ActiveElementLike | null | undefined,
+): StaticHomeShortcutAction {
+  if (event.defaultPrevented || event.altKey) {
+    return null;
+  }
+  const hasCmdOrCtrl = Boolean(event.ctrlKey || event.metaKey);
+  if (hasCmdOrCtrl) {
+    if (
+      !event.shiftKey &&
+      (event.key.toLowerCase() === "k" || event.code === "KeyK")
+    ) {
+      return "open-browse";
+    }
+    return null;
+  }
+  if (isEditableElementLike(activeElement)) {
+    return null;
+  }
+  if (event.key === "/" && !event.shiftKey) {
+    return "open-browse";
+  }
+  if (event.key === "?") {
+    return "open-shortcuts";
+  }
+  return null;
+}
+
 export function buildBrowseSearchUrl(rawQuery: string): string {
   const trimmed = rawQuery.trim();
   if (!trimmed) {

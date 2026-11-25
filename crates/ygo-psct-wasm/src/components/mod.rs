@@ -9,6 +9,7 @@ pub mod filter_panel;
 pub mod master_duel_badges;
 pub mod psct_inspector;
 pub mod requirement_drawer;
+pub mod shortcuts_modal;
 
 use std::cell::RefCell;
 use std::collections::HashMap;

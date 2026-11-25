@@ -654,6 +654,14 @@ describe("HTML-first Home page invariants (web/index.html + assets)", () => {
     );
     assert.ok(topbar.includes('href="/browse"'));
     assert.ok(topbar.includes('href="/studio"'));
+    assert.ok(
+      topbar.includes('id="boot-shortcuts-btn"'),
+      "#boot-topbar must include #boot-shortcuts-btn next to Custom Card for zero layout shift",
+    );
+    assert.ok(
+      topbar.includes('class="topbar-search-hint"'),
+      "#boot-topbar search input must include the muted / keycap hint",
+    );
 
     // Verify main.ts wires mousedown + click on #boot-search-input to open /browse directly
     assert.ok(

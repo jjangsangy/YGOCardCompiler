@@ -1,5 +1,9 @@
 use crate::app::{Route, WorkspaceTab};
-use crate::bridge::{restore_expanded_section_dialog_focus, sleep_ms};
+use crate::bridge::{
+    focus_and_seed_modal_search_input, focus_input_with_select, focus_modal_grid_tile,
+    is_active_element_editable, read_modal_grid_focus_state, restore_expanded_section_dialog_focus,
+    sleep_ms,
+};
 use crate::components::card_hover_preview::{clear_hover_card_signal, HoveredCardState};
 use crate::components::card_tile::{CardListLoadingView, CardTileVariant, CardTileView};
 use crate::components::filter_panel::{CardFilterPanelView, PoolCapabilities};
@@ -8,13 +12,22 @@ use crate::components::requirement_drawer::{
     SectionPoolOwner,
 };
 use crate::search_debounce::{SectionSearchDebounceList, SEARCH_DEBOUNCE_MS};
+use crate::shortcuts::{is_type_to_search_char, step_grid_focus, GridDirection, GridFocusStep};
 use crate::CardSummary;
 use dioxus::prelude::*;
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use ygo_psct_core::db::CardIndex;
 use ygo_psct_core::query::{CardSearchFilter, CardSortField};
 use ygo_psct_core::rate_limiter::{GridTiling, MAX_PAGE_DOWNLOAD_CARDS};
+
+/// Boundary page jump command dispatched from the global shortcut bridge to an open
+/// `ExpandedSectionModalView` (e.g., when focus dropped outside `#expanded-section-dialog`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ExpandedPageJump {
+    First,
+    Last,
+}
 
 /// Identifies which workspace tab owns the expanded section modal so routing,
 /// ARIA/DOM scope prefixes, and focus restoration target the right trigger.
@@ -234,31 +247,23 @@ pub(crate) fn should_restore_dialog_focus_after_page_step(
     }
 }
 
-fn is_active_element_editable() -> bool {
-    #[cfg(target_arch = "wasm32")]
-    {
-        use wasm_bindgen::JsCast;
-        let Some(active) = web_sys::window()
-            .and_then(|w| w.document())
-            .and_then(|d| d.active_element())
-        else {
-            return false;
-        };
-        let tag = active.tag_name();
-        if tag.eq_ignore_ascii_case("INPUT")
-            || tag.eq_ignore_ascii_case("TEXTAREA")
-            || tag.eq_ignore_ascii_case("SELECT")
-        {
-            return true;
-        }
-        active
-            .dyn_ref::<web_sys::HtmlElement>()
-            .is_some_and(|el| el.is_content_editable())
+/// Computes the new item anchor index when jumping to the first (`Home`) or last (`End`) page,
+/// returning `None` if already on that boundary page or if `total_pages <= 1`.
+#[inline]
+pub(crate) const fn resolve_boundary_page_anchor(
+    current_page: usize,
+    total_pages: usize,
+    page_size: usize,
+    jump_last: bool,
+) -> Option<usize> {
+    if total_pages <= 1 || page_size == 0 {
+        return None;
     }
-    #[cfg(not(target_arch = "wasm32"))]
-    {
-        false
+    let target_page = if jump_last { total_pages - 1 } else { 0 };
+    if current_page == target_page {
+        return None;
     }
+    Some(target_page.saturating_mul(page_size))
 }
 
 /// Shared, full-viewport overlay modal for expanding any individual card list section
@@ -294,7 +299,9 @@ pub(crate) fn ExpandedSectionModalView(
     #[props(default)] on_select_card: Option<EventHandler<u32>>,
 ) -> Element {
     let hovered_card = try_use_context::<Signal<Option<HoveredCardState>>>();
+    let expanded_page_jump = try_use_context::<Signal<Option<ExpandedPageJump>>>();
     let pool_metadata_cache = use_hook(|| Rc::new(RefCell::new(MemoizedPoolMetadata::new())));
+    let modal_page_meta = use_hook(|| Rc::new(Cell::new((0usize, 1usize, 1usize, false))));
     let dismiss_hover = move || {
         if let Some(sig) = hovered_card {
             clear_hover_card_signal(sig);
@@ -364,6 +371,32 @@ pub(crate) fn ExpandedSectionModalView(
         section_filter_cache.inner(),
     );
 
+    modal_page_meta.set((
+        current_page,
+        total_pages,
+        modal_page_size,
+        is_search_pending,
+    ));
+    let modal_page_meta_for_jump = Rc::clone(&modal_page_meta);
+    use_effect(move || {
+        let Some(mut jump_sig) = expanded_page_jump else {
+            return;
+        };
+        let Some(jump) = jump_sig() else {
+            return;
+        };
+        jump_sig.set(None);
+        let (cur_p, tot_p, page_sz, pending) = modal_page_meta_for_jump.get();
+        if pending {
+            return;
+        }
+        if let Some(next_anchor) =
+            resolve_boundary_page_anchor(cur_p, tot_p, page_sz, jump == ExpandedPageJump::Last)
+        {
+            vec_set(&mut section_anchors.write(), section_idx, next_anchor);
+        }
+    });
+
     let count_word = if match_count == 1 { "card" } else { "cards" };
     let total_count_word = if total_unfiltered == 1 {
         "card"
@@ -407,53 +440,100 @@ pub(crate) fn ExpandedSectionModalView(
                 tabindex: "-1",
                 onclick: move |evt| evt.stop_propagation(),
                 onkeydown: move |evt| {
+                    let mods = evt.modifiers();
+                    let no_mods = !mods.ctrl() && !mods.meta() && !mods.alt() && !mods.shift();
+                    if !no_mods {
+                        return;
+                    }
                     match evt.key() {
-                        Key::Escape => {
+                        Key::PageUp => {
                             evt.prevent_default();
                             evt.stop_propagation();
-                            close_modal(true);
+                            if !is_search_pending && current_page > 0 {
+                                dismiss_hover();
+                                if should_restore_dialog_focus_after_page_step(
+                                    current_page,
+                                    total_pages,
+                                    false,
+                                ) && !is_active_element_editable()
+                                {
+                                    restore_expanded_section_dialog_focus();
+                                }
+                                vec_set(
+                                    &mut section_anchors.write(),
+                                    section_idx,
+                                    (current_page - 1) * modal_page_size,
+                                );
+                            }
                         }
-                        Key::ArrowLeft
+                        Key::PageDown => {
+                            evt.prevent_default();
+                            evt.stop_propagation();
+                            if !is_search_pending && has_next {
+                                dismiss_hover();
+                                if should_restore_dialog_focus_after_page_step(
+                                    current_page,
+                                    total_pages,
+                                    true,
+                                ) && !is_active_element_editable()
+                                {
+                                    restore_expanded_section_dialog_focus();
+                                }
+                                vec_set(
+                                    &mut section_anchors.write(),
+                                    section_idx,
+                                    (current_page + 1) * modal_page_size,
+                                );
+                            }
+                        }
+                        Key::Home if !is_active_element_editable() => {
+                            evt.prevent_default();
+                            evt.stop_propagation();
+                            dismiss_hover();
+                            if !is_search_pending {
+                                if let Some(next_anchor) = resolve_boundary_page_anchor(
+                                    current_page,
+                                    total_pages,
+                                    modal_page_size,
+                                    false,
+                                ) {
+                                    restore_expanded_section_dialog_focus();
+                                    vec_set(
+                                        &mut section_anchors.write(),
+                                        section_idx,
+                                        next_anchor,
+                                    );
+                                }
+                            }
+                        }
+                        Key::End if !is_active_element_editable() => {
+                            evt.prevent_default();
+                            evt.stop_propagation();
+                            dismiss_hover();
+                            if !is_search_pending {
+                                if let Some(next_anchor) = resolve_boundary_page_anchor(
+                                    current_page,
+                                    total_pages,
+                                    modal_page_size,
+                                    true,
+                                ) {
+                                    restore_expanded_section_dialog_focus();
+                                    vec_set(
+                                        &mut section_anchors.write(),
+                                        section_idx,
+                                        next_anchor,
+                                    );
+                                }
+                            }
+                        }
+                        Key::ArrowDown
                             if !is_search_pending
-                                && current_page > 0
-                                && !is_active_element_editable() =>
+                                && !is_active_element_editable()
+                                && focus_modal_grid_tile("expanded-section-card-list", 0, false) =>
                         {
                             evt.prevent_default();
                             evt.stop_propagation();
                             dismiss_hover();
-                            if should_restore_dialog_focus_after_page_step(
-                                current_page,
-                                total_pages,
-                                false,
-                            ) {
-                                restore_expanded_section_dialog_focus();
-                            }
-                            vec_set(
-                                &mut section_anchors.write(),
-                                section_idx,
-                                (current_page - 1) * modal_page_size,
-                            );
-                        }
-                        Key::ArrowRight
-                            if !is_search_pending
-                                && has_next
-                                && !is_active_element_editable() =>
-                        {
-                            evt.prevent_default();
-                            evt.stop_propagation();
-                            dismiss_hover();
-                            if should_restore_dialog_focus_after_page_step(
-                                current_page,
-                                total_pages,
-                                true,
-                            ) {
-                                restore_expanded_section_dialog_focus();
-                            }
-                            vec_set(
-                                &mut section_anchors.write(),
-                                section_idx,
-                                (current_page + 1) * modal_page_size,
-                            );
                         }
                         _ => {}
                     }
@@ -521,14 +601,60 @@ pub(crate) fn ExpandedSectionModalView(
                             placeholder: "{search_placeholder}",
                             value: "{draft_search_val}",
                             onkeydown: move |evt| {
-                                if evt.key() == Key::Enter {
-                                    evt.prevent_default();
-                                    dismiss_hover();
-                                    if section_searches.peek().is_pending(section_idx)
-                                        && section_searches.write().flush_now(section_idx)
-                                    {
-                                        vec_set(&mut section_anchors.write(), section_idx, 0);
+                                let mods = evt.modifiers();
+                                let no_mods =
+                                    !mods.ctrl() && !mods.meta() && !mods.alt() && !mods.shift();
+                                if !no_mods {
+                                    return;
+                                }
+                                match evt.key() {
+                                    Key::Enter => {
+                                        evt.prevent_default();
+                                        evt.stop_propagation();
+                                        dismiss_hover();
+                                        if section_searches.peek().is_pending(section_idx)
+                                            && section_searches.write().flush_now(section_idx)
+                                        {
+                                            vec_set(&mut section_anchors.write(), section_idx, 0);
+                                        }
                                     }
+                                    Key::ArrowDown => {
+                                        evt.prevent_default();
+                                        evt.stop_propagation();
+                                        dismiss_hover();
+                                        if !is_search_pending {
+                                            focus_modal_grid_tile(
+                                                "expanded-section-card-list",
+                                                0,
+                                                false,
+                                            );
+                                        }
+                                    }
+                                    Key::PageUp => {
+                                        evt.prevent_default();
+                                        evt.stop_propagation();
+                                        if !is_search_pending && current_page > 0 {
+                                            dismiss_hover();
+                                            vec_set(
+                                                &mut section_anchors.write(),
+                                                section_idx,
+                                                (current_page - 1) * modal_page_size,
+                                            );
+                                        }
+                                    }
+                                    Key::PageDown => {
+                                        evt.prevent_default();
+                                        evt.stop_propagation();
+                                        if !is_search_pending && has_next {
+                                            dismiss_hover();
+                                            vec_set(
+                                                &mut section_anchors.write(),
+                                                section_idx,
+                                                (current_page + 1) * modal_page_size,
+                                            );
+                                        }
+                                    }
+                                    _ => {}
                                 }
                             },
                             oninput: move |evt| {
@@ -781,6 +907,172 @@ pub(crate) fn ExpandedSectionModalView(
                     "data-grid-rows": "{modal_tiling.rows}",
                     "data-page-size": "{modal_page_size}",
                     "data-anchor-index": "{anchor_idx}",
+                    onkeydown: move |evt| {
+                        let mods = evt.modifiers();
+                        if mods.ctrl() || mods.meta() || mods.alt() {
+                            return;
+                        }
+                        if !mods.shift() {
+                            let dir_opt = match evt.key() {
+                                Key::ArrowLeft => Some(GridDirection::Left),
+                                Key::ArrowRight => Some(GridDirection::Right),
+                                Key::ArrowUp => Some(GridDirection::Up),
+                                Key::ArrowDown => Some(GridDirection::Down),
+                                _ => None,
+                            };
+                            if let Some(dir) = dir_opt {
+                                evt.prevent_default();
+                                evt.stop_propagation();
+                                dismiss_hover();
+                                if is_search_pending {
+                                    return;
+                                }
+                                let (active_opt, total, live_cols) =
+                                    read_modal_grid_focus_state("expanded-section-card-list")
+                                        .unwrap_or((None, 0, modal_tiling.cols));
+                                let current_idx = active_opt.unwrap_or(0);
+                                let cols = if live_cols > 0 {
+                                    live_cols
+                                } else {
+                                    modal_tiling.cols
+                                };
+                                match step_grid_focus(current_idx, total, cols, dir) {
+                                    GridFocusStep::FocusTile(next_idx) => {
+                                        focus_modal_grid_tile(
+                                            "expanded-section-card-list",
+                                            next_idx,
+                                            false,
+                                        );
+                                    }
+                                    GridFocusStep::ReturnToSearch => {
+                                        focus_input_with_select(
+                                            "expanded-section-search-input",
+                                            false,
+                                        );
+                                    }
+                                    GridFocusStep::Stay => {}
+                                }
+                                return;
+                            }
+                            if evt.key() == Key::PageUp {
+                                evt.prevent_default();
+                                evt.stop_propagation();
+                                if !is_search_pending && current_page > 0 {
+                                    dismiss_hover();
+                                    vec_set(
+                                        &mut section_anchors.write(),
+                                        section_idx,
+                                        (current_page - 1) * modal_page_size,
+                                    );
+                                    focus_modal_grid_tile("expanded-section-card-list", 0, true);
+                                }
+                                return;
+                            }
+                            if evt.key() == Key::PageDown {
+                                evt.prevent_default();
+                                evt.stop_propagation();
+                                if !is_search_pending && has_next {
+                                    dismiss_hover();
+                                    vec_set(
+                                        &mut section_anchors.write(),
+                                        section_idx,
+                                        (current_page + 1) * modal_page_size,
+                                    );
+                                    focus_modal_grid_tile("expanded-section-card-list", 0, true);
+                                }
+                                return;
+                            }
+                            if evt.key() == Key::Home {
+                                evt.prevent_default();
+                                evt.stop_propagation();
+                                dismiss_hover();
+                                if !is_search_pending {
+                                    if let Some(next_anchor) = resolve_boundary_page_anchor(
+                                        current_page,
+                                        total_pages,
+                                        modal_page_size,
+                                        false,
+                                    ) {
+                                        vec_set(
+                                            &mut section_anchors.write(),
+                                            section_idx,
+                                            next_anchor,
+                                        );
+                                        focus_modal_grid_tile(
+                                            "expanded-section-card-list",
+                                            0,
+                                            true,
+                                        );
+                                    }
+                                }
+                                return;
+                            }
+                            if evt.key() == Key::End {
+                                evt.prevent_default();
+                                evt.stop_propagation();
+                                dismiss_hover();
+                                if !is_search_pending {
+                                    if let Some(next_anchor) = resolve_boundary_page_anchor(
+                                        current_page,
+                                        total_pages,
+                                        modal_page_size,
+                                        true,
+                                    ) {
+                                        vec_set(
+                                            &mut section_anchors.write(),
+                                            section_idx,
+                                            next_anchor,
+                                        );
+                                        focus_modal_grid_tile(
+                                            "expanded-section-card-list",
+                                            0,
+                                            true,
+                                        );
+                                    }
+                                }
+                                return;
+                            }
+                        }
+                        if let Key::Character(ref s) = evt.key() {
+                            if let Some(ch) = is_type_to_search_char(s) {
+                                evt.prevent_default();
+                                evt.stop_propagation();
+                                dismiss_hover();
+                                let mut next_val = section_searches
+                                    .peek()
+                                    .draft_query(section_idx)
+                                    .to_string();
+                                next_val.push(ch);
+                                focus_and_seed_modal_search_input(
+                                    "expanded-section-search-input",
+                                    &next_val,
+                                );
+                                let token_opt =
+                                    section_searches.write().edit(section_idx, &next_val);
+                                if let Some(token) = token_opt {
+                                    spawn(async move {
+                                        sleep_ms(SEARCH_DEBOUNCE_MS).await;
+                                        if !section_searches
+                                            .peek()
+                                            .can_commit(section_idx, token)
+                                        {
+                                            return;
+                                        }
+                                        let did_commit = section_searches
+                                            .write()
+                                            .commit_if_current(section_idx, token);
+                                        if did_commit {
+                                            vec_set(
+                                                &mut section_anchors.write(),
+                                                section_idx,
+                                                0,
+                                            );
+                                        }
+                                    });
+                                }
+                            }
+                        }
+                    },
                     if is_search_pending {
                         CardListLoadingView {}
                     } else if visible_cards.is_empty() {
@@ -1230,5 +1522,22 @@ mod tests {
         assert!(!should_restore_dialog_focus_after_page_step(3, 4, false));
         assert!(!should_restore_dialog_focus_after_page_step(2, 4, false));
         assert!(should_restore_dialog_focus_after_page_step(1, 4, false));
+    }
+
+    #[test]
+    fn boundary_page_anchor_computes_first_and_last_page_for_home_and_end() {
+        // Multi-page section (5 pages x 20 cards)
+        assert_eq!(resolve_boundary_page_anchor(0, 5, 20, false), None);
+        assert_eq!(resolve_boundary_page_anchor(0, 5, 20, true), Some(80));
+        assert_eq!(resolve_boundary_page_anchor(2, 5, 20, false), Some(0));
+        assert_eq!(resolve_boundary_page_anchor(2, 5, 20, true), Some(80));
+        assert_eq!(resolve_boundary_page_anchor(4, 5, 20, false), Some(0));
+        assert_eq!(resolve_boundary_page_anchor(4, 5, 20, true), None);
+
+        // Single-page or degenerate inputs never jump
+        assert_eq!(resolve_boundary_page_anchor(0, 1, 20, false), None);
+        assert_eq!(resolve_boundary_page_anchor(0, 1, 20, true), None);
+        assert_eq!(resolve_boundary_page_anchor(0, 0, 20, true), None);
+        assert_eq!(resolve_boundary_page_anchor(0, 5, 0, true), None);
     }
 }

@@ -1,8 +1,15 @@
 use crate::bridge::{
-    await_popularity_fetch, blur_explorer_search_input, focus_explorer_search_input,
-    load_browse_session_state, measure_grid_layout_from_dom, register_grid_resize_callback,
-    register_hover_callbacks, register_spa_navigate_callback, save_browse_session_state,
-    schedule_idle_callback, sleep_ms, start_local_popularity_fetch, sync_home_landing_visibility,
+    await_popularity_fetch, blur_active_element, blur_explorer_search_input,
+    click_active_expand_section_btn, click_board_scrubber_endpoint, click_element_by_id,
+    click_modal_branch_tab, consume_pending_open_shortcuts_modal,
+    focus_and_seed_modal_search_input, focus_explorer_search_input,
+    focus_explorer_search_input_with_select, focus_input_with_select, focus_modal_grid_tile,
+    focus_shortcuts_modal, is_active_element_editable, load_browse_session_state,
+    measure_grid_layout_from_dom, read_modal_grid_focus_state, register_global_shortcut_callback,
+    register_grid_resize_callback, register_hover_callbacks, register_spa_navigate_callback,
+    restore_expanded_section_dialog_focus, restore_shortcuts_trigger_focus,
+    save_browse_session_state, schedule_idle_callback, sleep_ms, start_local_popularity_fetch,
+    sync_home_landing_visibility, toggle_timing_words_guide_dom,
 };
 use crate::components::card_dossier::CardDossierView;
 use crate::components::card_hover_preview::{
@@ -14,18 +21,26 @@ use crate::components::duel_board::{
     collect_effect_step_starts, count_pendulum_visual_steps, split_contiguous_index_runs,
     DuelBoardView, ModalBranchSelection,
 };
+use crate::components::expanded_section_modal::ExpandedPageJump;
 use crate::components::filter_panel::CardFilterPanelView;
 use crate::components::master_duel_badges::{render_master_duel_overview_badge, MdRaritySurface};
 use crate::components::psct_inspector::PsctInspectorView;
 use crate::components::requirement_drawer::{
     build_resolved_archetype_sections, ArchetypeMembershipView, RequirementDrawerView,
 };
+use crate::components::shortcuts_modal::ShortcutsModalView;
 use crate::components::{
     describe_frame_tag_and_slug, format_card_subtitle, resolve_card_art_url_from_ptr,
     resolve_highlighted_step_range, resolve_ui_orb_asset_url, resolve_ui_property_badge,
     ActiveRequirementQuery,
 };
 use crate::search_debounce::{SearchDebounceState, SEARCH_DEBOUNCE_MS};
+use crate::shortcuts::{
+    is_type_to_search_char, resolve_shortcut, step_grid_focus, ActiveWorkspaceView, GridDirection,
+    GridFocusStep, KeyInput, ShortcutCommand, ShortcutUiState, DOM_FLAG_ACTIVE_EDITABLE,
+    DOM_FLAG_EXPANDED_SECTION_OPEN, DOM_FLAG_HOVER_PREVIEW_VISIBLE, DOM_FLAG_IN_MODAL_SEARCH,
+    DOM_FLAG_IS_CARD_TILE,
+};
 use crate::{build_resolved_requirements, CardSummary};
 use dioxus::prelude::*;
 use std::fmt;
@@ -574,6 +589,40 @@ pub(crate) struct CachedCompiledCard {
     gist: Rc<CardGist>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ShortcutRouteSnapshot {
+    view: ActiveWorkspaceView,
+    card_browser_open: bool,
+    active_card_id: Option<u32>,
+    fallback_card_id: Option<u32>,
+    fallback_tab: WorkspaceTab,
+    remembered_browse_page: usize,
+    explorer_cur_page: usize,
+    explorer_total_pages: usize,
+    explorer_page_size: usize,
+    explorer_total_filtered: usize,
+    explorer_search_pending: bool,
+    q: String,
+}
+
+/// Resolves the target `card_id` when switching to `Matches` / `Archetype` / `Board` via `1`–`3`,
+/// staying aligned with `Route::Studio`'s card-ID precedence so editing a custom card (`99999999`)
+/// in `/studio` navigates to `/card/99999999/<tab>` rather than reverting to a prior corpus card.
+#[inline]
+pub(crate) const fn resolve_shortcut_tab_card_id(
+    view: ActiveWorkspaceView,
+    snapshot_active_card_id: Option<u32>,
+    editor_card_id: u32,
+) -> u32 {
+    if matches!(view, ActiveWorkspaceView::CustomStudio) && editor_card_id == 99999999 {
+        99999999
+    } else if let Some(id) = snapshot_active_card_id {
+        id
+    } else {
+        editor_card_id
+    }
+}
+
 /// Shared layout shell rendered across all routes via `#[layout(AppShell)]`.
 #[component]
 pub fn AppShell() -> Element {
@@ -644,6 +693,24 @@ pub fn AppShell() -> Element {
     let mut explorer_reset_epoch = use_signal(|| 0usize);
     let mut popularity_epoch = use_signal(|| 0usize);
     let mut pending_spa_nav = use_signal(|| None::<String>);
+    let mut pending_shortcut_route = use_signal(|| None::<Route>);
+    let mut expanded_page_jump = use_signal(|| None::<ExpandedPageJump>);
+    let initial_shortcuts_open = use_hook(consume_pending_open_shortcuts_modal);
+    let mut shortcuts_modal_open = use_signal(|| initial_shortcuts_open);
+    let mut shortcut_route_snapshot = use_signal(|| ShortcutRouteSnapshot {
+        view: ActiveWorkspaceView::Home,
+        card_browser_open: current_route.is_browse_open(),
+        active_card_id: initial_corpus_card_id,
+        fallback_card_id: initial_corpus_card_id,
+        fallback_tab: WorkspaceTab::default(),
+        remembered_browse_page: 0,
+        explorer_cur_page: 0,
+        explorer_total_pages: 1,
+        explorer_page_size: MAX_PAGE_DOWNLOAD_CARDS,
+        explorer_total_filtered: 0,
+        explorer_search_pending: false,
+        q: current_route.search_query().to_string(),
+    });
 
     let initial_metrics = use_hook(measure_grid_layout_from_dom);
     let mut explorer_tiling_sig = use_signal(|| {
@@ -700,6 +767,7 @@ pub fn AppShell() -> Element {
     let empty_ids = use_hook(|| Rc::<[u32]>::from(&[][..]));
 
     use_context_provider(|| hovered_card);
+    use_context_provider(|| expanded_page_jump);
     let ctx = use_context_provider(|| AppContext {
         card_index,
         last_corpus_card_id,
@@ -777,6 +845,261 @@ pub fn AppShell() -> Element {
         }) as Box<dyn FnMut(String)>);
         register_spa_navigate_callback(spa_nav_cb.as_ref().unchecked_ref());
         spa_nav_cb.forget();
+
+        if *shortcuts_modal_open.peek() {
+            focus_shortcuts_modal();
+        }
+
+        let mut active_query_for_key = ctx.active_query;
+        let mut active_conj_for_key = ctx.active_conjunction;
+        let editor_card_for_key = ctx.editor_card;
+        let global_shortcut_cb = wasm_bindgen::closure::Closure::wrap(Box::new(
+            move |key_str: String, code_str: String, mods_bits: u32, dom_flags: u32| -> bool {
+                let snap = shortcut_route_snapshot.peek().clone();
+                let expanded_open = (dom_flags & DOM_FLAG_EXPANDED_SECTION_OPEN) != 0;
+                let hover_visible = hovered_card.peek().is_some()
+                    || (dom_flags & DOM_FLAG_HOVER_PREVIEW_VISIBLE) != 0;
+                let ui_state = ShortcutUiState {
+                    shortcuts_modal_open: *shortcuts_modal_open.peek(),
+                    expanded_section_open: expanded_open,
+                    card_browser_open: snap.card_browser_open,
+                    hover_preview_visible: hover_visible,
+                    has_active_inline_query: active_query_for_key.peek().is_some(),
+                    active_element_editable: (dom_flags & DOM_FLAG_ACTIVE_EDITABLE) != 0,
+                    active_element_in_modal_search: (dom_flags & DOM_FLAG_IN_MODAL_SEARCH) != 0,
+                    active_element_is_card_tile: (dom_flags & DOM_FLAG_IS_CARD_TILE) != 0,
+                    view: snap.view,
+                };
+                let input = KeyInput::from_bits(&key_str, &code_str, mods_bits);
+                match resolve_shortcut(&input, &ui_state) {
+                    ShortcutCommand::None => false,
+                    ShortcutCommand::BlurActiveElement => blur_active_element(),
+                    ShortcutCommand::CloseShortcutsModal => {
+                        shortcuts_modal_open.set(false);
+                        restore_shortcuts_trigger_focus();
+                        true
+                    }
+                    ShortcutCommand::ToggleShortcutsModal => {
+                        let next = !*shortcuts_modal_open.peek();
+                        shortcuts_modal_open.set(next);
+                        if next {
+                            clear_hover_card_signal(hovered_card);
+                            focus_shortcuts_modal();
+                        } else {
+                            restore_shortcuts_trigger_focus();
+                        }
+                        true
+                    }
+                    ShortcutCommand::DismissHoverPreview => {
+                        clear_hover_card_signal(hovered_card);
+                        true
+                    }
+                    ShortcutCommand::CloseExpandedSectionModal => {
+                        clear_hover_card_signal(hovered_card);
+                        click_element_by_id("close-expanded-section-modal-btn")
+                    }
+                    ShortcutCommand::CloseCardBrowser => {
+                        clear_hover_card_signal(hovered_card);
+                        let target = resolve_close_browse_route(
+                            snap.fallback_card_id,
+                            snap.fallback_tab,
+                            snap.q,
+                        );
+                        pending_shortcut_route.set(Some(target));
+                        true
+                    }
+                    ShortcutCommand::ClearActiveInlineQuery => {
+                        active_query_for_key.set(None);
+                        true
+                    }
+                    ShortcutCommand::FocusExpandedSectionSearch { select_all } => {
+                        if *shortcuts_modal_open.peek() {
+                            shortcuts_modal_open.set(false);
+                        }
+                        clear_hover_card_signal(hovered_card);
+                        focus_input_with_select("expanded-section-search-input", select_all);
+                        true
+                    }
+                    ShortcutCommand::OpenOrFocusCardBrowser { select_all } => {
+                        if *shortcuts_modal_open.peek() {
+                            shortcuts_modal_open.set(false);
+                        }
+                        clear_hover_card_signal(hovered_card);
+                        if !snap.card_browser_open {
+                            pending_shortcut_route.set(Some(Route::Browse {
+                                q: snap.q,
+                                page: snap.remembered_browse_page,
+                            }));
+                        }
+                        focus_explorer_search_input_with_select(select_all);
+                        true
+                    }
+                    ShortcutCommand::ModalPagePrev => {
+                        clear_hover_card_signal(hovered_card);
+                        if expanded_open {
+                            let _ = click_element_by_id("expanded-section-page-prev");
+                            restore_expanded_section_dialog_focus();
+                        } else if snap.card_browser_open {
+                            let _ = click_element_by_id("explorer-page-prev");
+                        }
+                        true
+                    }
+                    ShortcutCommand::ModalPageNext => {
+                        clear_hover_card_signal(hovered_card);
+                        if expanded_open {
+                            let _ = click_element_by_id("expanded-section-page-next");
+                            restore_expanded_section_dialog_focus();
+                        } else if snap.card_browser_open {
+                            let _ = click_element_by_id("explorer-page-next");
+                        }
+                        true
+                    }
+                    ShortcutCommand::ModalPageFirst => {
+                        clear_hover_card_signal(hovered_card);
+                        if expanded_open {
+                            expanded_page_jump.set(Some(ExpandedPageJump::First));
+                            if (dom_flags & DOM_FLAG_IS_CARD_TILE) != 0 {
+                                focus_modal_grid_tile("expanded-section-card-list", 0, true);
+                            } else {
+                                restore_expanded_section_dialog_focus();
+                            }
+                        } else if snap.card_browser_open
+                            && !snap.explorer_search_pending
+                            && snap.explorer_cur_page > 0
+                        {
+                            let mut ctrl_w = explorer_pagination_ctrl.write();
+                            let nav_page = ctrl_w.navigate_explicit(
+                                0,
+                                snap.explorer_page_size,
+                                snap.explorer_total_filtered,
+                            );
+                            save_browse_session_state(
+                                &snap.q,
+                                ctrl_w.pagination.page,
+                                ctrl_w.pagination.per_page,
+                                ctrl_w.pagination.anchor_idx,
+                            );
+                            drop(ctrl_w);
+                            pending_shortcut_route.set(Some(Route::Browse {
+                                q: snap.q,
+                                page: nav_page,
+                            }));
+                            if (dom_flags & DOM_FLAG_IS_CARD_TILE) != 0 {
+                                focus_modal_grid_tile("card-list", 0, true);
+                            }
+                        }
+                        true
+                    }
+                    ShortcutCommand::ModalPageLast => {
+                        clear_hover_card_signal(hovered_card);
+                        if expanded_open {
+                            expanded_page_jump.set(Some(ExpandedPageJump::Last));
+                            if (dom_flags & DOM_FLAG_IS_CARD_TILE) != 0 {
+                                focus_modal_grid_tile("expanded-section-card-list", 0, true);
+                            } else {
+                                restore_expanded_section_dialog_focus();
+                            }
+                        } else if snap.card_browser_open {
+                            let last_page = snap.explorer_total_pages.saturating_sub(1);
+                            if !snap.explorer_search_pending && snap.explorer_cur_page < last_page {
+                                let mut ctrl_w = explorer_pagination_ctrl.write();
+                                let nav_page = ctrl_w.navigate_explicit(
+                                    last_page,
+                                    snap.explorer_page_size,
+                                    snap.explorer_total_filtered,
+                                );
+                                save_browse_session_state(
+                                    &snap.q,
+                                    ctrl_w.pagination.page,
+                                    ctrl_w.pagination.per_page,
+                                    ctrl_w.pagination.anchor_idx,
+                                );
+                                drop(ctrl_w);
+                                pending_shortcut_route.set(Some(Route::Browse {
+                                    q: snap.q,
+                                    page: nav_page,
+                                }));
+                                if (dom_flags & DOM_FLAG_IS_CARD_TILE) != 0 {
+                                    focus_modal_grid_tile("card-list", 0, true);
+                                }
+                            }
+                        }
+                        true
+                    }
+                    ShortcutCommand::ModalEnterGrid => {
+                        clear_hover_card_signal(hovered_card);
+                        if expanded_open {
+                            focus_modal_grid_tile("expanded-section-card-list", 0, false)
+                        } else if snap.card_browser_open {
+                            focus_modal_grid_tile("card-list", 0, false)
+                        } else {
+                            false
+                        }
+                    }
+                    ShortcutCommand::ModalTypeToSearch(_) => false,
+                    ShortcutCommand::SwitchWorkspaceTab(target_tab) => {
+                        clear_hover_card_signal(hovered_card);
+                        if snap.view == ActiveWorkspaceView::from_workspace_tab(target_tab) {
+                            return true;
+                        }
+                        if target_tab == WorkspaceTab::Studio {
+                            pending_shortcut_route.set(Some(Route::Studio { q: snap.q }));
+                        } else {
+                            if target_tab != WorkspaceTab::Matches {
+                                active_query_for_key.set(None);
+                            }
+                            let card_id = resolve_shortcut_tab_card_id(
+                                snap.view,
+                                snap.active_card_id,
+                                editor_card_for_key.peek().id,
+                            );
+                            pending_shortcut_route.set(Some(Route::CardTab {
+                                card_id,
+                                tab: target_tab,
+                                q: snap.q,
+                            }));
+                        }
+                        true
+                    }
+                    ShortcutCommand::ToggleTimingWordsGuide => {
+                        match toggle_timing_words_guide_dom() {
+                            Some(is_now_open) => {
+                                if !is_now_open && active_conj_for_key.peek().is_some() {
+                                    active_conj_for_key.set(None);
+                                }
+                                true
+                            }
+                            None => false,
+                        }
+                    }
+                    ShortcutCommand::OpenCardMentions => {
+                        click_element_by_id("dossier-mentions-pill")
+                    }
+                    ShortcutCommand::ExpandActiveSection => {
+                        clear_hover_card_signal(hovered_card);
+                        click_active_expand_section_btn()
+                    }
+                    ShortcutCommand::BoardTogglePlayPause => {
+                        click_element_by_id("play-all-steps-btn")
+                    }
+                    ShortcutCommand::BoardPrevStep => click_element_by_id("step-prev-btn"),
+                    ShortcutCommand::BoardNextStep => click_element_by_id("step-next-btn"),
+                    ShortcutCommand::BoardFirstStep => click_board_scrubber_endpoint(false),
+                    ShortcutCommand::BoardLastStep => click_board_scrubber_endpoint(true),
+                    ShortcutCommand::BoardSelectBranch(branch_idx) => {
+                        click_modal_branch_tab(branch_idx)
+                    }
+                    ShortcutCommand::StudioViewRelatedCards => {
+                        let _ = blur_active_element();
+                        clear_hover_card_signal(hovered_card);
+                        click_element_by_id("compile-custom-btn")
+                    }
+                }
+            },
+        )
+            as Box<dyn FnMut(String, String, u32, u32) -> bool>);
+        register_global_shortcut_callback(global_shortcut_cb.as_ref().unchecked_ref());
+        global_shortcut_cb.forget();
     });
 
     // Dispatch delegated internal SPA link clicks from `#home-landing` inside Dioxus's runtime context
@@ -784,6 +1107,14 @@ pub fn AppShell() -> Element {
         if let Some(raw_path) = pending_spa_nav() {
             pending_spa_nav.set(None);
             let target = Route::from_str(&raw_path).unwrap_or(Route::Home { q: String::new() });
+            nav.push(target);
+        }
+    });
+
+    // Dispatch keyboard-shortcut route transitions inside Dioxus's runtime context
+    use_effect(move || {
+        if let Some(target) = pending_shortcut_route() {
+            pending_shortcut_route.set(None);
             nav.push(target);
         }
     });
@@ -1033,6 +1364,27 @@ pub fn AppShell() -> Element {
     let explorer_end_idx = explorer_page_slice.display_end;
 
     let close_overlay_route = resolve_close_browse_route(fallback_card_id, fallback_tab, q.clone());
+    let next_shortcut_snapshot = ShortcutRouteSnapshot {
+        view: ActiveWorkspaceView::from_route(
+            &current_route,
+            fallback_tab,
+            matches!(card_route_resolution, CardRouteResolution::NotFound(_)),
+        ),
+        card_browser_open: overlay_is_open,
+        active_card_id: current_card_id,
+        fallback_card_id,
+        fallback_tab,
+        remembered_browse_page,
+        explorer_cur_page,
+        explorer_total_pages,
+        explorer_page_size,
+        explorer_total_filtered: total_filtered_count,
+        explorer_search_pending: is_search_pending,
+        q: q.clone(),
+    };
+    if *shortcut_route_snapshot.peek() != next_shortcut_snapshot {
+        shortcut_route_snapshot.set(next_shortcut_snapshot);
+    }
     let toggle_browse_route = if overlay_is_open {
         close_overlay_route.clone()
     } else {
@@ -1052,10 +1404,10 @@ pub fn AppShell() -> Element {
     let q_for_search_focus = q.clone();
     let q_for_search_click = q.clone();
     let close_for_backdrop = close_overlay_route.clone();
-    let close_for_escape = close_overlay_route.clone();
     let q_for_prev_page = q.clone();
     let q_for_next_page = q.clone();
-    let q_for_key_nav = q.clone();
+    let q_for_dialog_page_nav = q.clone();
+    let q_for_input_page_nav = q.clone();
     let q_for_grid_key_nav = q.clone();
     let mut reset_browse_page = move || {
         explorer_pagination_ctrl.write().reset(explorer_page_size);
@@ -1208,6 +1560,11 @@ pub fn AppShell() -> Element {
                                 }
                             },
                         }
+                        kbd {
+                            class: "topbar-search-hint",
+                            "aria-hidden": "true",
+                            "/"
+                        }
                     }
                 }
 
@@ -1223,6 +1580,26 @@ pub fn AppShell() -> Element {
                         class: if is_studio_active { "tab-btn studio-toggle-btn active" } else { "tab-btn studio-toggle-btn" },
                         id: "toggle-studio-btn",
                         "Custom Card"
+                    }
+                    button {
+                        r#type: "button",
+                        class: if shortcuts_modal_open() { "tab-btn shortcuts-help-btn active" } else { "tab-btn shortcuts-help-btn" },
+                        id: "open-shortcuts-btn",
+                        aria_label: "Keyboard shortcuts (?)",
+                        "aria-haspopup": "dialog",
+                        "aria-expanded": "{shortcuts_modal_open()}",
+                        title: "Keyboard shortcuts (?)",
+                        onclick: move |_| {
+                            let next = !shortcuts_modal_open();
+                            shortcuts_modal_open.set(next);
+                            if next {
+                                clear_hover_card_signal(hovered_card);
+                                focus_shortcuts_modal();
+                            } else {
+                                restore_shortcuts_trigger_focus();
+                            }
+                        },
+                        span { "aria-hidden": "true", "?" }
                     }
                 }
             }
@@ -1240,10 +1617,113 @@ pub fn AppShell() -> Element {
                     tabindex: "-1",
                     onclick: move |evt| evt.stop_propagation(),
                     onkeydown: move |evt| {
-                        if evt.key() == Key::Escape && overlay_is_open {
-                            evt.prevent_default();
-                            evt.stop_propagation();
-                            nav.push(close_for_escape.clone());
+                        let mods = evt.modifiers();
+                        let no_mods =
+                            !mods.ctrl() && !mods.meta() && !mods.alt() && !mods.shift();
+                        if !overlay_is_open || !no_mods {
+                            return;
+                        }
+                        match evt.key() {
+                            Key::PageUp => {
+                                evt.prevent_default();
+                                evt.stop_propagation();
+                                if !is_search_pending && explorer_cur_page > 0 {
+                                    clear_hover_card_signal(hovered_card);
+                                    let target_page = explorer_cur_page - 1;
+                                    let mut ctrl_w = explorer_pagination_ctrl.write();
+                                    let nav_page = ctrl_w.navigate_explicit(
+                                        target_page,
+                                        explorer_page_size,
+                                        total_filtered_count,
+                                    );
+                                    save_browse_session_state(
+                                        &q_for_dialog_page_nav,
+                                        ctrl_w.pagination.page,
+                                        ctrl_w.pagination.per_page,
+                                        ctrl_w.pagination.anchor_idx,
+                                    );
+                                    drop(ctrl_w);
+                                    nav.push(Route::Browse {
+                                        q: q_for_dialog_page_nav.clone(),
+                                        page: nav_page,
+                                    });
+                                }
+                            }
+                            Key::PageDown => {
+                                evt.prevent_default();
+                                evt.stop_propagation();
+                                if !is_search_pending && explorer_has_next {
+                                    clear_hover_card_signal(hovered_card);
+                                    let target_page = explorer_cur_page + 1;
+                                    let mut ctrl_w = explorer_pagination_ctrl.write();
+                                    let nav_page = ctrl_w.navigate_explicit(
+                                        target_page,
+                                        explorer_page_size,
+                                        total_filtered_count,
+                                    );
+                                    save_browse_session_state(
+                                        &q_for_dialog_page_nav,
+                                        ctrl_w.pagination.page,
+                                        ctrl_w.pagination.per_page,
+                                        ctrl_w.pagination.anchor_idx,
+                                    );
+                                    drop(ctrl_w);
+                                    nav.push(Route::Browse {
+                                        q: q_for_dialog_page_nav.clone(),
+                                        page: nav_page,
+                                    });
+                                }
+                            }
+                            Key::Home if !is_active_element_editable() => {
+                                evt.prevent_default();
+                                evt.stop_propagation();
+                                clear_hover_card_signal(hovered_card);
+                                if !is_search_pending && explorer_cur_page > 0 {
+                                    let mut ctrl_w = explorer_pagination_ctrl.write();
+                                    let nav_page = ctrl_w.navigate_explicit(
+                                        0,
+                                        explorer_page_size,
+                                        total_filtered_count,
+                                    );
+                                    save_browse_session_state(
+                                        &q_for_dialog_page_nav,
+                                        ctrl_w.pagination.page,
+                                        ctrl_w.pagination.per_page,
+                                        ctrl_w.pagination.anchor_idx,
+                                    );
+                                    drop(ctrl_w);
+                                    nav.push(Route::Browse {
+                                        q: q_for_dialog_page_nav.clone(),
+                                        page: nav_page,
+                                    });
+                                }
+                            }
+                            Key::End if !is_active_element_editable() => {
+                                evt.prevent_default();
+                                evt.stop_propagation();
+                                clear_hover_card_signal(hovered_card);
+                                let last_page = explorer_total_pages.saturating_sub(1);
+                                if !is_search_pending && explorer_cur_page < last_page {
+                                    let mut ctrl_w = explorer_pagination_ctrl.write();
+                                    let nav_page = ctrl_w.navigate_explicit(
+                                        last_page,
+                                        explorer_page_size,
+                                        total_filtered_count,
+                                    );
+                                    save_browse_session_state(
+                                        &q_for_dialog_page_nav,
+                                        ctrl_w.pagination.page,
+                                        ctrl_w.pagination.per_page,
+                                        ctrl_w.pagination.anchor_idx,
+                                    );
+                                    drop(ctrl_w);
+                                    nav.push(Route::Browse {
+                                        q: q_for_dialog_page_nav.clone(),
+                                        page: nav_page,
+                                    });
+                                }
+                            }
+                            _ => {}
                         }
                     },
                     div { class: "overlay-header-bar",
@@ -1279,23 +1759,93 @@ pub fn AppShell() -> Element {
                                 spellcheck: "false",
                                 value: "{draft_q}",
                                 onkeydown: move |evt| {
-                                    if evt.key() == Key::Enter {
-                                        evt.prevent_default();
-                                        let committed_opt =
-                                            explorer_search_debounce.write().flush_now();
-                                        if let Some(committed) = committed_opt {
-                                            explorer_pagination_ctrl.write().reset(explorer_page_size);
-                                            save_browse_session_state(
-                                                &committed,
-                                                0,
-                                                explorer_page_size,
-                                                0,
-                                            );
-                                            nav.replace(Route::Browse {
-                                                q: committed,
-                                                page: 0,
-                                            });
+                                    let mods = evt.modifiers();
+                                    let no_mods =
+                                        !mods.ctrl() && !mods.meta() && !mods.alt() && !mods.shift();
+                                    if !no_mods {
+                                        return;
+                                    }
+                                    match evt.key() {
+                                        Key::Enter => {
+                                            evt.prevent_default();
+                                            evt.stop_propagation();
+                                            let committed_opt =
+                                                explorer_search_debounce.write().flush_now();
+                                            if let Some(committed) = committed_opt {
+                                                explorer_pagination_ctrl
+                                                    .write()
+                                                    .reset(explorer_page_size);
+                                                save_browse_session_state(
+                                                    &committed,
+                                                    0,
+                                                    explorer_page_size,
+                                                    0,
+                                                );
+                                                nav.replace(Route::Browse {
+                                                    q: committed,
+                                                    page: 0,
+                                                });
+                                            }
                                         }
+                                        Key::ArrowDown => {
+                                            evt.prevent_default();
+                                            evt.stop_propagation();
+                                            clear_hover_card_signal(hovered_card);
+                                            if !is_search_pending {
+                                                focus_modal_grid_tile("card-list", 0, false);
+                                            }
+                                        }
+                                        Key::PageUp => {
+                                            evt.prevent_default();
+                                            evt.stop_propagation();
+                                            if !is_search_pending && explorer_cur_page > 0 {
+                                                clear_hover_card_signal(hovered_card);
+                                                let target_page = explorer_cur_page - 1;
+                                                let mut ctrl_w = explorer_pagination_ctrl.write();
+                                                let nav_page = ctrl_w.navigate_explicit(
+                                                    target_page,
+                                                    explorer_page_size,
+                                                    total_filtered_count,
+                                                );
+                                                save_browse_session_state(
+                                                    &q_for_input_page_nav,
+                                                    ctrl_w.pagination.page,
+                                                    ctrl_w.pagination.per_page,
+                                                    ctrl_w.pagination.anchor_idx,
+                                                );
+                                                drop(ctrl_w);
+                                                nav.push(Route::Browse {
+                                                    q: q_for_input_page_nav.clone(),
+                                                    page: nav_page,
+                                                });
+                                            }
+                                        }
+                                        Key::PageDown => {
+                                            evt.prevent_default();
+                                            evt.stop_propagation();
+                                            if !is_search_pending && explorer_has_next {
+                                                clear_hover_card_signal(hovered_card);
+                                                let target_page = explorer_cur_page + 1;
+                                                let mut ctrl_w = explorer_pagination_ctrl.write();
+                                                let nav_page = ctrl_w.navigate_explicit(
+                                                    target_page,
+                                                    explorer_page_size,
+                                                    total_filtered_count,
+                                                );
+                                                save_browse_session_state(
+                                                    &q_for_input_page_nav,
+                                                    ctrl_w.pagination.page,
+                                                    ctrl_w.pagination.per_page,
+                                                    ctrl_w.pagination.anchor_idx,
+                                                );
+                                                drop(ctrl_w);
+                                                nav.push(Route::Browse {
+                                                    q: q_for_input_page_nav.clone(),
+                                                    page: nav_page,
+                                                });
+                                            }
+                                        }
+                                        _ => {}
                                     }
                                 },
                                 oninput: move |evt| {
@@ -1414,56 +1964,6 @@ pub fn AppShell() -> Element {
                         div {
                             class: "similar-pagination-controls",
                             id: "explorer-pagination-controls",
-                            onkeydown: move |evt| {
-                                if is_search_pending {
-                                    return;
-                                }
-                                match evt.key() {
-                                    Key::ArrowLeft if explorer_cur_page > 0 => {
-                                        evt.prevent_default();
-                                        let target_page = explorer_cur_page - 1;
-                                        let mut ctrl_w = explorer_pagination_ctrl.write();
-                                        let nav_page = ctrl_w.navigate_explicit(
-                                            target_page,
-                                            explorer_page_size,
-                                            total_filtered_count,
-                                        );
-                                        save_browse_session_state(
-                                            &q_for_key_nav,
-                                            ctrl_w.pagination.page,
-                                            ctrl_w.pagination.per_page,
-                                            ctrl_w.pagination.anchor_idx,
-                                        );
-                                        drop(ctrl_w);
-                                        nav.push(Route::Browse {
-                                            q: q_for_key_nav.clone(),
-                                            page: nav_page,
-                                        });
-                                    }
-                                    Key::ArrowRight if explorer_has_next => {
-                                        evt.prevent_default();
-                                        let target_page = explorer_cur_page + 1;
-                                        let mut ctrl_w = explorer_pagination_ctrl.write();
-                                        let nav_page = ctrl_w.navigate_explicit(
-                                            target_page,
-                                            explorer_page_size,
-                                            total_filtered_count,
-                                        );
-                                        save_browse_session_state(
-                                            &q_for_key_nav,
-                                            ctrl_w.pagination.page,
-                                            ctrl_w.pagination.per_page,
-                                            ctrl_w.pagination.anchor_idx,
-                                        );
-                                        drop(ctrl_w);
-                                        nav.push(Route::Browse {
-                                            q: q_for_key_nav.clone(),
-                                            page: nav_page,
-                                        });
-                                    }
-                                    _ => {}
-                                }
-                            },
                             button {
                                 r#type: "button",
                                 id: "explorer-page-prev",
@@ -1561,53 +2061,193 @@ pub fn AppShell() -> Element {
                         "data-page-size": "{explorer_page_size}",
                         "data-anchor-index": "{explorer_anchor_idx}",
                         onkeydown: move |evt| {
-                            if is_search_pending {
+                            let mods = evt.modifiers();
+                            if mods.ctrl() || mods.meta() || mods.alt() {
                                 return;
                             }
-                            match evt.key() {
-                                Key::ArrowLeft if explorer_cur_page > 0 => {
+                            if !mods.shift() {
+                                let dir_opt = match evt.key() {
+                                    Key::ArrowLeft => Some(GridDirection::Left),
+                                    Key::ArrowRight => Some(GridDirection::Right),
+                                    Key::ArrowUp => Some(GridDirection::Up),
+                                    Key::ArrowDown => Some(GridDirection::Down),
+                                    _ => None,
+                                };
+                                if let Some(dir) = dir_opt {
                                     evt.prevent_default();
-                                    let target_page = explorer_cur_page - 1;
-                                    let mut ctrl_w = explorer_pagination_ctrl.write();
-                                    let nav_page = ctrl_w.navigate_explicit(
-                                        target_page,
-                                        explorer_page_size,
-                                        total_filtered_count,
-                                    );
-                                    save_browse_session_state(
-                                        &q_for_grid_key_nav,
-                                        ctrl_w.pagination.page,
-                                        ctrl_w.pagination.per_page,
-                                        ctrl_w.pagination.anchor_idx,
-                                    );
-                                    drop(ctrl_w);
-                                    nav.push(Route::Browse {
-                                        q: q_for_grid_key_nav.clone(),
-                                        page: nav_page,
-                                    });
+                                    evt.stop_propagation();
+                                    clear_hover_card_signal(hovered_card);
+                                    if is_search_pending {
+                                        return;
+                                    }
+                                    let (active_opt, total, live_cols) =
+                                        read_modal_grid_focus_state("card-list")
+                                            .unwrap_or((None, 0, explorer_tiling.cols));
+                                    let current_idx = active_opt.unwrap_or(0);
+                                    let cols = if live_cols > 0 {
+                                        live_cols
+                                    } else {
+                                        explorer_tiling.cols
+                                    };
+                                    match step_grid_focus(current_idx, total, cols, dir) {
+                                        GridFocusStep::FocusTile(next_idx) => {
+                                            focus_modal_grid_tile("card-list", next_idx, false);
+                                        }
+                                        GridFocusStep::ReturnToSearch => {
+                                            focus_input_with_select("explorer-search-input", false);
+                                        }
+                                        GridFocusStep::Stay => {}
+                                    }
+                                    return;
                                 }
-                                Key::ArrowRight if explorer_has_next => {
+                                if evt.key() == Key::PageUp {
                                     evt.prevent_default();
-                                    let target_page = explorer_cur_page + 1;
-                                    let mut ctrl_w = explorer_pagination_ctrl.write();
-                                    let nav_page = ctrl_w.navigate_explicit(
-                                        target_page,
-                                        explorer_page_size,
-                                        total_filtered_count,
-                                    );
-                                    save_browse_session_state(
-                                        &q_for_grid_key_nav,
-                                        ctrl_w.pagination.page,
-                                        ctrl_w.pagination.per_page,
-                                        ctrl_w.pagination.anchor_idx,
-                                    );
-                                    drop(ctrl_w);
-                                    nav.push(Route::Browse {
-                                        q: q_for_grid_key_nav.clone(),
-                                        page: nav_page,
-                                    });
+                                    evt.stop_propagation();
+                                    if !is_search_pending && explorer_cur_page > 0 {
+                                        clear_hover_card_signal(hovered_card);
+                                        let target_page = explorer_cur_page - 1;
+                                        let mut ctrl_w = explorer_pagination_ctrl.write();
+                                        let nav_page = ctrl_w.navigate_explicit(
+                                            target_page,
+                                            explorer_page_size,
+                                            total_filtered_count,
+                                        );
+                                        save_browse_session_state(
+                                            &q_for_grid_key_nav,
+                                            ctrl_w.pagination.page,
+                                            ctrl_w.pagination.per_page,
+                                            ctrl_w.pagination.anchor_idx,
+                                        );
+                                        drop(ctrl_w);
+                                        nav.push(Route::Browse {
+                                            q: q_for_grid_key_nav.clone(),
+                                            page: nav_page,
+                                        });
+                                        focus_modal_grid_tile("card-list", 0, true);
+                                    }
+                                    return;
                                 }
-                                _ => {}
+                                if evt.key() == Key::PageDown {
+                                    evt.prevent_default();
+                                    evt.stop_propagation();
+                                    if !is_search_pending && explorer_has_next {
+                                        clear_hover_card_signal(hovered_card);
+                                        let target_page = explorer_cur_page + 1;
+                                        let mut ctrl_w = explorer_pagination_ctrl.write();
+                                        let nav_page = ctrl_w.navigate_explicit(
+                                            target_page,
+                                            explorer_page_size,
+                                            total_filtered_count,
+                                        );
+                                        save_browse_session_state(
+                                            &q_for_grid_key_nav,
+                                            ctrl_w.pagination.page,
+                                            ctrl_w.pagination.per_page,
+                                            ctrl_w.pagination.anchor_idx,
+                                        );
+                                        drop(ctrl_w);
+                                        nav.push(Route::Browse {
+                                            q: q_for_grid_key_nav.clone(),
+                                            page: nav_page,
+                                        });
+                                        focus_modal_grid_tile("card-list", 0, true);
+                                    }
+                                    return;
+                                }
+                                if evt.key() == Key::Home {
+                                    evt.prevent_default();
+                                    evt.stop_propagation();
+                                    clear_hover_card_signal(hovered_card);
+                                    if !is_search_pending && explorer_cur_page > 0 {
+                                        let mut ctrl_w = explorer_pagination_ctrl.write();
+                                        let nav_page = ctrl_w.navigate_explicit(
+                                            0,
+                                            explorer_page_size,
+                                            total_filtered_count,
+                                        );
+                                        save_browse_session_state(
+                                            &q_for_grid_key_nav,
+                                            ctrl_w.pagination.page,
+                                            ctrl_w.pagination.per_page,
+                                            ctrl_w.pagination.anchor_idx,
+                                        );
+                                        drop(ctrl_w);
+                                        nav.push(Route::Browse {
+                                            q: q_for_grid_key_nav.clone(),
+                                            page: nav_page,
+                                        });
+                                        focus_modal_grid_tile("card-list", 0, true);
+                                    }
+                                    return;
+                                }
+                                if evt.key() == Key::End {
+                                    evt.prevent_default();
+                                    evt.stop_propagation();
+                                    clear_hover_card_signal(hovered_card);
+                                    let last_page = explorer_total_pages.saturating_sub(1);
+                                    if !is_search_pending && explorer_cur_page < last_page {
+                                        let mut ctrl_w = explorer_pagination_ctrl.write();
+                                        let nav_page = ctrl_w.navigate_explicit(
+                                            last_page,
+                                            explorer_page_size,
+                                            total_filtered_count,
+                                        );
+                                        save_browse_session_state(
+                                            &q_for_grid_key_nav,
+                                            ctrl_w.pagination.page,
+                                            ctrl_w.pagination.per_page,
+                                            ctrl_w.pagination.anchor_idx,
+                                        );
+                                        drop(ctrl_w);
+                                        nav.push(Route::Browse {
+                                            q: q_for_grid_key_nav.clone(),
+                                            page: nav_page,
+                                        });
+                                        focus_modal_grid_tile("card-list", 0, true);
+                                    }
+                                    return;
+                                }
+                            }
+                            if let Key::Character(ref s) = evt.key() {
+                                if let Some(ch) = is_type_to_search_char(s) {
+                                    evt.prevent_default();
+                                    evt.stop_propagation();
+                                    clear_hover_card_signal(hovered_card);
+                                    let mut next_q = explorer_search_debounce
+                                        .peek()
+                                        .draft_query()
+                                        .to_string();
+                                    next_q.push(ch);
+                                    focus_and_seed_modal_search_input(
+                                        "explorer-search-input",
+                                        &next_q,
+                                    );
+                                    let token_opt = explorer_search_debounce.write().edit(&next_q);
+                                    if let Some(token) = token_opt {
+                                        spawn(async move {
+                                            sleep_ms(SEARCH_DEBOUNCE_MS).await;
+                                            if !explorer_search_debounce.peek().can_commit(token) {
+                                                return;
+                                            }
+                                            let committed_opt = explorer_search_debounce
+                                                .write()
+                                                .commit_if_current(token);
+                                            if let Some(committed) = committed_opt {
+                                                let page_sz = explorer_tiling_sig.peek().per_page;
+                                                explorer_pagination_ctrl.write().reset(page_sz);
+                                                save_browse_session_state(
+                                                    &committed, 0, page_sz, 0,
+                                                );
+                                                if router().current::<Route>().is_browse_open() {
+                                                    nav.replace(Route::Browse {
+                                                        q: committed,
+                                                        page: 0,
+                                                    });
+                                                }
+                                            }
+                                        });
+                                    }
+                                }
                             }
                         },
                         if is_search_pending {
@@ -1734,6 +2374,14 @@ pub fn AppShell() -> Element {
             }
 
             Outlet::<Route> {}
+
+            ShortcutsModalView {
+                is_open: shortcuts_modal_open(),
+                on_close: move |_| {
+                    shortcuts_modal_open.set(false);
+                    restore_shortcuts_trigger_focus();
+                },
+            }
 
             CardHoverPreviewView {
                 card_index,
@@ -4167,5 +4815,52 @@ mod tests {
                 && browse_dom.find_by_class(0, "board-aura-lock").is_empty(),
             "Opening /browse overlay must unmount all board aura overlay elements"
         );
+    }
+
+    #[test]
+    fn shortcut_tab_card_id_preserves_custom_studio_card_over_corpus_fallback() {
+        // 1. On /studio AFTER editing a custom card (editor_card.id == 99999999) with a prior
+        //    corpus fallback card (89631139): `1`/`2`/`3` MUST target 99999999, matching `#tab-*`.
+        assert_eq!(
+            resolve_shortcut_tab_card_id(
+                ActiveWorkspaceView::CustomStudio,
+                Some(89631139),
+                99999999,
+            ),
+            99999999
+        );
+
+        // 2. On /studio BEFORE editing (still viewing corpus card 89631139): `1`/`2`/`3` stay on 89631139.
+        assert_eq!(
+            resolve_shortcut_tab_card_id(
+                ActiveWorkspaceView::CustomStudio,
+                Some(89631139),
+                89631139,
+            ),
+            89631139
+        );
+
+        // 3. On /studio directly from Home (no corpus fallback): falls back to editor_card.id (99999999).
+        assert_eq!(
+            resolve_shortcut_tab_card_id(ActiveWorkspaceView::CustomStudio, None, 99999999),
+            99999999
+        );
+
+        // 4. On corpus card views (/card/89631139, /card/89631139/matches, /archetype, /board):
+        //    always uses the active route card ID even if editor_card holds a different ID.
+        for view in [
+            ActiveWorkspaceView::CardMatches,
+            ActiveWorkspaceView::CardArchetype,
+            ActiveWorkspaceView::CardBoard,
+        ] {
+            assert_eq!(
+                resolve_shortcut_tab_card_id(view, Some(89631139), 99999999),
+                89631139
+            );
+            assert_eq!(
+                resolve_shortcut_tab_card_id(view, Some(99999999), 99999999),
+                99999999
+            );
+        }
     }
 }

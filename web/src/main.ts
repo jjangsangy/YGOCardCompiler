@@ -4,6 +4,7 @@ import {
   fallbackPictureAvifToWebp,
   isHomePath,
   resolveBootMode,
+  resolveStaticHomeShortcut,
   shouldInterceptLinkClick,
 } from "./home-bridge";
 import {
@@ -63,6 +64,7 @@ let resolvedPopularityBytes: Uint8Array | null = null;
 let inflightMountPromise: Promise<void> | null = null;
 let appMounted = false;
 let artSwScheduled = false;
+let pendingOpenShortcutsOnMount = false;
 let cancelDeferredPreload: (() => void) | null = null;
 
 function loadWasmBindingsModule(): Promise<WasmBindingsModule> {
@@ -524,6 +526,11 @@ export function mountAppWithPreloadedIndex(
       );
     }
 
+    if (pendingOpenShortcutsOnMount) {
+      pendingOpenShortcutsOnMount = false;
+      storageCache.setPendingOpenShortcutsModal(true);
+    }
+
     try {
       mount_dioxus_app(indexRes.bytes, resolvedPopularityBytes ?? undefined);
     } catch (decodeErr) {
@@ -565,6 +572,13 @@ export function mountAppWithPreloadedIndex(
     setLoaderVisualState("hidden");
     if (window.location.pathname === "/browse") {
       storageCache.focusExplorerSearchInput();
+    }
+    if (pendingOpenShortcutsOnMount) {
+      pendingOpenShortcutsOnMount = false;
+      const openBtn = document.getElementById("open-shortcuts-btn");
+      if (openBtn instanceof HTMLElement) {
+        openBtn.click();
+      }
     }
     scheduleArtServiceWorkerOnce(storageCache);
   };
@@ -662,6 +676,40 @@ function wireBootTopbarAndHomeLinks(): void {
       openCardBrowserFromBootSearch();
     });
   }
+
+  const openShortcutsFromStaticHome = (): void => {
+    if (appMounted) {
+      const openBtn = document.getElementById("open-shortcuts-btn");
+      if (openBtn instanceof HTMLElement) {
+        openBtn.click();
+      }
+      return;
+    }
+    pendingOpenShortcutsOnMount = true;
+    void mountAppWithPreloadedIndex();
+  };
+
+  const bootShortcutsBtn = document.getElementById("boot-shortcuts-btn");
+  if (bootShortcutsBtn) {
+    bootShortcutsBtn.addEventListener("click", (event) => {
+      event.preventDefault();
+      openShortcutsFromStaticHome();
+    });
+  }
+
+  document.addEventListener("keydown", (event: KeyboardEvent) => {
+    if (appMounted || event.defaultPrevented) {
+      return;
+    }
+    const action = resolveStaticHomeShortcut(event, document.activeElement);
+    if (action === "open-browse") {
+      event.preventDefault();
+      openCardBrowserFromBootSearch();
+    } else if (action === "open-shortcuts") {
+      event.preventDefault();
+      openShortcutsFromStaticHome();
+    }
+  });
 
   const handleDelegatedInternalLink = (event: MouseEvent): void => {
     if (!shouldInterceptLinkClick(event)) {

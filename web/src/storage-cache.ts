@@ -696,7 +696,10 @@ function cancelPendingExplorerFocus(): void {
   }
 }
 
-function applyFocusToExplorerInput(onlyIfModalNotFocused: boolean): boolean {
+function applyFocusToExplorerInput(
+  onlyIfModalNotFocused: boolean,
+  selectAll = false,
+): boolean {
   if (typeof document === "undefined") {
     return false;
   }
@@ -722,6 +725,13 @@ function applyFocusToExplorerInput(onlyIfModalNotFocused: boolean): boolean {
   }
   const active = document.activeElement;
   if (active === explorerInput) {
+    if (selectAll) {
+      try {
+        explorerInput.select();
+      } catch {
+        // Ignore selection errors if unsupported
+      }
+    }
     return true;
   }
   if (
@@ -739,20 +749,24 @@ function applyFocusToExplorerInput(onlyIfModalNotFocused: boolean): boolean {
     explorerInput.focus();
   }
   try {
-    const len = explorerInput.value.length;
-    explorerInput.setSelectionRange(len, len);
+    if (selectAll) {
+      explorerInput.select();
+    } else {
+      const len = explorerInput.value.length;
+      explorerInput.setSelectionRange(len, len);
+    }
   } catch {
     // Ignore selection range errors if unsupported
   }
   return document.activeElement === explorerInput;
 }
 
-export function focusExplorerSearchInput(): void {
+export function focusExplorerSearchInputWithSelect(selectAll: boolean): void {
   if (typeof window === "undefined" || typeof document === "undefined") {
     return;
   }
   cancelPendingExplorerFocus();
-  applyFocusToExplorerInput(false);
+  applyFocusToExplorerInput(false, selectAll);
 
   queueMicrotask(() => {
     const modal = document.getElementById("search-overlay-modal");
@@ -760,7 +774,7 @@ export function focusExplorerSearchInput(): void {
       modal?.classList.contains("open") ||
       window.location.pathname === "/browse"
     ) {
-      applyFocusToExplorerInput(true);
+      applyFocusToExplorerInput(true, selectAll);
     }
   });
 
@@ -772,10 +786,14 @@ export function focusExplorerSearchInput(): void {
         modal?.classList.contains("open") ||
         window.location.pathname === "/browse"
       ) {
-        applyFocusToExplorerInput(true);
+        applyFocusToExplorerInput(true, selectAll);
       }
     });
   }
+}
+
+export function focusExplorerSearchInput(): void {
+  focusExplorerSearchInputWithSelect(false);
 }
 
 export function blurExplorerSearchInput(): void {
@@ -783,6 +801,7 @@ export function blurExplorerSearchInput(): void {
     return;
   }
   cancelPendingExplorerFocus();
+  cancelPendingModalGridFocus();
   const topbarInput = document.getElementById("card-search-input");
   if (
     topbarInput instanceof HTMLElement &&
@@ -901,6 +920,355 @@ export function restoreExpandedSectionTriggerFocus(
     }
   }
   scheduleGridResizeMeasurement();
+}
+
+let modalGridFocusRafId: number | null = null;
+let shortcutsFocusRafId: number | null = null;
+let pendingOpenShortcutsModal = false;
+
+export function setPendingOpenShortcutsModal(open: boolean): void {
+  pendingOpenShortcutsModal = open;
+}
+
+export function consumePendingOpenShortcutsModal(): boolean {
+  const wasPending = pendingOpenShortcutsModal;
+  pendingOpenShortcutsModal = false;
+  return wasPending;
+}
+
+function cancelPendingModalGridFocus(): void {
+  if (
+    modalGridFocusRafId !== null &&
+    typeof window !== "undefined" &&
+    typeof window.cancelAnimationFrame === "function"
+  ) {
+    window.cancelAnimationFrame(modalGridFocusRafId);
+    modalGridFocusRafId = null;
+  }
+}
+
+export function focusInputWithSelect(id: string, selectAll: boolean): void {
+  if (typeof document === "undefined") {
+    return;
+  }
+  cancelPendingModalGridFocus();
+  const input = document.getElementById(id) as HTMLInputElement | null;
+  if (!input || typeof input.focus !== "function") {
+    return;
+  }
+  try {
+    input.focus({ preventScroll: true });
+  } catch {
+    input.focus();
+  }
+  try {
+    if (selectAll && typeof input.select === "function") {
+      input.select();
+    } else if (typeof input.setSelectionRange === "function") {
+      const len = input.value.length;
+      input.setSelectionRange(len, len);
+    }
+  } catch {
+    // Ignore selection range errors if unsupported
+  }
+}
+
+export function focusAndSeedModalSearchInput(
+  id: string,
+  nextValue: string,
+): void {
+  if (typeof document === "undefined") {
+    return;
+  }
+  cancelPendingModalGridFocus();
+  const input = document.getElementById(id) as HTMLInputElement | null;
+  if (!input || typeof input.focus !== "function") {
+    return;
+  }
+  try {
+    input.focus({ preventScroll: true });
+  } catch {
+    input.focus();
+  }
+  input.value = nextValue;
+  try {
+    if (typeof input.setSelectionRange === "function") {
+      const len = nextValue.length;
+      input.setSelectionRange(len, len);
+    }
+  } catch {
+    // Ignore selection range errors if unsupported
+  }
+}
+
+export function readModalGridFocusState(
+  gridId: string,
+  doc: Document = document,
+): Uint32Array | null {
+  if (!doc) {
+    return null;
+  }
+  const grid = doc.getElementById(gridId);
+  if (!grid) {
+    return null;
+  }
+  const tiles = grid.querySelectorAll("a.mdm-card-tile");
+  const total = tiles.length;
+  const colsAttr = Number.parseInt(
+    grid.getAttribute("data-grid-cols") || "1",
+    10,
+  );
+  const cols = Number.isFinite(colsAttr) && colsAttr > 0 ? colsAttr : 1;
+  const active = doc.activeElement;
+  let activeIdx = 0xffffffff;
+  if (active) {
+    for (let i = 0; i < total; i += 1) {
+      const tile = tiles[i];
+      if (tile === active || tile?.contains(active)) {
+        activeIdx = i;
+        break;
+      }
+    }
+  }
+  return new Uint32Array([activeIdx, total, cols]);
+}
+
+function dismissActiveHoverForKeyboardNavigation(): void {
+  const hadHover =
+    lastHoverTargetEl !== null ||
+    lastNotifiedTargetEl !== null ||
+    (typeof document !== "undefined" &&
+      Boolean(
+        document
+          .getElementById("card-hover-preview")
+          ?.classList.contains("visible"),
+      ));
+  clearHoverTargetTracking();
+  hideHoverPreviewDomImmediate();
+  if (hadHover) {
+    wasmHoverDismissCallback?.();
+  }
+}
+
+function applyFocusToModalGridTile(
+  gridId: string,
+  tileIndex: number,
+  doc: Document = document,
+): boolean {
+  const grid = doc.getElementById(gridId);
+  if (!grid) {
+    return false;
+  }
+  const tiles = grid.querySelectorAll("a.mdm-card-tile");
+  if (tiles.length === 0) {
+    return false;
+  }
+  const clamped = Math.max(0, Math.min(tileIndex, tiles.length - 1));
+  const target = tiles[clamped] as HTMLElement | undefined;
+  if (!target || typeof target.focus !== "function") {
+    return false;
+  }
+  try {
+    target.focus({ preventScroll: true });
+  } catch {
+    target.focus();
+  }
+  if (typeof target.scrollIntoView === "function") {
+    try {
+      target.scrollIntoView({ block: "nearest", inline: "nearest" });
+    } catch {
+      target.scrollIntoView();
+    }
+  }
+  return true;
+}
+
+export function focusModalGridTile(
+  gridId: string,
+  tileIndex: number,
+  retryAfterRender: boolean,
+): boolean {
+  if (typeof document === "undefined") {
+    return false;
+  }
+  cancelPendingModalGridFocus();
+  dismissActiveHoverForKeyboardNavigation();
+
+  if (!retryAfterRender) {
+    return applyFocusToModalGridTile(gridId, tileIndex, document);
+  }
+
+  queueMicrotask(() => {
+    applyFocusToModalGridTile(gridId, tileIndex, document);
+  });
+  if (
+    typeof window !== "undefined" &&
+    typeof window.requestAnimationFrame === "function"
+  ) {
+    modalGridFocusRafId = window.requestAnimationFrame(() => {
+      modalGridFocusRafId = null;
+      applyFocusToModalGridTile(gridId, tileIndex, document);
+    });
+  }
+  return true;
+}
+
+export function focusShortcutsModal(): void {
+  if (typeof window === "undefined" || typeof document === "undefined") {
+    return;
+  }
+  if (
+    shortcutsFocusRafId !== null &&
+    typeof window.cancelAnimationFrame === "function"
+  ) {
+    window.cancelAnimationFrame(shortcutsFocusRafId);
+    shortcutsFocusRafId = null;
+  }
+  const focusDialog = () => {
+    const dlg = document.getElementById("shortcuts-modal-dialog");
+    if (dlg instanceof HTMLElement) {
+      try {
+        dlg.focus({ preventScroll: true });
+      } catch {
+        dlg.focus();
+      }
+    }
+  };
+  queueMicrotask(focusDialog);
+  if (typeof window.requestAnimationFrame === "function") {
+    shortcutsFocusRafId = window.requestAnimationFrame(() => {
+      shortcutsFocusRafId = null;
+      focusDialog();
+    });
+  }
+}
+
+export function restoreShortcutsTriggerFocus(): void {
+  if (typeof document === "undefined") {
+    return;
+  }
+  const btn = document.getElementById("open-shortcuts-btn");
+  if (btn instanceof HTMLElement) {
+    try {
+      btn.focus({ preventScroll: true });
+    } catch {
+      btn.focus();
+    }
+  }
+}
+
+export function blurActiveElement(doc: Document = document): boolean {
+  const active = doc?.activeElement;
+  if (active && typeof (active as HTMLElement).blur === "function") {
+    (active as HTMLElement).blur();
+    return true;
+  }
+  return false;
+}
+
+export function toggleTimingWordsGuideDom(
+  doc: Document = document,
+): boolean | null {
+  const details = doc?.querySelector("details.conjunction-matrix") as
+    | (HTMLElement & { open: boolean })
+    | null;
+  if (!details) {
+    return null;
+  }
+  const nextOpen = !details.open;
+  details.open = nextOpen;
+  return nextOpen;
+}
+
+export function clickElementById(
+  id: string,
+  doc: Document = document,
+): boolean {
+  const el = doc?.getElementById(id) as
+    | (HTMLElement & { disabled?: boolean })
+    | null;
+  if (!el) {
+    return false;
+  }
+  const tag = typeof el.tagName === "string" ? el.tagName.toUpperCase() : "";
+  if (tag !== "BUTTON" && tag !== "A") {
+    return false;
+  }
+  const isDisabled =
+    Boolean(el.disabled) ||
+    (typeof el.hasAttribute === "function" && el.hasAttribute("disabled"));
+  if (isDisabled || typeof el.click !== "function") {
+    return false;
+  }
+  el.click();
+  return true;
+}
+
+export function clickBoardScrubberEndpoint(
+  isLast: boolean,
+  doc: Document = document,
+): boolean {
+  const pills = doc?.querySelectorAll(".step-scrubber-bar button[data-frame-idx]");
+  if (!pills || pills.length === 0) {
+    return false;
+  }
+  const target = pills[isLast ? pills.length - 1 : 0] as HTMLElement | undefined;
+  if (!target || typeof target.click !== "function") {
+    return false;
+  }
+  target.click();
+  return true;
+}
+
+export function clickModalBranchTab(
+  index: number,
+  doc: Document = document,
+): boolean {
+  const tabs = doc?.querySelectorAll('#modal-branch-tabs button[role="tab"]');
+  if (!tabs || index < 0 || index >= tabs.length) {
+    return false;
+  }
+  const target = tabs[index] as HTMLElement | undefined;
+  if (!target || typeof target.click !== "function") {
+    return false;
+  }
+  target.click();
+  return true;
+}
+
+export function clickActiveExpandSectionBtn(
+  doc: Document = document,
+): boolean {
+  if (!doc) {
+    return false;
+  }
+  const selector =
+    "button[data-expand-section], button[data-expand-archetype]";
+  const active = doc.activeElement;
+  if (active && isDomElementLike(active)) {
+    const activeSection = active.closest(
+      ".req-group, .archetype-section, .similar-cards-section",
+    );
+    if (activeSection) {
+      const scopedBtn = activeSection.querySelector(selector) as HTMLElement | null;
+      if (scopedBtn && typeof scopedBtn.click === "function") {
+        scopedBtn.click();
+        return true;
+      }
+    }
+  }
+  const visiblePane = doc.querySelector(
+    ".workspace-pane:not(.workspace-pane-hidden)",
+  );
+  if (!visiblePane) {
+    return false;
+  }
+  const firstBtn = visiblePane.querySelector(selector) as HTMLElement | null;
+  if (!firstBtn || typeof firstBtn.click !== "function") {
+    return false;
+  }
+  firstBtn.click();
+  return true;
 }
 
 export function isCoarseTouchEnvironment(): boolean {
@@ -1887,8 +2255,28 @@ function isDomNodeLike(val: unknown): val is Node {
   );
 }
 
-function isEditableActiveElement(active: Element | null): boolean {
+function isElementHiddenForShortcuts(active: Element | null): boolean {
   if (!active) {
+    return false;
+  }
+  if (
+    "isConnected" in active &&
+    (active as { isConnected?: unknown }).isConnected === false
+  ) {
+    return true;
+  }
+  if (isDomElementLike(active) && typeof active.closest === "function") {
+    return Boolean(
+      active.closest(
+        ".workspace-pane-hidden, .hidden, [hidden], #search-overlay-modal:not(.open)",
+      ),
+    );
+  }
+  return false;
+}
+
+export function isEditableActiveElement(active: Element | null): boolean {
+  if (!active || isElementHiddenForShortcuts(active)) {
     return false;
   }
   const tag =
@@ -1899,16 +2287,99 @@ function isEditableActiveElement(active: Element | null): boolean {
   return Boolean((active as HTMLElement).isContentEditable);
 }
 
-export function handleExpandedSectionArrowFallback(
+const MOD_BIT_CTRL = 1 << 0;
+const MOD_BIT_META = 1 << 1;
+const MOD_BIT_ALT = 1 << 2;
+const MOD_BIT_SHIFT = 1 << 3;
+
+const DOM_FLAG_ACTIVE_EDITABLE = 1 << 0;
+const DOM_FLAG_IN_MODAL_SEARCH = 1 << 1;
+const DOM_FLAG_IS_CARD_TILE = 1 << 2;
+const DOM_FLAG_EXPANDED_SECTION_OPEN = 1 << 3;
+const DOM_FLAG_HOVER_PREVIEW_VISIBLE = 1 << 4;
+
+let wasmGlobalShortcutCallback:
+  | ((
+      key: string,
+      code: string,
+      modsBitmask: number,
+      domFlagsBitmask: number,
+    ) => boolean)
+  | null = null;
+
+export function registerGlobalShortcutCallback(
+  cb: (
+    key: string,
+    code: string,
+    modsBitmask: number,
+    domFlagsBitmask: number,
+  ) => boolean,
+): void {
+  wasmGlobalShortcutCallback = cb;
+}
+
+export function packShortcutModifierBits(evt: {
+  ctrlKey?: boolean;
+  metaKey?: boolean;
+  altKey?: boolean;
+  shiftKey?: boolean;
+}): number {
+  let bits = 0;
+  if (evt.ctrlKey) bits |= MOD_BIT_CTRL;
+  if (evt.metaKey) bits |= MOD_BIT_META;
+  if (evt.altKey) bits |= MOD_BIT_ALT;
+  if (evt.shiftKey) bits |= MOD_BIT_SHIFT;
+  return bits;
+}
+
+export function readShortcutDomFlags(doc: Document = document): number {
+  let flags = 0;
+  const active = doc.activeElement;
+  const activeVisible = active && !isElementHiddenForShortcuts(active);
+  if (activeVisible && isEditableActiveElement(active)) {
+    flags |= DOM_FLAG_ACTIVE_EDITABLE;
+  }
+  if (
+    activeVisible &&
+    (active.id === "explorer-search-input" ||
+      active.id === "expanded-section-search-input")
+  ) {
+    flags |= DOM_FLAG_IN_MODAL_SEARCH;
+  }
+  if (
+    activeVisible &&
+    isDomElementLike(active) &&
+    typeof active.closest === "function" &&
+    active.closest("a.mdm-card-tile") &&
+    active.closest("#card-list, #expanded-section-card-list")
+  ) {
+    flags |= DOM_FLAG_IS_CARD_TILE;
+  }
+  const expandedModal = doc.getElementById("expanded-section-overlay-modal");
+  if (expandedModal?.classList.contains("open")) {
+    flags |= DOM_FLAG_EXPANDED_SECTION_OPEN;
+  }
+  const hoverPreview = doc.getElementById("card-hover-preview");
+  if (hoverPreview?.classList.contains("visible")) {
+    flags |= DOM_FLAG_HOVER_PREVIEW_VISIBLE;
+  }
+  return flags;
+}
+
+export function handleExpandedSectionPageFallback(
   evt: KeyboardEvent,
   doc: Document = document,
 ): boolean {
   if (
     evt.defaultPrevented ||
-    (evt.key !== "ArrowLeft" && evt.key !== "ArrowRight") ||
+    (evt.key !== "PageUp" &&
+      evt.key !== "PageDown" &&
+      evt.key !== "Home" &&
+      evt.key !== "End") ||
     evt.ctrlKey ||
     evt.metaKey ||
-    evt.altKey
+    evt.altKey ||
+    evt.shiftKey
   ) {
     return false;
   }
@@ -1936,8 +2407,12 @@ export function handleExpandedSectionArrowFallback(
       }
     }
   };
+  if (evt.key === "Home" || evt.key === "End") {
+    focusDialog();
+    return false;
+  }
   const btnId =
-    evt.key === "ArrowLeft"
+    evt.key === "PageUp"
       ? "expanded-section-page-prev"
       : "expanded-section-page-next";
   const pageBtn = doc.getElementById(btnId) as HTMLButtonElement | null;
@@ -2141,15 +2616,6 @@ export function installCardHoverController(targetDoc?: Document): void {
     },
     { capture: true, passive: true },
   );
-  doc.addEventListener(
-    "keydown",
-    (evt: KeyboardEvent) => {
-      if (evt.key === "Escape") {
-        dismissAll();
-      }
-    },
-    { capture: true },
-  );
   if (targetDoc) {
     return;
   }
@@ -2157,80 +2623,20 @@ export function installCardHoverController(targetDoc?: Document): void {
     if (evt.defaultPrevented) {
       return;
     }
-    if (evt.key === "Escape") {
-      const expandedModal = document.getElementById(
-        "expanded-section-overlay-modal",
+    if (wasmGlobalShortcutCallback) {
+      const handled = wasmGlobalShortcutCallback(
+        evt.key,
+        evt.code || "",
+        packShortcutModifierBits(evt),
+        readShortcutDomFlags(document),
       );
-      if (expandedModal?.classList.contains("open")) {
-        const expandedDialog = document.getElementById(
-          "expanded-section-dialog",
-        );
-        const active = document.activeElement;
-        if (!expandedDialog || !active || !expandedDialog.contains(active)) {
-          const closeBtn = document.getElementById(
-            "close-expanded-section-modal-btn",
-          );
-          if (closeBtn instanceof HTMLElement) {
-            evt.preventDefault();
-            closeBtn.click();
-          }
-        }
+      if (handled) {
+        evt.preventDefault();
         return;
       }
-      const modal = document.getElementById("search-overlay-modal");
-      if (modal?.classList.contains("open")) {
-        const dialog = document.getElementById("view-corpus");
-        const active = document.activeElement;
-        if (!dialog || !active || !dialog.contains(active)) {
-          const closeBtn = document.getElementById("close-search-overlay-btn");
-          if (closeBtn instanceof HTMLElement) {
-            evt.preventDefault();
-            closeBtn.click();
-          }
-        }
-      }
-      return;
     }
-    if (handleExpandedSectionArrowFallback(evt, document)) {
+    if (handleExpandedSectionPageFallback(evt, document)) {
       return;
-    }
-    if (evt.key === "/" && !evt.ctrlKey && !evt.metaKey && !evt.altKey) {
-      const active = document.activeElement;
-      const isEditable =
-        active instanceof HTMLInputElement ||
-        active instanceof HTMLTextAreaElement ||
-        active instanceof HTMLSelectElement ||
-        (active instanceof HTMLElement && active.isContentEditable);
-      if (!isEditable) {
-        evt.preventDefault();
-        const expandedModal = document.getElementById(
-          "expanded-section-overlay-modal",
-        );
-        if (expandedModal?.classList.contains("open")) {
-          const expandedSearch = document.getElementById(
-            "expanded-section-search-input",
-          );
-          if (expandedSearch instanceof HTMLElement) {
-            try {
-              expandedSearch.focus({ preventScroll: true });
-            } catch {
-              expandedSearch.focus();
-            }
-          }
-          return;
-        }
-        const modal = document.getElementById("search-overlay-modal");
-        if (modal?.classList.contains("open")) {
-          focusExplorerSearchInput();
-        } else {
-          const trigger =
-            document.getElementById("card-search-input") ??
-            document.getElementById("boot-search-input");
-          if (trigger instanceof HTMLElement) {
-            trigger.click();
-          }
-        }
-      }
     }
   });
 
@@ -3128,10 +3534,26 @@ declare global {
       saveBrowseSessionState: typeof saveBrowseSessionState;
       loadBrowseSessionState: typeof loadBrowseSessionState;
       focusExplorerSearchInput: typeof focusExplorerSearchInput;
+      focusExplorerSearchInputWithSelect: typeof focusExplorerSearchInputWithSelect;
       blurExplorerSearchInput: typeof blurExplorerSearchInput;
       focusExpandedSectionModal: typeof focusExpandedSectionModal;
       restoreExpandedSectionDialogFocus: typeof restoreExpandedSectionDialogFocus;
       restoreExpandedSectionTriggerFocus: typeof restoreExpandedSectionTriggerFocus;
+      registerGlobalShortcutCallback: typeof registerGlobalShortcutCallback;
+      focusInputWithSelect: typeof focusInputWithSelect;
+      focusAndSeedModalSearchInput: typeof focusAndSeedModalSearchInput;
+      readModalGridFocusState: typeof readModalGridFocusState;
+      focusModalGridTile: typeof focusModalGridTile;
+      focusShortcutsModal: typeof focusShortcutsModal;
+      restoreShortcutsTriggerFocus: typeof restoreShortcutsTriggerFocus;
+      setPendingOpenShortcutsModal: typeof setPendingOpenShortcutsModal;
+      consumePendingOpenShortcutsModal: typeof consumePendingOpenShortcutsModal;
+      blurActiveElement: typeof blurActiveElement;
+      toggleTimingWordsGuideDom: typeof toggleTimingWordsGuideDom;
+      clickElementById: typeof clickElementById;
+      clickBoardScrubberEndpoint: typeof clickBoardScrubberEndpoint;
+      clickModalBranchTab: typeof clickModalBranchTab;
+      clickActiveExpandSectionBtn: typeof clickActiveExpandSectionBtn;
       rateLimiter: YgoProDeckRateLimiter;
       sleepMs: typeof sleepMs;
       scheduleIdleTask: typeof scheduleIdleTask;
@@ -3171,10 +3593,26 @@ export function registerYgoStorageBridge(): void {
     saveBrowseSessionState,
     loadBrowseSessionState,
     focusExplorerSearchInput,
+    focusExplorerSearchInputWithSelect,
     blurExplorerSearchInput,
     focusExpandedSectionModal,
     restoreExpandedSectionDialogFocus,
     restoreExpandedSectionTriggerFocus,
+    registerGlobalShortcutCallback,
+    focusInputWithSelect,
+    focusAndSeedModalSearchInput,
+    readModalGridFocusState,
+    focusModalGridTile,
+    focusShortcutsModal,
+    restoreShortcutsTriggerFocus,
+    setPendingOpenShortcutsModal,
+    consumePendingOpenShortcutsModal,
+    blurActiveElement,
+    toggleTimingWordsGuideDom,
+    clickElementById,
+    clickBoardScrubberEndpoint,
+    clickModalBranchTab,
+    clickActiveExpandSectionBtn,
     rateLimiter: globalRateLimiter,
     sleepMs,
     scheduleIdleTask,

@@ -3,6 +3,7 @@ pub mod bridge;
 pub mod components;
 pub mod requirements;
 pub mod search_debounce;
+pub mod shortcuts;
 
 pub use crate::app::{
     CardSearchFilter, RequirementPresetKey, Route, SandboxPresetKey, WorkspaceTab,

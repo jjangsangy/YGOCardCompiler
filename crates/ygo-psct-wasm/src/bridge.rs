@@ -79,6 +79,55 @@ extern "C" {
         attr_name: &str,
         section_idx: u32,
     ) -> Result<(), JsValue>;
+
+    #[wasm_bindgen(js_namespace = ["window", "__YGO_STORAGE__"], js_name = registerGlobalShortcutCallback, catch)]
+    fn register_global_shortcut_callback_js(cb: &Function) -> Result<(), JsValue>;
+
+    #[wasm_bindgen(js_namespace = ["window", "__YGO_STORAGE__"], js_name = focusInputWithSelect, catch)]
+    fn focus_input_with_select_js(id: &str, select_all: bool) -> Result<(), JsValue>;
+
+    #[wasm_bindgen(js_namespace = ["window", "__YGO_STORAGE__"], js_name = focusExplorerSearchInputWithSelect, catch)]
+    fn focus_explorer_search_input_with_select_js(select_all: bool) -> Result<(), JsValue>;
+
+    #[wasm_bindgen(js_namespace = ["window", "__YGO_STORAGE__"], js_name = focusAndSeedModalSearchInput, catch)]
+    fn focus_and_seed_modal_search_input_js(id: &str, next_value: &str) -> Result<(), JsValue>;
+
+    #[wasm_bindgen(js_namespace = ["window", "__YGO_STORAGE__"], js_name = readModalGridFocusState, catch)]
+    fn read_modal_grid_focus_state_js(grid_id: &str) -> Result<JsValue, JsValue>;
+
+    #[wasm_bindgen(js_namespace = ["window", "__YGO_STORAGE__"], js_name = focusModalGridTile, catch)]
+    fn focus_modal_grid_tile_js(
+        grid_id: &str,
+        tile_idx: u32,
+        retry_after_render: bool,
+    ) -> Result<bool, JsValue>;
+
+    #[wasm_bindgen(js_namespace = ["window", "__YGO_STORAGE__"], js_name = focusShortcutsModal, catch)]
+    fn focus_shortcuts_modal_js() -> Result<(), JsValue>;
+
+    #[wasm_bindgen(js_namespace = ["window", "__YGO_STORAGE__"], js_name = restoreShortcutsTriggerFocus, catch)]
+    fn restore_shortcuts_trigger_focus_js() -> Result<(), JsValue>;
+
+    #[wasm_bindgen(js_namespace = ["window", "__YGO_STORAGE__"], js_name = consumePendingOpenShortcutsModal, catch)]
+    fn consume_pending_open_shortcuts_modal_js() -> Result<bool, JsValue>;
+
+    #[wasm_bindgen(js_namespace = ["window", "__YGO_STORAGE__"], js_name = blurActiveElement, catch)]
+    fn blur_active_element_js() -> Result<bool, JsValue>;
+
+    #[wasm_bindgen(js_namespace = ["window", "__YGO_STORAGE__"], js_name = toggleTimingWordsGuideDom, catch)]
+    fn toggle_timing_words_guide_dom_js() -> Result<JsValue, JsValue>;
+
+    #[wasm_bindgen(js_namespace = ["window", "__YGO_STORAGE__"], js_name = clickElementById, catch)]
+    fn click_element_by_id_js(id: &str) -> Result<bool, JsValue>;
+
+    #[wasm_bindgen(js_namespace = ["window", "__YGO_STORAGE__"], js_name = clickBoardScrubberEndpoint, catch)]
+    fn click_board_scrubber_endpoint_js(is_last: bool) -> Result<bool, JsValue>;
+
+    #[wasm_bindgen(js_namespace = ["window", "__YGO_STORAGE__"], js_name = clickModalBranchTab, catch)]
+    fn click_modal_branch_tab_js(index: u32) -> Result<bool, JsValue>;
+
+    #[wasm_bindgen(js_namespace = ["window", "__YGO_STORAGE__"], js_name = clickActiveExpandSectionBtn, catch)]
+    fn click_active_expand_section_btn_js() -> Result<bool, JsValue>;
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -211,6 +260,202 @@ pub fn restore_expanded_section_trigger_focus(attr_name: &str, section_idx: usiz
 
 #[cfg(not(target_arch = "wasm32"))]
 pub fn restore_expanded_section_trigger_focus(_attr_name: &str, _section_idx: usize) {}
+
+#[cfg(target_arch = "wasm32")]
+pub fn register_global_shortcut_callback(cb: &Function) {
+    let _ = register_global_shortcut_callback_js(cb);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub fn register_global_shortcut_callback(_cb: &Function) {}
+
+#[cfg(target_arch = "wasm32")]
+pub fn focus_input_with_select(id: &str, select_all: bool) {
+    let _ = focus_input_with_select_js(id, select_all);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub fn focus_input_with_select(_id: &str, _select_all: bool) {}
+
+#[cfg(target_arch = "wasm32")]
+pub fn focus_explorer_search_input_with_select(select_all: bool) {
+    let _ = focus_explorer_search_input_with_select_js(select_all);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub fn focus_explorer_search_input_with_select(_select_all: bool) {}
+
+#[cfg(target_arch = "wasm32")]
+pub fn focus_and_seed_modal_search_input(id: &str, next_value: &str) {
+    let _ = focus_and_seed_modal_search_input_js(id, next_value);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub fn focus_and_seed_modal_search_input(_id: &str, _next_value: &str) {}
+
+/// Returns `(active_tile_idx, total_tiles, live_cols)` for a card grid container (`#card-list` or
+/// `#expanded-section-card-list`).
+#[cfg(target_arch = "wasm32")]
+pub fn read_modal_grid_focus_state(grid_id: &str) -> Option<(Option<usize>, usize, usize)> {
+    let val = read_modal_grid_focus_state_js(grid_id).ok()?;
+    if val.is_null() || val.is_undefined() {
+        return None;
+    }
+    let arr = val.dyn_into::<Uint32Array>().ok()?;
+    if arr.length() < 3 {
+        return None;
+    }
+    let mut buf = [0u32; 3];
+    arr.copy_to(&mut buf);
+    let active_idx = if buf[0] == u32::MAX {
+        None
+    } else {
+        Some(buf[0] as usize)
+    };
+    Some((active_idx, buf[1] as usize, buf[2] as usize))
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub fn read_modal_grid_focus_state(_grid_id: &str) -> Option<(Option<usize>, usize, usize)> {
+    None
+}
+
+#[cfg(target_arch = "wasm32")]
+pub fn focus_modal_grid_tile(grid_id: &str, tile_idx: usize, retry_after_render: bool) -> bool {
+    focus_modal_grid_tile_js(grid_id, tile_idx as u32, retry_after_render).unwrap_or(false)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub fn focus_modal_grid_tile(_grid_id: &str, _tile_idx: usize, _retry_after_render: bool) -> bool {
+    false
+}
+
+#[cfg(target_arch = "wasm32")]
+pub fn focus_shortcuts_modal() {
+    let _ = focus_shortcuts_modal_js();
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub fn focus_shortcuts_modal() {}
+
+#[cfg(target_arch = "wasm32")]
+pub fn restore_shortcuts_trigger_focus() {
+    let _ = restore_shortcuts_trigger_focus_js();
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub fn restore_shortcuts_trigger_focus() {}
+
+#[cfg(target_arch = "wasm32")]
+pub fn consume_pending_open_shortcuts_modal() -> bool {
+    consume_pending_open_shortcuts_modal_js().unwrap_or(false)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub fn consume_pending_open_shortcuts_modal() -> bool {
+    false
+}
+
+#[cfg(target_arch = "wasm32")]
+pub fn blur_active_element() -> bool {
+    blur_active_element_js().unwrap_or(false)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub fn blur_active_element() -> bool {
+    false
+}
+
+/// Returns `true` when `document.activeElement` is a visible, connected editable control
+/// (`INPUT`, `TEXTAREA`, `SELECT`, or `contentEditable`).
+pub fn is_active_element_editable() -> bool {
+    #[cfg(target_arch = "wasm32")]
+    {
+        use wasm_bindgen::JsCast;
+        let Some(active) = web_sys::window()
+            .and_then(|w| w.document())
+            .and_then(|d| d.active_element())
+        else {
+            return false;
+        };
+        if !active.is_connected() {
+            return false;
+        }
+        if active
+            .closest(".workspace-pane-hidden, .hidden, [hidden], #search-overlay-modal:not(.open)")
+            .ok()
+            .flatten()
+            .is_some()
+        {
+            return false;
+        }
+        let tag = active.tag_name();
+        if tag.eq_ignore_ascii_case("INPUT")
+            || tag.eq_ignore_ascii_case("TEXTAREA")
+            || tag.eq_ignore_ascii_case("SELECT")
+        {
+            return true;
+        }
+        active
+            .dyn_ref::<web_sys::HtmlElement>()
+            .is_some_and(|el| el.is_content_editable())
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        false
+    }
+}
+
+/// Toggles `details.conjunction-matrix` and returns `Some(is_now_open)`, or `None` if absent.
+#[cfg(target_arch = "wasm32")]
+pub fn toggle_timing_words_guide_dom() -> Option<bool> {
+    toggle_timing_words_guide_dom_js().ok()?.as_bool()
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub fn toggle_timing_words_guide_dom() -> Option<bool> {
+    None
+}
+
+#[cfg(target_arch = "wasm32")]
+pub fn click_element_by_id(id: &str) -> bool {
+    click_element_by_id_js(id).unwrap_or(false)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub fn click_element_by_id(_id: &str) -> bool {
+    false
+}
+
+#[cfg(target_arch = "wasm32")]
+pub fn click_board_scrubber_endpoint(is_last: bool) -> bool {
+    click_board_scrubber_endpoint_js(is_last).unwrap_or(false)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub fn click_board_scrubber_endpoint(_is_last: bool) -> bool {
+    false
+}
+
+#[cfg(target_arch = "wasm32")]
+pub fn click_modal_branch_tab(index: usize) -> bool {
+    click_modal_branch_tab_js(index as u32).unwrap_or(false)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub fn click_modal_branch_tab(_index: usize) -> bool {
+    false
+}
+
+#[cfg(target_arch = "wasm32")]
+pub fn click_active_expand_section_btn() -> bool {
+    click_active_expand_section_btn_js().unwrap_or(false)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub fn click_active_expand_section_btn() -> bool {
+    false
+}
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct HoverPlacement {

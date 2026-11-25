@@ -79,9 +79,45 @@ a:is(.tab-btn, .filter-chip, .primary-btn) {
   max-width: 1240px;
 
   & .search-row {
+    position: relative;
     flex: 1 1 100%;
     min-width: 0;
     margin: 0;
+  }
+}
+
+.topbar-search-hint {
+  display: none;
+  pointer-events: none;
+  user-select: none;
+}
+
+@media (hover: hover) and (pointer: fine) and (min-width: 861px) {
+  .topbar-search-cluster .search-row input {
+    padding-right: 2.2rem;
+  }
+
+  .topbar-search-hint {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    position: absolute;
+    right: 0.62rem;
+    top: 50%;
+    transform: translateY(-50%);
+    min-width: 1.32rem;
+    height: 1.32rem;
+    padding: 0 0.32rem;
+    border-radius: 5px;
+    border: 1px solid rgba(148, 163, 184, 0.28);
+    border-bottom-width: 2px;
+    background: rgba(15, 23, 42, 0.72);
+    color: var(--text-muted);
+    font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+    font-size: 0.7rem;
+    font-weight: 600;
+    line-height: 1;
+    opacity: 0.78;
   }
 }
 
@@ -136,6 +172,21 @@ a:is(.tab-btn, .filter-chip, .primary-btn) {
   border-color: rgba(168, 85, 247, 0.45);
   color: #e9d5ff;
   background: rgba(147, 51, 234, 0.15);
+}
+
+.shortcuts-help-btn {
+  min-width: 2.15rem;
+  padding-inline: 0.56rem;
+  font-weight: 700;
+  color: var(--text-muted);
+  border-color: rgba(100, 116, 139, 0.52);
+  background: rgba(15, 23, 42, 0.78);
+
+  &.active {
+    border-color: rgba(129, 140, 248, 0.75);
+    color: #eef2ff;
+    background: rgba(79, 70, 229, 0.32);
+  }
 }
 
 .search-row input {
@@ -237,6 +288,11 @@ a:is(.tab-btn, .filter-chip, .primary-btn) {
     padding: 0.3rem 0.48rem;
     font-size: 0.72rem;
   }
+
+  .topbar-actions .shortcuts-help-btn {
+    min-width: 1.75rem;
+    padding-inline: 0.42rem;
+  }
 }
 
 @media (max-height: 520px) {
@@ -271,6 +327,11 @@ a:is(.tab-btn, .filter-chip, .primary-btn) {
     padding: 0.22rem 0.5rem;
     font-size: 0.7rem;
     height: 28px;
+  }
+
+  .topbar-actions .shortcuts-help-btn {
+    min-width: 1.75rem;
+    padding-inline: 0.4rem;
   }
 }
 

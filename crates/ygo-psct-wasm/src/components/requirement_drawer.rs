@@ -1762,11 +1762,17 @@ pub fn RequirementDrawerView(
                                             class: "similar-pagination-controls",
                                             "data-similar-pagination": "{set_idx}",
                                             onkeydown: move |evt| {
-                                                if is_search_pending {
+                                                let mods = evt.modifiers();
+                                                if is_search_pending
+                                                    || mods.ctrl()
+                                                    || mods.meta()
+                                                    || mods.alt()
+                                                    || mods.shift()
+                                                {
                                                     return;
                                                 }
                                                 match evt.key() {
-                                                    Key::ArrowLeft if current_page > 0 => {
+                                                    Key::PageUp if current_page > 0 => {
                                                         evt.prevent_default();
                                                         vec_set(
                                                             &mut section_anchors.write(),
@@ -1774,7 +1780,7 @@ pub fn RequirementDrawerView(
                                                             (current_page - 1) * section_page_size,
                                                         );
                                                     }
-                                                    Key::ArrowRight if has_next => {
+                                                    Key::PageDown if has_next => {
                                                         evt.prevent_default();
                                                         vec_set(
                                                             &mut section_anchors.write(),
@@ -1876,11 +1882,17 @@ pub fn RequirementDrawerView(
                                         "data-page-size": "{section_page_size}",
                                         "data-anchor-index": "{anchor_idx}",
                                         onkeydown: move |evt| {
-                                            if is_search_pending {
+                                            let mods = evt.modifiers();
+                                            if is_search_pending
+                                                || mods.ctrl()
+                                                || mods.meta()
+                                                || mods.alt()
+                                                || mods.shift()
+                                            {
                                                 return;
                                             }
                                             match evt.key() {
-                                                Key::ArrowLeft if current_page > 0 => {
+                                                Key::PageUp if current_page > 0 => {
                                                     evt.prevent_default();
                                                     vec_set(
                                                         &mut section_anchors.write(),
@@ -1888,7 +1900,7 @@ pub fn RequirementDrawerView(
                                                         (current_page - 1) * section_page_size,
                                                     );
                                                 }
-                                                Key::ArrowRight if has_next => {
+                                                Key::PageDown if has_next => {
                                                     evt.prevent_default();
                                                     vec_set(
                                                         &mut section_anchors.write(),
@@ -2581,11 +2593,17 @@ pub fn ArchetypeMembershipView(
                                             class: "similar-pagination-controls",
                                             "data-archetype-pagination": "{sec_idx}",
                                             onkeydown: move |evt| {
-                                                if is_search_pending {
+                                                let mods = evt.modifiers();
+                                                if is_search_pending
+                                                    || mods.ctrl()
+                                                    || mods.meta()
+                                                    || mods.alt()
+                                                    || mods.shift()
+                                                {
                                                     return;
                                                 }
                                                 match evt.key() {
-                                                    Key::ArrowLeft if current_page > 0 => {
+                                                    Key::PageUp if current_page > 0 => {
                                                         evt.prevent_default();
                                                         vec_set(
                                                             &mut section_anchors.write(),
@@ -2593,7 +2611,7 @@ pub fn ArchetypeMembershipView(
                                                             (current_page - 1) * section_page_size,
                                                         );
                                                     }
-                                                    Key::ArrowRight if has_next => {
+                                                    Key::PageDown if has_next => {
                                                         evt.prevent_default();
                                                         vec_set(
                                                             &mut section_anchors.write(),
@@ -2688,11 +2706,17 @@ pub fn ArchetypeMembershipView(
                                         "data-page-size": "{section_page_size}",
                                         "data-anchor-index": "{anchor_idx}",
                                         onkeydown: move |evt| {
-                                            if is_search_pending {
+                                            let mods = evt.modifiers();
+                                            if is_search_pending
+                                                || mods.ctrl()
+                                                || mods.meta()
+                                                || mods.alt()
+                                                || mods.shift()
+                                            {
                                                 return;
                                             }
                                             match evt.key() {
-                                                Key::ArrowLeft if current_page > 0 => {
+                                                Key::PageUp if current_page > 0 => {
                                                     evt.prevent_default();
                                                     vec_set(
                                                         &mut section_anchors.write(),
@@ -2700,7 +2724,7 @@ pub fn ArchetypeMembershipView(
                                                         (current_page - 1) * section_page_size,
                                                     );
                                                 }
-                                                Key::ArrowRight if has_next => {
+                                                Key::PageDown if has_next => {
                                                     evt.prevent_default();
                                                     vec_set(
                                                         &mut section_anchors.write(),

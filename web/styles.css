@@ -198,8 +198,8 @@ a.overlay-close-btn {
   visibility: visible;
 }
 
-html:has(.search-overlay-backdrop.open),
-body:has(.search-overlay-backdrop.open) {
+html:has(.search-overlay-backdrop.open, .shortcuts-modal-backdrop.open),
+body:has(.search-overlay-backdrop.open, .shortcuts-modal-backdrop.open) {
   overflow: hidden;
 }
 
@@ -2440,6 +2440,30 @@ body:has(.search-overlay-backdrop.open) {
   box-shadow:
     0 0 0 2px rgba(56, 189, 248, 0.45),
     0 12px 24px -6px rgba(0, 0, 0, 0.7);
+}
+
+.mdm-card-tile:focus-visible,
+.card-list-item:focus-visible,
+.req-card-pill:focus-visible {
+  outline: 2.5px solid #f59e0b;
+  outline-offset: 2px;
+  border-color: #fbbf24;
+  transform: translateY(-3px);
+  box-shadow:
+    0 0 0 4px rgba(245, 158, 11, 0.28),
+    0 14px 28px -6px rgba(0, 0, 0, 0.78);
+  position: relative;
+  z-index: 2;
+}
+
+.card-list-item.selected:focus-visible {
+  border-color: #38bdf8;
+  outline: 2.5px solid #f59e0b;
+  outline-offset: 2px;
+  box-shadow:
+    0 0 0 2px rgba(56, 189, 248, 0.45),
+    0 0 0 5px rgba(245, 158, 11, 0.3),
+    0 14px 28px -6px rgba(0, 0, 0, 0.8);
 }
 
 .frame-border-trap {
@@ -4804,7 +4828,7 @@ body:has(.search-overlay-backdrop.open) {
 
 .similar-search-input:focus {
   border-color: #38bdf8;
-  box-shadow: 0 0 0 2px rgba(56, 189, 248, 0.22);
+  box-shadow: 0 0 0 3px rgba(56, 189, 248, 0.28);
 }
 
 .mdm-sort-controls-wrap {
@@ -8857,5 +8881,253 @@ body:has(.search-overlay-backdrop.open) {
 
   .similar-cards-toolbar .pagination-info {
     font-size: 0.5rem;
+  }
+}
+
+/* Keyboard Shortcuts Modal */
+.shortcuts-modal-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 220;
+  background: rgba(4, 7, 15, 0.8);
+  backdrop-filter: blur(12px);
+  display: flex;
+  justify-content: center;
+  align-items: center;
+  padding: 1.5rem;
+}
+
+.shortcuts-modal-dialog {
+  width: min(860px, 94vw);
+  max-height: calc(100dvh - 3rem);
+  background: rgba(11, 17, 30, 0.98);
+  border: 1px solid rgba(99, 102, 241, 0.5);
+  border-radius: 16px;
+  padding: 0.9rem 1.1rem 1rem;
+  display: flex;
+  flex-direction: column;
+  gap: 0.7rem;
+  box-shadow: 0 25px 60px rgba(0, 0, 0, 0.78);
+  overflow: hidden;
+  outline: none;
+}
+
+.shortcuts-modal-header {
+  flex-shrink: 0;
+}
+
+.shortcuts-modal-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 0.7rem 1rem;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  padding-right: 0.15rem;
+  scrollbar-width: thin;
+  scrollbar-color: rgba(148, 163, 184, 0.35) rgba(15, 23, 42, 0.45);
+}
+
+.shortcuts-modal-grid::-webkit-scrollbar {
+  width: 7px;
+  height: 7px;
+}
+
+.shortcuts-modal-grid::-webkit-scrollbar-track {
+  background: rgba(15, 23, 42, 0.45);
+  border-radius: 999px;
+}
+
+.shortcuts-modal-grid::-webkit-scrollbar-thumb {
+  background: rgba(148, 163, 184, 0.35);
+  border-radius: 999px;
+}
+
+.shortcuts-modal-grid::-webkit-scrollbar-thumb:hover {
+  background: rgba(148, 163, 184, 0.55);
+}
+
+.shortcuts-section {
+  background: rgba(15, 23, 42, 0.62);
+  border: 1px solid rgba(51, 65, 85, 0.65);
+  border-radius: 11px;
+  padding: 0.62rem 0.8rem;
+  display: flex;
+  flex-direction: column;
+  gap: 0.35rem;
+}
+
+.shortcuts-section[data-shortcut-context="global"] {
+  grid-column: 1;
+  grid-row: 1;
+}
+
+.shortcuts-section[data-shortcut-context="custom-card-studio"] {
+  grid-column: 2;
+  grid-row: 1;
+}
+
+.shortcuts-section[data-shortcut-context="card-browser"] {
+  grid-column: 1 / -1;
+  grid-row: 2;
+}
+
+.shortcuts-section[data-shortcut-context="card-workspace"] {
+  grid-column: 1;
+  grid-row: 3;
+}
+
+.shortcuts-section[data-shortcut-context="board-playthrough"] {
+  grid-column: 2;
+  grid-row: 3;
+}
+
+.shortcuts-section[data-shortcut-context="card-browser"] .shortcuts-list {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  column-gap: 1.25rem;
+  row-gap: 0.16rem;
+}
+
+.shortcuts-section[data-shortcut-context="card-browser"]
+  .shortcuts-row:nth-child(2) {
+  border-top: none;
+  padding-top: 0.06rem;
+}
+
+.shortcuts-section-title {
+  margin: 0;
+  font-size: 0.74rem;
+  font-weight: 700;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  color: #93c5fd;
+}
+
+.shortcuts-section-note {
+  margin: 0;
+  font-size: 0.73rem;
+  line-height: 1.3;
+  color: var(--text-muted);
+}
+
+.shortcuts-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 0.22rem;
+}
+
+.shortcuts-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.6rem;
+  padding: 0.2rem 0;
+  border-top: 1px solid rgba(51, 65, 85, 0.38);
+}
+
+.shortcuts-row:first-child {
+  border-top: none;
+  padding-top: 0.06rem;
+}
+
+.shortcuts-desc {
+  font-size: 0.79rem;
+  line-height: 1.3;
+  color: var(--text-secondary);
+  min-width: 0;
+}
+
+.shortcuts-keys {
+  display: inline-flex;
+  align-items: center;
+  justify-content: flex-end;
+  flex-wrap: wrap;
+  gap: 0.24rem;
+  flex-shrink: 0;
+}
+
+.shortcuts-chord {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.16rem;
+}
+
+.shortcuts-chord-sep,
+.shortcuts-key-plus {
+  font-size: 0.66rem;
+  color: var(--text-muted);
+  user-select: none;
+}
+
+.shortcut-kbd {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 1.4rem;
+  height: 1.4rem;
+  padding: 0 0.36rem;
+  border-radius: 5px;
+  border: 1px solid rgba(148, 163, 184, 0.38);
+  border-bottom-width: 2px;
+  background: rgba(30, 41, 59, 0.92);
+  color: #f8fafc;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-size: 0.7rem;
+  font-weight: 600;
+  line-height: 1;
+  white-space: nowrap;
+}
+
+@media (max-width: 720px) {
+  .shortcuts-modal-backdrop {
+    padding: 0.75rem;
+  }
+
+  .shortcuts-modal-dialog {
+    width: 100%;
+    max-height: calc(100dvh - 1.5rem);
+    padding: 0.8rem 0.85rem 0.9rem;
+    gap: 0.65rem;
+  }
+
+  .shortcuts-modal-grid {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 0.65rem;
+  }
+
+  .shortcuts-section[data-shortcut-context] {
+    grid-column: auto;
+    grid-row: auto;
+  }
+
+  .shortcuts-section[data-shortcut-context="card-browser"] .shortcuts-list {
+    display: flex;
+    flex-direction: column;
+    gap: 0.22rem;
+  }
+
+  .shortcuts-section[data-shortcut-context="card-browser"]
+    .shortcuts-row:nth-child(2) {
+    border-top: 1px solid rgba(51, 65, 85, 0.38);
+    padding-top: 0.2rem;
+  }
+}
+
+@media (max-height: 520px) {
+  .shortcuts-modal-backdrop {
+    padding: 0.45rem 0.65rem;
+  }
+
+  .shortcuts-modal-dialog {
+    max-height: calc(100dvh - 0.9rem);
+    padding: 0.6rem 0.8rem 0.7rem;
+    gap: 0.5rem;
+  }
+
+  .shortcuts-section {
+    padding: 0.52rem 0.68rem;
   }
 }

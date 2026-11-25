@@ -1,7 +1,14 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import {
+  resolveStaticHomeShortcut,
+} from "../src/home-bridge.ts";
+import {
   clearHoverTargetTracking,
+  clickActiveExpandSectionBtn,
+  clickBoardScrubberEndpoint,
+  clickElementById,
+  clickModalBranchTab,
   computeHoverPlacement,
   computeHoverPlacementBox,
   computeHoverPreviewDimensions,
@@ -10,7 +17,7 @@ import {
   coupleDualLoreBoxFontSizes,
   ensureHoverPreviewResizeObserver,
   fitHoverPreviewStageToViewport,
-  handleExpandedSectionArrowFallback,
+  handleExpandedSectionPageFallback,
   HOVER_COMPACT_LAYOUT_WIDTH_PX,
   HOVER_COMPACT_SPLIT_WIDTH_PX,
   HOVER_MIN_SPLIT_WIDTH_PX,
@@ -20,9 +27,13 @@ import {
   isLoreBoxAttributeMutationTarget,
   LORE_OBSERVER_ATTRIBUTE_FILTER,
   MAX_PENDULUM_LORE_FONT_DELTA_PX,
+  packShortcutModifierBits,
   type RectBounds,
+  readModalGridFocusState,
+  readShortcutDomFlags,
   registerHoverCallbacks,
   resolveHoverHorizontalBounds,
+  toggleTimingWordsGuideDom,
 } from "../src/storage-cache.ts";
 
 function makeRect(
@@ -1266,7 +1277,7 @@ describe("installCardHoverController pointerdown dismissal sync", () => {
     }
   });
 
-  it("handles ArrowLeft/ArrowRight pagination fallback when focus drops outside #expanded-section-dialog and restores dialog focus", () => {
+  it("handles PageUp/PageDown pagination fallback when focus drops outside #expanded-section-dialog and ignores ArrowLeft/ArrowRight", () => {
     const makeHarness = (opts: {
       modalOpen?: boolean;
       prevDisabled?: boolean;
@@ -1332,6 +1343,7 @@ describe("installCardHoverController pointerdown dismissal sync", () => {
           ctrlKey: boolean;
           metaKey: boolean;
           altKey: boolean;
+          shiftKey: boolean;
           defaultPrevented: boolean;
         }> = {},
       ) => {
@@ -1341,6 +1353,7 @@ describe("installCardHoverController pointerdown dismissal sync", () => {
           ctrlKey: mods.ctrlKey ?? false,
           metaKey: mods.metaKey ?? false,
           altKey: mods.altKey ?? false,
+          shiftKey: mods.shiftKey ?? false,
           get defaultPrevented() {
             return prevented;
           },
@@ -1348,7 +1361,7 @@ describe("installCardHoverController pointerdown dismissal sync", () => {
             prevented = true;
           },
         } as unknown as KeyboardEvent;
-        const handled = handleExpandedSectionArrowFallback(evt, mockDoc);
+        const handled = handleExpandedSectionPageFallback(evt, mockDoc);
         return { handled, prevented };
       };
 
@@ -1363,11 +1376,31 @@ describe("installCardHoverController pointerdown dismissal sync", () => {
       };
     };
 
-    // 1. Focus dropped to BODY on Page 1 -> ArrowRight clicks Next, prevents default scroll, and restores dialog focus
+    // 0. ArrowLeft / ArrowRight MUST NOT paginate anymore
+    const arrowsIgnored = makeHarness({
+      prevDisabled: false,
+      nextDisabled: false,
+    });
+    assert.deepEqual(arrowsIgnored.dispatchKey("ArrowLeft"), {
+      handled: false,
+      prevented: false,
+    });
+    assert.deepEqual(arrowsIgnored.dispatchKey("ArrowRight"), {
+      handled: false,
+      prevented: false,
+    });
+    assert.deepEqual(arrowsIgnored.getStats(), {
+      prevClicks: 0,
+      nextClicks: 0,
+      dialogFocusCalls: 0,
+      activeIsDialog: false,
+    });
+
+    // 1. Focus dropped to BODY on Page 1 -> PageDown clicks Next, prevents default scroll, and restores dialog focus
     const onBody = makeHarness({ prevDisabled: true, nextDisabled: false });
-    const rightRes = onBody.dispatchKey("ArrowRight");
-    assert.equal(rightRes.handled, true);
-    assert.equal(rightRes.prevented, true);
+    const nextRes = onBody.dispatchKey("PageDown");
+    assert.equal(nextRes.handled, true);
+    assert.equal(nextRes.prevented, true);
     assert.deepEqual(onBody.getStats(), {
       prevClicks: 0,
       nextClicks: 1,
@@ -1375,14 +1408,14 @@ describe("installCardHoverController pointerdown dismissal sync", () => {
       activeIsDialog: true,
     });
 
-    // 2. Focus dropped to BODY on Page 2 -> ArrowLeft clicks Prev, prevents default scroll, and restores dialog focus
+    // 2. Focus dropped to BODY on Page 2 -> PageUp clicks Prev, prevents default scroll, and restores dialog focus
     const onPage2Body = makeHarness({
       prevDisabled: false,
       nextDisabled: true,
     });
-    const leftRes = onPage2Body.dispatchKey("ArrowLeft");
-    assert.equal(leftRes.handled, true);
-    assert.equal(leftRes.prevented, true);
+    const prevRes = onPage2Body.dispatchKey("PageUp");
+    assert.equal(prevRes.handled, true);
+    assert.equal(prevRes.prevented, true);
     assert.deepEqual(onPage2Body.getStats(), {
       prevClicks: 1,
       nextClicks: 0,
@@ -1390,12 +1423,12 @@ describe("installCardHoverController pointerdown dismissal sync", () => {
       activeIsDialog: true,
     });
 
-    // 3. Disabled boundary button (ArrowLeft on Page 1) does not click, but still recaptures dialog focus
+    // 3. Disabled boundary button (PageUp on Page 1) does not click, but still recaptures dialog focus
     const boundaryDisabled = makeHarness({
       prevDisabled: true,
       nextDisabled: false,
     });
-    const disabledRes = boundaryDisabled.dispatchKey("ArrowLeft");
+    const disabledRes = boundaryDisabled.dispatchKey("PageUp");
     assert.equal(disabledRes.handled, false);
     assert.equal(disabledRes.prevented, false);
     assert.deepEqual(boundaryDisabled.getStats(), {
@@ -1407,7 +1440,7 @@ describe("installCardHoverController pointerdown dismissal sync", () => {
 
     // 4. Focus already inside #expanded-section-dialog defers to Dioxus dialog onkeydown (no double-click)
     const insideDialog = makeHarness({ activeInsideDialog: true });
-    const insideRes = insideDialog.dispatchKey("ArrowRight");
+    const insideRes = insideDialog.dispatchKey("PageDown");
     assert.equal(insideRes.handled, false);
     assert.equal(insideRes.prevented, false);
     assert.equal(insideDialog.getStats().nextClicks, 0);
@@ -1420,33 +1453,254 @@ describe("installCardHoverController pointerdown dismissal sync", () => {
       { tagName: "DIV", isContentEditable: true },
     ]) {
       const editable = makeHarness({ activeElement });
-      const res = editable.dispatchKey("ArrowRight");
+      const res = editable.dispatchKey("PageDown");
       assert.equal(res.handled, false);
       assert.equal(res.prevented, false);
       assert.equal(editable.getStats().nextClicks, 0);
       assert.equal(editable.getStats().dialogFocusCalls, 0);
     }
 
-    // 6. Modifier keys (Ctrl/Meta/Alt) and closed modal are ignored
+    // 6. Modifier keys (Ctrl/Meta/Alt/Shift) and closed modal are ignored
     const modified = makeHarness({});
     assert.equal(
-      modified.dispatchKey("ArrowRight", { metaKey: true }).handled,
+      modified.dispatchKey("PageDown", { metaKey: true }).handled,
       false,
     );
     assert.equal(
-      modified.dispatchKey("ArrowLeft", { ctrlKey: true }).handled,
+      modified.dispatchKey("PageUp", { ctrlKey: true }).handled,
       false,
     );
     assert.equal(
-      modified.dispatchKey("ArrowLeft", { altKey: true }).handled,
+      modified.dispatchKey("PageUp", { altKey: true }).handled,
+      false,
+    );
+    assert.equal(
+      modified.dispatchKey("PageDown", { shiftKey: true }).handled,
       false,
     );
     assert.equal(modified.getStats().nextClicks, 0);
     assert.equal(modified.getStats().prevClicks, 0);
 
     const closedModal = makeHarness({ modalOpen: false });
-    assert.equal(closedModal.dispatchKey("ArrowRight").handled, false);
+    assert.equal(closedModal.dispatchKey("PageDown").handled, false);
     assert.equal(closedModal.getStats().nextClicks, 0);
+
+    // 7. Home/End when focus dropped to BODY refocuses dialog without breaking editable inputs
+    const homeBody = makeHarness({ prevDisabled: false, nextDisabled: false });
+    assert.equal(homeBody.dispatchKey("Home").handled, false);
+    assert.equal(homeBody.getStats().dialogFocusCalls, 1);
+    assert.equal(homeBody.getStats().activeIsDialog, true);
+
+    const endEditable = makeHarness({ activeElement: { tagName: "INPUT" } });
+    assert.equal(endEditable.dispatchKey("End").handled, false);
+    assert.equal(endEditable.getStats().dialogFocusCalls, 0);
+  });
+
+  it("packs keyboard shortcut DOM flags, reads live grid focus state, and enforces static-home/workspace guards", () => {
+    // 1. Static-home boot shortcuts: /, Cmd/Ctrl+K, ?, editable suppression, and browser modifier guards
+    assert.equal(resolveStaticHomeShortcut({ key: "/" }, null), "open-browse");
+    assert.equal(
+      resolveStaticHomeShortcut({ key: "k", metaKey: true }, { tagName: "INPUT" }),
+      "open-browse",
+    );
+    assert.equal(
+      resolveStaticHomeShortcut({ key: "K", ctrlKey: true }, { tagName: "TEXTAREA" }),
+      "open-browse",
+    );
+    assert.equal(
+      resolveStaticHomeShortcut({ key: "?", shiftKey: true }, null),
+      "open-shortcuts",
+    );
+    for (const active of [
+      { tagName: "INPUT" },
+      { tagName: "TEXTAREA" },
+      { tagName: "SELECT" },
+      { tagName: "DIV", isContentEditable: true },
+    ]) {
+      assert.equal(resolveStaticHomeShortcut({ key: "/" }, active), null);
+      assert.equal(resolveStaticHomeShortcut({ key: "?" }, active), null);
+    }
+    for (const blocked of [
+      { key: "f", metaKey: true },
+      { key: "r", ctrlKey: true },
+      { key: "k", ctrlKey: true, shiftKey: true },
+      { key: "k", altKey: true },
+      { key: "/", altKey: true },
+      { key: "?", ctrlKey: true },
+      { key: "/", defaultPrevented: true },
+    ]) {
+      assert.equal(resolveStaticHomeShortcut(blocked, null), null);
+    }
+
+    // 2. Modifier bitmask packing
+    assert.equal(packShortcutModifierBits({}), 0);
+    assert.equal(
+      packShortcutModifierBits({
+        ctrlKey: true,
+        metaKey: true,
+        altKey: true,
+        shiftKey: true,
+      }),
+      0b1111,
+    );
+
+    // 3. readShortcutDomFlags & readModalGridFocusState
+    const tile0 = {
+      id: "",
+      tagName: "A",
+      closest: (sel: string) =>
+        sel.includes("mdm-card-tile") || sel.includes("#card-list")
+          ? tile0
+          : null,
+      getAttribute: () => null,
+      contains: (n: unknown) => n === tile0,
+    };
+    const tile1 = {
+      id: "",
+      tagName: "A",
+      closest: (sel: string) =>
+        sel.includes("mdm-card-tile") || sel.includes("#card-list")
+          ? tile1
+          : null,
+      getAttribute: () => null,
+      contains: (n: unknown) => n === tile1,
+    };
+    const grid = {
+      getAttribute: (name: string) => (name === "data-grid-cols" ? "5" : null),
+      querySelectorAll: () => [tile0, tile1],
+    };
+    const openExpanded = {
+      classList: { contains: (c: string) => c === "open" },
+    };
+    const visibleHover = {
+      classList: { contains: (c: string) => c === "visible" },
+    };
+    let currentActive: unknown = tile1;
+    const mockDoc = {
+      get activeElement() {
+        return currentActive;
+      },
+      getElementById: (id: string) => {
+        if (id === "card-list") return grid;
+        if (id === "expanded-section-overlay-modal") return openExpanded;
+        if (id === "card-hover-preview") return visibleHover;
+        return null;
+      },
+    } as unknown as Document;
+
+    const flagsTile = readShortcutDomFlags(mockDoc);
+    assert.equal(Boolean(flagsTile & (1 << 0)), false); // not editable
+    assert.equal(Boolean(flagsTile & (1 << 2)), true); // card tile
+    assert.equal(Boolean(flagsTile & (1 << 3)), true); // expanded modal open
+    assert.equal(Boolean(flagsTile & (1 << 4)), true); // hover preview visible
+
+    const gridState = readModalGridFocusState("card-list", mockDoc);
+    assert.deepEqual(gridState, new Uint32Array([1, 2, 5]));
+
+    currentActive = { id: "explorer-search-input", tagName: "INPUT" };
+    const flagsSearch = readShortcutDomFlags(mockDoc);
+    assert.equal(Boolean(flagsSearch & (1 << 0)), true); // editable
+    assert.equal(Boolean(flagsSearch & (1 << 1)), true); // modal search input
+    assert.equal(Boolean(flagsSearch & (1 << 2)), false); // not card tile
+
+    // Hidden editable input inside closed #search-overlay-modal or .workspace-pane-hidden
+    // MUST NOT block workspace shortcuts (`1`–`4`, `t`, `m`, `x`, `?`, `/`)
+    currentActive = {
+      id: "explorer-search-input",
+      tagName: "INPUT",
+      closest: (sel: string) =>
+        sel.includes("#search-overlay-modal:not(.open)") ? {} : null,
+      getAttribute: () => null,
+    };
+    const flagsHiddenBrowseInput = readShortcutDomFlags(mockDoc);
+    assert.equal(Boolean(flagsHiddenBrowseInput & (1 << 0)), false);
+    assert.equal(Boolean(flagsHiddenBrowseInput & (1 << 1)), false);
+
+    currentActive = {
+      id: "custom-card-desc",
+      tagName: "TEXTAREA",
+      closest: (sel: string) =>
+        sel.includes(".workspace-pane-hidden") ? {} : null,
+      getAttribute: () => null,
+    };
+    const flagsHiddenStudioInput = readShortcutDomFlags(mockDoc);
+    assert.equal(Boolean(flagsHiddenStudioInput & (1 << 0)), false);
+
+    // 4. Workspace DOM action helpers (mentions span vs button, timing guide, board scrubber, branch tabs, expand btn)
+    let mentionsClicks = 0;
+    let firstFrameClicks = 0;
+    let lastFrameClicks = 0;
+    let branch1Clicks = 0;
+    let expandClicks = 0;
+    const detailsEl = { open: false };
+    const mentionsSpan = { tagName: "SPAN", click: () => (mentionsClicks += 1) };
+    const mentionsBtn = {
+      tagName: "BUTTON",
+      disabled: false,
+      hasAttribute: () => false,
+      click: () => (mentionsClicks += 1),
+    };
+    let useMentionsBtn = false;
+    const wsDoc = {
+      activeElement: null,
+      getElementById: (id: string) =>
+        id === "dossier-mentions-pill"
+          ? useMentionsBtn
+            ? mentionsBtn
+            : mentionsSpan
+          : null,
+      querySelector: (sel: string) => {
+        if (sel === "details.conjunction-matrix") return detailsEl;
+        if (sel === ".workspace-pane:not(.workspace-pane-hidden)") {
+          return {
+            querySelector: () => ({
+              click: () => {
+                expandClicks += 1;
+              },
+            }),
+          };
+        }
+        return null;
+      },
+      querySelectorAll: (sel: string) => {
+        if (sel.includes("step-scrubber-bar")) {
+          return [
+            { click: () => (firstFrameClicks += 1) },
+            { click: () => (lastFrameClicks += 1) },
+          ];
+        }
+        if (sel.includes("modal-branch-tabs")) {
+          return [
+            { click: () => {} },
+            { click: () => (branch1Clicks += 1) },
+          ];
+        }
+        return [];
+      },
+    } as unknown as Document;
+
+    assert.equal(clickElementById("dossier-mentions-pill", wsDoc), false);
+    assert.equal(mentionsClicks, 0);
+    useMentionsBtn = true;
+    assert.equal(clickElementById("dossier-mentions-pill", wsDoc), true);
+    assert.equal(mentionsClicks, 1);
+
+    assert.equal(toggleTimingWordsGuideDom(wsDoc), true);
+    assert.equal(detailsEl.open, true);
+    assert.equal(toggleTimingWordsGuideDom(wsDoc), false);
+    assert.equal(detailsEl.open, false);
+
+    assert.equal(clickBoardScrubberEndpoint(false, wsDoc), true);
+    assert.equal(clickBoardScrubberEndpoint(true, wsDoc), true);
+    assert.equal(firstFrameClicks, 1);
+    assert.equal(lastFrameClicks, 1);
+
+    assert.equal(clickModalBranchTab(1, wsDoc), true);
+    assert.equal(clickModalBranchTab(5, wsDoc), false);
+    assert.equal(branch1Clicks, 1);
+
+    assert.equal(clickActiveExpandSectionBtn(wsDoc), true);
+    assert.equal(expandClicks, 1);
   });
 });
 

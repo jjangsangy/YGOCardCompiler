@@ -3,16 +3,21 @@ use crate::components::duel_board_aura::{
     pre_reserve_aura_vfx_obstacles, render_aura_foreground_svg, render_aura_underlay_svg,
     AuraZoneMood, BoardAuraGeometry, BoardAuraState, ModalBranchGroup, ModalBranchMode,
 };
-use crate::components::psct_inspector::{deck_zone_scope_for_visual_step, AnnotatedTextSliceView};
+use crate::components::psct_inspector::{
+    deck_zone_scope_for_visual_step, render_inert_annotated_text_slice_ghost,
+    AnnotatedTextSliceView,
+};
 use crate::components::{resolve_highlighted_step_range, ActiveRequirementQuery};
 use dioxus::prelude::*;
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 use ygo_psct_core::db::CardIndex;
-use ygo_psct_core::gist::CardGist;
+use ygo_psct_core::gist::{CardGist, EffectRecipe};
+use ygo_psct_core::svg_card::ocg_circled_number;
 use ygo_psct_core::types::{
-    AffectedItemClass, Block, CardDocument, CardType, ConjunctionKind, NegateScope, SummonMechanic,
-    TargetController,
+    AffectedItemClass, Block, CardDocument, CardType, ConjunctionKind, NegateScope, Span,
+    SummonMechanic, TargetController,
 };
 use ygo_psct_core::visualizer::{
     build_conjunction_playback_frames, ActionKind, CountSpec, DeclarationKind, DuelPhase, DuelZone,
@@ -2149,19 +2154,138 @@ fn in_place_role_badge(step: &VisualStep, is_pendulum_scale: bool) -> Option<Str
 
 #[inline]
 fn is_step_disjunctive_multi_source(step: &VisualStep, route: &StepZoneRoute) -> bool {
-    if step.is_board_wipe || step.count == CountSpec::All || route.destinations.is_empty() {
+    if step.is_board_wipe
+        || step.count == CountSpec::All
+        || route.destinations.is_empty()
+        || step.action == ActionKind::ChangeControl
+        || step.uses_opponent_field_as_material
+        || step.uses_self_as_material
+        || step.summon_mechanic.is_extra_deck_summon()
+    {
         return false;
     }
     if step.from_zones.len() > 1 {
         return true;
     }
+    if route.sources.len() > 1
+        && route.destinations.len() == 1
+        && (step.is_disjunctive
+            || step.from_controller == TargetController::Either
+            || (!step.from_controller.is_specified()
+                && step.affected_controller == TargetController::Either))
+    {
+        return true;
+    }
     // When `DuelZone::Field` expands to both `MonsterZone` and `SpellTrapZone` on a non-wipe
     // move step (e.g., destroying/banishing/sending 1 card from the field), the two field zones
     // are disjunctive candidate sources (`1? OR` / `≤N? OR`) rather than subtracting from both.
-    !step.uses_opponent_field_as_material
-        && !step.uses_self_as_material
-        && (step.from_zones.is_empty() || step.from_zones == [DuelZone::Field])
+    (step.from_zones.is_empty() || step.from_zones == [DuelZone::Field])
         && expand_step_board_zones(step, DuelZone::Field, false).len() > 1
+}
+
+/// Returns `true` when `step` is a genuinely disjunctive multi-source transition converging into a
+/// single destination zone with at least 2 distinct non-self-loop candidate sources (`src_key != dst_key`).
+/// Non-disjunctive simultaneous multi-source moves (`step.is_disjunctive == false` across distinct
+/// explicit `from_zones`) intentionally return `false` so parallel arcs remain uncollapsed.
+#[inline]
+fn is_step_or_junction_routed(
+    step: &VisualStep,
+    route: &StepZoneRoute,
+    is_chain_link: bool,
+) -> bool {
+    if is_chain_link
+        || step.is_board_wipe
+        || step.action == ActionKind::ChangeControl
+        || step.summon_mechanic == SummonMechanic::Token
+        || step.summon_mechanic.is_extra_deck_summon()
+        || step.sub_detail == SubActionDetail::MoveMonsterZone
+        || route.destinations.len() != 1
+        || !is_step_disjunctive_multi_source(step, route)
+    {
+        return false;
+    }
+    let is_either_controller = step.from_controller == TargetController::Either
+        || (!step.from_controller.is_specified()
+            && step.affected_controller == TargetController::Either);
+    let is_field_expansion = (step.from_zones.is_empty() || step.from_zones == [DuelZone::Field])
+        && expand_step_board_zones(step, DuelZone::Field, false).len() > 1;
+    if !(step.is_disjunctive || is_either_controller || is_field_expansion) {
+        return false;
+    }
+    let dst_key = route.destinations[0];
+    let mut first_src: Option<BoardZoneKey> = None;
+    for &(src_key, t_dst) in &route.transitions {
+        if t_dst != dst_key || src_key == dst_key {
+            continue;
+        }
+        match first_src {
+            None => first_src = Some(src_key),
+            Some(prev) if prev != src_key => return true,
+            _ => {}
+        }
+    }
+    false
+}
+
+const OR_JUNCTION_HUB_H: i32 = 22;
+
+#[inline]
+fn format_or_junction_hub_label(count: CountSpec) -> String {
+    match count {
+        CountSpec::Exact(n) => format!("OR • Pick {n}"),
+        CountSpec::UpTo(n) => format!("OR • Up to {n}"),
+        CountSpec::Variable | CountSpec::All => "OR • Pick".to_string(),
+    }
+}
+
+#[inline]
+fn compute_or_junction_hub_width(label: &str) -> i32 {
+    let chars = label.chars().count() as i32;
+    (chars * 62 / 10 + 22).clamp(84, 132)
+}
+
+fn build_or_feeder_path(
+    src_x: i32,
+    src_y: i32,
+    hub_x: i32,
+    hub_y: i32,
+    feeder_idx: usize,
+    total_feeders: usize,
+) -> String {
+    let dx = (hub_x - src_x) as f32;
+    let dy = (hub_y - src_y) as f32;
+    let len = dx.hypot(dy);
+    let mid_x = (src_x + hub_x) / 2;
+    let mid_y = (src_y + hub_y) / 2;
+    if len < 4.0 {
+        let ctrl_y = if hub_y >= PLAYMAT_CENTER_Y {
+            (hub_y - 28).max(20)
+        } else {
+            (hub_y + 28).min(PLAYMAT_HEIGHT - 20)
+        };
+        return format!("M {src_x} {src_y} Q {mid_x} {ctrl_y} {hub_x} {hub_y}");
+    }
+    let nx = -dy / len;
+    let ny = dx / len;
+    let mag = (len * 0.14).clamp(14.0, 32.0);
+    let sign = if total_feeders == 2 {
+        if feeder_idx == 0 {
+            1.0
+        } else {
+            -1.0
+        }
+    } else if feeder_idx.is_multiple_of(2) {
+        1.0
+    } else {
+        -1.0
+    };
+    let ctrl_x = (mid_x as f32 + nx * mag * sign)
+        .round()
+        .clamp(18.0, (PLAYMAT_WIDTH - 18) as f32) as i32;
+    let ctrl_y = (mid_y as f32 + ny * mag * sign)
+        .round()
+        .clamp(18.0, (PLAYMAT_HEIGHT - 18) as f32) as i32;
+    format!("M {src_x} {src_y} Q {ctrl_x} {ctrl_y} {hub_x} {hub_y}")
 }
 
 /// Canonical single-step transition for the center-corridor **Chain Link / Activated Card**
@@ -2724,10 +2848,37 @@ struct SubZoneIndicator {
 
 #[cfg_attr(test, derive(Debug))]
 #[derive(Clone, PartialEq)]
+struct OrJunctionFeeder {
+    #[cfg(test)]
+    src_side: BoardSide,
+    #[cfg(test)]
+    src_zone: DuelZone,
+    src_x: i32,
+    src_y: i32,
+    d_path: String,
+}
+
+#[cfg_attr(test, derive(Debug))]
+#[derive(Clone, PartialEq)]
+struct DisjunctiveOrJunction {
+    key: String,
+    feeders: Vec<OrJunctionFeeder>,
+    hub_x: i32,
+    hub_y: i32,
+    hub_w: i32,
+    hub_h: i32,
+    hub_label: String,
+    stroke_color: &'static str,
+    is_cost_or_target: bool,
+}
+
+#[cfg_attr(test, derive(Debug))]
+#[derive(Clone, PartialEq)]
 struct ArcTransition {
     key: String,
     kind: TransitionVisualKind,
     is_cost_or_target: bool,
+    is_from_or_junction: bool,
     src_side: BoardSide,
     src_zone: DuelZone,
     dst_side: BoardSide,
@@ -2890,6 +3041,8 @@ fn resolve_step_anchor_slots(
 
         if !route.transitions.is_empty() {
             let mut step_xyz_dst_anchors: [Option<usize>; 16] = [None; 16];
+            let mut step_or_dst_anchor: Option<usize> = None;
+            let step_uses_or_junction = is_step_or_junction_routed(step, route, is_chain_link);
             for &(src_k, dst_k) in &route.transitions {
                 // Self-zone transitions (`Deck -> Deck`, `MoveMonsterZone`, same-side `XyzAttach`,
                 // same-side `Equip`) compute their own dedicated sub-zone coordinates and must not
@@ -2928,6 +3081,15 @@ fn resolve_step_anchor_slots(
                         let slot = port_totals[dst_zi];
                         port_totals[dst_zi] += 1;
                         step_xyz_dst_anchors[dst_zi] = Some(slot);
+                        slot
+                    }
+                } else if step_uses_or_junction {
+                    if let Some(reused) = step_or_dst_anchor {
+                        reused
+                    } else {
+                        let slot = port_totals[dst_zi];
+                        port_totals[dst_zi] += 1;
+                        step_or_dst_anchor = Some(slot);
                         slot
                     }
                 } else {
@@ -3140,6 +3302,7 @@ pub struct PhaseStripState {
 #[derive(Clone, PartialEq)]
 struct BoardOverlayGeometry {
     arcs: Vec<ArcTransition>,
+    or_junctions: Vec<DisjunctiveOrJunction>,
     dest_vfx_items: Vec<DestVfxItem>,
     pulses: Vec<PulseIndicator>,
     token_spawns: Vec<TokenSpawnOverlay>,
@@ -4505,6 +4668,7 @@ fn build_board_overlays_with_context_and_flags(
     }
 
     let mut arcs: Vec<ArcTransition> = Vec::with_capacity(anchor_slots.transition_slots.len());
+    let mut or_junctions: Vec<DisjunctiveOrJunction> = Vec::new();
     let mut pulses: Vec<PulseIndicator> =
         Vec::with_capacity(anchor_slots.pulse_slots.len() + usize::from(chain_link_active));
     let mut token_spawns: Vec<TokenSpawnOverlay> = Vec::new();
@@ -4989,6 +5153,7 @@ fn build_board_overlays_with_context_and_flags(
                         key: format!("arc-{step_offset}-{t_idx}"),
                         kind,
                         is_cost_or_target,
+                        is_from_or_junction: false,
                         src_side: BoardSide::Opponent,
                         src_zone: DuelZone::Field,
                         dst_side: dst_key.side,
@@ -5142,6 +5307,411 @@ fn build_board_overlays_with_context_and_flags(
         }
 
         if !route.transitions.is_empty() {
+            if is_step_or_junction_routed(step, route, is_chain_link) {
+                let dst_key = route.destinations[0];
+                let mut candidates: Vec<(BoardZoneKey, i32, i32)> =
+                    Vec::with_capacity(route.transitions.len());
+                let mut primary_dst_slot = 0usize;
+                let mut has_primary_dst_slot = false;
+                let mut self_loop_t_idx: Option<usize> = None;
+
+                for (t_idx, &(src_key, t_dst)) in route.transitions.iter().enumerate() {
+                    let (src_slot, dst_slot) = anchor_slots.transition_slots[trans_cursor];
+                    trans_cursor += 1;
+                    if t_dst != dst_key {
+                        continue;
+                    }
+                    if src_key == dst_key {
+                        self_loop_t_idx = Some(t_idx);
+                        continue;
+                    }
+                    if !has_primary_dst_slot {
+                        primary_dst_slot = dst_slot;
+                        has_primary_dst_slot = true;
+                    }
+                    if !candidates.iter().any(|(k, _, _)| *k == src_key) {
+                        let src_total = anchor_slots.port_totals
+                            [board_zone_spec_index(src_key.side, src_key.zone)];
+                        let (sx, sy) =
+                            resolve_zone_port(src_key.side, src_key.zone, src_slot, src_total);
+                        candidates.push((src_key, sx, sy));
+                    }
+                }
+
+                let dst_total =
+                    anchor_slots.port_totals[board_zone_spec_index(dst_key.side, dst_key.zone)];
+                let (mut dst_x, mut dst_y) =
+                    resolve_zone_port(dst_key.side, dst_key.zone, primary_dst_slot, dst_total);
+
+                let kind = classify_transition_visual(step, dst_key.zone);
+                let stroke_color = kind.accent_color(is_cost_or_target);
+                let marker_url = kind.marker_url(is_cost_or_target);
+                let is_face_down = step.is_face_down || step.move_reason == Some(MoveReason::Set);
+                let arc_offset = (step_offset as i32) * 18;
+
+                let mut equip_tether: Option<(i32, i32)> = None;
+                let mut material_trails: Vec<MaterialTrail> = Vec::new();
+                let mut boomerang_path: Option<String> = None;
+
+                if kind == TransitionVisualKind::SpecialSummon(SummonMechanic::Ritual) {
+                    material_trails =
+                        build_material_trails(step, dst_key.side, dst_x, dst_y, route, false);
+                } else if kind == TransitionVisualKind::PlacePendulum
+                    && dst_key.zone == DuelZone::SpellTrapZone
+                {
+                    let (px, py) = pendulum_place_slot_center(dst_key.side, 0);
+                    dst_x = px;
+                    dst_y = py;
+                } else if matches!(
+                    kind,
+                    TransitionVisualKind::DeckStackTop | TransitionVisualKind::DeckStackBottom
+                ) && dst_key.zone == DuelZone::Deck
+                {
+                    let dir_y: i32 = if dst_key.side == BoardSide::Player {
+                        -1
+                    } else {
+                        1
+                    };
+                    dst_y = if kind == TransitionVisualKind::DeckStackTop {
+                        dst_y + dir_y * 20
+                    } else {
+                        dst_y - dir_y * 20
+                    };
+                } else if kind == TransitionVisualKind::XyzAttach {
+                    let under_dy: i32 = if dst_key.side == BoardSide::Player {
+                        14
+                    } else {
+                        -14
+                    };
+                    let (stack_x, stack_y) = resolve_xyz_attach_stack_center(
+                        route,
+                        dst_key,
+                        primary_dst_slot,
+                        dst_total,
+                    );
+                    dst_x = stack_x;
+                    dst_y = stack_y + under_dy;
+                    push_unique_xyz_stack(
+                        &mut xyz_stacks,
+                        XyzStackVisual {
+                            side: dst_key.side,
+                            cx: stack_x,
+                            cy: stack_y,
+                            on_emz: false,
+                            is_attaching: true,
+                            is_detaching: false,
+                        },
+                    );
+                } else if kind == TransitionVisualKind::Equip {
+                    equip_tether = Some(resolve_equip_tether_target(step, dst_key.side));
+                }
+
+                // Compute collision-free `[ OR • Pick N ]` junction hub between candidate source centroid and destination.
+                let cand_count = candidates.len() as i32;
+                let (sum_x, sum_y) = candidates
+                    .iter()
+                    .fold((0i32, 0i32), |(ax, ay), &(_, sx, sy)| (ax + sx, ay + sy));
+                let src_cx = sum_x / cand_count.max(1);
+                let src_cy = sum_y / cand_count.max(1);
+                let mut ideal_hub_x = (src_cx * 3 + dst_x * 2) / 5;
+                let mut ideal_hub_y = (src_cy * 3 + dst_y * 2) / 5;
+                if (ideal_hub_x - dst_x).abs() + (ideal_hub_y - dst_y).abs() < 42 {
+                    ideal_hub_x = (src_cx * 4 + dst_x) / 5;
+                    ideal_hub_y = (src_cy * 4 + dst_y) / 5;
+                }
+
+                let hub_label = format_or_junction_hub_label(step.count);
+                let hub_w = compute_or_junction_hub_width(&hub_label);
+                let hub_h = OR_JUNCTION_HUB_H;
+                let (hub_x, hub_y) = resolve_collision_free_badge_pos(
+                    ideal_hub_x,
+                    ideal_hub_y,
+                    hub_w,
+                    hub_h,
+                    obs_slice,
+                    &placed_badges,
+                );
+                placed_badges.push(BadgeRect::from_center(hub_x, hub_y, hub_w, hub_h));
+
+                let total_feeders = candidates.len();
+                let mut feeders = Vec::with_capacity(total_feeders);
+                for (f_idx, &(src_key, sx, sy)) in candidates.iter().enumerate() {
+                    let _ = src_key;
+                    feeders.push(OrJunctionFeeder {
+                        #[cfg(test)]
+                        src_side: src_key.side,
+                        #[cfg(test)]
+                        src_zone: src_key.zone,
+                        src_x: sx,
+                        src_y: sy,
+                        d_path: build_or_feeder_path(sx, sy, hub_x, hub_y, f_idx, total_feeders),
+                    });
+                }
+
+                let first_src_key = candidates[0].0;
+                or_junctions.push(DisjunctiveOrJunction {
+                    key: format!("or-junction-{step_offset}"),
+                    feeders,
+                    hub_x,
+                    hub_y,
+                    hub_w,
+                    hub_h,
+                    hub_label,
+                    stroke_color,
+                    is_cost_or_target,
+                });
+
+                // Sub-zone micro-indicators on destination / Extra Deck candidates.
+                if kind == TransitionVisualKind::DeckStackTop && dst_key.zone == DuelZone::Deck {
+                    push_unique_sub_zone_indicator(
+                        &mut sub_zone_indicators,
+                        dst_key.side,
+                        DuelZone::Deck,
+                        "▲ TOP",
+                        "#818CF8",
+                        &mut placed_badges,
+                    );
+                } else if kind == TransitionVisualKind::DeckStackBottom
+                    && dst_key.zone == DuelZone::Deck
+                {
+                    push_unique_sub_zone_indicator(
+                        &mut sub_zone_indicators,
+                        dst_key.side,
+                        DuelZone::Deck,
+                        "▼ BTM",
+                        "#818CF8",
+                        &mut placed_badges,
+                    );
+                } else if kind == TransitionVisualKind::AddExtraFaceUp
+                    && dst_key.zone == DuelZone::ExtraDeck
+                {
+                    push_unique_sub_zone_indicator(
+                        &mut sub_zone_indicators,
+                        dst_key.side,
+                        DuelZone::ExtraDeck,
+                        "▲ FU",
+                        "#2DD4BF",
+                        &mut placed_badges,
+                    );
+                }
+                if is_face_down && dst_key.zone == DuelZone::Banished {
+                    push_unique_sub_zone_indicator(
+                        &mut sub_zone_indicators,
+                        dst_key.side,
+                        DuelZone::Banished,
+                        "▼ FD",
+                        "#A855F7",
+                        &mut placed_badges,
+                    );
+                } else if is_face_down {
+                    for &(cand_key, _, _) in &candidates {
+                        if cand_key.zone == DuelZone::ExtraDeck {
+                            push_unique_sub_zone_indicator(
+                                &mut sub_zone_indicators,
+                                cand_key.side,
+                                DuelZone::ExtraDeck,
+                                "▼ FD",
+                                "#818CF8",
+                                &mut placed_badges,
+                            );
+                        }
+                    }
+                }
+                if kind == TransitionVisualKind::BanishTemp {
+                    push_unique_sub_zone_indicator(
+                        &mut sub_zone_indicators,
+                        dst_key.side,
+                        dst_key.zone,
+                        delayed_phase_return_label(step.phase_timing.delayed_phase),
+                        "#22D3EE",
+                        &mut placed_badges,
+                    );
+                }
+
+                // Single primary `ArcTransition` departing from `(hub_x, hub_y)` -> `(dst_x, dst_y)`.
+                let mid_x = (hub_x + dst_x) / 2;
+                let mid_y = (hub_y + dst_y) / 2;
+                let (ctrl_x, ctrl_y) = if kind == TransitionVisualKind::XyzAttach {
+                    let under_bow = if dst_key.side == BoardSide::Player {
+                        32 + arc_offset
+                    } else {
+                        -32 - arc_offset
+                    };
+                    (mid_x, mid_y + under_bow)
+                } else if (hub_y - dst_y).abs() <= 14 {
+                    let dy = if hub_y >= PLAYMAT_CENTER_Y {
+                        -30 - arc_offset
+                    } else {
+                        30 + arc_offset
+                    };
+                    (mid_x, mid_y + dy)
+                } else if (hub_x - dst_x).abs() <= 24 {
+                    let dx = if hub_x >= PLAYMAT_CENTER_X {
+                        -34 - arc_offset
+                    } else {
+                        34 + arc_offset
+                    };
+                    (mid_x + dx, mid_y)
+                } else {
+                    let dy = if mid_y >= PLAYMAT_CENTER_Y {
+                        -24 - arc_offset
+                    } else {
+                        24 + arc_offset
+                    };
+                    (mid_x, mid_y + dy)
+                };
+
+                if kind == TransitionVisualKind::BanishTemp {
+                    boomerang_path = Some(build_boomerang_return_path(
+                        hub_x, hub_y, dst_x, dst_y, ctrl_x, ctrl_y,
+                    ));
+                }
+
+                let d_path = format!("M {hub_x} {hub_y} Q {ctrl_x} {ctrl_y} {dst_x} {dst_y}");
+                let anchor_x = (hub_x + 2 * ctrl_x + dst_x) / 4;
+                let anchor_y = (hub_y + 2 * ctrl_y + dst_y) / 4;
+
+                let (badge_x, badge_y) = {
+                    let pos = resolve_collision_free_badge_pos(
+                        anchor_x,
+                        anchor_y,
+                        badge_w,
+                        18,
+                        obs_slice,
+                        &placed_badges,
+                    );
+                    placed_badges.push(BadgeRect::from_center(pos.0, pos.1, badge_w, 18));
+                    pos
+                };
+
+                arcs.push(ArcTransition {
+                    key: format!("arc-{step_offset}-or-primary"),
+                    kind,
+                    is_cost_or_target,
+                    is_from_or_junction: true,
+                    src_side: first_src_key.side,
+                    src_zone: first_src_key.zone,
+                    dst_side: dst_key.side,
+                    dst_zone: dst_key.zone,
+                    src_x: hub_x,
+                    src_y: hub_y,
+                    dst_x,
+                    dst_y,
+                    d_path,
+                    stroke_color,
+                    marker_url,
+                    is_face_down,
+                    is_board_wipe: false,
+                    wipe_paths: Vec::new(),
+                    boomerang_path,
+                    equip_tether,
+                    #[cfg(test)]
+                    target_emz: None,
+                    material_trails,
+                    column_shift_pair: None,
+                    anchor_x,
+                    anchor_y,
+                    badge_x,
+                    badge_y,
+                    badge_w,
+                    badge_text: badge_text_opt.take().unwrap_or_default(),
+                    show_badge: true,
+                });
+
+                // Preserve any co-present self-loop transition (e.g., `Hand, GY, or Deck -> Deck`
+                // or `Field or GY -> XyzAttach`) without duplicating the step action badge.
+                if let Some(loop_t_idx) = self_loop_t_idx {
+                    if dst_key.zone == DuelZone::Deck {
+                        let loop_geo = build_deck_stack_loop_path(dst_key.side, kind);
+                        arcs.push(ArcTransition {
+                            key: format!("arc-{step_offset}-{loop_t_idx}-self"),
+                            kind,
+                            is_cost_or_target,
+                            is_from_or_junction: false,
+                            src_side: dst_key.side,
+                            src_zone: dst_key.zone,
+                            dst_side: dst_key.side,
+                            dst_zone: dst_key.zone,
+                            src_x: loop_geo.src.0,
+                            src_y: loop_geo.src.1,
+                            dst_x: loop_geo.dst.0,
+                            dst_y: loop_geo.dst.1,
+                            d_path: loop_geo.d_path,
+                            stroke_color,
+                            marker_url,
+                            is_face_down,
+                            is_board_wipe: false,
+                            wipe_paths: Vec::new(),
+                            boomerang_path: None,
+                            equip_tether: None,
+                            #[cfg(test)]
+                            target_emz: None,
+                            material_trails: Vec::new(),
+                            column_shift_pair: None,
+                            anchor_x: loop_geo.anchor.0,
+                            anchor_y: loop_geo.anchor.1,
+                            badge_x: loop_geo.anchor.0,
+                            badge_y: loop_geo.anchor.1,
+                            badge_w: 0,
+                            badge_text: String::new(),
+                            show_badge: false,
+                        });
+                    } else if kind == TransitionVisualKind::XyzAttach {
+                        let under_dy: i32 = if dst_key.side == BoardSide::Player {
+                            14
+                        } else {
+                            -14
+                        };
+                        let ((sx, sy), (dx, dy)) = xyz_attach_same_zone_pair(dst_key.side);
+                        let loop_dst_y = dy + under_dy;
+                        let loop_mid_x = (sx + dx) / 2;
+                        let loop_mid_y = (sy + loop_dst_y) / 2;
+                        let under_bow = if dst_key.side == BoardSide::Player {
+                            32 + arc_offset
+                        } else {
+                            -32 - arc_offset
+                        };
+                        let loop_ctrl_y = loop_mid_y + under_bow;
+                        arcs.push(ArcTransition {
+                            key: format!("arc-{step_offset}-{loop_t_idx}-self"),
+                            kind,
+                            is_cost_or_target,
+                            is_from_or_junction: false,
+                            src_side: dst_key.side,
+                            src_zone: dst_key.zone,
+                            dst_side: dst_key.side,
+                            dst_zone: dst_key.zone,
+                            src_x: sx,
+                            src_y: sy,
+                            dst_x: dx,
+                            dst_y: loop_dst_y,
+                            d_path: format!(
+                                "M {sx} {sy} Q {loop_mid_x} {loop_ctrl_y} {dx} {loop_dst_y}"
+                            ),
+                            stroke_color,
+                            marker_url,
+                            is_face_down,
+                            is_board_wipe: false,
+                            wipe_paths: Vec::new(),
+                            boomerang_path: None,
+                            equip_tether: None,
+                            #[cfg(test)]
+                            target_emz: None,
+                            material_trails: Vec::new(),
+                            column_shift_pair: None,
+                            anchor_x: loop_mid_x,
+                            anchor_y: loop_mid_y,
+                            badge_x: loop_mid_x,
+                            badge_y: loop_mid_y,
+                            badge_w: 0,
+                            badge_text: String::new(),
+                            show_badge: false,
+                        });
+                    }
+                }
+                continue;
+            }
+
             let has_primary_extra_deck_summon = step.uses_opponent_field_as_material
                 && route.transitions.iter().any(|&(s, d)| {
                     s.zone == DuelZone::ExtraDeck
@@ -5473,6 +6043,7 @@ fn build_board_overlays_with_context_and_flags(
                     key: format!("arc-{step_offset}-{t_idx}"),
                     kind,
                     is_cost_or_target,
+                    is_from_or_junction: false,
                     src_side: src_key.side,
                     src_zone: src_key.zone,
                     dst_side: dst_key.side,
@@ -5642,6 +6213,7 @@ fn build_board_overlays_with_context_and_flags(
 
     BoardOverlayGeometry {
         arcs,
+        or_junctions,
         dest_vfx_items,
         pulses,
         token_spawns,
@@ -5831,7 +6403,9 @@ fn format_zone_list(zones: &[DuelZone], sep: &str) -> String {
     }
 }
 
-pub fn format_friendly_step_title(step_num: usize, step: &VisualStep) -> String {
+/// Formats the friendly action headline for a `VisualStep` without a `"Step N: "` prefix
+/// so both `.visual-steps-list` and `#board-active-step-hud` share a single source of truth.
+fn format_friendly_step_headline(step: &VisualStep) -> String {
     let verb = step_action_verb(step);
     let from_str = format_zone_list(&step.from_zones, " or ");
 
@@ -5844,46 +6418,47 @@ pub fn format_friendly_step_title(step_num: usize, step: &VisualStep) -> String 
                 _ => "Both Players' LP",
             };
             match lp_kind {
-                LpRailVisualKind::PayCost => format!("Step {step_num}: Pay LP ({who})"),
-                LpRailVisualKind::Heal => format!("Step {step_num}: Gain LP ({who})"),
-                LpRailVisualKind::Reflect => format!("Step {step_num}: Reflect Damage → {who}"),
-                LpRailVisualKind::Burn => format!("Step {step_num}: Burn Damage → {who}"),
+                LpRailVisualKind::PayCost => format!("Pay LP ({who})"),
+                LpRailVisualKind::Heal => format!("Gain LP ({who})"),
+                LpRailVisualKind::Reflect => format!("Reflect Damage → {who}"),
+                LpRailVisualKind::Burn => format!("Burn Damage → {who}"),
             }
         }
-        StepVisualChannel::CombatToLp(_) => format!("Step {step_num}: {verb}"),
-        StepVisualChannel::CenterStage(_) => format!("Step {step_num}: {verb}"),
-        StepVisualChannel::PhaseStrip(_) => format!("Step {step_num}: {verb}"),
+        StepVisualChannel::CombatToLp(_)
+        | StepVisualChannel::CenterStage(_)
+        | StepVisualChannel::PhaseStrip(_) => verb.to_string(),
         StepVisualChannel::ZoneBoard => {
             if step.summon_mechanic == SummonMechanic::Token {
-                format!("Step {step_num}: {verb}")
+                verb.to_string()
             } else if step.sub_detail == SubActionDetail::MoveMonsterZone {
-                format!("Step {step_num}: Move Monster Zone")
+                "Move Monster Zone".to_string()
             } else if step.sub_detail == SubActionDetail::PlaceInFieldZone {
-                format!("Step {step_num}: Place in Field Zone from {from_str}")
+                format!("Place in Field Zone from {from_str}")
             } else if step.sub_detail == SubActionDetail::PlaceInPendulumZone {
-                format!("Step {step_num}: Place in Pendulum Zone from {from_str}")
+                format!("Place in Pendulum Zone from {from_str}")
             } else if step.sub_detail == SubActionDetail::AddToExtraDeckFaceUp {
-                format!("Step {step_num}: Add Face-Up from {from_str} to Extra Deck")
+                format!("Add Face-Up from {from_str} to Extra Deck")
             } else if step.action == ActionKind::ChangeControl {
-                format!("Step {step_num}: {verb} on Monster Zone")
+                format!("{verb} on Monster Zone")
             } else if step.move_reason == Some(MoveReason::SpecialSummon) {
-                format!("Step {step_num}: {verb} from {from_str}")
+                format!("{verb} from {from_str}")
             } else if step.move_reason == Some(MoveReason::NormalSummon) {
-                format!("Step {step_num}: Normal Summon from {from_str}")
+                format!("Normal Summon from {from_str}")
             } else if step.move_reason == Some(MoveReason::AddToHand) {
-                format!("Step {step_num}: Add from {from_str} to Hand")
+                format!("Add from {from_str} to Hand")
             } else if step.move_reason == Some(MoveReason::Draw) {
-                format!("Step {step_num}: Draw from Deck to Hand")
+                "Draw from Deck to Hand".to_string()
             } else if let Some(tz) = step.to_zone {
-                format!(
-                    "Step {step_num}: {verb} from {from_str} to {}",
-                    friendly_zone_name(tz)
-                )
+                format!("{verb} from {from_str} to {}", friendly_zone_name(tz))
             } else {
-                format!("Step {step_num}: {verb} on {from_str}")
+                format!("{verb} on {from_str}")
             }
         }
     }
+}
+
+pub fn format_friendly_step_title(step_num: usize, step: &VisualStep) -> String {
+    format!("Step {step_num}: {}", format_friendly_step_headline(step))
 }
 
 fn format_step_zone_tag(step: &VisualStep, is_cl_step: bool) -> String {
@@ -6010,15 +6585,22 @@ fn format_step_zone_tag(step: &VisualStep, is_cl_step: bool) -> String {
     }
 }
 
-fn format_step_list_heading_and_zone(
-    idx: usize,
+struct StepHeadlineAndZone {
+    headline: String,
+    zone_tag: String,
+    is_column_negate: bool,
+    cached_route: Option<StepZoneRoute>,
+}
+
+fn format_step_headline_and_zone(
     step: &VisualStep,
     is_cl_step: bool,
     in_pendulum_block: bool,
     card_type: Option<CardType>,
     row_prior: &[VisualStep],
-) -> (String, String) {
+) -> StepHeadlineAndZone {
     let is_pend_scale_row = is_pendulum_scale_step(step, in_pendulum_block, row_prior);
+    let mut cached_route = None;
     let is_col_negate_row =
         if !is_cl_step && !is_pend_scale_row && step.action == ActionKind::Negate {
             let route = resolve_step_zone_route_with_full_context(
@@ -6028,41 +6610,533 @@ fn format_step_list_heading_and_zone(
                 row_prior,
                 &[],
             );
-            route.destinations.is_empty()
+            let is_col = route.destinations.is_empty()
                 && route.transitions.is_empty()
-                && is_column_negate_step(step, &route, row_prior, &[])
+                && is_column_negate_step(step, &route, row_prior, &[]);
+            cached_route = Some(route);
+            is_col
         } else {
             false
         };
-    let step_heading = if is_cl_step {
+    let headline = if is_cl_step {
         let verb = step_action_verb(step);
         if step.is_any_zone_activation {
-            format!("Step {}: {verb} (Any Zone)", idx + 1)
+            format!("{verb} (Any Zone)")
         } else if let Some(tz) = step.to_zone {
-            format!(
-                "Step {}: {verb} Activated Card to {}",
-                idx + 1,
-                friendly_zone_name(tz)
-            )
+            format!("{verb} Activated Card to {}", friendly_zone_name(tz))
         } else {
-            format!("Step {}: {verb} Activated Card", idx + 1)
+            format!("{verb} Activated Card")
         }
     } else if is_pend_scale_row {
         let scale_verb = step_action_verb_with_context(step, true);
-        format!("Step {}: {scale_verb} on Pendulum Zone", idx + 1)
+        format!("{scale_verb} on Pendulum Zone")
     } else if is_col_negate_row {
-        format!("Step {}: Negate on Spell/Trap Column", idx + 1)
+        "Negate on Spell/Trap Column".to_string()
     } else {
-        format_friendly_step_title(idx + 1, step)
+        format_friendly_step_headline(step)
     };
-    let zone_str = if is_pend_scale_row {
+    let zone_tag = if is_pend_scale_row {
         "Pendulum Scale (S/T 1 & 5)".to_string()
     } else if is_col_negate_row {
         "Spell/Trap Column (Both)".to_string()
     } else {
         format_step_zone_tag(step, is_cl_step)
     };
-    (step_heading, zone_str)
+    StepHeadlineAndZone {
+        headline,
+        zone_tag,
+        is_column_negate: is_col_negate_row,
+        cached_route,
+    }
+}
+
+fn format_step_list_heading_and_zone(
+    idx: usize,
+    step: &VisualStep,
+    is_cl_step: bool,
+    in_pendulum_block: bool,
+    card_type: Option<CardType>,
+    row_prior: &[VisualStep],
+) -> (String, String) {
+    let parts =
+        format_step_headline_and_zone(step, is_cl_step, in_pendulum_block, card_type, row_prior);
+    (
+        format!("Step {}: {}", idx + 1, parts.headline),
+        parts.zone_tag,
+    )
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HudSideSummary {
+    You,
+    Opponent,
+    Both,
+}
+
+#[inline]
+fn summarize_zone_key_sides(keys: &[BoardZoneKey]) -> Option<HudSideSummary> {
+    let mut has_player = false;
+    let mut has_opp = false;
+    for k in keys {
+        match k.side {
+            BoardSide::Player => has_player = true,
+            BoardSide::Opponent => has_opp = true,
+        }
+    }
+    match (has_player, has_opp) {
+        (true, false) => Some(HudSideSummary::You),
+        (false, true) => Some(HudSideSummary::Opponent),
+        (true, true) => Some(HudSideSummary::Both),
+        (false, false) => None,
+    }
+}
+
+/// Formats a controller-aware route chip for `#board-active-step-hud` strictly from structured
+/// `VisualStep` + `StepZoneRoute` data, aligned 1:1 with the highlighted playmat zones.
+fn format_hud_controller_route(
+    step: &VisualStep,
+    parts: &StepHeadlineAndZone,
+    is_cl_step: bool,
+    in_pendulum_block: bool,
+    card_type: Option<CardType>,
+    row_prior: &[VisualStep],
+) -> String {
+    if is_cl_step || parts.is_column_negate {
+        return parts.zone_tag.clone();
+    }
+    match classify_step_visual_channel(step) {
+        StepVisualChannel::LpRail(_)
+        | StepVisualChannel::CombatToLp(_)
+        | StepVisualChannel::CenterStage(_)
+        | StepVisualChannel::PhaseStrip(_) => parts.zone_tag.clone(),
+        StepVisualChannel::ZoneBoard => {
+            let computed_route;
+            let route = match parts.cached_route.as_ref() {
+                Some(r) => r,
+                None => {
+                    computed_route = resolve_step_zone_route_with_full_context(
+                        step,
+                        in_pendulum_block,
+                        card_type,
+                        row_prior,
+                        &[],
+                    );
+                    &computed_route
+                }
+            };
+            let src_side = summarize_zone_key_sides(&route.sources);
+            let dst_side = summarize_zone_key_sides(&route.destinations);
+            let prefix = match (src_side, dst_side) {
+                (Some(HudSideSummary::You), None)
+                | (None, Some(HudSideSummary::You))
+                | (Some(HudSideSummary::You), Some(HudSideSummary::You)) => "You",
+                (Some(HudSideSummary::Opponent), None)
+                | (None, Some(HudSideSummary::Opponent))
+                | (Some(HudSideSummary::Opponent), Some(HudSideSummary::Opponent)) => "Opponent",
+                (Some(HudSideSummary::Opponent), Some(HudSideSummary::You)) => "Opponent → You",
+                (Some(HudSideSummary::You), Some(HudSideSummary::Opponent)) => "You → Opponent",
+                (Some(HudSideSummary::Both), Some(HudSideSummary::You)) => "Both → You",
+                (Some(HudSideSummary::Both), Some(HudSideSummary::Opponent)) => "Both → Opponent",
+                (Some(HudSideSummary::You), Some(HudSideSummary::Both)) => "You → Both",
+                (Some(HudSideSummary::Opponent), Some(HudSideSummary::Both)) => "Opponent → Both",
+                (Some(HudSideSummary::Both), None)
+                | (None, Some(HudSideSummary::Both))
+                | (Some(HudSideSummary::Both), Some(HudSideSummary::Both)) => "Both",
+                (None, None) => match sides_for_controller(step.affected_controller) {
+                    [BoardSide::Opponent] => "Opponent",
+                    [BoardSide::Player] => "You",
+                    _ => "Both",
+                },
+            };
+            if step.summon_mechanic == SummonMechanic::Token {
+                format!("{prefix}: Token → Monster Zone")
+            } else {
+                format!("{prefix}: {}", parts.zone_tag)
+            }
+        }
+    }
+}
+
+/// Maps `StepTiming` to the HUD timing pill `(label, css_slug)`.
+#[inline]
+pub(crate) const fn hud_timing_pill(timing: StepTiming) -> (&'static str, &'static str) {
+    match timing {
+        StepTiming::Condition => ("Condition (:)", "cond"),
+        StepTiming::Cost => ("Cost (;)", "cost"),
+        StepTiming::Target => ("Target (;)", "cost"),
+        StepTiming::Resolution => ("Effect", "effect"),
+    }
+}
+
+/// Maps `ConjunctionKind` to the HUD conjunction pill `(label, css_slug)`.
+#[inline]
+pub(crate) const fn hud_conjunction_pill(
+    conjunction: Option<ConjunctionKind>,
+) -> Option<(&'static str, &'static str)> {
+    match conjunction {
+        Some(ConjunctionKind::Then) => Some((", then (Sequential)", "seq")),
+        Some(ConjunctionKind::AndIfYouDo) => Some((", and if you do (Same Time)", "sim")),
+        Some(ConjunctionKind::Also) => Some((", also (Same Time)", "sim")),
+        Some(ConjunctionKind::AlsoAfterThat) => Some((", also, after that (Sequential)", "seq")),
+        Some(ConjunctionKind::And) => Some((", and (Same Time)", "sim")),
+        None => None,
+    }
+}
+
+/// Structured display entry for a single active step inside `#board-active-step-hud`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ActiveStepHudItem {
+    pub global_step_idx: usize,
+    pub local_step_num: usize,
+    pub timing_label: &'static str,
+    pub timing_slug: &'static str,
+    pub conjunction_pill: Option<(&'static str, &'static str)>,
+    pub headline: String,
+    pub route_chip: String,
+}
+
+/// Complete structured state for `#board-active-step-hud` embedded inside `.duel-board-wrapper`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum ActiveStepHudModel {
+    Steps {
+        effect_badge: Option<String>,
+        effect_badge_slug: Option<&'static str>,
+        counter_label: String,
+        is_simultaneous: bool,
+        items: Vec<ActiveStepHudItem>,
+    },
+    AuraSummary {
+        item_count: usize,
+        count_label: String,
+    },
+    PassiveEmpty,
+}
+
+fn format_hud_effect_badge(
+    actionable_tabs: &[ActionableEffectTab],
+    active_tab_idx: Option<usize>,
+) -> (Option<String>, Option<&'static str>) {
+    let Some(tab) = active_tab_idx.and_then(|i| actionable_tabs.get(i)) else {
+        return (None, None);
+    };
+    if actionable_tabs.len() >= 2 {
+        let role = tab.role_badge_text();
+        let label = match tab.num_badge() {
+            Some(num) => format!("{num} {role}"),
+            None => role.into_owned(),
+        };
+        (Some(label), Some(tab.badge_slug))
+    } else if tab.badge_slug != "activate" || tab.location_label.is_some() {
+        (
+            Some(tab.role_badge_text().into_owned()),
+            Some(tab.badge_slug),
+        )
+    } else {
+        (None, None)
+    }
+}
+
+/// Purely derives the embedded Active Step HUD model from structured compiler & board state.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn build_active_step_hud_model(
+    visual_steps: &[VisualStep],
+    scope: &ResolvedPlaythroughScope,
+    actionable_tabs: &[ActionableEffectTab],
+    range_start: usize,
+    range_count: usize,
+    all_chain_link_flags: &[bool],
+    pendulum_step_count: usize,
+    card_type: Option<CardType>,
+    effect_step_starts: &[usize],
+    aura_state: &BoardAuraState,
+) -> ActiveStepHudModel {
+    let total_steps = visual_steps.len();
+    if total_steps == 0
+        || range_count == 0
+        || range_start >= total_steps
+        || scope.visible_step_indices.is_empty()
+    {
+        let item_count = aura_state.summary_items.len();
+        if item_count > 0 {
+            let count_label = if item_count == 1 {
+                "1 Active Aura".to_string()
+            } else {
+                format!("{item_count} Active Auras")
+            };
+            return ActiveStepHudModel::AuraSummary {
+                item_count,
+                count_label,
+            };
+        }
+        return ActiveStepHudModel::PassiveEmpty;
+    }
+
+    let end = (range_start + range_count).min(total_steps);
+    let active_slice = &visual_steps[range_start..end];
+    let local_total = scope.visible_step_indices.len().max(active_slice.len());
+    let local_start_0based = scope
+        .visible_step_indices
+        .binary_search(&range_start)
+        .unwrap_or(0);
+    let local_start_1based = local_start_0based + 1;
+    let local_end_1based = local_start_0based + active_slice.len();
+    let counter_label = if active_slice.len() > 1 {
+        format!("Steps {local_start_1based}–{local_end_1based} of {local_total}")
+    } else {
+        format!("Step {local_start_1based} of {local_total}")
+    };
+
+    let is_simultaneous = active_slice.len() > 1
+        && active_slice
+            .first()
+            .is_some_and(|s| s.timing == StepTiming::Resolution)
+        && active_slice[1..].iter().all(|s| {
+            s.timing == StepTiming::Resolution
+                && matches!(
+                    s.conjunction,
+                    Some(
+                        ConjunctionKind::AndIfYouDo | ConjunctionKind::Also | ConjunctionKind::And
+                    )
+                )
+        });
+
+    let (effect_badge, effect_badge_slug) =
+        format_hud_effect_badge(actionable_tabs, scope.active_tab_idx);
+
+    let mut items = Vec::with_capacity(active_slice.len());
+    for (offset, step) in active_slice.iter().enumerate() {
+        let global_step_idx = range_start + offset;
+        let local_step_num = local_start_1based + offset;
+        let is_cl_step = all_chain_link_flags
+            .get(global_step_idx)
+            .copied()
+            .unwrap_or(false);
+        let row_eff_start = if effect_step_starts.is_empty() {
+            0
+        } else {
+            effect_start_for(effect_step_starts, global_step_idx)
+        };
+        let row_prior = &visual_steps[row_eff_start..global_step_idx];
+        let in_pendulum_block = global_step_idx < pendulum_step_count;
+        let parts = format_step_headline_and_zone(
+            step,
+            is_cl_step,
+            in_pendulum_block,
+            card_type,
+            row_prior,
+        );
+        let route_chip = format_hud_controller_route(
+            step,
+            &parts,
+            is_cl_step,
+            in_pendulum_block,
+            card_type,
+            row_prior,
+        );
+        let (timing_label, timing_slug) = hud_timing_pill(step.timing);
+        let conjunction_pill = hud_conjunction_pill(step.conjunction);
+        items.push(ActiveStepHudItem {
+            global_step_idx,
+            local_step_num,
+            timing_label,
+            timing_slug,
+            conjunction_pill,
+            headline: parts.headline,
+            route_chip,
+        });
+    }
+
+    ActiveStepHudModel::Steps {
+        effect_badge,
+        effect_badge_slug,
+        counter_label,
+        is_simultaneous,
+        items,
+    }
+}
+
+/// Renders the structured single-step or simultaneous multi-step HUD body shared by both
+/// `.hud-frame-active` (interactive `AnnotatedTextSliceView` + `data-*` hooks) and hidden
+/// `.hud-frame-ghost` sizer layers (inert layout-equivalent spans with zero hover/click/focus targets).
+#[allow(clippy::too_many_arguments)]
+fn render_hud_steps_body(
+    effect_badge: Option<&str>,
+    effect_badge_slug: Option<&'static str>,
+    counter_label: &str,
+    is_simultaneous: bool,
+    items: &[ActiveStepHudItem],
+    visual_steps: &[VisualStep],
+    card_index: Option<Signal<Rc<CardIndex>>>,
+    ghost_card_index: Option<&CardIndex>,
+    active_query: Signal<Option<ActiveRequirementQuery>>,
+    card_id: u32,
+    card_name: &str,
+    is_ghost: bool,
+) -> Element {
+    if items.len() == 1 {
+        let item = &items[0];
+        let step = &visual_steps[item.global_step_idx];
+        rsx! {
+            div { class: "hud-top-row",
+                div { class: "hud-context-left",
+                    if let Some(eff_badge) = effect_badge {
+                        if is_ghost {
+                            span { class: "hud-effect-badge", "{eff_badge}" }
+                        } else {
+                            span {
+                                class: "hud-effect-badge",
+                                "data-effect-window": "{effect_badge_slug.unwrap_or(\"activate\")}",
+                                "{eff_badge}"
+                            }
+                        }
+                        span { class: "hud-context-sep", "aria-hidden": "true", "•" }
+                    }
+                    span { class: "hud-step-counter", "{counter_label}" }
+                    if is_ghost {
+                        span { class: "hud-timing-pill hud-timing-{item.timing_slug}", "{item.timing_label}" }
+                    } else {
+                        span {
+                            class: "hud-timing-pill hud-timing-{item.timing_slug}",
+                            "data-timing": "{item.timing_slug}",
+                            "{item.timing_label}"
+                        }
+                    }
+                    if let Some((conj_lbl, conj_slug)) = item.conjunction_pill {
+                        span { class: "hud-conj-pill hud-conj-{conj_slug}", "{conj_lbl}" }
+                    }
+                }
+                code { class: "hud-route-chip", "{item.route_chip}" }
+            }
+            div {
+                class: "hud-narration-row",
+                "data-step-idx": (!is_ghost).then(|| item.global_step_idx.to_string()),
+                "data-local-step": (!is_ghost).then(|| item.local_step_num.to_string()),
+                strong { class: "hud-action-headline", "{item.headline}" }
+                if !step.subject_label.is_empty() {
+                    span { class: "hud-narration-sep", "aria-hidden": "true", "—" }
+                    span { class: "hud-action-subject",
+                        if is_ghost {
+                            if let Some(idx_ref) = ghost_card_index {
+                                {render_inert_annotated_text_slice_ghost(
+                                    &step.subject_label,
+                                    step.query.as_ref(),
+                                    idx_ref,
+                                    card_id,
+                                    card_name,
+                                )}
+                            } else {
+                                "{step.subject_label}"
+                            }
+                        } else if let Some(idx_sig) = card_index {
+                            AnnotatedTextSliceView {
+                                text: step.subject_label.clone(),
+                                card_index: idx_sig,
+                                active_query,
+                                card_id,
+                                card_name: card_name.to_string(),
+                                step_zone_scope: deck_zone_scope_for_visual_step(step),
+                                step_is_cost_to_hand: ygo_psct_core::visualizer::is_visual_step_cost_to_hand(step),
+                                step_query: step.query.clone(),
+                            }
+                        } else {
+                            "{step.subject_label}"
+                        }
+                    }
+                }
+            }
+        }
+    } else {
+        rsx! {
+            div { class: "hud-top-row",
+                div { class: "hud-context-left",
+                    if let Some(eff_badge) = effect_badge {
+                        if is_ghost {
+                            span { class: "hud-effect-badge", "{eff_badge}" }
+                        } else {
+                            span {
+                                class: "hud-effect-badge",
+                                "data-effect-window": "{effect_badge_slug.unwrap_or(\"activate\")}",
+                                "{eff_badge}"
+                            }
+                        }
+                        span { class: "hud-context-sep", "aria-hidden": "true", "•" }
+                    }
+                    span { class: "hud-step-counter", "{counter_label}" }
+                    if is_simultaneous {
+                        span { class: "hud-sim-pill", "Same Time" }
+                    }
+                }
+            }
+            div { class: "hud-sim-list",
+                for item in items {
+                    {
+                        let step = &visual_steps[item.global_step_idx];
+                        let row_key = if is_ghost {
+                            format!("hud-gsub-{}", item.global_step_idx)
+                        } else {
+                            format!("hud-sub-{}", item.global_step_idx)
+                        };
+                        rsx! {
+                            div {
+                                key: "{row_key}",
+                                class: "hud-sim-item",
+                                "data-step-idx": (!is_ghost).then(|| item.global_step_idx.to_string()),
+                                "data-local-step": (!is_ghost).then(|| item.local_step_num.to_string()),
+                                div { class: "hud-sim-item-main",
+                                    span { class: "hud-sub-num", "{item.local_step_num}" }
+                                    if is_ghost {
+                                        span { class: "hud-timing-pill hud-timing-{item.timing_slug}", "{item.timing_label}" }
+                                    } else {
+                                        span {
+                                            class: "hud-timing-pill hud-timing-{item.timing_slug}",
+                                            "data-timing": "{item.timing_slug}",
+                                            "{item.timing_label}"
+                                        }
+                                    }
+                                    if let Some((conj_lbl, conj_slug)) = item.conjunction_pill {
+                                        span { class: "hud-conj-pill hud-conj-{conj_slug}", "{conj_lbl}" }
+                                    }
+                                    strong { class: "hud-action-headline", "{item.headline}" }
+                                    if !step.subject_label.is_empty() {
+                                        span { class: "hud-narration-sep", "aria-hidden": "true", "—" }
+                                        span { class: "hud-action-subject",
+                                            if is_ghost {
+                                                if let Some(idx_ref) = ghost_card_index {
+                                                    {render_inert_annotated_text_slice_ghost(
+                                                        &step.subject_label,
+                                                        step.query.as_ref(),
+                                                        idx_ref,
+                                                        card_id,
+                                                        card_name,
+                                                    )}
+                                                } else {
+                                                    "{step.subject_label}"
+                                                }
+                                            } else if let Some(idx_sig) = card_index {
+                                                AnnotatedTextSliceView {
+                                                    text: step.subject_label.clone(),
+                                                    card_index: idx_sig,
+                                                    active_query,
+                                                    card_id,
+                                                    card_name: card_name.to_string(),
+                                                    step_zone_scope: deck_zone_scope_for_visual_step(step),
+                                                    step_is_cost_to_hand: ygo_psct_core::visualizer::is_visual_step_cost_to_hand(step),
+                                                    step_query: step.query.clone(),
+                                                }
+                                            } else {
+                                                "{step.subject_label}"
+                                            }
+                                        }
+                                    }
+                                }
+                                code { class: "hud-route-chip", "{item.route_chip}" }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
 }
 
 /// Splits a sorted slice of visible step indices into maximal contiguous `(start, count)` runs
@@ -6143,6 +7217,529 @@ pub(crate) fn synced_modal_branch_choice_update(
     None
 }
 
+/// A single actionable (step-bearing) effect tab derived strictly from structured `CardGist.recipes`
+/// and clamped to valid `visual_steps` indices.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ActionableEffectTab {
+    /// Index into `CardGist.recipes` (used to borrow summary tooltips without cloning strings).
+    pub recipe_index: usize,
+    /// Effect number (`Some(1)` -> `①`), or `None` for Inherent Summon procedures.
+    pub effect_index: Option<u8>,
+    /// True when this effect originates from the card's Pendulum Effect box.
+    pub is_pendulum: bool,
+    /// Primary block span in `CardDocument` for bidirectional `active_effect_span` sync.
+    pub block_span: Span,
+    /// Additional block spans merged into this tab when an `RngOutcome` modal group spans
+    /// consecutive non-activated outcome blocks (empty in the common case -> zero heap allocation).
+    pub extra_spans: Vec<Span>,
+    /// Clamped inclusive start index in `visual_steps`.
+    pub step_start: usize,
+    /// Clamped step count (`> 0`).
+    pub step_count: usize,
+    /// Concise player-facing activation window / role label (e.g. `"Quick"`, `"Pendulum"`, `"Inherent"`).
+    pub badge_label: &'static str,
+    /// CSS slug corresponding to `badge_label`.
+    pub badge_slug: &'static str,
+    /// Optional distinct origin location badge (e.g. `"GY"`, `"Hand"`, `"Banished"`).
+    pub location_label: Option<&'static str>,
+}
+
+impl ActionableEffectTab {
+    #[inline]
+    pub fn matches_span(&self, span: Span) -> bool {
+        self.block_span == span || self.extra_spans.contains(&span)
+    }
+
+    #[inline]
+    pub fn contains_step(&self, step_idx: usize) -> bool {
+        step_idx >= self.step_start && step_idx < self.step_start.saturating_add(self.step_count)
+    }
+
+    /// Returns the compact OCG circled / Pendulum prefix badge (`①`, `P①`, `P`, or `None` for Inherent).
+    #[inline]
+    pub fn num_badge(&self) -> Option<Cow<'static, str>> {
+        match (self.is_pendulum, self.effect_index) {
+            (true, Some(n)) => Some(Cow::Owned(format!("P{}", ocg_circled_number(n)))),
+            (false, Some(n)) => Some(Cow::Borrowed(ocg_circled_number(n))),
+            (true, None) => Some(Cow::Borrowed("P")),
+            (false, None) => None,
+        }
+    }
+
+    /// Returns the concise uppercase-ready role/window label without internal compiler jargon.
+    #[inline]
+    pub fn role_badge_text(&self) -> Cow<'static, str> {
+        match self.location_label {
+            Some(loc) => Cow::Owned(format!("{} · {}", self.badge_label, loc)),
+            None => Cow::Borrowed(self.badge_label),
+        }
+    }
+
+    #[inline]
+    pub fn step_count_label(&self) -> Cow<'static, str> {
+        if self.step_count == 1 {
+            Cow::Borrowed("1 step")
+        } else {
+            Cow::Owned(format!("{} steps", self.step_count))
+        }
+    }
+}
+
+/// Derives concise user-facing badge parts `(primary_label, css_slug, optional_location)` strictly
+/// from structured `EffectRecipe` fields (reusing `EffectRecipe::primary_window_badge` & `location_badge`).
+#[inline]
+fn effect_tab_badge_parts(
+    recipe: &EffectRecipe,
+) -> (&'static str, &'static str, Option<&'static str>) {
+    if recipe.is_pendulum {
+        return ("Pendulum", "pendulum", None);
+    }
+    match (recipe.primary_window_badge(), recipe.location_badge()) {
+        (Some((w_lbl, w_slug)), Some((l_lbl, _))) => {
+            if w_lbl == l_lbl {
+                (w_lbl, w_slug, None)
+            } else {
+                (w_lbl, w_slug, Some(l_lbl))
+            }
+        }
+        (Some((w_lbl, w_slug)), None) => (w_lbl, w_slug, None),
+        (None, Some((l_lbl, l_slug))) => (l_lbl, l_slug, None),
+        (None, None) => ("Effect", "activate", None),
+    }
+}
+
+/// Partitions actionable (`step_count > 0`) `EffectRecipe` entries clamped to `0..total_steps`.
+/// When an `RngOutcome` `ModalBranchGroup` spans multiple consecutive recipes (e.g. a Coin Toss
+/// followed by separate outcome blocks like *Time Wizard*), coalesces those recipes into one
+/// unified tab so the RNG branches stay intact under a single playthrough.
+pub(crate) fn derive_actionable_effect_tabs(
+    gist: Option<&CardGist>,
+    total_steps: usize,
+    modal_group: Option<&ModalBranchGroup>,
+) -> Vec<ActionableEffectTab> {
+    let Some(gist) = gist else {
+        return Vec::new();
+    };
+    if total_steps == 0 || gist.recipes.is_empty() {
+        return Vec::new();
+    }
+
+    let mut tabs = Vec::with_capacity(gist.recipes.len());
+    for (recipe_index, recipe) in gist.recipes.iter().enumerate() {
+        if recipe.step_count == 0 || recipe.step_start >= total_steps {
+            continue;
+        }
+        let step_start = recipe.step_start;
+        let step_count = recipe.step_count.min(total_steps - step_start);
+        if step_count == 0 {
+            continue;
+        }
+        let (badge_label, badge_slug, location_label) = effect_tab_badge_parts(recipe);
+        tabs.push(ActionableEffectTab {
+            recipe_index,
+            effect_index: recipe.effect_index,
+            is_pendulum: recipe.is_pendulum,
+            block_span: recipe.block_span,
+            extra_spans: Vec::new(),
+            step_start,
+            step_count,
+            badge_label,
+            badge_slug,
+            location_label,
+        });
+    }
+
+    // Coalesce consecutive recipes spanned by a single Coin/Die RngOutcome modal group.
+    if let Some(group) = modal_group {
+        if group.mode == ModalBranchMode::RngOutcome {
+            if let Some((rng_start, rng_end)) = group.own_step_bounds() {
+                let rng_end = rng_end.min(total_steps);
+                if rng_start < rng_end && tabs.len() >= 2 {
+                    let mut merged: Vec<ActionableEffectTab> = Vec::with_capacity(tabs.len());
+                    for tab in tabs {
+                        let tab_end = tab.step_start + tab.step_count;
+                        let in_rng = tab.step_start < rng_end && tab_end > rng_start;
+                        if in_rng {
+                            if let Some(last) = merged.last_mut() {
+                                let last_end = last.step_start + last.step_count;
+                                if last.step_start < rng_end && last_end > rng_start {
+                                    let new_start = last.step_start.min(tab.step_start);
+                                    let new_end = last_end.max(tab_end).min(total_steps);
+                                    last.step_start = new_start;
+                                    last.step_count = new_end.saturating_sub(new_start);
+                                    if !last.matches_span(tab.block_span) {
+                                        last.extra_spans.push(tab.block_span);
+                                    }
+                                    continue;
+                                }
+                            }
+                        }
+                        merged.push(tab);
+                    }
+                    tabs = merged;
+                }
+            }
+        }
+    }
+
+    tabs
+}
+
+/// Deterministically resolves the active index into `tabs` without mutating signals during render.
+///
+/// Priority:
+/// 1. `active_effect_span` matching an actionable tab (`block_span` or coalesced RNG span).
+/// 2. `active_step_range` (`count > 0 && start < total_steps`) falling inside an actionable tab.
+/// 3. `active_step_idx` (`idx < total_steps`) falling inside an actionable tab.
+/// 4. Safe fallback to tab `0` (e.g. when `active_effect_span` points to a 0-step passive recipe
+///    and step selection was cleared).
+pub(crate) fn resolve_active_effect_tab_index(
+    tabs: &[ActionableEffectTab],
+    active_effect_span: Option<Span>,
+    active_step_range: (usize, usize),
+    active_step_idx: Option<usize>,
+    total_steps: usize,
+) -> Option<usize> {
+    if tabs.is_empty() || total_steps == 0 {
+        return None;
+    }
+    if tabs.len() == 1 {
+        return Some(0);
+    }
+
+    if let Some(span) = active_effect_span {
+        if let Some(pos) = tabs.iter().position(|t| t.matches_span(span)) {
+            return Some(pos);
+        }
+    }
+    if active_step_range.1 > 0 && active_step_range.0 < total_steps {
+        if let Some(pos) = tabs
+            .iter()
+            .position(|t| t.contains_step(active_step_range.0))
+        {
+            return Some(pos);
+        }
+    }
+    if let Some(idx) = active_step_idx {
+        if idx < total_steps {
+            if let Some(pos) = tabs.iter().position(|t| t.contains_step(idx)) {
+                return Some(pos);
+            }
+        }
+    }
+    Some(0)
+}
+
+/// Complete resolved playback scope for `DuelBoardView` composing active effect scoping with
+/// any owning `ModalBranchGroup`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ResolvedPlaythroughScope {
+    pub active_tab_idx: Option<usize>,
+    pub eff_start: usize,
+    pub eff_end: usize,
+    pub show_modal_tabs: bool,
+    pub effective_branch: Option<usize>,
+    pub visible_step_indices: Vec<usize>,
+    pub visible_frames: Vec<(usize, usize)>,
+}
+
+/// Purely computes the scoped visible steps, playback frames, active effect tab, and modal
+/// branch visibility without mutating any signals.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn resolve_playthrough_scope(
+    visual_steps: &[VisualStep],
+    actionable_tabs: &[ActionableEffectTab],
+    modal_group: Option<&ModalBranchGroup>,
+    active_effect_span: Option<Span>,
+    active_step_range: (usize, usize),
+    active_step_idx: Option<usize>,
+    stored_branch_choice: Option<ModalBranchSelection>,
+    card_id: u32,
+) -> ResolvedPlaythroughScope {
+    let total_steps = visual_steps.len();
+    if total_steps == 0 {
+        return ResolvedPlaythroughScope {
+            active_tab_idx: None,
+            eff_start: 0,
+            eff_end: 0,
+            show_modal_tabs: false,
+            effective_branch: None,
+            visible_step_indices: Vec::new(),
+            visible_frames: Vec::new(),
+        };
+    }
+
+    let active_tab_idx = resolve_active_effect_tab_index(
+        actionable_tabs,
+        active_effect_span,
+        active_step_range,
+        active_step_idx,
+        total_steps,
+    );
+
+    let (eff_start, eff_end) = if actionable_tabs.len() >= 2 {
+        if let Some(t_idx) = active_tab_idx {
+            let tab = &actionable_tabs[t_idx];
+            (
+                tab.step_start,
+                (tab.step_start + tab.step_count).min(total_steps),
+            )
+        } else {
+            (0, total_steps)
+        }
+    } else {
+        (0, total_steps)
+    };
+
+    let show_modal_tabs = modal_group
+        .is_some_and(|group| group.intersects_range(eff_start, eff_end.saturating_sub(eff_start)));
+
+    let eff_len = eff_end.saturating_sub(eff_start);
+    let is_whole_effect_range =
+        active_step_range.0 == eff_start && active_step_range.1 >= eff_len && eff_len > 1;
+    let raw_step_in_effect: Option<usize> = if !is_whole_effect_range
+        && active_step_range.1 > 0
+        && active_step_range.0 >= eff_start
+        && active_step_range.0 < eff_end
+    {
+        Some(active_step_range.0)
+    } else if !is_whole_effect_range {
+        active_step_idx.filter(|&idx| idx >= eff_start && idx < eff_end)
+    } else {
+        None
+    };
+
+    let effective_branch = if show_modal_tabs {
+        modal_group.and_then(|group| match raw_step_in_effect {
+            Some(step_in_eff) => resolve_effective_modal_branch(
+                group,
+                stored_branch_choice,
+                card_id,
+                total_steps,
+                step_in_eff,
+            ),
+            None => match stored_branch_choice {
+                Some((cid, len, chosen)) if cid == card_id && len == total_steps => chosen,
+                _ => group.default_selected(),
+            },
+        })
+    } else {
+        None
+    };
+
+    let visible_step_indices: Vec<usize> = match (show_modal_tabs, modal_group) {
+        (true, Some(group)) => {
+            group.scoped_visible_step_indices(effective_branch, eff_start, eff_end)
+        }
+        _ => (eff_start..eff_end).collect(),
+    };
+
+    let visible_frames = build_scoped_visible_frames(visual_steps, &visible_step_indices);
+
+    ResolvedPlaythroughScope {
+        active_tab_idx,
+        eff_start,
+        eff_end,
+        show_modal_tabs,
+        effective_branch,
+        visible_step_indices,
+        visible_frames,
+    }
+}
+
+/// Builds contiguous `(start, count)` playback frames restricted strictly to sorted `visible_step_indices`.
+pub(crate) fn build_scoped_visible_frames(
+    visual_steps: &[VisualStep],
+    visible_step_indices: &[usize],
+) -> Vec<(usize, usize)> {
+    if visual_steps.is_empty() || visible_step_indices.is_empty() {
+        return Vec::new();
+    }
+    build_conjunction_playback_frames(visual_steps)
+        .into_iter()
+        .flat_map(|frame| {
+            let kept: Vec<usize> = frame
+                .indices
+                .into_iter()
+                .filter(|i| visible_step_indices.binary_search(i).is_ok())
+                .collect();
+            split_contiguous_index_runs(&kept)
+        })
+        .collect()
+}
+
+/// Finds the unique `(start, count)` frame in `visible_frames` containing `step_idx`,
+/// falling back to the first visible frame when `step_idx` is outside the active scope.
+#[inline]
+pub(crate) fn find_containing_visible_frame(
+    visible_frames: &[(usize, usize)],
+    step_idx: usize,
+) -> Option<(usize, usize)> {
+    visible_frames
+        .iter()
+        .copied()
+        .find(|&(s, c)| step_idx >= s && step_idx < s + c)
+        .or_else(|| visible_frames.first().copied())
+}
+
+/// Structured PSCT connector drawn between adjacent frames in the per-effect timeline scrubber.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TimelineConnectorKind {
+    /// Activation condition (`:`) transitioning into Cost/Target or Resolution.
+    ConditionColon,
+    /// Activation cost/target (`;`) transitioning into Resolution.
+    CostSemicolon,
+    /// Sequential `then` (`ConjunctionKind::Then`).
+    Then,
+    /// Sequential `after that` (`ConjunctionKind::AlsoAfterThat`).
+    AfterThat,
+    /// Connected conjunction (`AndIfYouDo`, `Also`, `And`) across split frames.
+    ConjunctionAmp,
+    /// Subtle progression arrow (`→`) between independent consecutive steps in the same effect.
+    Arrow,
+}
+
+impl TimelineConnectorKind {
+    #[inline]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::ConditionColon => ":",
+            Self::CostSemicolon => ";",
+            Self::Then => "then",
+            Self::AfterThat => "after that",
+            Self::ConjunctionAmp => "&",
+            Self::Arrow => "→",
+        }
+    }
+
+    #[inline]
+    pub const fn css_slug(self) -> &'static str {
+        match self {
+            Self::ConditionColon => "colon",
+            Self::CostSemicolon => "semicolon",
+            Self::Then => "then",
+            Self::AfterThat => "after-that",
+            Self::ConjunctionAmp => "amp",
+            Self::Arrow => "arrow",
+        }
+    }
+
+    #[inline]
+    pub const fn tooltip(self) -> &'static str {
+        match self {
+            Self::ConditionColon => "Activation condition (:)",
+            Self::CostSemicolon => "Cost or target resolves into effect (;)",
+            Self::Then => "Sequential conjunction: then (requires previous step)",
+            Self::AfterThat => "Sequential conjunction: also, after that",
+            Self::ConjunctionAmp => "Connected conjunction step",
+            Self::Arrow => "Next step in this effect",
+        }
+    }
+}
+
+/// Structured display entry for one frame in the connected per-effect PSCT step timeline.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct TimelineFrameItem {
+    pub frame_idx: usize,
+    pub global_start: usize,
+    pub count: usize,
+    /// 1-based local step ordinal within the active effect's visible playthrough.
+    pub local_start: usize,
+    pub timing: StepTiming,
+    pub incoming_connector: Option<TimelineConnectorKind>,
+}
+
+impl TimelineFrameItem {
+    #[inline]
+    pub const fn timing_slug(&self) -> &'static str {
+        match self.timing {
+            StepTiming::Condition => "cond",
+            StepTiming::Cost | StepTiming::Target => "cost",
+            StepTiming::Resolution => "effect",
+        }
+    }
+}
+
+/// Derives the PSCT connector between `prev_frame` and `next_frame` strictly from structured
+/// `StepTiming` and `ConjunctionKind` fields.
+#[inline]
+pub(crate) fn derive_timeline_connector(
+    visual_steps: &[VisualStep],
+    prev_frame: (usize, usize),
+    next_frame: (usize, usize),
+) -> TimelineConnectorKind {
+    let prev_last_idx = prev_frame.0.saturating_add(prev_frame.1.saturating_sub(1));
+    let Some(prev_last) = visual_steps.get(prev_last_idx) else {
+        return TimelineConnectorKind::Arrow;
+    };
+    let Some(next_first) = visual_steps.get(next_frame.0) else {
+        return TimelineConnectorKind::Arrow;
+    };
+
+    if matches!(prev_last.timing, StepTiming::Cost | StepTiming::Target)
+        && next_first.timing == StepTiming::Resolution
+    {
+        return TimelineConnectorKind::CostSemicolon;
+    }
+    if prev_last.timing == StepTiming::Condition && next_first.timing != StepTiming::Condition {
+        return TimelineConnectorKind::ConditionColon;
+    }
+
+    match next_first.conjunction {
+        Some(ConjunctionKind::Then) => TimelineConnectorKind::Then,
+        Some(ConjunctionKind::AlsoAfterThat) => TimelineConnectorKind::AfterThat,
+        Some(ConjunctionKind::AndIfYouDo | ConjunctionKind::Also | ConjunctionKind::And) => {
+            TimelineConnectorKind::ConjunctionAmp
+        }
+        None => TimelineConnectorKind::Arrow,
+    }
+}
+
+/// Formats a local per-effect scrubber pill label (`Step 1` or `Steps 2–3 (Same Time)`).
+#[inline]
+pub(crate) fn format_local_frame_pill_label(local_start_1based: usize, count: usize) -> String {
+    if count > 1 {
+        format!(
+            "Steps {}–{} (Same Time)",
+            local_start_1based,
+            local_start_1based + count - 1
+        )
+    } else {
+        format!("Step {local_start_1based}")
+    }
+}
+
+/// Builds connected per-effect timeline items with local `1..N` numbering and PSCT connectors.
+pub(crate) fn build_timeline_items(
+    visual_steps: &[VisualStep],
+    visible_frames: &[(usize, usize)],
+) -> Vec<TimelineFrameItem> {
+    let mut items = Vec::with_capacity(visible_frames.len());
+    let mut local_cursor = 1usize;
+    let mut prev_frame: Option<(usize, usize)> = None;
+
+    for (frame_idx, &(global_start, count)) in visible_frames.iter().enumerate() {
+        let timing = visual_steps
+            .get(global_start)
+            .map(|s| s.timing)
+            .unwrap_or(StepTiming::Resolution);
+        let incoming_connector = prev_frame
+            .map(|prev| derive_timeline_connector(visual_steps, prev, (global_start, count)));
+        items.push(TimelineFrameItem {
+            frame_idx,
+            global_start,
+            count,
+            local_start: local_cursor,
+            timing,
+            incoming_connector,
+        });
+        local_cursor += count.max(1);
+        prev_frame = Some((global_start, count));
+    }
+
+    items
+}
+
 #[component]
 pub fn DuelBoardView(
     visual_steps: Rc<[VisualStep]>,
@@ -6159,6 +7756,7 @@ pub fn DuelBoardView(
     #[props(default)] effect_step_starts: Rc<[usize]>,
     #[props(default)] document: Option<Rc<CardDocument>>,
     #[props(default)] gist: Option<Rc<CardGist>>,
+    #[props(default)] active_effect_span: Option<Signal<Option<Span>>>,
     #[props(default)] branch_step_filter: Option<Signal<Option<Rc<[usize]>>>>,
     #[props(default)] modal_branch_choice: Option<Signal<Option<ModalBranchSelection>>>,
     children: Element,
@@ -6169,52 +7767,124 @@ pub fn DuelBoardView(
 
     let total_steps = visual_steps.len();
     let modal_group = extract_modal_branch_group(document.as_deref(), &visual_steps);
+    let actionable_tabs =
+        derive_actionable_effect_tabs(gist.as_deref(), total_steps, modal_group.as_ref());
 
     let latest_branch_ctx = use_hook(|| {
         Rc::new(std::cell::RefCell::new((
             0u32,
             0usize,
             None::<ModalBranchGroup>,
+            Vec::<ActionableEffectTab>::new(),
         )))
     });
-    *latest_branch_ctx.borrow_mut() = (card_id, total_steps, modal_group.clone());
+    *latest_branch_ctx.borrow_mut() = (
+        card_id,
+        total_steps,
+        modal_group.clone(),
+        actionable_tabs.clone(),
+    );
 
-    // Keep persisted branch selection and playback filter in sync when external UI (such as
-    // clicking an inline clause in PsctInspectorView) selects a step owned by a different branch,
-    // so subsequently stepping Prev onto a shared preamble stays on that branch instead of snapping back.
+    // Keep persisted modal branch choice and playback step filter in sync whenever external UI
+    // (such as CardDossierView or PsctInspectorView) selects a different effect or clause, so
+    // stepping Prev/Next or pressing Play Steps always stays strictly scoped to the active effect
+    // (and active modal branch if inside a modal effect).
     let branch_ctx_for_effect = Rc::clone(&latest_branch_ctx);
     let mut branch_choice_for_effect = user_branch_choice;
     let mut branch_filter_for_effect = branch_step_filter;
+    let effect_span_for_effect = active_effect_span;
     use_effect(move || {
         let range = active_step_range();
         let idx = active_step_idx();
-        let (cur_card_id, cur_total, cur_group) = branch_ctx_for_effect.borrow().clone();
-        let step_start = if cur_total == 0 {
-            0
-        } else if range.1 > 0 && range.0 < cur_total {
-            range.0
-        } else if let Some(i) = idx {
-            i.min(cur_total - 1)
+        let cur_span = effect_span_for_effect.and_then(|s| s());
+        let (cur_card_id, cur_total, cur_group, cur_tabs) = branch_ctx_for_effect.borrow().clone();
+
+        let active_tab_idx =
+            resolve_active_effect_tab_index(&cur_tabs, cur_span, range, idx, cur_total);
+        let (eff_start, eff_end) = if cur_tabs.len() >= 2 {
+            if let Some(t_idx) = active_tab_idx {
+                let tab = &cur_tabs[t_idx];
+                (
+                    tab.step_start,
+                    (tab.step_start + tab.step_count).min(cur_total),
+                )
+            } else {
+                (0, cur_total)
+            }
         } else {
-            0
+            (0, cur_total)
         };
-        let stored = *branch_choice_for_effect.peek();
-        if let Some(next_choice) = synced_modal_branch_choice_update(
-            cur_group.as_ref(),
-            stored,
-            cur_card_id,
-            cur_total,
-            step_start,
-        ) {
-            branch_choice_for_effect.set(next_choice);
-            if let Some(ref mut fsig) = branch_filter_for_effect {
-                let next_filter = match (cur_group.as_ref(), next_choice) {
-                    (Some(group), Some((_, _, chosen))) => {
-                        Some(Rc::from(group.visible_step_indices(chosen)))
-                    }
-                    _ => None,
+        let group_applies = cur_group
+            .as_ref()
+            .is_some_and(|g| g.intersects_range(eff_start, eff_end.saturating_sub(eff_start)));
+        let active_group = if group_applies {
+            cur_group.as_ref()
+        } else {
+            None
+        };
+
+        let eff_len = eff_end.saturating_sub(eff_start);
+        let is_whole_effect_range = range.0 == eff_start && range.1 >= eff_len && eff_len > 1;
+        let step_in_effect: Option<usize> = if cur_total == 0 || is_whole_effect_range {
+            None
+        } else if range.1 > 0 && range.0 >= eff_start && range.0 < eff_end {
+            Some(range.0)
+        } else {
+            idx.filter(|&i| i >= eff_start && i < eff_end)
+        };
+
+        let mut stored = *branch_choice_for_effect.peek();
+        if let Some(step_start) = step_in_effect {
+            if let Some(next_choice) = synced_modal_branch_choice_update(
+                active_group,
+                stored,
+                cur_card_id,
+                cur_total,
+                step_start,
+            ) {
+                branch_choice_for_effect.set(next_choice);
+                stored = next_choice;
+            }
+        } else if let Some((cid, len, _)) = stored {
+            if cid != cur_card_id || len != cur_total {
+                branch_choice_for_effect.set(None);
+                stored = None;
+            }
+        }
+
+        if let Some(ref mut fsig) = branch_filter_for_effect {
+            let next_filter: Option<Vec<usize>> = if cur_total == 0 {
+                None
+            } else if let Some(group) = active_group {
+                let eff_branch = match step_in_effect {
+                    Some(step_start) => resolve_effective_modal_branch(
+                        group,
+                        stored,
+                        cur_card_id,
+                        cur_total,
+                        step_start,
+                    ),
+                    None => match stored {
+                        Some((cid, len, chosen)) if cid == cur_card_id && len == cur_total => {
+                            chosen
+                        }
+                        _ => group.default_selected(),
+                    },
                 };
-                fsig.set(next_filter);
+                Some(group.scoped_visible_step_indices(eff_branch, eff_start, eff_end))
+            } else if cur_tabs.len() >= 2 {
+                Some((eff_start..eff_end).collect())
+            } else {
+                None
+            };
+
+            let current_matches = match (fsig.peek().as_deref(), next_filter.as_deref()) {
+                (Some(a), Some(b)) => a == b,
+                (None, None) => true,
+                _ => false,
+            };
+            if !current_matches {
+                fsig.set(next_filter.map(Rc::from));
             }
         }
     });
@@ -6225,56 +7895,59 @@ pub fn DuelBoardView(
         };
     }
 
+    let current_effect_span = active_effect_span.and_then(|s| s());
+    let current_step_range = active_step_range();
+    let current_step_idx = active_step_idx();
+    let current_branch_choice = user_branch_choice();
+
+    // Purely derive effect-scoped playthrough + modal composition without mutating signals during render.
+    let scope = resolve_playthrough_scope(
+        &visual_steps,
+        &actionable_tabs,
+        modal_group.as_ref(),
+        current_effect_span,
+        current_step_range,
+        current_step_idx,
+        current_branch_choice,
+        card_id,
+    );
+    let active_tab_span: Option<Span> = scope
+        .active_tab_idx
+        .and_then(|i| actionable_tabs.get(i))
+        .map(|t| t.block_span);
+    let show_effect_tabs = actionable_tabs.len() >= 2;
+
     let (raw_range_start, raw_range_count) = if total_steps == 0 {
         (0, 0)
-    } else {
-        let current = active_step_range();
-        if current.1 > 0 && current.0 < total_steps {
-            (current.0, current.1.min(total_steps - current.0))
-        } else if let Some(idx) = active_step_idx() {
-            resolve_highlighted_step_range(&visual_steps, idx, 1)
-        } else {
-            resolve_highlighted_step_range(&visual_steps, 0, 1)
-        }
-    };
-
-    // Derive effective Modal Branch selection purely without mutating signals during render.
-    let effective_branch: Option<usize> = modal_group.as_ref().and_then(|group| {
-        resolve_effective_modal_branch(
-            group,
-            user_branch_choice(),
-            card_id,
-            total_steps,
-            raw_range_start,
+    } else if current_step_range.1 > 0 && current_step_range.0 < total_steps {
+        (
+            current_step_range.0,
+            current_step_range.1.min(total_steps - current_step_range.0),
         )
-    });
-
-    let visible_step_indices: Vec<usize> = match &modal_group {
-        Some(group) => group.visible_step_indices(effective_branch),
-        None => (0..total_steps).collect(),
+    } else if let Some(idx) = current_step_idx {
+        resolve_highlighted_step_range(&visual_steps, idx, 1)
+    } else {
+        resolve_highlighted_step_range(&visual_steps, scope.eff_start, 1)
     };
-    let visible_step_set: HashSet<usize> = visible_step_indices.iter().copied().collect();
 
-    // Ensure the active step range stays inside the currently selected branch when modal tabs are active.
-    let (range_start, range_count) = if total_steps == 0 {
+    // Ensure the active step range stays inside the currently selected effect (and modal branch).
+    let (range_start, range_count) = if total_steps == 0 || scope.visible_step_indices.is_empty() {
         (0, 0)
-    } else if !visible_step_set.is_empty() && !visible_step_set.contains(&raw_range_start) {
-        let fallback_idx = visible_step_indices[0];
-        let (fs, fc) = resolve_highlighted_step_range(&visual_steps, fallback_idx, 1);
-        let clipped_count = (fs..fs + fc)
-            .take_while(|i| visible_step_set.contains(i))
+    } else if scope
+        .visible_step_indices
+        .binary_search(&raw_range_start)
+        .is_err()
+    {
+        scope
+            .visible_frames
+            .first()
+            .copied()
+            .unwrap_or((scope.visible_step_indices[0], 1))
+    } else {
+        let clipped_count = (raw_range_start..raw_range_start + raw_range_count)
+            .take_while(|i| scope.visible_step_indices.binary_search(i).is_ok())
             .count()
             .max(1);
-        (fs, clipped_count)
-    } else {
-        let clipped_count = if visible_step_set.is_empty() {
-            raw_range_count
-        } else {
-            (raw_range_start..raw_range_start + raw_range_count)
-                .take_while(|i| visible_step_set.contains(i))
-                .count()
-                .max(1)
-        };
         (raw_range_start, clipped_count)
     };
 
@@ -6324,6 +7997,7 @@ pub fn DuelBoardView(
     );
     let BoardOverlayGeometry {
         arcs,
+        or_junctions,
         dest_vfx_items,
         pulses,
         token_spawns,
@@ -6351,20 +8025,23 @@ pub fn DuelBoardView(
                 && st.to_zone == Some(DuelZone::MonsterZone)
     });
 
-    let all_frames = build_conjunction_playback_frames(&visual_steps);
-    let visible_frames: Vec<(usize, usize)> = all_frames
-        .into_iter()
-        .flat_map(|frame| {
-            let kept: Vec<usize> = frame
-                .indices
-                .into_iter()
-                .filter(|i| visible_step_set.contains(i))
-                .collect();
-            split_contiguous_index_runs(&kept)
-        })
-        .collect();
-    let visible_frames_rc: Rc<[(usize, usize)]> = Rc::from(visible_frames.as_slice());
-    let visible_indices_rc: Rc<[usize]> = Rc::from(visible_step_indices.as_slice());
+    let timeline_items = build_timeline_items(&visual_steps, &scope.visible_frames);
+    let hud_model = build_active_step_hud_model(
+        &visual_steps,
+        &scope,
+        &actionable_tabs,
+        range_start,
+        range_count,
+        &all_chain_link_flags,
+        pendulum_step_count,
+        card_type,
+        &effect_step_starts,
+        &aura_state,
+    );
+    let show_separate_aura_bar = !aura_state.summary_items.is_empty() && !active_slice.is_empty();
+    let visible_frames_rc: Rc<[(usize, usize)]> = Rc::from(scope.visible_frames.as_slice());
+    let visible_indices_rc: Rc<[usize]> = Rc::from(scope.visible_step_indices.as_slice());
+    let needs_playback_filter = show_effect_tabs || scope.show_modal_tabs;
 
     rsx! {
         section { class: "panel panel-right",
@@ -6384,9 +8061,12 @@ pub fn DuelBoardView(
                         class: "secondary-btn scrubber-btn",
                         id: "step-prev-btn",
                         r#type: "button",
-                        disabled: visible_frames.is_empty(),
+                        disabled: scope.visible_frames.is_empty(),
                         onclick: {
                             let frames_prev = Rc::clone(&visible_frames_rc);
+                            let indices_prev = Rc::clone(&visible_indices_rc);
+                            let mut eff_sig = active_effect_span;
+                            let mut filter_sig = branch_step_filter;
                             move |_| {
                                 if !frames_prev.is_empty() {
                                     is_playing.set(false);
@@ -6400,6 +8080,18 @@ pub fn DuelBoardView(
                                         cur_pos - 1
                                     };
                                     let r = frames_prev[prev_pos];
+                                    if let Some(ref mut esig) = eff_sig {
+                                        if active_tab_span.is_some() {
+                                            esig.set(active_tab_span);
+                                        }
+                                    }
+                                    if let Some(ref mut fsig) = filter_sig {
+                                        fsig.set(if needs_playback_filter {
+                                            Some(Rc::clone(&indices_prev))
+                                        } else {
+                                            None
+                                        });
+                                    }
                                     active_step_idx.set(Some(r.0));
                                     active_step_range.set(r);
                                 }
@@ -6411,17 +8103,22 @@ pub fn DuelBoardView(
                         class: "secondary-btn",
                         id: "play-all-steps-btn",
                         r#type: "button",
-                        disabled: visible_frames.is_empty(),
+                        disabled: scope.visible_frames.is_empty(),
                         onclick: {
                             let frames_play = Rc::clone(&visible_frames_rc);
                             let indices_play = Rc::clone(&visible_indices_rc);
-                            let has_modal = modal_group.is_some();
+                            let mut eff_sig = active_effect_span;
                             let mut filter_sig = branch_step_filter;
                             move |_| {
                                 if !frames_play.is_empty() {
                                     let next_play = !is_playing();
+                                    if let Some(ref mut esig) = eff_sig {
+                                        if active_tab_span.is_some() {
+                                            esig.set(active_tab_span);
+                                        }
+                                    }
                                     if let Some(ref mut fsig) = filter_sig {
-                                        fsig.set(if has_modal {
+                                        fsig.set(if needs_playback_filter {
                                             Some(Rc::clone(&indices_play))
                                         } else {
                                             None
@@ -6446,9 +8143,12 @@ pub fn DuelBoardView(
                         class: "secondary-btn scrubber-btn",
                         id: "step-next-btn",
                         r#type: "button",
-                        disabled: visible_frames.is_empty(),
+                        disabled: scope.visible_frames.is_empty(),
                         onclick: {
                             let frames_next = Rc::clone(&visible_frames_rc);
+                            let indices_next = Rc::clone(&visible_indices_rc);
+                            let mut eff_sig = active_effect_span;
+                            let mut filter_sig = branch_step_filter;
                             move |_| {
                                 if !frames_next.is_empty() {
                                     is_playing.set(false);
@@ -6458,6 +8158,18 @@ pub fn DuelBoardView(
                                         .unwrap_or(0);
                                     let next_pos = (cur_pos + 1) % frames_next.len();
                                     let r = frames_next[next_pos];
+                                    if let Some(ref mut esig) = eff_sig {
+                                        if active_tab_span.is_some() {
+                                            esig.set(active_tab_span);
+                                        }
+                                    }
+                                    if let Some(ref mut fsig) = filter_sig {
+                                        fsig.set(if needs_playback_filter {
+                                            Some(Rc::clone(&indices_next))
+                                        } else {
+                                            None
+                                        });
+                                    }
                                     active_step_idx.set(Some(r.0));
                                     active_step_range.set(r);
                                 }
@@ -6468,78 +8180,94 @@ pub fn DuelBoardView(
                 }
             }
 
-            if let Some(ref group) = modal_group {
+            if show_effect_tabs {
                 div {
-                    class: "modal-branch-bar",
-                    id: "modal-branch-tabs",
+                    class: "effect-selector-bar",
+                    id: "effect-selector-tabs",
                     role: "tablist",
-                    "aria-label": "{group.header_label}",
-                    span { class: "preset-label", "{group.header_label}" }
-                    if group.mode == ModalBranchMode::SequentialBullets {
+                    "aria-label": "Card Effects",
+                    span { class: "preset-label", "Effect:" }
+                    for (t_idx , tab) in actionable_tabs.iter().enumerate() {
                         {
-                            let is_all_active = effective_branch.is_none();
-                            let all_cls = if is_all_active {
-                                "filter-chip branch-tab-btn active"
+                            let is_active_tab = scope.active_tab_idx == Some(t_idx);
+                            let tab_cls = if is_active_tab {
+                                "filter-chip effect-tab-btn active"
                             } else {
-                                "filter-chip branch-tab-btn"
+                                "filter-chip effect-tab-btn"
                             };
-                            let all_entry = group.entry_step_for_selection(None).unwrap_or(0);
-                            let all_indices: Rc<[usize]> = Rc::from(group.visible_step_indices(None));
-                            let steps_for_all = Rc::clone(&visual_steps);
-                            let mut filter_sig = branch_step_filter;
-                            rsx! {
-                                button {
-                                    r#type: "button",
-                                    role: "tab",
-                                    "aria-selected": "{is_all_active}",
-                                    "data-branch-idx": "all",
-                                    class: "{all_cls}",
-                                    onclick: move |_| {
-                                        is_playing.set(false);
-                                        user_branch_choice.set(Some((card_id, total_steps, None)));
-                                        if let Some(ref mut fsig) = filter_sig {
-                                            fsig.set(Some(Rc::clone(&all_indices)));
+                            let num_badge = tab.num_badge();
+                            let role_text = tab.role_badge_text();
+                            let step_count_text = tab.step_count_label();
+                            let tooltip = gist
+                                .as_deref()
+                                .and_then(|g| g.recipes.get(tab.recipe_index))
+                                .map(|r| r.summary.as_str())
+                                .unwrap_or("");
+                            let tab_span = tab.block_span;
+                            let tab_start = tab.step_start;
+                            let tab_end = (tab.step_start + tab.step_count).min(total_steps);
+
+                            // Precompute scoped visible indices & entry frame for this tab.
+                            let tab_indices: Vec<usize> = match modal_group.as_ref() {
+                                Some(group)
+                                    if group.intersects_range(
+                                        tab_start,
+                                        tab_end.saturating_sub(tab_start),
+                                    ) =>
+                                {
+                                    let eff_branch = match current_branch_choice {
+                                        Some((cid, len, chosen))
+                                            if cid == card_id && len == total_steps =>
+                                        {
+                                            chosen
                                         }
-                                        let r = resolve_highlighted_step_range(&steps_for_all, all_entry, 1);
-                                        active_step_idx.set(Some(r.0));
-                                        active_step_range.set(r);
-                                    },
-                                    "All (In Sequence)"
+                                        _ => group.default_selected(),
+                                    };
+                                    group.scoped_visible_step_indices(
+                                        eff_branch, tab_start, tab_end,
+                                    )
                                 }
-                            }
-                        }
-                    }
-                    for (b_idx , branch) in group.branches.iter().enumerate() {
-                        {
-                            let is_active_branch = effective_branch == Some(b_idx);
-                            let tab_cls = if is_active_branch {
-                                "filter-chip branch-tab-btn active"
-                            } else {
-                                "filter-chip branch-tab-btn"
+                                _ => (tab_start..tab_end).collect(),
                             };
-                            let entry_idx = group.entry_step_for_selection(Some(b_idx)).unwrap_or(0);
-                            let b_visible: Rc<[usize]> = Rc::from(group.visible_step_indices(Some(b_idx)));
-                            let steps_for_b = Rc::clone(&visual_steps);
+                            let tab_frames =
+                                build_scoped_visible_frames(&visual_steps, &tab_indices);
+                            let entry_frame = tab_frames
+                                .first()
+                                .copied()
+                                .unwrap_or((tab_start, 1));
+                            let tab_indices_rc: Rc<[usize]> = Rc::from(tab_indices);
+                            let mut eff_sig = active_effect_span;
                             let mut filter_sig = branch_step_filter;
                             rsx! {
                                 button {
-                                    key: "branch-tab-{b_idx}",
+                                    key: "effect-tab-{t_idx}-{tab.recipe_index}",
                                     r#type: "button",
                                     role: "tab",
-                                    "aria-selected": "{is_active_branch}",
-                                    "data-branch-idx": "{b_idx}",
+                                    "aria-selected": "{is_active_tab}",
+                                    "data-effect-tab-idx": "{t_idx}",
+                                    "data-recipe-idx": "{tab.recipe_index}",
+                                    "data-block-span": "{tab_span.start}..{tab_span.end}",
+                                    "data-step-start": "{tab_start}",
+                                    "data-step-count": "{tab.step_count}",
+                                    "data-effect-window": "{tab.badge_slug}",
+                                    title: "{tooltip}",
                                     class: "{tab_cls}",
                                     onclick: move |_| {
                                         is_playing.set(false);
-                                        user_branch_choice.set(Some((card_id, total_steps, Some(b_idx))));
-                                        if let Some(ref mut fsig) = filter_sig {
-                                            fsig.set(Some(Rc::clone(&b_visible)));
+                                        if let Some(ref mut esig) = eff_sig {
+                                            esig.set(Some(tab_span));
                                         }
-                                        let r = resolve_highlighted_step_range(&steps_for_b, entry_idx, 1);
-                                        active_step_idx.set(Some(r.0));
-                                        active_step_range.set(r);
+                                        if let Some(ref mut fsig) = filter_sig {
+                                            fsig.set(Some(Rc::clone(&tab_indices_rc)));
+                                        }
+                                        active_step_idx.set(Some(entry_frame.0));
+                                        active_step_range.set(entry_frame);
                                     },
-                                    "{branch.label}"
+                                    if let Some(badge) = num_badge {
+                                        span { class: "effect-tab-num", "{badge}" }
+                                    }
+                                    span { class: "effect-tab-role", "{role_text}" }
+                                    span { class: "effect-tab-steps", "• {step_count_text}" }
                                 }
                             }
                         }
@@ -6547,63 +8275,182 @@ pub fn DuelBoardView(
                 }
             }
 
-            if !aura_state.summary_items.is_empty() {
-                div {
-                    class: "board-aura-bar",
-                    id: "board-aura-status-bar",
-                    role: "status",
-                    "aria-label": "Active Board Auras & Modifiers",
-                    span { class: "preset-label",
-                        if total_steps == 0 {
-                            "Live Aura Frame:"
-                        } else {
-                            "Board Auras:"
+            if scope.show_modal_tabs {
+                if let Some(ref group) = modal_group {
+                    div {
+                        class: "modal-branch-bar",
+                        id: "modal-branch-tabs",
+                        role: "tablist",
+                        "aria-label": "{group.header_label}",
+                        span { class: "preset-label", "{group.header_label}" }
+                        if group.mode == ModalBranchMode::SequentialBullets {
+                            {
+                                let is_all_active = scope.effective_branch.is_none();
+                                let all_cls = if is_all_active {
+                                    "filter-chip branch-tab-btn active"
+                                } else {
+                                    "filter-chip branch-tab-btn"
+                                };
+                                let all_vec = group.scoped_visible_step_indices(
+                                    None,
+                                    scope.eff_start,
+                                    scope.eff_end,
+                                );
+                                let all_frames =
+                                    build_scoped_visible_frames(&visual_steps, &all_vec);
+                                let all_entry = group
+                                    .scoped_entry_step_for_selection(
+                                        None,
+                                        scope.eff_start,
+                                        scope.eff_end,
+                                    )
+                                    .unwrap_or(scope.eff_start);
+                                let entry_frame =
+                                    find_containing_visible_frame(&all_frames, all_entry)
+                                        .unwrap_or((all_entry, 1));
+                                let all_indices: Rc<[usize]> = Rc::from(all_vec);
+                                let mut eff_sig = active_effect_span;
+                                let mut filter_sig = branch_step_filter;
+                                rsx! {
+                                    button {
+                                        r#type: "button",
+                                        role: "tab",
+                                        "aria-selected": "{is_all_active}",
+                                        "data-branch-idx": "all",
+                                        class: "{all_cls}",
+                                        onclick: move |_| {
+                                            is_playing.set(false);
+                                            user_branch_choice.set(Some((card_id, total_steps, None)));
+                                            if let Some(ref mut esig) = eff_sig {
+                                                if active_tab_span.is_some() {
+                                                    esig.set(active_tab_span);
+                                                }
+                                            }
+                                            if let Some(ref mut fsig) = filter_sig {
+                                                fsig.set(Some(Rc::clone(&all_indices)));
+                                            }
+                                            active_step_idx.set(Some(entry_frame.0));
+                                            active_step_range.set(entry_frame);
+                                        },
+                                        "All (In Sequence)"
+                                    }
+                                }
+                            }
                         }
-                    }
-                    for (a_idx , item) in aura_state.summary_items.iter().enumerate() {
-                        span {
-                            key: "aura-chip-{a_idx}",
-                            class: "aura-status-chip {item.badge_class}",
-                            title: "{item.detail}",
-                            "{item.badge_label}: {item.zone_tag}"
+                        for (b_idx , branch) in group.branches.iter().enumerate() {
+                            {
+                                let is_active_branch = scope.effective_branch == Some(b_idx);
+                                let tab_cls = if is_active_branch {
+                                    "filter-chip branch-tab-btn active"
+                                } else {
+                                    "filter-chip branch-tab-btn"
+                                };
+                                let b_vec = group.scoped_visible_step_indices(
+                                    Some(b_idx),
+                                    scope.eff_start,
+                                    scope.eff_end,
+                                );
+                                let b_frames = build_scoped_visible_frames(&visual_steps, &b_vec);
+                                let entry_idx = group
+                                    .scoped_entry_step_for_selection(
+                                        Some(b_idx),
+                                        scope.eff_start,
+                                        scope.eff_end,
+                                    )
+                                    .unwrap_or(scope.eff_start);
+                                let entry_frame =
+                                    find_containing_visible_frame(&b_frames, entry_idx)
+                                        .unwrap_or((entry_idx, 1));
+                                let b_visible: Rc<[usize]> = Rc::from(b_vec);
+                                let mut eff_sig = active_effect_span;
+                                let mut filter_sig = branch_step_filter;
+                                rsx! {
+                                    button {
+                                        key: "branch-tab-{b_idx}",
+                                        r#type: "button",
+                                        role: "tab",
+                                        "aria-selected": "{is_active_branch}",
+                                        "data-branch-idx": "{b_idx}",
+                                        class: "{tab_cls}",
+                                        onclick: move |_| {
+                                            is_playing.set(false);
+                                            user_branch_choice.set(Some((card_id, total_steps, Some(b_idx))));
+                                            if let Some(ref mut esig) = eff_sig {
+                                                if active_tab_span.is_some() {
+                                                    esig.set(active_tab_span);
+                                                }
+                                            }
+                                            if let Some(ref mut fsig) = filter_sig {
+                                                fsig.set(Some(Rc::clone(&b_visible)));
+                                            }
+                                            active_step_idx.set(Some(entry_frame.0));
+                                            active_step_range.set(entry_frame);
+                                        },
+                                        "{branch.label}"
+                                    }
+                                }
+                            }
                         }
                     }
                 }
             }
 
-            if !visible_frames.is_empty() {
+            if !timeline_items.is_empty() {
                 div { class: "step-scrubber-bar", role: "group", "aria-label": "Step Scrubber Pills",
                     span { class: "preset-label", "Playthrough:" }
-                    for (f_idx , &(first_step , count)) in visible_frames.iter().enumerate() {
+                    for item in &timeline_items {
                         {
+                            let first_step = item.global_start;
+                            let count = item.count;
+                            let f_idx = item.frame_idx;
+                            let timing_slug = item.timing_slug();
                             let is_active_pill = (first_step..first_step + count)
                                 .any(|i| active_indices.contains(&i));
                             let pill_cls = if is_active_pill {
-                                "filter-chip step-pill active"
+                                format!("filter-chip step-pill step-pill-{timing_slug} active")
                             } else {
-                                "filter-chip step-pill"
+                                format!("filter-chip step-pill step-pill-{timing_slug}")
                             };
-                            let label = if count > 1 {
-                                format!(
-                                    "Steps {}–{} (Same Time)",
-                                    first_step + 1,
-                                    first_step + count
-                                )
-                            } else {
-                                format!("Step {}", first_step + 1)
-                            };
+                            let label = format_local_frame_pill_label(item.local_start, count);
+                            let indices_pill = Rc::clone(&visible_indices_rc);
+                            let mut eff_sig = active_effect_span;
+                            let mut filter_sig = branch_step_filter;
                             rsx! {
-                                button {
-                                    key: "frame-pill-{f_idx}",
-                                    r#type: "button",
-                                    class: "{pill_cls}",
-                                    "data-frame-idx": "{f_idx}",
-                                    onclick: move |_| {
-                                        is_playing.set(false);
-                                        active_step_idx.set(Some(first_step));
-                                        active_step_range.set((first_step, count));
-                                    },
-                                    "{label}"
+                                Fragment { key: "frame-item-{f_idx}",
+                                    if let Some(conn) = item.incoming_connector {
+                                        span {
+                                            class: "timeline-connector conn-{conn.css_slug()}",
+                                            "data-connector": "{conn.css_slug()}",
+                                            "aria-hidden": "true",
+                                            title: "{conn.tooltip()}",
+                                            "{conn.label()}"
+                                        }
+                                    }
+                                    button {
+                                        r#type: "button",
+                                        class: "{pill_cls}",
+                                        "data-frame-idx": "{f_idx}",
+                                        "data-local-step": "{item.local_start}",
+                                        "data-timing": "{timing_slug}",
+                                        onclick: move |_| {
+                                            is_playing.set(false);
+                                            if let Some(ref mut esig) = eff_sig {
+                                                if active_tab_span.is_some() {
+                                                    esig.set(active_tab_span);
+                                                }
+                                            }
+                                            if let Some(ref mut fsig) = filter_sig {
+                                                fsig.set(if needs_playback_filter {
+                                                    Some(Rc::clone(&indices_pill))
+                                                } else {
+                                                    None
+                                                });
+                                            }
+                                            active_step_idx.set(Some(first_step));
+                                            active_step_range.set((first_step, count));
+                                        },
+                                        "{label}"
+                                    }
                                 }
                             }
                         }
@@ -6612,6 +8459,167 @@ pub fn DuelBoardView(
             }
 
             div { class: "duel-board-wrapper",
+                {
+                    let (hud_mode_slug, hud_accent_cls) = match &hud_model {
+                        ActiveStepHudModel::Steps { items, .. } if items.len() == 1 => {
+                            let slug = items[0].timing_slug;
+                            ("single", match slug {
+                                "cost" => "hud-accent-cost",
+                                "cond" => "hud-accent-cond",
+                                _ => "hud-accent-effect",
+                            })
+                        }
+                        ActiveStepHudModel::Steps { .. } => ("multi", "hud-accent-effect"),
+                        ActiveStepHudModel::AuraSummary { .. } => ("aura", "hud-accent-aura"),
+                        ActiveStepHudModel::PassiveEmpty => ("passive", "hud-accent-passive"),
+                    };
+                    let is_steps_hud = matches!(hud_model, ActiveStepHudModel::Steps { .. });
+                    let active_timeline_idx = if is_steps_hud {
+                        timeline_items
+                            .iter()
+                            .position(|item| {
+                                item.global_start == range_start && item.count == range_count
+                            })
+                            .or_else(|| {
+                                timeline_items.iter().position(|item| {
+                                    range_start >= item.global_start
+                                        && range_start < item.global_start + item.count
+                                })
+                            })
+                    } else {
+                        None
+                    };
+                    let ghost_card_index_rc = if is_steps_hud && timeline_items.len() > 1 {
+                        card_index.map(|sig| sig())
+                    } else {
+                        None
+                    };
+                    rsx! {
+                        div {
+                            class: "board-active-step-hud {hud_accent_cls}",
+                            id: "board-active-step-hud",
+                            role: "region",
+                            "aria-label": "Active Step Narration",
+                            "aria-live": "polite",
+                            "data-hud-mode": "{hud_mode_slug}",
+                            div {
+                                key: "hud-frame-active",
+                                class: "hud-frame-layer hud-frame-active",
+                                match &hud_model {
+                                    ActiveStepHudModel::Steps {
+                                        effect_badge,
+                                        effect_badge_slug,
+                                        counter_label,
+                                        is_simultaneous,
+                                        items,
+                                    } => render_hud_steps_body(
+                                        effect_badge.as_deref(),
+                                        *effect_badge_slug,
+                                        counter_label,
+                                        *is_simultaneous,
+                                        items,
+                                        &visual_steps,
+                                        card_index,
+                                        None,
+                                        active_query,
+                                        card_id,
+                                        &card_name,
+                                        false,
+                                    ),
+                                    ActiveStepHudModel::AuraSummary { count_label, .. } => rsx! {
+                                        div { class: "hud-top-row",
+                                            div { class: "hud-context-left",
+                                                span { class: "hud-aura-heading", "Live Board Aura" }
+                                                span { class: "hud-context-sep", "aria-hidden": "true", "•" }
+                                                span { class: "hud-step-counter", "{count_label}" }
+                                            }
+                                            span { class: "hud-conj-pill hud-conj-sim", "Continuous Board State" }
+                                        }
+                                        div { class: "hud-aura-list",
+                                            for (a_idx , item) in aura_state.summary_items.iter().enumerate() {
+                                                div {
+                                                    key: "hud-aura-{a_idx}",
+                                                    class: "hud-aura-item",
+                                                    "data-aura-idx": "{a_idx}",
+                                                    div { class: "hud-aura-item-main",
+                                                        span { class: "{item.badge_class}", "{item.badge_label}" }
+                                                        strong { class: "hud-action-headline", "{item.title}" }
+                                                        if !item.detail.is_empty() {
+                                                            span { class: "hud-narration-sep", "aria-hidden": "true", "—" }
+                                                            span { class: "hud-action-subject", "{item.detail}" }
+                                                        }
+                                                    }
+                                                    code { class: "hud-route-chip", "{item.zone_tag}" }
+                                                }
+                                            }
+                                        }
+                                    },
+                                    ActiveStepHudModel::PassiveEmpty => rsx! {
+                                        div { class: "hud-top-row",
+                                            div { class: "hud-context-left",
+                                                span { class: "hud-aura-heading", "Passive / Continuous Effect" }
+                                                span { class: "hud-context-sep", "aria-hidden": "true", "•" }
+                                                span { class: "hud-action-subject", "No Zone Transition on Playmat" }
+                                            }
+                                        }
+                                    },
+                                }
+                            }
+                            if is_steps_hud && timeline_items.len() > 1 {
+                                for (t_idx , frame_item) in timeline_items.iter().enumerate() {
+                                    if active_timeline_idx != Some(t_idx) {
+                                        {
+                                            let ghost_model = build_active_step_hud_model(
+                                                &visual_steps,
+                                                &scope,
+                                                &actionable_tabs,
+                                                frame_item.global_start,
+                                                frame_item.count,
+                                                &all_chain_link_flags,
+                                                pendulum_step_count,
+                                                card_type,
+                                                &effect_step_starts,
+                                                &aura_state,
+                                            );
+                                            if let ActiveStepHudModel::Steps {
+                                                effect_badge,
+                                                effect_badge_slug,
+                                                counter_label,
+                                                is_simultaneous,
+                                                items,
+                                            } = ghost_model
+                                            {
+                                                rsx! {
+                                                    div {
+                                                        key: "hud-frame-ghost-{frame_item.frame_idx}",
+                                                        class: "hud-frame-layer hud-frame-ghost",
+                                                        "aria-hidden": "true",
+                                                        {render_hud_steps_body(
+                                                            effect_badge.as_deref(),
+                                                            effect_badge_slug,
+                                                            &counter_label,
+                                                            is_simultaneous,
+                                                            &items,
+                                                            &visual_steps,
+                                                            None,
+                                                            ghost_card_index_rc.as_deref(),
+                                                            active_query,
+                                                            card_id,
+                                                            &card_name,
+                                                            true,
+                                                        )}
+                                                    }
+                                                }
+                                            } else {
+                                                rsx! {}
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
                 svg {
                     id: "duel-board-svg",
                     view_box: "0 0 720 680",
@@ -7357,6 +9365,14 @@ pub fn DuelBoardView(
                             {render_token_spawn_svg(spawn)}
                         }
 
+                        if !or_junctions.is_empty() {
+                            g { id: "board-or-feeder-layer",
+                                for junction in &or_junctions {
+                                    {render_or_junction_feeders_svg(junction)}
+                                }
+                            }
+                        }
+
                         for arc in &arcs {
                             {render_transition_vfx_svg(arc)}
                         }
@@ -7378,6 +9394,9 @@ pub fn DuelBoardView(
                         }
 
                         g { id: "board-transition-badge-layer",
+                            for junction in &or_junctions {
+                                {render_or_junction_hub_svg(junction)}
+                            }
                             for arc in &arcs {
                                 if arc.show_badge {
                                     {
@@ -7532,6 +9551,24 @@ pub fn DuelBoardView(
                 }
             }
 
+            if show_separate_aura_bar {
+                div {
+                    class: "board-aura-bar",
+                    id: "board-aura-status-bar",
+                    role: "status",
+                    "aria-label": "Active Board Auras & Modifiers",
+                    span { class: "preset-label", "Board Auras:" }
+                    for (a_idx , item) in aura_state.summary_items.iter().enumerate() {
+                        span {
+                            key: "aura-chip-{a_idx}",
+                            class: "aura-status-chip {item.badge_class}",
+                            title: "{item.detail}",
+                            "{item.badge_label}: {item.zone_tag}"
+                        }
+                    }
+                }
+            }
+
             div { class: "visual-steps-list", id: "visual-steps-list",
                 if visual_steps.is_empty() {
                     if !aura_state.summary_items.is_empty() {
@@ -7557,7 +9594,7 @@ pub fn DuelBoardView(
                         }
                     }
                 } else {
-                    for &idx in &visible_step_indices {
+                    for (local_pos , &idx) in scope.visible_step_indices.iter().enumerate() {
                         {
                             let step = &visual_steps[idx];
                             let is_active = active_indices.contains(&idx);
@@ -7585,7 +9622,7 @@ pub fn DuelBoardView(
                                 effect_start_for(&effect_step_starts, idx)
                             };
                             let (step_heading, zone_str) = format_step_list_heading_and_zone(
-                                idx,
+                                local_pos,
                                 step,
                                 is_cl_step,
                                 idx < pendulum_step_count,
@@ -7600,17 +9637,33 @@ pub fn DuelBoardView(
                                 Some(ConjunctionKind::And) => "and (same time)",
                                 None => "",
                             };
-                            let all_steps = visual_steps.clone();
+                            let card_frame = find_containing_visible_frame(&scope.visible_frames, idx)
+                                .unwrap_or((idx, 1));
+                            let indices_card = Rc::clone(&visible_indices_rc);
+                            let mut eff_sig = active_effect_span;
+                            let mut filter_sig = branch_step_filter;
                             rsx! {
                                 div {
                                     key: "step-card-{idx}",
                                     class: "{card_cls}",
                                     "data-step-idx": "{idx}",
+                                    "data-local-step": "{local_pos + 1}",
                                     onclick: move |_| {
                                         is_playing.set(false);
-                                        let r = resolve_highlighted_step_range(&all_steps, idx, 1);
-                                        active_step_idx.set(Some(r.0));
-                                        active_step_range.set(r);
+                                        if let Some(ref mut esig) = eff_sig {
+                                            if active_tab_span.is_some() {
+                                                esig.set(active_tab_span);
+                                            }
+                                        }
+                                        if let Some(ref mut fsig) = filter_sig {
+                                            fsig.set(if needs_playback_filter {
+                                                Some(Rc::clone(&indices_card))
+                                            } else {
+                                                None
+                                            });
+                                        }
+                                        active_step_idx.set(Some(card_frame.0));
+                                        active_step_range.set(card_frame);
                                     },
                                     div { class: "step-card-main",
                                         div { class: "step-card-top",
@@ -7650,6 +9703,134 @@ pub fn DuelBoardView(
     }
 }
 
+/// Renders dashed candidate feeder curves and source anchor dots converging into a disjunctive
+/// `[ OR • Pick N ]` junction hub (painted below primary arcs, flying cards, and the hub pill).
+fn render_or_junction_feeders_svg(junction: &DisjunctiveOrJunction) -> Element {
+    rsx! {
+        g {
+            key: "{junction.key}-feeders",
+            class: "duel-or-junction-feeders",
+            "data-or-junction": "{junction.key}",
+            for (f_idx , feeder) in junction.feeders.iter().enumerate() {
+                g { key: "{junction.key}-feeder-{f_idx}",
+                    // Dark contrast backdrop halo so dashed amber feeder stays crisp over zone borders
+                    path {
+                        d: "{feeder.d_path}",
+                        fill: "none",
+                        stroke: "rgba(7, 11, 20, 0.84)",
+                        "stroke-width": "5.2",
+                        "stroke-linecap": "round",
+                    }
+                    // Marching amber dashed candidate path converging into the OR junction hub
+                    path {
+                        class: "duel-or-feeder-path",
+                        d: "{feeder.d_path}",
+                        fill: "none",
+                        stroke: "#F59E0B",
+                        "stroke-width": "2.2",
+                        "stroke-dasharray": "6 5",
+                        "stroke-linecap": "round",
+                        "stroke-opacity": "0.92",
+                    }
+                    // Candidate source anchor port ring
+                    circle {
+                        cx: "{feeder.src_x}",
+                        cy: "{feeder.src_y}",
+                        r: "5",
+                        fill: "#0B1120",
+                        stroke: "#F59E0B",
+                        "stroke-width": "1.5",
+                    }
+                    circle {
+                        cx: "{feeder.src_x}",
+                        cy: "{feeder.src_y}",
+                        r: "2.2",
+                        fill: "#FDE68A",
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Renders the foreground `[ OR • Pick N ]` junction hub pill cleanly above converging candidate
+/// feeders, primary arc halos, and flying card silhouettes.
+fn render_or_junction_hub_svg(junction: &DisjunctiveOrJunction) -> Element {
+    let x = junction.hub_x - junction.hub_w / 2;
+    let y = junction.hub_y - junction.hub_h / 2;
+    let w = junction.hub_w;
+    let h = junction.hub_h;
+    let rx = h / 2;
+    let left_pip_x = x + 9;
+    let right_pip_x = x + w - 9;
+    rsx! {
+        g {
+            key: "{junction.key}-hub",
+            class: "duel-or-junction-hub",
+            "data-or-label": "{junction.hub_label}",
+            "data-or-sources": "{junction.feeders.len()}",
+            "data-cost-or-target": if junction.is_cost_or_target { "true" } else { "false" },
+            // Outer ambient amber halo ring
+            rect {
+                x: "{x - 2}",
+                y: "{y - 2}",
+                width: "{w + 4}",
+                height: "{h + 4}",
+                rx: "{rx + 2}",
+                fill: "none",
+                stroke: "rgba(245, 158, 11, 0.32)",
+                "stroke-width": "3.2",
+            }
+            // High-contrast dark pill container
+            rect {
+                x: "{x}",
+                y: "{y}",
+                width: "{w}",
+                height: "{h}",
+                rx: "{rx}",
+                fill: "#0B1120",
+                stroke: "#F59E0B",
+                "stroke-width": "1.8",
+            }
+            // Subtle warm inner tint
+            rect {
+                x: "{x + 2}",
+                y: "{y + 2}",
+                width: "{w - 4}",
+                height: "{h - 4}",
+                rx: "{(rx - 2).max(2)}",
+                fill: "rgba(245, 158, 11, 0.13)",
+                stroke: "none",
+            }
+            // Left amber intake pip & right mechanic-colored outgoing pip
+            circle {
+                cx: "{left_pip_x}",
+                cy: "{junction.hub_y}",
+                r: "2.1",
+                fill: "#FBBF24",
+            }
+            circle {
+                cx: "{right_pip_x}",
+                cy: "{junction.hub_y}",
+                r: "2.1",
+                fill: "{junction.stroke_color}",
+            }
+            // Crisp junction choice label
+            text {
+                x: "{junction.hub_x}",
+                y: "{junction.hub_y + 3}",
+                "text-anchor": "middle",
+                fill: "#FEF3C7",
+                "font-size": "8.5",
+                "font-family": "monospace",
+                "font-weight": "800",
+                "letter-spacing": "0.02em",
+                "{junction.hub_label}"
+            }
+        }
+    }
+}
+
 /// Renders a mechanic-typed card-movement transition (`<animateMotion>` flying card silhouette,
 /// board-wipe wave, face-down mid-flight flip, origin & destination VFX, temporary-banish
 /// boomerang, Equip energy tether, and converging Extra Deck / Ritual material trails).
@@ -7669,8 +9850,10 @@ fn render_transition_vfx_svg(arc: &ArcTransition) -> Element {
             "data-face-down": if arc.is_face_down { "true" } else { "false" },
             "data-board-wipe": if arc.is_board_wipe { "true" } else { "false" },
 
-            // Origin mechanic VFX (shatter burst, tribute beam, search scan, column highlight, bounce ring)
-            {render_transition_origin_vfx_svg(arc)}
+            // Origin mechanic VFX (skipped when the primary arc departs from an OR junction hub)
+            if !arc.is_from_or_junction {
+                {render_transition_origin_vfx_svg(arc)}
+            }
 
             // Converging material trails, Equip tether, and Temporary Banish boomerang return loop
             {render_transition_extras_svg(arc)}
@@ -21166,9 +23349,21 @@ mod tests {
             "AA-ZEUS Step 4 must render exactly 1 deduplicated XyzStackVisual, got {}",
             ov.xyz_stacks.len()
         );
-        assert!(
-            ov.arcs.len() >= 3,
-            "AA-ZEUS Step 4 must emit attach arcs from Hand, Deck, and Extra Deck"
+        assert_eq!(
+            ov.or_junctions.len(),
+            1,
+            "AA-ZEUS Step 4 disjunctive Hand/Deck/Extra Deck XyzAttach must emit 1 OR junction hub"
+        );
+        assert_eq!(
+            ov.or_junctions[0].feeders.len(),
+            3,
+            "AA-ZEUS Step 4 OR junction must emit 3 candidate feeders (Hand, Deck, Extra Deck)"
+        );
+        assert_eq!(ov.or_junctions[0].hub_label, "OR • Pick 1");
+        assert_eq!(
+            ov.arcs.len(),
+            1,
+            "AA-ZEUS Step 4 must emit 1 primary XyzAttach arc departing from the OR junction hub"
         );
         let expected_stack_x = PLAYER_5SLOT_X[2];
         let expected_stack_y = board_zone_spec(BoardSide::Player, DuelZone::MonsterZone).slot_cy;
@@ -21179,15 +23374,22 @@ mod tests {
         );
         let expected_dst = (ov.arcs[0].dst_x, ov.arcs[0].dst_y);
         assert_eq!(expected_dst, (expected_stack_x, expected_stack_y + 14));
-        for arc in &ov.arcs {
-            assert_eq!(arc.kind, TransitionVisualKind::XyzAttach);
-            assert_eq!(
-                (arc.dst_x, arc.dst_y),
-                expected_dst,
-                "All candidate source attach arcs must converge to the exact same (dst_x, dst_y)"
-            );
-        }
+        assert_eq!(
+            (ov.arcs[0].src_x, ov.arcs[0].src_y),
+            (ov.or_junctions[0].hub_x, ov.or_junctions[0].hub_y)
+        );
+        assert_eq!(ov.arcs[0].kind, TransitionVisualKind::XyzAttach);
         let stack_rect = BadgeRect::from_center(expected_stack_x, expected_stack_y, 56, 72);
+        let hub_rect = BadgeRect::from_center(
+            ov.or_junctions[0].hub_x,
+            ov.or_junctions[0].hub_y,
+            ov.or_junctions[0].hub_w,
+            ov.or_junctions[0].hub_h,
+        );
+        assert!(
+            !hub_rect.intersects(&stack_rect, 0),
+            "AA-ZEUS Step 4 OR junction hub ({hub_rect:?}) collided with XyzStackVisual ({stack_rect:?})"
+        );
         for arc in &ov.arcs {
             if arc.show_badge && !arc.badge_text.is_empty() {
                 let badge_r = BadgeRect::from_center(arc.badge_x, arc.badge_y, arc.badge_w, 18);
@@ -21788,5 +23990,2854 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn effect_scoped_tabs_partitioning_clamping_and_fallback_invariants() {
+        use ygo_psct_core::gist::{extract_card_gist, EffectRecipe, RecipeLocation, RecipeWindow};
+        use ygo_psct_core::types::{Attribute, CardData, Race};
+
+        let compile_card_fixture = |id: u32, name: &str, ct: CardType, desc: &str| {
+            let doc = ygo_psct_core::compile_card_text(desc, Some(ct), None);
+            let steps: Vec<VisualStep> = doc.all_visual_steps().into_iter().cloned().collect();
+            let card = CardData {
+                id,
+                alias: 0,
+                conditional_alias: None,
+                name: name.to_string(),
+                card_type: ct,
+                atk: 0,
+                def: 0,
+                level: 0,
+                race: Race::empty(),
+                attribute: Attribute::empty(),
+                setcode: 0,
+                desc: desc.to_string(),
+                art: None,
+                release_date: 0,
+            };
+            let gist = extract_card_gist(&card, &doc, &steps);
+            let modal = extract_modal_branch_group(Some(&doc), &steps);
+            (doc, gist, steps, modal)
+        };
+
+        // 1. Big Welcome Labrynth: 2 actionable effects with disjoint clamped ranges
+        {
+            let (_doc, gist, steps, modal) = compile_card_fixture(
+                1225009,
+                "Big Welcome Labrynth",
+                CardType::TRAP,
+                "Special Summon 1 \"Labrynth\" monster from your hand, Deck, or GY, then return 1 monster you control to the hand. You can banish this card from your GY, then target 1 Fiend monster you control; return that card to the hand. You can only use 1 \"Big Welcome Labrynth\" effect per turn, and only once that turn.",
+            );
+            let tabs = derive_actionable_effect_tabs(Some(&gist), steps.len(), modal.as_ref());
+            assert_eq!(
+                tabs.len(),
+                2,
+                "Big Welcome Labrynth must partition into 2 actionable tabs, got {tabs:?}"
+            );
+            assert!(tabs[0].step_count > 0 && tabs[1].step_count > 0);
+            assert!(
+                tabs[0].step_start + tabs[0].step_count <= tabs[1].step_start,
+                "Actionable effect tabs must not overlap: {tabs:?}"
+            );
+            assert!(tabs[1].step_start + tabs[1].step_count <= steps.len());
+            assert_eq!(tabs[0].num_badge().as_deref(), Some("①"));
+            assert_eq!(tabs[1].num_badge().as_deref(), Some("②"));
+
+            // Scope for Effect 2 never includes Effect 1 steps
+            let scope_eff2 = resolve_playthrough_scope(
+                &steps,
+                &tabs,
+                modal.as_ref(),
+                Some(tabs[1].block_span),
+                (0, 1),
+                Some(0),
+                None,
+                1225009,
+            );
+            assert_eq!(scope_eff2.active_tab_idx, Some(1));
+            assert!(!scope_eff2.show_modal_tabs);
+            assert!(
+                scope_eff2
+                    .visible_step_indices
+                    .iter()
+                    .all(|&i| tabs[1].contains_step(i)),
+                "Effect 2 visible steps must stay strictly within Effect 2: {:?}",
+                scope_eff2.visible_step_indices
+            );
+        }
+
+        // 2. Red-Eyes Dark Dragoon: 0-step passive protection recipe excluded, 2 actionable effects kept
+        {
+            let (_doc, gist, steps, modal) = compile_card_fixture(
+                37818794,
+                "Red-Eyes Dark Dragoon",
+                CardType::MONSTER | CardType::FUSION | CardType::EFFECT,
+                "\"Dark Magician\" + \"Red-Eyes Black Dragon\" or 1 Dragon Effect Monster\nCannot be destroyed by card effects. Neither player can target this card with card effects. During your Main Phase: You can destroy 1 monster your opponent controls, and if you do, inflict damage to your opponent equal to that monster's original ATK. You can use this effect a number of times per turn up to the number of Normal Monsters used as Fusion Material for this card. Once per turn, when a card or effect is activated (Quick Effect): You can discard 1 card; negate the activation, and if you do, destroy that card, and if you do, this card gains 1000 ATK.",
+            );
+            assert!(
+                gist.recipes.iter().any(|r| r.step_count == 0),
+                "Dragoon fixture must include at least one 0-step passive protection recipe"
+            );
+            let tabs = derive_actionable_effect_tabs(Some(&gist), steps.len(), modal.as_ref());
+            assert!(
+                tabs.len() >= 2,
+                "Red-Eyes Dark Dragoon must expose >= 2 actionable tabs after excluding 0-step passive recipes: {tabs:?}"
+            );
+            assert!(tabs
+                .iter()
+                .all(|t| t.step_count > 0 && t.step_start + t.step_count <= steps.len()));
+            assert!(
+                tabs.iter().any(|t| t.badge_slug == "quick"),
+                "Dragoon actionable tabs must include its Quick Effect badge: {tabs:?}"
+            );
+        }
+
+        // 3. Pendulum card with Pendulum + Monster actionable effects
+        {
+            let (_doc, gist, steps, modal) = compile_card_fixture(
+                10000001,
+                "Performapal Trumpanda",
+                CardType::MONSTER | CardType::PENDULUM | CardType::EFFECT,
+                "[ Pendulum Effect ]\nOnce per turn: You can increase this card's Pendulum Scale by 1 (max. 12).\n----------------------------------------\n[ Monster Effect ]\nWhen your Pendulum Monster is targeted for an attack: You can negate the attack. You can only use this effect of \"Performapal Trumpanda\" once per turn.",
+            );
+            let tabs = derive_actionable_effect_tabs(Some(&gist), steps.len(), modal.as_ref());
+            assert!(
+                tabs.len() >= 2,
+                "Pendulum card with both Pendulum and Monster effects must produce >= 2 tabs: {tabs:?}"
+            );
+            assert!(tabs[0].is_pendulum);
+            assert_eq!(tabs[0].num_badge().as_deref(), Some("P①"));
+            assert_eq!(tabs[0].badge_label, "Pendulum");
+            assert!(!tabs[1].is_pendulum);
+            assert_eq!(tabs[1].num_badge().as_deref(), Some("①"));
+        }
+
+        // 4. Single-effect card (Pot of Desires): 1 actionable tab, no multi-effect tab bar needed
+        {
+            let (_doc, gist, steps, modal) = compile_card_fixture(
+                35261759,
+                "Pot of Desires",
+                CardType::SPELL,
+                "Banish 10 cards from the top of your Deck, face-down; draw 2 cards. You can only activate 1 \"Pot of Desires\" per turn.",
+            );
+            let tabs = derive_actionable_effect_tabs(Some(&gist), steps.len(), modal.as_ref());
+            assert_eq!(tabs.len(), 1);
+            let scope = resolve_playthrough_scope(
+                &steps,
+                &tabs,
+                modal.as_ref(),
+                None,
+                (0, 1),
+                Some(0),
+                None,
+                35261759,
+            );
+            assert_eq!(
+                scope.visible_step_indices,
+                (0..steps.len()).collect::<Vec<_>>()
+            );
+        }
+
+        // 5. 0-step passive card (Aria the Melodious Diva)
+        {
+            let (_doc, gist, steps, modal) = compile_card_fixture(
+                40502912,
+                "Aria the Melodious Diva",
+                CardType::MONSTER | CardType::EFFECT,
+                "While this Special Summoned card is on the field, \"Melodious\" monsters you control cannot be targeted by card effects, or be destroyed by battle.",
+            );
+            assert!(steps.is_empty());
+            let tabs = derive_actionable_effect_tabs(Some(&gist), steps.len(), modal.as_ref());
+            assert!(tabs.is_empty());
+            let scope = resolve_playthrough_scope(
+                &steps,
+                &tabs,
+                modal.as_ref(),
+                None,
+                (0, 0),
+                None,
+                None,
+                40502912,
+            );
+            assert!(scope.visible_step_indices.is_empty());
+            assert!(scope.visible_frames.is_empty());
+            assert!(!scope.show_modal_tabs);
+        }
+
+        // 6. Graceful fallback when gist is None & clamping when recipes exceed visual_steps.len()
+        {
+            let synthetic_steps = vec![
+                make_step(
+                    StepTiming::Cost,
+                    ActionKind::Move,
+                    Some(MoveReason::Discard),
+                    vec![DuelZone::Hand],
+                    Some(DuelZone::GY),
+                    CountSpec::Exact(1),
+                ),
+                make_step(
+                    StepTiming::Resolution,
+                    ActionKind::Move,
+                    Some(MoveReason::Draw),
+                    vec![DuelZone::Deck],
+                    Some(DuelZone::Hand),
+                    CountSpec::Exact(1),
+                ),
+            ];
+            let no_gist_tabs = derive_actionable_effect_tabs(None, synthetic_steps.len(), None);
+            assert!(no_gist_tabs.is_empty());
+            let fallback_scope = resolve_playthrough_scope(
+                &synthetic_steps,
+                &no_gist_tabs,
+                None,
+                None,
+                (0, 1),
+                Some(0),
+                None,
+                1,
+            );
+            assert_eq!(fallback_scope.visible_step_indices, vec![0, 1]);
+
+            let oversized_gist = CardGist {
+                role_mask: Default::default(),
+                callouts: Vec::new(),
+                recipes: vec![
+                    EffectRecipe {
+                        effect_index: None,
+                        is_pendulum: false,
+                        is_trap_gy_quick: false,
+                        window: RecipeWindow::Inherent,
+                        location: RecipeLocation::FieldOrDefault,
+                        block_span: Span { start: 0, end: 10 },
+                        step_start: 0,
+                        step_count: 99, // exceeds synthetic_steps.len()
+                        summary: "Special Summon".to_string(),
+                    },
+                    EffectRecipe {
+                        effect_index: Some(1),
+                        is_pendulum: false,
+                        is_trap_gy_quick: false,
+                        window: RecipeWindow::QuickEffect,
+                        location: RecipeLocation::FieldOrDefault,
+                        block_span: Span { start: 11, end: 20 },
+                        step_start: 50, // completely out of bounds
+                        step_count: 3,
+                        summary: "Out of range".to_string(),
+                    },
+                ],
+            };
+            let clamped =
+                derive_actionable_effect_tabs(Some(&oversized_gist), synthetic_steps.len(), None);
+            assert_eq!(clamped.len(), 1);
+            assert_eq!(clamped[0].step_start, 0);
+            assert_eq!(clamped[0].step_count, 2);
+            assert_eq!(clamped[0].num_badge(), None);
+            assert_eq!(clamped[0].badge_label, "Inherent");
+        }
+    }
+
+    #[test]
+    fn effect_scoping_composes_cleanly_with_modal_branch_groups() {
+        use ygo_psct_core::gist::extract_card_gist;
+        use ygo_psct_core::types::{Attribute, CardData, Race};
+
+        let compile_modal_fixture = |id: u32, name: &str, ct: CardType, desc: &str| {
+            let doc = ygo_psct_core::compile_card_text(desc, Some(ct), None);
+            let steps: Vec<VisualStep> = doc.all_visual_steps().into_iter().cloned().collect();
+            let card = CardData {
+                id,
+                alias: 0,
+                conditional_alias: None,
+                name: name.to_string(),
+                card_type: ct,
+                atk: 0,
+                def: 0,
+                level: 0,
+                race: Race::empty(),
+                attribute: Attribute::empty(),
+                setcode: 0,
+                desc: desc.to_string(),
+                art: None,
+                release_date: 0,
+            };
+            let gist = extract_card_gist(&card, &doc, &steps);
+            let modal = extract_modal_branch_group(Some(&doc), &steps);
+            (doc, gist, steps, modal)
+        };
+
+        // 1. Arrive in Light: Effect 1 is non-modal placement; modal effect owns 2 exclusive bullets.
+        {
+            let id = 86016245u32;
+            let (_doc, gist, steps, modal) = compile_modal_fixture(
+                id,
+                "Arrive in Light",
+                CardType::SPELL | CardType::CONTINUOUS,
+                "When this card is activated: Place 1 Level 1 Dragon monster from your hand or Deck on top of the Deck. Neither player can return \"Stardust Dragon\", or a Synchro Monster that lists \"Stardust Dragon\" in its text, from the field to the Extra Deck. If a Synchro Monster(s) is Special Summoned (except during the Damage Step): You can apply 1 of these effects, but you cannot apply that same effect of \"Arrive in Light\" again this turn.\n● Draw 1 card.\n● Special Summon 1 Tuner from your hand.",
+            );
+            let group = modal
+                .as_ref()
+                .expect("Arrive in Light must emit ModalBranchGroup");
+            let tabs = derive_actionable_effect_tabs(Some(&gist), steps.len(), Some(group));
+            assert_eq!(
+                tabs.len(),
+                2,
+                "Arrive in Light must have 2 actionable tabs (activation placement + modal trigger): {tabs:?}"
+            );
+
+            // Selecting Effect 1 (non-modal): modal tabs hidden, strictly Effect 1 steps visible.
+            let scope_eff1 = resolve_playthrough_scope(
+                &steps,
+                &tabs,
+                Some(group),
+                Some(tabs[0].block_span),
+                (tabs[0].step_start, 1),
+                Some(tabs[0].step_start),
+                None,
+                id,
+            );
+            assert_eq!(scope_eff1.active_tab_idx, Some(0));
+            assert!(
+                !scope_eff1.show_modal_tabs,
+                "Arrive in Light Effect 1 must NOT show Effect 2's modal branch tabs"
+            );
+            assert!(scope_eff1
+                .visible_step_indices
+                .iter()
+                .all(|&i| tabs[0].contains_step(i)));
+
+            // Selecting Effect 2 (modal) from Effect 1 (or via whole-effect recipe click):
+            // modal tabs shown, Option 1 and Option 2 stay inside Effect 2 and NEVER leak Effect 1!
+            let scope_opt0 = resolve_playthrough_scope(
+                &steps,
+                &tabs,
+                Some(group),
+                Some(tabs[1].block_span),
+                (tabs[0].step_start, 1),
+                Some(tabs[0].step_start),
+                Some((id, steps.len(), Some(0))),
+                id,
+            );
+            let scope_opt1 = resolve_playthrough_scope(
+                &steps,
+                &tabs,
+                Some(group),
+                Some(tabs[1].block_span),
+                (tabs[0].step_start, 1),
+                Some(tabs[0].step_start),
+                Some((id, steps.len(), Some(1))),
+                id,
+            );
+            // Also verify whole-effect range from CardDossierView (`(step_start, step_count)`) preserves stored Option 2
+            let scope_opt1_whole = resolve_playthrough_scope(
+                &steps,
+                &tabs,
+                Some(group),
+                Some(tabs[1].block_span),
+                (tabs[1].step_start, tabs[1].step_count),
+                Some(tabs[1].step_start),
+                Some((id, steps.len(), Some(1))),
+                id,
+            );
+            assert_eq!(
+                scope_opt1_whole.visible_step_indices,
+                scope_opt1.visible_step_indices
+            );
+            assert_eq!(scope_opt0.active_tab_idx, Some(1));
+            assert!(scope_opt0.show_modal_tabs);
+            assert!(scope_opt1.show_modal_tabs);
+            assert_ne!(
+                scope_opt0.visible_step_indices,
+                scope_opt1.visible_step_indices
+            );
+            for &i in &scope_opt0.visible_step_indices {
+                assert!(
+                    tabs[1].contains_step(i),
+                    "Option 1 leaked step {i} outside modal effect {:?}",
+                    tabs[1]
+                );
+                assert!(!tabs[0].contains_step(i));
+            }
+            for &i in &scope_opt1.visible_step_indices {
+                assert!(
+                    tabs[1].contains_step(i),
+                    "Option 2 leaked step {i} outside modal effect {:?}",
+                    tabs[1]
+                );
+                assert!(!tabs[0].contains_step(i));
+            }
+        }
+
+        // 2. Triple Tactics Talent: pure exclusive modal card
+        {
+            let id = 25311006u32;
+            let (_doc, gist, steps, modal) = compile_modal_fixture(
+                id,
+                "Triple Tactics Talent",
+                CardType::SPELL,
+                "If your opponent has activated a monster effect during your Main Phase this turn: Activate 1 of these effects;\n● Draw 2 cards.\n● Take control of 1 monster your opponent controls until the End Phase.\n● Look at your opponent's hand, and choose 1 card from it to shuffle into the Deck.\nYou can only activate 1 \"Triple Tactics Talent\" per turn.",
+            );
+            let group = modal.as_ref().expect("Triple Tactics Talent modal group");
+            let tabs = derive_actionable_effect_tabs(Some(&gist), steps.len(), Some(group));
+            assert_eq!(tabs.len(), 1);
+            let b0_step = group.branches[0].step_indices[0];
+            let b2_step = group.branches[2].step_indices[0];
+            let s0 = resolve_playthrough_scope(
+                &steps,
+                &tabs,
+                Some(group),
+                None,
+                (b0_step, 1),
+                Some(b0_step),
+                Some((id, steps.len(), Some(0))),
+                id,
+            );
+            let s2 = resolve_playthrough_scope(
+                &steps,
+                &tabs,
+                Some(group),
+                None,
+                (b2_step, 1),
+                Some(b2_step),
+                Some((id, steps.len(), Some(2))),
+                id,
+            );
+            assert!(s0.show_modal_tabs && s2.show_modal_tabs);
+            assert!(!s0.visible_step_indices.is_empty() && !s2.visible_step_indices.is_empty());
+            assert!(s0
+                .visible_step_indices
+                .iter()
+                .all(|i| !s2.visible_step_indices.contains(i)));
+            // External clause click on Branch 0 step while Branch 2 is stored auto-switches to Branch 0
+            let s_ext = resolve_playthrough_scope(
+                &steps,
+                &tabs,
+                Some(group),
+                None,
+                (b0_step, 1),
+                Some(b0_step),
+                Some((id, steps.len(), Some(2))),
+                id,
+            );
+            assert_eq!(s_ext.effective_branch, Some(0));
+        }
+
+        // 3. Agave Dragon: sequential bullets default to All (`None`) + per-bullet isolation
+        {
+            let id = 11302671u32;
+            let (_doc, gist, steps, modal) = compile_modal_fixture(
+                id,
+                "Agave Dragon",
+                CardType::MONSTER | CardType::LINK | CardType::EFFECT,
+                "2+ monsters, except Tokens\nIf this card is Link Summoned: You can apply these effects in sequence, depending on the Types of monsters in the GYs (skip over any that do not apply). You can only use this effect of \"Agave Dragon\" once per turn.\n● Inflict 100 damage to your opponent for each Dragon.\n● Gain 200 LP for each Dinosaur.\n● All monsters your opponent currently controls lose 300 ATK for each Sea Serpent.\n● This card gains 400 ATK for each Wyrm.",
+            );
+            let group = modal.as_ref().expect("Agave Dragon sequential modal group");
+            let tabs = derive_actionable_effect_tabs(Some(&gist), steps.len(), Some(group));
+            let s_all = resolve_playthrough_scope(
+                &steps,
+                &tabs,
+                Some(group),
+                None,
+                (0, 1),
+                Some(0),
+                None,
+                id,
+            );
+            let b1_step = group.branches[1].step_indices[0];
+            let s_b1 = resolve_playthrough_scope(
+                &steps,
+                &tabs,
+                Some(group),
+                None,
+                (b1_step, 1),
+                Some(b1_step),
+                Some((id, steps.len(), Some(1))),
+                id,
+            );
+            assert!(s_all.show_modal_tabs && s_b1.show_modal_tabs);
+            assert_eq!(s_all.effective_branch, None);
+            assert_eq!(s_b1.effective_branch, Some(1));
+            assert!(s_b1.visible_step_indices.len() < s_all.visible_step_indices.len());
+        }
+
+        // 4. Time Wizard: Coin Toss RNG outcomes remain unified under one playthrough with both branches intact
+        {
+            let id = 71625222u32;
+            let (_doc, gist, steps, modal) = compile_modal_fixture(
+                id,
+                "Time Wizard",
+                CardType::MONSTER | CardType::EFFECT,
+                "Once per turn: You can toss a coin and call it. If you call it right, destroy all monsters your opponent controls. If you call it wrong, destroy as many monsters you control as possible, and if you do, take damage equal to half the total ATK those destroyed monsters had while face-up on the field.",
+            );
+            let group = modal.as_ref().expect("Time Wizard RNG modal group");
+            let tabs = derive_actionable_effect_tabs(Some(&gist), steps.len(), Some(group));
+            assert_eq!(
+                tabs.len(),
+                1,
+                "Time Wizard RNG outcomes must coalesce into 1 unified playthrough tab: {tabs:?}"
+            );
+            let heads = resolve_playthrough_scope(
+                &steps,
+                &tabs,
+                Some(group),
+                None,
+                (0, 1),
+                Some(0),
+                Some((id, steps.len(), Some(0))),
+                id,
+            );
+            let tails = resolve_playthrough_scope(
+                &steps,
+                &tabs,
+                Some(group),
+                None,
+                (0, 1),
+                Some(0),
+                Some((id, steps.len(), Some(1))),
+                id,
+            );
+            assert!(heads.show_modal_tabs && tails.show_modal_tabs);
+            let coin_step = group.shared_prefix_indices[0];
+            assert!(heads.visible_step_indices.contains(&coin_step));
+            assert!(tails.visible_step_indices.contains(&coin_step));
+            assert_ne!(heads.visible_step_indices, tails.visible_step_indices);
+            // Local timeline for Tails must start at Step 1 and label simultaneous burn as Steps 2–3 (Same Time)
+            let tails_timeline = build_timeline_items(&steps, &tails.visible_frames);
+            assert!(!tails_timeline.is_empty());
+            assert_eq!(tails_timeline[0].local_start, 1);
+            assert_eq!(
+                format_local_frame_pill_label(
+                    tails_timeline[0].local_start,
+                    tails_timeline[0].count
+                ),
+                "Step 1"
+            );
+        }
+    }
+
+    #[test]
+    fn connected_psct_timeline_local_numbering_and_connector_invariants() {
+        // 1. Verify every structured connector variant from StepTiming + ConjunctionKind
+        let s_cond = make_step(
+            StepTiming::Condition,
+            ActionKind::Move,
+            None,
+            vec![DuelZone::MonsterZone],
+            Some(DuelZone::GY),
+            CountSpec::Exact(1),
+        );
+        let s_cost = make_step(
+            StepTiming::Cost,
+            ActionKind::Move,
+            Some(MoveReason::Discard),
+            vec![DuelZone::Hand],
+            Some(DuelZone::GY),
+            CountSpec::Exact(1),
+        );
+        let s_target = make_step(
+            StepTiming::Target,
+            ActionKind::Target,
+            None,
+            vec![DuelZone::MonsterZone],
+            None,
+            CountSpec::Exact(1),
+        );
+        let s_res = make_step(
+            StepTiming::Resolution,
+            ActionKind::Move,
+            Some(MoveReason::Destroy),
+            vec![DuelZone::MonsterZone],
+            Some(DuelZone::GY),
+            CountSpec::Exact(1),
+        );
+        let mut s_then = make_step(
+            StepTiming::Resolution,
+            ActionKind::Move,
+            Some(MoveReason::Draw),
+            vec![DuelZone::Deck],
+            Some(DuelZone::Hand),
+            CountSpec::Exact(1),
+        );
+        s_then.conjunction = Some(ConjunctionKind::Then);
+        let mut s_after = make_step(
+            StepTiming::Resolution,
+            ActionKind::ChangeStat,
+            None,
+            vec![DuelZone::MonsterZone],
+            None,
+            CountSpec::Exact(1),
+        );
+        s_after.conjunction = Some(ConjunctionKind::AlsoAfterThat);
+        let mut s_and = make_step(
+            StepTiming::Resolution,
+            ActionKind::ChangeStat,
+            None,
+            vec![DuelZone::MonsterZone],
+            None,
+            CountSpec::Exact(1),
+        );
+        s_and.conjunction = Some(ConjunctionKind::AndIfYouDo);
+        let s_plain = make_step(
+            StepTiming::Resolution,
+            ActionKind::Move,
+            Some(MoveReason::Return),
+            vec![DuelZone::MonsterZone],
+            Some(DuelZone::Hand),
+            CountSpec::Exact(1),
+        );
+
+        let steps = vec![
+            s_cond, s_cost, s_target, s_res, s_then, s_after, s_and, s_plain,
+        ];
+        assert_eq!(
+            derive_timeline_connector(&steps, (0, 1), (1, 1)),
+            TimelineConnectorKind::ConditionColon
+        );
+        assert_eq!(
+            derive_timeline_connector(&steps, (1, 1), (2, 1)),
+            TimelineConnectorKind::Arrow
+        );
+        assert_eq!(
+            derive_timeline_connector(&steps, (1, 1), (3, 1)),
+            TimelineConnectorKind::CostSemicolon
+        );
+        assert_eq!(
+            derive_timeline_connector(&steps, (2, 1), (3, 1)),
+            TimelineConnectorKind::CostSemicolon
+        );
+        assert_eq!(
+            derive_timeline_connector(&steps, (3, 1), (4, 1)),
+            TimelineConnectorKind::Then
+        );
+        assert_eq!(
+            derive_timeline_connector(&steps, (4, 1), (5, 1)),
+            TimelineConnectorKind::AfterThat
+        );
+        assert_eq!(
+            derive_timeline_connector(&steps, (5, 1), (6, 1)),
+            TimelineConnectorKind::ConjunctionAmp
+        );
+        assert_eq!(
+            derive_timeline_connector(&steps, (6, 1), (7, 1)),
+            TimelineConnectorKind::Arrow
+        );
+
+        // 2. Local per-effect numbering starts at 1 even when global step_start > 0,
+        //    and simultaneous frames format as `Steps X–Y (Same Time)`.
+        let frames_starting_at_global_2 = vec![(2, 1), (3, 1), (5, 2)];
+        let timeline = build_timeline_items(&steps, &frames_starting_at_global_2);
+        assert_eq!(timeline.len(), 3);
+        assert_eq!(timeline[0].local_start, 1);
+        assert_eq!(timeline[0].incoming_connector, None);
+        assert_eq!(
+            format_local_frame_pill_label(timeline[0].local_start, timeline[0].count),
+            "Step 1"
+        );
+
+        assert_eq!(timeline[1].local_start, 2);
+        assert_eq!(
+            timeline[1].incoming_connector,
+            Some(TimelineConnectorKind::CostSemicolon)
+        );
+        assert_eq!(
+            format_local_frame_pill_label(timeline[1].local_start, timeline[1].count),
+            "Step 2"
+        );
+
+        assert_eq!(timeline[2].local_start, 3);
+        assert_eq!(timeline[2].count, 2);
+        assert_eq!(
+            timeline[2].incoming_connector,
+            Some(TimelineConnectorKind::AfterThat)
+        );
+        assert_eq!(
+            format_local_frame_pill_label(timeline[2].local_start, timeline[2].count),
+            "Steps 3–4 (Same Time)"
+        );
+
+        // 3. Compiled multi-effect card: Big Welcome Labrynth Effect 2 starts at local Step 1
+        //    and emits a `;` connector transitioning out of Cost/Target into Resolution.
+        let bw_desc = "Special Summon 1 \"Labrynth\" monster from your hand, Deck, or GY, then return 1 monster you control to the hand. You can banish this card from your GY, then target 1 Fiend monster you control; return that card to the hand.";
+        let bw_doc = ygo_psct_core::compile_card_text(bw_desc, Some(CardType::TRAP), None);
+        let bw_steps: Vec<VisualStep> = bw_doc.all_visual_steps().into_iter().cloned().collect();
+        let bw_card = ygo_psct_core::types::CardData {
+            id: 1225009,
+            alias: 0,
+            conditional_alias: None,
+            name: "Big Welcome Labrynth".to_string(),
+            card_type: CardType::TRAP,
+            atk: 0,
+            def: 0,
+            level: 0,
+            race: ygo_psct_core::types::Race::empty(),
+            attribute: ygo_psct_core::types::Attribute::empty(),
+            setcode: 0,
+            desc: bw_desc.to_string(),
+            art: None,
+            release_date: 0,
+        };
+        let bw_gist = ygo_psct_core::gist::extract_card_gist(&bw_card, &bw_doc, &bw_steps);
+        let bw_tabs = derive_actionable_effect_tabs(Some(&bw_gist), bw_steps.len(), None);
+        assert_eq!(bw_tabs.len(), 2);
+
+        let eff1_scope = resolve_playthrough_scope(
+            &bw_steps,
+            &bw_tabs,
+            None,
+            Some(bw_tabs[0].block_span),
+            (0, 1),
+            Some(0),
+            None,
+            1225009,
+        );
+        let eff1_tl = build_timeline_items(&bw_steps, &eff1_scope.visible_frames);
+        assert_eq!(eff1_tl[0].local_start, 1);
+        assert!(
+            eff1_tl
+                .iter()
+                .any(|item| item.incoming_connector == Some(TimelineConnectorKind::Then)),
+            "Big Welcome Labrynth Effect 1 must render a `then` connector: {eff1_tl:?}"
+        );
+
+        let eff2_scope = resolve_playthrough_scope(
+            &bw_steps,
+            &bw_tabs,
+            None,
+            Some(bw_tabs[1].block_span),
+            (bw_tabs[1].step_start, 1),
+            Some(bw_tabs[1].step_start),
+            None,
+            1225009,
+        );
+        let eff2_tl = build_timeline_items(&bw_steps, &eff2_scope.visible_frames);
+        assert!(bw_tabs[1].step_start > 0);
+        assert_eq!(
+            eff2_tl[0].local_start,
+            1,
+            "Effect 2 must restart local step numbering at 1, not global {}",
+            bw_tabs[1].step_start + 1
+        );
+        assert!(
+            eff2_tl
+                .iter()
+                .any(|item| item.incoming_connector == Some(TimelineConnectorKind::CostSemicolon)),
+            "Big Welcome Labrynth Effect 2 must render a `;` connector into Resolution: {eff2_tl:?}"
+        );
+        for &idx in &eff2_scope.visible_step_indices {
+            let containing = find_containing_visible_frame(&eff2_scope.visible_frames, idx)
+                .expect("every visible step must belong to a visible frame");
+            assert!(idx >= containing.0 && idx < containing.0 + containing.1);
+        }
+    }
+
+    #[test]
+    fn bidirectional_effect_span_sync_and_vdom_render_contract() {
+        use crate::components::card_hover_preview::tests::TestDom;
+        use dioxus::dioxus_core::VirtualDom;
+        use ygo_psct_core::gist::extract_card_gist;
+        use ygo_psct_core::types::{Attribute, CardData, Race};
+
+        let desc = "When this card is activated: Place 1 Level 1 Dragon monster from your hand or Deck on top of the Deck. Neither player can return \"Stardust Dragon\", or a Synchro Monster that lists \"Stardust Dragon\" in its text, from the field to the Extra Deck. If a Synchro Monster(s) is Special Summoned (except during the Damage Step): You can apply 1 of these effects, but you cannot apply that same effect of \"Arrive in Light\" again this turn.\n● Draw 1 card.\n● Special Summon 1 Tuner from your hand.";
+        let ct = CardType::SPELL | CardType::CONTINUOUS;
+        let doc = ygo_psct_core::compile_card_text(desc, Some(ct), None);
+        let steps: Vec<VisualStep> = doc.all_visual_steps().into_iter().cloned().collect();
+        let card = CardData {
+            id: 86016245,
+            alias: 0,
+            conditional_alias: None,
+            name: "Arrive in Light".to_string(),
+            card_type: ct,
+            atk: 0,
+            def: 0,
+            level: 0,
+            race: Race::empty(),
+            attribute: Attribute::empty(),
+            setcode: 0,
+            desc: desc.to_string(),
+            art: None,
+            release_date: 0,
+        };
+        let gist = extract_card_gist(&card, &doc, &steps);
+        let modal = extract_modal_branch_group(Some(&doc), &steps);
+        let tabs = derive_actionable_effect_tabs(Some(&gist), steps.len(), modal.as_ref());
+        assert_eq!(tabs.len(), 2);
+
+        let passive_span = gist
+            .recipes
+            .iter()
+            .find(|r| r.step_count == 0)
+            .map(|r| r.block_span)
+            .expect("Arrive in Light must include a 0-step passive recipe");
+
+        // 1. active_effect_span takes priority when matching an actionable tab
+        assert_eq!(
+            resolve_active_effect_tab_index(
+                &tabs,
+                Some(tabs[1].block_span),
+                (tabs[0].step_start, 1),
+                Some(tabs[0].step_start),
+                steps.len()
+            ),
+            Some(1)
+        );
+        // 2. When PsctInspectorView clears active_effect_span on clause click/hover, step range/idx resolves tab
+        assert_eq!(
+            resolve_active_effect_tab_index(
+                &tabs,
+                None,
+                (tabs[1].step_start, 1),
+                Some(tabs[1].step_start),
+                steps.len()
+            ),
+            Some(1)
+        );
+        // 3. Clicking a 0-step passive recipe (span=passive, step=None/(0,0)) falls back safely to tab 0
+        assert_eq!(
+            resolve_active_effect_tab_index(&tabs, Some(passive_span), (0, 0), None, steps.len()),
+            Some(0)
+        );
+        // 4. Hovering a 0-step passive recipe while inspecting tab 1 keeps tab 1 stable
+        assert_eq!(
+            resolve_active_effect_tab_index(
+                &tabs,
+                Some(passive_span),
+                (tabs[1].step_start, 1),
+                Some(tabs[1].step_start),
+                steps.len()
+            ),
+            Some(1)
+        );
+
+        // 5. VirtualDom render verification: switching active_effect_span toggles #modal-branch-tabs
+        //    and renders #effect-selector-tabs with local per-effect step pills.
+        #[derive(Props, Clone)]
+        struct EffectSyncHarnessProps {
+            visual_steps: Rc<[VisualStep]>,
+            document: Rc<CardDocument>,
+            gist: Rc<CardGist>,
+            initial_span: Option<Span>,
+            initial_step: usize,
+        }
+        impl PartialEq for EffectSyncHarnessProps {
+            fn eq(&self, other: &Self) -> bool {
+                Rc::ptr_eq(&self.visual_steps, &other.visual_steps)
+                    && self.initial_span == other.initial_span
+                    && self.initial_step == other.initial_step
+            }
+        }
+
+        #[component]
+        fn EffectSyncHarness(props: EffectSyncHarnessProps) -> Element {
+            let active_step_idx = use_signal(|| Some(props.initial_step));
+            let active_step_range = use_signal(|| (props.initial_step, 1usize));
+            let active_effect_span = use_signal(|| props.initial_span);
+            let active_query = use_signal(|| None::<ActiveRequirementQuery>);
+            let is_playing = use_signal(|| false);
+            rsx! {
+                DuelBoardView {
+                    visual_steps: props.visual_steps,
+                    active_step_idx,
+                    active_step_range,
+                    active_query,
+                    is_playing,
+                    card_id: 86016245,
+                    card_name: "Arrive in Light".to_string(),
+                    card_type: Some(CardType::SPELL | CardType::CONTINUOUS),
+                    document: Some(props.document),
+                    gist: Some(props.gist),
+                    active_effect_span: Some(active_effect_span),
+                }
+            }
+        }
+
+        let steps_rc: Rc<[VisualStep]> = Rc::from(steps);
+        let doc_rc = Rc::new(doc);
+        let gist_rc = Rc::new(gist);
+
+        // Render with Effect 1 active -> #effect-selector-tabs present, #modal-branch-tabs ABSENT.
+        let mut vdom_eff1 = VirtualDom::new_with_props(
+            EffectSyncHarness,
+            EffectSyncHarnessProps {
+                visual_steps: Rc::clone(&steps_rc),
+                document: Rc::clone(&doc_rc),
+                gist: Rc::clone(&gist_rc),
+                initial_span: Some(tabs[0].block_span),
+                initial_step: tabs[0].step_start,
+            },
+        );
+        let mut dom_eff1 = TestDom::new();
+        vdom_eff1.rebuild(&mut dom_eff1);
+        assert!(
+            !dom_eff1
+                .find_by_attr(0, "id", Some("effect-selector-tabs"))
+                .is_empty(),
+            "Arrive in Light must render #effect-selector-tabs"
+        );
+        assert!(
+            dom_eff1
+                .find_by_attr(0, "id", Some("modal-branch-tabs"))
+                .is_empty(),
+            "Arrive in Light Effect 1 must NOT render #modal-branch-tabs"
+        );
+
+        // Render with Effect 2 (modal) active -> BOTH #effect-selector-tabs and #modal-branch-tabs present.
+        let mut vdom_eff2 = VirtualDom::new_with_props(
+            EffectSyncHarness,
+            EffectSyncHarnessProps {
+                visual_steps: Rc::clone(&steps_rc),
+                document: Rc::clone(&doc_rc),
+                gist: Rc::clone(&gist_rc),
+                initial_span: Some(tabs[1].block_span),
+                initial_step: tabs[1].step_start,
+            },
+        );
+        let mut dom_eff2 = TestDom::new();
+        vdom_eff2.rebuild(&mut dom_eff2);
+        assert!(
+            !dom_eff2
+                .find_by_attr(0, "id", Some("effect-selector-tabs"))
+                .is_empty(),
+            "Arrive in Light Effect 2 must render #effect-selector-tabs"
+        );
+        assert!(
+            !dom_eff2
+                .find_by_attr(0, "id", Some("modal-branch-tabs"))
+                .is_empty(),
+            "Arrive in Light Effect 2 must render #modal-branch-tabs"
+        );
+    }
+
+    #[test]
+    fn active_step_hud_model_covers_single_multi_effect_simultaneous_modal_and_zero_step_auras() {
+        use ygo_psct_core::gist::extract_card_gist;
+        use ygo_psct_core::types::{Attribute, CardData, Race};
+
+        let make_card = |id: u32, name: &str, card_type: CardType, desc: &str| CardData {
+            id,
+            alias: 0,
+            conditional_alias: None,
+            name: name.to_string(),
+            card_type,
+            atk: 0,
+            def: 0,
+            level: 0,
+            race: Race::empty(),
+            attribute: Attribute::empty(),
+            setcode: 0,
+            desc: desc.to_string(),
+            art: None,
+            release_date: 0,
+        };
+
+        // Helper to build the HUD model for a compiled card at a given scope & frame.
+        let build_hud_for = |card: &CardData,
+                             effect_tab_idx: Option<usize>,
+                             branch_choice: Option<usize>,
+                             frame_pos: usize| {
+            let doc = ygo_psct_core::compile_card_text(&card.desc, Some(card.card_type), None);
+            let steps: Vec<VisualStep> = doc.all_visual_steps().into_iter().cloned().collect();
+            let gist = extract_card_gist(card, &doc, &steps);
+            let modal = extract_modal_branch_group(Some(&doc), &steps);
+            let tabs = derive_actionable_effect_tabs(Some(&gist), steps.len(), modal.as_ref());
+            let selected_span = effect_tab_idx
+                .and_then(|i| tabs.get(i))
+                .map(|t| t.block_span);
+            let stored_branch = branch_choice.map(|b| (card.id, steps.len(), Some(b)));
+            let scope = resolve_playthrough_scope(
+                &steps,
+                &tabs,
+                modal.as_ref(),
+                selected_span,
+                (0, 0),
+                None,
+                stored_branch,
+                card.id,
+            );
+            let (range_start, range_count) = scope
+                .visible_frames
+                .get(frame_pos)
+                .copied()
+                .unwrap_or((0, 0));
+            let flags = resolve_chain_link_step_flags(&[], &steps);
+            let pend_count = count_pendulum_visual_steps(&doc);
+            let eff_starts = collect_effect_step_starts(&doc);
+            let aura = extract_board_aura_state(
+                Some(&doc),
+                Some(&gist),
+                &steps,
+                Some(card.card_type),
+                (range_start, range_count),
+            );
+            let model = build_active_step_hud_model(
+                &steps,
+                &scope,
+                &tabs,
+                range_start,
+                range_count,
+                &flags,
+                pend_count,
+                Some(card.card_type),
+                &eff_starts,
+                &aura,
+            );
+            (model, scope, tabs, aura, steps)
+        };
+
+        // 1. Single-effect card: Branded Fusion -> concise local counter, controller-aware route chip
+        let branded_fusion = make_card(
+            44362883,
+            "Branded Fusion",
+            CardType::SPELL,
+            "Fusion Summon 1 Fusion Monster that mentions \"Fallen of Albaz\" as material from your Extra Deck, using 2 monsters from your hand, Deck, or field as Fusion Material. You cannot Special Summon monsters from the Extra Deck, except Fusion Monsters, the turn you activate this card. You can only activate 1 \"Branded Fusion\" per turn.",
+        );
+        let (bf_hud, bf_scope, bf_tabs, _, bf_steps) =
+            build_hud_for(&branded_fusion, None, None, 0);
+        assert_eq!(bf_tabs.len(), 1);
+        match bf_hud {
+            ActiveStepHudModel::Steps {
+                effect_badge,
+                counter_label,
+                items,
+                ..
+            } => {
+                assert!(
+                    effect_badge.is_none(),
+                    "Single Activate spell should omit redundant Activate badge, got {effect_badge:?}"
+                );
+                assert!(
+                    counter_label.starts_with("Step 1 of "),
+                    "Single-effect HUD counter must start at Step 1: {counter_label}"
+                );
+                assert_eq!(items.len(), 1);
+                assert_eq!(items[0].local_step_num, 1);
+                assert_eq!(items[0].timing_label, "Effect");
+                assert!(
+                    items[0].route_chip.starts_with("You:"),
+                    "Branded Fusion step 1 route must be controller-aware: {}",
+                    items[0].route_chip
+                );
+                assert!(
+                    !bf_steps[items[0].global_step_idx].subject_label.is_empty(),
+                    "Branded Fusion step 1 should carry subject_label for AnnotatedTextSliceView"
+                );
+            }
+            other => panic!("Expected Steps HUD for Branded Fusion, got {other:?}"),
+        }
+        assert!(!bf_scope.visible_frames.is_empty());
+
+        // 2. Multi-effect card: Big Welcome Labrynth -> Effect ② uses local Step 1 of N, NOT global index
+        let big_welcome = make_card(
+            54635100,
+            "Big Welcome Labrynth",
+            CardType::TRAP,
+            "Special Summon 1 \"Labrynth\" monster from your hand, Deck, or GY, then return 1 monster you control to the hand. You can banish this card from your GY, then target 1 Fiend monster you control, or, if you control a Level 8 or higher Fiend monster, you can target 1 card your opponent controls instead; return that card to the hand. You can only use 1 \"Big Welcome Labrynth\" effect per turn, and only once that turn.",
+        );
+        let (bw_eff1_f1, _, bw_tabs, _, _) = build_hud_for(&big_welcome, Some(0), None, 1);
+        assert_eq!(
+            bw_tabs.len(),
+            2,
+            "Big Welcome Labrynth must have 2 actionable tabs"
+        );
+        match bw_eff1_f1 {
+            ActiveStepHudModel::Steps {
+                effect_badge,
+                counter_label,
+                items,
+                ..
+            } => {
+                assert!(
+                    effect_badge.as_deref().is_some_and(|b| b.starts_with('①')),
+                    "Effect 1 badge must carry ①: {effect_badge:?}"
+                );
+                assert_eq!(counter_label, "Step 2 of 2");
+                assert_eq!(items[0].local_step_num, 2);
+                assert_eq!(
+                    items[0].conjunction_pill,
+                    Some((", then (Sequential)", "seq"))
+                );
+            }
+            other => panic!("Expected Steps HUD for Big Welcome Labrynth Effect 1, got {other:?}"),
+        }
+        let (bw_eff2_f0, bw_eff2_scope, _, _, _) = build_hud_for(&big_welcome, Some(1), None, 0);
+        match bw_eff2_f0 {
+            ActiveStepHudModel::Steps {
+                effect_badge,
+                counter_label,
+                items,
+                ..
+            } => {
+                assert!(
+                    effect_badge.as_deref().is_some_and(|b| b.starts_with('②')),
+                    "Effect 2 badge must carry ②: {effect_badge:?}"
+                );
+                assert_eq!(
+                    counter_label,
+                    format!("Step 1 of {}", bw_eff2_scope.visible_step_indices.len()),
+                    "Effect ② must restart local step numbering at Step 1"
+                );
+                assert!(
+                    items[0].global_step_idx >= 2,
+                    "Effect ② step 1 must map to a global step index >= 2"
+                );
+                assert_eq!(items[0].local_step_num, 1);
+                assert_eq!(items[0].timing_label, "Cost (;)");
+                assert_eq!(items[0].timing_slug, "cost");
+            }
+            other => panic!("Expected Steps HUD for Big Welcome Labrynth Effect 2, got {other:?}"),
+        }
+
+        // 3. Simultaneous multi-step frame: Red-Eyes Dark Dragoon Effect ④ ("negate, and if you do, destroy, and if you do, gain 1000 ATK")
+        let dragoon = make_card(
+            37818794,
+            "Red-Eyes Dark Dragoon",
+            CardType::MONSTER | CardType::FUSION | CardType::EFFECT,
+            "\"Dark Magician\" + \"Red-Eyes Black Dragon\" or 1 Dragon Effect Monster\nCannot be destroyed by card effects. Neither player can target this card with card effects. During your Main Phase: You can destroy 1 monster your opponent controls, and if you do, inflict damage to your opponent equal to that monster's original ATK. You can use this effect a number of times per turn up to the number of Normal Monsters used as Fusion Material for this card. Once per turn, when a card or effect is activated (Quick Effect): You can discard 1 card; negate the activation, and if you do, destroy that card, and if you do, this card gains 1000 ATK.",
+        );
+        let (_, dragoon_scope_check, dragoon_tabs, _, _) =
+            build_hud_for(&dragoon, Some(1), None, 0);
+        assert_eq!(
+            dragoon_tabs.len(),
+            2,
+            "Dragoon must have 2 actionable effects"
+        );
+        let sim_frame_pos = dragoon_scope_check
+            .visible_frames
+            .iter()
+            .position(|&(_, cnt)| cnt > 1)
+            .expect("Dragoon Quick Effect must contain a simultaneous multi-step frame");
+        let (dragoon_sim_hud, dragoon_sim_scope, _, _, _) =
+            build_hud_for(&dragoon, Some(1), None, sim_frame_pos);
+        match dragoon_sim_hud {
+            ActiveStepHudModel::Steps {
+                effect_badge,
+                counter_label,
+                is_simultaneous,
+                items,
+                ..
+            } => {
+                assert!(
+                    effect_badge.is_some(),
+                    "Dragoon multi-effect HUD must display its effect badge"
+                );
+                assert!(
+                    is_simultaneous,
+                    "Dragoon 'and if you do' multi-step frame must flag is_simultaneous"
+                );
+                assert!(
+                    items.len() >= 2,
+                    "Simultaneous frame must contain all active steps"
+                );
+                let local_total = dragoon_sim_scope.visible_step_indices.len();
+                let first_local = items.first().unwrap().local_step_num;
+                let last_local = items.last().unwrap().local_step_num;
+                assert_eq!(
+                    counter_label,
+                    format!("Steps {first_local}–{last_local} of {local_total}")
+                );
+                for (i, item) in items.iter().enumerate() {
+                    assert_eq!(item.local_step_num, first_local + i);
+                    assert!(!item.headline.is_empty());
+                    assert!(!item.route_chip.is_empty());
+                    if i > 0 {
+                        assert_eq!(
+                            item.conjunction_pill,
+                            Some((", and if you do (Same Time)", "sim"))
+                        );
+                    }
+                }
+            }
+            other => panic!("Expected simultaneous Steps HUD for Dragoon, got {other:?}"),
+        }
+
+        // 4. Modal branch card: Triple Tactics Talent -> local step count reflects ONLY selected branch
+        let ttt = make_card(
+            25311006,
+            "Triple Tactics Talent",
+            CardType::SPELL,
+            "If your opponent has activated a monster effect during your Main Phase this turn: Activate 1 of these effects;\n● Draw 2 cards.\n● Take control of 1 monster your opponent controls until the End Phase.\n● Look at your opponent's hand, and choose 1 card from it to shuffle into the Deck.\nYou can only activate 1 \"Triple Tactics Talent\" per turn.",
+        );
+        let (ttt_b0_hud, ttt_b0_scope, _, _, ttt_steps) = build_hud_for(&ttt, None, Some(0), 0);
+        let (ttt_b1_hud, ttt_b1_scope, _, _, _) = build_hud_for(&ttt, None, Some(1), 0);
+        assert!(
+            ttt_b0_scope.visible_step_indices.len() < ttt_steps.len(),
+            "Modal branch selection must exclude hidden sibling branch steps"
+        );
+        match (&ttt_b0_hud, &ttt_b1_hud) {
+            (
+                ActiveStepHudModel::Steps {
+                    counter_label: c0,
+                    items: items0,
+                    ..
+                },
+                ActiveStepHudModel::Steps {
+                    counter_label: c1,
+                    items: items1,
+                    ..
+                },
+            ) => {
+                assert_eq!(
+                    *c0,
+                    format!("Step 1 of {}", ttt_b0_scope.visible_step_indices.len())
+                );
+                assert_eq!(
+                    *c1,
+                    format!("Step 1 of {}", ttt_b1_scope.visible_step_indices.len())
+                );
+                assert_ne!(
+                    items0[0].global_step_idx, items1[0].global_step_idx,
+                    "Switching modal branch must update the active HUD step"
+                );
+                assert!(
+                    items1[0].route_chip.contains("Opponent"),
+                    "TTT branch 2 (Take Control) route chip must reflect Opponent controller: {}",
+                    items1[0].route_chip
+                );
+            }
+            other => panic!("Expected Steps HUD for Triple Tactics Talent branches, got {other:?}"),
+        }
+
+        // 5. 0-step continuous/passive aura card: Anti-Spell Fragrance -> AuraSummary; empty aura -> PassiveEmpty
+        let anti_spell = make_card(
+            58921041,
+            "Anti-Spell Fragrance",
+            CardType::TRAP | CardType::CONTINUOUS,
+            "Both players must Set Spell Cards before activating them, and cannot activate them until their next turn after Setting them.",
+        );
+        let (asf_hud, _, _, asf_aura, asf_steps) = build_hud_for(&anti_spell, None, None, 0);
+        assert!(
+            asf_steps.is_empty(),
+            "Anti-Spell Fragrance is a 0-step floodgate"
+        );
+        assert!(
+            !asf_aura.summary_items.is_empty(),
+            "Anti-Spell Fragrance must produce structured aura summary items"
+        );
+        match asf_hud {
+            ActiveStepHudModel::AuraSummary {
+                item_count,
+                count_label,
+            } => {
+                assert_eq!(item_count, asf_aura.summary_items.len());
+                let expected = if item_count == 1 {
+                    "1 Active Aura".to_string()
+                } else {
+                    format!("{item_count} Active Auras")
+                };
+                assert_eq!(count_label, expected);
+            }
+            other => panic!("Expected AuraSummary HUD for Anti-Spell Fragrance, got {other:?}"),
+        }
+
+        // 0-step card with empty BoardAuraState -> PassiveEmpty fallback
+        let empty_scope = ResolvedPlaythroughScope {
+            active_tab_idx: None,
+            eff_start: 0,
+            eff_end: 0,
+            show_modal_tabs: false,
+            effective_branch: None,
+            visible_step_indices: Vec::new(),
+            visible_frames: Vec::new(),
+        };
+        let empty_hud = build_active_step_hud_model(
+            &[],
+            &empty_scope,
+            &[],
+            0,
+            0,
+            &[],
+            0,
+            Some(CardType::SPELL | CardType::CONTINUOUS),
+            &[],
+            &BoardAuraState::default(),
+        );
+        assert_eq!(empty_hud, ActiveStepHudModel::PassiveEmpty);
+    }
+
+    #[test]
+    fn active_step_hud_vdom_renders_inside_wrapper_before_svg_with_interactive_card_pills_and_aura_summary(
+    ) {
+        use crate::components::card_hover_preview::tests::TestDom;
+        use dioxus::dioxus_core::VirtualDom;
+        use ygo_psct_core::gist::extract_card_gist;
+        use ygo_psct_core::types::{Attribute, CardData, Race};
+
+        let make_card = |id: u32, name: &str, card_type: CardType, desc: &str| CardData {
+            id,
+            alias: 0,
+            conditional_alias: None,
+            name: name.to_string(),
+            card_type,
+            atk: 0,
+            def: 0,
+            level: 0,
+            race: Race::empty(),
+            attribute: Attribute::empty(),
+            setcode: 0,
+            desc: desc.to_string(),
+            art: None,
+            release_date: 0,
+        };
+
+        let albaz = make_card(
+            68468459,
+            "Fallen of Albaz",
+            CardType::MONSTER | CardType::EFFECT,
+            "If this card is Normal or Special Summoned (except during the Damage Step): You can discard 1 card; Fusion Summon 1 Fusion Monster from your Extra Deck, using monsters on either field as Fusion Material, including this card, but you cannot use other monsters you control as Fusion Material.",
+        );
+        let branded_fusion = make_card(
+            44362883,
+            "Branded Fusion",
+            CardType::SPELL,
+            "Fusion Summon 1 Fusion Monster that mentions \"Fallen of Albaz\" as material from your Extra Deck, using 2 monsters from your hand, Deck, or field as Fusion Material. You cannot Special Summon monsters from the Extra Deck, except Fusion Monsters, the turn you activate this card. You can only activate 1 \"Branded Fusion\" per turn.",
+        );
+        let anti_spell = make_card(
+            58921041,
+            "Anti-Spell Fragrance",
+            CardType::TRAP | CardType::CONTINUOUS,
+            "Both players must Set Spell Cards before activating them, and cannot activate them until their next turn after Setting them.",
+        );
+        let dragoon = make_card(
+            37818794,
+            "Red-Eyes Dark Dragoon",
+            CardType::MONSTER | CardType::FUSION | CardType::EFFECT,
+            "\"Dark Magician\" + \"Red-Eyes Black Dragon\" or 1 Dragon Effect Monster\nCannot be destroyed by card effects. Neither player can target this card with card effects. During your Main Phase: You can destroy 1 monster your opponent controls, and if you do, inflict damage to your opponent equal to that monster's original ATK. You can use this effect a number of times per turn up to the number of Normal Monsters used as Fusion Material for this card. Once per turn, when a card or effect is activated (Quick Effect): You can discard 1 card; negate the activation, and if you do, destroy that card, and if you do, this card gains 1000 ATK.",
+        );
+
+        let mini_index = Rc::new(CardIndex::from_cards_and_archetypes(
+            vec![
+                albaz.clone(),
+                branded_fusion.clone(),
+                anti_spell.clone(),
+                dragoon.clone(),
+            ],
+            Vec::new(),
+        ));
+
+        #[derive(Props, Clone)]
+        struct HudVdomHarnessProps {
+            card: CardData,
+            visual_steps: Rc<[VisualStep]>,
+            document: Rc<CardDocument>,
+            gist: Rc<CardGist>,
+            card_index: Rc<CardIndex>,
+            initial_range: (usize, usize),
+            initial_span: Option<Span>,
+        }
+        impl PartialEq for HudVdomHarnessProps {
+            fn eq(&self, other: &Self) -> bool {
+                self.card.id == other.card.id
+                    && self.initial_range == other.initial_range
+                    && self.initial_span == other.initial_span
+            }
+        }
+
+        #[component]
+        fn HudVdomHarness(props: HudVdomHarnessProps) -> Element {
+            let active_step_idx = use_signal(|| {
+                if props.initial_range.1 > 0 {
+                    Some(props.initial_range.0)
+                } else {
+                    None
+                }
+            });
+            let active_step_range = use_signal(|| props.initial_range);
+            let active_effect_span = use_signal(|| props.initial_span);
+            let active_query = use_signal(|| None::<ActiveRequirementQuery>);
+            let is_playing = use_signal(|| false);
+            let card_index = use_signal(|| Rc::clone(&props.card_index));
+            rsx! {
+                DuelBoardView {
+                    visual_steps: props.visual_steps,
+                    active_step_idx,
+                    active_step_range,
+                    active_query,
+                    is_playing,
+                    card_index: Some(card_index),
+                    card_id: props.card.id,
+                    card_name: props.card.name,
+                    card_type: Some(props.card.card_type),
+                    document: Some(props.document),
+                    gist: Some(props.gist),
+                    active_effect_span: Some(active_effect_span),
+                }
+            }
+        }
+
+        let render_card = |card: &CardData, range: (usize, usize), span: Option<Span>| {
+            let doc = ygo_psct_core::compile_card_text(&card.desc, Some(card.card_type), None);
+            let steps: Vec<VisualStep> = doc.all_visual_steps().into_iter().cloned().collect();
+            let gist = extract_card_gist(card, &doc, &steps);
+            let mut vdom = VirtualDom::new_with_props(
+                HudVdomHarness,
+                HudVdomHarnessProps {
+                    card: card.clone(),
+                    visual_steps: Rc::from(steps),
+                    document: Rc::new(doc),
+                    gist: Rc::new(gist),
+                    card_index: Rc::clone(&mini_index),
+                    initial_range: range,
+                    initial_span: span,
+                },
+            );
+            let mut dom = TestDom::new();
+            vdom.rebuild(&mut dom);
+            dom
+        };
+
+        // 1. Branded Fusion: #board-active-step-hud inside .duel-board-wrapper BEFORE #duel-board-svg,
+        //    containing interactive .psct-entity-card[data-card-id="68468459"] for "Fallen of Albaz".
+        let bf_dom = render_card(&branded_fusion, (0, 1), None);
+        let wrapper_id = *bf_dom
+            .find_by_class(0, "duel-board-wrapper")
+            .first()
+            .expect(".duel-board-wrapper must render");
+        let ids_in_wrapper: Vec<&str> = bf_dom
+            .find_by_attr(wrapper_id, "id", None)
+            .into_iter()
+            .filter_map(|nid| bf_dom.attr(nid, "id"))
+            .collect();
+        let hud_pos = ids_in_wrapper
+            .iter()
+            .position(|&id| id == "board-active-step-hud")
+            .expect("#board-active-step-hud must render inside .duel-board-wrapper");
+        let svg_pos = ids_in_wrapper
+            .iter()
+            .position(|&id| id == "duel-board-svg")
+            .expect("#duel-board-svg must render inside .duel-board-wrapper");
+        assert!(
+            hud_pos < svg_pos,
+            "#board-active-step-hud must appear BEFORE #duel-board-svg inside .duel-board-wrapper"
+        );
+
+        let hud_id = bf_dom.find_by_attr(wrapper_id, "id", Some("board-active-step-hud"))[0];
+        assert_eq!(bf_dom.attr(hud_id, "data-hud-mode"), Some("single"));
+        let hud_card_pills = bf_dom.find_by_attr(hud_id, "data-card-id", Some("68468459"));
+        assert!(
+            !hud_card_pills.is_empty(),
+            "Branded Fusion HUD must render interactive .psct-entity-card[data-card-id=\"68468459\"] for Fallen of Albaz"
+        );
+        assert!(
+            bf_dom
+                .find_by_class(hud_id, "psct-entity-card")
+                .contains(&hud_card_pills[0]),
+            "Card pill inside HUD must carry .psct-entity-card class for hover preview delegation"
+        );
+        assert!(
+            !bf_dom.find_by_class(hud_id, "hud-route-chip").is_empty(),
+            "Single-step HUD must render controller-aware .hud-route-chip"
+        );
+
+        // 2. Red-Eyes Dark Dragoon simultaneous frame: renders data-hud-mode="multi" with one .hud-sim-item per active step
+        let dragoon_doc =
+            ygo_psct_core::compile_card_text(&dragoon.desc, Some(dragoon.card_type), None);
+        let dragoon_steps: Vec<VisualStep> = dragoon_doc
+            .all_visual_steps()
+            .into_iter()
+            .cloned()
+            .collect();
+        let dragoon_gist = extract_card_gist(&dragoon, &dragoon_doc, &dragoon_steps);
+        let dragoon_tabs =
+            derive_actionable_effect_tabs(Some(&dragoon_gist), dragoon_steps.len(), None);
+        let dragoon_scope = resolve_playthrough_scope(
+            &dragoon_steps,
+            &dragoon_tabs,
+            None,
+            Some(dragoon_tabs[1].block_span),
+            (0, 0),
+            None,
+            None,
+            dragoon.id,
+        );
+        let sim_frame = dragoon_scope
+            .visible_frames
+            .iter()
+            .copied()
+            .find(|&(_, cnt)| cnt > 1)
+            .expect("Dragoon Effect ④ must have a simultaneous frame");
+        let dragoon_dom = render_card(&dragoon, sim_frame, Some(dragoon_tabs[1].block_span));
+        let dragoon_hud_id = dragoon_dom.find_by_attr(0, "id", Some("board-active-step-hud"))[0];
+        assert_eq!(
+            dragoon_dom.attr(dragoon_hud_id, "data-hud-mode"),
+            Some("multi")
+        );
+        assert_eq!(
+            dragoon_dom
+                .find_by_class(dragoon_hud_id, "hud-sim-item")
+                .len(),
+            sim_frame.1,
+            "Simultaneous HUD must render one compact .hud-sim-item per step in active_slice"
+        );
+        assert!(
+            !dragoon_dom
+                .find_by_class(dragoon_hud_id, "hud-sim-pill")
+                .is_empty(),
+            "Simultaneous HUD must display 'Same Time' indicator pill"
+        );
+
+        // 3. Anti-Spell Fragrance (0-step continuous aura): renders data-hud-mode="aura",
+        //    populates .hud-aura-item entries, and suppresses redundant #board-aura-status-bar.
+        let asf_dom = render_card(&anti_spell, (0, 0), None);
+        let asf_hud_id = asf_dom.find_by_attr(0, "id", Some("board-active-step-hud"))[0];
+        assert_eq!(asf_dom.attr(asf_hud_id, "data-hud-mode"), Some("aura"));
+        assert!(
+            !asf_dom
+                .find_by_class(asf_hud_id, "hud-aura-item")
+                .is_empty(),
+            "0-step aura HUD must project aura_state.summary_items"
+        );
+        assert!(
+            asf_dom
+                .find_by_attr(0, "id", Some("board-aura-status-bar"))
+                .is_empty(),
+            "0-step aura cards must NOT duplicate #board-aura-status-bar above the HUD"
+        );
+    }
+
+    #[test]
+    fn active_step_hud_controller_routes_align_with_playmat_for_tokens_and_asymmetric_both() {
+        use ygo_psct_core::gist::extract_card_gist;
+        use ygo_psct_core::types::{Attribute, CardData, Race};
+
+        let make_card = |id: u32, name: &str, card_type: CardType, desc: &str| CardData {
+            id,
+            alias: 0,
+            conditional_alias: None,
+            name: name.to_string(),
+            card_type,
+            atk: 0,
+            def: 0,
+            level: 0,
+            race: Race::empty(),
+            attribute: Attribute::empty(),
+            setcode: 0,
+            desc: desc.to_string(),
+            art: None,
+            release_date: 0,
+        };
+
+        let hud_items_for_card = |card: &CardData,
+                                  effect_tab_idx: Option<usize>,
+                                  branch_choice: Option<usize>|
+         -> Vec<(ActiveStepHudItem, VisualStep, StepZoneRoute)> {
+            let doc = ygo_psct_core::compile_card_text(&card.desc, Some(card.card_type), None);
+            let steps: Vec<VisualStep> = doc.all_visual_steps().into_iter().cloned().collect();
+            let gist = extract_card_gist(card, &doc, &steps);
+            let modal = extract_modal_branch_group(Some(&doc), &steps);
+            let tabs = derive_actionable_effect_tabs(Some(&gist), steps.len(), modal.as_ref());
+            let selected_span = effect_tab_idx
+                .and_then(|i| tabs.get(i))
+                .map(|t| t.block_span);
+            let stored_branch = branch_choice.map(|b| (card.id, steps.len(), Some(b)));
+            let scope = resolve_playthrough_scope(
+                &steps,
+                &tabs,
+                modal.as_ref(),
+                selected_span,
+                (0, 0),
+                None,
+                stored_branch,
+                card.id,
+            );
+            let flags = resolve_chain_link_step_flags(&[], &steps);
+            let pend_count = count_pendulum_visual_steps(&doc);
+            let eff_starts = collect_effect_step_starts(&doc);
+            let mut out = Vec::new();
+            for &(range_start, range_count) in &scope.visible_frames {
+                let aura = extract_board_aura_state(
+                    Some(&doc),
+                    Some(&gist),
+                    &steps,
+                    Some(card.card_type),
+                    (range_start, range_count),
+                );
+                let model = build_active_step_hud_model(
+                    &steps,
+                    &scope,
+                    &tabs,
+                    range_start,
+                    range_count,
+                    &flags,
+                    pend_count,
+                    Some(card.card_type),
+                    &eff_starts,
+                    &aura,
+                );
+                if let ActiveStepHudModel::Steps { items, .. } = model {
+                    for item in items {
+                        let gidx = item.global_step_idx;
+                        let eff_start = effect_start_for(&eff_starts, gidx);
+                        let route = resolve_step_zone_route_with_full_context(
+                            &steps[gidx],
+                            gidx < pend_count,
+                            Some(card.card_type),
+                            &steps[eff_start..gidx],
+                            &[],
+                        );
+                        out.push((item, steps[gidx].clone(), route));
+                    }
+                }
+            }
+            out
+        };
+
+        // 1. Both-player Token summons: Plunder Patrollship Jord (Pendulum Effect)
+        let jord = make_card(
+            85969517,
+            "Plunder Patrollship Jord",
+            CardType::from_bits_truncate(16_785_441),
+            "[ Pendulum Effect ]\r\nYou can declare 1 Attribute; return this card to the Extra Deck, and if you do, Special Summon 1 \"Plunder Patroll Token\" (Fiend/Level 4/ATK 0/DEF 0) with that Attribute to both players' fields in Defense Position. You can only use this effect of \"Plunder Patrollship Jord\" once per turn.\r\n----------------------------------------\r\n[ Monster Effect ]\r\n1 Tuner + 1+ non-Tuner monsters\r\nIf your opponent Special Summons a monster(s) (except during the Damage Step): You can add 1 \"Plunder Patroll\" card from your Deck to your hand, then if this card is equipped with a \"Plunder Patroll\" card, you can Special Summon 1 \"Plunder Patroll\" monster from your Deck. You can target 1 \"Plunder Patroll\" card in your GY; add it to your hand, and if you do, place this card in your Pendulum Zone. You can only use each effect of \"Plunder Patrollship Jord\" once per turn.",
+        );
+        let jord_items = hud_items_for_card(&jord, Some(0), None);
+        let (jord_tok_item, _, jord_tok_route) = jord_items
+            .iter()
+            .find(|(_, step, _)| step.summon_mechanic == SummonMechanic::Token)
+            .expect("Plunder Patrollship Jord Pendulum Effect must contain a Token summon step");
+        assert_eq!(
+            summarize_zone_key_sides(&jord_tok_route.destinations),
+            Some(HudSideSummary::Both),
+            "Jord playmat route must highlight both players' Monster Zones"
+        );
+        assert_eq!(jord_tok_item.route_chip, "Both: Token → Monster Zone");
+
+        // 2. Both-player Token summon: Girsu, the Orcust Mekk-Knight (Effect ②)
+        let girsu = make_card(
+            69811710,
+            "Girsu, the Orcust Mekk-Knight",
+            CardType::MONSTER | CardType::EFFECT,
+            "If this card is Normal or Special Summoned: You can send 1 \"Orcust\" or \"World Legacy\" card from your Deck to the GY, then, if there are 2 or more other cards in this card's column, treat this card as a Tuner this turn. If you control no other monsters: You can Special Summon 1 \"World Legacy Token\" (Machine/DARK/Level 1/ATK 0/DEF 0) to both players' fields in Defense Position. You can only use each effect of \"Girsu, the Orcust Mekk-Knight\" once per turn.",
+        );
+        let girsu_items = hud_items_for_card(&girsu, Some(1), None);
+        let (girsu_tok_item, _, girsu_tok_route) = girsu_items
+            .iter()
+            .find(|(_, step, _)| step.summon_mechanic == SummonMechanic::Token)
+            .expect("Girsu Effect ② must contain a Token summon step");
+        assert_eq!(
+            summarize_zone_key_sides(&girsu_tok_route.destinations),
+            Some(HudSideSummary::Both),
+            "Girsu playmat route must highlight both players' Monster Zones"
+        );
+        assert_eq!(girsu_tok_item.route_chip, "Both: Token → Monster Zone");
+
+        // 3. Opponent-only Token summon: Nibiru, the Primal Being
+        let nibiru = make_card(
+            27204311,
+            "Nibiru, the Primal Being",
+            CardType::MONSTER | CardType::EFFECT,
+            "During the Main Phase, if your opponent Normal or Special Summoned 5 or more monsters this turn (Quick Effect): You can Tribute as many face-up monsters on the field as possible, and if you do, Special Summon this card from your hand, then Special Summon 1 \"Primal Being Token\" (Rock/LIGHT/Level 11/ATK ?/DEF ?) to your opponent's field. (This Token's ATK/DEF become the combined original ATK/DEF of the Tributed monsters.) You can only use this effect of \"Nibiru, the Primal Being\" once per turn.",
+        );
+        let nibiru_items = hud_items_for_card(&nibiru, None, None);
+        let (nibiru_tok_item, _, nibiru_tok_route) = nibiru_items
+            .iter()
+            .find(|(_, step, _)| step.summon_mechanic == SummonMechanic::Token)
+            .expect("Nibiru must contain a Token summon step");
+        assert_eq!(
+            summarize_zone_key_sides(&nibiru_tok_route.destinations),
+            Some(HudSideSummary::Opponent),
+            "Nibiru Token playmat route must target Opponent Monster Zone only"
+        );
+        assert_eq!(nibiru_tok_item.route_chip, "Opponent: Token → Monster Zone");
+
+        // 4. Token fallback parity when `to_controller` is Any (unspecified) and `affected_controller` decides side
+        for (affected, expected) in [
+            (TargetController::SelfControl, "You: Token → Monster Zone"),
+            (
+                TargetController::OpponentControl,
+                "Opponent: Token → Monster Zone",
+            ),
+            (TargetController::AllOnField, "Both: Token → Monster Zone"),
+            (TargetController::Either, "Both: Token → Monster Zone"),
+        ] {
+            let mut tok_step = make_step(
+                StepTiming::Resolution,
+                ActionKind::Move,
+                Some(MoveReason::SpecialSummon),
+                vec![],
+                Some(DuelZone::MonsterZone),
+                CountSpec::Exact(1),
+            );
+            tok_step.summon_mechanic = SummonMechanic::Token;
+            tok_step.to_controller = TargetController::Any;
+            tok_step.affected_controller = affected;
+            let parts = format_step_headline_and_zone(&tok_step, false, false, None, &[]);
+            let chip = format_hud_controller_route(&tok_step, &parts, false, false, None, &[]);
+            assert_eq!(chip, expected);
+        }
+
+        // 5. Asymmetric Both routes on live Modern PSCT cards:
+        // Monster Reborn: Step 1 (Target either GY -> Both: GY), Step 2 (both GYs -> Your Monster Zone -> Both → You)
+        let monster_reborn = make_card(
+            83764718,
+            "Monster Reborn",
+            CardType::SPELL,
+            "Target 1 monster in either GY; Special Summon it.",
+        );
+        let mr_items = hud_items_for_card(&monster_reborn, None, None);
+        assert_eq!(mr_items.len(), 2, "Monster Reborn must have 2 steps");
+        assert_eq!(mr_items[0].0.route_chip, "Both: GY");
+        assert_eq!(mr_items[1].0.route_chip, "Both → You: GY → Monster Zone");
+
+        // Super Polymerization: Step 2 (both fields/Extra Deck -> Your EMZ -> Both → You)
+        let super_poly = make_card(
+            48130397,
+            "Super Polymerization",
+            CardType::SPELL | CardType::QUICKPLAY,
+            "Discard 1 card; Fusion Summon 1 Fusion Monster from your Extra Deck, using monsters from either field as Fusion Material. Neither player can activate cards or effects in response to this card's activation.",
+        );
+        let sp_items = hud_items_for_card(&super_poly, None, None);
+        assert!(
+            sp_items.len() >= 2,
+            "Super Polymerization must have >= 2 steps"
+        );
+        assert_eq!(sp_items[1].0.route_chip, "Both → You: Extra Deck → EMZ");
+
+        // Cyberdark Invasion Option 1: Step 2 (either GY -> Your Spell/Trap (Equip) -> Both → You)
+        let cyberdark_invasion = make_card(
+            1157683,
+            "Cyberdark Invasion",
+            CardType::TRAP | CardType::CONTINUOUS,
+            "Once per turn: You can activate 1 of these effects;\r\n● Target 1 \"Cyberdark\" Effect Monster you control; equip 1 Dragon or Machine monster from either GY to it as an Equip Spell that gives it 1000 ATK.\r\n● Send 1 Equip Card you control equipped to a Machine monster to the GY; destroy 1 card your opponent controls.\r\nYou can only use each effect of \"Cyberdark Invasion\" once per turn.",
+        );
+        let cdi_items = hud_items_for_card(&cyberdark_invasion, None, Some(0));
+        assert!(
+            cdi_items.len() >= 2,
+            "Cyberdark Invasion Option 1 must have >= 2 steps"
+        );
+        assert_eq!(
+            cdi_items[1].0.route_chip,
+            "Both → You: GY → Spell/Trap (Equip)"
+        );
+
+        // 6. All four asymmetric `Both` controller combinations + symmetric `Both`
+        let make_move_step = |from_ctrl: TargetController, to_ctrl: TargetController| {
+            let mut step = make_step(
+                StepTiming::Resolution,
+                ActionKind::Move,
+                Some(MoveReason::SpecialSummon),
+                vec![DuelZone::GY],
+                Some(DuelZone::MonsterZone),
+                CountSpec::Exact(1),
+            );
+            step.from_controller = from_ctrl;
+            step.to_controller = to_ctrl;
+            step
+        };
+        for (from_ctrl, to_ctrl, expected) in [
+            (
+                TargetController::Either,
+                TargetController::SelfControl,
+                "Both → You: GY → Monster Zone",
+            ),
+            (
+                TargetController::Either,
+                TargetController::OpponentControl,
+                "Both → Opponent: GY → Monster Zone",
+            ),
+            (
+                TargetController::SelfControl,
+                TargetController::AllOnField,
+                "You → Both: GY → Monster Zone",
+            ),
+            (
+                TargetController::OpponentControl,
+                TargetController::AllOnField,
+                "Opponent → Both: GY → Monster Zone",
+            ),
+            (
+                TargetController::Either,
+                TargetController::AllOnField,
+                "Both: GY → Monster Zone",
+            ),
+        ] {
+            let step = make_move_step(from_ctrl, to_ctrl);
+            let parts = format_step_headline_and_zone(&step, false, false, None, &[]);
+            let chip = format_hud_controller_route(&step, &parts, false, false, None, &[]);
+            assert_eq!(chip, expected);
+        }
+    }
+
+    #[test]
+    fn disjunctive_or_junction_routing_geometry_and_collision_invariants() {
+        use ygo_psct_core::gist::extract_card_gist;
+        use ygo_psct_core::types::{Attribute, CardData, Race};
+
+        let assert_or_junctions_collision_free = |label: &str, overlays: &BoardOverlayGeometry| {
+            let (obstacles, obs_len) = build_playmat_badge_obstacles(
+                overlays.chain_link_active,
+                overlays.center_stage.as_ref().map(|c| c.rect),
+            );
+            let obs_slice = &obstacles[..obs_len];
+
+            let mut all_badge_rects: Vec<(String, BadgeRect)> = Vec::new();
+            for arc in &overlays.arcs {
+                if arc.show_badge && !arc.badge_text.is_empty() {
+                    all_badge_rects.push((
+                        format!("arc badge {:?}", arc.badge_text),
+                        BadgeRect::from_center(arc.badge_x, arc.badge_y, arc.badge_w, 18),
+                    ));
+                }
+            }
+            for pulse in &overlays.pulses {
+                if !pulse.badge_text.is_empty() {
+                    all_badge_rects.push((
+                        format!("pulse badge {:?}", pulse.badge_text),
+                        BadgeRect::from_center(pulse.badge_x, pulse.badge_y, pulse.badge_w, 18),
+                    ));
+                }
+            }
+            for spawn in &overlays.token_spawns {
+                if !spawn.badge_text.is_empty() {
+                    all_badge_rects.push((
+                        format!("token badge {:?}", spawn.badge_text),
+                        BadgeRect::from_center(spawn.badge_x, spawn.badge_y, spawn.badge_w, 18),
+                    ));
+                }
+            }
+            for traj in &overlays.lp_trajectories {
+                if !traj.badge_text.is_empty() {
+                    all_badge_rects.push((
+                        format!("lp badge {:?}", traj.badge_text),
+                        BadgeRect::from_center(traj.badge_x, traj.badge_y, traj.badge_w, 18),
+                    ));
+                }
+            }
+            for s in &overlays.aura_overlays.shields {
+                if s.show_badge {
+                    all_badge_rects.push((
+                        format!("aura shield badge {:?}", s.badge_text),
+                        BadgeRect::from_center(s.badge_x, s.badge_y, s.badge_w, 18),
+                    ));
+                }
+            }
+            for l in &overlays.aura_overlays.locks {
+                if l.show_badge {
+                    all_badge_rects.push((
+                        format!("aura lock badge {:?}", l.badge_text),
+                        BadgeRect::from_center(l.badge_x, l.badge_y, l.badge_w, 18),
+                    ));
+                }
+            }
+            for r in &overlays.aura_overlays.redirects {
+                if r.show_badge {
+                    all_badge_rects.push((
+                        format!("aura redirect badge {:?}", r.badge_text),
+                        BadgeRect::from_center(r.badge_x, r.badge_y, r.badge_w, 18),
+                    ));
+                }
+            }
+            for rm in &overlays.aura_overlays.rule_modifiers {
+                all_badge_rects.push((format!("aura rule modifier {:?}", rm.badge_text), rm.rect));
+                all_badge_rects.push((
+                    format!("aura rule modifier badge {:?}", rm.badge_text),
+                    BadgeRect::from_center(rm.badge_x, rm.badge_y, rm.badge_w, 18),
+                ));
+            }
+            for ob in &overlays.aura_overlays.origin_beacons {
+                if ob.show_badge {
+                    all_badge_rects.push((
+                        format!("aura origin beacon badge {:?}", ob.badge_text),
+                        BadgeRect::from_center(ob.badge_x, ob.badge_y, ob.badge_w, 18),
+                    ));
+                }
+            }
+
+            for (j_idx, junction) in overlays.or_junctions.iter().enumerate() {
+                let hub_rect = BadgeRect::from_center(
+                    junction.hub_x,
+                    junction.hub_y,
+                    junction.hub_w,
+                    junction.hub_h,
+                );
+                assert!(
+                    hub_rect.x >= 2
+                        && hub_rect.x + hub_rect.w <= PLAYMAT_WIDTH - 2
+                        && hub_rect.y >= 2
+                        && hub_rect.y + hub_rect.h <= PLAYMAT_HEIGHT - 2,
+                    "{label}: OR hub #{j_idx} ({hub_rect:?}) escaped playmat bounds"
+                );
+                for (o_idx, obs) in obs_slice.iter().enumerate() {
+                    assert!(
+                        !hub_rect.intersects(obs, 1),
+                        "{label}: OR hub #{j_idx} ({hub_rect:?}) overlapped playmat obstacle #{o_idx} ({obs:?})"
+                    );
+                }
+                for (b_name, b_rect) in &all_badge_rects {
+                    assert!(
+                        !hub_rect.intersects(b_rect, 1),
+                        "{label}: OR hub #{j_idx} ({hub_rect:?}) overlapped {b_name} ({b_rect:?})"
+                    );
+                }
+                for (other_idx, other) in overlays.or_junctions.iter().enumerate() {
+                    if other_idx != j_idx {
+                        let other_rect = BadgeRect::from_center(
+                            other.hub_x,
+                            other.hub_y,
+                            other.hub_w,
+                            other.hub_h,
+                        );
+                        assert!(
+                            !hub_rect.intersects(&other_rect, 1),
+                            "{label}: OR hub #{j_idx} ({hub_rect:?}) overlapped OR hub #{other_idx} ({other_rect:?})"
+                        );
+                    }
+                }
+                assert!(
+                    junction.feeders.len() >= 2,
+                    "{label}: OR hub #{j_idx} must have >= 2 candidate feeders"
+                );
+                for feeder in &junction.feeders {
+                    assert!(
+                        !feeder.d_path.is_empty(),
+                        "{label}: feeder d_path must be non-empty"
+                    );
+                    assert!(
+                        feeder
+                            .d_path
+                            .starts_with(&format!("M {} {}", feeder.src_x, feeder.src_y)),
+                        "{label}: feeder path {} must start at source port ({}, {})",
+                        feeder.d_path,
+                        feeder.src_x,
+                        feeder.src_y
+                    );
+                    assert!(
+                        feeder
+                            .d_path
+                            .ends_with(&format!("{} {}", junction.hub_x, junction.hub_y)),
+                        "{label}: feeder path {} must terminate at hub ({}, {})",
+                        feeder.d_path,
+                        junction.hub_x,
+                        junction.hub_y
+                    );
+                }
+            }
+        };
+
+        // 1. Big Welcome Labrynth (92714517): Effect ① Step 1 (Hand / Deck / GY -> Player MonsterZone)
+        let bw_desc = "Special Summon 1 \"Labrynth\" monster from your hand, Deck, or GY, then return 1 monster you control to the hand. You can banish this card from your GY, then target 1 Fiend monster you control, or, if you control a Level 8 or higher Fiend monster, you can target 1 card your opponent controls instead; return that card to the hand. You can only use 1 \"Big Welcome Labrynth\" effect per turn, and only once that turn.";
+        let bw_doc = ygo_psct_core::compile_card_text(bw_desc, Some(CardType::TRAP), None);
+        let bw_steps: Vec<VisualStep> = bw_doc.all_visual_steps().into_iter().cloned().collect();
+        let bw_ov1 = build_board_overlays(&bw_steps[0..1]);
+        assert_eq!(bw_ov1.or_junctions.len(), 1);
+        assert_eq!(bw_ov1.or_junctions[0].feeders.len(), 3);
+        assert_eq!(bw_ov1.or_junctions[0].hub_label, "OR • Pick 1");
+        let bw_feeder_zones: Vec<DuelZone> = bw_ov1.or_junctions[0]
+            .feeders
+            .iter()
+            .map(|f| f.src_zone)
+            .collect();
+        assert!(bw_feeder_zones.contains(&DuelZone::Hand));
+        assert!(bw_feeder_zones.contains(&DuelZone::Deck));
+        assert!(bw_feeder_zones.contains(&DuelZone::GY));
+        assert_eq!(
+            bw_ov1.arcs.len(),
+            1,
+            "Big Welcome Step 1 must emit 1 single primary flying-card arc from the OR hub"
+        );
+        assert!(bw_ov1.arcs[0].is_from_or_junction);
+        assert_eq!(
+            (bw_ov1.arcs[0].src_x, bw_ov1.arcs[0].src_y),
+            (bw_ov1.or_junctions[0].hub_x, bw_ov1.or_junctions[0].hub_y)
+        );
+        assert_eq!(
+            (bw_ov1.arcs[0].dst_x, bw_ov1.arcs[0].dst_y),
+            resolve_zone_port(BoardSide::Player, DuelZone::MonsterZone, 0, 1)
+        );
+        assert_eq!(
+            bw_ov1.port_totals[board_zone_spec_index(BoardSide::Player, DuelZone::MonsterZone)],
+            1,
+            "OR junction primary arrival must consume only 1 destination slot on Player MonsterZone"
+        );
+        let bw_states1 = compute_active_zone_states(&bw_steps[0..1]);
+        for z in [DuelZone::Hand, DuelZone::Deck, DuelZone::GY] {
+            let st = bw_states1
+                .get(&BoardZoneKey::new(BoardSide::Player, z))
+                .expect("Big Welcome candidate zone active");
+            assert!(st.is_disjunctive_choice);
+            assert_eq!(st.badge_label.as_deref(), Some("1? OR"));
+        }
+        assert_eq!(
+            bw_states1
+                .get(&BoardZoneKey::new(BoardSide::Player, DuelZone::MonsterZone))
+                .and_then(|s| s.badge_label.as_deref()),
+            Some("+1")
+        );
+        assert_or_junctions_collision_free("Big Welcome Labrynth Step 1", &bw_ov1);
+
+        // Big Welcome Labrynth Step 2 & Effect ② steps must remain clean without spurious OR hubs
+        for idx in 1..bw_steps.len() {
+            let ov = build_board_overlays_with_context(&bw_steps[..idx], &bw_steps[idx..idx + 1]);
+            assert!(
+                ov.or_junctions.is_empty(),
+                "Big Welcome Labrynth step {idx} ({:?}) must not emit an OR junction hub",
+                bw_steps[idx].move_reason
+            );
+        }
+
+        // 2. Breath of Resurrection (64018647): UpTo(2) Hand/GY -> MZ AND Equip Hand/GY -> S/T
+        let breath_desc = "If you control an \"Adventurer Token\": Special Summon up to 2 monsters from your hand and/or GY with different names (but banish them when they leave the field), then you can equip 1 Equip Spell that mentions \"Adventurer Token\" from your hand or GY to 1 monster you control. You can only activate 1 \"Breath of Resurrection\" per turn.";
+        let breath_doc = ygo_psct_core::compile_card_text(breath_desc, Some(CardType::TRAP), None);
+        let breath_steps: Vec<VisualStep> =
+            breath_doc.all_visual_steps().into_iter().cloned().collect();
+        let ss_up_to_2 = breath_steps
+            .iter()
+            .find(|s| {
+                s.move_reason == Some(MoveReason::SpecialSummon) && s.count == CountSpec::UpTo(2)
+            })
+            .expect("Breath of Resurrection UpTo(2) Special Summon step");
+        let breath_ov1 = build_board_overlays(std::slice::from_ref(ss_up_to_2));
+        assert_eq!(breath_ov1.or_junctions.len(), 1);
+        assert_eq!(breath_ov1.or_junctions[0].feeders.len(), 2);
+        assert_eq!(breath_ov1.or_junctions[0].hub_label, "OR • Up to 2");
+        assert_eq!(breath_ov1.arcs.len(), 1);
+        assert_or_junctions_collision_free("Breath of Resurrection Step 1", &breath_ov1);
+
+        let equip_step = breath_steps
+            .iter()
+            .find(|s| s.move_reason == Some(MoveReason::Equip) && s.from_zones.len() >= 2)
+            .expect("Breath of Resurrection Hand/GY Equip step");
+        let breath_ov2 = build_board_overlays(std::slice::from_ref(equip_step));
+        assert_eq!(breath_ov2.or_junctions.len(), 1);
+        assert_eq!(breath_ov2.or_junctions[0].hub_label, "OR • Pick 1");
+        assert_eq!(breath_ov2.arcs.len(), 1);
+        assert!(
+            breath_ov2.arcs[0].equip_tether.is_some(),
+            "OR-routed Equip arc must preserve equip_tether visual"
+        );
+        assert_or_junctions_collision_free("Breath of Resurrection Step 2 (Equip)", &breath_ov2);
+
+        // 3. Monster Reborn (83764718): Cross-player disjunctive (Player GY OR Opponent GY -> Player MZ)
+        let reborn_doc = ygo_psct_core::compile_card_text(
+            "Target 1 monster in either GY; Special Summon it.",
+            Some(CardType::SPELL),
+            None,
+        );
+        let reborn_steps: Vec<VisualStep> =
+            reborn_doc.all_visual_steps().into_iter().cloned().collect();
+        let reborn_ov = build_board_overlays_with_context(&reborn_steps[0..1], &reborn_steps[1..2]);
+        assert_eq!(reborn_ov.or_junctions.len(), 1);
+        assert_eq!(reborn_ov.or_junctions[0].feeders.len(), 2);
+        assert_eq!(reborn_ov.or_junctions[0].hub_label, "OR • Pick 1");
+        assert!(reborn_ov.or_junctions[0]
+            .feeders
+            .iter()
+            .any(|f| f.src_side == BoardSide::Player && f.src_zone == DuelZone::GY));
+        assert!(reborn_ov.or_junctions[0]
+            .feeders
+            .iter()
+            .any(|f| f.src_side == BoardSide::Opponent && f.src_zone == DuelZone::GY));
+        assert_eq!(reborn_ov.arcs.len(), 1);
+        assert_eq!(reborn_ov.arcs[0].dst_side, BoardSide::Player);
+        assert_eq!(reborn_ov.arcs[0].dst_zone, DuelZone::MonsterZone);
+        assert_or_junctions_collision_free("Monster Reborn Step 2", &reborn_ov);
+
+        // 4. Nadir Servant (1984618): Deck or GY -> Hand alongside continuous Extra Deck lock Aura
+        let nadir_desc = "Send 1 monster from your Extra Deck to the GY, then add 1 \"Dogmatika\" monster or \"Fallen of Albaz\" from your Deck or GY to your hand, that has ATK less than or equal to that sent monster in the GY, also, for the rest of this turn after this card resolves, you cannot Special Summon monsters from the Extra Deck. You can only activate 1 \"Nadir Servant\" per turn.";
+        let nadir_ct = CardType::SPELL;
+        let nadir_doc = ygo_psct_core::compile_card_text(nadir_desc, Some(nadir_ct), None);
+        let nadir_steps: Vec<VisualStep> =
+            nadir_doc.all_visual_steps().into_iter().cloned().collect();
+        let nadir_card = CardData {
+            id: 1984618,
+            alias: 0,
+            conditional_alias: None,
+            name: "Nadir Servant".to_string(),
+            card_type: nadir_ct,
+            atk: 0,
+            def: 0,
+            level: 0,
+            race: Race::empty(),
+            attribute: Attribute::empty(),
+            setcode: 0,
+            desc: nadir_desc.to_string(),
+            art: None,
+            release_date: 0,
+        };
+        let nadir_gist = extract_card_gist(&nadir_card, &nadir_doc, &nadir_steps);
+        let nadir_aura = extract_board_aura_state(
+            Some(&nadir_doc),
+            Some(&nadir_gist),
+            &nadir_steps,
+            Some(nadir_ct),
+            (1, 1),
+        );
+        let nadir_add_idx = nadir_steps
+            .iter()
+            .position(|s| s.to_zone == Some(DuelZone::Hand) && s.from_zones.len() >= 2)
+            .expect("Nadir Servant Deck/GY -> Hand step");
+        let nadir_chain_flags = resolve_chain_link_step_flags(
+            &nadir_steps[..nadir_add_idx],
+            &nadir_steps[nadir_add_idx..nadir_add_idx + 1],
+        );
+        let nadir_ov = build_board_overlays_with_context_and_flags(
+            &nadir_steps[..nadir_add_idx],
+            &nadir_steps[nadir_add_idx..nadir_add_idx + 1],
+            &nadir_chain_flags,
+            OverlayBuildContext {
+                range_start: nadir_add_idx,
+                card_type: Some(nadir_ct),
+                aura_state: Some(&nadir_aura),
+                ..OverlayBuildContext::default()
+            },
+        );
+        assert_eq!(nadir_ov.or_junctions.len(), 1);
+        assert_eq!(nadir_ov.or_junctions[0].feeders.len(), 2);
+        assert_eq!(nadir_ov.arcs.len(), 1);
+        assert_or_junctions_collision_free(
+            "Nadir Servant Step 2 + Extra Deck Lock Aura",
+            &nadir_ov,
+        );
+
+        // 5. Self-loop + 2 non-self-loop disjunctive sources (`Hand, GY, or Deck -> Top of Deck`)
+        //    preserves both the OR junction (Hand, GY -> hub -> Deck) AND the Deck->Deck loop arc.
+        let mut self_loop_or = make_step(
+            StepTiming::Resolution,
+            ActionKind::Move,
+            Some(MoveReason::Return),
+            vec![DuelZone::Hand, DuelZone::GY, DuelZone::Deck],
+            Some(DuelZone::Deck),
+            CountSpec::Exact(2),
+        );
+        self_loop_or.is_disjunctive = true;
+        self_loop_or.sub_detail = SubActionDetail::PlaceOnTopOrBottomOfDeck;
+        self_loop_or.item_class = AffectedItemClass::TopOfDeck;
+        let self_loop_ov = build_board_overlays(&[self_loop_or]);
+        assert_eq!(self_loop_ov.or_junctions.len(), 1);
+        assert_eq!(self_loop_ov.or_junctions[0].feeders.len(), 2);
+        assert_eq!(self_loop_ov.or_junctions[0].hub_label, "OR • Pick 2");
+        assert_eq!(
+            self_loop_ov.arcs.len(),
+            2,
+            "Primary OR arc + preserved self-loop DeckStackTop arc must both be emitted"
+        );
+        assert!(self_loop_ov.arcs[0].is_from_or_junction);
+        assert!(!self_loop_ov.arcs[1].is_from_or_junction);
+        assert!(!self_loop_ov.arcs[1].show_badge);
+        assert_or_junctions_collision_free("Self-loop + 2-source DeckStackTop OR", &self_loop_ov);
+
+        // 6. Hub label formatting for all CountSpec variants
+        assert_eq!(
+            format_or_junction_hub_label(CountSpec::Exact(1)),
+            "OR • Pick 1"
+        );
+        assert_eq!(
+            format_or_junction_hub_label(CountSpec::Exact(2)),
+            "OR • Pick 2"
+        );
+        assert_eq!(
+            format_or_junction_hub_label(CountSpec::UpTo(2)),
+            "OR • Up to 2"
+        );
+        assert_eq!(
+            format_or_junction_hub_label(CountSpec::Variable),
+            "OR • Pick"
+        );
+
+        // 7. Non-disjunctive controls MUST NOT collapse into OR junctions:
+        //    (a) Branded Fusion (Extra Deck Fusion Summon)
+        let bf_doc = ygo_psct_core::compile_card_text(
+            "Fusion Summon 1 Fusion Monster that mentions \"Fallen of Albaz\" as material from your Extra Deck, using 2 monsters from your hand, Deck, or field as Fusion Material. You cannot Special Summon monsters from the Extra Deck, except Fusion Monsters, the turn you activate this card.",
+            Some(CardType::SPELL),
+            None,
+        );
+        let bf_steps: Vec<VisualStep> = bf_doc.all_visual_steps().into_iter().cloned().collect();
+        for idx in 0..bf_steps.len() {
+            let ov = build_board_overlays_with_context(&bf_steps[..idx], &bf_steps[idx..idx + 1]);
+            assert!(
+                ov.or_junctions.is_empty(),
+                "Branded Fusion step {idx} must not emit an OR junction hub"
+            );
+        }
+
+        //    (b) Board wipe (AA-ZEUS send all other cards from the field to the GY)
+        let zeus_doc = ygo_psct_core::compile_card_text(
+            "2 Level 12 monsters\n(Quick Effect): You can detach 2 materials from this card; send all other cards from the field to the GY.",
+            Some(CardType::MONSTER | CardType::EFFECT | CardType::XYZ),
+            None,
+        );
+        let zeus_steps: Vec<VisualStep> =
+            zeus_doc.all_visual_steps().into_iter().cloned().collect();
+        let zeus_wipe = zeus_steps
+            .iter()
+            .find(|s| s.is_board_wipe)
+            .expect("AA-ZEUS board wipe");
+        let zeus_wipe_ov = build_board_overlays(std::slice::from_ref(zeus_wipe));
+        assert!(zeus_wipe_ov.or_junctions.is_empty());
+        assert!(zeus_wipe_ov.arcs.iter().any(|a| a.is_board_wipe));
+
+        //    (c) Chain Link omni-negate (Red-Eyes Dark Dragoon Effect ③)
+        let dragoon_doc = ygo_psct_core::compile_card_text(
+            "Once per turn, when a card or effect is activated (Quick Effect): You can discard 1 card; negate the activation, and if you do, destroy that card, and if you do that, this card gains 1000 ATK.",
+            Some(CardType::MONSTER | CardType::FUSION | CardType::EFFECT),
+            None,
+        );
+        let dragoon_steps: Vec<VisualStep> = dragoon_doc
+            .all_visual_steps()
+            .into_iter()
+            .cloned()
+            .collect();
+        let dragoon_ov = build_board_overlays(&dragoon_steps[1..]);
+        assert!(dragoon_ov.chain_link_active);
+        assert!(dragoon_ov.or_junctions.is_empty());
+
+        //    (d) Simultaneous non-disjunctive multi-source move (`is_disjunctive == false`)
+        let sim_step = make_step(
+            StepTiming::Resolution,
+            ActionKind::Move,
+            Some(MoveReason::Send),
+            vec![DuelZone::Hand, DuelZone::Deck],
+            Some(DuelZone::GY),
+            CountSpec::Exact(2),
+        );
+        let sim_ov = build_board_overlays(&[sim_step]);
+        assert!(sim_ov.or_junctions.is_empty());
+        assert_eq!(sim_ov.arcs.len(), 2);
+    }
+
+    #[test]
+    fn disjunctive_or_junction_vdom_render_zorder_and_css_invariants() {
+        use crate::components::card_hover_preview::tests::TestDom;
+        use crate::components::requirement_drawer::tests::{
+            find_rule_prop, parse_css_blocks_in_scope, strip_css_comments, ParsedCssRule,
+        };
+        use dioxus::dioxus_core::VirtualDom;
+        use ygo_psct_core::gist::extract_card_gist;
+        use ygo_psct_core::types::{Attribute, CardData, Race};
+
+        #[derive(Props, Clone)]
+        struct OrJunctionHarnessProps {
+            visual_steps: Rc<[VisualStep]>,
+            card_type: CardType,
+            document: Rc<CardDocument>,
+            gist: Rc<CardGist>,
+            is_visible: bool,
+        }
+        impl PartialEq for OrJunctionHarnessProps {
+            fn eq(&self, other: &Self) -> bool {
+                Rc::ptr_eq(&self.visual_steps, &other.visual_steps)
+                    && self.card_type == other.card_type
+                    && self.is_visible == other.is_visible
+            }
+        }
+
+        #[component]
+        fn OrJunctionHarness(props: OrJunctionHarnessProps) -> Element {
+            let active_step_idx = use_signal(|| Some(0usize));
+            let active_step_range = use_signal(|| (0usize, 1usize));
+            let active_query = use_signal(|| None::<ActiveRequirementQuery>);
+            let is_playing = use_signal(|| false);
+            rsx! {
+                DuelBoardView {
+                    visual_steps: props.visual_steps,
+                    active_step_idx,
+                    active_step_range,
+                    active_query,
+                    is_playing,
+                    is_visible: props.is_visible,
+                    card_id: 92714517,
+                    card_name: "Big Welcome Labrynth".to_string(),
+                    card_type: Some(props.card_type),
+                    document: Some(props.document),
+                    gist: Some(props.gist),
+                }
+            }
+        }
+
+        let desc = "Special Summon 1 \"Labrynth\" monster from your hand, Deck, or GY, then return 1 monster you control to the hand. You can banish this card from your GY, then target 1 Fiend monster you control, or, if you control a Level 8 or higher Fiend monster, you can target 1 card your opponent controls instead; return that card to the hand.";
+        let ct = CardType::TRAP;
+        let doc = ygo_psct_core::compile_card_text(desc, Some(ct), None);
+        let steps: Vec<VisualStep> = doc.all_visual_steps().into_iter().cloned().collect();
+        let card = CardData {
+            id: 92714517,
+            alias: 0,
+            conditional_alias: None,
+            name: "Big Welcome Labrynth".to_string(),
+            card_type: ct,
+            atk: 0,
+            def: 0,
+            level: 0,
+            race: Race::empty(),
+            attribute: Attribute::empty(),
+            setcode: 0,
+            desc: desc.to_string(),
+            art: None,
+            release_date: 0,
+        };
+        let gist = extract_card_gist(&card, &doc, &steps);
+        let steps_rc: Rc<[VisualStep]> = Rc::from(steps);
+        let doc_rc = Rc::new(doc);
+        let gist_rc = Rc::new(gist);
+
+        // 1. Visible board renders 3 dashed feeder paths, 1 [ OR • Pick 1 ] hub pill, and ONLY 1 flying card token
+        let mut vdom = VirtualDom::new_with_props(
+            OrJunctionHarness,
+            OrJunctionHarnessProps {
+                visual_steps: Rc::clone(&steps_rc),
+                card_type: ct,
+                document: Rc::clone(&doc_rc),
+                gist: Rc::clone(&gist_rc),
+                is_visible: true,
+            },
+        );
+        let mut dom = TestDom::new();
+        vdom.rebuild(&mut dom);
+
+        let svg_id = *dom
+            .find_by_attr(0, "id", Some("duel-board-svg"))
+            .first()
+            .expect("#duel-board-svg must mount when is_visible == true");
+
+        let feeder_paths = dom.find_by_class(svg_id, "duel-or-feeder-path");
+        assert_eq!(
+            feeder_paths.len(),
+            3,
+            "Big Welcome Labrynth Step 1 must render 3 .duel-or-feeder-path curves (Hand, Deck, GY)"
+        );
+
+        let hubs = dom.find_by_class(svg_id, "duel-or-junction-hub");
+        assert_eq!(
+            hubs.len(),
+            1,
+            "Big Welcome Labrynth Step 1 must render exactly 1 .duel-or-junction-hub pill"
+        );
+        assert_eq!(dom.attr(hubs[0], "data-or-label"), Some("OR • Pick 1"));
+        assert_eq!(dom.attr(hubs[0], "data-or-sources"), Some("3"));
+
+        let kinetic_tokens = dom.find_by_class(svg_id, "duel-kinetic-layer");
+        assert_eq!(
+            kinetic_tokens.len(),
+            1,
+            "Big Welcome Labrynth Step 1 must animate ONLY 1 flying card token (not 3 simultaneous cards)"
+        );
+
+        // Z-order: #board-or-feeder-layer renders BEFORE #board-transition-badge-layer,
+        // and the OR junction hub lives inside #board-transition-badge-layer.
+        let id_order: Vec<String> = dom
+            .find_by_attr(svg_id, "id", None)
+            .into_iter()
+            .filter_map(|nid| dom.attr(nid, "id").map(str::to_string))
+            .collect();
+        let feeder_layer_pos = id_order
+            .iter()
+            .position(|id| id == "board-or-feeder-layer")
+            .expect("#board-or-feeder-layer must exist");
+        let badge_layer_pos = id_order
+            .iter()
+            .position(|id| id == "board-transition-badge-layer")
+            .expect("#board-transition-badge-layer must exist");
+        assert!(
+            feeder_layer_pos < badge_layer_pos,
+            "#board-or-feeder-layer ({feeder_layer_pos}) must paint before #board-transition-badge-layer ({badge_layer_pos})"
+        );
+        let badge_layer_id = *dom
+            .find_by_attr(svg_id, "id", Some("board-transition-badge-layer"))
+            .first()
+            .expect("#board-transition-badge-layer node");
+        assert_eq!(
+            dom.find_by_class(badge_layer_id, "duel-or-junction-hub").len(),
+            1,
+            ".duel-or-junction-hub must render inside #board-transition-badge-layer above feeders & flying cards"
+        );
+
+        // 2. When `is_visible == false`, `#duel-board-svg`, `.duel-or-feeder-path`, and `.duel-or-junction-hub` unmount completely
+        let mut hidden_vdom = VirtualDom::new_with_props(
+            OrJunctionHarness,
+            OrJunctionHarnessProps {
+                visual_steps: steps_rc,
+                card_type: ct,
+                document: doc_rc,
+                gist: gist_rc,
+                is_visible: false,
+            },
+        );
+        let mut hidden_dom = TestDom::new();
+        hidden_vdom.rebuild(&mut hidden_dom);
+        assert!(hidden_dom
+            .find_by_attr(0, "id", Some("duel-board-svg"))
+            .is_empty());
+        assert!(hidden_dom
+            .find_by_class(0, "duel-or-feeder-path")
+            .is_empty());
+        assert!(hidden_dom
+            .find_by_class(0, "duel-or-junction-hub")
+            .is_empty());
+
+        // 3. CSS reduced-motion invariant for `.duel-or-feeder-path`
+        let css_raw = include_str!("../../../../web/styles.css");
+        let css_clean = strip_css_comments(css_raw);
+        let mut rules: Vec<ParsedCssRule<'_>> = Vec::new();
+        parse_css_blocks_in_scope(&css_clean, None, &mut rules);
+        let base_anim = find_rule_prop(&rules, None, ".duel-or-feeder-path", "animation")
+            .expect(".duel-or-feeder-path must define a marching-dash base animation");
+        assert!(
+            base_anim.contains("duel-or-feeder-march"),
+            "Expected duel-or-feeder-march animation, got `{base_anim}`"
+        );
+        assert_eq!(
+            find_rule_prop(
+                &rules,
+                Some("(prefers-reduced-motion: reduce)"),
+                ".duel-or-feeder-path",
+                "animation"
+            ),
+            Some("none"),
+            ".duel-or-feeder-path must pause marching-dash animation under prefers-reduced-motion: reduce"
+        );
+    }
+
+    #[test]
+    fn zero_cls_hud_ghost_sizer_aura_bar_position_and_play_btn_invariants() {
+        use crate::components::card_hover_preview::tests::TestDom;
+        use crate::components::requirement_drawer::tests::{
+            find_rule_prop, parse_css_blocks_in_scope, strip_css_comments, ParsedCssRule,
+        };
+        use dioxus::dioxus_core::VirtualDom;
+        use ygo_psct_core::gist::extract_card_gist;
+        use ygo_psct_core::types::{Attribute, CardData, Race};
+
+        let make_card = |id: u32, name: &str, card_type: CardType, desc: &str| CardData {
+            id,
+            alias: 0,
+            conditional_alias: None,
+            name: name.to_string(),
+            card_type,
+            atk: 0,
+            def: 0,
+            level: 0,
+            race: Race::empty(),
+            attribute: Attribute::empty(),
+            setcode: 0,
+            desc: desc.to_string(),
+            art: None,
+            release_date: 0,
+        };
+
+        let albaz = make_card(
+            68468459,
+            "Fallen of Albaz",
+            CardType::MONSTER | CardType::EFFECT,
+            "If this card is Normal or Special Summoned (except during the Damage Step): You can discard 1 card; Fusion Summon 1 Fusion Monster from your Extra Deck, using monsters on either field as Fusion Material, including this card, but you cannot use other monsters you control as Fusion Material.",
+        );
+        let branded_fusion = make_card(
+            44362883,
+            "Branded Fusion",
+            CardType::SPELL,
+            "Fusion Summon 1 Fusion Monster that mentions \"Fallen of Albaz\" as material from your Extra Deck, using 2 monsters from your hand, Deck, or field as Fusion Material. You cannot Special Summon monsters from the Extra Deck, except Fusion Monsters, the turn you activate this card. You can only activate 1 \"Branded Fusion\" per turn.",
+        );
+        let dragoon = make_card(
+            37818794,
+            "Red-Eyes Dark Dragoon",
+            CardType::MONSTER | CardType::FUSION | CardType::EFFECT,
+            "\"Dark Magician\" + \"Red-Eyes Black Dragon\" or 1 Dragon Effect Monster\nCannot be destroyed by card effects. Neither player can target this card with card effects. During your Main Phase: You can destroy 1 monster your opponent controls, and if you do, inflict damage to your opponent equal to that monster's original ATK. You can use this effect a number of times per turn up to the number of Normal Monsters used as Fusion Material for this card. Once per turn, when a card or effect is activated (Quick Effect): You can discard 1 card; negate the activation, and if you do, destroy that card, and if you do, this card gains 1000 ATK.",
+        );
+        let big_welcome = make_card(
+            92714517,
+            "Big Welcome Labrynth",
+            CardType::TRAP,
+            "Special Summon 1 \"Labrynth\" monster from your hand, Deck, or GY, then return 1 monster you control to the hand. You can banish this card from your GY, then target 1 Fiend monster you control, or, if you control a Level 8 or higher Fiend monster, you can target 1 card your opponent controls instead; return that card to the hand. You can only use 1 \"Big Welcome Labrynth\" effect per turn, and only once that turn.",
+        );
+        let macro_cosmos = make_card(
+            30241314,
+            "Macro Cosmos",
+            CardType::TRAP | CardType::CONTINUOUS,
+            "When this card is activated: You can Special Summon 1 \"Helios - The Primordial Sun\" from your hand or Deck. While this card is face-up on the field, any card sent to the GY is banished instead.",
+        );
+        let shangri_ira = make_card(
+            73542331,
+            "Kashtira Shangri-Ira",
+            CardType::MONSTER | CardType::EFFECT | CardType::XYZ,
+            "2+ Level 7 monsters\nDuring each Standby Phase: You can Special Summon 1 \"Kashtira\" monster from your Deck. You can only use the previous effect of \"Kashtira Shangri-Ira\" once per turn. Each time a card(s) your opponent owns and possesses is banished face-down (except during the Damage Step): You can choose 1 unused Main Monster Zone or Spell & Trap Zone; it cannot be used while this monster is face-up on the field. If this card on the field would be destroyed by battle or card effect, you can detach 1 material from this card instead.",
+        );
+        let anti_spell = make_card(
+            58921041,
+            "Anti-Spell Fragrance",
+            CardType::TRAP | CardType::CONTINUOUS,
+            "Both players must Set Spell Cards before activating them, and cannot activate them until their next turn after Setting them.",
+        );
+        let raigeki = make_card(
+            12580477,
+            "Raigeki",
+            CardType::SPELL,
+            "Destroy all monsters your opponent controls.",
+        );
+
+        let mini_index = Rc::new(CardIndex::from_cards_and_archetypes(
+            vec![
+                albaz.clone(),
+                branded_fusion.clone(),
+                dragoon.clone(),
+                big_welcome.clone(),
+                macro_cosmos.clone(),
+                shangri_ira.clone(),
+                anti_spell.clone(),
+                raigeki.clone(),
+            ],
+            vec![
+                ygo_psct_core::archetype::ArchetypeEntry {
+                    setcode: 0x17e,
+                    name: "Labrynth".to_string(),
+                },
+                ygo_psct_core::archetype::ArchetypeEntry {
+                    setcode: 0x189,
+                    name: "Kashtira".to_string(),
+                },
+            ],
+        ));
+
+        #[derive(Props, Clone)]
+        struct ZeroClsHarnessProps {
+            card: CardData,
+            visual_steps: Rc<[VisualStep]>,
+            document: Rc<CardDocument>,
+            gist: Rc<CardGist>,
+            card_index: Rc<CardIndex>,
+            initial_range: (usize, usize),
+            initial_span: Option<Span>,
+        }
+        impl PartialEq for ZeroClsHarnessProps {
+            fn eq(&self, other: &Self) -> bool {
+                self.card.id == other.card.id
+                    && self.initial_range == other.initial_range
+                    && self.initial_span == other.initial_span
+            }
+        }
+
+        #[component]
+        fn ZeroClsHarness(props: ZeroClsHarnessProps) -> Element {
+            let active_step_idx = use_signal(|| {
+                if props.initial_range.1 > 0 {
+                    Some(props.initial_range.0)
+                } else {
+                    None
+                }
+            });
+            let active_step_range = use_signal(|| props.initial_range);
+            let active_effect_span = use_signal(|| props.initial_span);
+            let active_query = use_signal(|| None::<ActiveRequirementQuery>);
+            let is_playing = use_signal(|| false);
+            let card_index = use_signal(|| Rc::clone(&props.card_index));
+            rsx! {
+                DuelBoardView {
+                    visual_steps: props.visual_steps,
+                    active_step_idx,
+                    active_step_range,
+                    active_query,
+                    is_playing,
+                    card_index: Some(card_index),
+                    card_id: props.card.id,
+                    card_name: props.card.name.clone(),
+                    card_type: Some(props.card.card_type),
+                    document: Some(props.document),
+                    gist: Some(props.gist),
+                    active_effect_span: Some(active_effect_span),
+                }
+            }
+        }
+
+        let compile_and_scope = |card: &CardData, tab_idx: Option<usize>| {
+            let doc = ygo_psct_core::compile_card_text(&card.desc, Some(card.card_type), None);
+            let steps: Vec<VisualStep> = doc.all_visual_steps().into_iter().cloned().collect();
+            let gist = extract_card_gist(card, &doc, &steps);
+            let modal = extract_modal_branch_group(Some(&doc), &steps);
+            let tabs = derive_actionable_effect_tabs(Some(&gist), steps.len(), modal.as_ref());
+            let span = tab_idx.and_then(|i| tabs.get(i)).map(|t| t.block_span);
+            let scope = resolve_playthrough_scope(
+                &steps,
+                &tabs,
+                modal.as_ref(),
+                span,
+                (0, 0),
+                None,
+                None,
+                card.id,
+            );
+            let timeline = build_timeline_items(&steps, &scope.visible_frames);
+            (doc, steps, gist, span, scope, timeline)
+        };
+
+        let render_vdom = |card: &CardData,
+                           doc: CardDocument,
+                           steps: Vec<VisualStep>,
+                           gist: CardGist,
+                           range: (usize, usize),
+                           span: Option<Span>| {
+            let mut vdom = VirtualDom::new_with_props(
+                ZeroClsHarness,
+                ZeroClsHarnessProps {
+                    card: card.clone(),
+                    visual_steps: Rc::from(steps),
+                    document: Rc::new(doc),
+                    gist: Rc::new(gist),
+                    card_index: Rc::clone(&mini_index),
+                    initial_range: range,
+                    initial_span: span,
+                },
+            );
+            let mut dom = TestDom::new();
+            vdom.rebuild(&mut dom);
+            dom
+        };
+
+        let assert_ghosts_are_strictly_inert = |dom: &TestDom, label: &str| {
+            let hud_id = dom.find_by_attr(0, "id", Some("board-active-step-hud"))[0];
+            let ghosts = dom.find_by_class(hud_id, "hud-frame-ghost");
+            for ghost_id in ghosts {
+                assert_eq!(
+                    dom.attr(ghost_id, "aria-hidden"),
+                    Some("true"),
+                    "{label}: every .hud-frame-ghost must set aria-hidden=\"true\""
+                );
+                assert!(
+                    dom.find_by_class(ghost_id, "psct-entity").is_empty(),
+                    "{label}: ghost layer must contain 0 .psct-entity nodes"
+                );
+                assert!(
+                    dom.find_by_class(ghost_id, "psct-entity-card").is_empty(),
+                    "{label}: ghost layer must contain 0 .psct-entity-card nodes"
+                );
+                assert!(
+                    dom.find_by_class(ghost_id, "psct-entity-archetype")
+                        .is_empty(),
+                    "{label}: ghost layer must contain 0 .psct-entity-archetype nodes"
+                );
+                assert!(
+                    dom.find_by_attr(ghost_id, "data-card-id", None).is_empty(),
+                    "{label}: ghost layer must contain 0 [data-card-id] nodes"
+                );
+                assert!(
+                    dom.find_by_tag(ghost_id, "button").is_empty(),
+                    "{label}: ghost layer must contain 0 <button> elements"
+                );
+                assert!(
+                    dom.find_by_tag(ghost_id, "a").is_empty(),
+                    "{label}: ghost layer must contain 0 <a> elements"
+                );
+                assert!(
+                    dom.find_by_attr(ghost_id, "tabindex", None).is_empty(),
+                    "{label}: ghost layer must contain 0 [tabindex] focusable elements"
+                );
+            }
+        };
+
+        // 1. Red-Eyes Dark Dragoon Effect ④: multi-frame (Step 1 single ↔ Steps 2–4 simultaneous)
+        {
+            let (doc, steps, gist, span, scope, timeline) = compile_and_scope(&dragoon, Some(1));
+            assert!(
+                timeline.len() >= 2,
+                "Dragoon Effect ④ must have >= 2 timeline frames"
+            );
+            for (f_idx, &frame) in scope.visible_frames.iter().enumerate() {
+                let dom = render_vdom(
+                    &dragoon,
+                    doc.clone(),
+                    steps.clone(),
+                    gist.clone(),
+                    frame,
+                    span,
+                );
+                let hud_id = dom.find_by_attr(0, "id", Some("board-active-step-hud"))[0];
+                let active_layers = dom.find_by_class(hud_id, "hud-frame-active");
+                let ghost_layers = dom.find_by_class(hud_id, "hud-frame-ghost");
+                assert_eq!(
+                    active_layers.len(),
+                    1,
+                    "Dragoon Effect ④ frame {f_idx} must render exactly 1 .hud-frame-active"
+                );
+                assert_eq!(
+                    ghost_layers.len(),
+                    timeline.len() - 1,
+                    "Dragoon Effect ④ frame {f_idx} must render (timeline_items.len() - 1) .hud-frame-ghost layers"
+                );
+                assert_ghosts_are_strictly_inert(&dom, &format!("Dragoon Effect ④ frame {f_idx}"));
+            }
+        }
+
+        // 2. Big Welcome Labrynth Effect ① & Effect ②: ghost layers mirror archetype pill metrics inertly
+        for tab_idx in [0usize, 1usize] {
+            let (doc, steps, gist, span, scope, timeline) =
+                compile_and_scope(&big_welcome, Some(tab_idx));
+            assert!(
+                timeline.len() >= 2,
+                "Big Welcome Labrynth Effect {} must have >= 2 timeline frames",
+                tab_idx + 1
+            );
+            let last_frame = *scope.visible_frames.last().unwrap();
+            let dom = render_vdom(&big_welcome, doc, steps, gist, last_frame, span);
+            let hud_id = dom.find_by_attr(0, "id", Some("board-active-step-hud"))[0];
+            assert_eq!(
+                dom.find_by_class(hud_id, "hud-frame-active").len(),
+                1,
+                "Big Welcome Effect {} must render 1 .hud-frame-active",
+                tab_idx + 1
+            );
+            assert_eq!(
+                dom.find_by_class(hud_id, "hud-frame-ghost").len(),
+                timeline.len() - 1,
+                "Big Welcome Effect {} must render (timeline_items.len() - 1) .hud-frame-ghost",
+                tab_idx + 1
+            );
+            assert_ghosts_are_strictly_inert(&dom, &format!("Big Welcome Effect {}", tab_idx + 1));
+            if tab_idx == 0 {
+                // On Effect ① Step 2, Step 1 ("Labrynth") is a ghost and must render .hud-ghost-entity (never .psct-entity-archetype)
+                let ghosts = dom.find_by_class(hud_id, "hud-frame-ghost");
+                assert!(
+                    !dom.find_by_class(ghosts[0], "hud-ghost-entity").is_empty(),
+                    "Big Welcome Effect ① Step 1 ghost must emit inert .hud-ghost-entity to preserve exact line-wrap width"
+                );
+            }
+        }
+
+        // 3. Branded Fusion: .duel-board-wrapper .psct-entity-card[data-card-id] contains ONLY active pills, never ghosts
+        {
+            let (doc, steps, gist, span, scope, timeline) =
+                compile_and_scope(&branded_fusion, None);
+            for (f_idx, &frame) in scope.visible_frames.iter().enumerate() {
+                let dom = render_vdom(
+                    &branded_fusion,
+                    doc.clone(),
+                    steps.clone(),
+                    gist.clone(),
+                    frame,
+                    span,
+                );
+                let hud_id = dom.find_by_attr(0, "id", Some("board-active-step-hud"))[0];
+                assert_eq!(dom.find_by_class(hud_id, "hud-frame-active").len(), 1);
+                assert_eq!(
+                    dom.find_by_class(hud_id, "hud-frame-ghost").len(),
+                    timeline.len().saturating_sub(1)
+                );
+                assert_ghosts_are_strictly_inert(&dom, &format!("Branded Fusion frame {f_idx}"));
+            }
+        }
+
+        // 4. Single-frame effect (Raigeki) & 0-step aura card (Anti-Spell Fragrance): 0 ghost layers
+        {
+            let (doc, steps, gist, span, scope, timeline) = compile_and_scope(&raigeki, None);
+            assert_eq!(timeline.len(), 1, "Raigeki must be a single-frame effect");
+            let dom = render_vdom(&raigeki, doc, steps, gist, scope.visible_frames[0], span);
+            let hud_id = dom.find_by_attr(0, "id", Some("board-active-step-hud"))[0];
+            assert_eq!(dom.find_by_class(hud_id, "hud-frame-active").len(), 1);
+            assert!(
+                dom.find_by_class(hud_id, "hud-frame-ghost").is_empty(),
+                "Single-frame effect must render 0 .hud-frame-ghost layers"
+            );
+        }
+        {
+            let (doc, steps, gist, span, _scope, timeline) = compile_and_scope(&anti_spell, None);
+            assert!(timeline.is_empty());
+            let dom = render_vdom(&anti_spell, doc, steps, gist, (0, 0), span);
+            let hud_id = dom.find_by_attr(0, "id", Some("board-active-step-hud"))[0];
+            assert_eq!(dom.attr(hud_id, "data-hud-mode"), Some("aura"));
+            assert_eq!(dom.find_by_class(hud_id, "hud-frame-active").len(), 1);
+            assert!(
+                dom.find_by_class(hud_id, "hud-frame-ghost").is_empty(),
+                "0-step aura card must render 0 .hud-frame-ghost layers"
+            );
+            assert!(
+                dom.find_by_attr(0, "id", Some("board-aura-status-bar"))
+                    .is_empty(),
+                "0-step aura card must omit #board-aura-status-bar"
+            );
+        }
+
+        // 5. Relocated #board-aura-status-bar renders strictly AFTER #duel-board-svg (and outside .duel-board-wrapper)
+        //    and BEFORE #visual-steps-list on cards with both steps and board auras (Macro Cosmos & Kashtira Shangri-Ira).
+        for (card, label) in [
+            (&macro_cosmos, "Macro Cosmos"),
+            (&shangri_ira, "Kashtira Shangri-Ira"),
+        ] {
+            let (doc, steps, gist, span, scope, _timeline) = compile_and_scope(card, Some(0));
+            let dom = render_vdom(card, doc, steps, gist, scope.visible_frames[0], span);
+            let wrapper_id = dom.find_by_class(0, "duel-board-wrapper")[0];
+            assert!(
+                dom.find_by_attr(wrapper_id, "id", Some("board-aura-status-bar"))
+                    .is_empty(),
+                "{label}: #board-aura-status-bar must sit outside .duel-board-wrapper"
+            );
+            let all_ids: Vec<&str> = dom
+                .find_by_attr(0, "id", None)
+                .into_iter()
+                .filter_map(|nid| dom.attr(nid, "id"))
+                .collect();
+            let svg_pos = all_ids
+                .iter()
+                .position(|&id| id == "duel-board-svg")
+                .unwrap_or_else(|| panic!("{label}: #duel-board-svg must exist"));
+            let aura_pos = all_ids
+                .iter()
+                .position(|&id| id == "board-aura-status-bar")
+                .unwrap_or_else(|| panic!("{label}: #board-aura-status-bar must exist"));
+            let list_pos = all_ids
+                .iter()
+                .position(|&id| id == "visual-steps-list")
+                .unwrap_or_else(|| panic!("{label}: #visual-steps-list must exist"));
+            assert!(
+                svg_pos < aura_pos && aura_pos < list_pos,
+                "{label}: #board-aura-status-bar (pos {aura_pos}) must render strictly AFTER #duel-board-svg ({svg_pos}) and BEFORE #visual-steps-list ({list_pos})"
+            );
+        }
+
+        // 6. CSS Invariants: grid stacking on .board-active-step-hud, inert ghost sizer, and fixed-width #play-all-steps-btn
+        let css_raw = include_str!("../../../../web/styles.css");
+        let css_clean = strip_css_comments(css_raw);
+        let mut rules: Vec<ParsedCssRule<'_>> = Vec::new();
+        parse_css_blocks_in_scope(&css_clean, None, &mut rules);
+
+        assert_eq!(
+            find_rule_prop(&rules, None, ".board-active-step-hud", "display"),
+            Some("grid"),
+            ".board-active-step-hud must use display: grid for zero-CLS ghost stacking"
+        );
+        assert_eq!(
+            find_rule_prop(
+                &rules,
+                None,
+                ".board-active-step-hud",
+                "grid-template-columns"
+            ),
+            Some("minmax(0, 1fr)"),
+            ".board-active-step-hud must declare grid-template-columns: minmax(0, 1fr)"
+        );
+        assert_eq!(
+            find_rule_prop(&rules, None, ".hud-frame-layer", "grid-area"),
+            Some("1 / 1"),
+            ".hud-frame-layer must stack all frames at grid-area: 1 / 1"
+        );
+        assert_eq!(
+            find_rule_prop(&rules, None, ".hud-frame-layer", "align-self"),
+            Some("start"),
+            ".hud-frame-layer must anchor content at align-self: start so the header never shifts"
+        );
+        assert_eq!(
+            find_rule_prop(&rules, None, ".hud-frame-ghost", "visibility"),
+            Some("hidden"),
+            ".hud-frame-ghost must set visibility: hidden"
+        );
+        assert_eq!(
+            find_rule_prop(&rules, None, ".hud-frame-ghost", "pointer-events"),
+            Some("none"),
+            ".hud-frame-ghost must set pointer-events: none"
+        );
+        assert_eq!(
+            find_rule_prop(&rules, None, ".hud-frame-ghost", "user-select"),
+            Some("none"),
+            ".hud-frame-ghost must set user-select: none"
+        );
+        assert!(
+            find_rule_prop(&rules, None, "#play-all-steps-btn", "min-width").is_some(),
+            "#play-all-steps-btn must declare a fixed min-width to prevent horizontal button jitter"
+        );
+        assert!(
+            find_rule_prop(&rules, None, "#play-all-steps-btn", "height").is_some(),
+            "#play-all-steps-btn must declare a fixed height so Play/Pause glyph metrics never shift vertical layout"
+        );
+        assert_eq!(
+            find_rule_prop(&rules, None, "#play-all-steps-btn", "justify-content"),
+            Some("center"),
+            "#play-all-steps-btn must center its label via justify-content: center"
+        );
+        assert_eq!(
+            find_rule_prop(&rules, None, "#play-all-steps-btn", "text-align"),
+            Some("center"),
+            "#play-all-steps-btn must center its label via text-align: center"
+        );
     }
 }

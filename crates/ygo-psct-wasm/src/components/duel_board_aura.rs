@@ -441,6 +441,84 @@ impl ModalBranchGroup {
             .iter()
             .position(|b| b.step_indices.contains(&step_idx))
     }
+
+    /// Returns `true` when the half-open step range `[start .. start + count)` intersects
+    /// this modal group's own steps (`shared_prefix_indices` or any branch's `step_indices`),
+    /// excluding unrelated outer effects (`leading_outer_indices` / `trailing_outer_indices`).
+    #[inline]
+    pub fn intersects_range(&self, start: usize, count: usize) -> bool {
+        let end = start.saturating_add(count);
+        if start >= end {
+            return false;
+        }
+        self.shared_prefix_indices
+            .iter()
+            .any(|&i| i >= start && i < end)
+            || self
+                .branches
+                .iter()
+                .any(|b| b.step_indices.iter().any(|&i| i >= start && i < end))
+    }
+
+    /// Returns the inclusive-exclusive `(min_start, max_end)` bounds spanned by this modal
+    /// group's own steps (`shared_prefix_indices` and all branches), or `None` if empty.
+    pub fn own_step_bounds(&self) -> Option<(usize, usize)> {
+        let mut min_i = usize::MAX;
+        let mut max_i = 0usize;
+        let mut found = false;
+        for &i in &self.shared_prefix_indices {
+            min_i = min_i.min(i);
+            max_i = max_i.max(i);
+            found = true;
+        }
+        for b in &self.branches {
+            for &i in &b.step_indices {
+                min_i = min_i.min(i);
+                max_i = max_i.max(i);
+                found = true;
+            }
+        }
+        if found {
+            Some((min_i, max_i + 1))
+        } else {
+            None
+        }
+    }
+
+    /// Returns the sorted, deduplicated `visual_steps` indices visible for `selected`
+    /// intersected strictly with the active effect's half-open step range `[eff_start .. eff_end)`.
+    pub fn scoped_visible_step_indices(
+        &self,
+        selected: Option<usize>,
+        eff_start: usize,
+        eff_end: usize,
+    ) -> Vec<usize> {
+        let mut out: Vec<usize> = self
+            .visible_step_indices(selected)
+            .into_iter()
+            .filter(|&i| i >= eff_start && i < eff_end)
+            .collect();
+        if out.is_empty() && eff_start < eff_end {
+            out.extend(eff_start..eff_end);
+        }
+        out
+    }
+
+    /// Returns the preferred entry step for `selected` constrained to `[eff_start .. eff_end)`.
+    pub fn scoped_entry_step_for_selection(
+        &self,
+        selected: Option<usize>,
+        eff_start: usize,
+        eff_end: usize,
+    ) -> Option<usize> {
+        self.entry_step_for_selection(selected)
+            .filter(|&i| i >= eff_start && i < eff_end)
+            .or_else(|| {
+                self.scoped_visible_step_indices(selected, eff_start, eff_end)
+                    .first()
+                    .copied()
+            })
+    }
 }
 
 #[inline]

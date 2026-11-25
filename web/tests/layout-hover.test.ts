@@ -22,6 +22,7 @@ import {
   HOVER_COMPACT_SPLIT_WIDTH_PX,
   HOVER_MIN_SPLIT_WIDTH_PX,
   HOVER_NARROW_RECIPES_WIDTH_PX,
+  HOVER_TARGET_SELECTOR,
   HOVER_TARGET_WIDTH_PX,
   installCardHoverController,
   isLoreBoxAttributeMutationTarget,
@@ -1814,5 +1815,172 @@ describe("lore box DOM observer invariants", () => {
       isLoreBoxAttributeMutationTarget("data-artwork-url", "DIV", true, true),
       false,
     );
+  });
+});
+
+describe("duel board Active Step HUD card-pill hover preview delegation", () => {
+  it("includes .duel-board-wrapper .psct-entity-card[data-card-id] in HOVER_TARGET_SELECTOR and anchors placement to the HUD pill instead of a duplicate .visual-steps-list pill below", () => {
+    assert.ok(
+      HOVER_TARGET_SELECTOR.includes(
+        ".duel-board-wrapper .psct-entity-card[data-card-id]",
+      ),
+      "HOVER_TARGET_SELECTOR must match .psct-entity-card[data-card-id] inside .duel-board-wrapper",
+    );
+
+    const listeners = new Map<string, Array<(evt: unknown) => void>>();
+    const attrs = new Map<string, string>([
+      ["data-hover-visible", "false"],
+      ["aria-hidden", "true"],
+    ]);
+    const classSet = new Set<string>(["card-hover-preview"]);
+
+    const mockPreview = {
+      classList: {
+        add: (c: string) => classSet.add(c),
+        remove: (c: string) => classSet.delete(c),
+        contains: (c: string) => classSet.has(c),
+      },
+      getAttribute: (k: string) => attrs.get(k) ?? null,
+      setAttribute: (k: string, v: string) => attrs.set(k, v),
+      removeAttribute: (k: string) => attrs.delete(k),
+      style: {
+        setProperty: () => {},
+        removeProperty: () => {},
+      },
+      querySelector: () => null,
+      getBoundingClientRect: () => makeRect(0, 0, 0, 0),
+    };
+
+    const hudRect = makeRect(720, 180, 120, 22);
+    const listRect = makeRect(720, 820, 120, 22);
+
+    const makeCardPill = (
+      cardId: string,
+      containerSel: string,
+      rect: RectBounds,
+    ) => {
+      const el = {
+        isConnected: true,
+        classList: {
+          contains: (c: string) => c === "psct-entity-card",
+        },
+        getAttribute: (k: string) => (k === "data-card-id" ? cardId : null),
+        closest: (sel: string) => {
+          if (sel === "#card-hover-preview") return null;
+          if (sel === "#svg-card-container") return null;
+          if (sel === "#expanded-section-overlay-modal") return null;
+          if (sel === ".right-stage-container") return {};
+          if (sel.includes(containerSel)) return el;
+          return null;
+        },
+        contains: (other: unknown) => other === el,
+        getBoundingClientRect: () => rect,
+        getClientRects: () => [rect],
+      };
+      return el;
+    };
+
+    const hudPill = makeCardPill(
+      "68468459",
+      ".duel-board-wrapper .psct-entity-card[data-card-id]",
+      hudRect,
+    );
+    const listPill = makeCardPill(
+      "68468459",
+      ".visual-steps-list .psct-entity-card[data-card-id]",
+      listRect,
+    );
+
+    const mockDoc = {
+      addEventListener: (type: string, cb: (evt: unknown) => void) => {
+        const list = listeners.get(type) ?? [];
+        list.push(cb);
+        listeners.set(type, list);
+      },
+      getElementById: (id: string) =>
+        id === "card-hover-preview" ? mockPreview : null,
+      elementFromPoint: (x: number, y: number) => {
+        if (
+          x >= hudRect.left &&
+          x <= hudRect.right &&
+          y >= hudRect.top &&
+          y <= hudRect.bottom
+        ) {
+          return hudPill;
+        }
+        if (
+          x >= listRect.left &&
+          x <= listRect.right &&
+          y >= listRect.top &&
+          y <= listRect.bottom
+        ) {
+          return listPill;
+        }
+        return null;
+      },
+      querySelectorAll: (sel: string) =>
+        sel === HOVER_TARGET_SELECTOR ? [listPill, hudPill] : [],
+    } as unknown as Document;
+
+    const prevDocument = (globalThis as { document?: Document }).document;
+    const prevWindow = (globalThis as { window?: Window }).window;
+    (globalThis as { document?: Document }).document = mockDoc;
+    (globalThis as { window?: unknown }).window = {
+      innerWidth: 1440,
+      innerHeight: 900,
+      matchMedia: () => ({ matches: false }),
+    };
+
+    try {
+      clearHoverTargetTracking();
+      const showCalls: Array<[number, number, number]> = [];
+      let dismissCalls = 0;
+      registerHoverCallbacks(
+        (cardId, x, y) => showCalls.push([cardId, x, y]),
+        () => {
+          dismissCalls += 1;
+        },
+      );
+      installCardHoverController(mockDoc);
+
+      const emit = (type: string, evt: unknown) => {
+        for (const cb of listeners.get(type) ?? []) cb(evt);
+      };
+
+      // Hover the Fallen of Albaz pill inside #board-active-step-hud
+      emit("pointerover", {
+        pointerType: "mouse",
+        clientX: 760,
+        clientY: 190,
+        target: hudPill,
+      });
+      assert.deepEqual(showCalls, [[68468459, 760, 190]]);
+
+      // Compute placement while BOTH pills exist -> must anchor near y=180 (HUD), NOT y=820 (.visual-steps-list)
+      const placement = computeHoverPlacement(68468459, 760, 190, false);
+      assert.ok(
+        placement !== null,
+        "computeHoverPlacement must resolve HUD pill",
+      );
+      const top = placement[1];
+      const height = placement[3];
+      const boxCenterY = top + height * 0.5;
+      assert.ok(
+        Math.abs(boxCenterY - 191) < Math.abs(boxCenterY - 831),
+        `Hover preview must anchor near HUD pill (y~191), not jump to .visual-steps-list (y~831); got top=${top}, height=${height}`,
+      );
+
+      // Moving pointer off the HUD pill dismisses cleanly
+      emit("pointerout", {
+        pointerType: "mouse",
+        target: hudPill,
+        relatedTarget: null,
+      });
+      assert.equal(dismissCalls, 1);
+    } finally {
+      clearHoverTargetTracking();
+      (globalThis as { document?: Document }).document = prevDocument;
+      (globalThis as { window?: Window }).window = prevWindow;
+    }
   });
 });

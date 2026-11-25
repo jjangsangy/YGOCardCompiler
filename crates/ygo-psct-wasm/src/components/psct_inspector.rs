@@ -1563,6 +1563,33 @@ pub fn active_query_for_entity_in_text(
     Some(active)
 }
 
+/// Determines whether an annotated card/archetype leaf should be rendered as plain text
+/// rather than an interactive entity pill (e.g. excluded references or restriction self-references).
+pub(crate) fn is_leaf_suppressed_ref(
+    raw_text: &str,
+    leaf: &AnnotatedSpan,
+    card_id: u32,
+    card_name: &str,
+) -> bool {
+    let is_self = match &leaf.entity {
+        EntitySpan::Card { id, name } => {
+            (card_id != 0 && *id == card_id)
+                || (!card_name.is_empty() && name.eq_ignore_ascii_case(card_name))
+                || (card_id == 0 && card_name.is_empty())
+        }
+        EntitySpan::Archetype { name, .. } => {
+            (!card_name.is_empty() && name.eq_ignore_ascii_case(card_name))
+                || (card_id == 0 && card_name.is_empty())
+        }
+        _ => false,
+    };
+    matches!(
+        leaf.entity,
+        EntitySpan::Card { .. } | EntitySpan::Archetype { .. }
+    ) && (ygo_psct_core::db::is_negative_or_excluded_card_reference(raw_text, leaf.span)
+        || (is_self && ygo_psct_core::db::is_restriction_self_reference(raw_text, leaf.span)))
+}
+
 #[component]
 pub fn PsctLeavesView(
     raw_text: String,
@@ -1583,26 +1610,8 @@ pub fn PsctLeavesView(
             {
                 let text = leaf.span.slice(&raw_text).to_string();
                 let entity_for_click = leaf.entity.clone();
-                let is_self = match &leaf.entity {
-                    EntitySpan::Card { id, name } => {
-                        (card_id != 0 && *id == card_id)
-                            || (!card_name.is_empty() && name.eq_ignore_ascii_case(&card_name))
-                            || (card_id == 0 && card_name.is_empty())
-                    }
-                    EntitySpan::Archetype { name, .. } => {
-                        (!card_name.is_empty() && name.eq_ignore_ascii_case(&card_name))
-                            || (card_id == 0 && card_name.is_empty())
-                    }
-                    _ => false,
-                };
-                let is_suppressed_ref = matches!(
-                    leaf.entity,
-                    EntitySpan::Card { .. } | EntitySpan::Archetype { .. }
-                ) && (ygo_psct_core::db::is_negative_or_excluded_card_reference(
-                    &raw_text,
-                    leaf.span,
-                ) || (is_self
-                    && ygo_psct_core::db::is_restriction_self_reference(&raw_text, leaf.span)));
+                let is_suppressed_ref =
+                    is_leaf_suppressed_ref(&raw_text, &leaf, card_id, &card_name);
                 if is_suppressed_ref {
                     rsx! {
                         span { key: "leaf-{leaf_idx}", "{text}" }
@@ -1861,6 +1870,41 @@ pub fn AnnotatedTextSliceView(
             step_zone_scope,
             step_is_cost_to_hand,
             step_query,
+        }
+    }
+}
+
+/// Renders an inert, non-interactive clone of `AnnotatedTextSliceView` for hidden CSS Grid
+/// ghost sizers. Mirrors exact inline entity pill typography, padding, and border metrics
+/// without emitting `.psct-entity*`, `data-card-id`, hover/click handlers, or focusable nodes.
+pub(crate) fn render_inert_annotated_text_slice_ghost(
+    text: &str,
+    step_query: Option<&CardQuery>,
+    card_index: &CardIndex,
+    card_id: u32,
+    card_name: &str,
+) -> Element {
+    let leaves = annotate_step_subject_leaves(text, step_query, card_index);
+    rsx! {
+        for (leaf_idx , leaf) in leaves.iter().enumerate() {
+            {
+                let slice = leaf.span.slice(text);
+                if is_leaf_suppressed_ref(text, leaf, card_id, card_name)
+                    || matches!(leaf.entity, EntitySpan::PlainText)
+                {
+                    rsx! {
+                        span { key: "gleaf-{leaf_idx}", "{slice}" }
+                    }
+                } else if matches!(leaf.entity, EntitySpan::QuickEffectMarker) {
+                    rsx! {
+                        span { key: "gleaf-{leaf_idx}", class: "hud-ghost-badge-quick", "{slice}" }
+                    }
+                } else {
+                    rsx! {
+                        span { key: "gleaf-{leaf_idx}", class: "hud-ghost-entity", "{slice}" }
+                    }
+                }
+            }
         }
     }
 }

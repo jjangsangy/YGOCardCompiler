@@ -152,8 +152,8 @@ let wheelHandlerInstalled = false;
 let hoverControllerInstalled = false;
 let scrollPreservationInstalled = false;
 
-const HOVER_TARGET_SELECTOR =
-  ".mdm-card-tile[data-card-id], .psct-inspector-center .psct-entity-card[data-card-id], .visual-steps-list .psct-entity-card[data-card-id], #svg-card-container .psct-entity-card[data-card-id]";
+export const HOVER_TARGET_SELECTOR =
+  ".mdm-card-tile[data-card-id], .psct-inspector-center .psct-entity-card[data-card-id], .duel-board-wrapper .psct-entity-card[data-card-id], .visual-steps-list .psct-entity-card[data-card-id], #svg-card-container .psct-entity-card[data-card-id]";
 
 let lastPointerType = "mouse";
 let lastHoverTargetEl: Element | null = null;
@@ -1400,16 +1400,6 @@ function resolveHoverAnchorElement(
   const idStr = String(cardId);
 
   if (
-    lastHoverTargetEl?.isConnected &&
-    lastHoverTargetEl.getAttribute("data-card-id") === idStr
-  ) {
-    const r = lastHoverTargetEl.getBoundingClientRect();
-    if (r.width > 0 && r.height > 0) {
-      return lastHoverTargetEl;
-    }
-  }
-
-  if (
     (clientX > 0 || clientY > 0) &&
     typeof document.elementFromPoint === "function"
   ) {
@@ -1423,6 +1413,16 @@ function resolveHoverAnchorElement(
           return candidate;
         }
       }
+    }
+  }
+
+  if (
+    lastHoverTargetEl?.isConnected &&
+    lastHoverTargetEl.getAttribute("data-card-id") === idStr
+  ) {
+    const r = lastHoverTargetEl.getBoundingClientRect();
+    if (r.width > 0 && r.height > 0) {
+      return lastHoverTargetEl;
     }
   }
 

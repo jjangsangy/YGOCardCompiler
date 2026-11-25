@@ -2609,6 +2609,7 @@ fn WorkspaceRouteContent(
     let effect_step_starts = collect_effect_step_starts(&compiled_doc);
 
     if let Some(preferred_start) = pending_step_sync_start {
+        ctx.is_playing.set(false);
         ctx.active_effect_span.set(None);
         ctx.branch_step_filter.set(None);
         ctx.modal_branch_choice.set(None);
@@ -2619,6 +2620,7 @@ fn WorkspaceRouteContent(
             &mut ctx.active_step_range,
         );
     } else if desc_changed {
+        ctx.is_playing.set(false);
         ctx.active_effect_span.set(None);
         ctx.branch_step_filter.set(None);
         ctx.modal_branch_choice.set(None);
@@ -2631,8 +2633,16 @@ fn WorkspaceRouteContent(
         );
     }
 
-    // Automated step-by-step playback loop (respects active modal branch selection when present)
-    let steps_for_playback = Rc::clone(&visual_steps);
+    // Automated step-by-step playback loop (strictly scoped to the active effect and modal branch,
+    // reading live `visual_steps` via a hook cell so card switches, `/studio` edits, and rapid
+    // effect switches never let a sleeping task play stale steps or cancel a newer playback run).
+    let latest_playback_ctx =
+        use_hook(|| Rc::new(std::cell::RefCell::new(PlaybackRunState::new())));
+    latest_playback_ctx.borrow_mut().sync_steps(
+        pending_step_sync_start.is_some() || desc_changed,
+        &visual_steps,
+    );
+    let playback_ctx_for_effect = Rc::clone(&latest_playback_ctx);
     let steps_for_compile_btn = Rc::clone(&visual_steps);
     let mut is_playing_sig = ctx.is_playing;
     let mut active_step_idx_sig = ctx.active_step_idx;
@@ -2640,25 +2650,29 @@ fn WorkspaceRouteContent(
     let branch_filter_sig = ctx.branch_step_filter;
     use_effect(move || {
         let playing = is_playing_sig();
-        let steps = Rc::clone(&steps_for_playback);
+        let (play_epoch, steps) = playback_ctx_for_effect.borrow_mut().transition_run();
         let active_filter = branch_filter_sig.peek().clone();
+        let playback_ctx_task = Rc::clone(&playback_ctx_for_effect);
         if playing && !steps.is_empty() {
             spawn(async move {
                 let frames = build_conjunction_playback_frames(&steps);
                 for frame in frames {
-                    if !is_playing_sig() {
+                    if !is_playing_sig() || !playback_ctx_task.borrow().is_epoch_current(play_epoch)
+                    {
                         break;
                     }
                     let kept_indices: Vec<usize> = match &active_filter {
                         Some(allowed) => frame
                             .indices
                             .into_iter()
-                            .filter(|i| allowed.contains(i))
+                            .filter(|i| *i < steps.len() && allowed.contains(i))
                             .collect(),
                         None => frame.indices,
                     };
                     for (first, count) in split_contiguous_index_runs(&kept_indices) {
-                        if !is_playing_sig() {
+                        if !is_playing_sig()
+                            || !playback_ctx_task.borrow().is_epoch_current(play_epoch)
+                        {
                             break;
                         }
                         active_step_idx_sig.set(Some(first));
@@ -2666,7 +2680,9 @@ fn WorkspaceRouteContent(
                         sleep_ms(1200).await;
                     }
                 }
-                is_playing_sig.set(false);
+                if playback_ctx_task.borrow().is_epoch_current(play_epoch) {
+                    is_playing_sig.set(false);
+                }
             });
         }
     });
@@ -2965,6 +2981,7 @@ fn WorkspaceRouteContent(
                             effect_step_starts,
                             document: Some(Rc::clone(&compiled_doc)),
                             gist: Some(Rc::clone(&card_gist)),
+                            active_effect_span: Some(ctx.active_effect_span),
                             branch_step_filter: Some(ctx.branch_step_filter),
                             modal_branch_choice: Some(ctx.modal_branch_choice),
                             div {}
@@ -3264,6 +3281,9 @@ fn WorkspaceRouteContent(
                                     id: "compile-custom-btn",
                                     onclick: move |_| {
                                         ctx.is_playing.set(false);
+                                        ctx.active_effect_span.set(None);
+                                        ctx.branch_step_filter.set(None);
+                                        ctx.modal_branch_choice.set(None);
                                         sync_step_signals_from_visual_steps(
                                             &steps_for_compile_btn,
                                             0,
@@ -3796,6 +3816,38 @@ fn resolve_workspace_route_query_and_page(
         cache.1 = remembered_browse_page;
     }
     cache.clone()
+}
+
+#[derive(Debug, Clone)]
+struct PlaybackRunState {
+    epoch: u64,
+    steps: Rc<[VisualStep]>,
+}
+
+impl PlaybackRunState {
+    fn new() -> Self {
+        Self {
+            epoch: 0,
+            steps: Rc::from([]),
+        }
+    }
+
+    fn sync_steps(&mut self, force_bump: bool, steps: &Rc<[VisualStep]>) {
+        if force_bump || !Rc::ptr_eq(&self.steps, steps) {
+            self.epoch = self.epoch.wrapping_add(1);
+            self.steps = Rc::clone(steps);
+        }
+    }
+
+    fn transition_run(&mut self) -> (u64, Rc<[VisualStep]>) {
+        self.epoch = self.epoch.wrapping_add(1);
+        (self.epoch, Rc::clone(&self.steps))
+    }
+
+    #[inline]
+    fn is_epoch_current(&self, play_epoch: u64) -> bool {
+        self.epoch == play_epoch
+    }
 }
 
 #[cfg(test)]
@@ -4975,5 +5027,33 @@ mod tests {
                 99999999
             );
         }
+    }
+
+    #[test]
+    fn playback_run_state_invalidates_prior_epoch_on_rapid_restart_and_step_change() {
+        let mut state = PlaybackRunState::new();
+        let steps_a: Rc<[VisualStep]> = Rc::from([]);
+        state.sync_steps(false, &steps_a);
+
+        // Starting playback on Effect 1 allocates epoch_1.
+        let (epoch_1, _) = state.transition_run();
+        assert!(state.is_epoch_current(epoch_1));
+
+        // Stopping playback (e.g. clicking Effect 2) and immediately restarting Play Steps on
+        // the SAME card MUST bump the epoch so Effect 1's sleeping task exits cleanly without
+        // advancing stale steps or clearing `is_playing` prematurely.
+        let (epoch_stop, _) = state.transition_run();
+        assert!(!state.is_epoch_current(epoch_1));
+        assert!(state.is_epoch_current(epoch_stop));
+
+        let (epoch_2, _) = state.transition_run();
+        assert!(!state.is_epoch_current(epoch_1));
+        assert!(!state.is_epoch_current(epoch_stop));
+        assert!(state.is_epoch_current(epoch_2));
+
+        // Recompiling / switching cards invalidates the in-flight playback epoch too.
+        let steps_b: Rc<[VisualStep]> = Rc::from([]);
+        state.sync_steps(true, &steps_b);
+        assert!(!state.is_epoch_current(epoch_2));
     }
 }

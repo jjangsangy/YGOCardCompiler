@@ -10,7 +10,10 @@ use crate::components::card_hover_preview::{
 };
 use crate::components::card_svg::CardSvgView;
 use crate::components::card_tile::{CardListLoadingView, CardTileVariant, CardTileView};
-use crate::components::duel_board::DuelBoardView;
+use crate::components::duel_board::{
+    collect_effect_step_starts, count_pendulum_visual_steps, split_contiguous_index_runs,
+    DuelBoardView, ModalBranchSelection,
+};
 use crate::components::filter_panel::CardFilterPanelView;
 use crate::components::master_duel_badges::{render_master_duel_overview_badge, MdRaritySurface};
 use crate::components::psct_inspector::PsctInspectorView;
@@ -531,6 +534,8 @@ pub(crate) struct AppContext {
     last_synced_tab: Signal<WorkspaceTab>,
     active_step_idx: Signal<Option<usize>>,
     active_step_range: Signal<(usize, usize)>,
+    branch_step_filter: Signal<Option<Rc<[usize]>>>,
+    modal_branch_choice: Signal<Option<ModalBranchSelection>>,
     active_effect_span: Signal<Option<Span>>,
     active_conjunction: Signal<Option<ConjunctionKind>>,
     active_query: Signal<Option<ActiveRequirementQuery>>,
@@ -627,6 +632,8 @@ pub fn AppShell() -> Element {
 
     let active_step_idx = use_signal(|| Some(0usize));
     let active_step_range = use_signal(|| (0usize, 1usize));
+    let branch_step_filter = use_signal(|| None::<Rc<[usize]>>);
+    let modal_branch_choice = use_signal(|| None::<ModalBranchSelection>);
     let active_effect_span = use_signal(|| None::<Span>);
     let active_conjunction = use_signal(|| None::<ConjunctionKind>);
     let active_query = use_signal(|| None::<ActiveRequirementQuery>);
@@ -703,6 +710,8 @@ pub fn AppShell() -> Element {
         last_synced_tab,
         active_step_idx,
         active_step_range,
+        branch_step_filter,
+        modal_branch_choice,
         active_effect_span,
         active_conjunction,
         active_query,
@@ -1853,6 +1862,11 @@ fn CardNotFoundView(card_id: u32, total_cards: usize) -> Element {
     }
 }
 
+#[inline]
+const fn is_duel_board_visible(show_board_pane: bool, browse_overlay_open: bool) -> bool {
+    show_board_pane && !browse_overlay_open
+}
+
 #[component]
 fn WorkspaceRouteContent(
     mode: ActiveMode,
@@ -1941,9 +1955,13 @@ fn WorkspaceRouteContent(
         card_gist,
         desc_changed,
     ) = resolve_or_compile_card_cached(&compiled_cache, &current_card, &idx_rc);
+    let pendulum_step_count = count_pendulum_visual_steps(&compiled_doc);
+    let effect_step_starts = collect_effect_step_starts(&compiled_doc);
 
     if let Some(preferred_start) = pending_step_sync_start {
         ctx.active_effect_span.set(None);
+        ctx.branch_step_filter.set(None);
+        ctx.modal_branch_choice.set(None);
         sync_step_signals_from_visual_steps(
             &visual_steps,
             preferred_start,
@@ -1952,6 +1970,8 @@ fn WorkspaceRouteContent(
         );
     } else if desc_changed {
         ctx.active_effect_span.set(None);
+        ctx.branch_step_filter.set(None);
+        ctx.modal_branch_choice.set(None);
         let cur = (*ctx.active_step_idx.peek()).unwrap_or(0);
         sync_step_signals_from_visual_steps(
             &visual_steps,
@@ -1961,15 +1981,17 @@ fn WorkspaceRouteContent(
         );
     }
 
-    // Automated step-by-step playback loop
+    // Automated step-by-step playback loop (respects active modal branch selection when present)
     let steps_for_playback = Rc::clone(&visual_steps);
     let steps_for_compile_btn = Rc::clone(&visual_steps);
     let mut is_playing_sig = ctx.is_playing;
     let mut active_step_idx_sig = ctx.active_step_idx;
     let mut active_step_range_sig = ctx.active_step_range;
+    let branch_filter_sig = ctx.branch_step_filter;
     use_effect(move || {
         let playing = is_playing_sig();
         let steps = Rc::clone(&steps_for_playback);
+        let active_filter = branch_filter_sig.peek().clone();
         if playing && !steps.is_empty() {
             spawn(async move {
                 let frames = build_conjunction_playback_frames(&steps);
@@ -1977,11 +1999,22 @@ fn WorkspaceRouteContent(
                     if !is_playing_sig() {
                         break;
                     }
-                    let first = frame.indices.first().copied().unwrap_or(0);
-                    let count = frame.indices.len();
-                    active_step_idx_sig.set(Some(first));
-                    active_step_range_sig.set((first, count));
-                    sleep_ms(1200).await;
+                    let kept_indices: Vec<usize> = match &active_filter {
+                        Some(allowed) => frame
+                            .indices
+                            .into_iter()
+                            .filter(|i| allowed.contains(i))
+                            .collect(),
+                        None => frame.indices,
+                    };
+                    for (first, count) in split_contiguous_index_runs(&kept_indices) {
+                        if !is_playing_sig() {
+                            break;
+                        }
+                        active_step_idx_sig.set(Some(first));
+                        active_step_range_sig.set((first, count));
+                        sleep_ms(1200).await;
+                    }
                 }
                 is_playing_sig.set(false);
             });
@@ -2072,7 +2105,7 @@ fn WorkspaceRouteContent(
                 }
                 CardDossierView {
                     card: current_card.clone(),
-                    gist: card_gist,
+                    gist: Rc::clone(&card_gist),
                     visual_steps: Rc::clone(&visual_steps),
                     card_index: ctx.card_index,
                     archetype_sections: archetype_sections.clone(),
@@ -2139,7 +2172,7 @@ fn WorkspaceRouteContent(
                     }
                     PsctInspectorView {
                         card: current_card.clone(),
-                        document: compiled_doc,
+                        document: Rc::clone(&compiled_doc),
                         visual_steps: Rc::clone(&visual_steps),
                         active_step_idx: ctx.active_step_idx,
                         active_step_range: ctx.active_step_range,
@@ -2273,10 +2306,17 @@ fn WorkspaceRouteContent(
                             active_step_range: ctx.active_step_range,
                             active_query: ctx.active_query,
                             is_playing: ctx.is_playing,
-                            is_visible: show_board_pane,
+                            is_visible: is_duel_board_visible(show_board_pane, (ctx.browse_overlay_open)()),
                             card_index: Some(ctx.card_index),
                             card_id: current_card.id,
                             card_name: current_card.name.clone(),
+                            pendulum_step_count,
+                            card_type: Some(current_card.card_type),
+                            effect_step_starts,
+                            document: Some(Rc::clone(&compiled_doc)),
+                            gist: Some(Rc::clone(&card_gist)),
+                            branch_step_filter: Some(ctx.branch_step_filter),
+                            modal_branch_choice: Some(ctx.modal_branch_choice),
                             div {}
                         }
                     }
@@ -3992,6 +4032,140 @@ mod tests {
         assert_eq!(
             render_pass(true, "dark magician girl", 0),
             ("dark magician".to_string(), 1)
+        );
+    }
+
+    #[test]
+    fn duel_board_unmounts_svg_and_animations_while_browse_overlay_is_open() {
+        use crate::components::card_hover_preview::tests::TestDom;
+        use dioxus::dioxus_core::VirtualDom;
+        use ygo_psct_core::gist::extract_card_gist;
+        use ygo_psct_core::types::{Attribute, CardData, CardDocument, CardType, Race};
+        use ygo_psct_core::visualizer::VisualStep;
+
+        assert!(is_duel_board_visible(true, false));
+        assert!(!is_duel_board_visible(true, true));
+        assert!(!is_duel_board_visible(false, false));
+        assert!(!is_duel_board_visible(false, true));
+
+        #[derive(Props, Clone)]
+        struct BoardVisibilityHarnessProps {
+            visual_steps: Rc<[VisualStep]>,
+            card_type: CardType,
+            document: Rc<CardDocument>,
+            gist: Rc<ygo_psct_core::gist::CardGist>,
+            show_board_pane: bool,
+            browse_overlay_open: bool,
+        }
+
+        impl PartialEq for BoardVisibilityHarnessProps {
+            fn eq(&self, other: &Self) -> bool {
+                Rc::ptr_eq(&self.visual_steps, &other.visual_steps)
+                    && self.card_type == other.card_type
+                    && self.show_board_pane == other.show_board_pane
+                    && self.browse_overlay_open == other.browse_overlay_open
+            }
+        }
+
+        #[component]
+        fn BoardVisibilityHarness(props: BoardVisibilityHarnessProps) -> Element {
+            let active_step_idx = use_signal(|| Some(0usize));
+            let active_step_range = use_signal(|| (0usize, 1usize));
+            let active_query = use_signal(|| None::<ActiveRequirementQuery>);
+            let is_playing = use_signal(|| false);
+            rsx! {
+                DuelBoardView {
+                    visual_steps: props.visual_steps,
+                    active_step_idx,
+                    active_step_range,
+                    active_query,
+                    is_playing,
+                    is_visible: is_duel_board_visible(props.show_board_pane, props.browse_overlay_open),
+                    card_id: 73542331,
+                    card_name: "Kashtira Shangri-Ira".to_string(),
+                    card_type: Some(props.card_type),
+                    document: Some(props.document),
+                    gist: Some(props.gist),
+                }
+            }
+        }
+
+        // Kashtira Shangri-Ira (#73542331): has zone locks, destruction replacement shield, and Xyz overlay stack.
+        let ct = CardType::MONSTER | CardType::EFFECT | CardType::XYZ;
+        let desc = "2+ Level 7 monsters\nDuring each Standby Phase: You can Special Summon 1 \"Kashtira\" monster from your Deck. You can only use the previous effect of \"Kashtira Shangri-Ira\" once per turn. Each time a card(s) your opponent owns and possesses is banished face-down (except during the Damage Step): You can choose 1 unused Main Monster Zone or Spell & Trap Zone; it cannot be used while this monster is face-up on the field. If this card on the field would be destroyed by battle or card effect, you can detach 1 material from this card instead.";
+        let doc = ygo_psct_core::compile_card_text(desc, Some(ct), None);
+        let steps: Vec<VisualStep> = doc.all_visual_steps().into_iter().cloned().collect();
+        let card = CardData {
+            id: 73542331,
+            alias: 0,
+            conditional_alias: None,
+            name: "Kashtira Shangri-Ira".to_string(),
+            card_type: ct,
+            atk: 0,
+            def: 3000,
+            level: 7,
+            race: Race::empty(),
+            attribute: Attribute::empty(),
+            setcode: 0,
+            desc: desc.to_string(),
+            art: None,
+            release_date: 0,
+        };
+        let gist = extract_card_gist(&card, &doc, &steps);
+
+        let visual_steps: Rc<[VisualStep]> = Rc::from(steps);
+        let doc = Rc::new(doc);
+        let gist = Rc::new(gist);
+
+        // 1. Active board route with Browse closed -> #duel-board-svg mounts with live aura animations.
+        let mut active_vdom = VirtualDom::new_with_props(
+            BoardVisibilityHarness,
+            BoardVisibilityHarnessProps {
+                visual_steps: Rc::clone(&visual_steps),
+                card_type: ct,
+                document: Rc::clone(&doc),
+                gist: Rc::clone(&gist),
+                show_board_pane: true,
+                browse_overlay_open: false,
+            },
+        );
+        let mut active_dom = TestDom::new();
+        active_vdom.rebuild(&mut active_dom);
+        assert!(
+            !active_dom
+                .find_by_attr(0, "id", Some("duel-board-svg"))
+                .is_empty(),
+            "Active board route with Browse closed must mount #duel-board-svg"
+        );
+        assert!(
+            !active_dom.find_by_class(0, "board-aura-shield").is_empty(),
+            "Active Kashtira Shangri-Ira board must mount aura shield overlays"
+        );
+
+        // 2. SPA navigation to /browse (`browse_overlay_open == true`) -> #duel-board-svg unmounts cleanly.
+        let mut browse_vdom = VirtualDom::new_with_props(
+            BoardVisibilityHarness,
+            BoardVisibilityHarnessProps {
+                visual_steps,
+                card_type: ct,
+                document: doc,
+                gist,
+                show_board_pane: true,
+                browse_overlay_open: true,
+            },
+        );
+        let mut browse_dom = TestDom::new();
+        browse_vdom.rebuild(&mut browse_dom);
+        assert!(
+            browse_dom
+                .find_by_attr(0, "id", Some("duel-board-svg"))
+                .is_empty(),
+            "Opening /browse overlay must unmount #duel-board-svg so zero infinite .duel-* animations leak"
+        );
+        assert!(
+            browse_dom.find_by_class(0, "board-aura-shield").is_empty()
+                && browse_dom.find_by_class(0, "board-aura-lock").is_empty(),
+            "Opening /browse overlay must unmount all board aura overlay elements"
         );
     }
 }

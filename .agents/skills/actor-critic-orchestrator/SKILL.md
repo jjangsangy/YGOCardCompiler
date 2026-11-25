@@ -29,6 +29,7 @@ Launch a fresh subagent via `spawn_agent` with this payload structure:
   - Build, run the test suite, and verify your changes before finishing.
   - Output ONLY the final deliverable within an ```artifact block. Do not ask for clarification; produce the strongest possible draft.
   ```
+- Actors are strictly forbidden from closing beads tickets. Beads tickets can only be closed by the orchestrator.
 - **Context**: Pass the user's original prompt (and any attached files/screenshots).
 - **Tasks**: Break down the problem into a task list, splitting the desired outcome into sections that are well specified.
 - **Tests**: Specify the testing methodology, including the invariant-focused automated tests the Actor must write and run to verify that the implementation and fixes are correct.

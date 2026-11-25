@@ -2,6 +2,27 @@ use rapidfuzz::distance::osa;
 
 const MAX_INLINE_TOKENS: usize = 16;
 
+/// Coarse fuzzy-matching tier ordered best-to-worst (`ExactName` < `FuzzyDist2`).
+///
+/// Contains no name-length, extra-word, or centrality micro-penalties so that cards
+/// within the same tier sort strictly by the active `CardSortField` (e.g. `Popularity`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum MatchTier {
+    /// Normalized full card name equals normalized query (or query is empty).
+    ExactName,
+    /// Every query token matches an exact word or joined compound token (`cw == qt`).
+    ExactTokens,
+    /// Every query token matches with distance 0 (exact or prefix; at least one prefix, zero typos).
+    PrefixTokens,
+    /// Single-token 3+ character initialism match (`entry.initials() == query.spaced`)
+    /// when the card did not already match `ExactTokens` or `PrefixTokens`.
+    Initialism,
+    /// All query tokens matched with worst token OSA edit distance == 1 (none distance 2).
+    FuzzyDist1,
+    /// All query tokens matched with worst token OSA edit distance == 2.
+    FuzzyDist2,
+}
+
 #[derive(Debug, Clone)]
 pub struct SearchEntry {
     buf: String,
@@ -185,6 +206,75 @@ impl SearchEntry {
             .map(move |&(s, e)| &self.buf[s as usize..e as usize])
     }
 
+    /// Classifies `self` into a coarse `MatchTier` against `query` with zero heap allocations.
+    pub fn match_tier(&self, query: &PreparedQuery) -> Option<MatchTier> {
+        if query.is_empty() || self.spaced() == query.spaced {
+            return Some(MatchTier::ExactName);
+        }
+
+        let is_initialism =
+            query.tokens.len() == 1 && query.spaced.len() >= 3 && self.initials() == query.spaced;
+        let token_slice = &self.token_ranges[..self.token_count as usize];
+
+        // Per-token quality: 0 = exact, 1 = prefix, 2 = OSA dist 1, 3 = OSA dist 2, u8::MAX = no match.
+        let mut worst: u8 = 0;
+        for (qt, comp) in &query.tokens {
+            let qlen = qt.len();
+            let max_dist = if is_initialism {
+                // Initialism already outranks FuzzyDist1/FuzzyDist2, so OSA checks are unnecessary.
+                0
+            } else {
+                max_dist_for_len(qlen)
+            };
+            let mut best: u8 = u8::MAX;
+
+            for &(start, end) in token_slice {
+                let cw = &self.buf[start as usize..end as usize];
+                if cw == qt {
+                    best = 0;
+                    break;
+                } else if best > 1 && cw.starts_with(qt.as_str()) {
+                    best = 1;
+                } else if max_dist > 0 && best > 2 {
+                    let cutoff = if best == 3 { 1 } else { max_dist };
+                    if cw.len().abs_diff(qlen) <= cutoff {
+                        if let Some(d) = comp.distance_with_args(
+                            cw.bytes(),
+                            &osa::Args::default().score_cutoff(cutoff),
+                        ) {
+                            let quality = match d {
+                                0 => 0,
+                                1 => 2,
+                                _ => 3,
+                            };
+                            if quality < best {
+                                best = quality;
+                            }
+                        }
+                    }
+                }
+            }
+
+            if best == u8::MAX {
+                return if is_initialism {
+                    Some(MatchTier::Initialism)
+                } else {
+                    None
+                };
+            }
+            if best > worst {
+                worst = best;
+            }
+        }
+
+        Some(match worst {
+            0 => MatchTier::ExactTokens,
+            1 => MatchTier::PrefixTokens,
+            2 => MatchTier::FuzzyDist1,
+            _ => MatchTier::FuzzyDist2,
+        })
+    }
+
     pub fn score(&self, query: &PreparedQuery) -> Option<i32> {
         if query.is_empty() {
             return Some(self.centrality);
@@ -250,4 +340,9 @@ impl SearchEntry {
 /// Scores a raw card name against a `PreparedQuery` without precomputed centrality.
 pub fn score_name(name: &str, query: &PreparedQuery) -> Option<i32> {
     SearchEntry::new(name, 0).score(query)
+}
+
+/// Classifies a raw card name into a coarse `MatchTier` against a `PreparedQuery`.
+pub fn match_tier_name(name: &str, query: &PreparedQuery) -> Option<MatchTier> {
+    SearchEntry::new(name, 0).match_tier(query)
 }

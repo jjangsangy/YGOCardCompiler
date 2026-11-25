@@ -2,7 +2,7 @@ use crate::archetype::with_ascii_lowercase;
 pub use crate::archetype::{
     ArchetypeEntry, ArchetypeRegistry, PreparedArchetypeFilter, ResolvedArchetype,
 };
-use crate::fuzzy::{score_name, PreparedQuery, SearchEntry};
+use crate::fuzzy::{match_tier_name, score_name, MatchTier, PreparedQuery, SearchEntry};
 use crate::ner::{annotate_document, GazetteerEntry, NerEngine};
 use crate::query::{
     cmp_card_names_ascii_insensitive, compare_sortable_cards, contains_ignore_ascii_case,
@@ -1435,6 +1435,23 @@ impl CardIndex {
             .unwrap_or((0, 0, 0, 0))
     }
 
+    /// Classifies `card_id` into a coarse `MatchTier` against `query` using the precomputed
+    /// `SearchEntry` in `self.fuzzy_entries` with zero heap allocations, falling back to
+    /// `match_tier_name(fallback_name, query)` for unindexed custom cards.
+    #[inline]
+    pub fn match_card_tier(
+        &self,
+        card_id: u32,
+        fallback_name: &str,
+        query: &PreparedQuery,
+    ) -> Option<MatchTier> {
+        if let Some(&idx) = self.by_id.get(&card_id) {
+            self.fuzzy_entries()[idx].match_tier(query)
+        } else {
+            match_tier_name(fallback_name, query)
+        }
+    }
+
     /// Scores `card_id` against `query` using the precomputed `SearchEntry` in `self.fuzzy_entries`
     /// with zero heap allocations, falling back to `score_name(fallback_name, query)` for unindexed custom cards.
     #[inline]
@@ -1501,7 +1518,9 @@ impl CardIndex {
     }
 
     /// Searches non-Token cards matching a multi-faceted `CardSearchFilter` and optional fuzzy name query,
-    /// applying the active `CardSortField` and `SortDirection` (or fuzzy relevance with popularity tie-breaking).
+    /// always enforcing `filter.effective_sort()`:
+    /// - For `CardSortField::Popularity`: sorts by `(MatchTier, compare_sortable_cards(..., Popularity, sort_dir))`.
+    /// - For all other `CardSortField`s: sorts strictly by `compare_sortable_cards(..., sort_field, sort_dir)`.
     pub fn filter_cards(
         &self,
         query: &str,
@@ -1552,9 +1571,9 @@ impl CardIndex {
 
         let prepared = PreparedQuery::new(query);
         let fuzzy_entries = self.fuzzy_entries();
-        let mut scored: Vec<(i32, usize)> = Vec::new();
+        let mut matched: Vec<(MatchTier, usize)> = Vec::new();
         for (idx, entry) in fuzzy_entries.iter().enumerate() {
-            let Some(s) = entry.score(&prepared) else {
+            let Some(tier) = entry.match_tier(&prepared) else {
                 continue;
             };
             let card = &self.cards[idx];
@@ -1563,32 +1582,47 @@ impl CardIndex {
             {
                 continue;
             }
-            scored.push((s, idx));
+            matched.push((tier, idx));
         }
 
-        let total = scored.len();
-        if filter.has_explicit_sort() {
-            scored.sort_unstable_by(|&(sa, a_idx), &(sb, b_idx)| {
+        let total = matched.len();
+        if limit == 0 {
+            return (total, Vec::new());
+        }
+        if sort_field == CardSortField::Popularity {
+            let cmp = |&(ta, a_idx): &(MatchTier, usize), &(tb, b_idx): &(MatchTier, usize)| {
+                ta.cmp(&tb).then_with(|| {
+                    compare_sortable_cards(
+                        &self.sortable_at(a_idx),
+                        &self.sortable_at(b_idx),
+                        CardSortField::Popularity,
+                        sort_dir,
+                    )
+                })
+            };
+            if limit < total {
+                matched.select_nth_unstable_by(limit - 1, cmp);
+                matched.truncate(limit);
+            }
+            matched.sort_unstable_by(cmp);
+        } else {
+            let cmp = |&(_, a_idx): &(MatchTier, usize), &(_, b_idx): &(MatchTier, usize)| {
                 compare_sortable_cards(
                     &self.sortable_at(a_idx),
                     &self.sortable_at(b_idx),
                     sort_field,
                     sort_dir,
                 )
-                .then_with(|| sb.cmp(&sa))
-            });
-        } else {
-            scored.sort_unstable_by(|&(sa, a_idx), &(sb, b_idx)| {
-                sb.cmp(&sa)
-                    .then_with(|| self.popularity_scores[b_idx].cmp(&self.popularity_scores[a_idx]))
-                    .then_with(|| self.centrality_scores[b_idx].cmp(&self.centrality_scores[a_idx]))
-                    .then_with(|| self.name_ranks[a_idx].cmp(&self.name_ranks[b_idx]))
-            });
+            };
+            if limit < total {
+                matched.select_nth_unstable_by(limit - 1, cmp);
+                matched.truncate(limit);
+            }
+            matched.sort_unstable_by(cmp);
         }
 
-        let top = scored
+        let top = matched
             .into_iter()
-            .take(limit)
             .map(|(_, idx)| &self.cards[idx])
             .collect();
         (total, top)

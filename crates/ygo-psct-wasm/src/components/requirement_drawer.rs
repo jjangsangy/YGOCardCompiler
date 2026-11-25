@@ -17,10 +17,10 @@ use crate::{CardSummary, ResolvedRequirementSet};
 use dioxus::prelude::*;
 use std::rc::Rc;
 use ygo_psct_core::db::CardIndex;
-use ygo_psct_core::fuzzy::{score_name, PreparedQuery};
+use ygo_psct_core::fuzzy::{match_tier_name, MatchTier, PreparedQuery};
 use ygo_psct_core::query::{
-    cmp_card_names_ascii_insensitive, compare_sortable_cards, CardQuery, CardSearchFilter,
-    CardSortField, CorpusCategoryFilter, SortableCard,
+    compare_sortable_cards, CardQuery, CardSearchFilter, CardSortField, CorpusCategoryFilter,
+    SortableCard,
 };
 use ygo_psct_core::rate_limiter::{
     compute_explorer_grid_tiling, compute_grid_columns, compute_retiled_page,
@@ -251,7 +251,7 @@ pub fn filter_similar_cards_refs<'a>(
     };
     let (sort_field, sort_dir) = filter.effective_sort();
     if raw_query.trim().is_empty() {
-        if filter.has_explicit_sort() || index.is_some() {
+        if filter.has_non_default_sort() || index.is_some() {
             let mut sortable_matched: Vec<(SortableCard<'a>, &'a CardSummary)> = cards
                 .iter()
                 .filter(|c| matches_card_summary(c))
@@ -264,34 +264,30 @@ pub fn filter_similar_cards_refs<'a>(
         return cards.iter().filter(|c| matches_card_summary(c)).collect();
     }
     let prepared = PreparedQuery::new(raw_query);
-    let mut scored: Vec<(i32, SortableCard<'a>, &'a CardSummary)> = cards
+    let mut matched: Vec<(MatchTier, SortableCard<'a>, &'a CardSummary)> = cards
         .iter()
         .filter(|c| matches_card_summary(c))
         .filter_map(|c| {
-            let score = if let Some(idx) = index {
-                idx.score_card_fuzzy(c.id, &c.name, &prepared)
+            let tier = if let Some(idx) = index {
+                idx.match_card_tier(c.id, &c.name, &prepared)
             } else {
-                score_name(&c.name, &prepared)
+                match_tier_name(&c.name, &prepared)
             };
-            score.map(|s| (s, c.to_sortable(index), c))
+            tier.map(|t| (t, c.to_sortable(index), c))
         })
         .collect();
-    if filter.has_explicit_sort() {
-        scored.sort_unstable_by(|a, b| {
-            compare_sortable_cards(&a.1, &b.1, sort_field, sort_dir).then_with(|| b.0.cmp(&a.0))
+    if sort_field == CardSortField::Popularity {
+        matched.sort_unstable_by(|a, b| {
+            a.0.cmp(&b.0)
+                .then_with(|| compare_sortable_cards(&a.1, &b.1, sort_field, sort_dir))
         });
     } else {
-        scored.sort_unstable_by(|a, b| {
-            b.0.cmp(&a.0)
-                .then_with(|| b.1.popularity_score.cmp(&a.1.popularity_score))
-                .then_with(|| b.1.centrality_score.cmp(&a.1.centrality_score))
-                .then_with(|| cmp_card_names_ascii_insensitive(a.1.name, a.1.id, b.1.name, b.1.id))
-        });
+        matched.sort_unstable_by(|a, b| compare_sortable_cards(&a.1, &b.1, sort_field, sort_dir));
     }
-    scored.into_iter().map(|(_, _, c)| c).collect()
+    matched.into_iter().map(|(_, _, c)| c).collect()
 }
 
-/// Pre-filters `CardSummary` items by bitwise `CardSearchFilter` facets before running fuzzy name scoring.
+/// Pre-filters `CardSummary` items by bitwise `CardSearchFilter` facets before running fuzzy name matching.
 pub fn filter_similar_cards_with_facets(
     cards: &[CardSummary],
     raw_query: &str,
@@ -300,7 +296,7 @@ pub fn filter_similar_cards_with_facets(
 ) -> Vec<CardSummary> {
     if raw_query.trim().is_empty()
         && filter.is_empty()
-        && !filter.has_explicit_sort()
+        && !filter.has_non_default_sort()
         && index.is_none()
     {
         return cards.to_vec();
@@ -1532,7 +1528,7 @@ pub fn RequirementDrawerView(
                                 .unwrap_or_default();
                             let entry_facet_count = entry_filter.total_active_filter_count();
                             let has_entry_facets = entry_facet_count > 0;
-                            let has_entry_sort = entry_filter.has_explicit_sort();
+                            let has_entry_sort = entry_filter.has_non_default_sort();
                             let (sec_sort_field, sec_sort_dir) = entry_filter.effective_sort();
                             let is_filter_open = section_filter_open
                                 .read()
@@ -2359,7 +2355,7 @@ pub fn ArchetypeMembershipView(
                                 .unwrap_or_default();
                             let entry_facet_count = entry_filter.total_active_filter_count();
                             let has_entry_facets = entry_facet_count > 0;
-                            let has_entry_sort = entry_filter.has_explicit_sort();
+                            let has_entry_sort = entry_filter.has_non_default_sort();
                             let (sec_sort_field, sec_sort_dir) = entry_filter.effective_sort();
                             let is_filter_open = section_filter_open
                                 .read()
@@ -4897,7 +4893,7 @@ pub(crate) mod tests {
         let summary_rc: Rc<[CardSummary]> = Rc::from(all_summaries.clone());
         let mut pop_sort_filter = CardSearchFilter::default();
         pop_sort_filter.set_sort_field(CardSortField::Popularity);
-        pop_sort_filter.toggle_sort_direction(); // explicit sort (`has_explicit_sort() == true`)
+        pop_sort_filter.toggle_sort_direction(); // non-default sort (`has_non_default_sort() == true`)
 
         let _ = resolve_section_page_cards(
             SectionPoolOwner::SummarySlice(Rc::clone(&summary_rc)),
@@ -4980,5 +4976,225 @@ pub(crate) mod tests {
             !Rc::ptr_eq(&epoch1_matched, &smaller_idx_matched),
             "changing CardIndex / index_len must invalidate CachedSectionFilteredCards"
         );
+    }
+
+    #[test]
+    fn filter_similar_cards_refs_enforces_match_tier_plus_strict_sort_parity_and_none_index_fallback(
+    ) {
+        use std::cmp::Ordering;
+        use ygo_psct_core::query::SortDirection;
+        use ygo_psct_core::types::{Attribute, Race};
+
+        let make_card = |id: u32,
+                         name: &str,
+                         card_type: CardType,
+                         atk: i32,
+                         def: i32,
+                         level: u32,
+                         release_date: u16| CardData {
+            id,
+            alias: 0,
+            conditional_alias: None,
+            name: name.to_string(),
+            card_type,
+            atk,
+            def,
+            level,
+            race: if card_type.is_monster() {
+                Race::DRAGON
+            } else {
+                Race::empty()
+            },
+            attribute: if card_type.is_monster() {
+                Attribute::LIGHT
+            } else {
+                Attribute::empty()
+            },
+            setcode: 0,
+            desc: String::new(),
+            art: None,
+            release_date,
+        };
+
+        let m_eff = CardType::MONSTER | CardType::EFFECT;
+        let m_pend = CardType::MONSTER | CardType::EFFECT | CardType::PENDULUM;
+        let s_norm = CardType::SPELL;
+        let s_qp = CardType::SPELL | CardType::QUICKPLAY;
+
+        let cards = vec![
+            make_card(32236916, "Rainbow Bridge Bifrost", s_norm, 0, 0, 0, 9200),
+            make_card(10000010, "Rainbow Bridge", s_norm, 0, 0, 0, 6500),
+            make_card(10000011, "Rainbow Refraction", s_qp, 0, 0, 0, 5200),
+            make_card(10000012, "Rainbow Veil", s_norm, 0, 0, 0, 4100),
+            make_card(10000013, "Rainbow Dragon", m_eff, 4000, 0, 10, 3500),
+            make_card(
+                10000014,
+                "Rainbow Pendulum Seer",
+                m_pend,
+                1800,
+                1200,
+                (8u32 << 24) | (8u32 << 16) | 4,
+                7800,
+            ),
+            make_card(
+                10000015,
+                "Battlewasp - Twinbow the Attacker",
+                m_eff,
+                1000,
+                500,
+                3,
+                7000,
+            ),
+            make_card(38033121, "Dark Magician Girl", m_eff, 2000, 1700, 6, 2000),
+            make_card(47325505, "Fossil Dig", s_norm, 0, 0, 0, 4800),
+        ];
+
+        let mut index = CardIndex::from_cards_and_archetypes(cards, Vec::new());
+        index.set_popularity_ranks(&[
+            (10000015, 5),     // Twinbow (FuzzyDist2 for "Rainbow")
+            (32236916, 23),    // Rainbow Bridge Bifrost (ExactTokens — #1 popular Rainbow card)
+            (10000013, 2011),  // Rainbow Dragon
+            (10000010, 3814),  // Rainbow Bridge
+            (10000012, 10314), // Rainbow Veil
+            (10000011, 10695), // Rainbow Refraction
+            (10000014, 5000),  // Rainbow Pendulum Seer
+            (47325505, 50),    // Fossil Dig (FuzzyDist1 for "dmg")
+            (38033121, 500),   // Dark Magician Girl (Initialism for "dmg")
+        ]);
+
+        let all_summaries: Vec<CardSummary> = index.cards().iter().map(CardSummary::from).collect();
+        let spell_summaries: Vec<CardSummary> = index
+            .cards()
+            .iter()
+            .filter(|c| c.card_type.contains(CardType::SPELL))
+            .map(CardSummary::from)
+            .collect();
+
+        // 1. Default filter, explicit set_sort_field(Popularity), and post-reset_facets() match identically
+        let f_default = CardSearchFilter::default();
+        let mut f_explicit_pop = CardSearchFilter::default();
+        f_explicit_pop.set_sort_field(CardSortField::Popularity);
+        let mut f_post_reset = CardSearchFilter::default();
+        f_post_reset.set_sort_field(CardSortField::Name);
+        f_post_reset.reset_facets();
+
+        let spell_def =
+            filter_similar_cards_refs(&spell_summaries, "Rainbow", &f_default, Some(&index));
+        let spell_exp =
+            filter_similar_cards_refs(&spell_summaries, "Rainbow", &f_explicit_pop, Some(&index));
+        let spell_rst =
+            filter_similar_cards_refs(&spell_summaries, "Rainbow", &f_post_reset, Some(&index));
+        let spell_ids: Vec<u32> = spell_def.iter().map(|c| c.id).collect();
+        assert_eq!(
+            spell_ids,
+            spell_exp.iter().map(|c| c.id).collect::<Vec<_>>()
+        );
+        assert_eq!(
+            spell_ids,
+            spell_rst.iter().map(|c| c.id).collect::<Vec<_>>()
+        );
+        // Spell-scoped "Rainbow" ranks Rainbow Bridge Bifrost #1 (strictly by popularity within ExactTokens)
+        assert_eq!(spell_def[0].name, "Rainbow Bridge Bifrost");
+        assert_eq!(spell_def[1].name, "Rainbow Bridge");
+        assert_eq!(spell_def[2].name, "Rainbow Veil");
+        assert_eq!(spell_def[3].name, "Rainbow Refraction");
+
+        // "Rainbow Bridge" ranks ExactName ("Rainbow Bridge") #1 then ExactTokens ("Rainbow Bridge Bifrost") #2
+        let rb_spell =
+            filter_similar_cards_refs(&spell_summaries, "Rainbow Bridge", &f_default, Some(&index));
+        assert_eq!(rb_spell[0].name, "Rainbow Bridge");
+        assert_eq!(rb_spell[1].name, "Rainbow Bridge Bifrost");
+
+        // 2. Parity with CardIndex::filter_cards across Popularity (Desc/Asc) and all 7 non-Popularity fields x 2 directions
+        let pq_rainbow = PreparedQuery::new("Rainbow");
+        for field in [
+            CardSortField::Popularity,
+            CardSortField::ReleaseDate,
+            CardSortField::Name,
+            CardSortField::Atk,
+            CardSortField::Def,
+            CardSortField::LevelRankLink,
+            CardSortField::Scale,
+            CardSortField::Centrality,
+        ] {
+            for dir in [SortDirection::Desc, SortDirection::Asc] {
+                let f = CardSearchFilter {
+                    sort_by: Some(field),
+                    sort_dir: Some(dir),
+                    ..Default::default()
+                };
+
+                for query in ["", "Rainbow"] {
+                    let drawer_res =
+                        filter_similar_cards_refs(&all_summaries, query, &f, Some(&index));
+                    let (_, core_res) = index.filter_cards(query, &f, 50);
+                    let drawer_ids: Vec<u32> = drawer_res.iter().map(|c| c.id).collect();
+                    let core_ids: Vec<u32> = core_res.iter().map(|c| c.id).collect();
+                    assert_eq!(
+                        drawer_ids, core_ids,
+                        "Drawer/Core parity mismatch for ({field:?}, {dir:?}, q={query:?})"
+                    );
+
+                    // Explicitly verify monotonicity invariant on drawer output
+                    for w in drawer_res.windows(2) {
+                        if field == CardSortField::Popularity && !query.is_empty() {
+                            let ta = index
+                                .match_card_tier(w[0].id, &w[0].name, &pq_rainbow)
+                                .unwrap();
+                            let tb = index
+                                .match_card_tier(w[1].id, &w[1].name, &pq_rainbow)
+                                .unwrap();
+                            assert!(ta <= tb);
+                            if ta == tb {
+                                assert_ne!(
+                                    compare_sortable_cards(
+                                        &w[0].to_sortable(Some(&index)),
+                                        &w[1].to_sortable(Some(&index)),
+                                        field,
+                                        dir,
+                                    ),
+                                    Ordering::Greater
+                                );
+                            }
+                        } else {
+                            assert_ne!(
+                                compare_sortable_cards(
+                                    &w[0].to_sortable(Some(&index)),
+                                    &w[1].to_sortable(Some(&index)),
+                                    field,
+                                    dir,
+                                ),
+                                Ordering::Greater
+                            );
+                        }
+                    }
+                }
+            }
+        }
+
+        // 3. `index: None` fallback still enforces MatchTier under Popularity and strict sort under non-Popularity fields
+        let none_rb = filter_similar_cards_refs(&all_summaries, "Rainbow Bridge", &f_default, None);
+        assert_eq!(none_rb[0].name, "Rainbow Bridge");
+        assert_eq!(none_rb[1].name, "Rainbow Bridge Bifrost");
+
+        let none_dmg = filter_similar_cards_refs(&all_summaries, "dmg", &f_default, None);
+        assert_eq!(none_dmg[0].name, "Dark Magician Girl");
+        assert_eq!(none_dmg[1].name, "Fossil Dig");
+
+        let mut f_atk = CardSearchFilter::default();
+        f_atk.set_sort_field(CardSortField::Atk);
+        let none_atk = filter_similar_cards_refs(&all_summaries, "Rainbow", &f_atk, None);
+        assert_eq!(none_atk[0].name, "Rainbow Dragon");
+        for w in none_atk.windows(2) {
+            assert_ne!(
+                compare_sortable_cards(
+                    &w[0].to_sortable(None),
+                    &w[1].to_sortable(None),
+                    CardSortField::Atk,
+                    SortDirection::Desc,
+                ),
+                Ordering::Greater
+            );
+        }
     }
 }

@@ -334,7 +334,7 @@ pub(crate) fn ExpandedSectionModalView(
         .unwrap_or_default();
     let entry_facet_count = entry_filter.total_active_filter_count();
     let has_entry_facets = entry_facet_count > 0;
-    let has_entry_sort = entry_filter.has_explicit_sort();
+    let has_entry_sort = entry_filter.has_non_default_sort();
     let (sec_sort_field, sec_sort_dir) = entry_filter.effective_sort();
     let is_filter_open = section_filter_open
         .read()

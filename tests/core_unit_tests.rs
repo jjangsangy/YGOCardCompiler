@@ -752,6 +752,176 @@ pub mod fuzzy_tests {
         assert!(dm.score(&pq_short_last).unwrap() > dmg.score(&pq_short_last).unwrap());
         assert!(dm.score(&pq_two_char_last).is_some());
     }
+
+    #[test]
+    fn match_tier_classifies_all_six_tiers_compound_tokens_apostrophes_and_initialism_precedence() {
+        // Strict best-to-worst enum ordering across all 6 tiers
+        assert!(MatchTier::ExactName < MatchTier::ExactTokens);
+        assert!(MatchTier::ExactTokens < MatchTier::PrefixTokens);
+        assert!(MatchTier::PrefixTokens < MatchTier::Initialism);
+        assert!(MatchTier::Initialism < MatchTier::FuzzyDist1);
+        assert!(MatchTier::FuzzyDist1 < MatchTier::FuzzyDist2);
+
+        // Empty query classifies as ExactName
+        let empty = PreparedQuery::new("   ");
+        assert_eq!(
+            match_tier_name("Dark Magician", &empty),
+            Some(MatchTier::ExactName)
+        );
+
+        // ExactName (including apostrophe elision and punctuation folding)
+        assert_eq!(
+            match_tier_name("Rainbow Bridge", &PreparedQuery::new("Rainbow Bridge")),
+            Some(MatchTier::ExactName)
+        );
+        assert_eq!(
+            match_tier_name("Magician's Rod", &PreparedQuery::new("magicians rod")),
+            Some(MatchTier::ExactName)
+        );
+        assert_eq!(
+            match_tier_name("Magicians' Souls", &PreparedQuery::new("magician's souls")),
+            Some(MatchTier::ExactName)
+        );
+        assert_eq!(
+            match_tier_name("Maxx \"C\"", &PreparedQuery::new("maxx c")),
+            Some(MatchTier::ExactName)
+        );
+
+        // ExactTokens (single-token, multi-token subset, and joined compound tokens like "S:P" -> "sp")
+        let q_rainbow = PreparedQuery::new("Rainbow");
+        assert_eq!(
+            match_tier_name("Rainbow Bridge Bifrost", &q_rainbow),
+            Some(MatchTier::ExactTokens)
+        );
+        assert_eq!(
+            match_tier_name("Rainbow Dragon", &q_rainbow),
+            Some(MatchTier::ExactTokens)
+        );
+        assert_eq!(
+            match_tier_name(
+                "Rainbow Bridge Bifrost",
+                &PreparedQuery::new("Rainbow Bridge")
+            ),
+            Some(MatchTier::ExactTokens)
+        );
+
+        // Compound token "sp" ranks S:P Little Knight (ExactTokens) ahead of prefix matches like Spring (PrefixTokens)
+        let q_sp = PreparedQuery::new("sp");
+        assert_eq!(
+            match_tier_name("S:P Little Knight", &q_sp),
+            Some(MatchTier::ExactTokens)
+        );
+        assert_eq!(
+            match_tier_name("Ash Blossom & Joyous Spring", &q_sp),
+            Some(MatchTier::PrefixTokens)
+        );
+        assert_eq!(
+            match_tier_name("S:P Little Knight", &PreparedQuery::new("sp little knight")),
+            Some(MatchTier::ExactTokens)
+        );
+
+        // PrefixTokens (zero typos, at least one prefix token)
+        assert_eq!(
+            match_tier_name("Dark Magician", &PreparedQuery::new("dark mag")),
+            Some(MatchTier::PrefixTokens)
+        );
+        assert_eq!(
+            match_tier_name("Rainbow Bridge", &PreparedQuery::new("rain")),
+            Some(MatchTier::PrefixTokens)
+        );
+
+        // Initialism vs ExactTokens / PrefixTokens / FuzzyDist1 precedence:
+        // "ash": ExactTokens > PrefixTokens > Initialism > FuzzyDist1
+        let q_ash = PreparedQuery::new("ash");
+        assert_eq!(
+            match_tier_name("Ash Blossom & Joyous Spring", &q_ash),
+            Some(MatchTier::ExactTokens)
+        );
+        assert_eq!(
+            match_tier_name("Ash Storm Hurricane", &q_ash),
+            Some(MatchTier::ExactTokens)
+        );
+        assert_eq!(
+            match_tier_name("Ashen Storm Hurricane", &q_ash),
+            Some(MatchTier::PrefixTokens)
+        );
+        assert_eq!(
+            match_tier_name("Armed Sea Hunter", &q_ash),
+            Some(MatchTier::Initialism)
+        );
+        assert_eq!(
+            match_tier_name("Ask Storm Hurricane", &q_ash),
+            Some(MatchTier::Initialism)
+        );
+
+        // "pot": ExactTokens ("Pot of Prosperity") > Initialism ("Princess of Tsurugi") > FuzzyDist1 ("Hot Red Dragon")
+        let q_pot = PreparedQuery::new("pot");
+        assert_eq!(
+            match_tier_name("Pot of Prosperity", &q_pot),
+            Some(MatchTier::ExactTokens)
+        );
+        assert_eq!(
+            match_tier_name("Princess of Tsurugi", &q_pot),
+            Some(MatchTier::Initialism)
+        );
+        assert_eq!(
+            match_tier_name("Hot Red Dragon Archfiend", &q_pot),
+            Some(MatchTier::FuzzyDist1)
+        );
+
+        // "dmg": Initialism ("Dark Magician Girl") > FuzzyDist1 ("Fossil Dig")
+        let q_dmg = PreparedQuery::new("dmg");
+        assert_eq!(
+            match_tier_name("Dark Magician Girl", &q_dmg),
+            Some(MatchTier::Initialism)
+        );
+        assert_eq!(
+            match_tier_name("Fossil Dig", &q_dmg),
+            Some(MatchTier::FuzzyDist1)
+        );
+
+        // 2-char query does NOT trigger Initialism
+        assert_eq!(
+            match_tier_name("Dark Magician", &PreparedQuery::new("dm")),
+            None
+        );
+
+        // FuzzyDist1 (worst token OSA distance == 1) and FuzzyDist2 (worst token OSA distance == 2)
+        assert_eq!(
+            match_tier_name("Baronne de Fleur", &PreparedQuery::new("barone de fluer")),
+            Some(MatchTier::FuzzyDist1)
+        );
+        assert_eq!(
+            match_tier_name("Solemn Judgment", &PreparedQuery::new("solem judgement")),
+            Some(MatchTier::FuzzyDist1)
+        );
+        assert_eq!(
+            match_tier_name("Battlewasp - Twinbow the Attacker", &q_rainbow),
+            Some(MatchTier::FuzzyDist2)
+        );
+
+        // Non-matching queries return None
+        assert_eq!(
+            match_tier_name("Pot of Prosperity", &PreparedQuery::new("excavate")),
+            None
+        );
+        assert_eq!(
+            match_tier_name("Dark Magician", &PreparedQuery::new("zzzzzz")),
+            None
+        );
+
+        // SearchEntry::match_tier matches match_tier_name and is independent of centrality/mentions_count
+        let low_cent = SearchEntry::new("Rainbow Bridge Bifrost", 0);
+        let high_cent = SearchEntry::new("Rainbow Bridge Bifrost", 500);
+        assert_eq!(
+            low_cent.match_tier(&q_rainbow),
+            high_cent.match_tier(&q_rainbow)
+        );
+        assert_eq!(
+            low_cent.match_tier(&q_rainbow),
+            match_tier_name("Rainbow Bridge Bifrost", &q_rainbow)
+        );
+    }
 }
 
 pub mod yugilife_tests {
@@ -2882,9 +3052,8 @@ pub mod query_tests {
         assert!(scale_asc[2..].iter().all(|c| !c.card_type.is_pendulum()));
 
         // 9. Search + Sort interaction:
-        // When query is non-empty and user has NOT explicitly set sort, fuzzy relevance wins
-        // (with composite popularity tie-breaking for equal fuzzy scores).
-        // When user explicitly sets sort (e.g. Atk Asc), matching fuzzy results are ordered by Atk Asc!
+        // CardIndex::filter_cards always enforces `filter.effective_sort()` — non-Popularity sorts
+        // (e.g. Atk Asc) order matching results 100% strictly by `compare_sortable_cards`.
         let mut explicit_atk_asc = CardSearchFilter::default();
         explicit_atk_asc.set_sort_field(CardSortField::Atk);
         explicit_atk_asc.toggle_sort_direction(); // Asc
@@ -2895,6 +3064,558 @@ pub mod query_tests {
         let alpha_pos = q_explicit.iter().position(|c| c.id == 10001).unwrap();
         let gamma_pos = q_explicit.iter().position(|c| c.id == 10003).unwrap();
         assert!(alpha_pos < gamma_pos);
+    }
+
+    #[test]
+    fn has_non_default_sort_tracks_effective_sort_independent_of_explicit_flag() {
+        use ygo_psct_core::query::{CardSearchFilter, CardSortField, SortDirection};
+
+        let mut f = CardSearchFilter::default();
+        assert!(!f.has_non_default_sort());
+        assert_eq!(
+            f.effective_sort(),
+            (CardSortField::Popularity, SortDirection::Desc)
+        );
+
+        // Explicitly selecting Popularity (default Desc) still matches default sort -> false
+        f.set_sort_field(CardSortField::Popularity);
+        assert!(f.has_explicit_sort());
+        assert!(!f.has_non_default_sort());
+
+        // Toggling direction to Popularity Asc -> true
+        f.toggle_sort_direction();
+        assert_eq!(
+            f.effective_sort(),
+            (CardSortField::Popularity, SortDirection::Asc)
+        );
+        assert!(f.has_non_default_sort());
+
+        // Toggling back to Popularity Desc -> false
+        f.toggle_sort_direction();
+        assert_eq!(
+            f.effective_sort(),
+            (CardSortField::Popularity, SortDirection::Desc)
+        );
+        assert!(!f.has_non_default_sort());
+
+        // Switching to any non-Popularity sort field -> true
+        f.set_sort_field(CardSortField::Name);
+        assert!(f.has_non_default_sort());
+
+        // reset_facets() restores default sort -> false
+        f.reset_facets();
+        assert!(!f.has_non_default_sort());
+        assert_eq!(
+            f.effective_sort(),
+            (CardSortField::Popularity, SortDirection::Desc)
+        );
+    }
+
+    #[test]
+    fn filter_cards_enforces_match_tier_plus_strict_active_sort_invariants_across_all_sort_modes() {
+        use std::cmp::Ordering;
+        use ygo_psct_core::archetype::ArchetypeEntry;
+        use ygo_psct_core::db::CardIndex;
+        use ygo_psct_core::fuzzy::{MatchTier, PreparedQuery};
+        use ygo_psct_core::query::{
+            compare_sortable_cards, CardSearchFilter, CardSortField, SortDirection, SortableCard,
+        };
+        use ygo_psct_core::types::{Attribute, CardData, CardType, Race};
+
+        fn sortable_of<'a>(index: &CardIndex, c: &'a CardData) -> SortableCard<'a> {
+            let (popularity_score, centrality_score, release_date, name_rank) =
+                index.card_sort_metrics_with_rank(c.id);
+            SortableCard {
+                id: c.id,
+                name: &c.name,
+                name_rank,
+                card_type: c.card_type,
+                atk: c.atk,
+                def: c.def,
+                level: c.level_or_rank(),
+                scale: if c.card_type.is_pendulum() {
+                    Some(c.left_scale())
+                } else {
+                    None
+                },
+                release_date,
+                popularity_score,
+                centrality_score,
+            }
+        }
+
+        // Synthetic corpus covering all MatchTiers for "rainbow" / "ash" and diverse card stats
+        let make_card = |id: u32,
+                         name: &str,
+                         card_type: CardType,
+                         atk: i32,
+                         def: i32,
+                         level: u32,
+                         release_date: u16,
+                         desc: &str| CardData {
+            id,
+            alias: 0,
+            conditional_alias: None,
+            name: name.to_string(),
+            card_type,
+            atk,
+            def,
+            level,
+            race: if card_type.is_monster() {
+                Race::DRAGON
+            } else {
+                Race::empty()
+            },
+            attribute: if card_type.is_monster() {
+                Attribute::LIGHT
+            } else {
+                Attribute::empty()
+            },
+            setcode: 0,
+            desc: desc.to_string(),
+            art: None,
+            release_date,
+        };
+
+        let m_eff = CardType::MONSTER | CardType::EFFECT;
+        let m_pend = CardType::MONSTER | CardType::EFFECT | CardType::PENDULUM;
+        let m_link = CardType::MONSTER | CardType::EFFECT | CardType::LINK;
+        let s_norm = CardType::SPELL;
+        let t_norm = CardType::TRAP;
+
+        let cards = vec![
+            // ExactName for "rainbow"
+            make_card(20001, "Rainbow", s_norm, 0, 0, 0, 5000, "Draw 1 card."),
+            // ExactTokens for "rainbow" — longer name, highest popularity!
+            make_card(
+                20002,
+                "Rainbow Bridge Bifrost",
+                s_norm,
+                0,
+                0,
+                0,
+                9000,
+                "Add 1 \"Rainbow Bridge\" from your Deck to your hand.",
+            ),
+            // ExactTokens for "rainbow" — shorter name, much lower popularity
+            make_card(
+                20003,
+                "Rainbow Bridge",
+                s_norm,
+                0,
+                0,
+                0,
+                6000,
+                "Add 1 \"Rainbow\" card from your Deck to your hand.",
+            ),
+            // ExactTokens for "rainbow" — high ATK monster
+            make_card(
+                20004,
+                "Rainbow Dragon",
+                m_eff,
+                4000,
+                0,
+                10,
+                3000,
+                "Cannot be Normal Summoned/Set.",
+            ),
+            // ExactTokens for "rainbow" — Pendulum Scale 7
+            make_card(
+                20005,
+                "Rainbow Pendulum Overlord",
+                m_pend,
+                2500,
+                2000,
+                (7u32 << 24) | (7u32 << 16) | 7,
+                7500,
+                "Pendulum Effect.",
+            ),
+            // PrefixTokens for "rainbow"
+            make_card(
+                20006,
+                "Rainbows of Radiance",
+                t_norm,
+                0,
+                0,
+                0,
+                8200,
+                "Gain 500 LP.",
+            ),
+            // FuzzyDist1 for "rainbow" ("rainbox" dist 1)
+            make_card(
+                20007,
+                "Rainbox Link Knight",
+                m_link,
+                1800,
+                5,
+                2,
+                8800,
+                "2 Effect Monsters.",
+            ),
+            // FuzzyDist2 for "rainbow" ("twinbow" dist 2) — high popularity must NOT beat ExactTokens
+            make_card(
+                20008,
+                "Battlewasp - Twinbow the Attacker",
+                m_eff,
+                1000,
+                500,
+                3,
+                7000,
+                "Special Summon this card.",
+            ),
+            // Initialism vs ExactTokens for "ash"
+            make_card(
+                20009,
+                "Ash Blossom & Joyous Spring",
+                m_eff,
+                0,
+                1800,
+                3,
+                6500,
+                "Negate that effect.",
+            ),
+            make_card(
+                20010,
+                "Armed Sea Hunter",
+                m_eff,
+                1800,
+                400,
+                4,
+                4000,
+                "If this card battles.",
+            ),
+            // ? ATK/DEF monster matching "rainbow"
+            make_card(
+                20011,
+                "Rainbow Mystery Entity",
+                m_eff,
+                -2,
+                -2,
+                8,
+                4500,
+                "Original ATK becomes ?",
+            ),
+        ];
+
+        let mut idx = CardIndex::from_cards_and_archetypes(cards, Vec::<ArchetypeEntry>::new());
+        // Make Bifrost (#2) much more popular than Rainbow Bridge (#500) and Rainbow Dragon (#200),
+        // and make Twinbow (#1) even higher to verify MatchTier still outranks FuzzyDist2 under Popularity!
+        idx.set_popularity_ranks(&[
+            (20008, 1),   // Twinbow (FuzzyDist2)
+            (20002, 2),   // Rainbow Bridge Bifrost (ExactTokens)
+            (20009, 3),   // Ash Blossom (ExactTokens for "ash")
+            (20006, 5),   // Rainbows of Radiance (PrefixTokens)
+            (20010, 10),  // Armed Sea Hunter (Initialism for "ash")
+            (20004, 200), // Rainbow Dragon (ExactTokens)
+            (20005, 300), // Rainbow Pendulum Overlord (ExactTokens)
+            (20003, 500), // Rainbow Bridge (ExactTokens)
+            (20001, 900), // Rainbow (ExactName)
+            (20007, 40),  // Rainbox Link Knight (FuzzyDist1)
+            (20011, 600), // Rainbow Mystery Entity (ExactTokens)
+        ]);
+
+        // 1. Default filter, explicit set_sort_field(Popularity), and post-reset_facets() must produce identical order!
+        let f_default = CardSearchFilter::default();
+        let mut f_explicit_pop = CardSearchFilter::default();
+        f_explicit_pop.set_sort_field(CardSortField::Popularity);
+        let mut f_after_reset = CardSearchFilter::default();
+        f_after_reset.set_sort_field(CardSortField::Name);
+        f_after_reset.reset_facets();
+
+        for query in ["rainbow", "rainbow bridge", "ash"] {
+            let (t_def, r_def) = idx.filter_cards(query, &f_default, 50);
+            let (t_exp, r_exp) = idx.filter_cards(query, &f_explicit_pop, 50);
+            let (t_rst, r_rst) = idx.filter_cards(query, &f_after_reset, 50);
+            let ids_def: Vec<u32> = r_def.iter().map(|c| c.id).collect();
+            let ids_exp: Vec<u32> = r_exp.iter().map(|c| c.id).collect();
+            let ids_rst: Vec<u32> = r_rst.iter().map(|c| c.id).collect();
+            assert_eq!(t_def, t_exp);
+            assert_eq!(t_def, t_rst);
+            assert_eq!(ids_def, ids_exp);
+            assert_eq!(ids_def, ids_rst);
+
+            // Also verify `limit < total` returns exact prefix of full sorted results
+            if t_def >= 3 {
+                let (t_lim, r_lim) = idx.filter_cards(query, &f_default, 3);
+                assert_eq!(t_lim, t_def);
+                assert_eq!(
+                    r_lim.iter().map(|c| c.id).collect::<Vec<_>>(),
+                    ids_def[..3].to_vec()
+                );
+            }
+        }
+
+        // Verify tier + popularity ordering on "rainbow" (ExactName -> ExactTokens by pop -> PrefixTokens -> FuzzyDist1 -> FuzzyDist2)
+        let (_, r_rainbow) = idx.filter_cards("rainbow", &f_default, 50);
+        assert_eq!(r_rainbow[0].id, 20001); // ExactName: "Rainbow"
+        assert_eq!(r_rainbow[1].id, 20002); // ExactTokens #1 pop: "Rainbow Bridge Bifrost"
+        assert_eq!(r_rainbow[2].id, 20004); // ExactTokens #2 pop: "Rainbow Dragon"
+        assert_eq!(r_rainbow.last().unwrap().id, 20008); // FuzzyDist2: "Twinbow"
+
+        // Verify "rainbow bridge": ExactName ("Rainbow Bridge") #1, ExactTokens ("Rainbow Bridge Bifrost") #2
+        let (_, r_rb) = idx.filter_cards("rainbow bridge", &f_default, 50);
+        assert_eq!(r_rb[0].id, 20003);
+        assert_eq!(r_rb[1].id, 20002);
+
+        // Verify "ash": ExactTokens ("Ash Blossom") #1 ahead of Initialism ("Armed Sea Hunter")
+        let (_, r_ash) = idx.filter_cards("ash", &f_default, 50);
+        assert_eq!(r_ash[0].id, 20009);
+        assert_eq!(r_ash[1].id, 20010);
+
+        // 2. Under Popularity (both Desc and Asc): non-decreasing MatchTier, 0 popularity inversions within each tier
+        let pq_rainbow = PreparedQuery::new("rainbow");
+        for dir in [SortDirection::Desc, SortDirection::Asc] {
+            let f = CardSearchFilter {
+                sort_by: Some(CardSortField::Popularity),
+                sort_dir: Some(dir),
+                ..Default::default()
+            };
+            let (_, results) = idx.filter_cards("rainbow", &f, 50);
+            assert!(results.len() >= 8);
+            for w in results.windows(2) {
+                let ta = idx
+                    .match_card_tier(w[0].id, &w[0].name, &pq_rainbow)
+                    .unwrap();
+                let tb = idx
+                    .match_card_tier(w[1].id, &w[1].name, &pq_rainbow)
+                    .unwrap();
+                assert!(
+                    ta <= tb,
+                    "MatchTier regression under Popularity {dir:?}: {} ({ta:?}) before {} ({tb:?})",
+                    w[0].name,
+                    w[1].name
+                );
+                if ta == tb {
+                    let ord = compare_sortable_cards(
+                        &sortable_of(&idx, w[0]),
+                        &sortable_of(&idx, w[1]),
+                        CardSortField::Popularity,
+                        dir,
+                    );
+                    assert_ne!(
+                        ord,
+                        Ordering::Greater,
+                        "Popularity {dir:?} inversion within {ta:?}: {} before {}",
+                        w[0].name,
+                        w[1].name
+                    );
+                }
+            }
+        }
+
+        // 3. Under all 7 non-Popularity CardSortFields x 2 SortDirections:
+        //    0 adjacent compare_sortable_cards inversions on BOTH empty and non-empty queries!
+        const NON_POP_FIELDS: [CardSortField; 7] = [
+            CardSortField::ReleaseDate,
+            CardSortField::Name,
+            CardSortField::Atk,
+            CardSortField::Def,
+            CardSortField::LevelRankLink,
+            CardSortField::Scale,
+            CardSortField::Centrality,
+        ];
+        for field in NON_POP_FIELDS {
+            for dir in [SortDirection::Desc, SortDirection::Asc] {
+                let f = CardSearchFilter {
+                    sort_by: Some(field),
+                    sort_dir: Some(dir),
+                    ..Default::default()
+                };
+                for query in ["", "rainbow"] {
+                    let (total, results) = idx.filter_cards(query, &f, 50);
+                    assert!(total >= 8);
+                    for w in results.windows(2) {
+                        let ord = compare_sortable_cards(
+                            &sortable_of(&idx, w[0]),
+                            &sortable_of(&idx, w[1]),
+                            field,
+                            dir,
+                        );
+                        assert_ne!(
+                            ord,
+                            Ordering::Greater,
+                            "Strict sort inversion for ({field:?}, {dir:?}, q={query:?}): {} before {}",
+                            w[0].name,
+                            w[1].name
+                        );
+                    }
+                    // Also check `limit < total` prefix parity for non-Popularity sort
+                    let (_, top3) = idx.filter_cards(query, &f, 3);
+                    assert_eq!(
+                        top3.iter().map(|c| c.id).collect::<Vec<_>>(),
+                        results[..3].iter().map(|c| c.id).collect::<Vec<_>>()
+                    );
+                }
+            }
+        }
+
+        // Verify unindexed custom card fallback in CardIndex::match_card_tier
+        assert_eq!(
+            idx.match_card_tier(99999999, "Custom Rainbow Dragon", &pq_rainbow),
+            Some(MatchTier::ExactTokens)
+        );
+    }
+
+    #[test]
+    fn filter_cards_full_corpus_popularity_search_ranks_and_monotonicity() {
+        use std::cmp::Ordering;
+        use std::sync::OnceLock;
+        use ygo_psct_core::db::CardIndex;
+        use ygo_psct_core::fuzzy::PreparedQuery;
+        use ygo_psct_core::query::{
+            compare_sortable_cards, CardSearchFilter, CardSortField, CorpusCategoryFilter,
+            SortDirection, SortableCard,
+        };
+        use ygo_psct_core::types::CardData;
+
+        static FULL_WITH_POP: OnceLock<Option<CardIndex>> = OnceLock::new();
+        let Some(idx) = FULL_WITH_POP
+            .get_or_init(|| {
+                let base = CardIndex::try_cached_full_corpus_index()?;
+                let pop_path = CardIndex::workspace_root().join("web/public/data/popularity.bin");
+                let pop_bytes = std::fs::read(&pop_path).ok()?;
+                let mut cloned = base.clone();
+                cloned.apply_popularity_sidecar_bytes(&pop_bytes).ok()?;
+                Some(cloned)
+            })
+            .as_ref()
+        else {
+            return;
+        };
+
+        fn sortable_of<'a>(idx: &CardIndex, c: &'a CardData) -> SortableCard<'a> {
+            let (popularity_score, centrality_score, release_date, name_rank) =
+                idx.card_sort_metrics_with_rank(c.id);
+            SortableCard {
+                id: c.id,
+                name: &c.name,
+                name_rank,
+                card_type: c.card_type,
+                atk: c.atk,
+                def: c.def,
+                level: c.level_or_rank(),
+                scale: if c.card_type.is_pendulum() {
+                    Some(c.left_scale())
+                } else {
+                    None
+                },
+                release_date,
+                popularity_score,
+                centrality_score,
+            }
+        }
+
+        let default_filter = CardSearchFilter::default();
+
+        // Key live-corpus top-1 expectations under default Popularity Desc
+        let expected_top1 = [
+            ("Rainbow", "Rainbow Bridge Bifrost"),
+            ("Ash", "Ash Blossom & Joyous Spring"),
+            ("Pot", "Pot of Prosperity"),
+            ("Mulcharmy", "Mulcharmy Fuwalos"),
+            ("Dominus", "Dominus Impulse"),
+            ("Dark Magician", "Dark Magician"),
+            ("sp", "S:P Little Knight"),
+            ("dmg", "Dark Magician Girl"),
+            ("barone de fluer", "Baronne de Fleur"),
+        ];
+        for &(query, expected_name) in &expected_top1 {
+            let (total, top) = idx.filter_cards(query, &default_filter, 5);
+            assert!(total > 0, "query '{query}' returned 0 results");
+            assert_eq!(
+                top[0].name,
+                expected_name,
+                "query '{query}' expected #1 '{expected_name}', got '{}' (top 5: {:?})",
+                top[0].name,
+                top.iter().map(|c| c.name.as_str()).collect::<Vec<_>>()
+            );
+        }
+
+        // "Rainbow Bridge" -> #1 Rainbow Bridge (ExactName), #2 Rainbow Bridge Bifrost (ExactTokens)
+        let (_, rb) = idx.filter_cards("Rainbow Bridge", &default_filter, 5);
+        assert_eq!(rb[0].name, "Rainbow Bridge");
+        assert_eq!(rb[1].name, "Rainbow Bridge Bifrost");
+
+        // Spell-scoped "Rainbow" also ranks Rainbow Bridge Bifrost #1
+        let spell_filter = CardSearchFilter {
+            category: CorpusCategoryFilter::Spell,
+            ..Default::default()
+        };
+        let (_, rb_spell) = idx.filter_cards("Rainbow", &spell_filter, 5);
+        assert_eq!(rb_spell[0].name, "Rainbow Bridge Bifrost");
+
+        // Default, explicit Popularity, and post-reset_facets() produce identical results on "Rainbow"
+        let mut explicit_pop = CardSearchFilter::default();
+        explicit_pop.set_sort_field(CardSortField::Popularity);
+        let mut post_reset = CardSearchFilter::default();
+        post_reset.set_sort_field(CardSortField::Atk);
+        post_reset.reset_facets();
+
+        let (t_def, r_def) = idx.filter_cards("Rainbow", &default_filter, 500);
+        let (t_exp, r_exp) = idx.filter_cards("Rainbow", &explicit_pop, 500);
+        let (t_rst, r_rst) = idx.filter_cards("Rainbow", &post_reset, 500);
+        assert_eq!(t_def, t_exp);
+        assert_eq!(t_def, t_rst);
+        let ids_def: Vec<u32> = r_def.iter().map(|c| c.id).collect();
+        assert_eq!(ids_def, r_exp.iter().map(|c| c.id).collect::<Vec<_>>());
+        assert_eq!(ids_def, r_rst.iter().map(|c| c.id).collect::<Vec<_>>());
+
+        // Zero MatchTier regressions and zero within-tier Popularity inversions across ALL "Rainbow" matches
+        let pq_rainbow = PreparedQuery::new("Rainbow");
+        for w in r_def.windows(2) {
+            let ta = idx
+                .match_card_tier(w[0].id, &w[0].name, &pq_rainbow)
+                .unwrap();
+            let tb = idx
+                .match_card_tier(w[1].id, &w[1].name, &pq_rainbow)
+                .unwrap();
+            assert!(ta <= tb);
+            if ta == tb {
+                assert_ne!(
+                    compare_sortable_cards(
+                        &sortable_of(idx, w[0]),
+                        &sortable_of(idx, w[1]),
+                        CardSortField::Popularity,
+                        SortDirection::Desc,
+                    ),
+                    Ordering::Greater
+                );
+            }
+        }
+
+        // All 7 non-Popularity sort fields x 2 directions have 0 adjacent inversions on "Rainbow"
+        for field in [
+            CardSortField::ReleaseDate,
+            CardSortField::Name,
+            CardSortField::Atk,
+            CardSortField::Def,
+            CardSortField::LevelRankLink,
+            CardSortField::Scale,
+            CardSortField::Centrality,
+        ] {
+            for dir in [SortDirection::Desc, SortDirection::Asc] {
+                let f = CardSearchFilter {
+                    sort_by: Some(field),
+                    sort_dir: Some(dir),
+                    ..Default::default()
+                };
+                let (_, res) = idx.filter_cards("Rainbow", &f, 500);
+                for w in res.windows(2) {
+                    assert_ne!(
+                        compare_sortable_cards(
+                            &sortable_of(idx, w[0]),
+                            &sortable_of(idx, w[1]),
+                            field,
+                            dir
+                        ),
+                        Ordering::Greater,
+                        "Live-corpus inversion for ({field:?}, {dir:?}): {} before {}",
+                        w[0].name,
+                        w[1].name
+                    );
+                }
+            }
+        }
     }
 
     #[test]

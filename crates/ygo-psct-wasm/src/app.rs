@@ -582,6 +582,7 @@ pub(crate) struct CachedCompiledCard {
     card: CardData,
     index_ptr: *const CardIndex,
     index_len: usize,
+    popularity_epoch: usize,
     doc: Rc<ygo_psct_core::types::CardDocument>,
     visual_steps: Rc<[VisualStep]>,
     requirements: Rc<[crate::ResolvedRequirementSet]>,
@@ -1204,7 +1205,7 @@ pub fn AppShell() -> Element {
     let active_explorer_filter = explorer_filter();
     let explorer_facet_count = active_explorer_filter.total_active_filter_count();
     let has_active_explorer_facets = explorer_facet_count > 0;
-    let has_explorer_sort = active_explorer_filter.has_explicit_sort();
+    let has_explorer_sort = active_explorer_filter.has_non_default_sort();
     let (explorer_sort_field, explorer_sort_dir) = active_explorer_filter.effective_sort();
 
     // Immediately dismiss any active hover preview when route, modal, page, tab, filter, sort, or search pending state changes
@@ -2595,6 +2596,7 @@ fn WorkspaceRouteContent(
     // Single-pass synchronous card compilation, requirement resolution, archetype membership, and tactical gist cache
     let compiled_cache = use_hook(|| Rc::new(std::cell::RefCell::new(None::<CachedCompiledCard>)));
     let current_card = (ctx.editor_card)();
+    let pop_epoch = (ctx.popularity_epoch)();
     let (
         compiled_doc,
         visual_steps,
@@ -2602,7 +2604,7 @@ fn WorkspaceRouteContent(
         archetype_sections,
         card_gist,
         desc_changed,
-    ) = resolve_or_compile_card_cached(&compiled_cache, &current_card, &idx_rc);
+    ) = resolve_or_compile_card_cached(&compiled_cache, &current_card, &idx_rc, pop_epoch);
     let pendulum_step_count = count_pendulum_visual_steps(&compiled_doc);
     let effect_step_starts = collect_effect_step_starts(&compiled_doc);
 
@@ -2923,7 +2925,7 @@ fn WorkspaceRouteContent(
                             drawer_cols: Some((ctx.drawer_cols)()),
                             modal_tiling: Some((ctx.explorer_tiling)()),
                             browse_overlay_open: (ctx.browse_overlay_open)(),
-                            popularity_epoch: (ctx.popularity_epoch)(),
+                            popularity_epoch: pop_epoch,
                         }
                     }
 
@@ -2941,7 +2943,7 @@ fn WorkspaceRouteContent(
                             drawer_cols: Some((ctx.drawer_cols)()),
                             modal_tiling: Some((ctx.explorer_tiling)()),
                             browse_overlay_open: (ctx.browse_overlay_open)(),
-                            popularity_epoch: (ctx.popularity_epoch)(),
+                            popularity_epoch: pop_epoch,
                         }
                     }
 
@@ -3442,6 +3444,7 @@ pub(crate) fn resolve_or_compile_card_cached(
     compiled_cache: &std::cell::RefCell<Option<CachedCompiledCard>>,
     current_card: &CardData,
     idx_rc: &Rc<CardIndex>,
+    popularity_epoch: usize,
 ) -> (
     Rc<ygo_psct_core::types::CardDocument>,
     Rc<[VisualStep]>,
@@ -3456,6 +3459,7 @@ pub(crate) fn resolve_or_compile_card_cached(
     let hit = cache_borrow.as_ref().and_then(|c| {
         if std::ptr::eq(c.index_ptr, index_ptr)
             && c.index_len == index_len
+            && c.popularity_epoch == popularity_epoch
             && c.card == *current_card
         {
             Some((
@@ -3488,6 +3492,7 @@ pub(crate) fn resolve_or_compile_card_cached(
             card: current_card.clone(),
             index_ptr,
             index_len,
+            popularity_epoch,
             doc: Rc::clone(&doc),
             visual_steps: Rc::clone(&steps),
             requirements: Rc::clone(&reqs),
@@ -4457,7 +4462,7 @@ mod tests {
 
         // First call compiles the card and populates the cache (`desc_changed == false`)
         let (doc1, steps1, reqs1, arch1, gist1, desc_changed1) =
-            resolve_or_compile_card_cached(&cache, &card, &idx_rc);
+            resolve_or_compile_card_cached(&cache, &card, &idx_rc, 0);
         assert!(!desc_changed1);
         assert!(!steps1.is_empty());
         assert!(!gist1.recipes.is_empty());
@@ -4466,9 +4471,9 @@ mod tests {
         assert_eq!(init_idx, Some(0));
         assert!(init_range.1 >= 1);
 
-        // Second call with the same card and index reuses Rc pointers from cache
+        // Second call with the same card, index, and popularity_epoch reuses Rc pointers from cache
         let (doc2, steps2, reqs2, arch2, gist2, desc_changed2) =
-            resolve_or_compile_card_cached(&cache, &card, &idx_rc);
+            resolve_or_compile_card_cached(&cache, &card, &idx_rc, 0);
         assert!(!desc_changed2);
         assert!(Rc::ptr_eq(&doc1, &doc2));
         assert!(Rc::ptr_eq(&steps1, &steps2));
@@ -4480,7 +4485,7 @@ mod tests {
         let mut edited = card.clone();
         edited.desc = "Draw 1 card.".to_string();
         let (_, steps_edited, _, _, gist_edited, desc_changed3) =
-            resolve_or_compile_card_cached(&cache, &edited, &idx_rc);
+            resolve_or_compile_card_cached(&cache, &edited, &idx_rc, 0);
         assert!(desc_changed3);
         assert_eq!(steps_edited.len(), 1);
         assert!(gist_edited
@@ -4493,6 +4498,114 @@ mod tests {
 
         // Empty-step cards (e.g. Normal Monster flavor text) resolve to `(None, (0, 0))`
         assert_eq!(compute_initial_step_selection(&[], 0), (None, (0, 0)));
+    }
+
+    #[test]
+    fn resolve_or_compile_card_cached_invalidates_on_popularity_epoch_under_in_place_rc_make_mut() {
+        let full = CardIndex::cached_corpus_index();
+        // Red-Eyes Dark Dragoon has both a multi-card Dragon Effect Monster requirement and a Red-Eyes archetype section
+        let dragoon_id = 37818794u32;
+        let mut sample_cards: Vec<CardData> = [
+            dragoon_id, 46986414, // Dark Magician
+            74677422, // Red-Eyes Black Dragon (Red-Eyes Normal Monster)
+            6172122,  // Red-Eyes Fusion (Red-Eyes Spell)
+        ]
+        .iter()
+        .filter_map(|&id| full.get_card(id).cloned())
+        .collect();
+        // Add 2 Dragon Effect Monsters that are NOT Red-Eyes archetype members
+        sample_cards.extend(
+            full.cards()
+                .iter()
+                .filter(|c| {
+                    c.card_type.contains(CardType::MONSTER | CardType::EFFECT)
+                        && c.race.contains(ygo_psct_core::types::Race::DRAGON)
+                        && c.setcode == 0
+                        && c.id != dragoon_id
+                })
+                .take(2)
+                .cloned(),
+        );
+        let mut idx_rc = Rc::new(CardIndex::from_cards_and_archetypes(
+            sample_cards,
+            vec![ygo_psct_core::archetype::ArchetypeEntry {
+                setcode: 0x3b,
+                name: "Red-Eyes".to_string(),
+            }],
+        ));
+        let card = idx_rc
+            .get_card(dragoon_id)
+            .expect("Red-Eyes Dark Dragoon")
+            .clone();
+        let cache = std::cell::RefCell::new(None::<CachedCompiledCard>);
+
+        // Epoch 0: initial compile before popularity.bin arrives
+        let (_, _, reqs0, arch0, _, desc_changed0) =
+            resolve_or_compile_card_cached(&cache, &card, &idx_rc, 0);
+        assert!(!desc_changed0);
+
+        let multi_arch_idx = arch0
+            .iter()
+            .position(|a| a.cards.len() >= 2)
+            .expect("Dragoon should have an archetype section with >= 2 cards");
+        let multi_req_idx = reqs0
+            .iter()
+            .position(|r| {
+                r.cards.len() >= 2
+                    && r.cards[1..]
+                        .iter()
+                        .any(|c| !arch0[multi_arch_idx].cards.iter().any(|a| a.id == c.id))
+            })
+            .expect("Dragoon should have a requirement set with >= 2 cards disjoint from Red-Eyes");
+
+        let req_target = reqs0[multi_req_idx].cards[1..]
+            .iter()
+            .find(|c| !arch0[multi_arch_idx].cards.iter().any(|a| a.id == c.id))
+            .expect("non-first requirement card disjoint from archetype section")
+            .id;
+        let arch_target = arch0[multi_arch_idx].cards[1..]
+            .iter()
+            .find(|c| !reqs0[multi_req_idx].cards.iter().any(|r| r.id == c.id))
+            .expect("non-first archetype card disjoint from requirement set")
+            .id;
+        assert_ne!(reqs0[multi_req_idx].cards[0].id, req_target);
+        assert_ne!(arch0[multi_arch_idx].cards[0].id, arch_target);
+
+        // Mutate CardIndex IN-PLACE via Rc::make_mut (strong_count == 1 -> identical Rc::as_ptr and len!)
+        let ptr_before = Rc::as_ptr(&idx_rc);
+        let len_before = idx_rc.cards().len();
+        assert_eq!(Rc::strong_count(&idx_rc), 1);
+        {
+            let idx_mut = Rc::make_mut(&mut idx_rc);
+            idx_mut.set_popularity_ranks(&[(req_target, 1), (arch_target, 2)]);
+        }
+        assert!(
+            std::ptr::eq(Rc::as_ptr(&idx_rc), ptr_before),
+            "Rc::make_mut with strong_count == 1 must mutate CardIndex in-place"
+        );
+        assert_eq!(idx_rc.cards().len(), len_before);
+
+        // Same popularity_epoch (0) still hits the cache (same Rc handles)
+        let (_, _, reqs_stale, arch_stale, _, _) =
+            resolve_or_compile_card_cached(&cache, &card, &idx_rc, 0);
+        assert!(Rc::ptr_eq(&reqs0, &reqs_stale));
+        assert!(Rc::ptr_eq(&arch0, &arch_stale));
+
+        // Bumped popularity_epoch (1) invalidates CachedCompiledCard without flagging desc_changed
+        // and refreshes both resolved_requirements and archetype_sections in new popularity order!
+        let (_, _, reqs1, arch1, _, desc_changed1) =
+            resolve_or_compile_card_cached(&cache, &card, &idx_rc, 1);
+        assert!(!desc_changed1);
+        assert!(!Rc::ptr_eq(&reqs0, &reqs1));
+        assert!(!Rc::ptr_eq(&arch0, &arch1));
+        assert_eq!(
+            reqs1[multi_req_idx].cards[0].id, req_target,
+            "requirement pool must re-sort with newly loaded popularity ranks"
+        );
+        assert_eq!(
+            arch1[multi_arch_idx].cards[0].id, arch_target,
+            "archetype section must re-sort with newly loaded popularity ranks"
+        );
     }
 
     #[test]

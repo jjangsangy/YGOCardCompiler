@@ -1025,6 +1025,13 @@ impl CardSearchFilter {
         self.sort_by.is_some() || self.sort_dir.is_some()
     }
 
+    /// Returns `true` if the active sort `(field, direction)` differs from the default
+    /// `(CardSortField::Popularity, SortDirection::Desc)`.
+    #[inline]
+    pub fn has_non_default_sort(&self) -> bool {
+        self.effective_sort() != (CardSortField::Popularity, SortDirection::Desc)
+    }
+
     /// Sets `sort_by = Some(field)` and automatically sets `sort_dir` to `field.default_direction()`.
     #[inline]
     pub fn set_sort_field(&mut self, field: CardSortField) {

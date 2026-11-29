@@ -1,7 +1,8 @@
 use crate::components::duel_board_aura::{
-    extract_board_aura_state, extract_modal_branch_group, layout_board_aura_overlays,
-    pre_reserve_aura_vfx_obstacles, render_aura_foreground_svg, render_aura_underlay_svg,
-    AuraZoneMood, BoardAuraGeometry, BoardAuraState, ModalBranchGroup, ModalBranchMode,
+    build_aura_summary_items, count_aura_summary_items, extract_board_aura_state,
+    extract_modal_branch_group, layout_board_aura_overlays, pre_reserve_aura_vfx_obstacles,
+    render_aura_foreground_svg, render_aura_underlay_svg, AuraZoneMood, BoardAuraGeometry,
+    BoardAuraState, ModalBranchGroup, ModalBranchMode,
 };
 use crate::components::psct_inspector::{
     deck_zone_scope_for_visual_step, render_inert_annotated_text_slice_ghost,
@@ -15,13 +16,15 @@ use std::rc::Rc;
 use ygo_psct_core::db::CardIndex;
 use ygo_psct_core::gist::{CardGist, EffectRecipe};
 use ygo_psct_core::svg_card::ocg_circled_number;
+#[cfg(test)]
+use ygo_psct_core::types::Block;
 use ygo_psct_core::types::{
-    AffectedItemClass, Block, CardDocument, CardType, ConjunctionKind, NegateScope, Span,
-    SummonMechanic, TargetController,
+    AffectedItemClass, CardDocument, CardType, ConjunctionKind, NegateScope, Span, SummonMechanic,
+    TargetController,
 };
 use ygo_psct_core::visualizer::{
-    build_conjunction_playback_frames, ActionKind, CountSpec, DeclarationKind, DuelPhase, DuelZone,
-    LpAmountSpec, MoveReason, StepTiming, SubActionDetail, VisualStep,
+    build_conjunction_playback_frames, ActionKind, CountSpec, DuelPhase, DuelZone, LpAmountSpec,
+    MoveReason, StepTiming, SubActionDetail, VisualStep,
 };
 
 pub use ygo_psct_core::visualizer::is_xyz_material_active;
@@ -52,61 +55,21 @@ pub const HAND_CARD_H: i32 = 46;
 pub const PLAYER_5SLOT_X: [i32; 5] = [177, 269, 360, 451, 543];
 
 /// Controller side on the 2-player Yu-Gi-Oh! tactical playmat.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub enum BoardSide {
-    Player,
-    Opponent,
-}
+pub use ygo_psct_core::board_aura::BoardSide;
 
-impl BoardSide {
-    pub const ALL: [BoardSide; 2] = [BoardSide::Player, BoardSide::Opponent];
-
-    #[inline]
-    pub const fn id_prefix(self) -> &'static str {
-        match self {
-            BoardSide::Player => "player",
-            BoardSide::Opponent => "opp",
-        }
-    }
-
-    #[inline]
-    pub const fn label(self) -> &'static str {
-        match self {
-            BoardSide::Player => "YOU",
-            BoardSide::Opponent => "OPPONENT",
-        }
-    }
-
-    #[inline]
-    pub const fn mirrored(self) -> Self {
-        match self {
-            BoardSide::Player => BoardSide::Opponent,
-            BoardSide::Opponent => BoardSide::Player,
-        }
-    }
-}
-
-/// Composite 2-player zone address `(BoardSide, DuelZone)`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct BoardZoneKey {
-    pub side: BoardSide,
-    pub zone: DuelZone,
-}
-
-impl BoardZoneKey {
-    #[inline]
-    pub const fn new(side: BoardSide, zone: DuelZone) -> Self {
-        Self { side, zone }
-    }
-
-    #[inline]
-    pub const fn mirrored(self) -> Self {
-        Self {
-            side: self.side.mirrored(),
-            zone: self.zone,
-        }
-    }
-}
+/// Semantic zone-routing, channel classification, and board-transition helpers migrated into `ygo-psct-core`.
+pub use ygo_psct_core::board_route::{
+    advance_chain_link_state, causal_predecessor_for_step, classify_step_visual_channel,
+    count_pendulum_visual_steps, count_sentence_visual_steps, expand_step_board_zones,
+    is_column_negate_step, is_non_targeting_selection_step, is_pendulum_scale_step,
+    is_pendulum_scale_step_with_prefix, is_step_disjunctive_multi_source,
+    is_step_or_junction_routed, resolve_chain_link_step_flags, resolve_copy_source_origin,
+    resolve_lp_target_sides, resolve_step_zone_route, resolve_step_zone_route_with_context,
+    resolve_step_zone_route_with_full_context, sentence_has_shared_target_or_negate,
+    should_anchor_extra_deck_emz, sides_for_controller, BoardZoneKey, CenterStageWidgetKind,
+    CombatLpVisualKind, LpRailVisualKind, PhaseStripTarget, PhaseStripVisualKind,
+    StepVisualChannel, StepZoneRoute,
+};
 
 /// Shared center Extra Monster Zone (EMZ) geometry straddling the center line (`y = 340`),
 /// aligned with Column 2 (`cx = 269`) and Column 4 (`cx = 451`) using the exact same portrait
@@ -222,62 +185,6 @@ pub const fn lp_hud_spec(side: BoardSide) -> HudPanelSpec {
 pub const fn phase_pill_cx(phase: DuelPhase) -> i32 {
     const PILL_CX: [i32; 6] = [532, 561, 590, 619, 648, 677];
     PILL_CX[phase.index()]
-}
-
-/// Visual routing channel for a `VisualStep` so player-level LP actions, combat-to-LP mechanics,
-/// tabletop Center-Stage actions, and Turn/Phase manipulations never fall back to bogus MZ+S/T pulses.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum LpRailVisualKind {
-    Burn,
-    Reflect,
-    Heal,
-    PayCost,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum CombatLpVisualKind {
-    DirectAttack,
-    PiercingDamage,
-    PreventDamage,
-    DoubleDamage,
-    HalveDamage,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum CenterStageWidgetKind {
-    CoinToss,
-    DiceRoll,
-    Declaration(DeclarationKind),
-    WinDuel {
-        turn_countdown: Option<u8>,
-        winner: BoardSide,
-    },
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum PhaseStripTarget {
-    Player,
-    Opponent,
-    Both,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum PhaseStripVisualKind {
-    SkipPhase {
-        target_phase: Option<DuelPhase>,
-        skips_whole_turn: bool,
-        affected_players: PhaseStripTarget,
-    },
-    EndBattlePhase,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum StepVisualChannel {
-    ZoneBoard,
-    LpRail(LpRailVisualKind),
-    CombatToLp(CombatLpVisualKind),
-    CenterStage(CenterStageWidgetKind),
-    PhaseStrip(PhaseStripVisualKind),
 }
 
 /// Mechanic-specific animated in-slot visual rendered directly inside a target card slot
@@ -763,115 +670,10 @@ pub const fn pendulum_place_slot_center(side: BoardSide, slot_idx: usize) -> (i3
     (x, cy)
 }
 
-/// Counts the `VisualStep`s emitted by a single `ParsedSentence` without heap allocation.
-fn count_sentence_visual_steps(sentence: &ygo_psct_core::types::ParsedSentence) -> usize {
-    let mut total = 0usize;
-    if let Some(cond) = &sentence.condition {
-        total += cond.visual_steps.len();
-    }
-    if let Some(cost) = &sentence.cost_or_target {
-        total += cost.visual_steps.len();
-    }
-    for sub in &sentence.resolution.sub_clauses {
-        total += sub.visual_steps.len();
-    }
-    total
-}
-
-/// Returns `true` when `sentence` emits an `ActionKind::Target` or `ActionKind::Negate` step
-/// (e.g., a shared targeting clause before modal `●` bullets like `Tri-Brigade Roar`).
-fn sentence_has_shared_target_or_negate(sentence: &ygo_psct_core::types::ParsedSentence) -> bool {
-    let has_shared = |steps: &[VisualStep]| {
-        steps
-            .iter()
-            .any(|st| matches!(st.action, ActionKind::Target | ActionKind::Negate))
-    };
-    sentence
-        .condition
-        .as_ref()
-        .is_some_and(|c| has_shared(&c.visual_steps))
-        || sentence
-            .cost_or_target
-            .as_ref()
-            .is_some_and(|c| has_shared(&c.visual_steps))
-        || sentence
-            .resolution
-            .sub_clauses
-            .iter()
-            .any(|sub| has_shared(&sub.visual_steps))
-}
-
 /// Computes the sorted 0-based `VisualStep` start offsets of each independent effect / modal
-/// branch in `doc` (matching the exact traversal order of `CardDocument::all_visual_steps()`).
-/// Backward context lookups stop at these boundaries so unrelated earlier effects never leak
-/// state into later effects.
+/// branch in `doc` (delegates to `ygo_psct_core::board_route::collect_effect_step_starts`).
 pub fn collect_effect_step_starts(doc: &CardDocument) -> Rc<[usize]> {
-    let mut starts: Vec<usize> = Vec::new();
-    let mut cursor = 0usize;
-    let mut push_start = |pos: usize| {
-        if starts.last().copied() != Some(pos) {
-            starts.push(pos);
-        }
-    };
-
-    for block in doc.all_blocks() {
-        match block {
-            Block::SummonCondition { visual_steps, .. }
-            | Block::InherentSummon { visual_steps, .. } => {
-                if !visual_steps.is_empty() {
-                    push_start(cursor);
-                    cursor += visual_steps.len();
-                }
-            }
-            Block::NumberedEffect {
-                sentences,
-                bullets,
-                trailing_sentences,
-                ..
-            } => {
-                let block_start = cursor;
-                let mut main_steps = 0usize;
-                let mut main_has_shared_target_or_negate = false;
-                for s in sentences {
-                    let n = count_sentence_visual_steps(s);
-                    if n > 0 {
-                        if main_steps == 0 || s.condition.is_some() || s.cost_or_target.is_some() {
-                            push_start(cursor);
-                        }
-                        if sentence_has_shared_target_or_negate(s) {
-                            main_has_shared_target_or_negate = true;
-                        }
-                        cursor += n;
-                        main_steps += n;
-                    }
-                }
-                for b in bullets {
-                    let bn: usize = b.all_sentences().map(count_sentence_visual_steps).sum();
-                    if bn > 0 {
-                        if !main_has_shared_target_or_negate || cursor == block_start {
-                            push_start(cursor);
-                        }
-                        cursor += bn;
-                    }
-                }
-                for s in trailing_sentences {
-                    let n = count_sentence_visual_steps(s);
-                    if n > 0 {
-                        if cursor == block_start
-                            || s.condition.is_some()
-                            || s.cost_or_target.is_some()
-                        {
-                            push_start(cursor);
-                        }
-                        cursor += n;
-                    }
-                }
-            }
-            _ => {}
-        }
-    }
-
-    Rc::from(starts)
+    Rc::from(ygo_psct_core::board_route::collect_effect_step_starts(doc))
 }
 
 #[inline]
@@ -882,83 +684,6 @@ fn effect_start_for(starts: &[usize], abs_idx: usize) -> usize {
     } else {
         starts[idx - 1]
     }
-}
-
-/// Counts the leading `VisualStep`s belonging to `doc.pendulum_blocks` (structured `CardDocument` IR)
-/// without heap allocation.
-pub fn count_pendulum_visual_steps(doc: &CardDocument) -> usize {
-    let mut total = 0usize;
-    for block in &doc.pendulum_blocks {
-        match block {
-            Block::SummonCondition { visual_steps, .. }
-            | Block::InherentSummon { visual_steps, .. } => {
-                total += visual_steps.len();
-            }
-            Block::NumberedEffect { .. } => {
-                for sentence in block.all_sentences() {
-                    if let Some(cond) = &sentence.condition {
-                        total += cond.visual_steps.len();
-                    }
-                    if let Some(cost) = &sentence.cost_or_target {
-                        total += cost.visual_steps.len();
-                    }
-                    for sub in &sentence.resolution.sub_clauses {
-                        total += sub.visual_steps.len();
-                    }
-                }
-            }
-            _ => {}
-        }
-    }
-    total
-}
-
-/// Pure structured-IR discriminator deciding whether a `ChangeLevelRankScale` step modulates
-/// Pendulum Scale (routing to S/T Scale slots 1 & 5) vs Monster Level/Rank (routing to MonsterZone).
-#[inline]
-pub fn is_pendulum_scale_step(
-    step: &VisualStep,
-    in_pendulum_block: bool,
-    prior_steps: &[VisualStep],
-) -> bool {
-    is_pendulum_scale_step_with_prefix(step, in_pendulum_block, prior_steps, &[])
-}
-
-#[inline]
-fn is_pendulum_scale_step_with_prefix(
-    step: &VisualStep,
-    in_pendulum_block: bool,
-    prior_steps: &[VisualStep],
-    active_prefix: &[VisualStep],
-) -> bool {
-    if step.action != ActionKind::ChangeLevelRankScale {
-        return false;
-    }
-    if step.from_zones.contains(&DuelZone::SpellTrapZone)
-        || step.item_class == AffectedItemClass::SpellTrap
-        || (step.summon_mechanic == SummonMechanic::Pendulum
-            && step.item_class != AffectedItemClass::Monster)
-    {
-        return true;
-    }
-    if in_pendulum_block && step.item_class != AffectedItemClass::Monster {
-        return true;
-    }
-    if step.is_anaphoric {
-        if let Some(prev_target) = active_prefix
-            .iter()
-            .rev()
-            .chain(prior_steps.iter().rev())
-            .find(|p| p.action == ActionKind::Target)
-        {
-            if prev_target.from_zones.contains(&DuelZone::SpellTrapZone)
-                || prev_target.item_class == AffectedItemClass::SpellTrap
-            {
-                return true;
-            }
-        }
-    }
-    false
 }
 
 /// Returns the `(blue_scale_cx, red_scale_cx)` slot centers for Pendulum Scale slots 1 & 5
@@ -1000,102 +725,6 @@ pub const fn counter_distribute_target_xs(cx: i32, zone: DuelZone) -> (i32, i32)
         }
     } else {
         (cx - 24, cx + 24)
-    }
-}
-
-/// Classifies a `VisualStep` into its dedicated rendering channel on the 2D Duel Board.
-#[inline]
-pub const fn classify_step_visual_channel(step: &VisualStep) -> StepVisualChannel {
-    match step.action {
-        ActionKind::DamageLP => {
-            if matches!(step.sub_detail, SubActionDetail::ReflectDamage) {
-                StepVisualChannel::LpRail(LpRailVisualKind::Reflect)
-            } else {
-                StepVisualChannel::LpRail(LpRailVisualKind::Burn)
-            }
-        }
-        ActionKind::RecoverLP => StepVisualChannel::LpRail(LpRailVisualKind::Heal),
-        ActionKind::PayLP => StepVisualChannel::LpRail(LpRailVisualKind::PayCost),
-        ActionKind::RollOrCoin => {
-            if matches!(step.sub_detail, SubActionDetail::DiceRoll) {
-                StepVisualChannel::CenterStage(CenterStageWidgetKind::DiceRoll)
-            } else {
-                StepVisualChannel::CenterStage(CenterStageWidgetKind::CoinToss)
-            }
-        }
-        ActionKind::DeclareOrRule => match step.sub_detail {
-            SubActionDetail::DeclareCardOrType => StepVisualChannel::CenterStage(
-                CenterStageWidgetKind::Declaration(step.declaration_kind),
-            ),
-            SubActionDetail::WinDuel => {
-                let winner = match step.affected_controller {
-                    TargetController::OpponentControl => BoardSide::Opponent,
-                    _ => BoardSide::Player,
-                };
-                StepVisualChannel::CenterStage(CenterStageWidgetKind::WinDuel {
-                    turn_countdown: step.phase_timing.turn_countdown,
-                    winner,
-                })
-            }
-            SubActionDetail::SkipPhaseOrTurn => {
-                let affected_players = match step.affected_controller {
-                    TargetController::OpponentControl => PhaseStripTarget::Opponent,
-                    TargetController::AllOnField | TargetController::Either => {
-                        PhaseStripTarget::Both
-                    }
-                    _ => PhaseStripTarget::Player,
-                };
-                StepVisualChannel::PhaseStrip(PhaseStripVisualKind::SkipPhase {
-                    target_phase: step.phase_timing.target_phase,
-                    skips_whole_turn: step.phase_timing.skips_whole_turn,
-                    affected_players,
-                })
-            }
-            _ => StepVisualChannel::ZoneBoard,
-        },
-        ActionKind::BattleModifier => match step.sub_detail {
-            SubActionDetail::DirectAttack => {
-                StepVisualChannel::CombatToLp(CombatLpVisualKind::DirectAttack)
-            }
-            SubActionDetail::PiercingDamage => {
-                StepVisualChannel::CombatToLp(CombatLpVisualKind::PiercingDamage)
-            }
-            SubActionDetail::PreventDamage => {
-                StepVisualChannel::CombatToLp(CombatLpVisualKind::PreventDamage)
-            }
-            SubActionDetail::DoubleBattleDamage => {
-                StepVisualChannel::CombatToLp(CombatLpVisualKind::DoubleDamage)
-            }
-            SubActionDetail::HalveBattleDamage => {
-                StepVisualChannel::CombatToLp(CombatLpVisualKind::HalveDamage)
-            }
-            SubActionDetail::EndBattlePhase => {
-                StepVisualChannel::PhaseStrip(PhaseStripVisualKind::EndBattlePhase)
-            }
-            _ => StepVisualChannel::ZoneBoard,
-        },
-        _ => StepVisualChannel::ZoneBoard,
-    }
-}
-
-/// Resolves which player LP HUD rail(s) a player-level LP or combat-to-LP step targets,
-/// honoring `step.affected_controller` without falling back to Player zones on opponent burn/heal.
-#[inline]
-pub const fn resolve_lp_target_sides(step: &VisualStep) -> &'static [BoardSide] {
-    match step.affected_controller {
-        TargetController::OpponentControl => &[BoardSide::Opponent],
-        TargetController::SelfControl | TargetController::SelfCard => &[BoardSide::Player],
-        TargetController::Either | TargetController::AllOnField => &BoardSide::ALL,
-        TargetController::Any => match step.action {
-            ActionKind::DamageLP => &[BoardSide::Opponent],
-            ActionKind::BattleModifier => match step.sub_detail {
-                SubActionDetail::PreventDamage | SubActionDetail::HalveBattleDamage => {
-                    &[BoardSide::Player]
-                }
-                _ => &[BoardSide::Opponent],
-            },
-            _ => &[BoardSide::Player],
-        },
     }
 }
 
@@ -1511,507 +1140,6 @@ pub const fn resolve_zone_port(
 }
 
 /// Controller-resolved source and destination zones for a single `VisualStep`.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct StepZoneRoute {
-    pub sources: Vec<BoardZoneKey>,
-    pub destination: Option<BoardZoneKey>,
-    pub destinations: Vec<BoardZoneKey>,
-    pub transitions: Vec<(BoardZoneKey, BoardZoneKey)>,
-}
-
-fn push_unique_zone(vec: &mut Vec<BoardZoneKey>, key: BoardZoneKey) {
-    if !vec.contains(&key) {
-        vec.push(key);
-    }
-}
-
-#[inline]
-fn sides_for_controller(ctrl: TargetController) -> &'static [BoardSide] {
-    match ctrl {
-        TargetController::OpponentControl => &[BoardSide::Opponent],
-        TargetController::Either | TargetController::AllOnField => &BoardSide::ALL,
-        TargetController::SelfControl | TargetController::SelfCard | TargetController::Any => {
-            &[BoardSide::Player]
-        }
-    }
-}
-
-#[inline]
-fn contains_ascii_case_insensitive(haystack: &str, needle: &[u8]) -> bool {
-    haystack
-        .as_bytes()
-        .windows(needle.len())
-        .any(|w| w.eq_ignore_ascii_case(needle))
-}
-
-#[inline]
-fn is_explicit_field_spell_zone_step(step: &VisualStep) -> bool {
-    contains_ascii_case_insensitive(&step.subject_label, b"field zone")
-        || contains_ascii_case_insensitive(&step.subject_label, b"field spell")
-}
-
-/// Maps logical `DuelZone` values (`Field`, `XyzMaterial`, etc.) onto the 8 physical playmat zones:
-/// - `DuelZone::XyzMaterial` routes directly into `DuelZone::MonsterZone` (Xyz materials are attached to a monster in the Monster Zone).
-/// - `DuelZone::Field` routes directly to `DuelZone::Field` (the Field Spell Zone tile above Extra Deck) when `step.subject_label`
-///   specifically mentions `"field zone"` or `"field spell"`, and otherwise routes generic `"on the field"` actions to
-///   `MonsterZone`, `SpellTrapZone`, or `[MonsterZone, SpellTrapZone]`.
-#[inline]
-pub fn expand_step_board_zones(
-    step: &VisualStep,
-    zone: DuelZone,
-    is_dest: bool,
-) -> &'static [DuelZone] {
-    match zone {
-        DuelZone::XyzMaterial | DuelZone::MonsterZone => &[DuelZone::MonsterZone],
-        DuelZone::SpellTrapZone => &[DuelZone::SpellTrapZone],
-        DuelZone::Hand => &[DuelZone::Hand],
-        DuelZone::Deck => &[DuelZone::Deck],
-        DuelZone::ExtraDeck => &[DuelZone::ExtraDeck],
-        DuelZone::GY => &[DuelZone::GY],
-        DuelZone::Banished => &[DuelZone::Banished],
-        DuelZone::Field => {
-            if step.sub_detail == SubActionDetail::PlaceInFieldZone
-                || is_explicit_field_spell_zone_step(step)
-            {
-                &[DuelZone::Field]
-            } else if is_dest {
-                if step.item_class == AffectedItemClass::Monster
-                    || matches!(
-                        step.move_reason,
-                        Some(MoveReason::SpecialSummon | MoveReason::NormalSummon)
-                    )
-                {
-                    &[DuelZone::MonsterZone]
-                } else {
-                    &[DuelZone::SpellTrapZone]
-                }
-            } else if step.action == ActionKind::CounterAction {
-                if step.item_class == AffectedItemClass::SpellTrap {
-                    &[DuelZone::SpellTrapZone]
-                } else {
-                    &[DuelZone::MonsterZone]
-                }
-            } else if step.action == ActionKind::ChangeLevelRankScale
-                && (step.item_class == AffectedItemClass::SpellTrap
-                    || (step.summon_mechanic == SummonMechanic::Pendulum
-                        && step.item_class != AffectedItemClass::Monster))
-            {
-                &[DuelZone::SpellTrapZone]
-            } else if step.item_class == AffectedItemClass::Monster
-                || (step.action == ActionKind::Negate
-                    && (step.negate_scope == NegateScope::Attack
-                        || step.negates_summon
-                        || step.negate_scope == NegateScope::Summon))
-                || matches!(
-                    step.action,
-                    ActionKind::ChangePosition
-                        | ActionKind::ChangeStat
-                        | ActionKind::ChangeLevelRankScale
-                        | ActionKind::BattleModifier
-                        | ActionKind::ChangeControl
-                )
-                || matches!(
-                    step.move_reason,
-                    Some(
-                        MoveReason::Tribute | MoveReason::SpecialSummon | MoveReason::NormalSummon
-                    )
-                )
-                || step.uses_self_as_material
-                || step.uses_opponent_field_as_material
-                || (step.to_zone == Some(DuelZone::SpellTrapZone)
-                    && step.move_reason != Some(MoveReason::Set)
-                    && !(step.move_reason == Some(MoveReason::Equip)
-                        && step.item_class == AffectedItemClass::SpellTrap))
-            {
-                &[DuelZone::MonsterZone]
-            } else if step.item_class == AffectedItemClass::SpellTrap
-                || matches!(
-                    step.sub_detail,
-                    SubActionDetail::PlaceInSpellTrapZone | SubActionDetail::PlaceInPendulumZone
-                )
-                || (step.move_reason == Some(MoveReason::Set)
-                    && step.to_zone == Some(DuelZone::SpellTrapZone))
-            {
-                &[DuelZone::SpellTrapZone]
-            } else {
-                &[DuelZone::MonsterZone, DuelZone::SpellTrapZone]
-            }
-        }
-    }
-}
-
-/// Maps a `VisualStep` to its active source `(BoardSide, DuelZone)` set and destination `Option<(BoardSide, DuelZone)>`.
-pub fn resolve_step_zone_route(step: &VisualStep) -> StepZoneRoute {
-    resolve_step_zone_route_with_context(step, false, &[])
-}
-
-/// Context-aware variant of `resolve_step_zone_route` that routes Pendulum Scale modulation steps
-/// (`ChangeLevelRankScale` in Pendulum Effects or targeting Pendulum Zones) cleanly to `SpellTrapZone`
-/// instead of `MonsterZone`.
-pub fn resolve_step_zone_route_with_context(
-    step: &VisualStep,
-    in_pendulum_block: bool,
-    prior_steps: &[VisualStep],
-) -> StepZoneRoute {
-    resolve_step_zone_route_with_full_context(step, in_pendulum_block, None, prior_steps, &[])
-}
-
-fn resolve_step_zone_route_with_full_context(
-    step: &VisualStep,
-    in_pendulum_block: bool,
-    card_type: Option<CardType>,
-    prior_steps: &[VisualStep],
-    active_prefix: &[VisualStep],
-) -> StepZoneRoute {
-    // 0. Player-level LP, Combat-to-LP, Center-Stage tabletop, and Turn/Phase steps render on
-    // dedicated HUD rails / overlays and must never fall back to pulsing Monster + Spell/Trap zones.
-    if classify_step_visual_channel(step) != StepVisualChannel::ZoneBoard {
-        return StepZoneRoute {
-            sources: Vec::new(),
-            destination: None,
-            destinations: Vec::new(),
-            transitions: Vec::new(),
-        };
-    }
-
-    // 0b. Pendulum Scale modulation routes directly onto Spell/Trap Scale slots 1 & 5 (never MonsterZone).
-    if is_pendulum_scale_step_with_prefix(step, in_pendulum_block, prior_steps, active_prefix) {
-        let src_ctrl = if step.from_controller.is_specified() {
-            step.from_controller
-        } else {
-            step.affected_controller
-        };
-        let src_sides = sides_for_controller(src_ctrl);
-        let mut sources = Vec::with_capacity(src_sides.len());
-        for &side in src_sides {
-            push_unique_zone(
-                &mut sources,
-                BoardZoneKey::new(side, DuelZone::SpellTrapZone),
-            );
-        }
-        return StepZoneRoute {
-            sources,
-            destination: None,
-            destinations: Vec::new(),
-            transitions: Vec::new(),
-        };
-    }
-
-    // 0c. Self-targeted CounterAction on a Field Spell, Spell/Trap, or Pendulum Effect routes
-    // cleanly to that card's own physical zone (`Field` or `SpellTrapZone`) instead of `MonsterZone`.
-    if step.action == ActionKind::CounterAction
-        && step.targets_self
-        && step.to_zone.is_none()
-        && (step.from_zones.is_empty() || step.from_zones == [DuelZone::Field])
-    {
-        let self_zone = if card_type.is_some_and(|ct| ct.contains(CardType::FIELD)) {
-            Some(DuelZone::Field)
-        } else if in_pendulum_block
-            || card_type
-                .is_some_and(|ct| ct.contains(CardType::SPELL) || ct.contains(CardType::TRAP))
-        {
-            Some(DuelZone::SpellTrapZone)
-        } else {
-            None
-        };
-        if let Some(zone) = self_zone {
-            let src_ctrl = if step.from_controller.is_specified() {
-                step.from_controller
-            } else {
-                step.affected_controller
-            };
-            let src_sides = sides_for_controller(src_ctrl);
-            let mut sources = Vec::with_capacity(src_sides.len());
-            for &side in src_sides {
-                push_unique_zone(&mut sources, BoardZoneKey::new(side, zone));
-            }
-            return StepZoneRoute {
-                sources,
-                destination: None,
-                destinations: Vec::new(),
-                transitions: Vec::new(),
-            };
-        }
-    }
-
-    // 1. Control change steps transition directly between Opponent and Player Monster Zones.
-    if step.action == ActionKind::ChangeControl {
-        let p_mz = BoardZoneKey::new(BoardSide::Player, DuelZone::MonsterZone);
-        let o_mz = BoardZoneKey::new(BoardSide::Opponent, DuelZone::MonsterZone);
-        return match step.sub_detail {
-            SubActionDetail::GiveControl => StepZoneRoute {
-                sources: vec![p_mz],
-                destination: Some(o_mz),
-                destinations: vec![o_mz],
-                transitions: vec![(p_mz, o_mz)],
-            },
-            SubActionDetail::SwitchControl => StepZoneRoute {
-                sources: vec![o_mz, p_mz],
-                destination: Some(p_mz),
-                destinations: vec![p_mz, o_mz],
-                transitions: vec![(o_mz, p_mz), (p_mz, o_mz)],
-            },
-            _ => StepZoneRoute {
-                sources: vec![o_mz],
-                destination: Some(p_mz),
-                destinations: vec![p_mz],
-                transitions: vec![(o_mz, p_mz)],
-            },
-        };
-    }
-
-    // 1b. Token Summons materialize directly inside the target MonsterZone without a physical source
-    // zone (fixing dropped Scapegoat spawns and bogus Player MZ -> Opponent MZ arrows on Nibiru).
-    if step.summon_mechanic == SummonMechanic::Token {
-        let dst_ctrl = if step.to_controller.is_specified() {
-            step.to_controller
-        } else {
-            step.affected_controller
-        };
-        let dst_sides = sides_for_controller(dst_ctrl);
-        let mut destinations = Vec::with_capacity(dst_sides.len());
-        for &side in dst_sides {
-            push_unique_zone(
-                &mut destinations,
-                BoardZoneKey::new(side, DuelZone::MonsterZone),
-            );
-        }
-        let destination = destinations.first().copied();
-        return StepZoneRoute {
-            sources: Vec::new(),
-            destination,
-            destinations,
-            transitions: Vec::new(),
-        };
-    }
-
-    // 1c. MoveMonsterZone (column shift: Vaylantz, Mekk-Knight, S-Force, Senet Switch) animates a
-    // sideways hop between MonsterZone columns instead of silently dropping with `transitions: []`.
-    if step.sub_detail == SubActionDetail::MoveMonsterZone {
-        let ctrl = if step.from_controller.is_specified() {
-            step.from_controller
-        } else {
-            step.affected_controller
-        };
-        let sides = sides_for_controller(ctrl);
-        let mut sources = Vec::with_capacity(sides.len());
-        let mut destinations = Vec::with_capacity(sides.len());
-        let mut transitions = Vec::with_capacity(sides.len());
-        for &side in sides {
-            let mz = BoardZoneKey::new(side, DuelZone::MonsterZone);
-            push_unique_zone(&mut sources, mz);
-            push_unique_zone(&mut destinations, mz);
-            transitions.push((mz, mz));
-        }
-        let destination = destinations.first().copied();
-        return StepZoneRoute {
-            sources,
-            destination,
-            destinations,
-            transitions,
-        };
-    }
-
-    let fallback_from = [DuelZone::Field];
-    let base_from: &[DuelZone] = if step.from_zones.is_empty() {
-        &fallback_from
-    } else {
-        &step.from_zones
-    };
-
-    // 2. `uses_opponent_field_as_material`: includes `BoardSide::Opponent` monster/field zone in active sources
-    // while keeping destination (and any Player ExtraDeck/Hand/GY/self-material sources) on `dst_side`.
-    if step.uses_opponent_field_as_material {
-        let mut sources = Vec::with_capacity(base_from.len() + 2);
-        for &fz in base_from {
-            for &mapped_fz in expand_step_board_zones(step, fz, false) {
-                if matches!(mapped_fz, DuelZone::MonsterZone | DuelZone::SpellTrapZone) {
-                    push_unique_zone(
-                        &mut sources,
-                        BoardZoneKey::new(BoardSide::Opponent, mapped_fz),
-                    );
-                    if step.uses_self_as_material || step.targets_self {
-                        push_unique_zone(
-                            &mut sources,
-                            BoardZoneKey::new(BoardSide::Player, mapped_fz),
-                        );
-                    }
-                } else {
-                    push_unique_zone(
-                        &mut sources,
-                        BoardZoneKey::new(BoardSide::Player, mapped_fz),
-                    );
-                }
-            }
-        }
-        if !sources.iter().any(|k| k.side == BoardSide::Opponent) {
-            push_unique_zone(
-                &mut sources,
-                BoardZoneKey::new(BoardSide::Opponent, DuelZone::MonsterZone),
-            );
-        }
-        if step.uses_self_as_material {
-            push_unique_zone(
-                &mut sources,
-                BoardZoneKey::new(BoardSide::Player, DuelZone::MonsterZone),
-            );
-        }
-        let dst_side = if step.to_controller == TargetController::OpponentControl {
-            BoardSide::Opponent
-        } else {
-            BoardSide::Player
-        };
-        let mut destinations = Vec::new();
-        if let Some(tz) = step.to_zone {
-            for &mapped_tz in expand_step_board_zones(step, tz, true) {
-                push_unique_zone(&mut destinations, BoardZoneKey::new(dst_side, mapped_tz));
-            }
-        }
-        let destination = destinations.first().copied();
-        let mut transitions = Vec::new();
-        for &src_key in &sources {
-            for &dst_key in &destinations {
-                if src_key != dst_key {
-                    transitions.push((src_key, dst_key));
-                }
-            }
-        }
-        return StepZoneRoute {
-            sources,
-            destination,
-            destinations,
-            transitions,
-        };
-    }
-
-    // 3. Independent source (`from_controller`) and destination (`to_controller`) routing.
-    let src_ctrl = if step.from_controller.is_specified() {
-        if step.is_board_wipe
-            && step.from_controller == TargetController::SelfControl
-            && step.affected_controller != TargetController::SelfControl
-        {
-            if step.affected_controller == TargetController::OpponentControl {
-                TargetController::OpponentControl
-            } else {
-                TargetController::AllOnField
-            }
-        } else {
-            step.from_controller
-        }
-    } else if step.is_board_wipe && step.affected_controller != TargetController::SelfControl {
-        if step.affected_controller == TargetController::OpponentControl {
-            TargetController::OpponentControl
-        } else {
-            TargetController::AllOnField
-        }
-    } else {
-        step.affected_controller
-    };
-
-    let dst_ctrl = if step.to_controller.is_specified() {
-        step.to_controller
-    } else if step.to_zone == Some(DuelZone::XyzMaterial) {
-        TargetController::SelfControl
-    } else {
-        src_ctrl
-    };
-
-    let src_sides = sides_for_controller(src_ctrl);
-    let dst_sides = sides_for_controller(dst_ctrl);
-
-    let mut sources = Vec::with_capacity(base_from.len() * src_sides.len());
-    for &side in src_sides {
-        for &fz in base_from {
-            for &mapped_fz in expand_step_board_zones(step, fz, false) {
-                push_unique_zone(&mut sources, BoardZoneKey::new(side, mapped_fz));
-            }
-        }
-    }
-
-    let mut destinations = Vec::new();
-    let mut transitions = Vec::new();
-    if let Some(tz) = step.to_zone {
-        let mapped_tzs = expand_step_board_zones(step, tz, true);
-        for &side in dst_sides {
-            for &mapped_tz in mapped_tzs {
-                push_unique_zone(&mut destinations, BoardZoneKey::new(side, mapped_tz));
-            }
-        }
-        let allow_self_zone = |src_key: BoardZoneKey, dst_key: BoardZoneKey| -> bool {
-            if src_key != dst_key {
-                return true;
-            }
-            // Same-side Xyz Attach (Field/MZ -> XyzMaterial): under-tuck arc into Xyz overlay stack.
-            if (step.move_reason == Some(MoveReason::Attach)
-                || step.to_zone == Some(DuelZone::XyzMaterial))
-                && src_key.zone == DuelZone::MonsterZone
-            {
-                return true;
-            }
-            // Deck -> Deck stacking, ordering, or riffle-shuffling.
-            if src_key.zone == DuelZone::Deck && step.to_zone == Some(DuelZone::Deck) {
-                return true;
-            }
-            // Same-zone Equip Spell activation/tether in SpellTrapZone.
-            if step.move_reason == Some(MoveReason::Equip)
-                && src_key.zone == DuelZone::SpellTrapZone
-            {
-                return true;
-            }
-            false
-        };
-        if src_sides.len() == 2 && dst_sides.len() == 2 {
-            for &side in src_sides {
-                for &mapped_tz in mapped_tzs {
-                    let dst_key = BoardZoneKey::new(side, mapped_tz);
-                    for &fz in base_from {
-                        for &mapped_fz in expand_step_board_zones(step, fz, false) {
-                            let src_key = BoardZoneKey::new(side, mapped_fz);
-                            if allow_self_zone(src_key, dst_key)
-                                && !transitions.contains(&(src_key, dst_key))
-                            {
-                                transitions.push((src_key, dst_key));
-                            }
-                        }
-                    }
-                }
-            }
-        } else {
-            for &src_key in &sources {
-                for &dst_key in &destinations {
-                    if allow_self_zone(src_key, dst_key)
-                        && !transitions.contains(&(src_key, dst_key))
-                    {
-                        transitions.push((src_key, dst_key));
-                    }
-                }
-            }
-        }
-    }
-    let destination = destinations.first().copied();
-    let route = StepZoneRoute {
-        sources,
-        destination,
-        destinations,
-        transitions,
-    };
-    if route.destinations.is_empty()
-        && route.transitions.is_empty()
-        && is_column_negate_step(step, &route, prior_steps, active_prefix)
-    {
-        return StepZoneRoute {
-            sources: vec![
-                BoardZoneKey::new(BoardSide::Opponent, DuelZone::SpellTrapZone),
-                BoardZoneKey::new(BoardSide::Player, DuelZone::SpellTrapZone),
-            ],
-            destination: None,
-            destinations: Vec::new(),
-            transitions: Vec::new(),
-        };
-    }
-    route
-}
-
 /// Active-only state and delta/choice badge for a single `BoardZoneKey`.
 /// Inactive zones are absent (`None`) from the state map so no fake baseline numbers are ever rendered.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -2120,6 +1248,13 @@ fn in_place_role_badge(step: &VisualStep, is_pendulum_scale: bool) -> Option<Str
         },
         ActionKind::RevealOrLook => match step.sub_detail {
             SubActionDetail::LookAtDeckOrHand => "LOOK",
+            SubActionDetail::KeepDeckOrder => {
+                if step.item_class == AffectedItemClass::TopOfDeck {
+                    "TOP"
+                } else {
+                    "ORDER"
+                }
+            }
             _ => "REVEAL",
         },
         ActionKind::CopyOrChangeProperty => match step.sub_detail {
@@ -2137,7 +1272,10 @@ fn in_place_role_badge(step: &VisualStep, is_pendulum_scale: bool) -> Option<Str
             | SubActionDetail::DefensePositionAttackApplyDef => "DEF⚔",
             _ => "BATTLE",
         },
-        ActionKind::DeclareOrRule => "RULE",
+        ActionKind::DeclareOrRule => match step.sub_detail {
+            SubActionDetail::ShuffleDeck => "SHUFFLE",
+            _ => "RULE",
+        },
         ActionKind::PayLP | ActionKind::DamageLP | ActionKind::RecoverLP => "LP",
         ActionKind::RollOrCoin => "RNG",
         ActionKind::ChangeControl => "CTRL",
@@ -2150,81 +1288,6 @@ fn in_place_role_badge(step: &VisualStep, is_pendulum_scale: bool) -> Option<Str
         }
     };
     Some(label.to_string())
-}
-
-#[inline]
-fn is_step_disjunctive_multi_source(step: &VisualStep, route: &StepZoneRoute) -> bool {
-    if step.is_board_wipe
-        || step.count == CountSpec::All
-        || route.destinations.is_empty()
-        || step.action == ActionKind::ChangeControl
-        || step.uses_opponent_field_as_material
-        || step.uses_self_as_material
-        || step.summon_mechanic.is_extra_deck_summon()
-    {
-        return false;
-    }
-    if step.from_zones.len() > 1 {
-        return true;
-    }
-    if route.sources.len() > 1
-        && route.destinations.len() == 1
-        && (step.is_disjunctive
-            || step.from_controller == TargetController::Either
-            || (!step.from_controller.is_specified()
-                && step.affected_controller == TargetController::Either))
-    {
-        return true;
-    }
-    // When `DuelZone::Field` expands to both `MonsterZone` and `SpellTrapZone` on a non-wipe
-    // move step (e.g., destroying/banishing/sending 1 card from the field), the two field zones
-    // are disjunctive candidate sources (`1? OR` / `≤N? OR`) rather than subtracting from both.
-    (step.from_zones.is_empty() || step.from_zones == [DuelZone::Field])
-        && expand_step_board_zones(step, DuelZone::Field, false).len() > 1
-}
-
-/// Returns `true` when `step` is a genuinely disjunctive multi-source transition converging into a
-/// single destination zone with at least 2 distinct non-self-loop candidate sources (`src_key != dst_key`).
-/// Non-disjunctive simultaneous multi-source moves (`step.is_disjunctive == false` across distinct
-/// explicit `from_zones`) intentionally return `false` so parallel arcs remain uncollapsed.
-#[inline]
-fn is_step_or_junction_routed(
-    step: &VisualStep,
-    route: &StepZoneRoute,
-    is_chain_link: bool,
-) -> bool {
-    if is_chain_link
-        || step.is_board_wipe
-        || step.action == ActionKind::ChangeControl
-        || step.summon_mechanic == SummonMechanic::Token
-        || step.summon_mechanic.is_extra_deck_summon()
-        || step.sub_detail == SubActionDetail::MoveMonsterZone
-        || route.destinations.len() != 1
-        || !is_step_disjunctive_multi_source(step, route)
-    {
-        return false;
-    }
-    let is_either_controller = step.from_controller == TargetController::Either
-        || (!step.from_controller.is_specified()
-            && step.affected_controller == TargetController::Either);
-    let is_field_expansion = (step.from_zones.is_empty() || step.from_zones == [DuelZone::Field])
-        && expand_step_board_zones(step, DuelZone::Field, false).len() > 1;
-    if !(step.is_disjunctive || is_either_controller || is_field_expansion) {
-        return false;
-    }
-    let dst_key = route.destinations[0];
-    let mut first_src: Option<BoardZoneKey> = None;
-    for &(src_key, t_dst) in &route.transitions {
-        if t_dst != dst_key || src_key == dst_key {
-            continue;
-        }
-        match first_src {
-            None => first_src = Some(src_key),
-            Some(prev) if prev != src_key => return true,
-            _ => {}
-        }
-    }
-    false
 }
 
 const OR_JUNCTION_HUB_H: i32 = 22;
@@ -2286,109 +1349,6 @@ fn build_or_feeder_path(
         .round()
         .clamp(18.0, (PLAYMAT_HEIGHT - 18) as f32) as i32;
     format!("M {src_x} {src_y} Q {ctrl_x} {ctrl_y} {hub_x} {hub_y}")
-}
-
-/// Canonical single-step transition for the center-corridor **Chain Link / Activated Card**
-/// (`Any Zone`) state machine. Used identically across both `prior_steps` and `active_slice`
-/// so slice-level board rendering and full-list step summaries can never diverge.
-#[inline]
-fn advance_chain_link_state(step: &VisualStep, chain_anchor_active: &mut bool) -> bool {
-    if step.is_any_zone_activation {
-        *chain_anchor_active = step.to_zone.is_none();
-        true
-    } else if step.timing == StepTiming::Resolution
-        && step.conjunction.is_some()
-        && step.is_any_zone_activation_followup
-        && step.action != ActionKind::ChangeControl
-        && step.action != ActionKind::Negate
-        && !step
-            .from_zones
-            .iter()
-            .any(|z| matches!(z, DuelZone::Deck | DuelZone::ExtraDeck))
-        && step.from_controller != TargetController::SelfControl
-        && *chain_anchor_active
-    {
-        if step.to_zone.is_some() {
-            *chain_anchor_active = false;
-        }
-        true
-    } else {
-        if step.timing != StepTiming::Resolution || step.conjunction.is_none() || !step.targets_self
-        {
-            *chain_anchor_active = false;
-        }
-        false
-    }
-}
-
-/// Evaluates, per step in `active_slice`, whether its source is anchored on the center-corridor
-/// **Chain Link / Activated Card** (`Any Zone`) node rather than physical field zones.
-fn resolve_chain_link_step_flags(
-    prior_steps: &[VisualStep],
-    active_slice: &[VisualStep],
-) -> Vec<bool> {
-    let mut chain_anchor_active = false;
-    for step in prior_steps {
-        let _ = advance_chain_link_state(step, &mut chain_anchor_active);
-    }
-    let mut flags = Vec::with_capacity(active_slice.len());
-    for step in active_slice {
-        flags.push(advance_chain_link_state(step, &mut chain_anchor_active));
-    }
-    flags
-}
-
-/// Returns the prerequisite resolution step when `active_slice[step_offset]` is gated by a
-/// directional causal conjunction (`", and if you do,"` or `", then"`).
-///
-/// When the active step is a secondary intra-subclause disjunctive sibling
-/// Resolves the causal prerequisite resolution step for `step` when `step` carries a causal
-/// conjunction (`AndIfYouDo` / `Then`). For secondary steps emitted from the same
-/// `ResolutionSubClause` (`is_subclause_sibling == true`, whether disjunctive like
-/// `", then A, or B"` / `", then either A, or B"` or conjunctive/co-action like
-/// `", and if you do, A, and B"` / `", and if you do, A, but B, C"` / `", then A, and B"`),
-/// walks backward past all contiguous intra-subclause sibling steps and the leading step of that
-/// same sub-clause so every step within that sub-clause gates on the preceding sub-clause's
-/// resolution step rather than a sibling step.
-fn causal_predecessor_for_step<'a>(
-    prior_steps: &'a [VisualStep],
-    active_slice: &'a [VisualStep],
-    step_offset: usize,
-) -> Option<&'a VisualStep> {
-    let step = active_slice.get(step_offset)?;
-    if step.timing != StepTiming::Resolution
-        || !matches!(
-            step.conjunction,
-            Some(ConjunctionKind::AndIfYouDo | ConjunctionKind::Then)
-        )
-    {
-        return None;
-    }
-
-    let prior_len = prior_steps.len();
-    let step_at = |global_idx: usize| -> &'a VisualStep {
-        if global_idx < prior_len {
-            &prior_steps[global_idx]
-        } else {
-            &active_slice[global_idx - prior_len]
-        }
-    };
-
-    let mut cur = prior_len + step_offset;
-    if step.is_subclause_sibling {
-        while cur > 0 && step_at(cur).is_subclause_sibling {
-            cur -= 1;
-        }
-    }
-    if cur == 0 {
-        return None;
-    }
-    let prev = step_at(cur - 1);
-    if prev.timing == StepTiming::Resolution {
-        Some(prev)
-    } else {
-        None
-    }
 }
 
 /// Concise, player-friendly causal gate prefix derived from the prerequisite step in an
@@ -3499,113 +2459,6 @@ fn compute_prevent_damage_spark_rect(side: BoardSide) -> BadgeRect {
     }
 }
 
-fn is_column_negate_step(
-    step: &VisualStep,
-    route: &StepZoneRoute,
-    prior_steps: &[VisualStep],
-    active_prefix: &[VisualStep],
-) -> bool {
-    if step.action != ActionKind::Negate
-        || step.is_any_zone_activation
-        || step.negate_scope == NegateScope::Attack
-        || step.negates_summon
-        || step.negate_scope == NegateScope::Summon
-        || step.item_class != AffectedItemClass::SpellTrap
-    {
-        return false;
-    }
-    let has_prior_monster_target_or_negate =
-        prior_steps.iter().chain(active_prefix.iter()).any(|p| {
-            matches!(p.action, ActionKind::Target | ActionKind::Negate)
-                && p.item_class != AffectedItemClass::SpellTrap
-                && (p.from_zones.contains(&DuelZone::MonsterZone)
-                    || p.from_zones.contains(&DuelZone::Field))
-        });
-    let spans_both_st_sides = route.sources.contains(&BoardZoneKey::new(
-        BoardSide::Player,
-        DuelZone::SpellTrapZone,
-    )) && route.sources.contains(&BoardZoneKey::new(
-        BoardSide::Opponent,
-        DuelZone::SpellTrapZone,
-    ));
-    (has_prior_monster_target_or_negate && step.conjunction == Some(ConjunctionKind::Then))
-        || (has_prior_monster_target_or_negate && spans_both_st_sides)
-}
-
-fn resolve_copy_source_origin(
-    step: &VisualStep,
-    dst_key: BoardZoneKey,
-    prior_steps: &[VisualStep],
-    active_prefix: &[VisualStep],
-) -> Option<(i32, i32)> {
-    for prev in active_prefix.iter().rev().chain(prior_steps.iter().rev()) {
-        if matches!(
-            prev.action,
-            ActionKind::Target | ActionKind::Move | ActionKind::RevealOrLook
-        ) {
-            let prev_route = resolve_step_zone_route(prev);
-            for &src in &prev_route.sources {
-                if src != dst_key {
-                    return Some(resolve_zone_port(src.side, src.zone, 0, 1));
-                }
-            }
-        }
-    }
-    for &fz in &step.from_zones {
-        for &mapped in expand_step_board_zones(step, fz, false) {
-            let src_side = if step.from_controller == TargetController::OpponentControl {
-                BoardSide::Opponent
-            } else {
-                dst_key.side
-            };
-            let cand = BoardZoneKey::new(src_side, mapped);
-            if cand != dst_key {
-                return Some(resolve_zone_port(cand.side, cand.zone, 0, 1));
-            }
-        }
-    }
-    None
-}
-
-fn is_non_targeting_selection_step(
-    step: &VisualStep,
-    is_chain_link: bool,
-    prior_steps: &[VisualStep],
-    active_prefix: &[VisualStep],
-) -> bool {
-    if is_chain_link || step.timing != StepTiming::Resolution || step.targets_self {
-        return false;
-    }
-    if !matches!(
-        step.action,
-        ActionKind::ChangeStat
-            | ActionKind::ChangePosition
-            | ActionKind::Negate
-            | ActionKind::ChangeLevelRankScale
-            | ActionKind::CopyOrChangeProperty
-            | ActionKind::CounterAction
-    ) {
-        return false;
-    }
-    if step.is_board_wipe
-        || step.count == CountSpec::All
-        || step.negate_scope == NegateScope::Attack
-        || step.negates_summon
-    {
-        return false;
-    }
-    let has_prior_target = prior_steps
-        .iter()
-        .chain(active_prefix.iter())
-        .any(|p| p.action == ActionKind::Target);
-    let effective_ctrl = if step.from_controller.is_specified() {
-        step.from_controller
-    } else {
-        step.affected_controller
-    };
-    !has_prior_target && effective_ctrl == TargetController::OpponentControl
-}
-
 struct InSlotClassifyCtx<'a> {
     route: &'a StepZoneRoute,
     is_chain_link: bool,
@@ -3737,14 +2590,6 @@ fn classify_in_slot_visual(
         }
         _ => InSlotVisualKind::GenericPulse,
     }
-}
-
-#[inline]
-fn should_anchor_extra_deck_emz(step: &VisualStep, src_zone: DuelZone, dst_zone: DuelZone) -> bool {
-    dst_zone == DuelZone::MonsterZone
-        && (step.summon_mechanic.is_extra_deck_summon()
-            || (src_zone == DuelZone::ExtraDeck
-                && step.move_reason == Some(MoveReason::SpecialSummon)))
 }
 
 struct DeckLoopGeometry {
@@ -4285,9 +3130,17 @@ fn build_board_overlays_with_context_and_flags(
     chain_flags: &[bool],
     ctx: OverlayBuildContext<'_>,
 ) -> BoardOverlayGeometry {
+    let has_temp_banish_in_slice = active_slice
+        .iter()
+        .any(|s| s.sub_detail == SubActionDetail::TemporaryBanishUntilEndPhase);
     let mut step_is_pend_scale: Vec<bool> = Vec::with_capacity(active_slice.len());
     let mut step_routes: Vec<StepZoneRoute> = Vec::with_capacity(active_slice.len());
     for (step_offset, step) in active_slice.iter().enumerate() {
+        if has_temp_banish_in_slice && step.sub_detail == SubActionDetail::TemporaryBanishReturn {
+            step_is_pend_scale.push(false);
+            step_routes.push(StepZoneRoute::default());
+            continue;
+        }
         let abs_idx = ctx.range_start + step_offset;
         let in_pend_block = abs_idx < ctx.pendulum_step_count;
         let (scoped_prior, scoped_prefix) =
@@ -6121,6 +4974,7 @@ fn build_board_overlays_with_context_and_flags(
                 };
                 let aux_origin = if kind == InSlotVisualKind::CopyEffect {
                     resolve_copy_source_origin(step, src_key, scoped_prior, scoped_prefix)
+                        .map(|k| resolve_zone_port(k.side, k.zone, 0, 1))
                 } else {
                     None
                 };
@@ -6258,137 +5112,7 @@ fn step_action_verb_with_context(step: &VisualStep, is_pend_scale: bool) -> &'st
 }
 
 pub(crate) fn step_action_verb(step: &VisualStep) -> &'static str {
-    match step.sub_detail {
-        SubActionDetail::MoveMonsterZone => return "Move Monster Zone",
-        SubActionDetail::PlaceInFieldZone => return "Place in Field Zone",
-        SubActionDetail::PlaceInPendulumZone => return "Place in Pendulum Zone",
-        SubActionDetail::AddToExtraDeckFaceUp => return "Add Face-Up to Extra Deck",
-        SubActionDetail::TemporaryBanishUntilEndPhase => return "Temp. Banish",
-        SubActionDetail::PlaceOnTopOrBottomOfDeck => {
-            return if step.item_class == AffectedItemClass::TopOfDeck {
-                "Place on Top of Deck"
-            } else {
-                "Place on Deck"
-            };
-        }
-        SubActionDetail::ShuffleIntoDeck if step.move_reason != Some(MoveReason::Return) => {
-            return "Shuffle into Deck";
-        }
-        _ => {}
-    }
-    match step.move_reason {
-        Some(MoveReason::SpecialSummon) => step.summon_mechanic.verb_label(),
-        Some(MoveReason::NormalSummon) => "Normal Summon",
-        Some(MoveReason::AddToHand) => "Add to Hand",
-        Some(MoveReason::Equip) => "Equip",
-        Some(MoveReason::Excavate) => "Excavate",
-        Some(r) => r.as_str(),
-        None => match step.action {
-            ActionKind::Negate => {
-                if step.is_any_zone_activation {
-                    if step.negates_summon && step.negates_activation {
-                        "Negate Summon/Act."
-                    } else if step.negates_activation {
-                        "Negate Activation"
-                    } else {
-                        "Negate Effect"
-                    }
-                } else if step.negate_scope == NegateScope::Attack {
-                    "Negate Attack"
-                } else if step.negates_summon || step.negate_scope == NegateScope::Summon {
-                    "Negate Summon"
-                } else {
-                    "Negate"
-                }
-            }
-            ActionKind::PayLP => "Pay LP",
-            ActionKind::DamageLP => {
-                if step.sub_detail == SubActionDetail::ReflectDamage {
-                    "Reflect Damage"
-                } else {
-                    "Burn Damage"
-                }
-            }
-            ActionKind::RecoverLP => "Gain LP",
-            ActionKind::ChangeStat => match step.sub_detail {
-                SubActionDetail::StatGain => "Gain ATK/DEF",
-                SubActionDetail::StatLose => "Lose ATK/DEF",
-                SubActionDetail::StatSetZero => "ATK/DEF to 0",
-                SubActionDetail::StatDouble => "Double ATK/DEF",
-                SubActionDetail::StatHalve => "Halve ATK/DEF",
-                SubActionDetail::StatSwitch => "Switch ATK/DEF",
-                _ => "Change ATK/DEF",
-            },
-            ActionKind::ChangeLevelRankScale => match step.sub_detail {
-                SubActionDetail::IncreaseLevel => "Increase Lv/Rk/Scale",
-                SubActionDetail::DecreaseLevel => "Decrease Lv/Rk/Scale",
-                _ => "Modulate Lv/Rk/Scale",
-            },
-            ActionKind::ChangePosition => match step.sub_detail {
-                SubActionDetail::FlipFaceDown => "Flip Face-Down",
-                SubActionDetail::FlipFaceUp => "Flip Face-Up",
-                SubActionDetail::ToDefensePosition => "Change to DEF",
-                SubActionDetail::ToAttackPosition => "Change to ATK",
-                _ => "Change Position",
-            },
-            ActionKind::ChangeControl => match step.sub_detail {
-                SubActionDetail::TakeControl => "Take Control",
-                SubActionDetail::GiveControl => "Give Control",
-                SubActionDetail::SwitchControl => "Switch Control",
-                _ => "Change Control",
-            },
-            ActionKind::CounterAction => match step.sub_detail {
-                SubActionDetail::PlaceCounter => "Place Counter",
-                SubActionDetail::RemoveCounter => "Remove Counter",
-                SubActionDetail::DistributeCounters => "Distribute Counters",
-                _ => "Counter Action",
-            },
-            ActionKind::BattleModifier => match step.sub_detail {
-                SubActionDetail::DirectAttack => "Direct Attack",
-                SubActionDetail::PiercingDamage => "Piercing Damage",
-                SubActionDetail::PreventDamage => "Prevent Damage",
-                SubActionDetail::DoubleBattleDamage => "Double Battle Damage",
-                SubActionDetail::HalveBattleDamage => "Halve Battle Damage",
-                SubActionDetail::EndBattlePhase => "End Battle Phase",
-                SubActionDetail::MultiAttack => "Multi-Attack",
-                SubActionDetail::RedirectOrForceAttack => "Redirect / Lock Attack",
-                SubActionDetail::DefensePositionAttack => "DEF-Position Attack",
-                SubActionDetail::DefensePositionAttackApplyDef => "DEF Attack (Apply DEF)",
-                _ => "Battle Modifier",
-            },
-            ActionKind::RevealOrLook => match step.sub_detail {
-                SubActionDetail::LookAtDeckOrHand => "Look at Cards",
-                SubActionDetail::RevealHandOrDeck => "Reveal Cards",
-                _ => "Reveal / Inspect",
-            },
-            ActionKind::RollOrCoin => match step.sub_detail {
-                SubActionDetail::CoinToss => "Toss a Coin",
-                SubActionDetail::DiceRoll => "Roll a Die",
-                _ => "Dice / Coin Effect",
-            },
-            ActionKind::CopyOrChangeProperty => match step.sub_detail {
-                SubActionDetail::CopyEffect => "Copy Effect",
-                SubActionDetail::BecomeName => "Become Name",
-                SubActionDetail::TreatAsTuner => "Treat as Tuner",
-                SubActionDetail::ChangeAttributeOrRace => "Change Type/Attr",
-                SubActionDetail::MaterialExtension => "Material Extension",
-                _ => "Modify Property / Copy",
-            },
-            ActionKind::DeclareOrRule => match step.sub_detail {
-                SubActionDetail::DeclareCardOrType => "Declare Card / Property",
-                SubActionDetail::WinDuel => {
-                    if step.affected_controller == TargetController::OpponentControl {
-                        "Opponent Wins the Duel"
-                    } else {
-                        "Win the Duel"
-                    }
-                }
-                SubActionDetail::SkipPhaseOrTurn => "Skip Phase / Turn",
-                _ => "Declare / Rule Effect",
-            },
-            a => a.as_str(),
-        },
-    }
+    ygo_psct_core::board_aura::visual_step_action_verb(step)
 }
 
 fn format_zone_list(zones: &[DuelZone], sep: &str) -> String {
@@ -6836,6 +5560,28 @@ fn format_hud_effect_badge(
     }
 }
 
+#[inline]
+fn is_paired_hidden_temp_banish_return(
+    visual_steps: &[VisualStep],
+    visible_frames: &[(usize, usize)],
+    global_idx: usize,
+) -> bool {
+    if visual_steps
+        .get(global_idx)
+        .is_none_or(|s| s.sub_detail != SubActionDetail::TemporaryBanishReturn)
+    {
+        return false;
+    }
+    visible_frames.iter().any(|&(s, c)| {
+        let e = (s + c).min(visual_steps.len());
+        global_idx >= s
+            && global_idx < e
+            && visual_steps[s..e]
+                .iter()
+                .any(|st| st.sub_detail == SubActionDetail::TemporaryBanishUntilEndPhase)
+    })
+}
+
 /// Purely derives the embedded Active Step HUD model from structured compiler & board state.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn build_active_step_hud_model(
@@ -6856,7 +5602,7 @@ pub(crate) fn build_active_step_hud_model(
         || range_start >= total_steps
         || scope.visible_step_indices.is_empty()
     {
-        let item_count = aura_state.summary_items.len();
+        let item_count = count_aura_summary_items(aura_state);
         if item_count > 0 {
             let count_label = if item_count == 1 {
                 "1 Active Aura".to_string()
@@ -6873,24 +5619,45 @@ pub(crate) fn build_active_step_hud_model(
 
     let end = (range_start + range_count).min(total_steps);
     let active_slice = &visual_steps[range_start..end];
-    let local_total = scope.visible_step_indices.len().max(active_slice.len());
-    let local_start_0based = scope
+    let has_temp_banish_in_slice = active_slice
+        .iter()
+        .any(|s| s.sub_detail == SubActionDetail::TemporaryBanishUntilEndPhase);
+    let hud_visible_steps: Vec<(usize, &VisualStep)> = active_slice
+        .iter()
+        .enumerate()
+        .filter(|(_, s)| {
+            !(has_temp_banish_in_slice && s.sub_detail == SubActionDetail::TemporaryBanishReturn)
+        })
+        .collect();
+    let hud_visible_scope_indices: Vec<usize> = scope
         .visible_step_indices
-        .binary_search(&range_start)
+        .iter()
+        .copied()
+        .filter(|&idx| {
+            !is_paired_hidden_temp_banish_return(visual_steps, &scope.visible_frames, idx)
+        })
+        .collect();
+    let local_total = hud_visible_scope_indices.len().max(hud_visible_steps.len());
+    let first_visible_global = hud_visible_steps
+        .first()
+        .map(|&(offset, _)| range_start + offset)
+        .unwrap_or(range_start);
+    let local_start_0based = hud_visible_scope_indices
+        .binary_search(&first_visible_global)
         .unwrap_or(0);
     let local_start_1based = local_start_0based + 1;
-    let local_end_1based = local_start_0based + active_slice.len();
-    let counter_label = if active_slice.len() > 1 {
+    let local_end_1based = local_start_0based + hud_visible_steps.len().max(1);
+    let counter_label = if hud_visible_steps.len() > 1 {
         format!("Steps {local_start_1based}–{local_end_1based} of {local_total}")
     } else {
         format!("Step {local_start_1based} of {local_total}")
     };
 
-    let is_simultaneous = active_slice.len() > 1
-        && active_slice
+    let is_simultaneous = hud_visible_steps.len() > 1
+        && hud_visible_steps
             .first()
-            .is_some_and(|s| s.timing == StepTiming::Resolution)
-        && active_slice[1..].iter().all(|s| {
+            .is_some_and(|(_, s)| s.timing == StepTiming::Resolution)
+        && hud_visible_steps[1..].iter().all(|(_, s)| {
             s.timing == StepTiming::Resolution
                 && matches!(
                     s.conjunction,
@@ -6903,10 +5670,10 @@ pub(crate) fn build_active_step_hud_model(
     let (effect_badge, effect_badge_slug) =
         format_hud_effect_badge(actionable_tabs, scope.active_tab_idx);
 
-    let mut items = Vec::with_capacity(active_slice.len());
-    for (offset, step) in active_slice.iter().enumerate() {
+    let mut items = Vec::with_capacity(hud_visible_steps.len());
+    for (visible_idx, (offset, step)) in hud_visible_steps.into_iter().enumerate() {
         let global_step_idx = range_start + offset;
-        let local_step_num = local_start_1based + offset;
+        let local_step_num = local_start_1based + visible_idx;
         let is_cl_step = all_chain_link_flags
             .get(global_step_idx)
             .copied()
@@ -7643,6 +6410,8 @@ pub(crate) struct TimelineFrameItem {
     pub frame_idx: usize,
     pub global_start: usize,
     pub count: usize,
+    /// Number of HUD-visible steps in this frame (excluding paired hidden `TemporaryBanishReturn`).
+    pub visible_count: usize,
     /// 1-based local step ordinal within the active effect's visible playthrough.
     pub local_start: usize,
     pub timing: StepTiming,
@@ -7725,15 +6494,30 @@ pub(crate) fn build_timeline_items(
             .unwrap_or(StepTiming::Resolution);
         let incoming_connector = prev_frame
             .map(|prev| derive_timeline_connector(visual_steps, prev, (global_start, count)));
+        let end = (global_start + count).min(visual_steps.len());
+        let slice = &visual_steps[global_start..end];
+        let has_tb = slice
+            .iter()
+            .any(|s| s.sub_detail == SubActionDetail::TemporaryBanishUntilEndPhase);
+        let visible_count = if has_tb {
+            slice
+                .iter()
+                .filter(|s| s.sub_detail != SubActionDetail::TemporaryBanishReturn)
+                .count()
+                .max(1)
+        } else {
+            count
+        };
         items.push(TimelineFrameItem {
             frame_idx,
             global_start,
             count,
+            visible_count,
             local_start: local_cursor,
             timing,
             incoming_connector,
         });
-        local_cursor += count.max(1);
+        local_cursor += visible_count.max(1);
         prev_frame = Some((global_start, count));
     }
 
@@ -8038,7 +6822,8 @@ pub fn DuelBoardView(
         &effect_step_starts,
         &aura_state,
     );
-    let show_separate_aura_bar = !aura_state.summary_items.is_empty() && !active_slice.is_empty();
+    let aura_summary_items = build_aura_summary_items(&aura_state);
+    let show_separate_aura_bar = !aura_summary_items.is_empty() && !active_slice.is_empty();
     let visible_frames_rc: Rc<[(usize, usize)]> = Rc::from(scope.visible_frames.as_slice());
     let visible_indices_rc: Rc<[usize]> = Rc::from(scope.visible_step_indices.as_slice());
     let needs_playback_filter = show_effect_tabs || scope.show_modal_tabs;
@@ -8411,7 +7196,8 @@ pub fn DuelBoardView(
                             } else {
                                 format!("filter-chip step-pill step-pill-{timing_slug}")
                             };
-                            let label = format_local_frame_pill_label(item.local_start, count);
+                            let label =
+                                format_local_frame_pill_label(item.local_start, item.visible_count);
                             let indices_pill = Rc::clone(&visible_indices_rc);
                             let mut eff_sig = active_effect_span;
                             let mut filter_sig = branch_step_filter;
@@ -8536,7 +7322,7 @@ pub fn DuelBoardView(
                                             span { class: "hud-conj-pill hud-conj-sim", "Continuous Board State" }
                                         }
                                         div { class: "hud-aura-list",
-                                            for (a_idx , item) in aura_state.summary_items.iter().enumerate() {
+                                            for (a_idx , item) in aura_summary_items.iter().enumerate() {
                                                 div {
                                                     key: "hud-aura-{a_idx}",
                                                     class: "hud-aura-item",
@@ -9558,7 +8344,7 @@ pub fn DuelBoardView(
                     role: "status",
                     "aria-label": "Active Board Auras & Modifiers",
                     span { class: "preset-label", "Board Auras:" }
-                    for (a_idx , item) in aura_state.summary_items.iter().enumerate() {
+                    for (a_idx , item) in aura_summary_items.iter().enumerate() {
                         span {
                             key: "aura-chip-{a_idx}",
                             class: "aura-status-chip {item.badge_class}",
@@ -9571,8 +8357,8 @@ pub fn DuelBoardView(
 
             div { class: "visual-steps-list", id: "visual-steps-list",
                 if visual_steps.is_empty() {
-                    if !aura_state.summary_items.is_empty() {
-                        for (a_idx , item) in aura_state.summary_items.iter().enumerate() {
+                    if !aura_summary_items.is_empty() {
+                        for (a_idx , item) in aura_summary_items.iter().enumerate() {
                             div {
                                 key: "aura-card-{a_idx}",
                                 class: "visual-step-card visual-step-aura active",
@@ -15053,6 +13839,7 @@ fn render_zone_slots_svg(spec: &BoardZoneSpec) -> Element {
 mod tests {
     use super::*;
     use ygo_psct_core::types::{AffectedItemClass, NegateScope, SummonMechanic};
+    use ygo_psct_core::visualizer::DeclarationKind;
 
     fn make_step(
         timing: StepTiming,
@@ -15097,6 +13884,8 @@ mod tests {
             lp_amount: LpAmountSpec::Unspecified,
             phase_timing: ygo_psct_core::visualizer::PhaseTimingSpec::default(),
             declaration_kind: DeclarationKind::Unspecified,
+            targets_field_spell_zone: false,
+            is_summon_time_stat_setter: false,
         }
     }
 
@@ -18435,35 +17224,62 @@ mod tests {
             .iter()
             .position(|s| s.action == ActionKind::RevealOrLook)
             .expect("Power Tool Dragon Reveal step");
-        let ptd_return_idx = ptd_steps
+        let ptd_shuffle_idx = ptd_steps
             .iter()
-            .position(|s| s.move_reason == Some(MoveReason::Return))
-            .expect("Power Tool Dragon Return step");
-        assert!(ptd_steps[ptd_return_idx].is_subclause_sibling);
+            .position(|s| {
+                s.action == ActionKind::DeclareOrRule
+                    && s.sub_detail == SubActionDetail::ShuffleDeck
+            })
+            .expect("Power Tool Dragon ShuffleDeck step");
+        assert!(ptd_steps[ptd_shuffle_idx].is_subclause_sibling);
         assert_eq!(
             causal_predecessor_for_step(
-                &ptd_steps[..ptd_return_idx],
-                &ptd_steps[ptd_return_idx..=ptd_return_idx],
+                &ptd_steps[..ptd_shuffle_idx],
+                &ptd_steps[ptd_shuffle_idx..=ptd_shuffle_idx],
                 0
             ),
             Some(&ptd_steps[ptd_reveal_idx])
         );
-        let ptd_return_overlays = build_board_overlays_with_context(
-            &ptd_steps[..ptd_return_idx],
-            &ptd_steps[ptd_return_idx..=ptd_return_idx],
+        let ptd_shuffle_overlays = build_board_overlays_with_context(
+            &ptd_steps[..ptd_shuffle_idx],
+            &ptd_steps[ptd_shuffle_idx..=ptd_shuffle_idx],
         );
-        let ptd_return_badges = collect_badges(&ptd_return_overlays);
+        let ptd_shuffle_badges = collect_badges(&ptd_shuffle_overlays);
         assert!(
-            ptd_return_badges
+            ptd_shuffle_badges
                 .iter()
-                .any(|b| b == "If revealed → Return"),
-            "Power Tool Dragon Return step must render `If revealed → Return`, got {ptd_return_badges:?}"
+                .any(|b| b == "If revealed → Shuffle Deck"),
+            "Power Tool Dragon ShuffleDeck step must render `If revealed → Shuffle Deck`, got {ptd_shuffle_badges:?}"
         );
         assert!(
-            !ptd_return_badges
+            !ptd_shuffle_badges
                 .iter()
                 .any(|b| b.starts_with("If added →")),
-            "Power Tool Dragon Return step must NOT gate on sibling AddToHand step, got {ptd_return_badges:?}"
+            "Power Tool Dragon ShuffleDeck step must NOT gate on sibling AddToHand step, got {ptd_shuffle_badges:?}"
+        );
+
+        // 8b. KeepDeckOrder UI labels & role badges (never mislabeled as SHUFFLE / Shuffle Deck):
+        let mut keep_order_step = make_step(
+            StepTiming::Resolution,
+            ActionKind::RevealOrLook,
+            None,
+            vec![DuelZone::Deck],
+            None,
+            CountSpec::All,
+        );
+        keep_order_step.sub_detail = SubActionDetail::KeepDeckOrder;
+        keep_order_step.item_class = AffectedItemClass::AnyCard;
+        assert_eq!(step_action_verb(&keep_order_step), "Keep Deck Order");
+        assert_eq!(
+            in_place_role_badge(&keep_order_step, false).as_deref(),
+            Some("ORDER")
+        );
+        let mut ret_top_step = keep_order_step.clone();
+        ret_top_step.item_class = AffectedItemClass::TopOfDeck;
+        assert_eq!(step_action_verb(&ret_top_step), "Return to Top of Deck");
+        assert_eq!(
+            in_place_role_badge(&ret_top_step, false).as_deref(),
+            Some("TOP")
         );
 
         // 9. Passive-voice unrestricted activation omni-negate board invariant:
@@ -25004,13 +23820,15 @@ mod tests {
                     effect_badge.is_none(),
                     "Single Activate spell should omit redundant Activate badge, got {effect_badge:?}"
                 );
-                assert!(
-                    counter_label.starts_with("Step 1 of "),
-                    "Single-effect HUD counter must start at Step 1: {counter_label}"
+                assert_eq!(
+                    counter_label, "Steps 1–2 of 2",
+                    "Branded Fusion merges Fusion Summon + CompanionMaterialMove into one simultaneous frame: {counter_label}"
                 );
-                assert_eq!(items.len(), 1);
+                assert_eq!(items.len(), 2);
                 assert_eq!(items[0].local_step_num, 1);
                 assert_eq!(items[0].timing_label, "Effect");
+                assert_eq!(items[1].local_step_num, 2);
+                assert_eq!(items[1].timing_label, "Effect");
                 assert!(
                     items[0].route_chip.starts_with("You:"),
                     "Branded Fusion step 1 route must be controller-aware: {}",
@@ -25208,8 +24026,9 @@ mod tests {
             asf_steps.is_empty(),
             "Anti-Spell Fragrance is a 0-step floodgate"
         );
+        let asf_summary_items = build_aura_summary_items(&asf_aura);
         assert!(
-            !asf_aura.summary_items.is_empty(),
+            !asf_summary_items.is_empty(),
             "Anti-Spell Fragrance must produce structured aura summary items"
         );
         match asf_hud {
@@ -25217,7 +24036,7 @@ mod tests {
                 item_count,
                 count_label,
             } => {
-                assert_eq!(item_count, asf_aura.summary_items.len());
+                assert_eq!(item_count, asf_summary_items.len());
                 let expected = if item_count == 1 {
                     "1 Active Aura".to_string()
                 } else {
@@ -26838,6 +25657,197 @@ mod tests {
             find_rule_prop(&rules, None, "#play-all-steps-btn", "text-align"),
             Some("center"),
             "#play-all-steps-btn must center its label via text-align: center"
+        );
+    }
+
+    #[test]
+    fn temporary_banish_boomerang_deduplicates_return_bounce_arcs() {
+        for (name, desc) in [
+            (
+                "Wind-Up Rabbit",
+                "(Quick Effect): You can target 1 \"Wind-Up\" monster you control; banish it until your next Standby Phase.",
+            ),
+            (
+                "Farfa, Malebranche of the Burning Abyss",
+                "If this card is sent to the GY: You can target 1 monster on the field; banish it until the End Phase.",
+            ),
+        ] {
+            let doc = ygo_psct_core::compile_card_text(
+                desc,
+                Some(CardType::MONSTER | CardType::EFFECT),
+                None,
+            );
+            let steps: Vec<VisualStep> = doc.all_visual_steps().into_iter().cloned().collect();
+            let frames = ygo_psct_core::visualizer::build_conjunction_playback_frames(&steps);
+            let banish_frame = frames
+                .iter()
+                .find(|f| {
+                    f.steps
+                        .iter()
+                        .any(|s| s.sub_detail == SubActionDetail::TemporaryBanishUntilEndPhase)
+                })
+                .unwrap_or_else(|| panic!("{name} must have a TemporaryBanishUntilEndPhase frame"));
+            assert!(
+                banish_frame
+                    .steps
+                    .iter()
+                    .any(|s| s.sub_detail == SubActionDetail::TemporaryBanishReturn),
+                "{name} playback frame must contain the merged TemporaryBanishReturn step"
+            );
+
+            let overlays = build_board_overlays(&banish_frame.steps);
+            let banish_arcs_with_boomerang: Vec<&ArcTransition> = overlays
+                .arcs
+                .iter()
+                .filter(|a| a.boomerang_path.is_some())
+                .collect();
+            assert!(
+                !banish_arcs_with_boomerang.is_empty(),
+                "{name} must draw a boomerang return arc on the TemporaryBanishUntilEndPhase transition"
+            );
+            let duplicate_return_arcs: Vec<&ArcTransition> = overlays
+                .arcs
+                .iter()
+                .filter(|a| a.kind == TransitionVisualKind::ReturnBounce)
+                .collect();
+            assert!(
+                duplicate_return_arcs.is_empty(),
+                "{name} must NOT draw a duplicate ReturnBounce arc alongside boomerang_path in the same frame, got {duplicate_return_arcs:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn temporary_banish_hud_model_excludes_paired_hidden_return_from_step_counts_and_numbering() {
+        let eval_hud_frames =
+            |name: &str, desc: &str, card_type: CardType| -> Vec<(String, Vec<usize>)> {
+                let doc = ygo_psct_core::compile_card_text(desc, Some(card_type), None);
+                let steps: Vec<VisualStep> = doc.all_visual_steps().into_iter().cloned().collect();
+                let card = ygo_psct_core::types::CardData {
+                    id: 900_001,
+                    alias: 0,
+                    conditional_alias: None,
+                    name: name.to_string(),
+                    desc: desc.to_string(),
+                    card_type,
+                    atk: 1500,
+                    def: 1500,
+                    level: 4,
+                    race: ygo_psct_core::types::Race::empty(),
+                    attribute: ygo_psct_core::types::Attribute::empty(),
+                    setcode: 0,
+                    art: None,
+                    release_date: 0,
+                };
+                let gist = ygo_psct_core::gist::extract_card_gist(&card, &doc, &steps);
+                let modal = extract_modal_branch_group(Some(&doc), &steps);
+                let tabs = derive_actionable_effect_tabs(Some(&gist), steps.len(), modal.as_ref());
+                let selected_span = tabs.first().map(|t| t.block_span);
+                let scope = resolve_playthrough_scope(
+                    &steps,
+                    &tabs,
+                    modal.as_ref(),
+                    selected_span,
+                    (0, 0),
+                    None,
+                    None,
+                    card.id,
+                );
+                let flags = resolve_chain_link_step_flags(&[], &steps);
+                let pend_count = count_pendulum_visual_steps(&doc);
+                let eff_starts = collect_effect_step_starts(&doc);
+                let mut out = Vec::new();
+                for &(range_start, range_count) in &scope.visible_frames {
+                    let aura = extract_board_aura_state(
+                        Some(&doc),
+                        Some(&gist),
+                        &steps,
+                        Some(card_type),
+                        (range_start, range_count),
+                    );
+                    let model = build_active_step_hud_model(
+                        &steps,
+                        &scope,
+                        &tabs,
+                        range_start,
+                        range_count,
+                        &flags,
+                        pend_count,
+                        Some(card_type),
+                        &eff_starts,
+                        &aura,
+                    );
+                    if let ActiveStepHudModel::Steps {
+                        counter_label,
+                        items,
+                        ..
+                    } = model
+                    {
+                        assert!(
+                            items.iter().all(|it| {
+                                steps[it.global_step_idx].sub_detail
+                                    != SubActionDetail::TemporaryBanishReturn
+                            }),
+                            "{name} HUD items must never expose paired hidden TemporaryBanishReturn"
+                        );
+                        let indices: Vec<usize> =
+                            items.iter().map(|it| it.local_step_num).collect();
+                        out.push((counter_label, indices));
+                    }
+                }
+                out
+            };
+
+        // 1. Wind-Up Rabbit & Farfa: Target + Temp. Banish -> "Step 1 of 2" -> "Step 2 of 2"
+        for (name, desc) in [
+            (
+                "Wind-Up Rabbit",
+                "(Quick Effect): You can target 1 \"Wind-Up\" monster you control; banish it until your next Standby Phase.",
+            ),
+            (
+                "Farfa, Malebranche of the Burning Abyss",
+                "If this card is sent to the GY: You can target 1 monster on the field; banish it until the End Phase.",
+            ),
+        ] {
+            let frames = eval_hud_frames(name, desc, CardType::MONSTER | CardType::EFFECT);
+            assert_eq!(frames.len(), 2, "{name} should have 2 visible frames, got {frames:?}");
+            assert_eq!(frames[0].0, "Step 1 of 2", "{name} frame 0 badge");
+            assert_eq!(frames[0].1, vec![1], "{name} frame 0 indices");
+            assert_eq!(frames[1].0, "Step 2 of 2", "{name} frame 1 badge");
+            assert_eq!(frames[1].1, vec![2], "{name} frame 1 indices");
+        }
+
+        // 2. PSY-Framelord Omega Eff 1: single simultaneous Temp. Banish frame -> "Step 1 of 1"
+        let omega = eval_hud_frames(
+            "PSY-Framelord Omega",
+            "1 Tuner + 1+ non-Tuner monsters\nOnce per turn, during the Main Phase (Quick Effect): You can banish both this face-up card from the field and 1 random card from your opponent's hand, face-up, until your next Standby Phase.",
+            CardType::MONSTER | CardType::SYNCHRO | CardType::EFFECT,
+        );
+        assert_eq!(
+            omega.len(),
+            1,
+            "Omega Eff 1 should have 1 frame, got {omega:?}"
+        );
+        assert_eq!(omega[0].0, "Step 1 of 1", "Omega Eff 1 badge");
+        assert_eq!(omega[0].1, vec![1], "Omega Eff 1 indices");
+
+        // 3. Flowering Etoile: post-banish step after Temp. Banish must NOT skip step numbers
+        let etoile = eval_hud_frames(
+            "Flowering Etoile the Melodious Magnificat",
+            "1 \"Melodious Maestra\" monster + 2 \"Melodious\" monsters\n(Quick Effect): You can banish (until the End Phase) any number of \"Melodious\" monsters you control, then you can return up to that many face-up cards your opponent controls to the hand.",
+            CardType::MONSTER | CardType::FUSION | CardType::EFFECT,
+        );
+        assert_eq!(
+            etoile.len(),
+            2,
+            "Flowering Etoile should have 2 frames, got {etoile:?}"
+        );
+        assert_eq!(etoile[0].0, "Step 1 of 2", "Flowering Etoile frame 0 badge");
+        assert_eq!(etoile[1].0, "Step 2 of 2", "Flowering Etoile frame 1 badge");
+        assert_eq!(
+            etoile[1].1,
+            vec![2],
+            "Flowering Etoile post-banish step must be #2, not #3"
         );
     }
 }

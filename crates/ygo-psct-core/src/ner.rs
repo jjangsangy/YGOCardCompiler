@@ -1,12 +1,13 @@
 use crate::archetype::with_ascii_lowercase;
 use crate::db::CardIndex;
 use crate::lexer::{
-    is_replacement_effect_quote, slice_tokens_in_span, tokenize_psct, HeadCategory, SpannedToken,
-    SubTypeToken, Token,
+    is_replacement_effect_quote, slice_tokens_in_span, tokenize_psct, ActionVerbToken,
+    HeadCategory, SpannedToken, SubTypeToken, Token,
 };
 use crate::query::{
     classify_deck_origin_token, contains_ignore_ascii_case, is_np_followed_by_mentions_clause,
-    is_np_prohibited_or_effect_reference, parse_headless_monster_bullet_np, NPItem,
+    is_np_prohibited_or_effect_reference, parse_headless_monster_bullet_np, CardCategoryFilter,
+    CardQuery, NPItem,
 };
 use crate::types::{AnnotatedSpan, Block, CardDocument, EntitySpan, ParsedSentence, Span};
 use aho_corasick::{AhoCorasick, MatchKind};
@@ -1455,4 +1456,124 @@ fn infer_category_from_before_tokens(tokens: &[SpannedToken<'_>]) -> String {
         }
     }
     "card".to_string()
+}
+
+/// Returns `true` when `q` is a bare specific Extra Deck monster category filter
+/// (`FusionMonster`, `SynchroMonster`, `XyzMonster`, or `LinkMonster`), optionally
+/// intersected with generic `Monster` / `ExtraDeckMonster` categories.
+pub fn is_bare_extra_deck_monster_category_query(q: &CardQuery) -> bool {
+    let is_specific_ed = |cat: &CardCategoryFilter| {
+        matches!(
+            cat,
+            CardCategoryFilter::FusionMonster
+                | CardCategoryFilter::SynchroMonster
+                | CardCategoryFilter::XyzMonster
+                | CardCategoryFilter::LinkMonster
+        )
+    };
+    match q {
+        CardQuery::Category(cat) => is_specific_ed(cat),
+        CardQuery::And(items) => {
+            items
+                .iter()
+                .any(|it| matches!(it, CardQuery::Category(c) if is_specific_ed(c)))
+                && items.iter().all(|it| {
+                    matches!(
+                        it,
+                        CardQuery::Category(c)
+                            if is_specific_ed(c)
+                                || matches!(
+                                    c,
+                                    CardCategoryFilter::Monster
+                                        | CardCategoryFilter::ExtraDeckMonster
+                                )
+                    )
+                })
+        }
+        _ => false,
+    }
+}
+
+fn query_mentions_archetype_name(q: &CardQuery, target_name: &str) -> bool {
+    match q {
+        CardQuery::Archetype { name, .. } => name.eq_ignore_ascii_case(target_name),
+        CardQuery::And(children) | CardQuery::Or(children) => children
+            .iter()
+            .any(|c| query_mentions_archetype_name(c, target_name)),
+        CardQuery::Except(base, _) => query_mentions_archetype_name(base, target_name),
+        _ => false,
+    }
+}
+
+fn extract_matching_archetype_setcode(q: &CardQuery, target_name: &str) -> Option<u16> {
+    match q {
+        CardQuery::Archetype { name, setcode } if name.eq_ignore_ascii_case(target_name) => {
+            *setcode
+        }
+        CardQuery::And(children) | CardQuery::Or(children) => children
+            .iter()
+            .find_map(|c| extract_matching_archetype_setcode(c, target_name)),
+        CardQuery::Except(base, _) => extract_matching_archetype_setcode(base, target_name),
+        _ => None,
+    }
+}
+
+/// Annotates `text` for a `VisualStep` subject slice, upgrading `EntitySpan::Card` leaves
+/// back to `EntitySpan::Archetype` when `step_query` compiled that quoted name as an archetype
+/// (e.g., `"Code Talker"` shortened from `"1 \"Code Talker\" monster"`), and suppressing
+/// redundant clickable bare Extra Deck category leaves directly governed by an
+/// `ActionVerbToken::ExtraSummon` verb when `step_query` is `None`.
+pub fn annotate_step_subject_leaves(
+    text: &str,
+    step_query: Option<&CardQuery>,
+    index: &CardIndex,
+) -> Vec<AnnotatedSpan> {
+    let mut leaves = annotate_clause_span(text, Span::new(0, text.len()), index.ner(), Some(index));
+    if let Some(sq) = step_query {
+        for leaf in &mut leaves {
+            if let EntitySpan::Card { ref name, .. } = leaf.entity {
+                if query_mentions_archetype_name(sq, name) {
+                    let setcode = extract_matching_archetype_setcode(sq, name)
+                        .or_else(|| index.lookup_archetype_setcode(name));
+                    leaf.entity = EntitySpan::Archetype {
+                        name: name.clone(),
+                        setcode,
+                        category_suffix: "card".to_string(),
+                    };
+                }
+            }
+        }
+    } else {
+        let mut cached_toks: Option<Vec<SpannedToken<'_>>> = None;
+        for leaf in &mut leaves {
+            let is_bare_extra_summon_cat = matches!(
+                &leaf.entity,
+                EntitySpan::Requirement { query, .. }
+                    if is_bare_extra_deck_monster_category_query(query)
+            );
+            if is_bare_extra_summon_cat {
+                let toks = cached_toks.get_or_insert_with(|| tokenize_psct(text));
+                let cut = toks.partition_point(|t| t.span.end <= leaf.span.start);
+                let mut pre = toks[..cut].iter().rev();
+                let prev = loop {
+                    match pre.next() {
+                        Some(t)
+                            if matches!(t.tok, Token::Number(_))
+                                || (t.tok == Token::Word
+                                    && (t.slice.eq_ignore_ascii_case("a")
+                                        || t.slice.eq_ignore_ascii_case("an")
+                                        || t.slice.eq_ignore_ascii_case("the"))) =>
+                        {
+                            continue;
+                        }
+                        other => break other,
+                    }
+                };
+                if prev.is_some_and(|t| t.tok == Token::ActionVerb(ActionVerbToken::ExtraSummon)) {
+                    leaf.entity = EntitySpan::PlainText;
+                }
+            }
+        }
+    }
+    leaves
 }

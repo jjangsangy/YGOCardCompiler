@@ -13,7 +13,6 @@ pub mod shortcuts_modal;
 
 use std::cell::RefCell;
 use std::collections::HashMap;
-use ygo_psct_core::query::CardQuery;
 use ygo_psct_core::rate_limiter::ygoprodeck_cropped_art_url;
 use ygo_psct_core::svg_card::{
     resolve_frame_style, resolve_orb_style, resolve_property_icon_badge,
@@ -117,14 +116,7 @@ pub fn format_card_subtitle(
     }
 }
 
-/// Represents an active `CardQuery` selected by clicking an entity span, requirement badge,
-/// visual step filter, or quick ruling preset in the Dioxus UI.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ActiveRequirementQuery {
-    pub label: String,
-    pub rule_note: String,
-    pub query: CardQuery,
-}
+pub use ygo_psct_core::requirements::ActiveRequirementQuery;
 
 /// Returns both the uppercase display tag (`"SPELL"`, `"TRAP"`, ...) and lowercase CSS slug
 /// (`"spell"`, `"trap"`, ...) without heap-allocating via `.to_ascii_lowercase()`.

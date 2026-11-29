@@ -27,7 +27,7 @@ pub(crate) fn split_card_text_with_tokens(
         return (Vec::new(), Vec::new());
     }
 
-    match detect_pendulum_split(raw_text, all_tokens) {
+    let (mut pend_blocks, mut monster_blocks) = match detect_pendulum_split(raw_text, all_tokens) {
         Some((pend_span, monster_span)) => {
             let pend_blocks = split_section(raw_text, all_tokens, pend_span, card_type, true);
             let monster_blocks =
@@ -43,6 +43,37 @@ pub(crate) fn split_card_text_with_tokens(
                 false,
             );
             (Vec::new(), monster_blocks)
+        }
+    };
+    if card_type.is_some_and(|ct| ct.is_extra_deck()) {
+        clear_extra_deck_self_hand_flags(&mut pend_blocks);
+        clear_extra_deck_self_hand_flags(&mut monster_blocks);
+    }
+    (pend_blocks, monster_blocks)
+}
+
+fn clear_extra_deck_self_hand_flags(blocks: &mut [Block]) {
+    for block in blocks {
+        if let Block::NumberedEffect {
+            sentences,
+            bullets,
+            trailing_sentences,
+            ..
+        } = block
+        {
+            for sent in sentences
+                .iter_mut()
+                .chain(bullets.iter_mut().flat_map(|b| b.all_sentences_mut()))
+                .chain(trailing_sentences.iter_mut())
+            {
+                if let Some(cond) = &mut sent.condition {
+                    cond.self_in_hand = false;
+                    cond.activates_from_hand = false;
+                }
+                if let Some(cost) = &mut sent.cost_or_target {
+                    cost.activates_from_hand_self = false;
+                }
+            }
         }
     }
 }
@@ -259,6 +290,12 @@ fn split_section(
                                     &["with", "\""],
                                 ]) && !sc_view
                                     .has_seq(&["equipped", "with"]);
+                                let is_by_external_effect_only = sc_view.has_any_seq(&[
+                                    &["by", "a", "card", "effect"],
+                                    &["by", "card", "effect"],
+                                    &["by", "the", "effect", "of"],
+                                    &["by", "an", "effect"],
+                                ]);
                                 let first_summon_pos = sent_tokens
                                     .iter()
                                     .position(|t| {
@@ -272,32 +309,77 @@ fn split_section(
                                                 )
                                             ) || t.is_any_word(&["summon", "summoned"]))
                                     })
-                                    .unwrap_or(0);
-                                let cannot_pos = sent_tokens[first_summon_pos..]
-                                    .iter()
-                                    .position(|t| !t.in_paren && t.is_word("cannot"))
-                                    .map(|rel| first_summon_pos + rel)
-                                    .unwrap_or(sent_tokens.len());
-                                let proc_slice = &sent_tokens[first_summon_pos..cannot_pos];
-                                let has_by_proc = proc_slice.iter().enumerate().any(|(idx, t)| {
-                                    !t.in_paren
-                                        && t.is_word("by")
-                                        && !proc_slice.get(idx + 1).is_some_and(|n| {
-                                            n.is_any_word(&[
-                                                "other", "battle", "card", "a", "an", "its", "the",
-                                            ]) || n.tok == Token::Quoted
-                                        })
-                                });
-                                let has_while_or_using_proc = !is_with_external_only
-                                    && proc_slice.iter().any(|t| {
-                                        !t.in_paren
-                                            && (t.is_any_word(&[
-                                                "while", "without", "during", "if", "when",
-                                                "unless",
-                                            ]) || t.tok == Token::Using)
+                                    .or_else(|| {
+                                        sc_view
+                                            .starts_with_seq(&["must", "be", "equipped"])
+                                            .then_some(0)
                                     });
-                                let has_inherent_summon_proc = sc_view.starts_with_seq(&["must"])
-                                    && (has_by_proc || has_while_or_using_proc);
+                                let has_inherent_summon_proc = if let Some(summon_pos) =
+                                    first_summon_pos
+                                {
+                                    let cannot_pos = sent_tokens[summon_pos..]
+                                        .iter()
+                                        .position(|t| !t.in_paren && t.is_word("cannot"))
+                                        .map(|rel| summon_pos + rel)
+                                        .unwrap_or(sent_tokens.len());
+                                    let rel_clause_pos = sent_tokens[summon_pos..cannot_pos]
+                                        .windows(2)
+                                        .position(|w| {
+                                            !w[0].in_paren
+                                                && !w[1].in_paren
+                                                && w[0].is_any_word(&["that", "which"])
+                                                && w[1].is_any_word(&["was", "were", "is", "are"])
+                                        })
+                                        .map(|rel| summon_pos + rel)
+                                        .unwrap_or(cannot_pos);
+                                    let proc_slice = &sent_tokens[summon_pos..cannot_pos];
+                                    let by_slice = &sent_tokens[summon_pos..rel_clause_pos];
+                                    let has_by_proc = !is_with_external_only
+                                        && !is_by_external_effect_only
+                                        && by_slice.iter().enumerate().any(|(idx, t)| {
+                                            !t.in_paren
+                                                && t.is_word("by")
+                                                && !by_slice.get(idx + 1).is_some_and(|n| {
+                                                    n.is_any_word(&[
+                                                        "other", "battle", "card", "a", "an",
+                                                        "its", "the",
+                                                    ]) || n.tok == Token::Quoted
+                                                })
+                                        });
+                                    let has_while_or_using_proc = !is_with_external_only
+                                        && !is_by_external_effect_only
+                                        && proc_slice.iter().any(|t| {
+                                            !t.in_paren
+                                                && (t.is_any_word(&[
+                                                    "while", "without", "during", "if", "when",
+                                                    "unless",
+                                                ]) || t.tok == Token::Using)
+                                        });
+                                    let is_ritual_must = sc_view.has_any_seq(&[
+                                        &["must", "be", "ritual", "summoned"],
+                                        &["must", "first", "be", "ritual", "summoned"],
+                                    ]);
+                                    let is_must_summon_head = sc_view.starts_with_seq(&["must"])
+                                        || sc_view.starts_with_seq(&[
+                                            "cannot",
+                                            "be",
+                                            "normal",
+                                            "summoned",
+                                            ",",
+                                            "except",
+                                            "by",
+                                            "tributing",
+                                        ])
+                                        || (sc_view.starts_with_seq(&["this"])
+                                            && sc_view
+                                                .has_zone(crate::visualizer::DuelZone::ExtraDeck)
+                                            && sc_view.has_word("must"));
+                                    is_must_summon_head
+                                        && !is_ritual_must
+                                        && (has_by_proc || has_while_or_using_proc)
+                                } else {
+                                    false
+                                };
                                 let (
                                     tributes_opponent_monsters,
                                     summons_from_gy_or_banished,
@@ -313,6 +395,11 @@ fn split_section(
                                         String::new(),
                                     )
                                 };
+                                let self_lock_zones_mask = if has_self_lock {
+                                    compute_self_lock_zones_mask(sent_tokens)
+                                } else {
+                                    0
+                                };
                                 blocks.push(Block::SummonCondition {
                                     span: sent_span,
                                     leaves: vec![AnnotatedSpan {
@@ -323,6 +410,7 @@ fn split_section(
                                     tributes_opponent_monsters,
                                     summons_from_gy_or_banished,
                                     has_self_lock,
+                                    self_lock_zones_mask,
                                     procedure_summary,
                                     visual_steps: Vec::new(),
                                 });
@@ -332,7 +420,49 @@ fn split_section(
                                 let is_self_lock = r_view.has_seq(&["you", "cannot"])
                                     || r_view.has_seq(&["cannot", "attack"])
                                     || r_view.has_seq(&["cannot", "declare", "an", "attack"])
-                                    || r_view.has_seq(&["cannot", "be", "used", "as"]);
+                                    || r_view.has_seq(&["cannot", "be", "used", "as"])
+                                    || r_view.has_seq(&["only", "this", "card", "can", "attack"]);
+                                let mut self_lock_zones_mask =
+                                    if is_self_lock || r_view.has_seq(&["a", "maximum", "of"]) {
+                                        crate::chunker::chunk_sub_clause(sent_tokens)
+                                            .infer_prohibition_zones_mask(sent_tokens)
+                                    } else {
+                                        0
+                                    };
+                                if is_self_lock
+                                    && ((r_view.has_seq(&["you", "control", "cannot", "attack"])
+                                        && !r_view.has_any_seq(&[
+                                            &["this", "card"],
+                                            &["that", "monster"],
+                                            &["that", "target"],
+                                        ]))
+                                        || r_view.has_any_seq(&[
+                                            &["other", "monsters", "cannot", "attack"],
+                                            &["your", "other", "monsters", "cannot", "attack"],
+                                            &[
+                                                "other", "monsters", "you", "control", "cannot",
+                                                "attack",
+                                            ],
+                                            &["cannot", "be", "tributed"],
+                                        ])
+                                        || (r_view.has_seq(&["or", "attack"])
+                                            && r_view.has_seq(&[
+                                                "during", "the", "turn", "you", "activate",
+                                            ]))
+                                        || (r_view
+                                            .has_seq(&["your", "monsters", "cannot", "attack"])
+                                            && sent_tokens.iter().any(|t| t.is_word("except")))
+                                        || ((r_view.has_seq(&["cannot", "declare", "attacks"])
+                                            || r_view
+                                                .has_seq(&["cannot", "declare", "an", "attack"]))
+                                            && r_view.has_seq(&["except", "with"]))
+                                        || r_view
+                                            .has_seq(&["only", "this", "card", "can", "attack"]))
+                                {
+                                    self_lock_zones_mask |= crate::types::duel_zone_mask_bit(
+                                        crate::visualizer::DuelZone::MonsterZone,
+                                    );
+                                }
                                 blocks.push(Block::RestrictionBlock {
                                     span: sent_span,
                                     kind,
@@ -341,6 +471,7 @@ fn split_section(
                                         entity: EntitySpan::PlainText,
                                     }],
                                     is_self_lock,
+                                    self_lock_zones_mask,
                                 });
                             }
                             Some(NonEffectSentenceKind::InherentSummon) => {
@@ -350,6 +481,11 @@ fn split_section(
                                     has_self_lock,
                                     procedure_summary,
                                 ) = parse_inherent_summon_semantics(sent_str, sent_tokens);
+                                let self_lock_zones_mask = if has_self_lock {
+                                    compute_self_lock_zones_mask(sent_tokens)
+                                } else {
+                                    0
+                                };
                                 blocks.push(Block::InherentSummon {
                                     span: sent_span,
                                     leaves: vec![AnnotatedSpan {
@@ -360,6 +496,7 @@ fn split_section(
                                     tributes_opponent_monsters,
                                     summons_from_gy_or_banished,
                                     has_self_lock,
+                                    self_lock_zones_mask,
                                     procedure_summary,
                                 });
                             }
@@ -408,7 +545,7 @@ fn classify_non_effect_sentence(
     tokens: &[SpannedToken<'_>],
     has_prior_effect_or_summon: bool,
 ) -> Option<NonEffectSentenceKind> {
-    if is_parenthetical_reminder(sent_str)
+    if (is_parenthetical_reminder(sent_str) && !is_actionable_parenthetical_rule(tokens))
         || matches!(tokens.first().map(|t| t.tok), Some(Token::Star))
     {
         return Some(NonEffectSentenceKind::FlavorOrReminder);
@@ -652,6 +789,153 @@ fn is_parenthetical_reminder(trimmed: &str) -> bool {
     trimmed.starts_with('(') && trimmed.ends_with(')')
 }
 
+/// Returns `true` when a standalone parenthetical sentence `( ... )` is an actionable
+/// conditional resolution rule containing a genuine card-movement consequence rather than
+/// pure reminder text (e.g. `Ocean Dragon Lord - Kairyu-Shin`: `"(If a player controls 2
+/// or more, they must send some to the GY so they only control 1.)"`, `Vaylantz`:
+/// `"(If the zone is occupied, destroy the occupying card.)"`, `Doombearer Psychopompos`:
+/// `"(If they have more monsters, banish this card, ...)"`).
+pub(crate) fn is_actionable_parenthetical_rule(tokens: &[SpannedToken<'_>]) -> bool {
+    if tokens.len() < 6 {
+        return false;
+    }
+    let eff_end = if tokens.last().is_some_and(|t| t.tok == Token::Period) {
+        tokens.len() - 1
+    } else {
+        tokens.len()
+    };
+    if eff_end < 6 {
+        return false;
+    }
+    let first = &tokens[0];
+    let last = &tokens[eff_end - 1];
+    if first.tok != Token::LParen || last.tok != Token::RParen {
+        return false;
+    }
+    let inner = &tokens[1..eff_end - 1];
+    // Reject multi-group parentheticals like `(...) ... (...)`
+    let mut depth: i32 = 1;
+    for t in inner {
+        match t.tok {
+            Token::LParen => depth += 1,
+            Token::RParen => {
+                depth -= 1;
+                if depth == 0 {
+                    return false;
+                }
+            }
+            _ => {}
+        }
+    }
+    let starts_with_if = inner.first().is_some_and(|t| t.is_word("if"));
+    let starts_with_when_activate = inner.len() >= 5
+        && inner[0].is_word("when")
+        && inner[1].is_word("you")
+        && inner[2].is_word("activate")
+        && inner[3].is_word("this")
+        && inner[4].is_word("card");
+    if !starts_with_if && !starts_with_when_activate {
+        return false;
+    }
+    let Some(comma_idx) = inner.iter().position(|t| t.tok == Token::Comma) else {
+        return false;
+    };
+    let consequence = &inner[comma_idx + 1..];
+    // Exclude pure reminder / position-only / rule-clarification parentheticals
+    if consequence.windows(2).any(|w| {
+        (w[0].is_word("treated") && w[1].is_word("as"))
+            || (w[0].is_word("original") && w[1].is_word("position"))
+            || (w[0].is_word("do") && w[1].is_word("not"))
+    }) {
+        return false;
+    }
+    consequence.iter().any(|t| {
+        matches!(
+            t.tok,
+            Token::ActionVerb(
+                ActionVerbToken::Send
+                    | ActionVerbToken::Destroy
+                    | ActionVerbToken::Banish
+                    | ActionVerbToken::Discard
+                    | ActionVerbToken::Tribute
+                    | ActionVerbToken::Shuffle
+                    | ActionVerbToken::SpecialSummon
+            )
+        ) || (starts_with_when_activate && t.tok == Token::ActionVerb(ActionVerbToken::Reveal))
+    })
+}
+
+/// Zero-allocation passthrough for normal token slices; for standalone actionable
+/// parenthetical rules (`is_actionable_parenthetical_rule`), strips the outer `(` `)`
+/// and clears `in_paren` on depth-1 tokens so the regular parser/chunker/visualizer
+/// pipeline extracts their real `Move` steps uniformly.
+pub(crate) fn unwrap_actionable_paren_tokens<'a>(
+    tokens: &'a [SpannedToken<'a>],
+) -> std::borrow::Cow<'a, [SpannedToken<'a>]> {
+    if !is_actionable_parenthetical_rule(tokens) {
+        return std::borrow::Cow::Borrowed(tokens);
+    }
+    let eff_end = if tokens.last().is_some_and(|t| t.tok == Token::Period) {
+        tokens.len() - 1
+    } else {
+        tokens.len()
+    };
+    let mut out = Vec::with_capacity(eff_end.saturating_sub(2));
+    let mut nested_depth: usize = 0;
+    for t in &tokens[1..eff_end - 1] {
+        if t.tok == Token::LParen {
+            nested_depth += 1;
+        }
+        let mut cloned = *t;
+        if nested_depth == 0 {
+            cloned.in_paren = false;
+        }
+        out.push(cloned);
+        if t.tok == Token::RParen {
+            nested_depth = nested_depth.saturating_sub(1);
+        }
+    }
+    std::borrow::Cow::Owned(out)
+}
+
+/// Unwraps depth-1 `in_paren` flags for a sub-clause slice belonging to an actionable
+/// parenthetical sentence (including multi-subclause parentheticals like `Doombearer Psychopompos`).
+pub(crate) fn unwrap_sub_tokens_in_actionable_paren<'a>(
+    sub_tokens: &'a [SpannedToken<'a>],
+    sent_is_actionable_paren: bool,
+) -> std::borrow::Cow<'a, [SpannedToken<'a>]> {
+    if !sent_is_actionable_paren {
+        return unwrap_actionable_paren_tokens(sub_tokens);
+    }
+    let mut start = 0usize;
+    let mut end = sub_tokens.len();
+    if start < end && sub_tokens[start].tok == Token::LParen {
+        start += 1;
+    }
+    if end > start && sub_tokens[end - 1].tok == Token::Period {
+        end -= 1;
+    }
+    if end > start && sub_tokens[end - 1].tok == Token::RParen {
+        end -= 1;
+    }
+    let mut out = Vec::with_capacity(end.saturating_sub(start));
+    let mut nested_depth: usize = 0;
+    for t in &sub_tokens[start..end] {
+        if t.tok == Token::LParen {
+            nested_depth += 1;
+        }
+        let mut cloned = *t;
+        if nested_depth == 0 {
+            cloned.in_paren = false;
+        }
+        out.push(cloned);
+        if t.tok == Token::RParen {
+            nested_depth = nested_depth.saturating_sub(1);
+        }
+    }
+    std::borrow::Cow::Owned(out)
+}
+
 fn is_summon_condition(tokens: &[SpannedToken<'_>]) -> bool {
     let has_clause_sep = tokens
         .iter()
@@ -684,6 +968,22 @@ fn is_summon_condition(tokens: &[SpannedToken<'_>]) -> bool {
         && (tokens[1].slice.eq_ignore_ascii_case("be")
             || tokens[1].slice.eq_ignore_ascii_case("first")
             || tokens[1].slice.eq_ignore_ascii_case("either"))
+    {
+        return true;
+    }
+
+    // 2b. `This [face-down] card in the Extra Deck must [first] be ...` (`Odd-Eyes Arcray Dragon`)
+    if tokens[0].is_word("this")
+        && tokens.len() >= 6
+        && tokens[..tokens.len().min(8)]
+            .iter()
+            .any(|t| !t.in_paren && t.tok == Token::Zone(crate::visualizer::DuelZone::ExtraDeck))
+        && tokens[..tokens.len().min(10)].windows(2).any(|w| {
+            !w[0].in_paren
+                && !w[1].in_paren
+                && w[0].is_word("must")
+                && w[1].is_any_word(&["be", "first", "either"])
+        })
     {
         return true;
     }
@@ -878,6 +1178,15 @@ fn is_inherent_summon(tokens: &[SpannedToken<'_>]) -> bool {
                 {
                     return true;
                 }
+                if rem.len() >= verb_idx + 3
+                    && rem[verb_idx + 1].is_word("it")
+                    && rem[verb_idx + 2].tok == Token::LParen
+                    && tokens[..idx]
+                        .iter()
+                        .any(|t| !t.in_paren && t.is_word("this"))
+                {
+                    return true;
+                }
                 if is_also && rem[verb_idx + 1].tok == Token::Quoted {
                     return true;
                 }
@@ -885,13 +1194,47 @@ fn is_inherent_summon(tokens: &[SpannedToken<'_>]) -> bool {
         }
     }
 
-    // `This card can also be Xyz/Special Summoned ...`
+    // `You can Tribute ... when you Tribute Summon this card` (`VIP Whale`) /
+    // `You can Tribute ... for the Tribute Summon of this card` (`Cloudian - Nimbusman`)
+    if tokens.len() >= 8
+        && tokens[0].is_word("you")
+        && tokens[1].is_word("can")
+        && matches!(
+            tokens[2].tok,
+            Token::ActionVerb(ActionVerbToken::Tribute)
+                | Token::HeadCategory(HeadCategory::Tribute)
+        )
+        && (tokens.windows(3).any(|w| {
+            !w[0].in_paren
+                && w[0].tok == Token::ActionVerb(ActionVerbToken::NormalSummon)
+                && w[1].is_word("this")
+                && w[2].tok == Token::HeadCategory(HeadCategory::Card)
+        }) || tokens.windows(4).any(|w| {
+            !w[0].in_paren
+                && w[0].tok == Token::ActionVerb(ActionVerbToken::NormalSummon)
+                && w[1].is_word("of")
+                && w[2].is_word("this")
+                && w[3].tok == Token::HeadCategory(HeadCategory::Card)
+        }))
+    {
+        return true;
+    }
+
+    // `This card can [also] be Xyz/Special/Tribute Summoned ...`
     if tokens.len() >= 6
         && tokens[0].slice.eq_ignore_ascii_case("this")
         && tokens[1].tok == Token::HeadCategory(HeadCategory::Card)
         && tokens[2].slice.eq_ignore_ascii_case("can")
-        && tokens[3].slice.eq_ignore_ascii_case("also")
-        && tokens[4].slice.eq_ignore_ascii_case("be")
+        && ((tokens[3].slice.eq_ignore_ascii_case("also")
+            && tokens[4].slice.eq_ignore_ascii_case("be"))
+            || (tokens[3].slice.eq_ignore_ascii_case("be")
+                && matches!(
+                    tokens[4].tok,
+                    Token::ActionVerb(
+                        ActionVerbToken::NormalSummon | ActionVerbToken::SpecialSummon
+                    )
+                )
+                && tokens.iter().any(|t| !t.in_paren && t.is_word("by"))))
     {
         return true;
     }
@@ -917,6 +1260,11 @@ fn should_attach_as_continuation(
                 }
             )
     });
+    if is_actionable_parenthetical_rule(tokens)
+        && matches!(last_non_trivia, Some(Block::NumberedEffect { .. }))
+    {
+        return true;
+    }
     let view = ClauseTokenView::from_tokens(tokens);
     let is_in_response_to = (view.has_word("cannot")
         || view.has_seq(&["neither", "player", "can"]))
@@ -953,6 +1301,9 @@ fn should_attach_as_continuation(
                         &["apply", "both"],
                         &["resolve", "in", "sequence"],
                         &["in", "sequence"],
+                        &["choose", "the", "same", "effect"],
+                        &["resolve", "each", "effect"],
+                        &["choose", "the", "effect", "instead"],
                     ])))
             {
                 return true;
@@ -1100,6 +1451,18 @@ fn should_attach_as_continuation(
                 &["as", "synchro", "material"],
                 &["as", "xyz", "material"],
                 &["as", "link", "material"],
+                &["the", "chosen", "card"],
+                &["the", "chosen", "cards"],
+                &["the", "chosen", "monster"],
+                &["the", "chosen", "monsters"],
+                &["the", "revealed", "card"],
+                &["the", "revealed", "cards"],
+                &["the", "revealed", "monster"],
+                &["the", "revealed", "monsters"],
+                &["the", "excavated", "card"],
+                &["the", "excavated", "cards"],
+                &["the", "excavated", "monster"],
+                &["the", "excavated", "monsters"],
             ]))
         || (tokens.first().is_some_and(|t| {
             matches!(t.tok, Token::HeadCategory(_)) || t.is_any_word(&["a", "any"])
@@ -1124,6 +1487,19 @@ fn should_attach_as_continuation(
             ]) || view
                 .starts_with_seq(&["during", "the", "end", "phase", "of", "this", "turn"])))
     {
+        return true;
+    }
+
+    if tokens.windows(4).any(|w| {
+        !w[0].in_paren
+            && !w[1].in_paren
+            && !w[2].in_paren
+            && !w[3].in_paren
+            && w[0].is_word("equal")
+            && w[1].is_word("to")
+            && w[2].is_any_word(&["the", "that"])
+            && w[3].is_word("roll")
+    }) {
         return true;
     }
 
@@ -1547,15 +1923,16 @@ fn attach_continuation_to_blocks(
             span,
             leaves,
             has_self_lock,
+            self_lock_zones_mask,
             ..
         }) => {
-            if parsed
-                .resolution
-                .sub_clauses
-                .iter()
-                .any(|sc| sc.is_self_lock)
-            {
-                *has_self_lock = true;
+            for sc in &parsed.resolution.sub_clauses {
+                if sc.is_self_lock {
+                    *has_self_lock = true;
+                    let sc_toks = slice_tokens_in_span(all_tokens, sc.body_span());
+                    *self_lock_zones_mask |= crate::chunker::chunk_sub_clause(sc_toks)
+                        .infer_prohibition_zones_mask(sc_toks);
+                }
             }
             span.end = parsed.span.end;
             *leaves = vec![AnnotatedSpan {
@@ -1655,18 +2032,135 @@ fn tributes_or_uses_opponent_monsters(
     ])
 }
 
+/// Finds the token index of the top-level `"by"` introducing an inherent summon procedure action
+/// (`"by Tributing ..."`, `"by banishing ..."`, `"by sending ..."`, `"by shuffling ..."`,
+/// `"by discarding ..."`, `"by returning ..."`, etc.), ignoring `"by a card effect"` / `"by other ways"`
+/// and `"by having ..."`.
+pub(crate) fn find_inherent_summon_proc_by_idx(tokens: &[SpannedToken<'_>]) -> Option<usize> {
+    for (idx, t) in tokens.iter().enumerate() {
+        if t.in_paren || !t.is_word("by") {
+            continue;
+        }
+        let Some(next) = tokens.get(idx + 1).filter(|n| !n.in_paren) else {
+            continue;
+        };
+        let is_proc_verb = matches!(
+            next.tok,
+            Token::ActionVerb(
+                ActionVerbToken::Banish
+                    | ActionVerbToken::Send
+                    | ActionVerbToken::Tribute
+                    | ActionVerbToken::Discard
+                    | ActionVerbToken::Shuffle
+                    | ActionVerbToken::Return
+                    | ActionVerbToken::Detach
+                    | ActionVerbToken::Pay
+                    | ActionVerbToken::Place
+                    | ActionVerbToken::Set
+                    | ActionVerbToken::Attach
+            )
+        ) || next.tok == Token::HeadCategory(HeadCategory::Tribute)
+            || next.is_word("removing")
+            || next.is_word("releasing")
+            || next.is_word("equipping")
+            || next.is_word("changing")
+            || next.is_word("flipping");
+        if is_proc_verb {
+            return Some(idx);
+        }
+    }
+    None
+}
+
+fn compute_self_lock_zones_mask(sent_tokens: &[SpannedToken<'_>]) -> u16 {
+    let mut mask = 0u16;
+    let mut seg_start = 0usize;
+    for (ti, tok) in sent_tokens.iter().enumerate() {
+        if !tok.in_paren && tok.tok == Token::Period {
+            let seg = &sent_tokens[seg_start..ti];
+            if !seg.is_empty() {
+                mask |= crate::chunker::chunk_sub_clause(seg).infer_prohibition_zones_mask(seg);
+            }
+            seg_start = ti + 1;
+        }
+    }
+    if seg_start < sent_tokens.len() {
+        let seg = &sent_tokens[seg_start..];
+        mask |= crate::chunker::chunk_sub_clause(seg).infer_prohibition_zones_mask(seg);
+    }
+    mask
+}
+
+/// Finds the start of a non-cost state condition `"by having ..."` / `"by there being ..."`
+/// inside an inherent summon sentence (e.g., Rainbow Dragon, Orbital Hydralander, Windrose).
+pub(crate) fn find_inherent_summon_state_by_idx(sent_tokens: &[SpannedToken<'_>]) -> Option<usize> {
+    for idx in 0..sent_tokens.len() {
+        if sent_tokens[idx].in_paren || !sent_tokens[idx].is_word("by") {
+            continue;
+        }
+        let Some(next_idx) = ((idx + 1)..sent_tokens.len()).find(|&k| !sent_tokens[k].in_paren)
+        else {
+            continue;
+        };
+        let next = &sent_tokens[next_idx];
+        if next.is_any_word(&["having", "possessing"]) {
+            return Some(idx);
+        }
+        if next.is_word("there") {
+            let after_there = ((next_idx + 1)..sent_tokens.len())
+                .find(|&k| !sent_tokens[k].in_paren)
+                .map(|k| &sent_tokens[k]);
+            if after_there.is_some_and(|t| t.is_word("being")) {
+                return Some(idx);
+            }
+        }
+    }
+    None
+}
+
 pub(crate) fn parse_inherent_summon_semantics(
     sent_str: &str,
     sent_tokens: &[SpannedToken<'_>],
 ) -> (bool, bool, bool, String) {
     let view = ClauseTokenView::from_tokens_with_parens(sent_tokens);
     let tributes_opponent_monsters = tributes_or_uses_opponent_monsters(sent_tokens, &view);
-    let summons_from_gy_or_banished = view.has_any_seq(&[
-        &["from", "your", "gy"],
-        &["from", "your", "graveyard"],
-        &["hand", "or", "gy"],
-        &["hand", "or", "graveyard"],
-    ]);
+    let first_summon_idx = sent_tokens
+        .iter()
+        .position(|t| {
+            !t.in_paren
+                && (matches!(
+                    t.tok,
+                    Token::ActionVerb(
+                        ActionVerbToken::SpecialSummon
+                            | ActionVerbToken::ExtraSummon
+                            | ActionVerbToken::NormalSummon
+                    )
+                ) || t.is_any_word(&["summon", "summoned"]))
+        })
+        .unwrap_or(0);
+    // Only inspect summon-origin tokens AFTER the summon verb and BEFORE `"by <action>"` /
+    // `"by having"` / `"by there being"` so neither a leading `"If ... in your GY,"` condition
+    // (Fairyant the Circular Sorcerer) nor a state/cost clause `"by having ... in your GY"`
+    // (Rainbow Dragon, Orbital Hydralander, Windrose) misclassifies self-summon origin as GY.
+    let proc_by_end = find_inherent_summon_proc_by_idx(sent_tokens).unwrap_or(sent_tokens.len());
+    let state_by_end = find_inherent_summon_state_by_idx(sent_tokens).unwrap_or(sent_tokens.len());
+    let cond_word_end = sent_tokens[first_summon_idx..]
+        .iter()
+        .position(|t| !t.in_paren && t.is_any_word(&["while", "if", "when"]))
+        .map(|rel| first_summon_idx + rel)
+        .unwrap_or(sent_tokens.len());
+    let summon_origin_end = proc_by_end.min(state_by_end).min(cond_word_end);
+    let summon_origin_start = first_summon_idx.min(summon_origin_end);
+    let summons_from_gy_or_banished = sent_tokens[summon_origin_start..summon_origin_end]
+        .iter()
+        .any(|t| {
+            matches!(
+                t.tok,
+                Token::Zone(
+                    crate::visualizer::DuelZone::GY | crate::visualizer::DuelZone::Banished
+                )
+            )
+        });
     let has_self_lock = view.has_seq(&["you", "cannot"]) || view.has_seq(&["cannot", "attack"]);
 
     let summon_self_label = if sent_tokens.iter().any(|t| {
@@ -1694,21 +2188,6 @@ pub(crate) fn parse_inherent_summon_semantics(
             &["to", "their", "field"],
             &["to", "your", "opponent's", "side"],
         ]);
-
-    let first_summon_idx = sent_tokens
-        .iter()
-        .position(|t| {
-            !t.in_paren
-                && (matches!(
-                    t.tok,
-                    Token::ActionVerb(
-                        ActionVerbToken::SpecialSummon
-                            | ActionVerbToken::ExtraSummon
-                            | ActionVerbToken::NormalSummon
-                    )
-                ) || t.is_any_word(&["summon", "summoned"]))
-        })
-        .unwrap_or(0);
 
     let tail_end_byte = sent_tokens[first_summon_idx..]
         .iter()

@@ -415,11 +415,11 @@ pub enum Token {
     #[regex(r"(?i)extra[- \t]+decks?", |_| DuelZone::ExtraDeck, priority = 16)]
     #[regex(r"(?i)main[- \t]+decks?", |_| DuelZone::Deck, priority = 16)]
     #[regex(
-        r"(?i)spells?[ \t]*(&|and)[ \t]*traps?[ \t]+zones?|spell/trap[ \t]+zones?|pendulum[ \t]+zones?",
+        r"(?i)spells?[ \t]*(&|and)[ \t]*traps?[ \t]+(?:card[ \t]+)?zones?|spell/trap[ \t]+(?:card[ \t]+)?zones?|pendulum[ \t]+zones?",
         |_| DuelZone::SpellTrapZone,
         priority = 16
     )]
-    #[regex(r"(?i)monster[ \t]+zones?", |_| DuelZone::MonsterZone, priority = 16)]
+    #[regex(r"(?i)monster[ \t]+(?:card[ \t]+)?zones?", |_| DuelZone::MonsterZone, priority = 16)]
     #[regex(r"(?i)field[ \t]+zones?", |_| DuelZone::Field, priority = 16)]
     #[regex(r"(?i)hands?", |_| DuelZone::Hand, priority = 10)]
     #[regex(r"(?i)decks?", |_| DuelZone::Deck, priority = 10)]
@@ -830,6 +830,76 @@ pub fn is_direct_object_boundary(tokens: &[SpannedToken<'_>], idx: usize) -> boo
 /// `"using ..."`, `"including this card"`, `"except this card"`, `"from ..."`, `"to ..."`,
 /// or a contact relative clause such as `"1 monster [that] this card points to"`).
 pub fn verb_targets_self(tokens: &[SpannedToken<'_>], verb_idx: usize) -> bool {
+    // Passive-voice self subject (`"This card is sent to the GY"`, `"This monster is destroyed"`):
+    // when `"this card"` / `"this monster"` is the grammatical subject of a passive auxiliary
+    // immediately preceding `verb_idx`, the verb acts on self.
+    if verb_idx >= 3
+        && !matches!(
+            tokens[verb_idx].tok,
+            Token::ActionVerb(
+                ActionVerbToken::NormalSummon
+                    | ActionVerbToken::SpecialSummon
+                    | ActionVerbToken::ExtraSummon
+            )
+        )
+    {
+        let prev_aux = tokens[..verb_idx].iter().rposition(|t| !t.in_paren);
+        if let Some(aux_idx) = prev_aux {
+            let aux_tok = &tokens[aux_idx];
+            if aux_tok.is_any_word(&["is", "was", "be", "been", "becomes", "become"]) {
+                let subj_end = tokens[..aux_idx].iter().rposition(|t| !t.in_paren);
+                if let Some(head_idx) = subj_end {
+                    let head_tok = &tokens[head_idx];
+                    if head_tok.is_any_word(&["card", "monster"]) {
+                        let det_idx = tokens[..head_idx].iter().rposition(|t| !t.in_paren);
+                        if let Some(di) = det_idx {
+                            if tokens[di].is_word("this") {
+                                let before_det = tokens[..di].iter().rposition(|t| !t.in_paren);
+                                let blocked_by_coord_or_prep = before_det.is_some_and(|bi| {
+                                    tokens[bi].tok == Token::And
+                                        || tokens[bi].is_any_word(&[
+                                            "both", "with", "of", "turn", "phase", "after", "if",
+                                            "when", "while",
+                                        ])
+                                });
+                                if !blocked_by_coord_or_prep {
+                                    return true;
+                                }
+                            }
+                        }
+                    } else if aux_tok.is_any_word(&["becomes", "become"]) {
+                        // Inchoative self subject with locative PP (`"this card in your hand becomes revealed"`).
+                        let mut first_idx = None;
+                        for (i, t) in tokens[..aux_idx].iter().enumerate() {
+                            if !t.in_paren {
+                                first_idx = Some(i);
+                                break;
+                            }
+                        }
+                        if let Some(fi) = first_idx {
+                            if tokens[fi].is_word("this")
+                                && tokens.get(fi + 1).is_some_and(|n| {
+                                    !n.in_paren && n.is_any_word(&["card", "monster"])
+                                })
+                                && !tokens[fi + 2..aux_idx].iter().any(|t| {
+                                    !t.in_paren
+                                        && (matches!(
+                                            t.tok,
+                                            Token::ActionVerb(_)
+                                                | Token::Comma
+                                                | Token::And
+                                                | Token::Or
+                                        ))
+                                })
+                            {
+                                return true;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
     let mut seen_non_self_head = false;
     let mut seen_both = false;
     for j in (verb_idx + 1)..tokens.len() {
@@ -857,7 +927,25 @@ pub fn verb_targets_self(tokens: &[SpannedToken<'_>], verb_idx: usize) -> bool {
                     break;
                 }
                 if kt.tok == Token::And {
-                    has_coord_after = true;
+                    let next_is_coord_verb = tokens
+                        .get(k + 1..)
+                        .and_then(|rest| {
+                            rest.iter().find(|nt| {
+                                !nt.in_paren && !matches!(nt.tok, Token::LParen | Token::RParen)
+                            })
+                        })
+                        .is_some_and(|nt| {
+                            matches!(nt.tok, Token::ActionVerb(_))
+                                || nt.is_any_word(&[
+                                    "activate", "apply", "pay", "declare", "choose", "target",
+                                    "roll", "toss", "reveal", "show", "look", "check", "place",
+                                    "remove", "detach", "attach", "equip", "flip", "change",
+                                    "negate", "make", "inflict", "gain", "lose", "end",
+                                ])
+                        });
+                    if !next_is_coord_verb {
+                        has_coord_after = true;
+                    }
                     break;
                 }
             }
@@ -973,6 +1061,7 @@ pub fn is_active_tribute_verb_at(tokens: &[SpannedToken<'_>], idx: usize) -> boo
         "your",
         "either",
         "face-up",
+        "additional",
         "face-down",
         "other",
         "another",

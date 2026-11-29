@@ -1,13 +1,18 @@
 pub mod archetype;
+pub mod board_aura;
+pub mod board_route;
 pub mod chunker;
 pub mod db;
+pub mod entity_query;
 pub mod fuzzy;
 pub mod gist;
 pub mod lexer;
 pub mod ner;
 pub mod parser;
+pub mod pool_filter;
 pub mod query;
 pub mod rate_limiter;
+pub mod requirements;
 pub mod splitter;
 pub mod svg_card;
 pub mod types;
@@ -57,6 +62,7 @@ pub fn compile_card_text(
         &mut doc.pendulum_blocks,
         &mut doc.monster_blocks,
         &all_tokens,
+        card_type,
         index,
     );
     doc

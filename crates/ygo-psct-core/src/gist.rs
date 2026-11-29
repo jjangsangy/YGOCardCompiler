@@ -902,6 +902,22 @@ pub fn extract_card_gist(
         }
     }
 
+    // Order-independent sync: if any later effect on the card sets `Excavate` after an earlier
+    // resolution `Send(Deck -> GY)` step ran (e.g. `Marincess Blue Tang`, `GMX 55th Experiment Report`),
+    // ensure `TacticalRoleTag::Mill` is present alongside `FoolishDump`.
+    if role_mask.contains(TacticalRoleTag::Excavate)
+        && !role_mask.contains(TacticalRoleTag::Mill)
+        && visual_steps.iter().any(|st| {
+            st.timing == StepTiming::Resolution
+                && st.action == ActionKind::Move
+                && st.move_reason == Some(MoveReason::Send)
+                && st.to_zone == Some(DuelZone::GY)
+                && slice_has_zone(&st.from_zones, DuelZone::Deck)
+        })
+    {
+        role_mask.insert(TacticalRoleTag::Mill);
+    }
+
     CardGist {
         role_mask,
         callouts,
@@ -1120,7 +1136,7 @@ fn inspect_sentence_ast(
         if sub.is_self_lock {
             role_mask.insert(TacticalRoleTag::SelfLock);
         }
-        if sub.is_floodgate {
+        if sub.is_floodgate || sub.location_semantics.has_restricted_sent_from_source {
             role_mask.insert(TacticalRoleTag::Floodgate);
         }
         if sub.is_tribute_removal {
@@ -1560,10 +1576,24 @@ fn classify_effect_window_ast(
                         && !slice_has_zone(&st.from_zones, DuelZone::SpellTrapZone)
                 }))
     });
+    let res_revives_self_from_gy_or_banished = sent.resolution.sub_clauses.iter().any(|sub| {
+        sub.visual_steps.iter().any(|st| {
+            st.targets_self
+                && !st.is_self_summon_drawback
+                && st.move_reason == Some(MoveReason::SpecialSummon)
+                && (slice_has_zone(&st.from_zones, DuelZone::GY)
+                    || slice_has_zone(&st.from_zones, DuelZone::Banished))
+                && !slice_has_zone(&st.from_zones, DuelZone::Hand)
+                && !slice_has_zone(&st.from_zones, DuelZone::Field)
+                && !slice_has_zone(&st.from_zones, DuelZone::MonsterZone)
+                && !slice_has_zone(&st.from_zones, DuelZone::SpellTrapZone)
+        })
+    });
     let is_gy_or_banish = sent.condition.as_ref().is_some_and(|c| {
         c.trigger_kind != TriggerKind::OnSummon
             && (c.is_gy_or_banished_self || c.self_in_gy || c.self_in_banished)
     }) || cost_from_gy_or_banished
+        || res_revives_self_from_gy_or_banished
         || (sent.is_destruction_replacement
             && sent.resolution.sub_clauses.iter().any(|sub| {
                 sub.visual_steps.iter().any(|st| {
@@ -1690,7 +1720,13 @@ fn classify_numbered_effect_location_ast(
         if sent.is_trap_hand_activation || sent.is_trap_set_turn_activation {
             return;
         }
-        let cond_self_on_field = sent.condition.as_ref().is_some_and(|c| c.self_on_field);
+        let cond_self_on_field_only = sent.condition.as_ref().is_some_and(|c| {
+            c.self_on_field
+                && !c.self_in_hand
+                && !c.self_in_gy
+                && !c.self_in_banished
+                && !c.is_gy_or_banished_self
+        });
         let cost_has_explicit_off_field_self = sent.cost_or_target.as_ref().is_some_and(|c| {
             c.activates_from_hand_self
                 || c.banishes_self_from_gy
@@ -1698,7 +1734,7 @@ fn classify_numbered_effect_location_ast(
                     .iter()
                     .any(|st| st.targets_self && st.move_reason == Some(MoveReason::Discard))
         });
-        if cond_self_on_field && !cost_has_explicit_off_field_self {
+        if cond_self_on_field_only && !cost_has_explicit_off_field_self {
             return;
         }
 
@@ -1717,6 +1753,7 @@ fn classify_numbered_effect_location_ast(
                 cond_has_explicit_self_loc = true;
             }
         }
+        let mut cost_self_dest_mask: u16 = 0;
         if let Some(cost) = &sent.cost_or_target {
             if cost.activates_from_hand_self && !is_extra_deck_monster {
                 in_hand = true;
@@ -1727,6 +1764,9 @@ fn classify_numbered_effect_location_ast(
             for st in &cost.visual_steps {
                 if !st.targets_self {
                     continue;
+                }
+                if let Some(dst) = st.to_zone {
+                    cost_self_dest_mask |= crate::types::duel_zone_mask_bit(dst);
                 }
                 if st.move_reason == Some(MoveReason::Discard)
                     || (!is_extra_deck_monster && slice_has_zone(&st.from_zones, DuelZone::Hand))
@@ -1770,14 +1810,20 @@ fn classify_numbered_effect_location_ast(
                 }
                 let allow_hand_from_resolution = !is_extra_deck_monster
                     && !(is_spell_or_trap_card
-                        && st.move_reason == Some(MoveReason::SpecialSummon));
+                        && st.move_reason == Some(MoveReason::SpecialSummon))
+                    && (cost_self_dest_mask & crate::types::duel_zone_mask_bit(DuelZone::Hand))
+                        == 0;
                 if allow_hand_from_resolution && slice_has_zone(&st.from_zones, DuelZone::Hand) {
                     in_hand = true;
                 }
-                if slice_has_zone(&st.from_zones, DuelZone::GY) {
+                if (cost_self_dest_mask & crate::types::duel_zone_mask_bit(DuelZone::GY)) == 0
+                    && slice_has_zone(&st.from_zones, DuelZone::GY)
+                {
                     in_gy = true;
                 }
-                if slice_has_zone(&st.from_zones, DuelZone::Banished) {
+                if (cost_self_dest_mask & crate::types::duel_zone_mask_bit(DuelZone::Banished)) == 0
+                    && slice_has_zone(&st.from_zones, DuelZone::Banished)
+                {
                     in_banished = true;
                 }
             }
@@ -1904,11 +1950,23 @@ fn summarize_numbered_effect_ast(
     if let Some(first_sent) = primary_sent {
         if let Some(cost) = &first_sent.cost_or_target {
             if !cost.visual_steps.is_empty() {
-                for (i, st) in cost.visual_steps.iter().take(3).enumerate() {
-                    if i > 0 {
+                let mut phrase_buf = String::with_capacity(32);
+                let mut last_phrase = String::with_capacity(32);
+                for st in cost.visual_steps.iter().take(3) {
+                    if st.action == ActionKind::Target && st.is_subclause_sibling {
+                        continue;
+                    }
+                    phrase_buf.clear();
+                    write_step_phrase_ast(&mut phrase_buf, st);
+                    if phrase_buf.is_empty() || phrase_buf == last_phrase {
+                        continue;
+                    }
+                    if !cost_buf.is_empty() {
                         cost_buf.push_str(" + ");
                     }
-                    write_step_phrase_ast(&mut cost_buf, st);
+                    cost_buf.push_str(&phrase_buf);
+                    last_phrase.clear();
+                    last_phrase.push_str(&phrase_buf);
                 }
             } else if !(cost.is_modal_preamble && !bullets.is_empty()) {
                 if cost.declares_card_name {
@@ -1988,7 +2046,13 @@ fn summarize_numbered_effect_ast(
                     if st.timing != StepTiming::Resolution || step_idx >= 4 {
                         continue;
                     }
-                    if st.is_self_summon_drawback {
+                    if st.is_self_summon_drawback
+                        || matches!(
+                            st.sub_detail,
+                            SubActionDetail::CompanionMaterialMove
+                                | SubActionDetail::TemporaryBanishReturn
+                        )
+                    {
                         continue;
                     }
                     if !bullets.is_empty()
@@ -2092,11 +2156,23 @@ fn summarize_numbered_effect_ast(
             let b_sent = &bullet.sentence;
             let mut b_cost = String::new();
             if let Some(cost) = &b_sent.cost_or_target {
-                for (ci, st) in cost.visual_steps.iter().take(2).enumerate() {
-                    if ci > 0 {
+                let mut phrase_buf = String::with_capacity(32);
+                let mut last_phrase = String::with_capacity(32);
+                for st in cost.visual_steps.iter().take(2) {
+                    if st.action == ActionKind::Target && st.is_subclause_sibling {
+                        continue;
+                    }
+                    phrase_buf.clear();
+                    write_step_phrase_ast(&mut phrase_buf, st);
+                    if phrase_buf.is_empty() || phrase_buf == last_phrase {
+                        continue;
+                    }
+                    if !b_cost.is_empty() {
                         b_cost.push_str(" + ");
                     }
-                    write_step_phrase_ast(&mut b_cost, st);
+                    b_cost.push_str(&phrase_buf);
+                    last_phrase.clear();
+                    last_phrase.push_str(&phrase_buf);
                 }
             }
 
@@ -2114,7 +2190,14 @@ fn summarize_numbered_effect_ast(
                 for sub in &s.resolution.sub_clauses {
                     let mut wrote_sub_in_bullet = false;
                     for st in &sub.visual_steps {
-                        if st.is_self_summon_drawback || b_steps >= 2 {
+                        if st.is_self_summon_drawback
+                            || matches!(
+                                st.sub_detail,
+                                SubActionDetail::CompanionMaterialMove
+                                    | SubActionDetail::TemporaryBanishReturn
+                            )
+                            || b_steps >= 2
+                        {
                             continue;
                         }
                         if has_non_skip_step && st.sub_detail == SubActionDetail::SkipPhaseOrTurn {
@@ -2436,6 +2519,18 @@ fn write_step_phrase_ast(out: &mut String, step: &VisualStep) {
                     out.push_str("Inspect Deck/hand");
                 }
             }
+            SubActionDetail::KeepDeckOrder => {
+                let ctrl_prefix = controller_zone_prefix(step.from_controller);
+                if step.item_class == AffectedItemClass::TopOfDeck {
+                    out.push_str("Return to top of ");
+                    out.push_str(ctrl_prefix);
+                    out.push_str("Deck");
+                } else {
+                    out.push_str("Keep ");
+                    out.push_str(ctrl_prefix);
+                    out.push_str("Deck order");
+                }
+            }
             _ => {
                 let ctrl_prefix = controller_zone_prefix(step.from_controller);
                 let has_hand = slice_has_zone(&step.from_zones, DuelZone::Hand);
@@ -2478,6 +2573,7 @@ fn write_step_phrase_ast(out: &mut String, step: &VisualStep) {
             SubActionDetail::ActivateFromHandRule => {
                 out.push_str("Activate Spells/Traps from hand")
             }
+            SubActionDetail::ShuffleDeck => out.push_str("Shuffle Deck"),
             _ => out.push_str("Declare card/type"),
         },
         ActionKind::Move => match step.move_reason {

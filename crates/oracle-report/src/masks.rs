@@ -823,6 +823,17 @@ const DESTROY_PRONOUNS: &[&str] = &[
     "destroy both",
 ];
 
+fn find_ascii_word_start_ci(haystack: &str, needle: &str) -> Option<usize> {
+    let hb = haystack.as_bytes();
+    let nb = needle.as_bytes();
+    if nb.is_empty() || hb.len() < nb.len() {
+        return None;
+    }
+    (0..=hb.len() - nb.len()).find(|&i| {
+        (i == 0 || !hb[i - 1].is_ascii_alphabetic()) && hb[i..i + nb.len()].eq_ignore_ascii_case(nb)
+    })
+}
+
 fn is_removal_or_move_slice_feasible(s: &str, bit: EngineCategory) -> Option<bool> {
     let res = match bit {
         EngineCategory::DESTROY_MONSTER => {
@@ -867,12 +878,13 @@ fn is_removal_or_move_slice_feasible(s: &str, bit: EngineCategory) -> Option<boo
             has_all(s, &["send ", "to the gy"]) && !has_any(s, &["cannot send", "can't send"])
         }
         EngineCategory::SEND_TO_HAND => {
+            let add_tail = find_ascii_word_start_ci(s, "add ").map_or(s, |i| &s[i..]);
             !has_any(s, &["cannot add", "can't add", "cannot return"])
                 && has_any(s, &["to your hand", "to the hand", "owner's hand"])
                 && (has_all(s, &["return "])
                     || (has_all(s, &["add "])
-                        && (!has_any(s, DECK_ONLY_ADD_SOURCES)
-                            || has_any(s, NON_DECK_ADD_SOURCES))))
+                        && (!has_any(add_tail, DECK_ONLY_ADD_SOURCES)
+                            || has_any(add_tail, NON_DECK_ADD_SOURCES))))
         }
         EngineCategory::SEND_TO_DECK => {
             has_any(s, &["shuffle ", "return ", "place "])

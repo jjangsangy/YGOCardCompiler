@@ -4,7 +4,7 @@ use bitflags::bitflags;
 use serde::{Deserialize, Serialize};
 
 /// Byte offset range `[start, end)` within the original UTF-8 card text.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct Span {
     pub start: usize,
     pub end: usize,
@@ -1011,6 +1011,8 @@ pub enum Block {
         #[serde(default)]
         has_self_lock: bool,
         #[serde(default)]
+        self_lock_zones_mask: u16,
+        #[serde(default)]
         procedure_summary: String,
         #[serde(default)]
         visual_steps: Vec<VisualStep>,
@@ -1026,6 +1028,8 @@ pub enum Block {
         summons_from_gy_or_banished: bool,
         #[serde(default)]
         has_self_lock: bool,
+        #[serde(default)]
+        self_lock_zones_mask: u16,
         #[serde(default)]
         procedure_summary: String,
     },
@@ -1045,6 +1049,10 @@ pub enum Block {
         leaves: Vec<AnnotatedSpan>,
         #[serde(default)]
         is_self_lock: bool,
+        /// Explicit prohibition zones named inside a self-locking restriction block
+        /// (e.g. `"also you cannot Special Summon from the Extra Deck the turn you activate..."`).
+        #[serde(default)]
+        self_lock_zones_mask: u16,
     },
     /// Normal monster flavor text or parenthetical rule reminder (`(This card is always treated as...)`).
     FlavorOrReminder {
@@ -1271,6 +1279,52 @@ impl ClauseActor {
 }
 
 /// Compiler-resolved location and controller semantics for a clause or sub-clause.
+/// Bit position for a `DuelZone` inside compact `u16` location-semantics bitmasks.
+#[inline]
+pub const fn duel_zone_mask_bit(zone: crate::visualizer::DuelZone) -> u16 {
+    use crate::visualizer::DuelZone;
+    match zone {
+        DuelZone::Hand => 1 << 0,
+        DuelZone::Deck => 1 << 1,
+        DuelZone::ExtraDeck => 1 << 2,
+        DuelZone::GY => 1 << 3,
+        DuelZone::Banished => 1 << 4,
+        DuelZone::MonsterZone => 1 << 5,
+        DuelZone::SpellTrapZone => 1 << 6,
+        DuelZone::Field => 1 << 7,
+        DuelZone::XyzMaterial => 1 << 8,
+    }
+}
+
+/// Canonical deterministic ordering of all 9 `DuelZone` variants for bitmask decoding.
+pub const ALL_DUEL_ZONES: [crate::visualizer::DuelZone; 9] = {
+    use crate::visualizer::DuelZone;
+    [
+        DuelZone::Hand,
+        DuelZone::Deck,
+        DuelZone::ExtraDeck,
+        DuelZone::GY,
+        DuelZone::Banished,
+        DuelZone::MonsterZone,
+        DuelZone::SpellTrapZone,
+        DuelZone::Field,
+        DuelZone::XyzMaterial,
+    ]
+};
+
+/// Invokes `f` for each `DuelZone` set in a `duel_zone_mask_bit` bitmask in deterministic order.
+#[inline]
+pub fn for_each_zone_in_mask(mask: u16, mut f: impl FnMut(crate::visualizer::DuelZone)) {
+    if mask == 0 {
+        return;
+    }
+    for z in ALL_DUEL_ZONES {
+        if (mask & duel_zone_mask_bit(z)) != 0 {
+            f(z);
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct ClauseLocationSemantics {
     pub actor: ClauseActor,
@@ -1279,6 +1333,83 @@ pub struct ClauseLocationSemantics {
     pub explicit_to_controller: TargetController,
     pub dest_inherits_source_owner: bool,
     pub is_anaphoric_object: bool,
+    /// Explicit source zones extracted from `ObliqueRole::Source` / `SubjectChunk` / `ObjectChunk`
+    /// (bitmask over `DuelZone`), excluding `leading_conditions`, `inline_condition`, and `except`.
+    #[serde(default)]
+    pub explicit_source_zones_mask: u16,
+    /// Explicit destination zones extracted from `ObliqueRole::Destination` (bitmask over `DuelZone`).
+    #[serde(default)]
+    pub explicit_dest_zones_mask: u16,
+    /// Explicit source/destination zones strictly from `ProhibitionCannot` predicate frames
+    /// (excluding affirmative sibling frames like `"Special Summon from your Extra Deck, but..."`
+    /// and excluding `"except ..."` phrases).
+    #[serde(default)]
+    pub explicit_prohibition_zones_mask: u16,
+    /// Explicit self-presence zones inside `while` conditions (e.g. `"while on the field or in the GY"`).
+    #[serde(default)]
+    pub while_presence_zones_mask: u16,
+    /// Explicit `"from <Zone>"` source zones inside leading hypothetical `"if ... would ..."`
+    /// condition chunks (e.g. `"if a monster would be Special Summoned from the Extra Deck"`).
+    #[serde(default)]
+    pub hypothetical_if_would_zones_mask: u16,
+    /// True when the sub-clause carries an explicit temporary duration bound (`"until ..."`,
+    /// `"for the rest of this/that turn"`, `"this turn"`, `"that turn"`), indicating a
+    /// turn/phase-scoped modifier rather than an indefinite continuous field aura.
+    #[serde(default)]
+    pub has_temporary_duration: bool,
+    /// True when the sub-clause carries a single-battle duration framing (`"For that battle"`,
+    /// `"During that battle"`, `"In that battle"`), scoping protection to one battling monster
+    /// rather than a field-wide aura.
+    #[serde(default)]
+    pub has_single_battle_duration: bool,
+    /// True when the sub-clause carries a one-shot `"until the end of this turn / the Battle Phase /
+    /// the Damage Step / your opponent's turn"` snapshot bound (as opposed to dynamic `"this turn"`,
+    /// `"for the rest of this turn"`, or multi-turn `"until the end of the next turn"` lingering rules).
+    #[serde(default)]
+    pub has_until_end_snapshot_duration: bool,
+    /// True when the sub-clause explicitly modifies `"face-up"` cards on the field
+    /// (distinguishing one-shot face-up card snapshots from universal `"all other card effects"` /
+    /// `"all Trap effects"` lingering negates).
+    #[serde(default)]
+    pub targets_face_up_cards: bool,
+    /// True when the sub-clause begins with a leading `"when ..."` conditional clause
+    /// (without a colon), distinguishing continuous trigger adjustments from static auras.
+    #[serde(default)]
+    pub has_when_condition_prefix: bool,
+    /// Bitmask of concrete source zones (`Field`, `MonsterZone`, `SpellTrapZone`, `Hand`, `Deck`,
+    /// `ExtraDeck`) extracted from a passive nominal subject's `"sent from <Zone(s)>"` modifier
+    /// (e.g., `"from the hand or Main Deck"` -> `Hand | Deck`).
+    #[serde(default)]
+    pub restricted_sent_from_zones_mask: u16,
+    /// True when a passive nominal subject carries an explicit source-restricted `"sent from <Zone>"`
+    /// participial modifier (`restricted_sent_from_zones_mask != 0`), distinguishing
+    /// restricted-source GY redirects from global unrestricted redirects (`Macro Cosmos`).
+    #[serde(default)]
+    pub has_restricted_sent_from_source: bool,
+    /// True when the sub-clause begins with an uncoloned `"If ..."` one-shot event trigger
+    /// (e.g., `"If this card attacks, ..."`, `"If Summoned this way, ..."`)
+    /// rather than a static field condition or persistent summon-method state.
+    #[serde(default)]
+    pub has_event_trigger_if_prefix: bool,
+    /// True when the sub-clause begins with an uncoloned `"If ... was [Fusion/Synchro/Xyz/Link/Ritual/Tribute/Special/Normal] Summoned ..."`
+    /// persistent summon-method state predicate (continuous protection auras stay active,
+    /// while single-card base-stat setters like `Gladiator Beast Laquari` are still excluded).
+    #[serde(default)]
+    pub has_summon_method_if_prefix: bool,
+    /// True when the sub-clause targets a one-shot `"currently control(s)"` / `"currently on the field"`
+    /// snapshot group (`Hero Flash!!`, `Infestation Pandemic`) that Lua applies via `EFFECT_TYPE_SINGLE`.
+    #[serde(default)]
+    pub is_currently_controlled_snapshot: bool,
+    /// True when the sub-clause is conditioned on this card being equipped
+    /// (`"While this card is an Equip Card, ..."`, `"While this card is equipped to a monster, ..."`).
+    #[serde(default)]
+    pub is_while_equipped_condition: bool,
+    /// True when the main clause explicitly targets a plural / board-wide group of cards
+    /// (`"all monsters your opponent controls"`, `"all other Spell/Trap effects"`,
+    /// `"Level 7 or higher Synchro Monsters you control"`) rather than a single card
+    /// (`"your monster's ATK"`, `"that opponent's monster"`).
+    #[serde(default)]
+    pub is_plural_field_group: bool,
 }
 
 /// Grammatical card/item class affected or referenced by a clause.
@@ -1404,6 +1535,39 @@ pub struct ParsedSentence {
     pub starts_with_activate_this_card: bool,
     #[serde(default)]
     pub is_otherwise_fallback: bool,
+    #[serde(default)]
+    pub is_must_be_in_gy_to_activate: bool,
+    /// True when this preamble sentence grants its bullet effect(s) to an Extra Deck monster
+    /// that uses this card as material (`"An Xyz Monster that has this card as material gains this effect"`).
+    #[serde(default)]
+    pub grants_material_effect_bullets: bool,
+    /// True when this non-activated preamble sentence grants bulleted `EFFECT_TYPE_XMATERIAL`
+    /// effects to an Xyz Monster that has this card as material.
+    #[serde(default)]
+    pub grants_xmaterial_effect_bullets: bool,
+    /// True when this non-activated preamble sentence grants self bullets gated by
+    /// `EFFECT_MATERIAL_CHECK` / Tribute-material identity (`Super-Electromagnetic Voltech Dragon`,
+    /// `Ancient Gear Gadjiltron Chimera`, `GMX - COMPREX`).
+    #[serde(default)]
+    pub grants_material_check_bullets: bool,
+    /// True when this sentence grants bulleted effects via `EFFECT_TYPE_GRANT` to controlled or
+    /// on-field monsters (`"\"Ryu-Ge\" Pendulum Monsters ... that you control, gain this effect."`).
+    #[serde(default)]
+    pub grants_field_monster_effect_bullets: bool,
+    /// True when this sentence establishes the equipped monster as the grammatical subject
+    /// (`"Equip only to ..."` / `"You can only equip this card to ..."`), enabling anaphoric
+    /// `"It ..."` rules in the immediately following sentence on an Equip Spell.
+    #[serde(default)]
+    pub establishes_equip_subject: bool,
+    /// True when this sentence grants continuous/lingering bulleted effects onto this card or an
+    /// equipped monster (`"this card gains this effect."`, `"as an Equip Spell with these effects."`,
+    /// `"this card gets the appropriate effect:"`, `"apply this effect until the end of"`).
+    #[serde(default)]
+    pub grants_continuous_effect_bullets: bool,
+    /// True when this sentence grants permission to activate a Trap/Quick-Play Spell the turn it was Set
+    /// (e.g. `Labrynth Cooclock`: `"this turn, you can activate 1 Normal Trap Card that was Set this turn"`).
+    #[serde(default)]
+    pub grants_set_turn_trap_activation: bool,
 }
 
 impl ParsedSentence {
@@ -1518,6 +1682,22 @@ pub struct ConditionClause {
     #[serde(default)]
     pub self_on_field: bool,
     #[serde(default)]
+    pub self_destroyed: bool,
+    #[serde(default)]
+    pub self_tributed: bool,
+    #[serde(default)]
+    pub self_discarded: bool,
+    /// `true` for delayed End-Phase self-Tributed triggers
+    /// (`"during the End Phase, if this card was Tributed this turn"`).
+    /// Resolved to `SelfOriginKind::Gy` only in `CardType`-aware passes when `!is_pendulum`.
+    #[serde(default)]
+    pub self_tributed_end_phase_delayed: bool,
+    /// `true` for self-destruction triggers while equipped to a monster
+    /// (`"destroyed ... while equipped to"`).
+    /// Resolved to `SelfOriginKind::Gy` only in `CardType`-aware passes when `!is_pendulum`.
+    #[serde(default)]
+    pub self_destroyed_while_equipped: bool,
+    #[serde(default)]
     pub is_trap_gy_fast_condition: bool,
     #[serde(default)]
     pub is_opponent_trigger: bool,
@@ -1570,6 +1750,14 @@ pub struct CostOrTargetClause {
     pub is_sequential_bullet_preamble: bool,
     #[serde(default)]
     pub excludes_damage_step: bool,
+    /// Explicit prohibition zones extracted from parenthetical self-locks inside the cost/activation
+    /// clause (e.g. `"(also you cannot Special Summon from the Extra Deck for the rest of this turn)"`).
+    #[serde(default)]
+    pub paren_self_lock_zones_mask: u16,
+    /// True when the cost/preamble clause itself carries a lingering field-wide attack or
+    /// activation lock (`Sacred Spirit Sword Aiwass`, `Clown Crew Soiree Operations`).
+    #[serde(default)]
+    pub has_field_lock: bool,
     #[serde(default)]
     pub summary_label: String,
     #[serde(default)]
@@ -1608,7 +1796,7 @@ impl ResolutionClause {
 }
 
 /// Sub-clause inside a resolution, potentially joined by an official PSCT conjunction.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ResolutionSubClause {
     pub span: Span,
     pub leading_conjunction: Option<ConjunctionToken>,
@@ -1626,7 +1814,12 @@ pub struct ResolutionSubClause {
     #[serde(default)]
     pub is_unaffected: bool,
     #[serde(default)]
+    /// `true` when the clause prevents chain responses (`"in response to"`) or negation (`"cannot be negated"`).
     pub is_unrespondable: bool,
+    /// `true` specifically for negation-immunity clauses (`"cannot be negated"`), distinct from
+    /// chain-response locks (`"in response to"`).
+    #[serde(default)]
+    pub is_negation_immune: bool,
     #[serde(default)]
     pub is_self_lock: bool,
     #[serde(default)]
@@ -1649,22 +1842,189 @@ pub struct ResolutionSubClause {
     pub is_non_targeting_opponent_choice: bool,
     #[serde(default)]
     pub is_battle_indestructible: bool,
+    /// `true` for mutual battle protection (`"neither can be destroyed by that battle"`) or
+    /// count-limited protection (`"The first time ... would be destroyed ... each turn"`),
+    /// which always project `OnField` (`EFFECT_TYPE_FIELD` / `EFFECT_INDESTRUCTABLE_COUNT`).
+    #[serde(default)]
+    pub is_mutual_or_count_battle_prot: bool,
     #[serde(default)]
     pub is_attack_target_immune: bool,
+    /// `true` for attack prohibitions or compulsions (`"cannot attack"`, `"can only attack"`,
+    /// `"must attack"`, `"cannot select ... as an attack target"`).
+    #[serde(default)]
+    pub is_attack_lock: bool,
+    /// `true` specifically for field-wide / group / battle-target attack locks
+    /// (`"monsters you control cannot attack"`, `"your monsters cannot attack"`,
+    /// `"can only attack with"`, `"must attack"`, `"cannot target/select ... for attacks"`),
+    /// excluding single-card `"it cannot attack"`, `"this card cannot attack"`, and subjectless `"Cannot attack"`.
+    #[serde(default)]
+    pub is_field_wide_attack_lock: bool,
+    /// `true` for optional reactive `"you can negate"` clauses (e.g. Dinomist Pendulum effects),
+    /// distinguishing them from continuous mandatory `EFFECT_DISABLE` auras.
+    #[serde(default)]
+    pub is_optional_you_can_negate: bool,
+    /// `true` for battle-destruction negate triggers (`"Negate the effects of [a] monster(s) destroyed by battle..."`),
+    /// which use `EVENT_BATTLED` in Lua rather than a static `OnField` `EFFECT_DISABLE` aura.
+    #[serde(default)]
+    pub is_battle_destroyed_negate: bool,
+    /// `true` when this sub-clause equips this card itself to a monster (`"equip this card ... to ..."`).
+    #[serde(default)]
+    pub equips_self: bool,
+    /// `true` for `"can attack while in [face-up] Defense Position"` (`EFFECT_DEFENSE_ATTACK`).
+    #[serde(default)]
+    pub is_defense_attack: bool,
+    /// `true` for banish immunity (`"cannot be banished"`, `"cannot be destroyed, or banished"`).
+    #[serde(default)]
+    pub is_banish_immune: bool,
+    /// `true` for continuous battle-calculation stat modifiers or continuous battle-phase
+    /// monster-effect negations (`"When an Xyz Monster battles..., ... during damage calculation only"`,
+    /// `"If ... battles an opponent's monster, ... has its effects negated during the Battle Phase"`).
+    #[serde(default)]
+    pub is_battle_damage_calc_stat_aura: bool,
+    /// `true` for continuous non-activated battle/attack rules (`"cannot destroy monsters by battle"`,
+    /// `"gains 1 additional attack each Battle Phase"`, continuous `"cannot declare an attack"` locks).
+    #[serde(default)]
+    pub is_continuous_battle_rule_aura: bool,
+    /// `true` for continuous non-activated field monster-rule modifiers (Gemini `"becomes an Effect Monster"`,
+    /// `"equipped monster ... treated as ..."`, `"Fusion Materials are treated as ..."`, continuous self-targeting Spell negation).
+    #[serde(default)]
+    pub is_continuous_field_modifier_aura: bool,
+    /// `true` for continuous non-activated clauses whose grammatical subject is the equipped monster
+    /// (`"The equipped monster ..."`, `"A monster equipped with this card ..."`).
+    #[serde(default)]
+    pub is_continuous_equip_subject_rule: bool,
+    /// `true` for non-activated clauses beginning with anaphoric subject pronoun `"It ..."`,
+    /// which inherits the equipped-monster subject when immediately following `"Equip only to ..."`.
+    #[serde(default)]
+    pub starts_with_anaphoric_it_subject: bool,
+    /// `true` for continuous Link Material zone-extension rules (`EFFECT_EXTRA_LINK_MATERIAL`:
+    /// `"you can also use ... as Link Material"` / `"for its Link Summon"`). Never set for
+    /// Continuous Spell Fusion Material extensions.
+    #[serde(default)]
+    pub is_extra_link_material_aura: bool,
+    /// `true` for live-recalculated stat scaling (`"gains 300 DEF for each ... in your GY"`),
+    /// distinguishing continuous `EFFECT_FLAG_SINGLE_RANGE` scaling from one-time stat setters.
+    #[serde(default)]
+    pub is_dynamic_stat_scaling: bool,
+    /// `true` for inline `"as an Equip Spell/Card that gives ..."` clauses attached to an active `Equip` step.
+    #[serde(default)]
+    pub has_inline_equip_stat_grant: bool,
+    /// `true` for continuous hand-reveal auras (`"keep your/their hand(s) revealed"`, `"play with their hand revealed"`).
+    #[serde(default)]
+    pub is_hand_reveal_aura: bool,
+    /// `true` for field-group destruction replacement (`"if a [monster/card](s) you control/on the field would be destroyed..."`).
+    #[serde(default)]
+    pub is_field_group_destruction_replacement: bool,
+    /// `true` when the sub-clause opens with `"If you do,"` / `"If you did,"` continuing a prior activated sentence.
+    #[serde(default)]
+    pub is_continuation_if_you_do: bool,
+    /// `true` for resolve-time chain-solving negation (`"that resolves"`, `"effect resolves"`).
+    #[serde(default)]
+    pub is_resolve_negate_trigger: bool,
+    /// `true` for optional material-treatment procs (`"you can treat ... as a Tuner"`).
+    #[serde(default)]
+    pub is_optional_you_can_treat: bool,
+    /// `true` for continuous on-field non-Tuner treatment (`EFFECT_NONTUNER`:
+    /// `"If this card you control would be used as Synchro Material, you can treat it as a non-Tuner"`).
+    #[serde(default)]
+    pub is_non_tuner_material_aura: bool,
+    /// `true` for Fusion Material substitute auras (`EFFECT_FUSION_SUBSTITUTE`:
+    /// `"This card can be used as a substitute for any 1 Fusion Material..."` -> `[Hand, Field, GY]`).
+    #[serde(default)]
+    pub is_fusion_substitute_aura: bool,
+    /// `true` for continuous piercing battle-damage auras granted to controlled monsters
+    /// (`"if a/your [X] monster you control attacks a Defense Position monster, inflict piercing..."`).
+    #[serde(default)]
+    pub is_field_piercing_aura: bool,
+    /// `true` for continuous max-field-card-limit floodgates (`Spatial Collapse`).
+    #[serde(default)]
+    pub is_max_field_limit_floodgate: bool,
+    /// `true` for physical zone/column usage locks (`Iron Dragon Tiamaton`, `Phantom Dragon`,
+    /// `Lane Restriction`, `Sour Scheduling - Red Vinegar Vamoose`).
+    #[serde(default)]
+    pub is_physical_zone_lock: bool,
+    /// `true` for lingering zone-wide card negates (`Beyond the Pendulum`, `PenduLuMoon`:
+    /// `"the effects of any cards in your Pendulum Zones are negated"`).
+    #[serde(default)]
+    pub has_lingering_zone_negate: bool,
+    /// `true` for lingering/continuous on-field activation locks (`"cannot activate the effects of
+    /// monsters on the field"`, `"cards in your Pendulum Zones cannot activate their effects"`).
+    #[serde(default)]
+    pub is_field_activation_lock: bool,
+    /// `true` when this sub-clause explicitly references a prior activated effect (`"by this effect"` / `"with this effect"`).
+    #[serde(default)]
+    pub references_prior_effect: bool,
     #[serde(default)]
     pub is_damage_prevention: bool,
+    /// `true` when `is_damage_prevention` is self-only battle damage avoidance
+    /// (`"battles/attacks involving this card"` -> `EFFECT_TYPE_SINGLE`, no field aura scope).
+    #[serde(default)]
+    pub is_damage_prevention_self_battle: bool,
+    /// `true` when `is_damage_prevention` is player-level effect damage prevention
+    /// (`"neither player takes any effect damage"` -> `EFFECT_FLAG_PLAYER_TARGET`, no MZONE scope).
+    #[serde(default)]
+    pub is_damage_prevention_player_effect: bool,
+    /// `true` for passive un-tributable card restrictions (`"cannot be Tributed"` -> `EFFECT_UNRELEASABLE_SUM` + `SetRange(LOCATION_MZONE)`).
+    #[serde(default)]
+    pub is_unreleasable: bool,
     #[serde(default)]
     pub is_piercing: bool,
     #[serde(default)]
     pub is_direct_attack: bool,
     #[serde(default)]
     pub is_multi_attack: bool,
+    /// `true` for monster-only multi-attack (`"can make up to 2 attacks on monsters"` ->
+    /// `EFFECT_EXTRA_ATTACK_MONSTER` with `SetRange(LOCATION_MZONE)`).
+    #[serde(default)]
+    pub is_extra_attack_on_monsters: bool,
+    /// `true` for effects granted to a monster Summoned using this card as material
+    /// (`"The monster Ritual Summoned using this card..."`, `"A Link Monster that used this card as material..."`).
+    #[serde(default)]
+    pub is_material_granted_effect: bool,
+    /// `true` for unconditional deck/everywhere name aliases (`"This card's name is also treated as..."`
+    /// without a `"while ... on the field"` presence clause).
+    #[serde(default)]
+    pub is_always_on_code_alias: bool,
     #[serde(default)]
     pub is_extra_normal_summon: bool,
     #[serde(default)]
     pub is_material_extension: bool,
     #[serde(default)]
     pub ignores_summon_conditions: bool,
+    /// `true` when this prohibition clause forbids Normal/Special/Flip Summoning
+    /// (`EFFECT_CANNOT_SPECIAL_SUMMON` / `EFFECT_CANNOT_SUMMON`), even with zero visual steps.
+    #[serde(default)]
+    pub is_summon_lock: bool,
+    /// `true` when protection applies only to a single monster (`1 <NP>`) or a single battle
+    /// (`"for that battle"` / `"by that battle"`, e.g. `Dinowrestler Martial Ampelo`).
+    #[serde(default)]
+    pub is_single_target_protection: bool,
+    /// `true` for lingering negates scoped strictly to activated effects without an on-field clause
+    /// (`"negate the activated effects"` without `"on the field"`, e.g. `Dark Magic Talisman`).
+    #[serde(default)]
+    pub is_activated_effects_only_negate: bool,
+    /// `true` for optional `"you can change"` position-change actions (not continuous auras).
+    #[serde(default)]
+    pub is_optional_you_can_change: bool,
+    /// `true` for universal count-limited battle/destruction protection across each controlled or
+    /// opponent's monster (`"the first time each ... monster ... would be destroyed, it is not destroyed"`).
+    #[serde(default)]
+    pub is_each_monster_count_prot: bool,
+    /// `true` for pure parenthetical reminder clauses (e.g., `"(This card is also still a Trap.)"`).
+    #[serde(default)]
+    pub is_parenthetical_only: bool,
+    /// `true` for continuous Normal Summon Tribute-requirement rules scoped to the Hand
+    /// (`EFFECT_LIMIT_SUMMON_PROC` on `LOCATION_HAND`, e.g. `Leo Wizard the Dark Fiend`).
+    #[serde(default)]
+    pub is_hand_summon_rule_aura: bool,
+    /// `true` for continuous GY Special Summon cost restrictions (`EFFECT_SPSUMMON_COST` on
+    /// `LOCATION_GRAVE`, e.g. `"This card cannot be Special Summoned from the GY, unless you Tribute..."`).
+    #[serde(default)]
+    pub is_gy_summon_cost_aura: bool,
+    /// `true` for Xyz Summon material-level treatment rules (`EFFECT_XYZ_LEVEL`, e.g.
+    /// `Star Drawing`, `Eclipse Twins`, `Satellarknight Capella`).
+    #[serde(default)]
+    pub is_xyz_level_treatment: bool,
     #[serde(default)]
     pub location_semantics: ClauseLocationSemantics,
     #[serde(default)]

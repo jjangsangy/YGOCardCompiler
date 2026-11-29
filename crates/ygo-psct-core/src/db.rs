@@ -4,6 +4,7 @@ pub use crate::archetype::{
 };
 use crate::fuzzy::{match_tier_name, score_name, MatchTier, PreparedQuery, SearchEntry};
 use crate::ner::{annotate_document, GazetteerEntry, NerEngine};
+use crate::pool_filter::PoolCapabilities;
 use crate::query::{
     cmp_card_names_ascii_insensitive, compare_sortable_cards, contains_ignore_ascii_case,
     CardQuery, CardSearchFilter, CardSortField, SortDirection, SortableCard,
@@ -653,6 +654,7 @@ pub struct CardIndex {
     /// `mentioned_card_id` -> set of `source_card_id`s whose parsed AST contains `EntitySpan::Card { id: mentioned_card_id }`.
     mentions_index: HashMap<u32, HashSet<u32>>,
     fuzzy_entries: OnceLock<Vec<SearchEntry>>,
+    corpus_capabilities: OnceLock<[PoolCapabilities; 7]>,
     /// Precomputed 1-based alphabetical name rank per card index (`1..=N`) for O(1) tie-breaking.
     name_ranks: Vec<u32>,
     /// Precomputed PSCT support centrality per card index (`incoming_mentions * 100 + outgoing_mentions`).
@@ -706,6 +708,7 @@ impl CardIndex {
             archetype_setcodes_by_name,
             mentions_index: HashMap::new(),
             fuzzy_entries: OnceLock::new(),
+            corpus_capabilities: OnceLock::new(),
             name_ranks: Vec::new(),
             centrality_scores: Vec::new(),
             pop_ranks: Vec::new(),
@@ -815,6 +818,7 @@ impl CardIndex {
             archetype_setcodes_by_name,
             mentions_index,
             fuzzy_entries: OnceLock::new(),
+            corpus_capabilities: OnceLock::new(),
             name_ranks: Vec::new(),
             centrality_scores: Vec::new(),
             pop_ranks: Vec::new(),
@@ -1050,6 +1054,12 @@ impl CardIndex {
     #[inline]
     pub fn warm_fuzzy_entries(&self) {
         let _ = self.fuzzy_entries();
+    }
+
+    #[inline]
+    pub(crate) fn corpus_capabilities(&self) -> &[PoolCapabilities; 7] {
+        self.corpus_capabilities
+            .get_or_init(|| PoolCapabilities::compute_corpus_table(&self.cards))
     }
 
     fn build_centrality_and_popularity(&mut self) {

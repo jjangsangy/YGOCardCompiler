@@ -1419,7 +1419,17 @@ fn tier1_cdb_engine_oracle_and_psct_cohort_invariants() {
     assert_eq!(cli_gap_step.gap_filter, Some(GapFilter::Step));
     assert_eq!(cli_gap_step.cohort_filter, CohortFilter::Modern);
     let step_gap_records = filter_card_records(&total, &cli_gap_step);
-    assert!(!step_gap_records.is_empty());
+    assert_eq!(
+        step_gap_records.len(),
+        total.cross_pass_step_to_gist_gaps,
+        "--gap step filter must match cross_pass_step_to_gist_gaps"
+    );
+    let cli_gap_clause =
+        ReportCliArgs::parse_from_args(["oracle-report", "--gap", "clause", "--limit", "3"])
+            .expect("parse --gap clause --limit 3");
+    assert_eq!(cli_gap_clause.gap_filter, Some(GapFilter::Clause));
+    let clause_gap_records = filter_card_records(&total, &cli_gap_clause);
+    assert!(!clause_gap_records.is_empty());
 
     // Verify watermark code generation & 4-space indentation:
     let wm_rust = render_updated_watermarks_rust(&total);
@@ -2086,7 +2096,7 @@ mod tests {
         for expected_hint in [
             "[RATCHET TIGHTEN HINT] ANY_DESTROY:",
             "[RATCHET TIGHTEN HINT] Pass 3B (visualizer.rs) Actionable FNs improved:",
-            "[RATCHET TIGHTEN HINT] Cross-Pass Resolution VisualStep -> Gist RoleTag:",
+            "[RATCHET TIGHTEN HINT] Cross-Pass Clause -> Gist RoleTag/Callout:",
             "[RATCHET TIGHTEN HINT] CDB Extra Deck Type -> MaterialLine/SummonProc Block:",
         ] {
             assert!(
@@ -6542,8 +6552,12 @@ mod tests {
             let drum_cmp = analyze_compiler_profile(drumgon, index);
             assert!(
                 drum_lua.all_zones.contains(&CanonicalZone::OnField)
-                    && !drum_cmp.aura_scope_zones.contains(&CanonicalZone::OnField),
-                "c739444 Vorticular Drumgon must record OnField in Lua all_zones without compiler aura_scope_zones pollution"
+                    && drum_cmp.all_zones.contains(&CanonicalZone::OnField)
+                    && drum_lua.aura_scope_zones.contains(&CanonicalZone::OnField)
+                    && drum_cmp.aura_scope_zones.contains(&CanonicalZone::OnField),
+                "c739444 Vorticular Drumgon (EFFECT_DISABLE_FIELD) must agree on OnField in both all_zones and aura_scope_zones (lua={:?}, cmp={:?})",
+                drum_lua.aura_scope_zones,
+                drum_cmp.aura_scope_zones
             );
             let toy_knight = index.get_card(1826676).expect("Toy Knight");
             let tk_lua = official_lua_profile(toy_knight);
@@ -7185,34 +7199,54 @@ mod tests {
 
             // 36. Round 12 Critic Defect 1-4 regression assertions:
             //     - Defect 1: Private-zone compiler targeting FPs are surfaced (never suppressed) by analyze_compiler_profile
-            for (priv_tg_fp_id, fp_zone) in [
-                (11801343u32, CanonicalZone::Deck), // Garbage Collector
-                (33760966, CanonicalZone::Hand),    // Dracotail Arthalion
-                (98777036, CanonicalZone::Hand),    // Tragoedia
-            ] {
-                let card = index.get_card(priv_tg_fp_id).expect("card in index");
-                let lua_prof = official_lua_profile(card);
-                let cmp_prof = analyze_compiler_profile(card, index);
+            {
+                // Pass E3 fixed c11801343 (Garbage Collector) compiler Deck target FP (TargetZones::Deck is now 0 FP).
+                let gc = index
+                    .get_card(11801343)
+                    .expect("Garbage Collector in index");
+                let lua_prof = official_lua_profile(gc);
+                let cmp_prof = analyze_compiler_profile(gc, index);
                 assert!(
-                    cmp_prof.target_zones.contains(&fp_zone)
-                        && !lua_prof.target_zones.contains(&fp_zone),
-                    "c{priv_tg_fp_id} ({}) compiler private-zone target FP ({fp_zone:?}) must be surfaced in cmp_prof.target_zones",
-                    card.name
+                    !cmp_prof.target_zones.contains(&CanonicalZone::Deck)
+                        && !lua_prof.target_zones.contains(&CanonicalZone::Deck),
+                    "c11801343 ({}) must no longer emit a Deck target FP",
+                    gc.name
                 );
-                if priv_tg_fp_id == 33760966 {
-                    assert!(
-                        lua_prof
+            }
+            {
+                // Pass D1 fixed c33760966 (Dracotail Arthalion) compiler Hand target FP (TargetZones::Hand is now 0 FP).
+                let arthalion = index
+                    .get_card(33760966)
+                    .expect("Dracotail Arthalion in index");
+                let lua_prof = official_lua_profile(arthalion);
+                let cmp_prof = analyze_compiler_profile(arthalion, index);
+                assert!(
+                    !cmp_prof.target_zones.contains(&CanonicalZone::Hand)
+                        && !lua_prof.target_zones.contains(&CanonicalZone::Hand),
+                    "c33760966 (Dracotail Arthalion) must no longer emit a Hand target FP"
+                );
+                assert!(
+                    lua_prof
+                        .directed_edges
+                        .contains(&(CanonicalZone::OnField, CanonicalZone::Banished))
+                        && !lua_prof
                             .directed_edges
-                            .contains(&(CanonicalZone::OnField, CanonicalZone::Banished))
-                            && !lua_prof
-                                .directed_edges
-                                .contains(&(CanonicalZone::GY, CanonicalZone::Banished))
-                            && !lua_prof
-                                .directed_edges
-                                .contains(&(CanonicalZone::Hand, CanonicalZone::Banished)),
-                        "c33760966 Dracotail Arthalion dynamic EFFECT_LEAVE_FIELD_REDIRECT must emit OnField -> Banished without GY/Hand -> Banished"
-                    );
-                }
+                            .contains(&(CanonicalZone::GY, CanonicalZone::Banished))
+                        && !lua_prof
+                            .directed_edges
+                            .contains(&(CanonicalZone::Hand, CanonicalZone::Banished)),
+                    "c33760966 Dracotail Arthalion dynamic EFFECT_LEAVE_FIELD_REDIRECT must emit OnField -> Banished without GY/Hand -> Banished"
+                );
+            }
+            // Pass B1 Rank #6 fixed c98777036 (Tragoedia) `"with the same Level the sent monster had in the hand"` Hand leak.
+            {
+                let tragoedia = index.get_card(98777036).expect("Tragoedia in index");
+                let cmp_prof = analyze_compiler_profile(tragoedia, index);
+                assert!(
+                    !cmp_prof.target_zones.contains(&CanonicalZone::Hand),
+                    "c98777036 (Tragoedia) must no longer leak Hand into target_zones, got {:?}",
+                    cmp_prof.target_zones
+                );
             }
 
             //     - Defect 2: FilterCount / IsExists count queries, material pool groups, and GetEquipTarget exclusion arg

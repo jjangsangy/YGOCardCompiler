@@ -18,6 +18,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
+use ygo_psct_core::board_aura::extract_board_aura_state;
 use ygo_psct_core::compile_card;
 use ygo_psct_core::db::CardIndex;
 use ygo_psct_core::types::{Block, CardData, CardType, PsctCohort, TargetController};
@@ -27656,15 +27657,35 @@ pub fn analyze_compiler_profile(card: &CardData, index: &CardIndex) -> CardZoneP
                     record_visual_step(
                         step,
                         StepRecordCtx {
-                            is_continuous: true,
+                            is_continuous: false,
                             is_prohibition: false,
                         },
                         &mut profile,
                     );
                 }
             }
-            Block::NumberedEffect { .. } => {
-                for sentence in block.all_sentences() {
+            Block::NumberedEffect {
+                sentences,
+                bullets,
+                trailing_sentences,
+                ..
+            } => {
+                let card_can_have_continuous_aura = card.card_type.is_monster()
+                    || card.card_type.contains(CardType::CONTINUOUS)
+                    || card.card_type.contains(CardType::FIELD)
+                    || card.card_type.contains(CardType::EQUIP);
+                let preamble_is_activated = sentences.iter().any(|s| s.is_activated());
+                let all_sents = sentences
+                    .iter()
+                    .map(|s| (s, false))
+                    .chain(
+                        bullets
+                            .iter()
+                            .flat_map(|b| b.all_sentences())
+                            .map(|s| (s, true)),
+                    )
+                    .chain(trailing_sentences.iter().map(|s| (s, false)));
+                for (sentence, is_bullet) in all_sents {
                     let has_move_step = sentence
                         .resolution
                         .sub_clauses
@@ -27678,10 +27699,17 @@ pub fn analyze_compiler_profile(card: &CardData, index: &CardIndex) -> CardZoneP
                             st.action == ActionKind::Move
                                 && st.move_reason != Some(MoveReason::Excavate)
                         });
-                    let is_continuous = !sentence.is_activated() && !has_move_step;
+                    let is_continuous = card_can_have_continuous_aura
+                        && !sentence.is_activated()
+                        && !(is_bullet && preamble_is_activated)
+                        && !has_move_step;
                     if sentence.is_trap_hand_activation {
                         profile.self_activate_ranges.insert(CanonicalZone::Hand);
                         profile.all_zones.insert(CanonicalZone::Hand);
+                    }
+                    if sentence.is_must_be_in_gy_to_activate {
+                        profile.self_activate_ranges.insert(CanonicalZone::GY);
+                        profile.all_zones.insert(CanonicalZone::GY);
                     }
 
                     let has_explicit_self_step =
@@ -27709,13 +27737,26 @@ pub fn analyze_compiler_profile(card: &CardData, index: &CardIndex) -> CardZoneP
                             });
 
                     if let Some(cond) = &sentence.condition {
-                        if cond.activates_from_hand {
+                        if cond.activates_from_hand || cond.self_in_hand {
                             profile.self_activate_ranges.insert(CanonicalZone::Hand);
                             profile.all_zones.insert(CanonicalZone::Hand);
                         }
-                        if cond.is_gy_or_banished_self && !has_explicit_self_step {
-                            profile.self_activate_ranges.insert(CanonicalZone::GY);
-                            profile.all_zones.insert(CanonicalZone::GY);
+                        if !has_explicit_self_step {
+                            if cond.self_in_gy {
+                                profile.self_activate_ranges.insert(CanonicalZone::GY);
+                                profile.all_zones.insert(CanonicalZone::GY);
+                            }
+                            if cond.self_in_banished {
+                                profile.self_activate_ranges.insert(CanonicalZone::Banished);
+                                profile.all_zones.insert(CanonicalZone::Banished);
+                            }
+                            if cond.is_gy_or_banished_self
+                                && !cond.self_in_gy
+                                && !cond.self_in_banished
+                            {
+                                profile.self_activate_ranges.insert(CanonicalZone::GY);
+                                profile.all_zones.insert(CanonicalZone::GY);
+                            }
                         }
                     }
 
@@ -27761,8 +27802,13 @@ pub fn analyze_compiler_profile(card: &CardData, index: &CardIndex) -> CardZoneP
                     for sub in &sentence.resolution.sub_clauses {
                         let is_prohibition = sub.is_floodgate
                             || sub.polarity == ygo_psct_core::types::ClausePolarity::Prohibition;
-                        let is_continuous_or_prot = is_continuous
-                            || sub.polarity == ygo_psct_core::types::ClausePolarity::Protection;
+                        let is_temp_or_trigger_cond = sub.location_semantics.has_temporary_duration
+                            || ((sentence.condition.is_some()
+                                || sub.location_semantics.has_when_condition_prefix)
+                                && sub.location_semantics.while_presence_zones_mask == 0);
+                        let is_continuous_or_prot = (is_continuous && !is_temp_or_trigger_cond)
+                            || (sub.polarity == ygo_psct_core::types::ClausePolarity::Protection
+                                && !is_temp_or_trigger_cond);
                         for step in &sub.visual_steps {
                             record_visual_step(
                                 step,
@@ -27780,6 +27826,13 @@ pub fn analyze_compiler_profile(card: &CardData, index: &CardIndex) -> CardZoneP
         }
     }
 
+    let aura_state = extract_board_aura_state(Some(&doc), None, &[], Some(card.card_type), (0, 0));
+    for &az in &aura_state.aura_scope_zones {
+        let cz = CanonicalZone::from_duel_zone(az);
+        profile.aura_scope_zones.insert(cz);
+        profile.all_zones.insert(cz);
+    }
+
     profile
 }
 
@@ -27795,7 +27848,9 @@ fn record_visual_step(
     profile: &mut CardZoneProfile,
 ) {
     if step.sub_detail == SubActionDetail::ActivateFromHandRule {
-        profile.self_activate_ranges.insert(CanonicalZone::Hand);
+        if step.targets_self {
+            profile.self_activate_ranges.insert(CanonicalZone::Hand);
+        }
         profile.all_zones.insert(CanonicalZone::Hand);
     }
     let to = step.to_zone.map(CanonicalZone::from_duel_zone);
@@ -27844,6 +27899,10 @@ fn record_visual_step(
             }
         }
         StepTiming::Resolution => {
+            if step.sub_detail == SubActionDetail::ShuffleDeck {
+                profile.all_zones.insert(CanonicalZone::Deck);
+                return;
+            }
             if matches!(
                 step.action,
                 ActionKind::PayLP
@@ -27863,11 +27922,14 @@ fn record_visual_step(
                 step.action,
                 ActionKind::ChangePosition | ActionKind::ChangeControl | ActionKind::CounterAction
             ) || step.sub_detail == SubActionDetail::MoveMonsterZone;
-            let is_continuous_stat_or_level = ctx.is_continuous
-                && matches!(
-                    step.action,
-                    ActionKind::ChangeStat | ActionKind::ChangeLevelRankScale
-                );
+            let is_field_targeting_non_move = !step.targets_self
+                && step.count == ygo_psct_core::visualizer::CountSpec::All
+                && (step.action == ActionKind::ChangeStat
+                    || (step.action == ActionKind::Negate
+                        && !step.is_any_zone_activation
+                        && !step.negates_activation
+                        && !step.negates_summon
+                        && step.negate_scope != ygo_psct_core::types::NegateScope::Attack));
 
             for &raw_f in &step.from_zones {
                 let f = CanonicalZone::from_duel_zone(raw_f);
@@ -27882,11 +27944,10 @@ fn record_visual_step(
                     profile.self_activate_ranges.insert(f);
                 }
                 if ctx.is_prohibition || (ctx.is_continuous && !is_active_move) {
-                    if is_explicit_board_action
-                        || is_continuous_stat_or_level
-                        || f != CanonicalZone::OnField
-                    {
+                    if f != CanonicalZone::OnField {
                         profile.aura_scope_zones.insert(f);
+                        profile.all_zones.insert(f);
+                    } else if is_explicit_board_action {
                         profile.all_zones.insert(f);
                     }
                 } else if is_active_move {
@@ -27896,6 +27957,7 @@ fn record_visual_step(
                         profile.directed_edges.insert((f, t));
                     }
                 } else if is_explicit_board_action
+                    || is_field_targeting_non_move
                     || step.move_reason == Some(MoveReason::Excavate)
                     || f != CanonicalZone::OnField
                 {

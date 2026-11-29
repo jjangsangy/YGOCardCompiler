@@ -1349,14 +1349,25 @@ fn adversarial_report_dc01_through_dc16_and_all_counterexamples_verified() {
         assert!(gist.role_mask.contains(TacticalRoleTag::Floodgate));
         assert_eq!(gist.recipes[1].summary, "Floodgate restriction");
     }
-    for name in ["Ancient Chant", "Evil HERO Malicious Edge"] {
-        if idx.lookup_card_id_by_name(name).is_some() {
-            let (_, _, steps, gist) = gist_for_name(&idx, name);
-            assert!(!steps
+    if idx.lookup_card_id_by_name("Ancient Chant").is_some() {
+        let (_, _, steps, gist) = gist_for_name(&idx, "Ancient Chant");
+        assert!(!steps
+            .iter()
+            .any(|s| s.move_reason == Some(MoveReason::Tribute)));
+        assert!(!gist.role_mask.contains(TacticalRoleTag::TributeRemoval));
+    }
+    if idx
+        .lookup_card_id_by_name("Evil HERO Malicious Edge")
+        .is_some()
+    {
+        let (_, _, steps, gist) = gist_for_name(&idx, "Evil HERO Malicious Edge");
+        assert!(
+            steps
                 .iter()
-                .any(|s| s.move_reason == Some(MoveReason::Tribute)));
-            assert!(!gist.role_mask.contains(TacticalRoleTag::TributeRemoval));
-        }
+                .any(|s| s.move_reason == Some(MoveReason::Tribute)),
+            "Evil HERO Malicious Edge ('with 1 Tribute') must emit MoveReason::Tribute"
+        );
+        assert!(!gist.role_mask.contains(TacticalRoleTag::TributeRemoval));
     }
 
     // DC-11: Procedural Block::SummonCondition Nomi/Semi-Nomi monsters (`Anubis the Last Judge`, `Archnemeses Protos`, `Aqua Spirit`)
@@ -3110,7 +3121,7 @@ fn defect_classes_dce1_through_dce12_verified() {
         );
     assert_eq!(
         armory_gist.recipes[0].summary,
-        "Search from Deck, then Equip from Deck"
+        "Search from Deck, then Equip from hand"
     );
 
     let (_, _, _, armored_xyz_gist) = gist_from_card(
@@ -3773,7 +3784,7 @@ fn defect_classes_dcf1_through_dcf14_verified() {
     assert!(!bingo_gist.recipes[0].summary.contains("Blue-Eyes"));
     assert_eq!(
         bingo_gist.recipes[0].summary,
-        "Reveal from Deck + Search from Deck + Shuffle into Deck"
+        "Reveal from Deck + Search from Deck + Shuffle Deck"
     );
 
     let (_, _, _, onomato_gist) = gist_from_card(

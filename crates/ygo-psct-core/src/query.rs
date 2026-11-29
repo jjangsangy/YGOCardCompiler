@@ -14324,6 +14324,8 @@ pub fn resolve_step_controllers_with_chunk(
             )
         }) {
             TargetController::AllOnField
+        } else if from_zones.contains(&DuelZone::Banished) {
+            TargetController::Either
         } else {
             TargetController::Any
         }

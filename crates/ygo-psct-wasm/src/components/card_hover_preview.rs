@@ -1764,25 +1764,9 @@ fn render_static_psct_leaves(
         for (leaf_idx, leaf) in leaves.iter().enumerate() {
             {
                 let text = leaf.span.slice(raw_text);
-                let is_self = match &leaf.entity {
-                    EntitySpan::Card { id, name } => {
-                        (card_id != 0 && *id == card_id)
-                            || (!card_name.is_empty() && name.eq_ignore_ascii_case(card_name))
-                            || (card_id == 0 && card_name.is_empty())
-                    }
-                    EntitySpan::Archetype { name, .. } => {
-                        (!card_name.is_empty() && name.eq_ignore_ascii_case(card_name))
-                            || (card_id == 0 && card_name.is_empty())
-                    }
-                    _ => false,
-                };
-                let is_suppressed_ref = matches!(
-                    leaf.entity,
-                    EntitySpan::Card { .. } | EntitySpan::Archetype { .. }
-                ) && (ygo_psct_core::db::is_negative_or_excluded_card_reference(
-                    raw_text, leaf.span,
-                ) || (is_self
-                    && ygo_psct_core::db::is_restriction_self_reference(raw_text, leaf.span)));
+                let is_suppressed_ref = ygo_psct_core::entity_query::is_leaf_suppressed_ref(
+                    raw_text, leaf, card_id, card_name,
+                );
 
                 if is_suppressed_ref {
                     rsx! {

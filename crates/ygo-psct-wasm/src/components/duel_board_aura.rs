@@ -1,7 +1,8 @@
 use crate::components::duel_board::{
-    board_zone_spec, compute_floating_badge_width, resolve_collision_free_badge_pos, BadgeRect,
-    BoardZoneSpec, CenterStageOverlay, CARD_SLOT_H, CARD_SLOT_W, CHAIN_LINK_NODE_CX,
-    CHAIN_LINK_NODE_CY, PLAYER_5SLOT_X, PLAYMAT_CENTER_X, PLAYMAT_CENTER_Y, PLAYMAT_HEIGHT,
+    board_zone_spec, compute_floating_badge_width, emz_slot_for_side,
+    resolve_collision_free_badge_pos, BadgeRect, BoardZoneSpec, CenterStageOverlay, EmzSlotSpec,
+    CARD_SLOT_H, CARD_SLOT_W, CHAIN_LINK_NODE_CX, CHAIN_LINK_NODE_CY, EMZ_SLOTS, FLANK_CARD_H,
+    FLANK_CARD_W, PLAYER_5SLOT_X, PLAYMAT_CENTER_X, PLAYMAT_CENTER_Y, PLAYMAT_HEIGHT,
     PLAYMAT_WIDTH,
 };
 use dioxus::prelude::*;
@@ -9,9 +10,10 @@ use ygo_psct_core::visualizer::DuelZone;
 
 // Re-export pure domain types & semantic extractors from `ygo-psct-core` so callers stay clean.
 pub use ygo_psct_core::board_aura::{
-    extract_board_aura_state, extract_modal_branch_group, protection_bit, AuraFloodgateKind,
-    AuraLockSpec, AuraProtectionKind, AuraRedirectDest, AuraRedirectSpec, AuraRuleModifierKind,
-    AuraShieldSpec, BoardAuraState, BoardSide, ModalBranchGroup, ModalBranchMode,
+    extract_board_aura_state, extract_board_aura_state_with_link_markers,
+    extract_modal_branch_group, protection_bit, AuraFloodgateKind, AuraLockSpec,
+    AuraProtectionKind, AuraRedirectDest, AuraRedirectSpec, AuraRuleModifierKind, AuraScope,
+    AuraShieldSpec, AuraShieldTarget, BoardAuraState, BoardSide, ModalBranchGroup, ModalBranchMode,
     ModalBranchOption, SelfOriginKind,
 };
 
@@ -35,15 +37,20 @@ pub struct AuraSummaryItem {
     pub title: &'static str,
     pub detail: &'static str,
     pub zone_tag: String,
+    /// Concise scope-aware chip copy rendered in `#board-aura-status-bar` (e.g.
+    /// `"This Card: No Target • Destroy"`, `"Rule: +1 Normal Summon"`, `"LP Shield: 0 DMG (Your LP)"`).
+    pub chip_label: String,
 }
 
-/// Laid-out SVG geometry for a single protection shield dome.
+/// Laid-out SVG geometry for a single protection shield dome (or compact single-card shield frame).
 #[derive(Debug, Clone, PartialEq)]
 pub struct AuraShieldOverlay {
     pub key: String,
     pub kind: AuraProtectionKind,
     pub side: BoardSide,
     pub zone: DuelZone,
+    pub scope: AuraScope,
+    pub on_emz: bool,
     pub accent_color: &'static str,
     pub badge_x: i32,
     pub badge_y: i32,
@@ -59,6 +66,8 @@ pub struct AuraLockOverlay {
     pub kind: AuraFloodgateKind,
     pub side: BoardSide,
     pub zone: DuelZone,
+    pub scope: AuraScope,
+    pub on_emz: bool,
     pub is_self_lock: bool,
     pub locked_slots: Vec<i32>,
     pub accent_color: &'static str,
@@ -126,6 +135,8 @@ pub struct BoardAuraGeometry {
     pub rule_modifiers: Vec<AuraRuleModifierOverlay>,
     pub origin_beacons: Vec<SelfOriginBeaconOverlay>,
     pub zone_moods: [AuraZoneMood; 16],
+    /// `[player_lp_shielded, opp_lp_shielded]` for `AuraShieldTarget::PlayerLp` damage prevention.
+    pub lp_shields: [bool; 2],
 }
 
 impl BoardAuraGeometry {
@@ -136,6 +147,8 @@ impl BoardAuraGeometry {
             || !self.redirects.is_empty()
             || !self.rule_modifiers.is_empty()
             || !self.origin_beacons.is_empty()
+            || self.lp_shields[0]
+            || self.lp_shields[1]
     }
 }
 
@@ -146,8 +159,9 @@ const fn protection_short_badge(kind: AuraProtectionKind) -> &'static str {
         AuraProtectionKind::TargetImmune => "UNTARGETABLE",
         AuraProtectionKind::DestructionImmune => "INDESTRUCTIBLE",
         AuraProtectionKind::BattleIndestructible => "BATTLE SHIELD",
+        AuraProtectionKind::AttackTargetImmune => "NO ATK TARGET",
         AuraProtectionKind::DestructionReplacement => "DESTROY REPLACE",
-        AuraProtectionKind::DamagePrevention => "DMG SHIELD",
+        AuraProtectionKind::DamagePrevention => "0 DMG",
     }
 }
 
@@ -158,25 +172,59 @@ const fn protection_accent_color(kind: AuraProtectionKind) -> &'static str {
         AuraProtectionKind::TargetImmune => "#38BDF8",
         AuraProtectionKind::DestructionImmune => "#10B981",
         AuraProtectionKind::BattleIndestructible => "#60A5FA",
+        AuraProtectionKind::AttackTargetImmune => "#38BDF8",
         AuraProtectionKind::DestructionReplacement => "#FBBF24",
         AuraProtectionKind::DamagePrevention => "#2DD4BF",
     }
 }
 
 #[inline]
-const fn combined_protection_badge(primary: AuraProtectionKind, mask: u8) -> &'static str {
+const fn combined_protection_badge(
+    primary: AuraProtectionKind,
+    mask: u8,
+    scope: AuraScope,
+) -> &'static str {
     let has_target = (mask & protection_bit(AuraProtectionKind::TargetImmune)) != 0;
     let has_destroy = (mask & protection_bit(AuraProtectionKind::DestructionImmune)) != 0;
     let has_battle = (mask & protection_bit(AuraProtectionKind::BattleIndestructible)) != 0;
+    let has_atk_target = (mask & protection_bit(AuraProtectionKind::AttackTargetImmune)) != 0;
     let has_unaffected = (mask & protection_bit(AuraProtectionKind::Unaffected)) != 0;
     let has_replace = (mask & protection_bit(AuraProtectionKind::DestructionReplacement)) != 0;
 
-    if has_unaffected {
+    if matches!(scope, AuraScope::SingleCard) {
+        if has_unaffected {
+            "THIS CARD: UNAFFECTED"
+        } else if has_target && has_destroy && has_battle {
+            "THIS CARD: FULL AEGIS"
+        } else if has_target && has_destroy {
+            "THIS CARD: NO TARGET • DESTROY"
+        } else if has_target && has_atk_target {
+            "THIS CARD: NO TARGET • ATK"
+        } else if has_target && has_battle {
+            "THIS CARD: NO TARGET • BATTLE"
+        } else if has_destroy && has_battle {
+            "THIS CARD: NO BATTLE • EFFECT"
+        } else if has_replace {
+            "THIS CARD: DESTROY REPLACE"
+        } else {
+            match primary {
+                AuraProtectionKind::Unaffected => "THIS CARD: UNAFFECTED",
+                AuraProtectionKind::TargetImmune => "THIS CARD: UNTARGETABLE",
+                AuraProtectionKind::DestructionImmune => "THIS CARD: INDESTRUCTIBLE",
+                AuraProtectionKind::BattleIndestructible => "THIS CARD: BATTLE SHIELD",
+                AuraProtectionKind::AttackTargetImmune => "THIS CARD: NO ATK TARGET",
+                AuraProtectionKind::DestructionReplacement => "THIS CARD: DESTROY REPLACE",
+                AuraProtectionKind::DamagePrevention => "0 DMG",
+            }
+        }
+    } else if has_unaffected {
         "UNAFFECTED"
     } else if has_target && has_destroy && has_battle {
         "FULL AEGIS"
     } else if has_target && has_destroy {
         "NO TARGET • DESTROY"
+    } else if has_target && has_atk_target {
+        "NO TARGET • ATK"
     } else if has_target && has_battle {
         "NO TARGET • BATTLE"
     } else if has_destroy && has_battle {
@@ -190,7 +238,7 @@ const fn combined_protection_badge(primary: AuraProtectionKind, mask: u8) -> &'s
 
 #[inline]
 pub const fn shield_badge_label(sh: &AuraShieldSpec) -> &'static str {
-    combined_protection_badge(sh.primary_kind, sh.flags_mask)
+    combined_protection_badge(sh.primary_kind, sh.flags_mask, sh.scope)
 }
 
 #[inline]
@@ -199,8 +247,10 @@ const fn floodgate_short_badge(kind: AuraFloodgateKind) -> &'static str {
         AuraFloodgateKind::ZoneLock => "ZONE LOCKED",
         AuraFloodgateKind::SummonLock => "NO SUMMON",
         AuraFloodgateKind::ActivationLock => "NO ACTIVATE",
+        AuraFloodgateKind::EffectNegate => "EFFECTS NEGATED",
         AuraFloodgateKind::BanishLock => "NO BANISH",
         AuraFloodgateKind::AttackLock => "NO ATTACK",
+        AuraFloodgateKind::MaterialLock => "NO MATERIAL",
         AuraFloodgateKind::GenericFloodgate => "FLOODGATE",
     }
 }
@@ -208,7 +258,29 @@ const fn floodgate_short_badge(kind: AuraFloodgateKind) -> &'static str {
 #[inline]
 pub const fn lock_badge_label(lk: &AuraLockSpec) -> &'static str {
     if lk.is_self_lock {
-        "SELF LOCK"
+        if matches!(lk.scope, AuraScope::SingleCard) {
+            match lk.kind {
+                AuraFloodgateKind::AttackLock => "THIS CARD: NO ATTACK",
+                AuraFloodgateKind::MaterialLock => "THIS CARD: NO MATERIAL",
+                AuraFloodgateKind::SummonLock => "THIS CARD: NO SUMMON",
+                AuraFloodgateKind::ActivationLock => "THIS CARD: NO ACTIVATE",
+                AuraFloodgateKind::EffectNegate => "THIS CARD: NEGATED",
+                AuraFloodgateKind::BanishLock => "THIS CARD: NO BANISH",
+                AuraFloodgateKind::ZoneLock | AuraFloodgateKind::GenericFloodgate => {
+                    "THIS CARD: LOCKED"
+                }
+            }
+        } else {
+            match lk.kind {
+                AuraFloodgateKind::SummonLock => "SELF: NO SUMMON",
+                AuraFloodgateKind::AttackLock => "SELF: NO ATTACK",
+                AuraFloodgateKind::ActivationLock => "SELF: NO ACTIVATE",
+                AuraFloodgateKind::EffectNegate => "SELF: NEGATED",
+                AuraFloodgateKind::BanishLock => "SELF: NO BANISH",
+                AuraFloodgateKind::MaterialLock => "SELF: NO MATERIAL",
+                AuraFloodgateKind::ZoneLock | AuraFloodgateKind::GenericFloodgate => "SELF LOCK",
+            }
+        }
     } else if matches!(lk.kind, AuraFloodgateKind::ZoneLock) {
         match lk.locked_slot_count {
             3 => "LOCK ×3",
@@ -272,11 +344,25 @@ fn format_zone_tag_for_sides(sides: &[BoardSide], zone: DuelZone) -> String {
         DuelZone::Banished => "Banished",
     };
     if sides.len() == 2 {
-        format!("Both {z}s")
+        if zone == DuelZone::Banished {
+            "Both Banished Zones".to_string()
+        } else {
+            format!("Both {z}s")
+        }
     } else if sides.first() == Some(&BoardSide::Opponent) {
         format!("Opp {z}")
     } else {
         format!("Your {z}")
+    }
+}
+
+fn format_lp_tag_for_sides(sides: &[BoardSide]) -> String {
+    if sides.len() == 2 {
+        "Both LPs".to_string()
+    } else if sides.first() == Some(&BoardSide::Opponent) {
+        "Opp LP".to_string()
+    } else {
+        "Your LP".to_string()
     }
 }
 
@@ -293,15 +379,18 @@ pub fn count_aura_summary_items(state: &BoardAuraState) -> usize {
             prev.kind == lock.kind
                 && prev.zone == lock.zone
                 && prev.is_self_lock == lock.is_self_lock
+                && prev.scope == lock.scope
         });
         if !already_counted {
             count += 1;
         }
     }
     for (idx, shield) in state.shields.iter().enumerate() {
-        let already_counted = state.shields[..idx]
-            .iter()
-            .any(|prev| prev.flags_mask == shield.flags_mask && prev.zone == shield.zone);
+        let already_counted = state.shields[..idx].iter().any(|prev| {
+            prev.flags_mask == shield.flags_mask
+                && prev.target == shield.target
+                && prev.scope == shield.scope
+        });
         if !already_counted {
             count += 1;
         }
@@ -351,90 +440,152 @@ pub fn build_aura_summary_items(state: &BoardAuraState) -> Vec<AuraSummaryItem> 
                     "Cards leaving the field are shunted into the Deck instead of the GY.",
                 ),
             };
+            let chip_label = format!("Redirect: {zone_tag}");
             items.push(AuraSummaryItem {
                 badge_label: "Redirect",
                 badge_class: "step-badge-aura-redirect",
                 title,
                 detail,
                 zone_tag,
+                chip_label,
             });
         }
     }
 
-    // 2. Floodgates & Zone Locks (group by (kind, zone, is_self_lock))
+    // 2. Floodgates & Zone Locks (group by (kind, zone, is_self_lock, scope))
     for (idx, lock) in state.locks.iter().enumerate() {
         let already_emitted = state.locks[..idx].iter().any(|prev| {
             prev.kind == lock.kind
                 && prev.zone == lock.zone
                 && prev.is_self_lock == lock.is_self_lock
+                && prev.scope == lock.scope
         });
         if already_emitted {
             continue;
         }
         let mut sides_buf = [BoardSide::Player; 2];
         let mut sides_len = 0usize;
+        let mut total_locked_slots: u8 = 0;
         for l in &state.locks {
             if l.kind == lock.kind
                 && l.zone == lock.zone
                 && l.is_self_lock == lock.is_self_lock
+                && l.scope == lock.scope
                 && sides_len < 2
             {
                 sides_buf[sides_len] = l.side;
                 sides_len += 1;
+                total_locked_slots = total_locked_slots.saturating_add(l.locked_slot_count);
             }
         }
-        let mut zone_tag = format_zone_tag_for_sides(&sides_buf[..sides_len], lock.zone);
-        if lock.kind == AuraFloodgateKind::ZoneLock && lock.locked_slot_count > 0 {
-            zone_tag.push_str(" (×");
-            zone_tag.push(char::from(b'0' + lock.locked_slot_count.min(5)));
-            zone_tag.push(')');
-        }
-        let (badge_label, badge_class, title, detail) = if lock.is_self_lock {
-            (
-                "Self-Lock",
-                "step-badge-aura-selflock",
-                "Self-Imposed Restriction",
-                "Restricts your own summons, activations, or attacks while active.",
+        let mut zone_tag = if lock.scope == AuraScope::SingleCard {
+            format!(
+                "1 Card ({})",
+                format_zone_tag_for_sides(&sides_buf[..sides_len], lock.zone)
             )
         } else {
-            match lock.kind {
+            format_zone_tag_for_sides(&sides_buf[..sides_len], lock.zone)
+        };
+        if lock.kind == AuraFloodgateKind::ZoneLock && total_locked_slots > 0 {
+            zone_tag.push_str(" (×");
+            zone_tag.push(char::from(b'0' + total_locked_slots.min(5)));
+            zone_tag.push(')');
+        }
+        let (badge_label, badge_class, title, detail, chip_label) = if lock.is_self_lock {
+            let (t, d) = if lock.scope == AuraScope::SingleCard {
+                match lock.kind {
+                    AuraFloodgateKind::AttackLock => (
+                        "Single-Card Attack Restriction",
+                        "This card cannot attack (or cannot attack directly) while active.",
+                    ),
+                    AuraFloodgateKind::MaterialLock => (
+                        "Single-Card Material Restriction",
+                        "This card cannot be used as Summon Material under its restriction.",
+                    ),
+                    _ => (
+                        "Single-Card Self-Restriction",
+                        "Restricts this card's actions while active.",
+                    ),
+                }
+            } else {
+                match lock.kind {
+                    AuraFloodgateKind::SummonLock => (
+                        "Self Summon Restriction",
+                        "Restricts your own Summons while active.",
+                    ),
+                    AuraFloodgateKind::ActivationLock => (
+                        "Self Activation Restriction",
+                        "Prevents you from activating cards or effects in this zone.",
+                    ),
+                    AuraFloodgateKind::AttackLock => (
+                        "Self Attack Restriction",
+                        "Prevents your monsters from declaring attacks while active.",
+                    ),
+                    _ => (
+                        "Self-Imposed Restriction",
+                        "Restricts your own summons, activations, or attacks while active.",
+                    ),
+                }
+            };
+            let chip = if lock.scope == AuraScope::SingleCard {
+                match lock.kind {
+                    AuraFloodgateKind::AttackLock => "This Card: Cannot Attack".to_string(),
+                    AuraFloodgateKind::MaterialLock => "This Card: No Material".to_string(),
+                    _ => format!("{}: {zone_tag}", lock_badge_label(lock)),
+                }
+            } else {
+                format!("{}: {zone_tag}", lock_badge_label(lock))
+            };
+            ("Self-Lock", "step-badge-aura-selflock", t, d, chip)
+        } else {
+            let (bl, t, d) = match lock.kind {
                 AuraFloodgateKind::ZoneLock => (
                     "Zone Lock",
-                    "step-badge-aura-lock",
                     "Unusable Card Zones",
                     "Selected board slots are sealed and cannot be used.",
                 ),
                 AuraFloodgateKind::SummonLock => (
                     "Floodgate",
-                    "step-badge-aura-lock",
                     "Summon Restriction Barrier",
                     "Restricts Special or Normal Summons across the affected zones.",
                 ),
                 AuraFloodgateKind::ActivationLock => (
                     "Floodgate",
-                    "step-badge-aura-lock",
-                    "Activation / Effect Lock",
-                    "Blocks or negates card activations and effects across the locked zones.",
+                    "Activation Lock Barrier",
+                    "Prevents activating cards or effects across the locked zones.",
+                ),
+                AuraFloodgateKind::EffectNegate => (
+                    "Floodgate",
+                    "Continuous Effect Negation",
+                    "Negates face-up card effects across the affected zone (cards can still activate).",
                 ),
                 AuraFloodgateKind::BanishLock => (
                     "Floodgate",
-                    "step-badge-aura-lock",
                     "Banish / GY Lockdown",
                     "Prevents banishing or moving cards out of the affected zone.",
                 ),
                 AuraFloodgateKind::AttackLock => (
                     "Floodgate",
-                    "step-badge-aura-lock",
                     "Attack Restriction Barrier",
                     "Prevents monsters in the affected zone from declaring attacks.",
                 ),
+                AuraFloodgateKind::MaterialLock => (
+                    "Floodgate",
+                    "Material Usage Restriction",
+                    "Prevents affected cards from being used as Summon Material.",
+                ),
                 AuraFloodgateKind::GenericFloodgate => (
                     "Floodgate",
-                    "step-badge-aura-lock",
                     "Continuous Floodgate Lock",
                     "Enforces an active board-wide restriction while face-up.",
                 ),
-            }
+            };
+            let chip = if lock.kind == AuraFloodgateKind::ZoneLock {
+                format!("Zone Lock: {zone_tag}")
+            } else {
+                format!("{}: {zone_tag}", floodgate_short_badge(lock.kind))
+            };
+            (bl, "step-badge-aura-lock", t, d, chip)
         };
         items.push(AuraSummaryItem {
             badge_label,
@@ -442,83 +593,210 @@ pub fn build_aura_summary_items(state: &BoardAuraState) -> Vec<AuraSummaryItem> 
             title,
             detail,
             zone_tag,
+            chip_label,
         });
     }
 
-    // 3. Protections (group by (flags_mask, zone))
+    // 3. Protections (group by (flags_mask, target, scope))
     for (idx, shield) in state.shields.iter().enumerate() {
-        let already_emitted = state.shields[..idx]
-            .iter()
-            .any(|prev| prev.flags_mask == shield.flags_mask && prev.zone == shield.zone);
+        let already_emitted = state.shields[..idx].iter().any(|prev| {
+            prev.flags_mask == shield.flags_mask
+                && prev.target == shield.target
+                && prev.scope == shield.scope
+        });
         if already_emitted {
             continue;
         }
         let mut sides_buf = [BoardSide::Player; 2];
         let mut sides_len = 0usize;
         for s in &state.shields {
-            if s.flags_mask == shield.flags_mask && s.zone == shield.zone && sides_len < 2 {
+            if s.flags_mask == shield.flags_mask
+                && s.target == shield.target
+                && s.scope == shield.scope
+                && sides_len < 2
+            {
                 sides_buf[sides_len] = s.side;
                 sides_len += 1;
             }
         }
-        let zone_tag = format_zone_tag_for_sides(&sides_buf[..sides_len], shield.zone);
+        let is_single = shield.scope == AuraScope::SingleCard;
+        let zone_tag = match shield.target {
+            AuraShieldTarget::PlayerLp => format_lp_tag_for_sides(&sides_buf[..sides_len]),
+            AuraShieldTarget::Zone(z) => {
+                if is_single {
+                    format!(
+                        "1 Card ({})",
+                        format_zone_tag_for_sides(&sides_buf[..sides_len], z)
+                    )
+                } else {
+                    format_zone_tag_for_sides(&sides_buf[..sides_len], z)
+                }
+            }
+        };
         let (title, detail) = match shield.primary_kind {
-            AuraProtectionKind::Unaffected => (
-                "Unaffected Immunity Aura",
-                "Protected cards are unaffected by other card effects.",
-            ),
-            AuraProtectionKind::DestructionReplacement => (
-                "Destruction Replacement Shield",
-                "Intercepts destruction by applying an alternative replacement action.",
-            ),
-            AuraProtectionKind::TargetImmune => (
-                "Targeting Protection Aegis",
-                "Protected cards cannot be targeted by card effects.",
-            ),
-            AuraProtectionKind::DestructionImmune => (
-                "Effect Destruction Shield",
-                "Protected cards cannot be destroyed by card effects.",
-            ),
-            AuraProtectionKind::BattleIndestructible => (
-                "Battle Immunity Shield",
-                "Protected monsters cannot be destroyed by battle or targeted for attacks.",
-            ),
+            AuraProtectionKind::Unaffected => {
+                if is_single {
+                    (
+                        "Single-Card Immunity Aura",
+                        "This card is unaffected by other card effects.",
+                    )
+                } else {
+                    (
+                        "Unaffected Immunity Aura",
+                        "Protected cards are unaffected by other card effects.",
+                    )
+                }
+            }
+            AuraProtectionKind::DestructionReplacement => {
+                if is_single {
+                    (
+                        "Single-Card Destruction Replacement",
+                        "Intercepts this card's destruction by applying an alternative action.",
+                    )
+                } else {
+                    (
+                        "Destruction Replacement Shield",
+                        "Intercepts destruction by applying an alternative replacement action.",
+                    )
+                }
+            }
+            AuraProtectionKind::TargetImmune => {
+                if is_single {
+                    (
+                        "Single-Card Targeting Protection",
+                        "This card cannot be targeted by card effects.",
+                    )
+                } else {
+                    (
+                        "Targeting Protection Aegis",
+                        "Protected cards cannot be targeted by card effects.",
+                    )
+                }
+            }
+            AuraProtectionKind::DestructionImmune => {
+                if is_single {
+                    (
+                        "Single-Card Destruction Shield",
+                        "This card cannot be destroyed by card effects.",
+                    )
+                } else {
+                    (
+                        "Effect Destruction Shield",
+                        "Protected cards cannot be destroyed by card effects.",
+                    )
+                }
+            }
+            AuraProtectionKind::BattleIndestructible => {
+                if is_single {
+                    (
+                        "Single-Card Battle Immunity",
+                        "This monster cannot be destroyed by battle.",
+                    )
+                } else {
+                    (
+                        "Battle Immunity Shield",
+                        "Protected monsters cannot be destroyed by battle.",
+                    )
+                }
+            }
+            AuraProtectionKind::AttackTargetImmune => {
+                if is_single {
+                    (
+                        "Single-Card Attack-Target Shield",
+                        "Monsters cannot target this card for attacks.",
+                    )
+                } else {
+                    (
+                        "Attack-Target Protection",
+                        "Opponent's monsters cannot target protected monsters for attacks.",
+                    )
+                }
+            }
             AuraProtectionKind::DamagePrevention => (
-                "Damage Prevention Barrier",
-                "Prevents incoming battle or effect damage.",
+                "LP Damage Prevention Barrier",
+                "Prevents incoming battle or effect damage to Life Points.",
             ),
         };
+        let is_linked = matches!(shield.scope, AuraScope::LinkedSlots(_));
+        let short_kind = combined_protection_badge(
+            shield.primary_kind,
+            shield.flags_mask,
+            AuraScope::EntireZone,
+        );
+        let zone_tag = if is_linked {
+            let linked_sides = &sides_buf[..sides_len];
+            if linked_sides.len() == 2 {
+                "Both Linked Monster Zones".to_string()
+            } else if linked_sides.first() == Some(&BoardSide::Opponent) {
+                "Opp Linked Monster Zones".to_string()
+            } else {
+                "Your Linked Monster Zones".to_string()
+            }
+        } else {
+            zone_tag
+        };
+        let chip_label = match shield.target {
+            AuraShieldTarget::PlayerLp => format!("LP Shield: 0 DMG ({zone_tag})"),
+            AuraShieldTarget::Zone(_) => {
+                if is_single {
+                    format!("This Card: {short_kind}")
+                } else if is_linked {
+                    format!("Linked: {short_kind}")
+                } else {
+                    format!("{short_kind}: {zone_tag}")
+                }
+            }
+        };
         items.push(AuraSummaryItem {
-            badge_label: "Protection",
+            badge_label: if shield.target == AuraShieldTarget::PlayerLp {
+                "LP Shield"
+            } else if is_single {
+                "1-Card Shield"
+            } else if is_linked {
+                "Linked Shield"
+            } else {
+                "Protection"
+            },
             badge_class: "step-badge-aura-shield",
             title,
             detail,
             zone_tag,
+            chip_label,
         });
     }
 
     // 4. Chain & Rule Modifiers
     for &rule in &state.rule_modifiers {
-        let (title, detail, zone_tag) = match rule {
+        let (title, detail, zone_tag, chip_label) = match rule {
             AuraRuleModifierKind::Unrespondable => (
                 "Unrespondable Chain Lock",
                 "Cards or effects cannot be activated in response to this activation.",
                 "Center Stage • Chain",
+                "Rule: Unrespondable",
             ),
             AuraRuleModifierKind::ExtraNormalSummon => (
                 "Extra Normal Summon (+1 NS)",
                 "Grants an additional Normal Summon/Set this turn.",
                 "Your Monster Zone",
+                "Rule: +1 Normal Summon",
             ),
             AuraRuleModifierKind::TrapFromHand => (
                 "Fast-Track Hand Trap Activation",
                 "Can be activated directly from your hand under its condition.",
                 "Your Hand → S/T Zone",
+                "Rule: Activate Trap from Hand",
+            ),
+            AuraRuleModifierKind::SpellFromHand => (
+                "Fast-Track Hand Spell Activation",
+                "Can activate Spell Cards directly from your hand under its condition.",
+                "Your Hand → S/T Zone",
+                "Rule: Activate Spell from Hand",
             ),
             AuraRuleModifierKind::TrapSetTurn => (
                 "Same-Turn Set Trap Activation",
                 "Allows activating a Trap Card the same turn it was Set.",
                 "Your Spell & Trap Zone",
+                "Rule: Set-Turn Trap Activation",
             ),
         };
         items.push(AuraSummaryItem {
@@ -527,18 +805,21 @@ pub fn build_aura_summary_items(state: &BoardAuraState) -> Vec<AuraSummaryItem> 
             title,
             detail,
             zone_tag: zone_tag.to_string(),
+            chip_label: chip_label.to_string(),
         });
     }
 
     // 5. Self-Activation Origin Beacons
     for &origin in &state.origin_beacons {
         let zone_tag = format_zone_tag_for_sides(&[BoardSide::Player], origin.duel_zone());
+        let chip_label = format!("Origin: {zone_tag}");
         items.push(AuraSummaryItem {
             badge_label: "Origin",
             badge_class: "step-badge-aura-origin",
             title: "Self-Activation Origin Zone",
             detail: "This card activates or triggers directly from this zone.",
             zone_tag,
+            chip_label,
         });
     }
 
@@ -563,15 +844,105 @@ pub fn locked_slot_xs(side: BoardSide, count: u8) -> Vec<i32> {
         .collect()
 }
 
+/// Computes exact 180° point-symmetric Main Monster Zone slot X centers for a `LinkedSlots(mask)` bitmask.
+pub fn linked_slot_xs(side: BoardSide, mask: u8) -> Vec<i32> {
+    let mut xs = Vec::with_capacity(3);
+    for (idx, &slot_x) in PLAYER_5SLOT_X.iter().enumerate() {
+        if (mask & (1 << idx)) != 0 {
+            let x = match side {
+                BoardSide::Player => slot_x,
+                BoardSide::Opponent => PLAYMAT_WIDTH - slot_x,
+            };
+            xs.push(x);
+        }
+    }
+    xs
+}
+
+#[inline]
+const fn is_single_card_on_multislot(scope: AuraScope, zone: DuelZone) -> bool {
+    matches!(scope, AuraScope::SingleCard)
+        && matches!(zone, DuelZone::MonsterZone | DuelZone::SpellTrapZone)
+}
+
+#[inline]
+const fn is_single_card_on_flank(scope: AuraScope, zone: DuelZone) -> bool {
+    matches!(scope, AuraScope::SingleCard)
+        && matches!(
+            zone,
+            DuelZone::Field
+                | DuelZone::GY
+                | DuelZone::Banished
+                | DuelZone::Deck
+                | DuelZone::ExtraDeck
+        )
+}
+
+#[inline]
+const fn is_sub_zone_scope_on_multislot(scope: AuraScope, zone: DuelZone) -> bool {
+    matches!(scope, AuraScope::SingleCard | AuraScope::LinkedSlots(_))
+        && matches!(zone, DuelZone::MonsterZone | DuelZone::SpellTrapZone)
+}
+
+#[inline]
+const fn zone_mood_priority(mood: AuraZoneMood) -> u8 {
+    match mood {
+        AuraZoneMood::None => 0,
+        AuraZoneMood::Origin => 1,
+        AuraZoneMood::SelfLocked => 2,
+        AuraZoneMood::Protected => 3,
+        AuraZoneMood::Redirect => 4,
+        AuraZoneMood::Locked => 5,
+    }
+}
+
+#[inline]
+fn set_zone_mood_with_priority(
+    moods: &mut [AuraZoneMood; 16],
+    side: BoardSide,
+    zone: DuelZone,
+    mood: AuraZoneMood,
+) {
+    let slot = &mut moods[zone_mood_index(side, zone)];
+    if zone_mood_priority(mood) >= zone_mood_priority(*slot) {
+        *slot = mood;
+    }
+}
+
 /// Returns the center `(mid_x, crest_y)` of a protection shield's Aegis crest polygon so both
 /// `pre_reserve_aura_vfx_obstacles` and `render_protection_shield_svg` share the exact same geometry.
 #[inline]
-pub(crate) const fn shield_crest_center(side: BoardSide, zone: DuelZone) -> (i32, i32) {
+pub(crate) const fn shield_crest_center(
+    side: BoardSide,
+    zone: DuelZone,
+    scope: AuraScope,
+    on_emz: bool,
+) -> (i32, i32) {
+    if on_emz && matches!(zone, DuelZone::MonsterZone) && matches!(scope, AuraScope::SingleCard) {
+        let emz = EMZ_SLOTS[emz_slot_for_side(side)];
+        let crest_y = match side {
+            BoardSide::Player => emz.cy - CARD_SLOT_H / 2 + 8,
+            BoardSide::Opponent => emz.cy + CARD_SLOT_H / 2 - 8,
+        };
+        return (emz.cx, crest_y);
+    }
     let spec = board_zone_spec(side, zone);
     let mid_x = spec.x + spec.w / 2;
-    let crest_y = match side {
-        BoardSide::Player => spec.slot_body_y + 20,
-        BoardSide::Opponent => spec.slot_body_y + spec.slot_body_h - 20,
+    let crest_y = if is_sub_zone_scope_on_multislot(scope, zone) {
+        match side {
+            BoardSide::Player => spec.slot_cy - CARD_SLOT_H / 2 + 8,
+            BoardSide::Opponent => spec.slot_cy + CARD_SLOT_H / 2 - 8,
+        }
+    } else if is_single_card_on_flank(scope, zone) {
+        match side {
+            BoardSide::Player => spec.slot_cy - FLANK_CARD_H / 2 + 8,
+            BoardSide::Opponent => spec.slot_cy + FLANK_CARD_H / 2 - 8,
+        }
+    } else {
+        match side {
+            BoardSide::Player => spec.slot_body_y + 20,
+            BoardSide::Opponent => spec.slot_body_y + spec.slot_body_h - 20,
+        }
     };
     (mid_x, crest_y)
 }
@@ -580,17 +951,49 @@ pub(crate) const fn shield_crest_center(side: BoardSide, zone: DuelZone) -> (i32
 /// padlock medallion so both `pre_reserve_aura_vfx_obstacles` and `render_lock_barrier_svg` share
 /// the exact same geometry.
 #[inline]
-pub(crate) const fn lock_padlock_center(side: BoardSide, zone: DuelZone) -> (i32, i32) {
+pub(crate) const fn lock_padlock_center(
+    side: BoardSide,
+    zone: DuelZone,
+    scope: AuraScope,
+    on_emz: bool,
+) -> (i32, i32) {
+    if on_emz && matches!(zone, DuelZone::MonsterZone) && matches!(scope, AuraScope::SingleCard) {
+        let emz = EMZ_SLOTS[emz_slot_for_side(side)];
+        let half_w = CARD_SLOT_W / 2 + 3;
+        let half_h = CARD_SLOT_H / 2 + 3;
+        return match side {
+            BoardSide::Player => (emz.cx + half_w - 6, emz.cy - half_h + 6),
+            BoardSide::Opponent => (emz.cx - half_w + 6, emz.cy + half_h - 6),
+        };
+    }
     let spec = board_zone_spec(side, zone);
-    let padlock_x = match side {
-        BoardSide::Player => spec.x + spec.w - 16,
-        BoardSide::Opponent => spec.x + 16,
-    };
-    let padlock_y = match side {
-        BoardSide::Player => spec.slot_body_y + 15,
-        BoardSide::Opponent => spec.slot_body_y + spec.slot_body_h - 15,
-    };
-    (padlock_x, padlock_y)
+    if is_single_card_on_multislot(scope, zone) {
+        let cx = spec.x + spec.w / 2;
+        let half_w = CARD_SLOT_W / 2 + 3;
+        let half_h = CARD_SLOT_H / 2 + 3;
+        match side {
+            BoardSide::Player => (cx + half_w - 6, spec.slot_cy - half_h + 6),
+            BoardSide::Opponent => (cx - half_w + 6, spec.slot_cy + half_h - 6),
+        }
+    } else if is_single_card_on_flank(scope, zone) {
+        let cx = spec.x + spec.w / 2;
+        let half_w = FLANK_CARD_W / 2 + 3;
+        let half_h = FLANK_CARD_H / 2 + 3;
+        match side {
+            BoardSide::Player => (cx + half_w - 6, spec.slot_cy - half_h + 6),
+            BoardSide::Opponent => (cx - half_w + 6, spec.slot_cy + half_h - 6),
+        }
+    } else {
+        let padlock_x = match side {
+            BoardSide::Player => spec.x + spec.w - 16,
+            BoardSide::Opponent => spec.x + 16,
+        };
+        let padlock_y = match side {
+            BoardSide::Player => spec.slot_body_y + 15,
+            BoardSide::Opponent => spec.slot_body_y + spec.slot_body_h - 15,
+        };
+        (padlock_x, padlock_y)
+    }
 }
 
 /// Computes the Center-Stage or corridor obstacle rect for a rule modifier so `build_board_overlays`
@@ -601,17 +1004,19 @@ pub fn pre_reserve_aura_vfx_obstacles(
     center_stage: Option<&CenterStageOverlay>,
     placed_badges: &mut Vec<BadgeRect>,
 ) {
+    let emz_aura_active = has_active_emz_aura(aura);
     for &rule in &aura.rule_modifiers {
         match rule {
             AuraRuleModifierKind::Unrespondable => {
-                let (_, _, rect) = unrespondable_layout(chain_link_active, center_stage);
+                let (_, _, rect) =
+                    unrespondable_layout(chain_link_active, center_stage, emz_aura_active);
                 placed_badges.push(rect);
             }
             AuraRuleModifierKind::ExtraNormalSummon => {
                 let mz = board_zone_spec(BoardSide::Player, DuelZone::MonsterZone);
                 placed_badges.push(BadgeRect::from_center(PLAYMAT_CENTER_X, mz.slot_cy, 62, 54));
             }
-            AuraRuleModifierKind::TrapFromHand => {
+            AuraRuleModifierKind::TrapFromHand | AuraRuleModifierKind::SpellFromHand => {
                 let hand = board_zone_spec(BoardSide::Player, DuelZone::Hand);
                 let st = board_zone_spec(BoardSide::Player, DuelZone::SpellTrapZone);
                 let bolt_cy = (hand.y + 8 + st.slot_cy + 16) / 2;
@@ -619,7 +1024,7 @@ pub fn pre_reserve_aura_vfx_obstacles(
             }
             AuraRuleModifierKind::TrapSetTurn => {
                 let st = board_zone_spec(BoardSide::Player, DuelZone::SpellTrapZone);
-                placed_badges.push(BadgeRect::from_center(PLAYMAT_CENTER_X, st.slot_cy, 58, 52));
+                placed_badges.push(BadgeRect::from_center(PLAYMAT_CENTER_X, st.slot_cy, 60, 72));
             }
         }
     }
@@ -628,8 +1033,17 @@ pub fn pre_reserve_aura_vfx_obstacles(
         placed_badges.push(BadgeRect::from_center(ix, iy, 28, 36));
     }
     for sh in &aura.shields {
-        let (mid_x, crest_y) = shield_crest_center(sh.side, sh.zone);
-        placed_badges.push(BadgeRect::from_center(mid_x, crest_y, 26, 26));
+        if let AuraShieldTarget::Zone(zone) = sh.target {
+            if let AuraScope::LinkedSlots(mask) = sh.scope {
+                let (_, crest_y) = shield_crest_center(sh.side, zone, sh.scope, false);
+                for sx in linked_slot_xs(sh.side, mask) {
+                    placed_badges.push(BadgeRect::from_center(sx, crest_y, 26, 26));
+                }
+            } else {
+                let (mid_x, crest_y) = shield_crest_center(sh.side, zone, sh.scope, sh.on_emz);
+                placed_badges.push(BadgeRect::from_center(mid_x, crest_y, 26, 26));
+            }
+        }
     }
     for lk in &aura.locks {
         if lk.kind == AuraFloodgateKind::ZoneLock {
@@ -638,7 +1052,7 @@ pub fn pre_reserve_aura_vfx_obstacles(
                 placed_badges.push(BadgeRect::from_center(sx, spec.slot_cy, 22, 22));
             }
         } else {
-            let (px, py) = lock_padlock_center(lk.side, lk.zone);
+            let (px, py) = lock_padlock_center(lk.side, lk.zone, lk.scope, lk.on_emz);
             placed_badges.push(BadgeRect::from_center(px, py, 22, 22));
         }
     }
@@ -651,11 +1065,23 @@ pub fn pre_reserve_aura_vfx_obstacles(
 }
 
 #[inline]
+fn has_active_emz_aura(aura: &BoardAuraState) -> bool {
+    aura.shields.iter().any(|s| {
+        s.on_emz
+            && s.target == AuraShieldTarget::Zone(DuelZone::MonsterZone)
+            && matches!(s.scope, AuraScope::SingleCard)
+    }) || aura.locks.iter().any(|l| {
+        l.on_emz && l.zone == DuelZone::MonsterZone && matches!(l.scope, AuraScope::SingleCard)
+    })
+}
+
+#[inline]
 const fn unrespondable_layout(
     chain_link_active: bool,
     center_stage: Option<&CenterStageOverlay>,
+    emz_aura_active: bool,
 ) -> (i32, i32, BadgeRect) {
-    if !chain_link_active && center_stage.is_none() {
+    if !chain_link_active && center_stage.is_none() && !emz_aura_active {
         let cx = CHAIN_LINK_NODE_CX;
         let cy = CHAIN_LINK_NODE_CY;
         (cx, cy, BadgeRect::from_center(cx, cy, 114, 40))
@@ -667,9 +1093,11 @@ const fn unrespondable_layout(
         let cy = 304;
         (cx, cy, BadgeRect::from_center(cx, cy, 114, 32))
     } else {
+        // Shift into the open right corridor (`x=486..594`, outer glow `481..599`), cleanly
+        // clearing EMZ Left (`..301`), EMZ Right (`..480`), and Player Banished (`602..`).
         let cx = 540;
         let cy = PLAYMAT_CENTER_Y;
-        (cx, cy, BadgeRect::from_center(cx, cy, 114, 40))
+        (cx, cy, BadgeRect::from_center(cx, cy, 108, 40))
     }
 }
 
@@ -702,8 +1130,10 @@ const fn zone_mood_index(side: BoardSide, zone: DuelZone) -> usize {
     }
 }
 
-/// Searches for a collision-free badge center strictly inside the owning zone's slot body
-/// before falling back to global `resolve_collision_free_badge_pos`.
+/// Searches for a collision-free badge center strictly inside the owning zone's slot body,
+/// then along the owning-side MMZ / EMZ border corridor, and finally within a strictly
+/// owning-side half-board fallback band so zone-attached aura pills never cross `PLAYMAT_CENTER_Y`
+/// into the opponent's half or drop into a non-owning Hand / HUD band.
 fn resolve_zone_attached_badge_pos(
     spec: &BoardZoneSpec,
     ideal_cx: i32,
@@ -793,9 +1223,386 @@ fn resolve_zone_attached_badge_pos(
         if let Some(pos) = best_pos {
             return pos;
         }
+    } else if spec.slot_count == 1 && bw > spec.w - 12 && min_cy <= max_cy {
+        // Narrow single-slot flank zones (e.g., `FIELD` with width 96px vs `THIS CARD: INDESTRUCTIBLE`
+        // width 158px): keep the pill anchored vertically to the zone's body or bottom/top edge
+        // (`y = 478..496` on Player FIELD clears Slot 1's `422..476` pulse AND the `496..` S/T rim)
+        // and horizontally clamped to the playmat margin (`[14 + bw/2 .. PLAYMAT_WIDTH - 14 - bw/2]`)
+        // so it stays visually attached to `FIELD` instead of escaping into `SPELL / TRAP ZONES`.
+        let playmat_min_cx = 14 + bw / 2;
+        let playmat_max_cx = PLAYMAT_WIDTH - 14 - bw / 2;
+        let base_cx = ideal_cx.clamp(playmat_min_cx, playmat_max_cx);
+        let edge_cy = if spec.y >= PLAYMAT_CENTER_Y {
+            (spec.y + spec.h - 1).min(PLAYMAT_HEIGHT - 14 - bh / 2)
+        } else {
+            (spec.y + 1).max(14 + bh / 2)
+        };
+        let is_valid_anchored = |cx: i32, cy: i32, obs_pad: i32, pl_pad: i32| -> bool {
+            if cx < playmat_min_cx
+                || cx > playmat_max_cx
+                || cy < 14 + bh / 2
+                || cy > PLAYMAT_HEIGHT - 14 - bh / 2
+            {
+                return false;
+            }
+            let rect = BadgeRect::from_center(cx, cy, bw, bh);
+            // Must still overlap the owning zone horizontally so the badge stays visually anchored.
+            if rect.x + rect.w <= spec.x + 12 || rect.x >= spec.x + spec.w - 12 {
+                return false;
+            }
+            for obs in obstacles {
+                if rect.intersects(obs, obs_pad) {
+                    return false;
+                }
+            }
+            for pl in placed {
+                if rect.intersects(pl, pl_pad) {
+                    return false;
+                }
+            }
+            true
+        };
+        let y_candidates = [
+            (max_cy, 1, 3),
+            (ideal_cy.clamp(min_cy, max_cy), 1, 3),
+            (min_cy, 1, 3),
+            (spec.slot_cy.clamp(min_cy, max_cy), 1, 3),
+            (edge_cy, 0, 1),
+            ((max_cy - 10).clamp(min_cy, max_cy), 1, 2),
+            ((min_cy + 10).clamp(min_cy, max_cy), 1, 2),
+        ];
+        const ANCHOR_DX: [i32; 5] = [0, 12, -12, 24, -24];
+        for &(cy, obs_pad, pl_pad) in &y_candidates {
+            for &dx in &ANCHOR_DX {
+                let cx = (base_cx + dx).clamp(playmat_min_cx, playmat_max_cx);
+                if is_valid_anchored(cx, cy, obs_pad, pl_pad) {
+                    return (cx, cy);
+                }
+            }
+        }
     }
 
-    resolve_collision_free_badge_pos(ideal_cx, ideal_cy, bw, bh, obstacles, placed)
+    // 2. Owning-side MMZ / EMZ border corridor (`y = 384` directly above Player MMZ,
+    //    `y = 296` directly below Opp MMZ), keeping crowded Monster Zone aura pills visually
+    //    attached to their owning Monster Zone instead of drifting across the board.
+    let side = spec.key.side;
+    let is_hand_zone = spec.key.zone == DuelZone::Hand;
+    let playmat_min_cx = 14 + bw / 2;
+    let playmat_max_cx = PLAYMAT_WIDTH - 14 - bw / 2;
+
+    if spec.key.zone == DuelZone::MonsterZone {
+        let corr_min_cx = (122 + bw / 2).max(playmat_min_cx);
+        let corr_max_cx = (598 - bw / 2).min(playmat_max_cx);
+        let corr_y = match side {
+            BoardSide::Player => EMZ_SLOTS[0].y + EMZ_SLOTS[0].h + bh / 2,
+            BoardSide::Opponent => EMZ_SLOTS[0].y - bh / 2,
+        };
+        if corr_min_cx <= corr_max_cx {
+            let is_valid_corridor = |cx: i32| -> bool {
+                if cx < corr_min_cx || cx > corr_max_cx {
+                    return false;
+                }
+                let rect = BadgeRect::from_center(cx, corr_y, bw, bh);
+                for obs in obstacles {
+                    // On Player side, there is no "EMZ" label below the EMZ slots (`y = 375..377`),
+                    // so clip the EMZ obstacle bottom padding to the physical slot (`305..375`)
+                    // matching `resolve_emz_attached_badge_pos`. On Opponent side, preserve the
+                    // top `"EMZ"` label area (`293..305`) so badges never obscure `"EMZ"` text.
+                    let effective_obs = if side == BoardSide::Player
+                        && EMZ_SLOTS
+                            .iter()
+                            .any(|s| BadgeRect::new(s.x, s.y - 12, s.w, s.h + 14) == *obs)
+                    {
+                        BadgeRect::new(obs.x, EMZ_SLOTS[0].y, obs.w, EMZ_SLOTS[0].h)
+                    } else {
+                        *obs
+                    };
+                    if rect.intersects(&effective_obs, 0) {
+                        return false;
+                    }
+                }
+                for pl in placed {
+                    if rect.intersects(pl, 4) {
+                        return false;
+                    }
+                }
+                true
+            };
+            const CORR_DX_STEPS: [i32; 25] = [
+                0, -24, 24, -48, 48, -72, 72, -96, 96, -120, 120, -144, 144, -160, 160, -176, 176,
+                -196, 196, -216, 216, -236, 236, -256, 256,
+            ];
+            let mut best_corr: Option<(i32, i32)> = None;
+            let mut best_corr_cost = i64::MAX;
+            for &dx in &CORR_DX_STEPS {
+                let cx = (ideal_cx + dx).clamp(corr_min_cx, corr_max_cx);
+                if is_valid_corridor(cx) {
+                    let ddx = (cx - ideal_cx) as i64;
+                    let out_of_mz =
+                        i64::from(cx - bw / 2 < spec.x || cx + bw / 2 > spec.x + spec.w);
+                    let cost = ddx * ddx + out_of_mz * 100_000;
+                    if cost < best_corr_cost {
+                        best_corr_cost = cost;
+                        best_corr = Some((cx, corr_y));
+                    }
+                }
+            }
+            if let Some(pos) = best_corr {
+                return pos;
+            }
+        }
+    }
+
+    // 3. Strictly owning-side half-board fallback: NEVER cross `PLAYMAT_CENTER_Y` into the
+    //    opponent's half and (for non-Hand zones) NEVER invade the owning player's Hand / LP /
+    //    Phase HUD band (`y >= 598` on Player, `y <= 82` on Opponent).
+    let (band_min_cy, band_max_cy, safe_bands_y): (i32, i32, [i32; 9]) = match (side, is_hand_zone)
+    {
+        (BoardSide::Player, false) => {
+            let hand_top = board_zone_spec(BoardSide::Player, DuelZone::Hand).y;
+            (
+                PLAYMAT_CENTER_Y + bh / 2,
+                hand_top - 2 - bh / 2,
+                [384, 364, 349, 424, 449, 474, 524, 551, 574],
+            )
+        }
+        (BoardSide::Opponent, false) => {
+            let opp_hand = board_zone_spec(BoardSide::Opponent, DuelZone::Hand);
+            let opp_hand_bottom = opp_hand.y + opp_hand.h;
+            (
+                opp_hand_bottom + 2 + bh / 2,
+                PLAYMAT_CENTER_Y - bh / 2,
+                [296, 316, 331, 256, 231, 206, 156, 129, 106],
+            )
+        }
+        (BoardSide::Player, true) => (
+            PLAYMAT_CENTER_Y + bh / 2,
+            PLAYMAT_HEIGHT - 14 - bh / 2,
+            [643, 625, 657, 574, 551, 524, 474, 449, 424],
+        ),
+        (BoardSide::Opponent, true) => (
+            14 + bh / 2,
+            PLAYMAT_CENTER_Y - bh / 2,
+            [37, 55, 23, 106, 129, 156, 206, 231, 256],
+        ),
+    };
+
+    let is_valid_half = |cx: i32, cy: i32| -> bool {
+        if cx < playmat_min_cx || cx > playmat_max_cx || cy < band_min_cy || cy > band_max_cy {
+            return false;
+        }
+        let rect = BadgeRect::from_center(cx, cy, bw, bh);
+        for obs in obstacles {
+            if rect.intersects(obs, 2) {
+                return false;
+            }
+        }
+        for pl in placed {
+            if rect.intersects(pl, 4) {
+                return false;
+            }
+        }
+        true
+    };
+
+    let clamped_cx = ideal_cx.clamp(playmat_min_cx, playmat_max_cx);
+    let clamped_cy = ideal_cy.clamp(band_min_cy, band_max_cy);
+    if is_valid_half(clamped_cx, clamped_cy) {
+        return (clamped_cx, clamped_cy);
+    }
+
+    const HALF_DX_STEPS: [i32; 19] = [
+        0, -24, 24, -48, 48, -72, 72, -96, 96, -128, 128, -160, 160, -196, 196, -230, 230, -260,
+        260,
+    ];
+    const HALF_DY_STEPS: [i32; 13] = [0, -10, 10, -20, 20, -30, 30, -42, 42, -52, 52, -64, 64];
+
+    let mut best_pos: Option<(i32, i32)> = None;
+    let mut best_cost = i64::MAX;
+
+    let mut consider = |cx: i32, cy: i32| {
+        if is_valid_half(cx, cy) {
+            let ddx = (cx - ideal_cx) as i64;
+            let ddy = (cy - ideal_cy) as i64;
+            let out_of_zone_x = if spec.slot_count == 5 {
+                i64::from(cx - bw / 2 < spec.x || cx + bw / 2 > spec.x + spec.w)
+            } else {
+                0
+            };
+            let cost = ddx * ddx + ddy * ddy * 2 + out_of_zone_x * 25_000;
+            if cost < best_cost {
+                best_cost = cost;
+                best_pos = Some((cx, cy));
+            }
+        }
+    };
+
+    for &dy in &HALF_DY_STEPS {
+        let cy = (clamped_cy + dy).clamp(band_min_cy, band_max_cy);
+        for &dx in &HALF_DX_STEPS {
+            let cx = (clamped_cx + dx).clamp(playmat_min_cx, playmat_max_cx);
+            consider(cx, cy);
+        }
+    }
+    for &band_y in &safe_bands_y {
+        let cy = band_y.clamp(band_min_cy, band_max_cy);
+        for &dx in &HALF_DX_STEPS {
+            let cx = (clamped_cx + dx).clamp(playmat_min_cx, playmat_max_cx);
+            consider(cx, cy);
+        }
+    }
+
+    best_pos.unwrap_or((clamped_cx, clamped_cy))
+}
+
+/// Resolves a collision-free badge position hugging an Extra Monster Zone slot (`EMZ_SLOTS[0]`
+/// for Player, `EMZ_SLOTS[1]` for Opponent) strictly inside the 18px horizontal corridors
+/// immediately below/above EMZ (`y = 385` -> `376..394`, `y = 295` -> `286..304`) or the open
+/// flanking EMZ-row side corridors before falling back within the owning player's own half.
+fn resolve_emz_attached_badge_pos(
+    emz: EmzSlotSpec,
+    side: BoardSide,
+    bw: i32,
+    bh: i32,
+    obstacles: &[BadgeRect],
+    placed: &[BadgeRect],
+) -> (i32, i32) {
+    // Keep EMZ corridor pills strictly between `OPP_BANISHED` (`..118`) and `PLAYER_BANISHED` (`602..`)
+    // so they never straddle `FIELD`, `BANISHED`, or `GY`.
+    let min_cx = (122 + bw / 2).max(14 + bw / 2);
+    let max_cx = (598 - bw / 2).min(PLAYMAT_WIDTH - 14 - bw / 2);
+    let emz_own_rect = BadgeRect::new(emz.x, emz.y - 12, emz.w, emz.h + 14);
+    let emz_own_visual = BadgeRect::new(emz.x - 4, emz.y - 4, emz.w + 8, emz.h + 8);
+    // Exact 18px corridors: below EMZ (`376..394`, cy=385) and above EMZ (`286..304`, cy=295).
+    let primary_y = match side {
+        BoardSide::Player => emz.y + emz.h + bh / 2,
+        BoardSide::Opponent => emz.y - bh / 2,
+    };
+    let opposite_y = match side {
+        BoardSide::Player => emz.y - bh / 2,
+        BoardSide::Opponent => emz.y + emz.h + bh / 2,
+    };
+    let is_clear_corridor = |cx: i32, cy: i32, check_own_visual: bool| -> bool {
+        if cx < min_cx || cx > max_cx || cy < 286 + bh / 2 || cy > 394 - bh / 2 {
+            return false;
+        }
+        let rect = BadgeRect::from_center(cx, cy, bw, bh);
+        if check_own_visual && rect.intersects(&emz_own_visual, 0) {
+            return false;
+        }
+        for obs in obstacles {
+            if *obs == emz_own_rect {
+                continue;
+            }
+            // Clip sibling EMZ obstacle's vertical padding to the physical slot (`304..376`) so a
+            // wide pill in the 18px corridor (`376..394` or `286..304`) is not falsely blocked.
+            let effective_obs = if EMZ_SLOTS
+                .iter()
+                .any(|s| BadgeRect::new(s.x, s.y - 12, s.w, s.h + 14) == *obs)
+            {
+                BadgeRect::new(obs.x, emz.y, obs.w, emz.h)
+            } else {
+                *obs
+            };
+            if rect.intersects(&effective_obs, 0) {
+                return false;
+            }
+        }
+        for pl in placed {
+            if rect.intersects(pl, 2) {
+                return false;
+            }
+        }
+        true
+    };
+    // 1. Primary & opposite 18px horizontal corridors directly bordering EMZ.
+    let y_candidates = [primary_y, opposite_y];
+    const DX_STEPS: [i32; 15] = [
+        0, 24, -24, 48, -48, 76, -76, 108, -108, 144, -144, 184, -184, 224, -224,
+    ];
+    for &cy in &y_candidates {
+        for &dx in &DX_STEPS {
+            let cx = (emz.cx + dx).clamp(min_cx, max_cx);
+            if is_clear_corridor(cx, cy, false) {
+                return (cx, cy);
+            }
+        }
+    }
+    // 2. Flanking EMZ-row side corridors (center corridor `x=298..422`, outer corridors beside EMZ)
+    //    without covering the EMZ card frame itself.
+    let side_x_candidates = [
+        PLAYMAT_CENTER_X,
+        emz.x + emz.w + 6 + bw / 2,
+        emz.x - 6 - bw / 2,
+        540,
+        180,
+    ];
+    let side_y_candidates = [emz.cy, emz.cy + 20, emz.cy - 20];
+    for &cy in &side_y_candidates {
+        for &raw_cx in &side_x_candidates {
+            let cx = raw_cx.clamp(min_cx, max_cx);
+            if is_clear_corridor(cx, cy, true) {
+                return (cx, cy);
+            }
+        }
+    }
+    // 3. Same-side bounded fallback inside the owning player's Monster Zone width (`x=130..590`),
+    //    guaranteeing an EMZ badge NEVER jumps onto the opposite player's half or straddles FIELD/S&T.
+    let own_mz = board_zone_spec(side, DuelZone::MonsterZone);
+    let mz_min_cx = (own_mz.x + 6 + bw / 2).max(min_cx);
+    let mz_max_cx = (own_mz.x + own_mz.w - 6 - bw / 2).min(max_cx);
+    let fallback_ys = match side {
+        BoardSide::Player => [
+            own_mz.slot_body_y + 10,
+            own_mz.slot_cy,
+            own_mz.slot_body_y + own_mz.slot_body_h - 10,
+        ],
+        BoardSide::Opponent => [
+            own_mz.slot_body_y + own_mz.slot_body_h - 10,
+            own_mz.slot_cy,
+            own_mz.slot_body_y + 10,
+        ],
+    };
+    if mz_min_cx <= mz_max_cx {
+        for &cy in &fallback_ys {
+            for &dx in &DX_STEPS {
+                let cx = (emz.cx + dx).clamp(mz_min_cx, mz_max_cx);
+                let rect = BadgeRect::from_center(cx, cy, bw, bh);
+                let hits_obs = obstacles.iter().any(|obs| rect.intersects(obs, 1));
+                let hits_pl = placed.iter().any(|pl| rect.intersects(pl, 3));
+                if !hits_obs && !hits_pl {
+                    return (cx, cy);
+                }
+            }
+        }
+    }
+    (emz.cx.clamp(min_cx, max_cx), primary_y)
+}
+
+fn resolve_unoccupied_5slot_x(
+    side: BoardSide,
+    zone: DuelZone,
+    preferred_x: i32,
+    occupied_pulses: &[(BoardSide, DuelZone, i32, i32)],
+) -> i32 {
+    if !matches!(zone, DuelZone::MonsterZone | DuelZone::SpellTrapZone)
+        || occupied_pulses.is_empty()
+    {
+        return preferred_x;
+    }
+    for &idx in &[2usize, 3, 1, 4, 0] {
+        let candidate_x = match side {
+            BoardSide::Player => PLAYER_5SLOT_X[idx],
+            BoardSide::Opponent => PLAYMAT_WIDTH - PLAYER_5SLOT_X[idx],
+        };
+        let collides = occupied_pulses
+            .iter()
+            .any(|&(ps, pz, px, _)| ps == side && pz == zone && (px - candidate_x).abs() < 48);
+        if !collides {
+            return candidate_x;
+        }
+    }
+    preferred_x
 }
 
 /// Lays out all Ticket 4 ambient/passive aura overlays using the shared `obstacles` and
@@ -808,50 +1615,137 @@ pub fn layout_board_aura_overlays(
     obstacles: &[BadgeRect],
     placed_badges: &mut Vec<BadgeRect>,
 ) -> BoardAuraGeometry {
+    layout_board_aura_overlays_with_pulses(
+        aura,
+        chain_link_active,
+        center_stage,
+        obstacles,
+        &[],
+        placed_badges,
+    )
+}
+
+/// Same as `layout_board_aura_overlays`, while also steering center-slot aura rule icons
+/// (such as `ExtraNormalSummon`'s `NS +1`) onto an adjacent unoccupied 5-slot card column
+/// whenever Slot 3 is already occupied by an active `PulseIndicator`.
+pub fn layout_board_aura_overlays_with_pulses(
+    aura: &BoardAuraState,
+    chain_link_active: bool,
+    center_stage: Option<&CenterStageOverlay>,
+    obstacles: &[BadgeRect],
+    occupied_pulses: &[(BoardSide, DuelZone, i32, i32)],
+    placed_badges: &mut Vec<BadgeRect>,
+) -> BoardAuraGeometry {
     let mut geom = BoardAuraGeometry::default();
     if aura.is_empty() {
         return geom;
     }
 
-    // 1. Protections & Immunities (Aegis Shield Domes)
-    let mut shield_badge_emitted_for_zone: Vec<(DuelZone, &'static str)> = Vec::new();
+    // 1. Protections & Immunities (Zone Aegis Domes, Single-Card/EMZ/Linked Shield Frames, and LP Shields)
+    let mut shield_badge_emitted_for_zone: Vec<(DuelZone, AuraScope, &'static str)> = Vec::new();
     for (idx, sh) in aura.shields.iter().enumerate() {
-        let spec = board_zone_spec(sh.side, sh.zone);
-        geom.zone_moods[zone_mood_index(sh.side, sh.zone)] = AuraZoneMood::Protected;
+        let zone = match sh.target {
+            AuraShieldTarget::PlayerLp => {
+                let side_idx = usize::from(sh.side == BoardSide::Opponent);
+                geom.lp_shields[side_idx] = true;
+                continue;
+            }
+            AuraShieldTarget::Zone(z) => z,
+        };
+        let spec = board_zone_spec(sh.side, zone);
+        let on_emz =
+            sh.on_emz && zone == DuelZone::MonsterZone && matches!(sh.scope, AuraScope::SingleCard);
+        // Single-card & LinkedSlots protections on 5-slot Monster/S&T zones MUST NOT tint the entire 5-slot zone.
+        if !on_emz && !is_sub_zone_scope_on_multislot(sh.scope, zone) {
+            set_zone_mood_with_priority(
+                &mut geom.zone_moods,
+                sh.side,
+                zone,
+                AuraZoneMood::Protected,
+            );
+        }
 
         let badge_text = shield_badge_label(sh);
         let badge_w = compute_floating_badge_width(badge_text);
-        let badge_key = (sh.zone, badge_text);
-        let show_badge =
-            !shield_badge_emitted_for_zone.contains(&badge_key) || sh.side == BoardSide::Player;
+        let badge_key = (zone, sh.scope, badge_text);
+        // Suppress redundant floating badges on narrow single-slot Field Zones symmetrically on
+        // BOTH Player and Opponent sides whenever the exact same multi-card shield exists on any
+        // non-Field zone for that side (e.g. Hugin, Dingirsu, Lord of the Heavenly Prison).
+        let is_redundant_field_badge = zone == DuelZone::Field
+            && !matches!(sh.scope, AuraScope::SingleCard)
+            && aura.shields.iter().any(|other| {
+                other.side == sh.side
+                    && other.scope == sh.scope
+                    && matches!(other.target, AuraShieldTarget::Zone(oz) if oz != DuelZone::Field)
+                    && shield_badge_label(other) == badge_text
+            });
+        let show_badge = !is_redundant_field_badge
+            && (!shield_badge_emitted_for_zone.contains(&badge_key)
+                || sh.side == BoardSide::Player);
         if show_badge && !shield_badge_emitted_for_zone.contains(&badge_key) {
             shield_badge_emitted_for_zone.push(badge_key);
         }
-        let ideal_x = spec.x + spec.w / 2;
-        let ideal_y = match sh.side {
-            BoardSide::Player => spec.slot_body_y + 12,
-            BoardSide::Opponent => spec.slot_body_y + spec.slot_body_h - 12,
-        };
-        let (bx, by) = if show_badge {
-            let pos = resolve_zone_attached_badge_pos(
-                spec,
-                ideal_x,
-                ideal_y,
-                badge_w,
-                18,
-                obstacles,
-                placed_badges,
-            );
-            placed_badges.push(BadgeRect::from_center(pos.0, pos.1, badge_w, 18));
-            pos
+        let (bx, by) = if on_emz {
+            let emz = EMZ_SLOTS[emz_slot_for_side(sh.side)];
+            if show_badge {
+                let pos = resolve_emz_attached_badge_pos(
+                    emz,
+                    sh.side,
+                    badge_w,
+                    18,
+                    obstacles,
+                    placed_badges,
+                );
+                placed_badges.push(BadgeRect::from_center(pos.0, pos.1, badge_w, 18));
+                pos
+            } else {
+                (emz.cx, emz.y + emz.h + 10)
+            }
         } else {
-            (ideal_x, ideal_y)
+            let ideal_x = if let AuraScope::LinkedSlots(mask) = sh.scope {
+                let xs = linked_slot_xs(sh.side, mask);
+                if xs.is_empty() {
+                    spec.x + spec.w / 2
+                } else {
+                    xs.iter().copied().sum::<i32>() / xs.len() as i32
+                }
+            } else {
+                spec.x + spec.w / 2
+            };
+            let ideal_y = if is_sub_zone_scope_on_multislot(sh.scope, zone) {
+                match sh.side {
+                    BoardSide::Player => spec.slot_body_y + spec.slot_body_h - 11,
+                    BoardSide::Opponent => spec.slot_body_y + 11,
+                }
+            } else {
+                match sh.side {
+                    BoardSide::Player => spec.slot_body_y + 12,
+                    BoardSide::Opponent => spec.slot_body_y + spec.slot_body_h - 12,
+                }
+            };
+            if show_badge {
+                let pos = resolve_zone_attached_badge_pos(
+                    spec,
+                    ideal_x,
+                    ideal_y,
+                    badge_w,
+                    18,
+                    obstacles,
+                    placed_badges,
+                );
+                placed_badges.push(BadgeRect::from_center(pos.0, pos.1, badge_w, 18));
+                pos
+            } else {
+                (ideal_x, ideal_y)
+            }
         };
         geom.shields.push(AuraShieldOverlay {
             key: format!("aura-shield-{idx}"),
             kind: sh.primary_kind,
             side: sh.side,
-            zone: sh.zone,
+            zone,
+            scope: sh.scope,
+            on_emz,
             accent_color: protection_accent_color(sh.primary_kind),
             badge_x: bx,
             badge_y: by,
@@ -862,15 +1756,21 @@ pub fn layout_board_aura_overlays(
     }
 
     // 2. Floodgates, Zone Locks & Self-Locks
-    let mut lock_badge_emitted: Vec<(AuraFloodgateKind, DuelZone, bool)> = Vec::new();
+    let mut lock_badge_emitted: Vec<(AuraFloodgateKind, DuelZone, bool, AuraScope)> = Vec::new();
     for (idx, lk) in aura.locks.iter().enumerate() {
         let spec = board_zone_spec(lk.side, lk.zone);
-        let mood = if lk.is_self_lock {
-            AuraZoneMood::SelfLocked
-        } else {
-            AuraZoneMood::Locked
-        };
-        geom.zone_moods[zone_mood_index(lk.side, lk.zone)] = mood;
+        let on_emz = lk.on_emz
+            && lk.zone == DuelZone::MonsterZone
+            && matches!(lk.scope, AuraScope::SingleCard);
+        // Single-card self-locks on 5-slot zones MUST NOT tint the entire 5-slot zone.
+        if !on_emz && !is_single_card_on_multislot(lk.scope, lk.zone) {
+            let mood = if lk.is_self_lock {
+                AuraZoneMood::SelfLocked
+            } else {
+                AuraZoneMood::Locked
+            };
+            set_zone_mood_with_priority(&mut geom.zone_moods, lk.side, lk.zone, mood);
+        }
 
         let locked_slots = if lk.kind == AuraFloodgateKind::ZoneLock {
             locked_slot_xs(lk.side, lk.locked_slot_count.max(1))
@@ -878,32 +1778,50 @@ pub fn layout_board_aura_overlays(
             Vec::new()
         };
 
-        let key_tuple = (lk.kind, lk.zone, lk.is_self_lock);
+        let key_tuple = (lk.kind, lk.zone, lk.is_self_lock, lk.scope);
         let show_badge = !lock_badge_emitted.contains(&key_tuple);
         if show_badge {
             lock_badge_emitted.push(key_tuple);
         }
         let badge_text = lock_badge_label(lk);
         let badge_w = compute_floating_badge_width(badge_text);
-        let ideal_x = spec.x + spec.w / 2;
-        let ideal_y = match lk.side {
-            BoardSide::Player => spec.slot_body_y + spec.slot_body_h - 12,
-            BoardSide::Opponent => spec.slot_body_y + 12,
-        };
-        let (bx, by) = if show_badge {
-            let pos = resolve_zone_attached_badge_pos(
-                spec,
-                ideal_x,
-                ideal_y,
-                badge_w,
-                18,
-                obstacles,
-                placed_badges,
-            );
-            placed_badges.push(BadgeRect::from_center(pos.0, pos.1, badge_w, 18));
-            pos
+        let (bx, by) = if on_emz {
+            let emz = EMZ_SLOTS[emz_slot_for_side(lk.side)];
+            if show_badge {
+                let pos = resolve_emz_attached_badge_pos(
+                    emz,
+                    lk.side,
+                    badge_w,
+                    18,
+                    obstacles,
+                    placed_badges,
+                );
+                placed_badges.push(BadgeRect::from_center(pos.0, pos.1, badge_w, 18));
+                pos
+            } else {
+                (emz.cx, emz.y + emz.h + 10)
+            }
         } else {
-            (ideal_x, ideal_y)
+            let ideal_x = spec.x + spec.w / 2;
+            let ideal_y = match lk.side {
+                BoardSide::Player => spec.slot_body_y + spec.slot_body_h - 12,
+                BoardSide::Opponent => spec.slot_body_y + 12,
+            };
+            if show_badge {
+                let pos = resolve_zone_attached_badge_pos(
+                    spec,
+                    ideal_x,
+                    ideal_y,
+                    badge_w,
+                    18,
+                    obstacles,
+                    placed_badges,
+                );
+                placed_badges.push(BadgeRect::from_center(pos.0, pos.1, badge_w, 18));
+                pos
+            } else {
+                (ideal_x, ideal_y)
+            }
         };
 
         geom.locks.push(AuraLockOverlay {
@@ -911,6 +1829,8 @@ pub fn layout_board_aura_overlays(
             kind: lk.kind,
             side: lk.side,
             zone: lk.zone,
+            scope: lk.scope,
+            on_emz,
             is_self_lock: lk.is_self_lock,
             locked_slots,
             accent_color: if lk.is_self_lock {
@@ -933,8 +1853,18 @@ pub fn layout_board_aura_overlays(
             AuraRedirectDest::Banished => DuelZone::Banished,
             AuraRedirectDest::Deck => DuelZone::Deck,
         };
-        geom.zone_moods[zone_mood_index(redir.side, DuelZone::GY)] = AuraZoneMood::Redirect;
-        geom.zone_moods[zone_mood_index(redir.side, dest_zone)] = AuraZoneMood::Redirect;
+        set_zone_mood_with_priority(
+            &mut geom.zone_moods,
+            redir.side,
+            DuelZone::GY,
+            AuraZoneMood::Redirect,
+        );
+        set_zone_mood_with_priority(
+            &mut geom.zone_moods,
+            redir.side,
+            dest_zone,
+            AuraZoneMood::Redirect,
+        );
 
         let p_gy = board_zone_spec(BoardSide::Player, DuelZone::GY);
         let p_dst = board_zone_spec(BoardSide::Player, dest_zone);
@@ -1010,15 +1940,22 @@ pub fn layout_board_aura_overlays(
     }
 
     // 4. Chain & Rule Modifiers
+    let emz_aura_active = has_active_emz_aura(aura);
     for (idx, &rule) in aura.rule_modifiers.iter().enumerate() {
         let (cx, cy, rect, badge_text, subtitle, accent_color) = match rule {
             AuraRuleModifierKind::Unrespondable => {
-                let (ux, uy, r) = unrespondable_layout(chain_link_active, center_stage);
+                let (ux, uy, r) =
+                    unrespondable_layout(chain_link_active, center_stage, emz_aura_active);
                 (ux, uy, r, "UNRESPONDABLE", "NO CHAIN RESPONSE", "#FB7185")
             }
             AuraRuleModifierKind::ExtraNormalSummon => {
                 let mz = board_zone_spec(BoardSide::Player, DuelZone::MonsterZone);
-                let ux = PLAYMAT_CENTER_X;
+                let ux = resolve_unoccupied_5slot_x(
+                    BoardSide::Player,
+                    DuelZone::MonsterZone,
+                    PLAYMAT_CENTER_X,
+                    occupied_pulses,
+                );
                 let uy = mz.slot_cy;
                 let r = BadgeRect::from_center(ux, uy, 62, 54);
                 (
@@ -1032,7 +1969,12 @@ pub fn layout_board_aura_overlays(
             }
             AuraRuleModifierKind::TrapFromHand => {
                 let st = board_zone_spec(BoardSide::Player, DuelZone::SpellTrapZone);
-                let ux = PLAYMAT_CENTER_X;
+                let ux = resolve_unoccupied_5slot_x(
+                    BoardSide::Player,
+                    DuelZone::SpellTrapZone,
+                    PLAYMAT_CENTER_X,
+                    occupied_pulses,
+                );
                 let uy = st.slot_cy;
                 let r = BadgeRect::from_center(ux, uy, 58, 52);
                 (
@@ -1044,26 +1986,72 @@ pub fn layout_board_aura_overlays(
                     "#EC4899",
                 )
             }
-            AuraRuleModifierKind::TrapSetTurn => {
+            AuraRuleModifierKind::SpellFromHand => {
                 let st = board_zone_spec(BoardSide::Player, DuelZone::SpellTrapZone);
-                let ux = PLAYMAT_CENTER_X;
+                let ux = resolve_unoccupied_5slot_x(
+                    BoardSide::Player,
+                    DuelZone::SpellTrapZone,
+                    PLAYMAT_CENTER_X,
+                    occupied_pulses,
+                );
                 let uy = st.slot_cy;
                 let r = BadgeRect::from_center(ux, uy, 58, 52);
-                (ux, uy, r, "SET-TURN TRAP ACT", "NO 1-TURN WAIT", "#F59E0B")
+                (
+                    ux,
+                    uy,
+                    r,
+                    "FAST-TRACK SPELL",
+                    "ACTIVATE SPELL FROM HAND",
+                    "#10B981",
+                )
+            }
+            AuraRuleModifierKind::TrapSetTurn => {
+                let st = board_zone_spec(BoardSide::Player, DuelZone::SpellTrapZone);
+                let ux = resolve_unoccupied_5slot_x(
+                    BoardSide::Player,
+                    DuelZone::SpellTrapZone,
+                    PLAYMAT_CENTER_X,
+                    occupied_pulses,
+                );
+                let uy = st.slot_cy;
+                let r = BadgeRect::from_center(ux, uy, 60, 72);
+                (ux, uy, r, "SET-TURN TRAP", "NO 1-TURN WAIT", "#F59E0B")
             }
         };
 
+        if rule == AuraRuleModifierKind::TrapSetTurn {
+            placed_badges.push(rect);
+        }
         let badge_w = compute_floating_badge_width(badge_text);
         let (bx, by) = if rule == AuraRuleModifierKind::Unrespondable {
             (cx, cy)
+        } else if rule == AuraRuleModifierKind::TrapSetTurn {
+            let st = board_zone_spec(BoardSide::Player, DuelZone::SpellTrapZone);
+            let max_cx = st.x + st.w - 6 - badge_w / 2;
+            let right_x = cx + badge_w / 2 + 34;
+            let ideal_x = if right_x <= max_cx {
+                right_x
+            } else {
+                cx - badge_w / 2 - 34
+            };
+            let pos = resolve_zone_attached_badge_pos(
+                st,
+                ideal_x,
+                cy,
+                badge_w,
+                18,
+                obstacles,
+                placed_badges,
+            );
+            placed_badges.push(BadgeRect::from_center(pos.0, pos.1, badge_w, 18));
+            pos
         } else {
             let (ideal_x, ideal_y) = match rule {
-                AuraRuleModifierKind::TrapFromHand => {
+                AuraRuleModifierKind::TrapFromHand | AuraRuleModifierKind::SpellFromHand => {
                     let hand = board_zone_spec(BoardSide::Player, DuelZone::Hand);
                     let st = board_zone_spec(BoardSide::Player, DuelZone::SpellTrapZone);
                     (cx + badge_w / 2 + 22, (hand.y + st.slot_cy) / 2 - 2)
                 }
-                AuraRuleModifierKind::TrapSetTurn => (cx + badge_w / 2 + 34, cy),
                 _ => (cx, cy - 30),
             };
             let pos = resolve_collision_free_badge_pos(
@@ -1097,21 +2085,30 @@ pub fn layout_board_aura_overlays(
     for (idx, &origin) in aura.origin_beacons.iter().enumerate() {
         let zone = origin.duel_zone();
         let spec = board_zone_spec(BoardSide::Player, zone);
-        let mood_slot = &mut geom.zone_moods[zone_mood_index(BoardSide::Player, zone)];
-        if *mood_slot == AuraZoneMood::None {
-            *mood_slot = AuraZoneMood::Origin;
-        }
+        set_zone_mood_with_priority(
+            &mut geom.zone_moods,
+            BoardSide::Player,
+            zone,
+            AuraZoneMood::Origin,
+        );
         let cx = spec.x + spec.w / 2;
         let cy = spec.slot_cy;
         let badge_text = origin_badge_label(origin);
         let badge_w = compute_floating_badge_width(badge_text);
-        let ideal_y = if zone == DuelZone::Hand {
-            spec.y - 10
+        let ideal_y = spec.slot_body_y + spec.slot_body_h - 10;
+        let pos = if zone == DuelZone::Hand {
+            resolve_zone_attached_badge_pos(
+                spec,
+                cx,
+                ideal_y,
+                badge_w,
+                18,
+                obstacles,
+                placed_badges,
+            )
         } else {
-            spec.slot_body_y + spec.slot_body_h - 10
+            resolve_collision_free_badge_pos(cx, ideal_y, badge_w, 18, obstacles, placed_badges)
         };
-        let pos =
-            resolve_collision_free_badge_pos(cx, ideal_y, badge_w, 18, obstacles, placed_badges);
         placed_badges.push(BadgeRect::from_center(pos.0, pos.1, badge_w, 18));
 
         geom.origin_beacons.push(SelfOriginBeaconOverlay {
@@ -1181,6 +2178,16 @@ pub fn render_aura_foreground_svg(geom: &BoardAuraGeometry) -> Element {
             // Collision-free floating badges for Shields, Locks, Redirects, Rule Modifiers & Origin Beacons
             for shield in &geom.shields {
                 if shield.show_badge {
+                    if shield.on_emz {
+                        {render_emz_badge_leader_svg(
+                            &format!("{}-leader", shield.key),
+                            EMZ_SLOTS[emz_slot_for_side(shield.side)],
+                            shield.badge_x,
+                            shield.badge_y,
+                            shield.badge_w,
+                            shield.accent_color,
+                        )}
+                    }
                     {render_aura_pill_svg(
                         &format!("{}-badge", shield.key),
                         shield.badge_x,
@@ -1193,6 +2200,16 @@ pub fn render_aura_foreground_svg(geom: &BoardAuraGeometry) -> Element {
             }
             for lock in &geom.locks {
                 if lock.show_badge {
+                    if lock.on_emz {
+                        {render_emz_badge_leader_svg(
+                            &format!("{}-leader", lock.key),
+                            EMZ_SLOTS[emz_slot_for_side(lock.side)],
+                            lock.badge_x,
+                            lock.badge_y,
+                            lock.badge_w,
+                            lock.accent_color,
+                        )}
+                    }
                     {render_aura_pill_svg(
                         &format!("{}-badge", lock.key),
                         lock.badge_x,
@@ -1238,6 +2255,65 @@ pub fn render_aura_foreground_svg(geom: &BoardAuraGeometry) -> Element {
                         beacon.badge_text,
                     )}
                 }
+            }
+        }
+    }
+}
+
+#[inline]
+pub(crate) fn emz_badge_leader_segment(
+    emz: EmzSlotSpec,
+    bx: i32,
+    by: i32,
+    bw: i32,
+) -> Option<(i32, i32, i32, i32)> {
+    let emz_left = emz.x - 3;
+    let emz_right = emz.x + emz.w + 3;
+    let emz_top = emz.y - 3;
+    let emz_bottom = emz.y + emz.h + 3;
+    let ex = bx.clamp(emz_left, emz_right);
+    let ey = by.clamp(emz_top, emz_bottom);
+    let px = ex.clamp(bx - bw / 2, bx + bw / 2);
+    let py = ey.clamp(by - 9, by + 9);
+    let dx = px - ex;
+    let dy = py - ey;
+    if dx * dx + dy * dy > 36 {
+        Some((ex, ey, px, py))
+    } else {
+        None
+    }
+}
+
+fn render_emz_badge_leader_svg(
+    key_id: &str,
+    emz: EmzSlotSpec,
+    bx: i32,
+    by: i32,
+    bw: i32,
+    accent: &str,
+) -> Element {
+    let Some((ex, ey, px, py)) = emz_badge_leader_segment(emz, bx, by, bw) else {
+        return rsx! {};
+    };
+    rsx! {
+        g { key: "{key_id}", class: "board-aura-emz-leader",
+            line {
+                x1: "{ex}",
+                y1: "{ey}",
+                x2: "{px}",
+                y2: "{py}",
+                stroke: "{accent}",
+                "stroke-width": "1.2",
+                "stroke-dasharray": "3 3",
+                "stroke-linecap": "round",
+                opacity: "0.78",
+            }
+            circle {
+                cx: "{ex}",
+                cy: "{ey}",
+                r: "2.2",
+                fill: "{accent}",
+                opacity: "0.9",
             }
         }
     }
@@ -1336,44 +2412,12 @@ fn render_origin_beacon_svg(beacon: &SelfOriginBeaconOverlay) -> Element {
     }
 }
 
-fn render_protection_shield_svg(shield: &AuraShieldOverlay) -> Element {
-    let spec = board_zone_spec(shield.side, shield.zone);
-    let accent = shield.accent_color;
-    let x1 = spec.x + 6;
-    let x2 = spec.x + spec.w - 6;
-    let (mid_x, crest_y) = shield_crest_center(shield.side, shield.zone);
-
-    let (dome_path, dome_fill_path) = match shield.side {
-        BoardSide::Player => {
-            let base_y = spec.slot_body_y + spec.slot_body_h - 6;
-            let arch_y = spec.slot_body_y - 10;
-            (
-                format!("M {x1} {base_y} Q {mid_x} {arch_y} {x2} {base_y}"),
-                format!("M {x1} {base_y} Q {mid_x} {arch_y} {x2} {base_y} L {x2} {base_y} Z"),
-            )
-        }
-        BoardSide::Opponent => {
-            let base_y = spec.slot_body_y + 6;
-            let arch_y = spec.slot_body_y + spec.slot_body_h + 10;
-            (
-                format!("M {x1} {base_y} Q {mid_x} {arch_y} {x2} {base_y}"),
-                format!("M {x1} {base_y} Q {mid_x} {arch_y} {x2} {base_y} L {x2} {base_y} Z"),
-            )
-        }
-    };
-
-    let anim_cls = match shield.kind {
-        AuraProtectionKind::Unaffected => "duel-anim-aegis-prism",
-        AuraProtectionKind::DestructionReplacement => "duel-anim-intercept-flash",
-        _ => "duel-anim-aegis-shimmer",
-    };
-
-    let fill_grad = if shield.kind == AuraProtectionKind::Unaffected {
-        "url(#aegis-prism-grad)"
-    } else {
-        "url(#aegis-dome-grad)"
-    };
-
+fn render_shield_crest_svg(
+    kind: AuraProtectionKind,
+    accent: &'static str,
+    mid_x: i32,
+    crest_y: i32,
+) -> Element {
     let crest_pts = format!(
         "{},{y0} {},{y1} {},{y2} {},{y3} {},{y2} {},{y1}",
         mid_x,
@@ -1387,6 +2431,261 @@ fn render_protection_shield_svg(shield: &AuraShieldOverlay) -> Element {
         y2 = crest_y + 4,
         y3 = crest_y + 12
     );
+    rsx! {
+        polygon {
+            points: "{crest_pts}",
+            fill: "rgba(9, 13, 24, 0.85)",
+            stroke: "{accent}",
+            "stroke-width": "1.6",
+        }
+        if kind == AuraProtectionKind::Unaffected {
+            circle {
+                cx: "{mid_x}",
+                cy: "{crest_y}",
+                r: "4.2",
+                fill: "#F0ABFC",
+                stroke: "#38BDF8",
+                "stroke-width": "1.1",
+            }
+        } else if kind == AuraProtectionKind::TargetImmune {
+            line {
+                x1: "{mid_x - 5}",
+                y1: "{crest_y + 5}",
+                x2: "{mid_x + 5}",
+                y2: "{crest_y - 5}",
+                stroke: "#38BDF8",
+                "stroke-width": "1.6",
+                "stroke-linecap": "round",
+            }
+            circle {
+                cx: "{mid_x}",
+                cy: "{crest_y}",
+                r: "4.5",
+                fill: "none",
+                stroke: "#F8FAFC",
+                "stroke-width": "1.1",
+            }
+        } else if kind == AuraProtectionKind::DestructionReplacement {
+            polyline {
+                points: "{mid_x - 5},{crest_y} {mid_x - 1},{crest_y + 4} {mid_x + 6},{crest_y - 4}",
+                fill: "none",
+                stroke: "#FBBF24",
+                "stroke-width": "1.8",
+                "stroke-linecap": "round",
+                "stroke-linejoin": "round",
+            }
+        } else {
+            polygon {
+                points: "{mid_x},{crest_y - 4} {mid_x + 4},{crest_y} {mid_x},{crest_y + 4} {mid_x - 4},{crest_y}",
+                fill: "{accent}",
+            }
+        }
+    }
+}
+
+fn render_single_slot_shield_frame_svg(
+    side: BoardSide,
+    kind: AuraProtectionKind,
+    accent: &'static str,
+    slot_cx: i32,
+    slot_cy: i32,
+    slot_w: i32,
+    slot_h: i32,
+) -> Element {
+    let w = slot_w + 6;
+    let h = slot_h + 6;
+    let box_x = slot_cx - w / 2;
+    let box_y = slot_cy - h / 2;
+    let dx1 = box_x - 2;
+    let dx2 = box_x + w + 2;
+    let (dome_path, dome_fill_path, crest_y) = match side {
+        BoardSide::Player => {
+            let base_y = box_y + h - 4;
+            let arch_y = box_y - 10;
+            (
+                format!("M {dx1} {base_y} Q {slot_cx} {arch_y} {dx2} {base_y}"),
+                format!("M {dx1} {base_y} Q {slot_cx} {arch_y} {dx2} {base_y} L {dx2} {base_y} Z"),
+                slot_cy - slot_h / 2 + 8,
+            )
+        }
+        BoardSide::Opponent => {
+            let base_y = box_y + 4;
+            let arch_y = box_y + h + 10;
+            (
+                format!("M {dx1} {base_y} Q {slot_cx} {arch_y} {dx2} {base_y}"),
+                format!("M {dx1} {base_y} Q {slot_cx} {arch_y} {dx2} {base_y} L {dx2} {base_y} Z"),
+                slot_cy + slot_h / 2 - 8,
+            )
+        }
+    };
+    let anim_cls = match kind {
+        AuraProtectionKind::Unaffected => "duel-anim-aegis-prism",
+        AuraProtectionKind::DestructionReplacement => "duel-anim-intercept-flash",
+        _ => "duel-anim-aegis-shimmer",
+    };
+    let fill_grad = if kind == AuraProtectionKind::Unaffected {
+        "url(#aegis-prism-grad)"
+    } else {
+        "url(#aegis-dome-grad)"
+    };
+    rsx! {
+        g { class: "{anim_cls}",
+            path {
+                d: "{dome_fill_path}",
+                fill: "{fill_grad}",
+                stroke: "none",
+            }
+            path {
+                d: "{dome_path}",
+                fill: "none",
+                stroke: "{accent}",
+                "stroke-width": "2.2",
+                "stroke-linecap": "round",
+            }
+            rect {
+                x: "{box_x}",
+                y: "{box_y}",
+                width: "{w}",
+                height: "{h}",
+                rx: "6",
+                fill: "{accent}",
+                "fill-opacity": "0.13",
+                stroke: "{accent}",
+                "stroke-width": "1.65",
+                "stroke-dasharray": "none",
+            }
+        }
+        {render_shield_crest_svg(kind, accent, slot_cx, crest_y)}
+    }
+}
+
+fn render_protection_shield_svg(shield: &AuraShieldOverlay) -> Element {
+    let spec = board_zone_spec(shield.side, shield.zone);
+    let accent = shield.accent_color;
+
+    if let AuraScope::LinkedSlots(mask) = shield.scope {
+        let xs = linked_slot_xs(shield.side, mask);
+        if !xs.is_empty() && matches!(shield.zone, DuelZone::MonsterZone | DuelZone::SpellTrapZone)
+        {
+            return rsx! {
+                g {
+                    key: "{shield.key}",
+                    id: "{shield.key}",
+                    class: "board-aura-shield board-aura-shield-linked",
+                    "data-protection-kind": "{shield.badge_text}",
+                    "data-aura-scope": "linked-slots",
+                    "data-linked-mask": "{mask}",
+                    for (s_idx , &sx) in xs.iter().enumerate() {
+                        g {
+                            key: "{shield.key}-linked-{s_idx}",
+                            {render_single_slot_shield_frame_svg(
+                                shield.side,
+                                shield.kind,
+                                accent,
+                                sx,
+                                spec.slot_cy,
+                                CARD_SLOT_W,
+                                CARD_SLOT_H,
+                            )}
+                        }
+                    }
+                }
+            };
+        }
+    }
+
+    if shield.on_emz
+        && shield.zone == DuelZone::MonsterZone
+        && matches!(shield.scope, AuraScope::SingleCard)
+    {
+        let emz = EMZ_SLOTS[emz_slot_for_side(shield.side)];
+        return rsx! {
+            g {
+                key: "{shield.key}",
+                id: "{shield.key}",
+                class: "board-aura-shield board-aura-shield-single board-aura-shield-emz",
+                "data-protection-kind": "{shield.badge_text}",
+                "data-aura-scope": "single-card",
+                "data-on-emz": "true",
+                {render_single_slot_shield_frame_svg(
+                    shield.side,
+                    shield.kind,
+                    accent,
+                    emz.cx,
+                    emz.cy,
+                    CARD_SLOT_W,
+                    CARD_SLOT_H,
+                )}
+            }
+        };
+    }
+
+    let single_card_multislot = is_single_card_on_multislot(shield.scope, shield.zone);
+    let single_card_flank = is_single_card_on_flank(shield.scope, shield.zone);
+    if single_card_multislot || single_card_flank {
+        let mid_x = spec.x + spec.w / 2;
+        let (slot_w, slot_h) = if single_card_flank {
+            (FLANK_CARD_W, FLANK_CARD_H)
+        } else {
+            (CARD_SLOT_W, CARD_SLOT_H)
+        };
+        return rsx! {
+            g {
+                key: "{shield.key}",
+                id: "{shield.key}",
+                class: "board-aura-shield board-aura-shield-single",
+                "data-protection-kind": "{shield.badge_text}",
+                "data-aura-scope": "single-card",
+                {render_single_slot_shield_frame_svg(
+                    shield.side,
+                    shield.kind,
+                    accent,
+                    mid_x,
+                    spec.slot_cy,
+                    slot_w,
+                    slot_h,
+                )}
+            }
+        };
+    }
+
+    let (mid_x, crest_y) = shield_crest_center(shield.side, shield.zone, shield.scope, false);
+    let dx1 = spec.x + 6;
+    let dx2 = spec.x + spec.w - 6;
+    let (dome_path, dome_fill_path) = match shield.side {
+        BoardSide::Player => {
+            let base_y = spec.slot_body_y + spec.slot_body_h - 6;
+            let arch_y = spec.slot_body_y - 10;
+            (
+                format!("M {dx1} {base_y} Q {mid_x} {arch_y} {dx2} {base_y}"),
+                format!("M {dx1} {base_y} Q {mid_x} {arch_y} {dx2} {base_y} L {dx2} {base_y} Z"),
+            )
+        }
+        BoardSide::Opponent => {
+            let base_y = spec.slot_body_y + 6;
+            let arch_y = spec.slot_body_y + spec.slot_body_h + 10;
+            (
+                format!("M {dx1} {base_y} Q {mid_x} {arch_y} {dx2} {base_y}"),
+                format!("M {dx1} {base_y} Q {mid_x} {arch_y} {dx2} {base_y} L {dx2} {base_y} Z"),
+            )
+        }
+    };
+    let box_x = spec.x + 3;
+    let box_y = spec.slot_body_y + 3;
+    let box_w = spec.w - 6;
+    let box_h = spec.slot_body_h - 6;
+
+    let anim_cls = match shield.kind {
+        AuraProtectionKind::Unaffected => "duel-anim-aegis-prism",
+        AuraProtectionKind::DestructionReplacement => "duel-anim-intercept-flash",
+        _ => "duel-anim-aegis-shimmer",
+    };
+
+    let fill_grad = if shield.kind == AuraProtectionKind::Unaffected {
+        "url(#aegis-prism-grad)"
+    } else {
+        "url(#aegis-dome-grad)"
+    };
 
     rsx! {
         g {
@@ -1394,6 +2693,7 @@ fn render_protection_shield_svg(shield: &AuraShieldOverlay) -> Element {
             id: "{shield.key}",
             class: "board-aura-shield",
             "data-protection-kind": "{shield.badge_text}",
+            "data-aura-scope": "zone",
             g { class: "{anim_cls}",
                 path {
                     d: "{dome_fill_path}",
@@ -1408,10 +2708,10 @@ fn render_protection_shield_svg(shield: &AuraShieldOverlay) -> Element {
                     "stroke-linecap": "round",
                 }
                 rect {
-                    x: "{spec.x + 3}",
-                    y: "{spec.slot_body_y + 3}",
-                    width: "{spec.w - 6}",
-                    height: "{spec.slot_body_h - 6}",
+                    x: "{box_x}",
+                    y: "{box_y}",
+                    width: "{box_w}",
+                    height: "{box_h}",
                     rx: "6",
                     fill: "{accent}",
                     "fill-opacity": "0.07",
@@ -1420,54 +2720,7 @@ fn render_protection_shield_svg(shield: &AuraShieldOverlay) -> Element {
                     "stroke-dasharray": if shield.kind == AuraProtectionKind::Unaffected { "none" } else { "6 3" },
                 }
             }
-            polygon {
-                points: "{crest_pts}",
-                fill: "rgba(9, 13, 24, 0.85)",
-                stroke: "{accent}",
-                "stroke-width": "1.6",
-            }
-            if shield.kind == AuraProtectionKind::Unaffected {
-                circle {
-                    cx: "{mid_x}",
-                    cy: "{crest_y}",
-                    r: "4.2",
-                    fill: "#F0ABFC",
-                    stroke: "#38BDF8",
-                    "stroke-width": "1.1",
-                }
-            } else if shield.kind == AuraProtectionKind::TargetImmune {
-                line {
-                    x1: "{mid_x - 5}",
-                    y1: "{crest_y + 5}",
-                    x2: "{mid_x + 5}",
-                    y2: "{crest_y - 5}",
-                    stroke: "#38BDF8",
-                    "stroke-width": "1.6",
-                    "stroke-linecap": "round",
-                }
-                circle {
-                    cx: "{mid_x}",
-                    cy: "{crest_y}",
-                    r: "4.5",
-                    fill: "none",
-                    stroke: "#F8FAFC",
-                    "stroke-width": "1.1",
-                }
-            } else if shield.kind == AuraProtectionKind::DestructionReplacement {
-                polyline {
-                    points: "{mid_x - 5},{crest_y} {mid_x - 1},{crest_y + 4} {mid_x + 6},{crest_y - 4}",
-                    fill: "none",
-                    stroke: "#FBBF24",
-                    "stroke-width": "1.8",
-                    "stroke-linecap": "round",
-                    "stroke-linejoin": "round",
-                }
-            } else {
-                polygon {
-                    points: "{mid_x},{crest_y - 4} {mid_x + 4},{crest_y} {mid_x},{crest_y + 4} {mid_x - 4},{crest_y}",
-                    fill: "{accent}",
-                }
-            }
+            {render_shield_crest_svg(shield.kind, accent, mid_x, crest_y)}
         }
     }
 }
@@ -1576,26 +2829,54 @@ fn render_lock_barrier_svg(lock: &AuraLockOverlay) -> Element {
         "duel-anim-floodgate-barrier"
     };
     let fill_tint = if lock.is_self_lock {
-        "rgba(245, 158, 11, 0.08)"
+        "rgba(245, 158, 11, 0.11)"
     } else {
         "rgba(244, 63, 94, 0.09)"
     };
-    let (padlock_x, padlock_y) = lock_padlock_center(lock.side, lock.zone);
+    let single_card_multislot = is_single_card_on_multislot(lock.scope, lock.zone);
+    let single_card_flank = is_single_card_on_flank(lock.scope, lock.zone);
+    let single_card = single_card_multislot || single_card_flank;
+    let on_emz = lock.on_emz && single_card_multislot && lock.zone == DuelZone::MonsterZone;
+    let (padlock_x, padlock_y) = lock_padlock_center(lock.side, lock.zone, lock.scope, on_emz);
+    let (box_x, box_y, box_w, box_h) = if on_emz {
+        let emz = EMZ_SLOTS[emz_slot_for_side(lock.side)];
+        let w = CARD_SLOT_W + 6;
+        let h = CARD_SLOT_H + 6;
+        (emz.cx - w / 2, emz.cy - h / 2, w, h)
+    } else if single_card_multislot {
+        let w = CARD_SLOT_W + 6;
+        let h = CARD_SLOT_H + 6;
+        (spec.x + spec.w / 2 - w / 2, spec.slot_cy - h / 2, w, h)
+    } else if single_card_flank {
+        let w = FLANK_CARD_W + 6;
+        let h = FLANK_CARD_H + 6;
+        (spec.x + spec.w / 2 - w / 2, spec.slot_cy - h / 2, w, h)
+    } else {
+        (
+            spec.x + 2,
+            spec.slot_body_y + 2,
+            spec.w - 4,
+            spec.slot_body_h - 4,
+        )
+    };
+    let scope_attr = if single_card { "single-card" } else { "zone" };
 
     rsx! {
         g {
             key: "{lock.key}",
             id: "{lock.key}",
             class: if lock.is_self_lock { "board-aura-self-lock" } else { "board-aura-floodgate" },
+            "data-aura-scope": "{scope_attr}",
+            "data-on-emz": if on_emz { "true" } else { "false" },
             rect {
-                x: "{spec.x + 2}",
-                y: "{spec.slot_body_y + 2}",
-                width: "{spec.w - 4}",
-                height: "{spec.slot_body_h - 4}",
+                x: "{box_x}",
+                y: "{box_y}",
+                width: "{box_w}",
+                height: "{box_h}",
                 rx: "6",
                 fill: "{fill_tint}",
                 stroke: "{accent}",
-                "stroke-width": if lock.is_self_lock { "1.6" } else { "2.1" },
+                "stroke-width": if lock.is_self_lock { "1.7" } else { "2.1" },
                 "stroke-dasharray": if lock.is_self_lock { "4 4" } else { "8 4" },
                 class: "{anim_cls}",
             }
@@ -1754,10 +3035,16 @@ fn render_rule_modifier_vfx_svg(rule: &AuraRuleModifierOverlay) -> Element {
                 }
             }
         }
-        AuraRuleModifierKind::TrapFromHand => {
+        AuraRuleModifierKind::TrapFromHand | AuraRuleModifierKind::SpellFromHand => {
+            let is_spell = rule.kind == AuraRuleModifierKind::SpellFromHand;
+            let (glow_col, core_col, dot_fill) = if is_spell {
+                ("#10B981", "#34D399", "#D1FAE5")
+            } else {
+                ("#EC4899", "#F472B6", "#FCE7F3")
+            };
             let hand = board_zone_spec(BoardSide::Player, DuelZone::Hand);
             let st = board_zone_spec(BoardSide::Player, DuelZone::SpellTrapZone);
-            let cx = PLAYMAT_CENTER_X;
+            let cx = rule.cx.clamp(hand.x + 24, hand.x + hand.w - 24);
             let y1 = hand.y + 8;
             let y2 = st.slot_cy + 16;
             let mid_y = (y1 + y2) / 2;
@@ -1776,7 +3063,7 @@ fn render_rule_modifier_vfx_svg(rule: &AuraRuleModifierOverlay) -> Element {
                     path {
                         d: "{bolt_d}",
                         fill: "none",
-                        stroke: "#EC4899",
+                        stroke: "{glow_col}",
                         "stroke-width": "5",
                         "stroke-linecap": "round",
                         "stroke-linejoin": "round",
@@ -1785,7 +3072,7 @@ fn render_rule_modifier_vfx_svg(rule: &AuraRuleModifierOverlay) -> Element {
                     path {
                         d: "{bolt_d}",
                         fill: "none",
-                        stroke: "#F472B6",
+                        stroke: "{core_col}",
                         "stroke-width": "2.2",
                         "stroke-linecap": "round",
                         "stroke-linejoin": "round",
@@ -1793,8 +3080,8 @@ fn render_rule_modifier_vfx_svg(rule: &AuraRuleModifierOverlay) -> Element {
                     }
                     circle {
                         r: "3.6",
-                        fill: "#FCE7F3",
-                        stroke: "#EC4899",
+                        fill: "{dot_fill}",
+                        stroke: "{glow_col}",
                         "stroke-width": "1.3",
                         class: "duel-kinetic-only",
                         animateMotion {
@@ -1807,19 +3094,20 @@ fn render_rule_modifier_vfx_svg(rule: &AuraRuleModifierOverlay) -> Element {
             }
         }
         AuraRuleModifierKind::TrapSetTurn => {
-            let st = board_zone_spec(BoardSide::Player, DuelZone::SpellTrapZone);
-            let cx = PLAYMAT_CENTER_X;
-            let cy = st.slot_cy;
+            let cx = rule.cx;
+            let cy = rule.cy;
+            let w = CARD_SLOT_W - 4;
+            let h = CARD_SLOT_H - 4;
             let bolt_d = format!(
                 "M {} {} L {} {} L {} {} L {} {}",
-                cx - 26,
+                cx - 21,
+                cy + 10,
+                cx - 5,
+                cy - 10,
+                cx + 5,
                 cy + 8,
-                cx - 6,
-                cy - 8,
-                cx + 4,
-                cy + 6,
-                cx + 26,
-                cy - 8
+                cx + 21,
+                cy - 10
             );
             rsx! {
                 g {
@@ -1827,14 +3115,14 @@ fn render_rule_modifier_vfx_svg(rule: &AuraRuleModifierOverlay) -> Element {
                     id: "{rule.key}",
                     class: "board-aura-fasttrack",
                     rect {
-                        x: "{cx - 22}",
-                        y: "{cy - 18}",
-                        width: "44",
-                        height: "36",
+                        x: "{cx - w / 2}",
+                        y: "{cy - h / 2}",
+                        width: "{w}",
+                        height: "{h}",
                         rx: "5",
                         fill: "rgba(245, 158, 11, 0.14)",
                         stroke: "#F59E0B",
-                        "stroke-width": "1.4",
+                        "stroke-width": "1.5",
                         "stroke-dasharray": "4 3",
                     }
                     path {
@@ -1941,7 +3229,7 @@ fn render_unrespondable_medallion_svg(rule: &AuraRuleModifierOverlay) -> Element
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::components::duel_board::{
         BOARD_ZONE_SPECS, EMZ_SLOTS, OPP_LP_HUD, PHASE_STRIP_HUD, PLAYER_LP_HUD,
@@ -1950,7 +3238,7 @@ mod tests {
     use ygo_psct_core::types::{Attribute, CardData, CardDocument, CardType, Race};
     use ygo_psct_core::visualizer::VisualStep;
 
-    fn compile_with_gist(
+    pub(crate) fn compile_with_gist(
         name: &str,
         desc: &str,
         card_type: CardType,
@@ -2041,12 +3329,14 @@ mod tests {
         crowded.upsert_shield(
             AuraProtectionKind::Unaffected,
             BoardSide::Player,
-            DuelZone::MonsterZone,
+            AuraShieldTarget::Zone(DuelZone::MonsterZone),
+            AuraScope::EntireZone,
         );
         crowded.upsert_shield(
             AuraProtectionKind::TargetImmune,
             BoardSide::Opponent,
-            DuelZone::MonsterZone,
+            AuraShieldTarget::Zone(DuelZone::MonsterZone),
+            AuraScope::EntireZone,
         );
         crowded.upsert_lock(
             AuraFloodgateKind::ZoneLock,
@@ -2054,6 +3344,7 @@ mod tests {
             DuelZone::SpellTrapZone,
             false,
             2,
+            AuraScope::EntireZone,
         );
         crowded.upsert_lock(
             AuraFloodgateKind::SummonLock,
@@ -2061,6 +3352,7 @@ mod tests {
             DuelZone::ExtraDeck,
             true,
             0,
+            AuraScope::EntireZone,
         );
         crowded.push_redirect(BoardSide::Player, AuraRedirectDest::Banished);
         crowded.push_redirect(BoardSide::Opponent, AuraRedirectDest::Banished);
@@ -2349,33 +3641,31 @@ mod tests {
                 .shields
                 .iter()
                 .find(|s| s.side == BoardSide::Player && s.zone == DuelZone::MonsterZone)
-                .expect("Number F0 Step 2 must lay out Player MonsterZone shield");
-            let opp_sh = geom
-                .shields
-                .iter()
-                .find(|s| s.side == BoardSide::Opponent && s.zone == DuelZone::MonsterZone)
-                .expect("Number F0 Step 2 must lay out Opponent MonsterZone shield");
-
-            assert_eq!(player_sh.badge_text, "DESTROY REPLACE");
-            assert_eq!(opp_sh.badge_text, "DMG SHIELD");
+                .expect("Number F0 Step 2 must lay out Player MonsterZone SingleCard shield");
+            assert_eq!(player_sh.scope, AuraScope::SingleCard);
+            assert_eq!(player_sh.badge_text, "THIS CARD: DESTROY REPLACE");
             assert!(player_sh.show_badge);
-            assert!(opp_sh.show_badge);
+            assert!(
+                geom.shields.iter().all(|s| s.side != BoardSide::Opponent),
+                "Number F0 must NOT draw an Opponent MonsterZone dome for LP damage prevention"
+            );
+            assert_eq!(
+                geom.lp_shields,
+                [true, true],
+                "Number F0 must shield both Player and Opponent LP gauges"
+            );
 
             let p_rect =
                 BadgeRect::from_center(player_sh.badge_x, player_sh.badge_y, player_sh.badge_w, 18);
-            let o_rect = BadgeRect::from_center(opp_sh.badge_x, opp_sh.badge_y, opp_sh.badge_w, 18);
-            assert!(!p_rect.intersects(&o_rect, 0));
-            for (label, r) in [("DESTROY REPLACE", p_rect), ("DMG SHIELD", o_rect)] {
-                assert!(
-                    r.x >= 10
-                        && r.x + r.w <= PLAYMAT_WIDTH - 10
-                        && r.y >= 10
-                        && r.y + r.h <= PLAYMAT_HEIGHT - 10,
-                    "{label} badge ({r:?}) clipped outside playmat"
-                );
-                for ob in &obstacles {
-                    assert!(!r.intersects(ob, 0));
-                }
+            assert!(
+                p_rect.x >= 10
+                    && p_rect.x + p_rect.w <= PLAYMAT_WIDTH - 10
+                    && p_rect.y >= 10
+                    && p_rect.y + p_rect.h <= PLAYMAT_HEIGHT - 10,
+                "Player SingleCard badge ({p_rect:?}) clipped outside playmat"
+            );
+            for ob in &obstacles {
+                assert!(!p_rect.intersects(ob, 0));
             }
         }
 
@@ -2397,15 +3687,18 @@ mod tests {
                 .shields
                 .iter()
                 .find(|s| s.side == BoardSide::Player && s.zone == DuelZone::MonsterZone)
-                .expect("Dragon Shield must lay out Player MonsterZone shield");
-            let opp_sh = geom
-                .shields
-                .iter()
-                .find(|s| s.side == BoardSide::Opponent && s.zone == DuelZone::MonsterZone)
-                .expect("Dragon Shield must lay out Opponent MonsterZone shield");
-            assert_ne!(player_sh.badge_text, opp_sh.badge_text);
+                .expect("Dragon Shield must lay out Player MonsterZone SingleCard shield");
+            assert_eq!(player_sh.scope, AuraScope::SingleCard);
             assert!(player_sh.show_badge);
-            assert!(opp_sh.show_badge);
+            assert!(
+                geom.shields.iter().all(|s| s.side != BoardSide::Opponent),
+                "Dragon Shield must NOT draw an Opponent MonsterZone dome for LP damage prevention"
+            );
+            assert_eq!(
+                geom.lp_shields,
+                [true, true],
+                "Dragon Shield must shield both Player and Opponent LP gauges"
+            );
         }
 
         // 3. Magical Mid-Breaker Field symmetric dedup control
@@ -2505,12 +3798,15 @@ mod tests {
             if let Some(step_label) = step_badge_label {
                 let step_bw = compute_floating_badge_width(step_label);
                 for sh in &aura.shields {
-                    let (cx, cy) = shield_crest_center(sh.side, sh.zone);
-                    let (bx, by) =
-                        resolve_collision_free_badge_pos(cx, cy, step_bw, 18, &obstacles, &placed);
-                    let r = BadgeRect::from_center(bx, by, step_bw, 18);
-                    placed.push(r);
-                    step_badge_rects.push((format!("{step_label} ({:?})", sh.side), r));
+                    if let AuraShieldTarget::Zone(zone) = sh.target {
+                        let (cx, cy) = shield_crest_center(sh.side, zone, sh.scope, sh.on_emz);
+                        let (bx, by) = resolve_collision_free_badge_pos(
+                            cx, cy, step_bw, 18, &obstacles, &placed,
+                        );
+                        let r = BadgeRect::from_center(bx, by, step_bw, 18);
+                        placed.push(r);
+                        step_badge_rects.push((format!("{step_label} ({:?})", sh.side), r));
+                    }
                 }
             }
 
@@ -2520,7 +3816,8 @@ mod tests {
                 .shields
                 .iter()
                 .map(|sh| {
-                    let (mid_x, crest_y) = shield_crest_center(sh.side, sh.zone);
+                    let (mid_x, crest_y) =
+                        shield_crest_center(sh.side, sh.zone, sh.scope, sh.on_emz);
                     (
                         sh.side,
                         sh.zone,
@@ -2658,7 +3955,7 @@ mod tests {
                             padlock_rects.push((format!("zone-lock-{lk_idx}@{sx}"), r));
                         }
                     } else {
-                        let (px, py) = lock_padlock_center(lk.side, lk.zone);
+                        let (px, py) = lock_padlock_center(lk.side, lk.zone, lk.scope, lk.on_emz);
                         let r = BadgeRect::from_center(px, py, 22, 22);
                         assert!(placed.contains(&r));
                         padlock_rects
@@ -2830,6 +4127,1066 @@ mod tests {
             let gy_pill =
                 BadgeRect::from_center(gy_beacon.badge_x, gy_beacon.badge_y, gy_beacon.badge_w, 18);
             assert!(!gy_pill.intersects(&gy_core, 0));
+        }
+    }
+
+    #[test]
+    fn ticket1_critic1_single_card_scope_lp_shield_hand_origin_and_chip_labels() {
+        let obstacles = test_playmat_obstacles(false);
+
+        // 1. Red-Eyes Dark Dragoon: SingleCard shield, NO whole-zone mood, specific chip label
+        {
+            let ct = CardType::MONSTER | CardType::FUSION | CardType::EFFECT;
+            let (doc, gist, steps) = compile_with_gist(
+                "Red-Eyes Dark Dragoon",
+                "\"Dark Magician\" + \"Red-Eyes Black Dragon\" or 1 Dragon Effect Monster\nCannot be destroyed by card effects. Neither player can target this card with card effects. During your Main Phase: You can destroy 1 monster your opponent controls, and if you do, inflict damage to your opponent equal to that monster's original ATK.",
+                ct,
+            );
+            let aura = extract_board_aura_state(Some(&doc), Some(&gist), &steps, Some(ct), (0, 1));
+            let mut placed = Vec::new();
+            pre_reserve_aura_vfx_obstacles(&aura, false, None, &mut placed);
+            let geom = layout_board_aura_overlays(&aura, false, None, &obstacles, &mut placed);
+
+            assert_eq!(geom.shields.len(), 1);
+            assert_eq!(geom.shields[0].scope, AuraScope::SingleCard);
+            assert_eq!(geom.shields[0].badge_text, "THIS CARD: NO TARGET • DESTROY");
+            assert_eq!(
+                geom.zone_moods[zone_mood_index(BoardSide::Player, DuelZone::MonsterZone)],
+                AuraZoneMood::None,
+                "Single-card protection must NOT light up the entire 5-slot Monster Zone perimeter"
+            );
+            let summaries = build_aura_summary_items(&aura);
+            assert!(
+                summaries
+                    .iter()
+                    .any(|it| it.chip_label == "This Card: NO TARGET • DESTROY"),
+                "Dragoon status chip must specify single-card target+destroy, got {summaries:?}"
+            );
+        }
+
+        // 2. Number 85: Crazy Box: SingleCard self-lock preserves AttackLock kind, no zone-wide mood
+        {
+            let ct = CardType::MONSTER | CardType::XYZ | CardType::EFFECT;
+            let (doc, gist, steps) = compile_with_gist(
+                "Number 85: Crazy Box",
+                "2 Level 4 monsters\nThis card cannot attack. Once per turn: You can detach 1 Xyz Material from this card; roll a six-sided die and apply the result.",
+                ct,
+            );
+            let aura = extract_board_aura_state(Some(&doc), Some(&gist), &steps, Some(ct), (0, 1));
+            let mut placed = Vec::new();
+            pre_reserve_aura_vfx_obstacles(&aura, false, None, &mut placed);
+            let geom = layout_board_aura_overlays(&aura, false, None, &obstacles, &mut placed);
+
+            assert_eq!(geom.locks.len(), 1);
+            assert_eq!(geom.locks[0].scope, AuraScope::SingleCard);
+            assert_eq!(geom.locks[0].badge_text, "THIS CARD: NO ATTACK");
+            assert_eq!(
+                geom.zone_moods[zone_mood_index(BoardSide::Player, DuelZone::MonsterZone)],
+                AuraZoneMood::None,
+                "Single-card self-lock must NOT light up the entire 5-slot Monster Zone perimeter"
+            );
+        }
+
+        // 3. Kuriboh: DamagePrevention shields Player LP (NOT MonsterZone) + ORIGIN: HAND strictly inside Hand
+        {
+            let ct = CardType::MONSTER | CardType::EFFECT;
+            let (doc, gist, steps) = compile_with_gist(
+                "Kuriboh",
+                "During damage calculation, if your opponent's monster attacks (Quick Effect): You can discard this card; you take no battle damage from that battle.",
+                ct,
+            );
+            let aura = extract_board_aura_state(Some(&doc), Some(&gist), &steps, Some(ct), (0, 1));
+            let mut placed = Vec::new();
+            pre_reserve_aura_vfx_obstacles(&aura, false, None, &mut placed);
+            let geom = layout_board_aura_overlays(&aura, false, None, &obstacles, &mut placed);
+
+            assert!(
+                geom.shields.is_empty(),
+                "Kuriboh must NOT draw a MonsterZone dome for LP damage prevention"
+            );
+            assert_eq!(geom.lp_shields, [true, false]);
+            let hand_spec = board_zone_spec(BoardSide::Player, DuelZone::Hand);
+            let hand_origin = geom
+                .origin_beacons
+                .iter()
+                .find(|b| b.zone == DuelZone::Hand)
+                .expect("Kuriboh must emit Hand origin beacon");
+            assert!(
+                hand_origin.badge_y - 9 >= hand_spec.y
+                    && hand_origin.badge_y + 9 <= hand_spec.y + hand_spec.h,
+                "ORIGIN: HAND pill (y={}..{}) must stay strictly inside PLAYER HAND (y={}..{})",
+                hand_origin.badge_y - 9,
+                hand_origin.badge_y + 9,
+                hand_spec.y,
+                hand_spec.y + hand_spec.h
+            );
+            let summaries = build_aura_summary_items(&aura);
+            assert!(summaries
+                .iter()
+                .any(|it| it.chip_label == "LP Shield: 0 DMG (Your LP)"));
+        }
+
+        // 4. Ash Blossom / Infinite Impermanence / Dimension Shifter: ORIGIN: HAND stays strictly inside Hand
+        let hand_spec = board_zone_spec(BoardSide::Player, DuelZone::Hand);
+        for (name, ct, desc) in [
+            (
+                "Ash Blossom & Joyous Spring",
+                CardType::MONSTER | CardType::EFFECT | CardType::TUNER,
+                "When a card or effect is activated that includes any of these effects (Quick Effect): You can discard this card; negate that effect.\n● Add a card from the Deck to the hand.\n● Special Summon from the Deck.\n● Send a card from the Deck to the GY.\nYou can only use this effect of \"Ash Blossom & Joyous Spring\" once per turn.",
+            ),
+            (
+                "Infinite Impermanence",
+                CardType::TRAP,
+                "Target 1 face-up monster your opponent controls; negate its effects (until the end of this turn), then, if this card was Set before activation and is on the field at resolution, for the rest of this turn all other Spell/Trap effects in this column are negated. If you control no cards, you can activate this card from your hand.",
+            ),
+            (
+                "Dimension Shifter",
+                CardType::MONSTER | CardType::EFFECT,
+                "If you have no cards in your GY (Quick Effect): You can send this card from your hand to the GY; until the end of the next turn, any card sent to the GY is banished instead.",
+            ),
+        ] {
+            let (doc, gist, steps) = compile_with_gist(name, desc, ct);
+            let aura = extract_board_aura_state(Some(&doc), Some(&gist), &steps, Some(ct), (0, 1));
+            let mut placed = Vec::new();
+            pre_reserve_aura_vfx_obstacles(&aura, false, None, &mut placed);
+            let geom = layout_board_aura_overlays(&aura, false, None, &obstacles, &mut placed);
+            let hand_origin = geom
+                .origin_beacons
+                .iter()
+                .find(|b| b.zone == DuelZone::Hand)
+                .unwrap_or_else(|| panic!("{name} must emit Hand origin beacon"));
+            assert!(
+                hand_origin.badge_y - 9 >= hand_spec.y
+                    && hand_origin.badge_y + 9 <= hand_spec.y + hand_spec.h,
+                "{name}: ORIGIN: HAND pill (y={}..{}) escaped PLAYER HAND (y={}..{})",
+                hand_origin.badge_y - 9,
+                hand_origin.badge_y + 9,
+                hand_spec.y,
+                hand_spec.y + hand_spec.h
+            );
+        }
+
+        // 5. Skill Drain / Imperial Order: EFFECTS NEGATED badge
+        for (name, ct, desc, expected_zone) in [
+            (
+                "Skill Drain",
+                CardType::TRAP | CardType::CONTINUOUS,
+                "Activate this card by paying 1000 LP. Negate the effects of all face-up monsters while they are face-up on the field (but their effects can still be activated).",
+                DuelZone::MonsterZone,
+            ),
+            (
+                "Imperial Order",
+                CardType::TRAP | CardType::CONTINUOUS,
+                "Negate all Spell effects on the field. Once per turn, during the Standby Phase, you must pay 700 LP (this is not optional), or this card is destroyed.",
+                DuelZone::SpellTrapZone,
+            ),
+        ] {
+            let (doc, gist, steps) = compile_with_gist(name, desc, ct);
+            let aura = extract_board_aura_state(Some(&doc), Some(&gist), &steps, Some(ct), (0, 0));
+            let mut placed = Vec::new();
+            pre_reserve_aura_vfx_obstacles(&aura, false, None, &mut placed);
+            let geom = layout_board_aura_overlays(&aura, false, None, &obstacles, &mut placed);
+            assert!(
+                geom.locks
+                    .iter()
+                    .any(|l| l.zone == expected_zone && l.badge_text == "EFFECTS NEGATED"),
+                "{name} must display EFFECTS NEGATED on {expected_zone:?}, got {:?}",
+                geom.locks
+            );
+        }
+
+        // 6. Specific Rule chip labels (Double Summon, Temple of the Kings, Super Polymerization)
+        for (name, ct, desc, expected_chip) in [
+            (
+                "Double Summon",
+                CardType::SPELL,
+                "You can conduct 2 Normal Summons/Sets this turn, not just 1.",
+                "Rule: +1 Normal Summon",
+            ),
+            (
+                "Temple of the Kings",
+                CardType::SPELL | CardType::CONTINUOUS,
+                "You can activate 1 Trap Card the turn it was Set.",
+                "Rule: Set-Turn Trap Activation",
+            ),
+            (
+                "Super Polymerization",
+                CardType::SPELL | CardType::QUICKPLAY,
+                "Discard 1 card; Fusion Summon 1 Fusion Monster from your Extra Deck, using monsters from either field as material. Neither player can activate cards or effects in response to this card's activation.",
+                "Rule: Unrespondable",
+            ),
+        ] {
+            let (doc, gist, steps) = compile_with_gist(name, desc, ct);
+            let aura = extract_board_aura_state(Some(&doc), Some(&gist), &steps, Some(ct), (0, 0));
+            let summaries = build_aura_summary_items(&aura);
+            assert!(
+                summaries.iter().any(|it| it.chip_label == expected_chip),
+                "{name} must emit chip_label {expected_chip:?}, got {summaries:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn pass2_ticket5_emz_overlay_linked_slots_spell_from_hand_and_banished_copy() {
+        let obstacles = test_playmat_obstacles(false);
+
+        // 1. Both Banished Zones copy (not "Both Banisheds")
+        {
+            let ct = CardType::TRAP | CardType::CONTINUOUS;
+            let (doc, gist, steps) =
+                compile_with_gist("Imperial Iron Wall", "Neither player can banish cards.", ct);
+            let aura = extract_board_aura_state(Some(&doc), Some(&gist), &steps, Some(ct), (0, 0));
+            let summaries = build_aura_summary_items(&aura);
+            assert!(
+                summaries
+                    .iter()
+                    .any(|it| it.chip_label == "NO BANISH: Both Banished Zones"),
+                "Symmetric Banish lock must say 'Both Banished Zones', got {summaries:?}"
+            );
+        }
+
+        // 2. Runick Fountain summary & overlay copy
+        {
+            let ct = CardType::SPELL | CardType::FIELD;
+            let (doc, gist, steps) = compile_with_gist(
+                "Runick Fountain",
+                "You can activate \"Runick\" Quick-Play Spell Cards from your hand during your opponent's turn.",
+                ct,
+            );
+            let aura = extract_board_aura_state(Some(&doc), Some(&gist), &steps, Some(ct), (0, 0));
+            let summaries = build_aura_summary_items(&aura);
+            assert!(
+                summaries
+                    .iter()
+                    .any(|it| it.chip_label == "Rule: Activate Spell from Hand"),
+                "Runick Fountain must render 'Rule: Activate Spell from Hand', got {summaries:?}"
+            );
+            let mut placed = Vec::new();
+            pre_reserve_aura_vfx_obstacles(&aura, false, None, &mut placed);
+            let geom = layout_board_aura_overlays(&aura, false, None, &obstacles, &mut placed);
+            assert!(
+                geom.rule_modifiers
+                    .iter()
+                    .any(|r| r.kind == AuraRuleModifierKind::SpellFromHand
+                        && r.badge_text == "FAST-TRACK SPELL"),
+                "Runick Fountain must lay out FAST-TRACK SPELL rule modifier, got {:?}",
+                geom.rule_modifiers
+            );
+        }
+
+        // 3. Spright Elf: EMZ self-lock + LinkedSlots shield (no whole-zone mood, no S/T shield)
+        {
+            let ct = CardType::MONSTER | CardType::LINK | CardType::EFFECT;
+            let markers = ygo_psct_core::types::LinkMarkers::BOTTOM_LEFT
+                | ygo_psct_core::types::LinkMarkers::BOTTOM_RIGHT;
+            let (doc, gist, steps) = compile_with_gist(
+                "Spright Elf",
+                "2 monsters, including a Level/Rank/Link 2 monster\nCannot be used as Link Material the turn it is Link Summoned. Your opponent cannot target monsters this card points to with card effects.",
+                ct,
+            );
+            let aura = extract_board_aura_state_with_link_markers(
+                Some(&doc),
+                Some(&gist),
+                &steps,
+                Some(ct),
+                (0, 0),
+                Some(markers),
+            );
+            let mut placed = Vec::new();
+            pre_reserve_aura_vfx_obstacles(&aura, false, None, &mut placed);
+            let geom = layout_board_aura_overlays(&aura, false, None, &obstacles, &mut placed);
+            assert_eq!(
+                geom.zone_moods[zone_mood_index(BoardSide::Player, DuelZone::MonsterZone)],
+                AuraZoneMood::None
+            );
+            assert_eq!(
+                geom.zone_moods[zone_mood_index(BoardSide::Player, DuelZone::SpellTrapZone)],
+                AuraZoneMood::None
+            );
+            assert!(geom
+                .locks
+                .iter()
+                .any(|l| l.on_emz && l.badge_text == "THIS CARD: NO MATERIAL"));
+            assert!(geom.shields.iter().any(|s| {
+                s.zone == DuelZone::MonsterZone
+                    && s.scope == AuraScope::LinkedSlots((1 << 0) | (1 << 2))
+            }));
+        }
+
+        // 4. Hugin the Runick Wings: shields MonsterZone + SpellTrapZone + Field, deduplicating Field badge
+        {
+            let ct = CardType::MONSTER | CardType::FUSION | CardType::EFFECT;
+            let (doc, gist, steps) = compile_with_gist(
+                "Hugin the Runick Wings",
+                "2 \"Runick\" monsters\nIf another card(s) you control would be destroyed by card effect, you can banish this card you control instead.",
+                ct,
+            );
+            let aura = extract_board_aura_state(Some(&doc), Some(&gist), &steps, Some(ct), (0, 0));
+            let mut placed = Vec::new();
+            pre_reserve_aura_vfx_obstacles(&aura, false, None, &mut placed);
+            let geom = layout_board_aura_overlays(&aura, false, None, &obstacles, &mut placed);
+            let field_sh = geom
+                .shields
+                .iter()
+                .find(|s| s.zone == DuelZone::Field)
+                .expect("Hugin must lay out a Field Zone shield");
+            assert!(
+                !field_sh.show_badge,
+                "Hugin's narrow Field Zone shield should suppress duplicate DESTROY REPLACE floating pill"
+            );
+        }
+    }
+
+    #[test]
+    fn pass3_ticket9_emz_corridor_subject_dropped_spells_geonator_excode_field_dedup() {
+        let obstacles = test_playmat_obstacles(false);
+
+        // 1. Borrelend Dragon Effect ③: EMZ badge strictly inside 18px EMZ corridor (y=286..394)
+        //    and UNRESPONDABLE medallion clears EMZ Left's shield frame (x=237..301).
+        {
+            let ct = CardType::MONSTER | CardType::LINK | CardType::EFFECT;
+            let markers = ygo_psct_core::types::LinkMarkers::TOP
+                | ygo_psct_core::types::LinkMarkers::LEFT
+                | ygo_psct_core::types::LinkMarkers::RIGHT
+                | ygo_psct_core::types::LinkMarkers::BOTTOM_LEFT
+                | ygo_psct_core::types::LinkMarkers::BOTTOM_RIGHT;
+            let desc = "3+ Effect Monsters\nCannot be destroyed by battle or card effects, also neither player can target this card with monster effects. This card can attack all monsters your opponent controls, once each. (Quick Effect): You can target 1 Effect Monster on the field and 1 \"Rokket\" monster in your GY; negate the effects of that monster on the field, and if you do, Special Summon that other monster from your GY. Your opponent cannot activate cards or effects in response to this effect's activation. You can only use this effect of \"Borrelend Dragon\" once per turn.";
+            let (doc, gist, steps) = compile_with_gist("Borrelend Dragon", desc, ct);
+            let aura = extract_board_aura_state_with_link_markers(
+                Some(&doc),
+                Some(&gist),
+                &steps,
+                Some(ct),
+                (steps.len().saturating_sub(2), steps.len()),
+                Some(markers),
+            );
+            let mut placed = Vec::new();
+            pre_reserve_aura_vfx_obstacles(&aura, false, None, &mut placed);
+            let geom = layout_board_aura_overlays(&aura, false, None, &obstacles, &mut placed);
+            let emz_shield = geom
+                .shields
+                .iter()
+                .find(|s| s.on_emz && s.show_badge)
+                .expect("Borrelend must emit EMZ single-card shield");
+            assert!(
+                emz_shield.badge_y - 9 >= 286 && emz_shield.badge_y + 9 <= 394,
+                "Borrelend EMZ badge escaped EMZ corridor: cy={} (y={}..{})",
+                emz_shield.badge_y,
+                emz_shield.badge_y - 9,
+                emz_shield.badge_y + 9
+            );
+            let unresp = geom
+                .rule_modifiers
+                .iter()
+                .find(|r| r.kind == AuraRuleModifierKind::Unrespondable)
+                .expect("Borrelend must emit UNRESPONDABLE medallion");
+            let emz_left = EMZ_SLOTS[0];
+            let emz_shield_right = emz_left.x + emz_left.w + 3;
+            let unresp_outer_left = unresp.rect.x - 5;
+            assert!(
+                unresp_outer_left > emz_shield_right,
+                "UNRESPONDABLE outer glow ({unresp_outer_left}) must clear EMZ Left shield frame ({emz_shield_right})"
+            );
+            // Leader line helper emits None when touching EMZ and Some when shifted away.
+            assert!(emz_badge_leader_segment(emz_left, emz_left.cx, 385, 130).is_none());
+            assert!(emz_badge_leader_segment(emz_left, 420, 385, 130).is_some());
+        }
+
+        // 2. Subject-dropped Field/Continuous Spell self-protection + zero regression on group Spells
+        {
+            let field_ct = CardType::SPELL | CardType::FIELD;
+            let (doc, gist, steps) = compile_with_gist(
+                "Stand Up Centur-Ion!",
+                "Cannot be destroyed by your opponent's card effects while you control a \"Centur-Ion\" Monster Card. You can only activate 1 \"Stand Up Centur-Ion!\" per turn.",
+                field_ct,
+            );
+            let aura =
+                extract_board_aura_state(Some(&doc), Some(&gist), &steps, Some(field_ct), (0, 0));
+            assert!(
+                aura.shields
+                    .iter()
+                    .any(|s| s.target == AuraShieldTarget::Zone(DuelZone::Field)
+                        && s.scope == AuraScope::SingleCard),
+                "Stand Up Centur-Ion! must shield Field as SingleCard, got {:?}",
+                aura.shields
+            );
+            assert!(
+                !aura
+                    .shields
+                    .iter()
+                    .any(|s| s.target == AuraShieldTarget::Zone(DuelZone::MonsterZone)),
+                "Stand Up Centur-Ion! must NOT shield MonsterZone, got {:?}",
+                aura.shields
+            );
+
+            let cont_ct = CardType::SPELL | CardType::CONTINUOUS;
+            let (doc, gist, steps) = compile_with_gist(
+                "Shining Sarcophagus",
+                "Cannot be destroyed by monster effects. During your Main Phase: You can add 1 card that mentions \"Shining Sarcophagus\" from your Deck to your hand, except \"Shining Sarcophagus\".",
+                cont_ct,
+            );
+            let aura =
+                extract_board_aura_state(Some(&doc), Some(&gist), &steps, Some(cont_ct), (0, 0));
+            assert!(
+                aura.shields.iter().any(|s| s.target
+                    == AuraShieldTarget::Zone(DuelZone::SpellTrapZone)
+                    && s.scope == AuraScope::SingleCard),
+                "Shining Sarcophagus must shield SpellTrapZone as SingleCard, got {:?}",
+                aura.shields
+            );
+            assert!(
+                !aura
+                    .shields
+                    .iter()
+                    .any(|s| s.target == AuraShieldTarget::Zone(DuelZone::MonsterZone)),
+                "Shining Sarcophagus must NOT shield MonsterZone, got {:?}",
+                aura.shields
+            );
+
+            // Regression check: Sangen Summoning stays on Your Monster Zone (no Field self-shield)
+            let (doc, gist, steps) = compile_with_gist(
+                "Sangen Summoning",
+                "During your Main Phase 1, FIRE Dragon monsters you control are unaffected by your opponent's activated effects.",
+                field_ct,
+            );
+            let aura =
+                extract_board_aura_state(Some(&doc), Some(&gist), &steps, Some(field_ct), (0, 0));
+            assert!(
+                aura.shields
+                    .iter()
+                    .any(|s| s.target == AuraShieldTarget::Zone(DuelZone::MonsterZone)),
+                "Sangen Summoning must shield MonsterZone"
+            );
+            assert!(
+                !aura
+                    .shields
+                    .iter()
+                    .any(|s| s.target == AuraShieldTarget::Zone(DuelZone::Field)),
+                "Sangen Summoning must NOT shield Field Zone"
+            );
+        }
+
+        // 3. Geonator Transverser: coexisting EMZ SingleCard + MMZ LinkedSlots(1), zero S/T or Field bleed
+        {
+            let ct = CardType::MONSTER | CardType::LINK | CardType::EFFECT;
+            let markers = ygo_psct_core::types::LinkMarkers::BOTTOM_LEFT
+                | ygo_psct_core::types::LinkMarkers::TOP_RIGHT;
+            let (doc, gist, steps) = compile_with_gist(
+                "Geonator Transverser",
+                "2 Effect Monsters\nThis linked card and monsters it points to cannot be destroyed by your opponent's card effects.",
+                ct,
+            );
+            let aura = extract_board_aura_state_with_link_markers(
+                Some(&doc),
+                Some(&gist),
+                &steps,
+                Some(ct),
+                (0, 0),
+                Some(markers),
+            );
+            assert!(
+                aura.shields.iter().any(|s| {
+                    s.target == AuraShieldTarget::Zone(DuelZone::MonsterZone)
+                        && s.scope == AuraScope::LinkedSlots(1)
+                        && !s.on_emz
+                }),
+                "Geonator Transverser must emit LinkedSlots(1) on MonsterZone, got {:?}",
+                aura.shields
+            );
+            assert!(
+                aura.shields.iter().any(|s| {
+                    s.target == AuraShieldTarget::Zone(DuelZone::MonsterZone)
+                        && s.scope == AuraScope::SingleCard
+                        && s.on_emz
+                }),
+                "Geonator Transverser must emit coexisting SingleCard EMZ shield, got {:?}",
+                aura.shields
+            );
+            assert!(
+                !aura.shields.iter().any(|s| matches!(
+                    s.target,
+                    AuraShieldTarget::Zone(DuelZone::SpellTrapZone | DuelZone::Field)
+                )),
+                "Geonator Transverser must NOT bleed into SpellTrapZone or Field, got {:?}",
+                aura.shields
+            );
+            let linked_chips = build_aura_summary_items(&aura)
+                .into_iter()
+                .filter(|it| it.chip_label == "Linked: INDESTRUCTIBLE")
+                .count();
+            assert_eq!(
+                linked_chips, 1,
+                "Must emit exactly 1 Linked: INDESTRUCTIBLE chip"
+            );
+        }
+
+        // 4. Excode Talker: anaphoric "also they cannot be destroyed" inherits LinkedSlots((1<<1)|(1<<3))
+        {
+            let ct = CardType::MONSTER | CardType::LINK | CardType::EFFECT;
+            let markers = ygo_psct_core::types::LinkMarkers::LEFT
+                | ygo_psct_core::types::LinkMarkers::RIGHT
+                | ygo_psct_core::types::LinkMarkers::TOP;
+            let (doc, gist, steps) = compile_with_gist(
+                "Excode Talker",
+                "2+ Cyberse monsters\nMonsters this card points to gain 500 ATK, also they cannot be destroyed by card effects.",
+                ct,
+            );
+            let aura = extract_board_aura_state_with_link_markers(
+                Some(&doc),
+                Some(&gist),
+                &steps,
+                Some(ct),
+                (0, 0),
+                Some(markers),
+            );
+            assert!(
+                aura.shields.iter().any(|s| {
+                    s.target == AuraShieldTarget::Zone(DuelZone::MonsterZone)
+                        && s.scope == AuraScope::LinkedSlots((1 << 1) | (1 << 3))
+                        && !s.on_emz
+                }),
+                "Excode Talker must protect LinkedSlots(10) on MonsterZone, got {:?}",
+                aura.shields
+            );
+            assert!(
+                !aura.shields.iter().any(|s| s.on_emz),
+                "Excode Talker must NOT misclassify anaphoric 'they' as EMZ self-shield, got {:?}",
+                aura.shields
+            );
+        }
+
+        // 5. Lord of the Heavenly Prison symmetric Field dedup & The Seal of Orichalcos narrow FIELD anchor
+        {
+            let ct = CardType::MONSTER | CardType::EFFECT;
+            let (doc, gist, steps) = compile_with_gist(
+                "Lord of the Heavenly Prison",
+                "During your Main Phase: You can activate this effect; this card in your hand becomes revealed until the end of your opponent's turn. While this card is revealed by this effect, Set cards on the field cannot be destroyed by card effects.",
+                ct,
+            );
+            let aura = extract_board_aura_state(Some(&doc), Some(&gist), &steps, Some(ct), (0, 0));
+            let mut placed = Vec::new();
+            pre_reserve_aura_vfx_obstacles(&aura, false, None, &mut placed);
+            let geom = layout_board_aura_overlays(&aura, false, None, &obstacles, &mut placed);
+            let field_shields: Vec<_> = geom
+                .shields
+                .iter()
+                .filter(|s| s.zone == DuelZone::Field)
+                .collect();
+            assert_eq!(
+                field_shields.len(),
+                2,
+                "Lord of the Heavenly Prison must shield both Field Zones"
+            );
+            for fs in field_shields {
+                assert!(
+                    !fs.show_badge,
+                    "Field Zone on {:?} must suppress duplicate INDESTRUCTIBLE badge",
+                    fs.side
+                );
+            }
+
+            let field_ct = CardType::SPELL | CardType::FIELD;
+            let (doc, gist, steps) = compile_with_gist(
+                "The Seal of Orichalcos",
+                "All monsters you control gain 500 ATK. Once per turn, this card cannot be destroyed by card effects. While you control 2 or more face-up Attack Position monsters, your opponent cannot target your monster(s) with the lowest ATK for an attack.",
+                field_ct,
+            );
+            let aura =
+                extract_board_aura_state(Some(&doc), Some(&gist), &steps, Some(field_ct), (0, 0));
+            let mut placed = Vec::new();
+            // Simulate all 5 MMZ `ATK ▲` pulses active alongside The Seal of Orichalcos (live state).
+            let mz_spec = board_zone_spec(BoardSide::Player, DuelZone::MonsterZone);
+            for &sx in &PLAYER_5SLOT_X {
+                placed.push(BadgeRect::from_center(sx, mz_spec.slot_cy, 46, 54));
+            }
+            pre_reserve_aura_vfx_obstacles(&aura, false, None, &mut placed);
+            let geom = layout_board_aura_overlays(&aura, false, None, &obstacles, &mut placed);
+            let field_spec = board_zone_spec(BoardSide::Player, DuelZone::Field);
+            let st_spec = board_zone_spec(BoardSide::Player, DuelZone::SpellTrapZone);
+            let seal_field = geom
+                .shields
+                .iter()
+                .find(|s| s.zone == DuelZone::Field && s.show_badge)
+                .expect("The Seal of Orichalcos must show THIS CARD: INDESTRUCTIBLE badge");
+            assert!(
+                seal_field.badge_y - 9 >= field_spec.y && seal_field.badge_y + 9 <= st_spec.rim_y,
+                "The Seal of Orichalcos FIELD badge (y={}..{}) escaped FIELD into S/T (rim_y={})",
+                seal_field.badge_y - 9,
+                seal_field.badge_y + 9,
+                st_spec.rim_y
+            );
+        }
+    }
+
+    #[test]
+    fn pass5_ticket15_trap_set_turn_and_field_single_card_sizing() {
+        let obstacles = test_playmat_obstacles(false);
+
+        // 1. TrapSetTurn portrait obstacle sizing & unoccupied slot routing (Solemn Accusation)
+        {
+            let st_spec = board_zone_spec(BoardSide::Player, DuelZone::SpellTrapZone);
+            let mut aura = BoardAuraState::default();
+            aura.rule_modifiers.push(AuraRuleModifierKind::TrapSetTurn);
+
+            // Unoccupied: centered at Slot 3 (PLAYMAT_CENTER_X = 360), portrait 60x72 obstacle
+            let mut placed = Vec::new();
+            pre_reserve_aura_vfx_obstacles(&aura, false, None, &mut placed);
+            let geom = layout_board_aura_overlays_with_pulses(
+                &aura,
+                false,
+                None,
+                &obstacles,
+                &[],
+                &mut placed,
+            );
+            let rule = geom
+                .rule_modifiers
+                .iter()
+                .find(|r| r.kind == AuraRuleModifierKind::TrapSetTurn)
+                .expect("TrapSetTurn overlay");
+            assert_eq!(rule.cx, PLAYMAT_CENTER_X);
+            assert_eq!(rule.cy, st_spec.slot_cy);
+            assert_eq!(rule.rect.w, 60);
+            assert_eq!(rule.rect.h, 72);
+            assert!(
+                rule.rect.w < rule.rect.h,
+                "TrapSetTurn obstacle must be portrait"
+            );
+
+            // Slot 3 occupied (e.g. Solemn Accusation Reveal Cards pulse at x=360):
+            // rule.cx MUST shift to Slot 4 (451), and badge MUST NOT overlap shifted rect.
+            let mut placed_occ = Vec::new();
+            pre_reserve_aura_vfx_obstacles(&aura, false, None, &mut placed_occ);
+            let occupied = vec![(
+                BoardSide::Player,
+                DuelZone::SpellTrapZone,
+                PLAYMAT_CENTER_X,
+                st_spec.slot_cy,
+            )];
+            let geom_occ = layout_board_aura_overlays_with_pulses(
+                &aura,
+                false,
+                None,
+                &obstacles,
+                &occupied,
+                &mut placed_occ,
+            );
+            let rule_occ = geom_occ
+                .rule_modifiers
+                .iter()
+                .find(|r| r.kind == AuraRuleModifierKind::TrapSetTurn)
+                .expect("Shifted TrapSetTurn overlay");
+            assert_eq!(
+                rule_occ.cx, PLAYER_5SLOT_X[3],
+                "TrapSetTurn must shift to Slot 4 when Slot 3 is occupied"
+            );
+            assert_eq!(rule_occ.cy, st_spec.slot_cy);
+            let badge_rect =
+                BadgeRect::from_center(rule_occ.badge_x, rule_occ.badge_y, rule_occ.badge_w, 18);
+            let overlaps = badge_rect.x < rule_occ.rect.x + rule_occ.rect.w
+                && badge_rect.x + badge_rect.w > rule_occ.rect.x
+                && badge_rect.y < rule_occ.rect.y + rule_occ.rect.h
+                && badge_rect.y + badge_rect.h > rule_occ.rect.y;
+            assert!(
+                !overlaps,
+                "TrapSetTurn badge {:?} must not overlap shifted portrait frame {:?}",
+                badge_rect, rule_occ.rect
+            );
+        }
+
+        // 2. SingleCard on Field Zone uses FLANK_CARD_W x FLANK_CARD_H portrait frame geometry
+        {
+            assert!(is_single_card_on_flank(
+                AuraScope::SingleCard,
+                DuelZone::Field
+            ));
+            assert!(!is_single_card_on_flank(
+                AuraScope::EntireZone,
+                DuelZone::Field
+            ));
+            assert!(!is_single_card_on_flank(
+                AuraScope::SingleCard,
+                DuelZone::MonsterZone
+            ));
+            let field_p = board_zone_spec(BoardSide::Player, DuelZone::Field);
+            let field_o = board_zone_spec(BoardSide::Opponent, DuelZone::Field);
+            assert_eq!(
+                shield_crest_center(
+                    BoardSide::Player,
+                    DuelZone::Field,
+                    AuraScope::SingleCard,
+                    false
+                ),
+                (
+                    field_p.x + field_p.w / 2,
+                    field_p.slot_cy - FLANK_CARD_H / 2 + 8
+                )
+            );
+            assert_eq!(
+                shield_crest_center(
+                    BoardSide::Opponent,
+                    DuelZone::Field,
+                    AuraScope::SingleCard,
+                    false
+                ),
+                (
+                    field_o.x + field_o.w / 2,
+                    field_o.slot_cy + FLANK_CARD_H / 2 - 8
+                )
+            );
+            assert_eq!(
+                lock_padlock_center(
+                    BoardSide::Player,
+                    DuelZone::Field,
+                    AuraScope::SingleCard,
+                    false
+                ),
+                (
+                    field_p.x + field_p.w / 2 + (FLANK_CARD_W / 2 + 3) - 6,
+                    field_p.slot_cy - (FLANK_CARD_H / 2 + 3) + 6,
+                )
+            );
+        }
+    }
+
+    #[test]
+    fn pass6_zone_attached_aura_badge_half_board_clamping_invariants() {
+        let obstacles = test_playmat_obstacles(false);
+        let p_mz = board_zone_spec(BoardSide::Player, DuelZone::MonsterZone);
+        let p_st = board_zone_spec(BoardSide::Player, DuelZone::SpellTrapZone);
+        let p_hand = board_zone_spec(BoardSide::Player, DuelZone::Hand);
+        let o_mz = board_zone_spec(BoardSide::Opponent, DuelZone::MonsterZone);
+        let o_st = board_zone_spec(BoardSide::Opponent, DuelZone::SpellTrapZone);
+        let o_hand = board_zone_spec(BoardSide::Opponent, DuelZone::Hand);
+
+        // 1. Crowded Player MMZ (Dracossack Eff 1 Step 2 geometry: Slots 2 & 4 Tokens, Slot 3
+        //    XyzStackVisual, plus centered S/T Token badge) — both Player THIS CARD badges must
+        //    stay strictly inside Player's half (`y >= PLAYMAT_CENTER_Y`, `bottom <= p_hand.y - 2`)
+        //    with zero overlap against cards, obstacles, or each other.
+        {
+            let mut placed = vec![
+                BadgeRect::from_center(PLAYER_5SLOT_X[1], p_mz.slot_cy, 52, 64),
+                BadgeRect::from_center(PLAYER_5SLOT_X[2], p_mz.slot_cy, 56, 72),
+                BadgeRect::from_center(PLAYER_5SLOT_X[3], p_mz.slot_cy, 52, 64),
+                BadgeRect::from_center(PLAYMAT_CENTER_X, p_st.slot_cy, 228, 18),
+            ];
+            let bw_shield = compute_floating_badge_width("THIS CARD: NO BATTLE • EFFECT");
+            let (sx, sy) = resolve_zone_attached_badge_pos(
+                p_mz,
+                PLAYMAT_CENTER_X,
+                p_mz.slot_body_y + p_mz.slot_body_h - 11,
+                bw_shield,
+                18,
+                &obstacles,
+                &placed,
+            );
+            let shield_rect = BadgeRect::from_center(sx, sy, bw_shield, 18);
+            placed.push(shield_rect);
+
+            let bw_lock = compute_floating_badge_width("THIS CARD: NO ATTACK");
+            let (lx, ly) = resolve_zone_attached_badge_pos(
+                p_mz,
+                PLAYMAT_CENTER_X,
+                p_mz.slot_body_y + p_mz.slot_body_h - 12,
+                bw_lock,
+                18,
+                &obstacles,
+                &placed,
+            );
+            let lock_rect = BadgeRect::from_center(lx, ly, bw_lock, 18);
+
+            for (name, r) in [
+                ("THIS CARD: NO BATTLE • EFFECT", shield_rect),
+                ("THIS CARD: NO ATTACK", lock_rect),
+            ] {
+                assert!(
+                    r.y >= PLAYMAT_CENTER_Y,
+                    "Player badge {name} ({r:?}) crossed center line into Opponent half"
+                );
+                assert!(
+                    r.y + r.h <= p_hand.y - 2,
+                    "Player badge {name} ({r:?}) invaded Player Hand (y>={})",
+                    p_hand.y
+                );
+                for prev in &placed[..4] {
+                    assert!(
+                        !r.intersects(prev, 0),
+                        "Player badge {name} ({r:?}) overlapped card/step rect {prev:?}"
+                    );
+                }
+            }
+            assert!(
+                !shield_rect.intersects(&lock_rect, 0),
+                "Player Dracossack badges must not overlap: {shield_rect:?} vs {lock_rect:?}"
+            );
+        }
+
+        // 2. Symmetrically crowded Opponent MMZ — Opponent badges must stay strictly in Opponent's
+        //    half (`top >= o_hand.y + o_hand.h + 2`, `bottom <= PLAYMAT_CENTER_Y`) and never enter
+        //    Player MMZ or Opponent Hand.
+        {
+            let mut placed = vec![
+                BadgeRect::from_center(PLAYMAT_WIDTH - PLAYER_5SLOT_X[1], o_mz.slot_cy, 52, 64),
+                BadgeRect::from_center(PLAYMAT_WIDTH - PLAYER_5SLOT_X[2], o_mz.slot_cy, 56, 72),
+                BadgeRect::from_center(PLAYMAT_WIDTH - PLAYER_5SLOT_X[3], o_mz.slot_cy, 52, 64),
+                BadgeRect::from_center(PLAYMAT_CENTER_X, o_st.slot_cy, 228, 18),
+            ];
+            let bw_shield = compute_floating_badge_width("THIS CARD: NO BATTLE • EFFECT");
+            let (sx, sy) = resolve_zone_attached_badge_pos(
+                o_mz,
+                PLAYMAT_CENTER_X,
+                o_mz.slot_body_y + 11,
+                bw_shield,
+                18,
+                &obstacles,
+                &placed,
+            );
+            let shield_rect = BadgeRect::from_center(sx, sy, bw_shield, 18);
+            placed.push(shield_rect);
+
+            let bw_lock = compute_floating_badge_width("THIS CARD: NO ATTACK");
+            let (lx, ly) = resolve_zone_attached_badge_pos(
+                o_mz,
+                PLAYMAT_CENTER_X,
+                o_mz.slot_body_y + 12,
+                bw_lock,
+                18,
+                &obstacles,
+                &placed,
+            );
+            let lock_rect = BadgeRect::from_center(lx, ly, bw_lock, 18);
+
+            for (name, r) in [
+                ("OPP THIS CARD: NO BATTLE • EFFECT", shield_rect),
+                ("OPP THIS CARD: NO ATTACK", lock_rect),
+            ] {
+                assert!(
+                    r.y >= o_hand.y + o_hand.h + 2,
+                    "Opponent badge {name} ({r:?}) invaded Opponent Hand (y<={})",
+                    o_hand.y + o_hand.h
+                );
+                assert!(
+                    r.y + r.h <= PLAYMAT_CENTER_Y,
+                    "Opponent badge {name} ({r:?}) crossed center line into Player half"
+                );
+                for prev in &placed[..4] {
+                    assert!(
+                        !r.intersects(prev, 0),
+                        "Opponent badge {name} ({r:?}) overlapped card/step rect {prev:?}"
+                    );
+                }
+            }
+            assert!(
+                !shield_rect.intersects(&lock_rect, 0),
+                "Opponent badges must not overlap: {shield_rect:?} vs {lock_rect:?}"
+            );
+        }
+
+        // 3. Even when both Player MMZ AND the y=384 EMZ/MMZ corridor are completely blocked,
+        //    the fallback MUST stay strictly inside Player's half (e.g. Player S/T upper/lower
+        //    lanes) and NEVER escape to Opponent MMZ or Player Hand.
+        {
+            let placed = vec![
+                BadgeRect::from_center(PLAYER_5SLOT_X[0], p_mz.slot_cy, 52, 64),
+                BadgeRect::from_center(PLAYER_5SLOT_X[1], p_mz.slot_cy, 52, 64),
+                BadgeRect::from_center(PLAYER_5SLOT_X[2], p_mz.slot_cy, 56, 72),
+                BadgeRect::from_center(PLAYER_5SLOT_X[3], p_mz.slot_cy, 52, 64),
+                BadgeRect::from_center(PLAYER_5SLOT_X[4], p_mz.slot_cy, 52, 64),
+                BadgeRect::new(122, 375, 476, 18),
+                BadgeRect::from_center(PLAYMAT_CENTER_X, p_st.slot_cy, 240, 18),
+            ];
+            let bw = compute_floating_badge_width("THIS CARD: NO BATTLE • EFFECT");
+            let (bx, by) = resolve_zone_attached_badge_pos(
+                p_mz,
+                PLAYMAT_CENTER_X,
+                p_mz.slot_body_y + p_mz.slot_body_h - 11,
+                bw,
+                18,
+                &obstacles,
+                &placed,
+            );
+            let rect = BadgeRect::from_center(bx, by, bw, 18);
+            assert!(
+                rect.y >= PLAYMAT_CENTER_Y && rect.y + rect.h <= p_hand.y - 2,
+                "Fully saturated Player MMZ + corridor fallback ({rect:?}) must remain strictly in Player half (y={}..={})",
+                PLAYMAT_CENTER_Y,
+                p_hand.y - 2
+            );
+            for prev in &placed {
+                assert!(
+                    !rect.intersects(prev, 0),
+                    "Saturated fallback badge ({rect:?}) overlapped occupied rect {prev:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn pass8_ticket22_trap_set_turn_shifted_badge_contained_in_player_st() {
+        let obstacles = test_playmat_obstacles(false);
+        let st = board_zone_spec(BoardSide::Player, DuelZone::SpellTrapZone);
+
+        // 1. Solemn Accusation Step 1: Slot 3 occupied by `Cost: Reveal Cards`,
+        //    Player S/T floodgate lock (`NO ACTIVATE` + padlock), and `TrapSetTurn`
+        //    shifted right to Slot 4 (`cx = 451`). The TrapSetTurn badge must stay
+        //    strictly inside Player S/T `[134, 586]` with zero overlap against the
+        //    Slot 4 frame, Slot 3 Reveal fan, `Cost: Reveal Cards`, `NO ACTIVATE`,
+        //    padlock, and static playmat obstacles.
+        {
+            let ct = CardType::TRAP | CardType::COUNTER;
+            let (doc, gist, steps) = compile_with_gist(
+                "Solemn Accusation",
+                "You can activate this card the turn it was Set, by revealing 1 other face-down Trap you control. When a Spell/Trap Card is activated: You can activate 1 of these effects;\r\n● Pay 1500 LP; negate the activation, and if you do, destroy it, and if you do that, neither player can activate cards, or the effects of cards, with the same original name as that destroyed card for the rest of this turn.\r\n● Pay 3000 LP; negate the activation, and if you do, banish it, then your opponent banishes all cards from their hand and Deck with the same original name as that banished card.",
+                ct,
+            );
+            let aura = extract_board_aura_state(Some(&doc), Some(&gist), &steps, Some(ct), (0, 0));
+            assert!(
+                aura.rule_modifiers
+                    .contains(&AuraRuleModifierKind::TrapSetTurn),
+                "Solemn Accusation Step 1 must emit TrapSetTurn rule modifier"
+            );
+
+            let mut placed = Vec::new();
+            pre_reserve_aura_vfx_obstacles(&aura, false, None, &mut placed);
+
+            let reveal_fan_rect = BadgeRect::from_center(PLAYMAT_CENTER_X, st.slot_cy, 60, 72);
+            let reveal_badge_w = compute_floating_badge_width("Cost: Reveal Cards");
+            let reveal_badge_rect = BadgeRect::from_center(255, 548, reveal_badge_w, 18);
+            placed.push(reveal_badge_rect);
+
+            let occupied_pulses = vec![(
+                BoardSide::Player,
+                DuelZone::SpellTrapZone,
+                PLAYMAT_CENTER_X,
+                st.slot_cy,
+            )];
+            let geom = layout_board_aura_overlays_with_pulses(
+                &aura,
+                false,
+                None,
+                &obstacles,
+                &occupied_pulses,
+                &mut placed,
+            );
+
+            let rule = geom
+                .rule_modifiers
+                .iter()
+                .find(|r| r.kind == AuraRuleModifierKind::TrapSetTurn)
+                .expect("Solemn Accusation Step 1 must lay out TrapSetTurn overlay");
+            assert_eq!(
+                rule.cx, PLAYER_5SLOT_X[3],
+                "TrapSetTurn must shift to Slot 4 (cx=451) when Slot 3 is occupied"
+            );
+
+            let badge_rect = BadgeRect::from_center(rule.badge_x, rule.badge_y, rule.badge_w, 18);
+            assert!(
+                badge_rect.x >= st.x + 4 && badge_rect.x + badge_rect.w <= st.x + st.w - 4,
+                "Shifted TrapSetTurn badge ({badge_rect:?}) must stay strictly inside Player S/T [{}..={}]",
+                st.x + 4,
+                st.x + st.w - 4
+            );
+            assert!(
+                badge_rect.y >= st.slot_body_y && badge_rect.y + badge_rect.h <= st.y + st.h,
+                "Shifted TrapSetTurn badge ({badge_rect:?}) must stay vertically inside Player S/T body [{}..={}]",
+                st.slot_body_y,
+                st.y + st.h
+            );
+            assert!(
+                !badge_rect.intersects(&rule.rect, 0),
+                "TrapSetTurn badge ({badge_rect:?}) overlapped Slot 4 frame ({:?})",
+                rule.rect
+            );
+            assert!(
+                !badge_rect.intersects(&reveal_fan_rect, 0),
+                "TrapSetTurn badge ({badge_rect:?}) overlapped Slot 3 Reveal fan ({reveal_fan_rect:?})"
+            );
+            assert!(
+                !badge_rect.intersects(&reveal_badge_rect, 0),
+                "TrapSetTurn badge ({badge_rect:?}) overlapped Cost: Reveal Cards ({reveal_badge_rect:?})"
+            );
+
+            for lock in geom
+                .locks
+                .iter()
+                .filter(|lk| lk.side == BoardSide::Player && lk.zone == DuelZone::SpellTrapZone)
+            {
+                let (px, py) = lock_padlock_center(lock.side, lock.zone, lock.scope, lock.on_emz);
+                let padlock_rect = BadgeRect::from_center(px, py, 22, 22);
+                assert!(
+                    !badge_rect.intersects(&padlock_rect, 0),
+                    "TrapSetTurn badge ({badge_rect:?}) overlapped Player S/T padlock ({padlock_rect:?})"
+                );
+                if lock.show_badge {
+                    let lock_badge_rect =
+                        BadgeRect::from_center(lock.badge_x, lock.badge_y, lock.badge_w, 18);
+                    assert!(
+                        !badge_rect.intersects(&lock_badge_rect, 0),
+                        "TrapSetTurn badge ({badge_rect:?}) overlapped lock badge ({lock_badge_rect:?})"
+                    );
+                }
+            }
+            for ob in &obstacles {
+                assert!(
+                    !badge_rect.intersects(ob, 0),
+                    "TrapSetTurn badge ({badge_rect:?}) overlapped playmat obstacle ({ob:?})"
+                );
+            }
+        }
+
+        // 2. Rightmost Slot 5 shift (Slots 2, 3, 4 occupied -> TrapSetTurn lands on Slot 5 cx=543):
+        //    right-side placement would overflow x=590, so badge flips left strictly inside [134, 586].
+        {
+            let mut aura = BoardAuraState::default();
+            aura.rule_modifiers.push(AuraRuleModifierKind::TrapSetTurn);
+            let mut placed = Vec::new();
+            pre_reserve_aura_vfx_obstacles(&aura, false, None, &mut placed);
+            let occupied_pulses = vec![
+                (
+                    BoardSide::Player,
+                    DuelZone::SpellTrapZone,
+                    PLAYER_5SLOT_X[2],
+                    st.slot_cy,
+                ),
+                (
+                    BoardSide::Player,
+                    DuelZone::SpellTrapZone,
+                    PLAYER_5SLOT_X[3],
+                    st.slot_cy,
+                ),
+                (
+                    BoardSide::Player,
+                    DuelZone::SpellTrapZone,
+                    PLAYER_5SLOT_X[1],
+                    st.slot_cy,
+                ),
+            ];
+            let geom = layout_board_aura_overlays_with_pulses(
+                &aura,
+                false,
+                None,
+                &obstacles,
+                &occupied_pulses,
+                &mut placed,
+            );
+            let rule = geom
+                .rule_modifiers
+                .iter()
+                .find(|r| r.kind == AuraRuleModifierKind::TrapSetTurn)
+                .expect("Slot 5 shifted TrapSetTurn overlay");
+            assert_eq!(rule.cx, PLAYER_5SLOT_X[4]);
+            let badge_rect = BadgeRect::from_center(rule.badge_x, rule.badge_y, rule.badge_w, 18);
+            assert!(
+                badge_rect.x >= st.x + 4 && badge_rect.x + badge_rect.w <= st.x + st.w - 4,
+                "Slot 5 TrapSetTurn badge ({badge_rect:?}) must stay strictly inside Player S/T [{}..={}]",
+                st.x + 4,
+                st.x + st.w - 4
+            );
+            assert!(
+                !badge_rect.intersects(&rule.rect, 0),
+                "Slot 5 TrapSetTurn badge ({badge_rect:?}) overlapped Slot 5 frame ({:?})",
+                rule.rect
+            );
         }
     }
 }

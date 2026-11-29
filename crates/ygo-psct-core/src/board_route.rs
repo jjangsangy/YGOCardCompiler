@@ -636,9 +636,35 @@ pub fn resolve_step_zone_route_with_full_context(
     let src_sides = sides_for_controller(src_ctrl);
     let dst_sides = sides_for_controller(dst_ctrl);
 
+    let self_field_zone = if step.targets_self {
+        if in_pendulum_block {
+            Some(DuelZone::SpellTrapZone)
+        } else if let Some(ct) = card_type {
+            if ct.contains(CardType::FIELD) {
+                Some(DuelZone::Field)
+            } else if ct.is_spell() || ct.is_trap() {
+                Some(DuelZone::SpellTrapZone)
+            } else if ct.is_monster() {
+                Some(DuelZone::MonsterZone)
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
     let mut sources = Vec::with_capacity(base_from.len() * src_sides.len());
     for &side in src_sides {
         for &fz in base_from {
+            if fz == DuelZone::Field {
+                if let Some(own_zone) = self_field_zone {
+                    push_unique_zone(&mut sources, BoardZoneKey::new(side, own_zone));
+                    continue;
+                }
+            }
             for &mapped_fz in expand_step_board_zones(step, fz, false) {
                 push_unique_zone(&mut sources, BoardZoneKey::new(side, mapped_fz));
             }
@@ -854,6 +880,25 @@ pub const fn should_anchor_extra_deck_emz(
                 && matches!(step.move_reason, Some(MoveReason::SpecialSummon))))
 }
 
+/// Returns `true` when an on-field `targets_self` action/pulse/transition on `(Player, MonsterZone)`
+/// belongs to a Link Monster (`CardType::LINK`), which physically resides in Extra Monster Zone Left
+/// rather than Main Monster Zone Slot 3.
+#[inline]
+pub const fn is_self_link_monster_emz(
+    card_type: Option<CardType>,
+    side: BoardSide,
+    zone: DuelZone,
+    targets_self: bool,
+) -> bool {
+    matches!(side, BoardSide::Player)
+        && matches!(zone, DuelZone::MonsterZone)
+        && targets_self
+        && match card_type {
+            Some(ct) => ct.contains(CardType::LINK),
+            None => false,
+        }
+}
+
 /// Counts the `VisualStep`s emitted by a single `ParsedSentence` without heap allocation.
 pub fn count_sentence_visual_steps(sentence: &ParsedSentence) -> usize {
     let mut total = 0usize;
@@ -992,6 +1037,7 @@ pub fn count_pendulum_visual_steps(doc: &CardDocument) -> usize {
 pub fn is_step_disjunctive_multi_source(step: &VisualStep, route: &StepZoneRoute) -> bool {
     if step.is_board_wipe
         || step.count == CountSpec::All
+        || route.sources.len() <= 1
         || route.destinations.is_empty()
         || step.action == ActionKind::ChangeControl
         || step.uses_opponent_field_as_material
@@ -1000,15 +1046,31 @@ pub fn is_step_disjunctive_multi_source(step: &VisualStep, route: &StepZoneRoute
     {
         return false;
     }
-    if step.from_zones.len() > 1 {
-        return true;
+    // Symmetric player-wide Draw / Discard (`"Each player draws 1 card"`, `"Each player discards 1"`)
+    // are simultaneous across both players rather than picking one side.
+    if route.destinations.len() > 1
+        && matches!(
+            step.move_reason,
+            Some(MoveReason::Draw | MoveReason::Discard)
+        )
+        && !step.is_disjunctive
+    {
+        return false;
     }
+    if step.from_zones.len() > 1 {
+        return step.is_disjunctive;
+    }
+    let is_either_or_all_field = matches!(
+        step.from_controller,
+        TargetController::Either | TargetController::AllOnField
+    ) || (!step.from_controller.is_specified()
+        && matches!(
+            step.affected_controller,
+            TargetController::Either | TargetController::AllOnField
+        ));
     if route.sources.len() > 1
-        && route.destinations.len() == 1
-        && (step.is_disjunctive
-            || step.from_controller == TargetController::Either
-            || (!step.from_controller.is_specified()
-                && step.affected_controller == TargetController::Either))
+        && (step.is_disjunctive || is_either_or_all_field)
+        && (route.destinations.len() == 1 || route.destinations.len() == 2)
     {
         return true;
     }
@@ -1019,8 +1081,9 @@ pub fn is_step_disjunctive_multi_source(step: &VisualStep, route: &StepZoneRoute
         && expand_step_board_zones(step, DuelZone::Field, false).len() > 1
 }
 
-/// Returns `true` when `step` is a genuinely disjunctive multi-source transition converging into a
-/// single destination zone with at least 2 distinct non-self-loop candidate sources (`src_key != dst_key`).
+/// Returns `true` when `step` is a genuinely disjunctive multi-source transition converging into
+/// one destination zone (or two owner-matched destination zones, each with >= 2 candidate sources)
+/// with at least 2 distinct candidate sources per destination.
 /// Non-disjunctive simultaneous multi-source moves (`step.is_disjunctive == false` across distinct
 /// explicit `from_zones`) intentionally return `false` so parallel arcs remain uncollapsed.
 #[inline]
@@ -1035,32 +1098,51 @@ pub fn is_step_or_junction_routed(
         || step.summon_mechanic == SummonMechanic::Token
         || step.summon_mechanic.is_extra_deck_summon()
         || step.sub_detail == SubActionDetail::MoveMonsterZone
-        || route.destinations.len() != 1
+        || !(route.destinations.len() == 1 || route.destinations.len() == 2)
         || !is_step_disjunctive_multi_source(step, route)
     {
         return false;
     }
-    let is_either_controller = step.from_controller == TargetController::Either
-        || (!step.from_controller.is_specified()
-            && step.affected_controller == TargetController::Either);
+    let is_either_or_all_field = matches!(
+        step.from_controller,
+        TargetController::Either | TargetController::AllOnField
+    ) || (!step.from_controller.is_specified()
+        && matches!(
+            step.affected_controller,
+            TargetController::Either | TargetController::AllOnField
+        ));
     let is_field_expansion = (step.from_zones.is_empty() || step.from_zones == [DuelZone::Field])
         && expand_step_board_zones(step, DuelZone::Field, false).len() > 1;
-    if !(step.is_disjunctive || is_either_controller || is_field_expansion) {
+    if !(step.is_disjunctive || is_either_or_all_field || is_field_expansion) {
         return false;
     }
-    let dst_key = route.destinations[0];
-    let mut first_src: Option<BoardZoneKey> = None;
-    for &(src_key, t_dst) in &route.transitions {
-        if t_dst != dst_key || src_key == dst_key {
-            continue;
+    let is_xyz_attach =
+        step.move_reason == Some(MoveReason::Attach) || step.to_zone == Some(DuelZone::XyzMaterial);
+    // Every destination in `route.destinations` must have at least 2 distinct candidate sources.
+    for &dst_key in &route.destinations {
+        let mut first_src: Option<BoardZoneKey> = None;
+        let mut has_two_sources = false;
+        for &(src_key, t_dst) in &route.transitions {
+            if t_dst != dst_key {
+                continue;
+            }
+            if src_key == dst_key && !(is_xyz_attach && src_key.zone == DuelZone::MonsterZone) {
+                continue;
+            }
+            match first_src {
+                None => first_src = Some(src_key),
+                Some(prev) if prev != src_key => {
+                    has_two_sources = true;
+                    break;
+                }
+                _ => {}
+            }
         }
-        match first_src {
-            None => first_src = Some(src_key),
-            Some(prev) if prev != src_key => return true,
-            _ => {}
+        if !has_two_sources {
+            return false;
         }
     }
-    false
+    true
 }
 
 /// Canonical single-step transition for the center-corridor **Chain Link / Activated Card**
@@ -1204,6 +1286,7 @@ mod tests {
             declaration_kind: DeclarationKind::Unspecified,
             targets_field_spell_zone: false,
             is_summon_time_stat_setter: false,
+            stat_axis: crate::visualizer::StatAxis::Unknown,
         }
     }
 
@@ -1385,5 +1468,155 @@ mod tests {
             Some(&negate_act),
             "intra-subclause sibling must gate on the preceding sub-clause's step, not its own sibling"
         );
+    }
+
+    #[test]
+    fn ticket2_critic2_disjunctive_conjunctive_and_self_field_routing_invariants() {
+        // D2.4: Single-card Either / AllOnField transitions with 2 paired destinations
+        // (Mystical Space Typhoon, Compulsory Evacuation Device, Baronne de Fleur, Knightmare Unicorn)
+        let mst_doc = compile_card_text(
+            "Target 1 Spell/Trap on the field; destroy that target.",
+            Some(CardType::SPELL | CardType::QUICKPLAY),
+            None,
+        );
+        let mst_steps: Vec<VisualStep> = mst_doc.all_visual_steps().into_iter().cloned().collect();
+        let mst_destroy = mst_steps
+            .iter()
+            .find(|s| s.move_reason == Some(MoveReason::Destroy))
+            .expect("MST destroy step");
+        let mst_route = resolve_step_zone_route_with_full_context(
+            mst_destroy,
+            false,
+            Some(CardType::SPELL | CardType::QUICKPLAY),
+            &mst_steps[..1],
+            &[],
+        );
+        assert!(
+            is_step_disjunctive_multi_source(mst_destroy, &mst_route),
+            "MST single-card Either destroy must be disjunctive across both sides"
+        );
+
+        let baronne_doc = compile_card_text(
+            "1 Tuner + 1+ non-Tuner monsters\nOnce per turn: You can target 1 card on the field; destroy it.",
+            Some(CardType::MONSTER | CardType::SYNCHRO | CardType::EFFECT),
+            None,
+        );
+        let baronne_steps: Vec<VisualStep> = baronne_doc
+            .all_visual_steps()
+            .into_iter()
+            .cloned()
+            .collect();
+        let baronne_destroy = baronne_steps
+            .iter()
+            .find(|s| s.move_reason == Some(MoveReason::Destroy))
+            .expect("Baronne destroy step");
+        let baronne_route = resolve_step_zone_route_with_full_context(
+            baronne_destroy,
+            false,
+            Some(CardType::MONSTER | CardType::SYNCHRO | CardType::EFFECT),
+            &baronne_steps[..1],
+            &[],
+        );
+        assert!(
+            is_step_disjunctive_multi_source(baronne_destroy, &baronne_route),
+            "Baronne single-card AllOnField destroy must be disjunctive"
+        );
+        assert!(
+            is_step_or_junction_routed(baronne_destroy, &baronne_route, false),
+            "Baronne 2-destination destroy with 2 candidate sources per side must route via per-destination OR hubs"
+        );
+
+        // D2.4: Cyber Dragon Infinity mixed cross-side + same-zone XyzAttach routes via OR junction
+        let cdi_doc = compile_card_text(
+            "3 Level 6 LIGHT Machine monsters\nOnce per turn: You can target 1 face-up Attack Position monster on the field; attach it to this card as material.",
+            Some(CardType::MONSTER | CardType::XYZ | CardType::EFFECT),
+            None,
+        );
+        let cdi_steps: Vec<VisualStep> = cdi_doc.all_visual_steps().into_iter().cloned().collect();
+        let cdi_attach = cdi_steps
+            .iter()
+            .find(|s| s.move_reason == Some(MoveReason::Attach))
+            .expect("Cyber Dragon Infinity attach step");
+        let cdi_route = resolve_step_zone_route_with_full_context(
+            cdi_attach,
+            false,
+            Some(CardType::MONSTER | CardType::XYZ | CardType::EFFECT),
+            &cdi_steps[..1],
+            &[],
+        );
+        assert!(
+            is_step_or_junction_routed(cdi_attach, &cdi_route, false),
+            "Cyber Dragon Infinity cross-side + same-zone XyzAttach must route through an OR junction"
+        );
+
+        // D2.4 negative guard: symmetric "Each player draws 1 card" is NOT disjunctive
+        let mut each_draw = blank_step();
+        each_draw.move_reason = Some(MoveReason::Draw);
+        each_draw.from_zones = vec![DuelZone::Deck];
+        each_draw.to_zone = Some(DuelZone::Hand);
+        each_draw.affected_controller = TargetController::AllOnField;
+        each_draw.from_controller = TargetController::AllOnField;
+        each_draw.to_controller = TargetController::AllOnField;
+        each_draw.count = CountSpec::Exact(1);
+        each_draw.is_disjunctive = false;
+        let each_draw_route = resolve_step_zone_route(&each_draw);
+        assert!(
+            !is_step_disjunctive_multi_source(&each_draw, &each_draw_route),
+            "Symmetric Each player draws 1 card must not be treated as disjunctive"
+        );
+
+        // D2.5: Conjunctive multi-zone moves (`is_disjunctive == false`) must NOT be disjunctive
+        let omega_doc = compile_card_text(
+            "1 Tuner + 1+ non-Tuner monsters\nOnce per turn, during the Main Phase (Quick Effect): You can banish both this face-up card from the field and 1 random card from your opponent's hand, face-up, until your next Standby Phase.",
+            Some(CardType::MONSTER | CardType::SYNCHRO | CardType::EFFECT),
+            None,
+        );
+        let omega_steps: Vec<VisualStep> =
+            omega_doc.all_visual_steps().into_iter().cloned().collect();
+        let omega_banish = omega_steps
+            .iter()
+            .find(|s| s.sub_detail == SubActionDetail::TemporaryBanishUntilEndPhase)
+            .expect("PSY-Framelord Omega banish step");
+        let omega_route = resolve_step_zone_route_with_full_context(
+            omega_banish,
+            false,
+            Some(CardType::MONSTER | CardType::SYNCHRO | CardType::EFFECT),
+            &[],
+            &[],
+        );
+        assert!(!omega_banish.is_disjunctive);
+        assert!(
+            !is_step_disjunctive_multi_source(omega_banish, &omega_route),
+            "Conjunctive multi-zone banish (Omega) must NOT be disjunctive"
+        );
+
+        // D2.6: Self-referential field move on a Monster card resolves strictly to MonsterZone
+        let robina_doc = compile_card_text(
+            "If this face-up card would leave the field, banish it instead.",
+            Some(CardType::MONSTER | CardType::EFFECT),
+            None,
+        );
+        let robina_steps: Vec<VisualStep> =
+            robina_doc.all_visual_steps().into_iter().cloned().collect();
+        for step in &robina_steps {
+            if step.targets_self && step.from_zones.contains(&DuelZone::Field) {
+                let route = resolve_step_zone_route_with_full_context(
+                    step,
+                    false,
+                    Some(CardType::MONSTER | CardType::EFFECT),
+                    &[],
+                    &[],
+                );
+                assert!(
+                    route.sources.iter().all(|k| k.zone == DuelZone::MonsterZone),
+                    "Self-referential field move on Monster must resolve only to MonsterZone, got {:?}",
+                    route.sources
+                );
+                assert!(
+                    !is_step_or_junction_routed(step, &route, false),
+                    "Self-referential Monster field move must NOT emit an OR junction"
+                );
+            }
+        }
     }
 }

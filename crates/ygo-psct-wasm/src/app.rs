@@ -2978,6 +2978,7 @@ fn WorkspaceRouteContent(
                             card_name: current_card.name.clone(),
                             pendulum_step_count,
                             card_type: Some(current_card.card_type),
+                            link_markers: is_link_monster.then_some(current_link_markers),
                             effect_step_starts,
                             document: Some(Rc::clone(&compiled_doc)),
                             gist: Some(Rc::clone(&card_gist)),

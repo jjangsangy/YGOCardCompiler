@@ -1,8 +1,11 @@
+#[cfg(test)]
+use crate::components::duel_board_aura::extract_board_aura_state;
 use crate::components::duel_board_aura::{
-    build_aura_summary_items, count_aura_summary_items, extract_board_aura_state,
-    extract_modal_branch_group, layout_board_aura_overlays, pre_reserve_aura_vfx_obstacles,
-    render_aura_foreground_svg, render_aura_underlay_svg, AuraZoneMood, BoardAuraGeometry,
-    BoardAuraState, ModalBranchGroup, ModalBranchMode,
+    build_aura_summary_items, count_aura_summary_items, extract_board_aura_state_with_link_markers,
+    extract_modal_branch_group, layout_board_aura_overlays_with_pulses,
+    pre_reserve_aura_vfx_obstacles, render_aura_foreground_svg, render_aura_underlay_svg,
+    AuraFloodgateKind, AuraScope, AuraShieldTarget, AuraZoneMood, BoardAuraGeometry,
+    BoardAuraState, ModalBranchGroup, ModalBranchMode, SelfOriginKind,
 };
 use crate::components::psct_inspector::{
     deck_zone_scope_for_visual_step, render_inert_annotated_text_slice_ghost,
@@ -19,12 +22,12 @@ use ygo_psct_core::svg_card::ocg_circled_number;
 #[cfg(test)]
 use ygo_psct_core::types::Block;
 use ygo_psct_core::types::{
-    AffectedItemClass, CardDocument, CardType, ConjunctionKind, NegateScope, Span, SummonMechanic,
-    TargetController,
+    AffectedItemClass, CardDocument, CardType, ConjunctionKind, LinkMarkers, NegateScope, Span,
+    SummonMechanic, TargetController,
 };
 use ygo_psct_core::visualizer::{
     build_conjunction_playback_frames, ActionKind, CountSpec, DuelPhase, DuelZone, LpAmountSpec,
-    MoveReason, StepTiming, SubActionDetail, VisualStep,
+    MoveReason, StatAxis, StepTiming, SubActionDetail, VisualStep,
 };
 
 pub use ygo_psct_core::visualizer::is_xyz_material_active;
@@ -62,7 +65,7 @@ pub use ygo_psct_core::board_route::{
     advance_chain_link_state, causal_predecessor_for_step, classify_step_visual_channel,
     count_pendulum_visual_steps, count_sentence_visual_steps, expand_step_board_zones,
     is_column_negate_step, is_non_targeting_selection_step, is_pendulum_scale_step,
-    is_pendulum_scale_step_with_prefix, is_step_disjunctive_multi_source,
+    is_pendulum_scale_step_with_prefix, is_self_link_monster_emz, is_step_disjunctive_multi_source,
     is_step_or_junction_routed, resolve_chain_link_step_flags, resolve_copy_source_origin,
     resolve_lp_target_sides, resolve_step_zone_route, resolve_step_zone_route_with_context,
     resolve_step_zone_route_with_full_context, sentence_has_shared_target_or_negate,
@@ -228,10 +231,12 @@ pub enum InSlotVisualKind {
     PropTreatAsTuner,
     PropMaterialExtension,
     PropTrapMonsterShimmer,
-    // 7. Reveal / Look / Excavate
+    // 7. Reveal / Look / Excavate / Deck Order & Shuffle
     InfoLookScan,
     InfoRevealFan,
     InfoExcavateFan,
+    InfoDeckOrder,
+    InfoDeckShuffle,
     // 8. Target & Negate (non-Chain-Link + Chain-Link)
     TargetCrosshair,
     NegateAttack,
@@ -283,6 +288,8 @@ impl InSlotVisualKind {
             InSlotVisualKind::InfoLookScan => "info-look-scan",
             InSlotVisualKind::InfoRevealFan => "info-reveal-fan",
             InSlotVisualKind::InfoExcavateFan => "info-excavate-fan",
+            InSlotVisualKind::InfoDeckOrder => "info-deck-order",
+            InSlotVisualKind::InfoDeckShuffle => "info-deck-shuffle",
             InSlotVisualKind::TargetCrosshair => "target-crosshair",
             InSlotVisualKind::NegateAttack => "negate-attack",
             InSlotVisualKind::NegateSummon => "negate-summon",
@@ -327,6 +334,7 @@ impl InSlotVisualKind {
             InSlotVisualKind::InfoLookScan => "#22D3EE",
             InSlotVisualKind::InfoRevealFan => "#FACC15",
             InSlotVisualKind::InfoExcavateFan => "#38BDF8",
+            InSlotVisualKind::InfoDeckOrder | InSlotVisualKind::InfoDeckShuffle => "#818CF8",
             InSlotVisualKind::TargetCrosshair => "#F59E0B",
             InSlotVisualKind::NegateAttack
             | InSlotVisualKind::NegateSummon
@@ -653,6 +661,50 @@ pub fn token_spawn_slot_centers(side: BoardSide, count: CountSpec) -> Vec<(i32, 
             };
             (x, cy)
         })
+        .collect()
+}
+
+/// Returns 180° point-symmetric MonsterZone slot centers for Token materialization matching
+/// `count`, excluding any MonsterZone slot x-coordinates already occupied on `side` (such as an
+/// active or passive `XyzStackVisual` or a non-EMZ `AuraScope::SingleCard` self-aura occupying
+/// MonsterZone Slot 3).
+pub fn token_spawn_slot_centers_avoiding(
+    side: BoardSide,
+    count: CountSpec,
+    excluded_xs: &[i32],
+) -> Vec<(i32, i32)> {
+    let default_slots = token_spawn_slot_centers(side, count);
+    if excluded_xs.is_empty()
+        || default_slots
+            .iter()
+            .all(|&(x, _)| !excluded_xs.contains(&x))
+    {
+        return default_slots;
+    }
+
+    let cy = board_zone_spec(side, DuelZone::MonsterZone).slot_cy;
+    let target_n = default_slots.len();
+    // Inner-first, left-before-right priority order on Player (180° point-symmetric on Opponent):
+    // Slot 3 -> Slot 2 -> Slot 4 -> Slot 1 -> Slot 5.
+    const PRIORITY_INDICES: [usize; 5] = [2, 1, 3, 0, 4];
+    let side_x = |idx: usize| -> i32 {
+        let px = PLAYER_5SLOT_X[idx];
+        match side {
+            BoardSide::Player => px,
+            BoardSide::Opponent => PLAYMAT_WIDTH - px,
+        }
+    };
+
+    let mut chosen_indices: Vec<usize> = PRIORITY_INDICES
+        .iter()
+        .copied()
+        .filter(|&idx| !excluded_xs.contains(&side_x(idx)))
+        .take(target_n)
+        .collect();
+    chosen_indices.sort_unstable();
+    chosen_indices
+        .into_iter()
+        .map(|idx| (side_x(idx), cy))
         .collect()
 }
 
@@ -1205,12 +1257,37 @@ fn format_disjunctive_choice_badge(count: CountSpec) -> String {
 }
 
 fn in_place_role_badge(step: &VisualStep, is_pendulum_scale: bool) -> Option<String> {
+    if step.action == ActionKind::Target {
+        return Some(match step.count {
+            CountSpec::Exact(n) if n >= 2 => format!("TGT ×{n}"),
+            CountSpec::UpTo(n) if n >= 2 => format!("TGT ≤{n}"),
+            CountSpec::All => "TGT ALL".to_string(),
+            _ => "TARGET".to_string(),
+        });
+    }
+    if step.action == ActionKind::Negate {
+        return Some(if step.count == CountSpec::All || step.is_board_wipe {
+            "NEG ALL".to_string()
+        } else {
+            "NEGATE".to_string()
+        });
+    }
     let label = match step.action {
         ActionKind::Target => "TARGET",
         ActionKind::Negate => "NEGATE",
         ActionKind::ChangeStat => match step.sub_detail {
-            SubActionDetail::StatGain => "ATK+",
-            SubActionDetail::StatLose => "ATK-",
+            SubActionDetail::StatGain => match step.stat_axis {
+                StatAxis::Atk => "ATK+",
+                StatAxis::Def => "DEF+",
+                StatAxis::AtkDef => "A/D+",
+                StatAxis::Unknown => "STAT+",
+            },
+            SubActionDetail::StatLose => match step.stat_axis {
+                StatAxis::Atk => "ATK-",
+                StatAxis::Def => "DEF-",
+                StatAxis::AtkDef => "A/D-",
+                StatAxis::Unknown => "STAT-",
+            },
             SubActionDetail::StatSetZero => "=0",
             SubActionDetail::StatDouble => "×2",
             SubActionDetail::StatHalve => "÷2",
@@ -1400,8 +1477,20 @@ fn format_step_overlay_badge(
     if let Some(prev) = prev_causal_step {
         let gate = causal_gate_prefix(prev);
         format!("{gate} → {verb}{or_suffix}")
+    } else if step.timing == StepTiming::Target {
+        if step.action == ActionKind::Target {
+            let count_suffix = match step.count {
+                CountSpec::Exact(n) if n >= 2 => format!(" ×{n}"),
+                CountSpec::UpTo(n) if n >= 2 => format!(" ≤{n}"),
+                CountSpec::All => " All".to_string(),
+                _ => String::new(),
+            };
+            format!("Target{count_suffix}{or_suffix}")
+        } else {
+            format!("Target: {verb}{or_suffix}")
+        }
     } else {
-        let timing_label = if matches!(step.timing, StepTiming::Cost | StepTiming::Target) {
+        let timing_label = if step.timing == StepTiming::Cost {
             "Cost"
         } else {
             "Effect"
@@ -1438,6 +1527,16 @@ fn compute_active_zone_states_with_flags(
     )
 }
 
+fn format_disjunctive_destination_delta(count: CountSpec) -> Option<String> {
+    match count {
+        CountSpec::Exact(n) if n > 0 => Some(format!("+{n}?")),
+        CountSpec::UpTo(n) if n > 0 => Some(format!("≤{n}?")),
+        CountSpec::Variable => Some("+N?".to_string()),
+        CountSpec::All => Some("+ALL".to_string()),
+        _ => Some("+1?".to_string()),
+    }
+}
+
 fn compute_active_zone_states_with_full_context(
     prior_steps: &[VisualStep],
     steps: &[VisualStep],
@@ -1445,9 +1544,19 @@ fn compute_active_zone_states_with_full_context(
     ctx: OverlayBuildContext<'_>,
 ) -> HashMap<BoardZoneKey, ZoneActiveState> {
     let mut states: HashMap<BoardZoneKey, ZoneActiveState> = HashMap::new();
+    let mut emz_summon_side = [false; 2];
+    let has_temp_banish_in_slice = steps
+        .iter()
+        .any(|s| s.sub_detail == SubActionDetail::TemporaryBanishUntilEndPhase);
+    let has_companion_material_move_in_slice = steps
+        .iter()
+        .any(|s| s.sub_detail == SubActionDetail::CompanionMaterialMove);
 
     for (step_offset, (step, &is_chain_link)) in steps.iter().zip(chain_flags.iter()).enumerate() {
         if step.timing == StepTiming::Condition {
+            continue;
+        }
+        if has_temp_banish_in_slice && step.sub_detail == SubActionDetail::TemporaryBanishReturn {
             continue;
         }
 
@@ -1468,6 +1577,11 @@ fn compute_active_zone_states_with_full_context(
             scoped_prior,
             scoped_prefix,
         );
+        for &(sk, dk) in &route.transitions {
+            if should_anchor_extra_deck_emz(step, sk.zone, dk.zone) {
+                emz_summon_side[usize::from(dk.side == BoardSide::Opponent)] = true;
+            }
+        }
 
         // Chain Link (`Any Zone`) steps originate from the center-corridor Chain Link node rather
         // than physical field zones, so Opponent Monster/S&T zones must stay cleanly inactive while
@@ -1507,6 +1621,30 @@ fn compute_active_zone_states_with_full_context(
         }
 
         if !route.sources.is_empty() && route.sources == route.destinations {
+            let is_xyz_attach = step.move_reason == Some(MoveReason::Attach)
+                || step.to_zone == Some(DuelZone::XyzMaterial);
+            if is_xyz_attach
+                && route.destinations.iter().all(|dk| {
+                    dk.zone == DuelZone::MonsterZone
+                        && is_side_emz_summon_active(dk.side, emz_summon_side, scoped_prior)
+                })
+            {
+                // Attaching a card from MMZ onto an Xyz Monster summoned to EMZ Left
+                // (`Number 39: Utopia Double` Steps 3-5): MMZ is strictly the Source (`-1`),
+                // NOT a cyan `+OVL` Destination.
+                let effective_count = if step.targets_self && step.count == CountSpec::Variable {
+                    CountSpec::Exact(1)
+                } else {
+                    step.count
+                };
+                for &key in &route.sources {
+                    let entry = states.entry(key).or_default();
+                    entry.is_from = true;
+                    entry.badge_label =
+                        format_source_delta(effective_count, &mut entry.signed_delta);
+                }
+                continue;
+            }
             let self_label = if route.destinations[0].zone == DuelZone::Deck {
                 if step.sub_detail == SubActionDetail::ShuffleIntoDeck {
                     "SHUFFLE"
@@ -1515,12 +1653,12 @@ fn compute_active_zone_states_with_full_context(
                 } else {
                     "ORDER"
                 }
-            } else if step.move_reason == Some(MoveReason::Attach)
-                || step.to_zone == Some(DuelZone::XyzMaterial)
-            {
+            } else if is_xyz_attach {
                 "+OVL"
             } else if step.move_reason == Some(MoveReason::Equip) {
                 "EQUIP"
+            } else if step.move_reason == Some(MoveReason::Set) {
+                "SET"
             } else {
                 ""
             };
@@ -1535,12 +1673,50 @@ fn compute_active_zone_states_with_full_context(
             }
         }
 
+        let is_xyz_attach_step = step.move_reason == Some(MoveReason::Attach)
+            || step.to_zone == Some(DuelZone::XyzMaterial);
+        let is_emz_only_mz_dest = |dst_key: BoardZoneKey| -> bool {
+            if dst_key.zone != DuelZone::MonsterZone {
+                return false;
+            }
+            let attach_to_emz = is_xyz_attach_step
+                && is_side_emz_summon_active(dst_key.side, emz_summon_side, scoped_prior);
+            let mut has_incoming = false;
+            for &(sk, td) in &route.transitions {
+                if td == dst_key {
+                    has_incoming = true;
+                    if !attach_to_emz && !should_anchor_extra_deck_emz(step, sk.zone, dst_key.zone)
+                    {
+                        return false;
+                    }
+                }
+            }
+            has_incoming
+        };
+        let skip_opp_material_src_on_summon = has_companion_material_move_in_slice
+            && step.uses_opponent_field_as_material
+            && route.transitions.iter().any(|&(s, d)| {
+                s.zone == DuelZone::ExtraDeck && should_anchor_extra_deck_emz(step, s.zone, d.zone)
+            });
+
         if is_disjunctive_multi_src {
             let choice_label = format_disjunctive_choice_badge(step.count);
             for &src_key in &route.sources {
+                if (skip_opp_material_src_on_summon && src_key.zone != DuelZone::ExtraDeck)
+                    || is_self_link_monster_emz(
+                        ctx.card_type,
+                        src_key.side,
+                        src_key.zone,
+                        step.targets_self,
+                    )
+                {
+                    continue;
+                }
                 let entry = states.entry(src_key).or_default();
                 entry.is_from = true;
-                if !route.destinations.contains(&src_key) {
+                let is_active_dest =
+                    route.destinations.contains(&src_key) && !is_emz_only_mz_dest(src_key);
+                if !is_active_dest {
                     entry.is_disjunctive_choice = true;
                     if entry.badge_label.is_none() {
                         entry.badge_label = Some(choice_label.clone());
@@ -1549,20 +1725,41 @@ fn compute_active_zone_states_with_full_context(
                     entry.is_to = true;
                 }
             }
+            let multi_disj_dests = route.destinations.len() > 1;
             for &dst_key in &route.destinations {
+                if is_emz_only_mz_dest(dst_key) {
+                    continue;
+                }
                 let dst_entry = states.entry(dst_key).or_default();
                 dst_entry.is_to = true;
-                dst_entry.badge_label =
-                    format_destination_delta(step.count, &mut dst_entry.signed_delta);
+                if multi_disj_dests {
+                    dst_entry.is_disjunctive_choice = true;
+                    dst_entry.badge_label = format_disjunctive_destination_delta(step.count);
+                } else {
+                    dst_entry.badge_label =
+                        format_destination_delta(step.count, &mut dst_entry.signed_delta);
+                }
             }
             continue;
         }
 
         if !route.destinations.is_empty() {
             for &src_key in &route.sources {
+                if (skip_opp_material_src_on_summon && src_key.zone != DuelZone::ExtraDeck)
+                    || is_self_link_monster_emz(
+                        ctx.card_type,
+                        src_key.side,
+                        src_key.zone,
+                        step.targets_self,
+                    )
+                {
+                    continue;
+                }
                 let src_entry = states.entry(src_key).or_default();
                 src_entry.is_from = true;
-                if !route.destinations.contains(&src_key) {
+                let is_active_dest =
+                    route.destinations.contains(&src_key) && !is_emz_only_mz_dest(src_key);
+                if !is_active_dest {
                     src_entry.badge_label =
                         format_source_delta(step.count, &mut src_entry.signed_delta);
                 } else {
@@ -1570,18 +1767,85 @@ fn compute_active_zone_states_with_full_context(
                 }
             }
             for &dst_key in &route.destinations {
+                if is_emz_only_mz_dest(dst_key) {
+                    continue;
+                }
                 let dst_entry = states.entry(dst_key).or_default();
                 dst_entry.is_to = true;
                 dst_entry.badge_label =
                     format_destination_delta(step.count, &mut dst_entry.signed_delta);
             }
         } else {
-            let role_badge = in_place_role_badge(step, is_pend_scale);
+            let is_col_negate = step.action == ActionKind::Negate
+                && is_column_negate_step(step, &route, scoped_prior, scoped_prefix);
+            let is_disjunctive_in_place = !is_col_negate
+                && route.sources.len() > 1
+                && !step.is_board_wipe
+                && step.count != CountSpec::All
+                && matches!(step.count, CountSpec::Exact(_) | CountSpec::UpTo(_))
+                && matches!(
+                    step.action,
+                    ActionKind::Target
+                        | ActionKind::Negate
+                        | ActionKind::ChangePosition
+                        | ActionKind::ChangeStat
+                        | ActionKind::ChangeLevelRankScale
+                );
+            let role_badge = if is_col_negate {
+                Some("COL NEG".to_string())
+            } else if is_disjunctive_in_place {
+                Some(format_disjunctive_choice_badge(step.count))
+            } else {
+                in_place_role_badge(step, is_pend_scale)
+            };
             for &src_key in &route.sources {
+                let is_link_self_pulse = step.targets_self
+                    && src_key.zone == DuelZone::MonsterZone
+                    && ctx.card_type.is_some_and(|ct| ct.contains(CardType::LINK));
+                let is_anaphoric_emz_pulse = step.is_anaphoric
+                    && !step.targets_self
+                    && src_key.zone == DuelZone::MonsterZone
+                    && is_side_emz_summon_active(src_key.side, emz_summon_side, scoped_prior);
+                if is_link_self_pulse
+                    || is_anaphoric_emz_pulse
+                    || is_self_link_monster_emz(
+                        ctx.card_type,
+                        src_key.side,
+                        src_key.zone,
+                        step.targets_self,
+                    )
+                {
+                    continue;
+                }
                 let src_entry = states.entry(src_key).or_default();
-                src_entry.is_from = true;
-                if src_entry.badge_label.is_none() {
-                    src_entry.badge_label = role_badge.clone();
+                let is_single_slot_target_or_neg =
+                    matches!(
+                        src_key.zone,
+                        DuelZone::MonsterZone | DuelZone::SpellTrapZone
+                    ) && matches!(step.action, ActionKind::Target | ActionKind::Negate)
+                        && matches!(step.count, CountSpec::Exact(1) | CountSpec::UpTo(1))
+                        && !step.is_board_wipe;
+                if is_col_negate {
+                    // D4.5: Suppress full-width 5-slot amber container highlight on column negate;
+                    // the vertical beam + slot seals + "COL NEG" rim pill convey single-column scope.
+                    if src_entry.badge_label.is_none() {
+                        src_entry.badge_label = role_badge.clone();
+                    }
+                } else if is_disjunctive_in_place {
+                    src_entry.is_from = true;
+                    src_entry.is_disjunctive_choice = true;
+                    if src_entry.badge_label.is_none() {
+                        src_entry.badge_label = role_badge.clone();
+                    }
+                } else {
+                    // D4.1: Single-card Target/Negate on a 5-slot zone avoids full-width `zone-from`
+                    // container glow so it stays visually distinct from whole-board `CountSpec::All`.
+                    if !is_single_slot_target_or_neg {
+                        src_entry.is_from = true;
+                    }
+                    if src_entry.badge_label.is_none() {
+                        src_entry.badge_label = role_badge.clone();
+                    }
                 }
             }
         }
@@ -1738,6 +2002,208 @@ pub fn resolve_collision_free_badge_pos(
     best_pos
 }
 
+/// Returns `true` when an Extra Deck summon into `side`'s EMZ slot is active in the current slice
+/// or immediately preceding steps (`Number 39: Utopia Double` Steps 3-5).
+#[inline]
+fn is_side_emz_summon_active(
+    side: BoardSide,
+    emz_summon_side: [bool; 2],
+    scoped_prior: &[VisualStep],
+) -> bool {
+    let side_idx = usize::from(side == BoardSide::Opponent);
+    emz_summon_side[side_idx]
+        || scoped_prior.iter().rev().any(|ps| {
+            ps.to_zone == Some(DuelZone::MonsterZone)
+                && (ps.summon_mechanic.is_extra_deck_summon()
+                    || (ps.from_zones.contains(&DuelZone::ExtraDeck)
+                        && ps.move_reason == Some(MoveReason::SpecialSummon)))
+                && sides_for_controller(if ps.to_controller.is_specified() {
+                    ps.to_controller
+                } else {
+                    ps.affected_controller
+                })
+                .contains(&side)
+        })
+}
+
+/// Returns `true` when `steps` includes a Player-side Xyz Summon, Xyz Material attach, or detach,
+/// used to gate the passive Player-side Xyz stack fallback so Spell/Trap cards targeting an
+/// Opponent's Xyz Monster (`Xyz Encore` Step 1) do not spawn a phantom Player MMZ stack.
+fn has_player_xyz_activity(steps: &[VisualStep]) -> bool {
+    steps.iter().any(|s| {
+        let is_player_ctrl = |c: TargetController| !matches!(c, TargetController::OpponentControl);
+        match s.move_reason {
+            Some(MoveReason::Attach) => {
+                s.to_zone == Some(DuelZone::MonsterZone)
+                    && is_player_ctrl(if s.to_controller.is_specified() {
+                        s.to_controller
+                    } else {
+                        s.affected_controller
+                    })
+            }
+            Some(MoveReason::Detach) => is_player_ctrl(if s.from_controller.is_specified() {
+                s.from_controller
+            } else {
+                s.affected_controller
+            }),
+            _ => {
+                s.summon_mechanic == SummonMechanic::Xyz
+                    && s.to_zone == Some(DuelZone::MonsterZone)
+                    && is_player_ctrl(if s.to_controller.is_specified() {
+                        s.to_controller
+                    } else {
+                        s.affected_controller
+                    })
+            }
+        }
+    })
+}
+
+/// Places a 5-slot `is_zone_wide` pulse badge strictly on `side`'s own half of the playmat
+/// (`cy >= PLAYMAT_CENTER_Y` for `Player`, `cy <= PLAYMAT_CENTER_Y` for `Opponent`), preventing
+/// wide badges (`Tearlaments Scream`, `Buster Dragon`, `Ultimate Conductor Tyranno`,
+/// `Superheavy Samurai Big Benkei`) from jumping 150px across the EMZ midline into the opposite
+/// player's Monster Zone.
+fn resolve_same_side_zone_wide_badge_pos(
+    side: BoardSide,
+    ideal_cx: i32,
+    ideal_cy: i32,
+    bw: i32,
+    bh: i32,
+    obstacles: &[BadgeRect],
+    placed: &[BadgeRect],
+) -> (i32, i32) {
+    let min_cx = 14 + bw / 2;
+    let max_cx = PLAYMAT_WIDTH - 14 - bw / 2;
+    let (min_cy, max_cy) = match side {
+        BoardSide::Player => (PLAYMAT_CENTER_Y, PLAYMAT_HEIGHT - 14 - bh / 2),
+        BoardSide::Opponent => (14 + bh / 2, PLAYMAT_CENTER_Y),
+    };
+
+    let is_valid = |cx: i32, cy: i32| -> bool {
+        if cx < min_cx || cx > max_cx || cy < min_cy || cy > max_cy {
+            return false;
+        }
+        let rect = BadgeRect::from_center(cx, cy, bw, bh);
+        for obs in obstacles {
+            if rect.intersects(obs, 2) {
+                return false;
+            }
+        }
+        for pl in placed {
+            if rect.intersects(pl, 4) {
+                return false;
+            }
+        }
+        true
+    };
+
+    let clamped_cx = ideal_cx.clamp(min_cx, max_cx);
+    let clamped_cy = ideal_cy.clamp(min_cy, max_cy);
+    if is_valid(clamped_cx, clamped_cy) {
+        return (clamped_cx, clamped_cy);
+    }
+
+    // Same-side vertical bands ordered from nearest to the owning Monster Zone outward.
+    let same_side_bands: [i32; 7] = match side {
+        BoardSide::Player => [383, 364, 340, 525, 547, 575, 639],
+        BoardSide::Opponent => [297, 316, 340, 155, 133, 105, 41],
+    };
+    const DX_STEPS: [i32; 13] = [0, -24, 24, -48, 48, -72, 72, -96, 96, -128, 128, -160, 160];
+
+    let mut best_pos: Option<(i32, i32)> = None;
+    let mut best_cost = i64::MAX;
+
+    for &band_y in &same_side_bands {
+        let cy = band_y.clamp(min_cy, max_cy);
+        for &dx in &DX_STEPS {
+            let cx = (clamped_cx + dx).clamp(min_cx, max_cx);
+            if is_valid(cx, cy) {
+                let ddx = (cx - ideal_cx) as i64;
+                let ddy = (cy - ideal_cy) as i64;
+                let cost = ddx * ddx + ddy * ddy * 2;
+                if cost < best_cost {
+                    best_cost = cost;
+                    best_pos = Some((cx, cy));
+                }
+            }
+        }
+    }
+
+    best_pos.unwrap_or_else(|| {
+        resolve_collision_free_badge_pos(ideal_cx, ideal_cy, bw, bh, obstacles, placed)
+    })
+}
+
+/// Resolves a collision-free `(cx, cy)` center for a MonsterZone `TokenSpawnOverlay` floating
+/// callout badge of size `(bw, bh)` that stays strictly contained within the 5-slot MMZ horizontal
+/// column (`[mmz.x, mmz.x + mmz.w]` = `[130, 590]`, never spilling into flank zones like `FIELD`,
+/// `OPP GY`, `GRAVEYARD`, or `OPP FIELD`) and strictly inside `side`'s own board half.
+///
+/// Prefers the centered S/T slot-body lane (`(360, 547)` on Player, `(360, 133)` on Opponent —
+/// matching multi-token layouts like `Scapegoat`, `Auroradon`, and `Dracossack` with 180°
+/// point-symmetry) before trying secondary same-side lanes strictly inside `[130, 590]`.
+fn resolve_token_spawn_badge_pos(
+    side: BoardSide,
+    bw: i32,
+    bh: i32,
+    obstacles: &[BadgeRect],
+    placed: &[BadgeRect],
+) -> (i32, i32) {
+    let mmz = board_zone_spec(side, DuelZone::MonsterZone);
+    let min_cx = (mmz.x + bw / 2).min(PLAYMAT_CENTER_X);
+    let max_cx = (mmz.x + mmz.w - bw / 2).max(PLAYMAT_CENTER_X);
+    let (min_cy, max_cy) = match side {
+        BoardSide::Player => (PLAYMAT_CENTER_Y + bh / 2, PLAYMAT_HEIGHT - 14 - bh / 2),
+        BoardSide::Opponent => (14 + bh / 2, PLAYMAT_CENTER_Y - bh / 2),
+    };
+
+    let is_valid = |cx: i32, cy: i32, obs_pad: i32, placed_pad: i32| -> bool {
+        if cx < min_cx || cx > max_cx || cy < min_cy || cy > max_cy {
+            return false;
+        }
+        let rect = BadgeRect::from_center(cx, cy, bw, bh);
+        for obs in obstacles {
+            if rect.intersects(obs, obs_pad) {
+                return false;
+            }
+        }
+        for pl in placed {
+            if rect.intersects(pl, placed_pad) {
+                return false;
+            }
+        }
+        true
+    };
+
+    let same_side_bands: [i32; 8] = match side {
+        BoardSide::Player => [547, 525, 575, 425, 449, 473, 639, 364],
+        BoardSide::Opponent => [133, 155, 105, 255, 231, 207, 41, 316],
+    };
+    const DX_STEPS: [i32; 11] = [0, -24, 24, -48, 48, -72, 72, -96, 96, -120, 120];
+
+    let ideal_cx = PLAYMAT_CENTER_X.clamp(min_cx, max_cx);
+    let ideal_cy = same_side_bands[0].clamp(min_cy, max_cy);
+    if is_valid(ideal_cx, ideal_cy, 2, 4) {
+        return (ideal_cx, ideal_cy);
+    }
+
+    for (obs_pad, placed_pad) in [(2, 4), (0, 1)] {
+        for &band_y in &same_side_bands {
+            let cy = band_y.clamp(min_cy, max_cy);
+            for &dx in &DX_STEPS {
+                let signed_dx = if side == BoardSide::Opponent { -dx } else { dx };
+                let cx = (PLAYMAT_CENTER_X + signed_dx).clamp(min_cx, max_cx);
+                if is_valid(cx, cy, obs_pad, placed_pad) {
+                    return (cx, cy);
+                }
+            }
+        }
+    }
+
+    (ideal_cx, ideal_cy)
+}
+
 #[cfg_attr(test, derive(Debug))]
 #[derive(Clone, PartialEq)]
 struct MaterialTrail {
@@ -1877,10 +2343,15 @@ struct PulseIndicator {
     zone: DuelZone,
     cx: i32,
     cy: i32,
+    /// Unshifted card-slot vertical center (preserved when `is_colocated_stack` offsets `cy` by ±14
+    /// so `duel-nontarget-outline` remains centered cleanly inside the card slot).
+    base_cy: i32,
     leader_y: i32,
     is_chain_link: bool,
     is_temporary: bool,
     is_non_targeting: bool,
+    /// Deduplicated per co-located slot group so stacked non-targeting pulses render ONE outline.
+    draw_nontarget_outline: bool,
     count: CountSpec,
     /// Optional secondary origin `(x, y)` for `CopyEffect` mirror/clone transfer arcs.
     aux_origin: Option<(i32, i32)>,
@@ -1888,6 +2359,16 @@ struct PulseIndicator {
     scale_pair_cx: Option<(i32, i32)>,
     /// Optional `(column_x, draw_opposite_side_ring)` for sweeping vertical `NegateColumnBeam`.
     column_beam: Option<(i32, bool)>,
+    /// Additional 5-slot X centers when an in-slot pulse targets multiple cards (`Exact(2+)`, `All`, `is_board_wipe`).
+    extra_slot_xs: Vec<i32>,
+    /// True when the in-slot pulse spans the entire 5-slot zone (`CountSpec::All` or `is_board_wipe`).
+    is_zone_wide: bool,
+    /// True when 2+ pulses share the exact same single card slot and render in compact vertical stack mode.
+    is_colocated_stack: bool,
+    /// Number of pulses sharing this co-located stack (`1` when unstacked, `2` or `3+` when stacked).
+    colocated_stack_size: u8,
+    /// Structured combat stat axis (`Atk`, `Def`, `AtkDef`, `Unknown`) for `StatGain` / `StatLose`.
+    stat_axis: StatAxis,
     badge_x: i32,
     badge_y: i32,
     badge_w: i32,
@@ -1952,10 +2433,11 @@ fn resolve_step_anchor_slots(
     step_routes: &[StepZoneRoute],
     chain_flags: &[bool],
     suppressed_pulses: &[bool],
+    card_type: Option<CardType>,
 ) -> StepAnchorSlots {
     let mut port_totals = [0usize; 16];
     let mut prior_step_anchors: [Option<usize>; 16] = [None; 16];
-    let mut pulse_occupied = [false; 16];
+    let mut prior_targets_self = [false; 16];
 
     let total_transitions: usize = step_routes
         .iter()
@@ -1995,24 +2477,44 @@ fn resolve_step_anchor_slots(
         }
 
         // Buffer anchors updated by this step so multiple transitions/sources inside the
-        // same step never collapse onto each other, while subsequent anaphoric steps inherit
-        // this step's exact slot index.
+        // same step never collapse onto each other, while subsequent anaphoric or targets_self
+        // steps inherit this step's exact slot index.
         let mut step_anchors: [Option<usize>; 16] = [None; 16];
+        let mut step_targets_self = [false; 16];
 
         if !route.transitions.is_empty() {
             let mut step_xyz_dst_anchors: [Option<usize>; 16] = [None; 16];
-            let mut step_or_dst_anchor: Option<usize> = None;
+            let mut step_or_dst_anchors: [Option<usize>; 16] = [None; 16];
+            let mut step_single_dst_anchors: [Option<usize>; 16] = [None; 16];
             let step_uses_or_junction = is_step_or_junction_routed(step, route, is_chain_link);
+            let step_converges_single_dest = step.targets_self || step.count == CountSpec::Exact(1);
+            let has_primary_extra_deck_summon = step.uses_opponent_field_as_material
+                && route.transitions.iter().any(|&(s, d)| {
+                    s.zone == DuelZone::ExtraDeck
+                        && should_anchor_extra_deck_emz(step, s.zone, d.zone)
+                });
             for &(src_k, dst_k) in &route.transitions {
                 // Self-zone transitions (`Deck -> Deck`, `MoveMonsterZone`, same-side `XyzAttach`,
                 // same-side `Equip`) compute their own dedicated sub-zone coordinates and must not
                 // inflate `port_totals` or shift co-located in-slot visuals (like `InfoExcavateFan`).
-                if src_k == dst_k {
+                if src_k == dst_k
+                    || (has_primary_extra_deck_summon && src_k.zone != DuelZone::ExtraDeck)
+                {
                     transition_slots.push((0, 0));
                     continue;
                 }
                 let src_zi = board_zone_spec_index(src_k.side, src_k.zone);
-                let src_slot = if step.is_anaphoric {
+                let src_is_emz =
+                    is_self_link_monster_emz(card_type, src_k.side, src_k.zone, step.targets_self);
+                let can_reuse_src_anchor = !step.is_board_wipe
+                    && step.count != CountSpec::All
+                    && (step.is_anaphoric
+                        || step.sub_detail == SubActionDetail::CompanionMaterialMove
+                        || ((step.targets_self || step.is_self_summon_drawback)
+                            && prior_targets_self[src_zi]));
+                let src_slot = if src_is_emz {
+                    0
+                } else if can_reuse_src_anchor {
                     if let Some(reused) = prior_step_anchors[src_zi] {
                         reused
                     } else {
@@ -2025,13 +2527,20 @@ fn resolve_step_anchor_slots(
                     port_totals[src_zi] += 1;
                     slot
                 };
-                step_anchors[src_zi] = Some(src_slot);
+                if !src_is_emz {
+                    step_anchors[src_zi] = Some(src_slot);
+                    step_targets_self[src_zi] |= step.targets_self;
+                }
 
                 let dst_zi = board_zone_spec_index(dst_k.side, dst_k.zone);
+                let dst_is_emz = should_anchor_extra_deck_emz(step, src_k.zone, dst_k.zone);
                 let is_xyz_attach_mz = dst_k.zone == DuelZone::MonsterZone
                     && classify_transition_visual(step, dst_k.zone)
                         == TransitionVisualKind::XyzAttach;
-                let dst_slot = if is_xyz_attach_mz {
+                let dst_slot = if dst_is_emz {
+                    // EMZ-anchored summons land in EMZ Left/Right, never in Main Monster Zones.
+                    0
+                } else if is_xyz_attach_mz {
                     if route.transitions.contains(&(dst_k, dst_k)) {
                         // Same-zone attach in this step anchors the stack at `xyz_attach_same_zone_pair`.
                         0
@@ -2044,12 +2553,21 @@ fn resolve_step_anchor_slots(
                         slot
                     }
                 } else if step_uses_or_junction {
-                    if let Some(reused) = step_or_dst_anchor {
+                    if let Some(reused) = step_or_dst_anchors[dst_zi] {
                         reused
                     } else {
                         let slot = port_totals[dst_zi];
                         port_totals[dst_zi] += 1;
-                        step_or_dst_anchor = Some(slot);
+                        step_or_dst_anchors[dst_zi] = Some(slot);
+                        slot
+                    }
+                } else if step_converges_single_dest {
+                    if let Some(reused) = step_single_dst_anchors[dst_zi] {
+                        reused
+                    } else {
+                        let slot = port_totals[dst_zi];
+                        port_totals[dst_zi] += 1;
+                        step_single_dst_anchors[dst_zi] = Some(slot);
                         slot
                     }
                 } else {
@@ -2057,7 +2575,10 @@ fn resolve_step_anchor_slots(
                     port_totals[dst_zi] += 1;
                     slot
                 };
-                step_anchors[dst_zi] = Some(dst_slot);
+                if !dst_is_emz {
+                    step_anchors[dst_zi] = Some(dst_slot);
+                    step_targets_self[dst_zi] |= step.targets_self;
+                }
 
                 transition_slots.push((src_slot, dst_slot));
             }
@@ -2072,12 +2593,30 @@ fn resolve_step_anchor_slots(
                     pulse_slots.push(0);
                     continue;
                 }
+                let is_link_self_pulse = step.targets_self
+                    && src_k.zone == DuelZone::MonsterZone
+                    && card_type.is_some_and(|ct| ct.contains(CardType::LINK));
+                if is_link_self_pulse
+                    || is_self_link_monster_emz(
+                        card_type,
+                        src_k.side,
+                        src_k.zone,
+                        step.targets_self,
+                    )
+                {
+                    pulse_slots.push(0);
+                    continue;
+                }
                 let src_zi = board_zone_spec_index(src_k.side, src_k.zone);
-                let is_five_slot =
-                    matches!(src_k.zone, DuelZone::MonsterZone | DuelZone::SpellTrapZone);
-                let can_reuse_anchor =
-                    step.is_anaphoric && !(is_five_slot && pulse_occupied[src_zi]);
-                let src_slot = if can_reuse_anchor {
+                // Simultaneous anaphoric follow-ups (e.g., Gorgonic Guardian `ATK=0` + `Negate`,
+                // Forbidden Droplet `Halve ATK` + `Negate`, Destrudo Summon + `Level-`) and
+                // co-present `targets_self` effects (e.g., Phantom of Chaos, Uni-Song Tuning)
+                // affect the exact same single card and must share its slot index rather than
+                // splitting across two separate Monster Zone slots.
+                let shares_same_card = !step.is_board_wipe
+                    && step.count != CountSpec::All
+                    && (step.is_anaphoric || (step.targets_self && prior_targets_self[src_zi]));
+                let src_slot = if shares_same_card {
                     if let Some(reused) = prior_step_anchors[src_zi] {
                         reused
                     } else {
@@ -2090,8 +2629,8 @@ fn resolve_step_anchor_slots(
                     port_totals[src_zi] += 1;
                     slot
                 };
-                pulse_occupied[src_zi] = true;
                 step_anchors[src_zi] = Some(src_slot);
+                step_targets_self[src_zi] |= step.targets_self;
                 pulse_slots.push(src_slot);
             }
         }
@@ -2099,6 +2638,7 @@ fn resolve_step_anchor_slots(
         for zi in 0..16 {
             if let Some(slot) = step_anchors[zi] {
                 prior_step_anchors[zi] = Some(slot);
+                prior_targets_self[zi] = step_targets_self[zi];
             }
         }
     }
@@ -2269,6 +2809,7 @@ struct BoardOverlayGeometry {
     xyz_stacks: Vec<XyzStackVisual>,
     sub_zone_indicators: Vec<SubZoneIndicator>,
     emz_summon_accent: [Option<(&'static str, SummonMechanic)>; 2],
+    emz_slot_active: [bool; 2],
     chain_link_active: bool,
     player_lp: LpHudState,
     opp_lp: LpHudState,
@@ -2419,10 +2960,11 @@ fn compute_reflect_mirror_pt(side: BoardSide) -> (i32, i32) {
 }
 
 fn compute_pierce_def_pt(side: BoardSide) -> (i32, i32) {
+    let cy = board_zone_spec(side, DuelZone::MonsterZone).slot_cy;
     if side == BoardSide::Opponent {
-        (451, 235)
+        (451, cy)
     } else {
-        (269, 445)
+        (269, cy)
     }
 }
 
@@ -2553,22 +3095,26 @@ fn classify_in_slot_visual(
                         InSlotVisualKind::PropChangeAttrOrRace
                     }
                 }
-                _ => {
-                    if is_trap_card {
-                        InSlotVisualKind::PropTrapMonsterShimmer
-                    } else {
-                        InSlotVisualKind::PropChangeAttrOrRace
-                    }
-                }
+                _ => InSlotVisualKind::PropChangeAttrOrRace,
             }
         }
         ActionKind::RevealOrLook => match step.sub_detail {
             SubActionDetail::LookAtDeckOrHand => InSlotVisualKind::InfoLookScan,
+            SubActionDetail::KeepDeckOrder => InSlotVisualKind::InfoDeckOrder,
             _ => InSlotVisualKind::InfoRevealFan,
         },
         ActionKind::Move => {
             if step.move_reason == Some(MoveReason::Excavate) {
                 InSlotVisualKind::InfoExcavateFan
+            } else if step.move_reason == Some(MoveReason::Set) || step.is_face_down {
+                InSlotVisualKind::PosFlipFaceDown
+            } else {
+                InSlotVisualKind::GenericPulse
+            }
+        }
+        ActionKind::DeclareOrRule => {
+            if step.sub_detail == SubActionDetail::ShuffleDeck {
+                InSlotVisualKind::InfoDeckShuffle
             } else {
                 InSlotVisualKind::GenericPulse
             }
@@ -2612,21 +3158,21 @@ fn build_deck_stack_loop_path(side: BoardSide, kind: TransitionVisualKind) -> De
             cx,
             cy + dir_y * 8,
             cx + dir_x * 48,
-            cy + dir_y * 28,
+            cy + dir_y * 22,
             cx + dir_x * 40,
-            cy + dir_y * 32,
+            cy + dir_y * 24,
             cx,
-            cy + dir_y * 20,
+            cy + dir_y * 14,
         ),
         TransitionVisualKind::DeckStackBottom => (
             cx,
-            cy + dir_y * 12,
+            cy + dir_y * 10,
             cx + dir_x * 48,
-            cy + dir_y * 8,
+            cy + dir_y * 6,
             cx + dir_x * 48,
-            cy - dir_y * 24,
+            cy - dir_y * 18,
             cx,
-            cy - dir_y * 20,
+            cy - dir_y * 14,
         ),
         _ => (
             cx,
@@ -2706,10 +3252,58 @@ fn build_boomerang_return_path(
     format!("M {dst_x} {dst_y} Q {ret_cx} {ret_cy} {src_x} {src_y}")
 }
 
-/// Resolves the equipped MonsterZone slot center `(mx, my)` targeted by `MoveReason::Equip`.
+/// Returns `true` when a prior `Target` step in the same sentence/effect targeted a Player
+/// Monster/Field host while this `MoveReason::Equip` step equips a card from a non-field zone
+/// (`Deck`/`Hand`/`GY`/`Banished`), meaning the targeted monster in Main Monster Zone is the equip
+/// host rather than this Link Monster in EMZ Left (`Inzektor Picofalena`, `Union Carrier`,
+/// `Endymion, the Crescent Magistus`).
 #[inline]
-fn resolve_equip_tether_target(step: &VisualStep, dst_side: BoardSide) -> (i32, i32) {
+fn has_prior_targeted_player_equip_host(
+    step: &VisualStep,
+    scoped_prior: &[VisualStep],
+    scoped_prefix: &[VisualStep],
+) -> bool {
+    let equips_from_field = step
+        .from_zones
+        .iter()
+        .any(|z| matches!(z, DuelZone::MonsterZone | DuelZone::Field));
+    if equips_from_field {
+        return false;
+    }
+    scoped_prior.iter().chain(scoped_prefix.iter()).any(|ps| {
+        ps.timing == StepTiming::Target
+            && !matches!(ps.from_controller, TargetController::OpponentControl)
+            && ps
+                .from_zones
+                .iter()
+                .any(|z| matches!(z, DuelZone::MonsterZone | DuelZone::Field))
+    })
+}
+
+/// Resolves the equipped MonsterZone (or EMZ Left for Link Monsters) slot center `(mx, my)`
+/// targeted by `MoveReason::Equip`. Returns `((mx, my), on_emz)`.
+#[inline]
+fn resolve_equip_tether_target(
+    step: &VisualStep,
+    dst_side: BoardSide,
+    card_type: Option<CardType>,
+    prior_targeted_player_host: bool,
+) -> ((i32, i32), bool) {
+    let is_link_card = card_type.is_some_and(|ct| ct.contains(CardType::LINK));
+    // Link Monster equipping ANOTHER monster to ITSELF (e.g., `Relinquished Anima`:
+    // `"equip that face-up monster to this card"`): host is this Link Monster in EMZ Left,
+    // UNLESS a prior Target step designated a Player Monster Zone host (`Inzektor Picofalena`,
+    // `Union Carrier`, `Endymion, the Crescent Magistus`).
+    if is_link_card
+        && !step.targets_self
+        && !prior_targeted_player_host
+        && (step.to_controller == TargetController::SelfControl || dst_side == BoardSide::Player)
+    {
+        let emz = EMZ_SLOTS[emz_slot_for_side(BoardSide::Player)];
+        return ((emz.cx, emz.cy), true);
+    }
     let equipped_side = if step.targets_self
+        || prior_targeted_player_host
         || (step.from_zones.contains(&DuelZone::MonsterZone)
             && step.to_controller == TargetController::SelfControl)
     {
@@ -2723,7 +3317,7 @@ fn resolve_equip_tether_target(step: &VisualStep, dst_side: BoardSide) -> (i32, 
         dst_side
     };
     let spec = board_zone_spec(equipped_side, DuelZone::MonsterZone);
-    (PLAYMAT_CENTER_X, spec.slot_cy)
+    ((PLAYMAT_CENTER_X, spec.slot_cy), false)
 }
 
 /// Builds converging material trails feeding into an Extra Deck / Ritual summon arrival point `(dst_x, dst_y)`.
@@ -2734,9 +3328,11 @@ fn build_material_trails(
     dst_y: i32,
     route: &StepZoneRoute,
     include_opp_field_trail: bool,
+    companion_src_coords: &[Option<(i32, i32)>; 16],
 ) -> Vec<MaterialTrail> {
     let is_banish = step.sub_detail == SubActionDetail::ByBanishingMaterials;
     let is_shuffle = step.sub_detail == SubActionDetail::ByShufflingMaterials;
+    let has_companion_origins = companion_src_coords.iter().any(Option::is_some);
     let needs_trails = step.uses_self_as_material
         || step.uses_opponent_field_as_material
         || is_banish
@@ -2760,29 +3356,56 @@ fn build_material_trails(
         }
     };
 
-    if step.uses_self_as_material {
-        push_origin(BoardZoneKey::new(dst_side, DuelZone::MonsterZone));
-    }
-    if step.uses_opponent_field_as_material {
-        // Emit Opponent MZ as a converging material trail whenever Opponent MZ is not rendered as a standalone arc.
-        let opp_mz = BoardZoneKey::new(dst_side.mirrored(), DuelZone::MonsterZone);
-        if include_opp_field_trail || !route.transitions.iter().any(|(s, _)| *s == opp_mz) {
-            push_origin(opp_mz);
+    if has_companion_origins {
+        // Derive material trail origins directly from the exact co-sliced companion material source
+        // zones (`Fiendsmith's Sequence`, `Necro Fusion`, `Lubellion`, `Thunder Dragon Fusion`)
+        // so unused zones never emit phantom trails and active field zones are never omitted.
+        for (zi, coord) in companion_src_coords.iter().enumerate() {
+            if coord.is_some() {
+                let key = BOARD_ZONE_SPECS[zi].key;
+                if key.zone == DuelZone::ExtraDeck {
+                    continue;
+                }
+                if key.side == dst_side.mirrored()
+                    && key.zone == DuelZone::MonsterZone
+                    && !include_opp_field_trail
+                    && route.transitions.iter().any(|(s, _)| *s == key)
+                {
+                    continue;
+                }
+                push_origin(key);
+            }
         }
-        // Cards like Super Polymerization use monsters from EITHER field — include Player MZ too.
-        push_origin(BoardZoneKey::new(dst_side, DuelZone::MonsterZone));
-    }
-    if is_banish {
-        push_origin(BoardZoneKey::new(dst_side, DuelZone::GY));
-        push_origin(BoardZoneKey::new(dst_side, DuelZone::MonsterZone));
-    } else if is_shuffle {
-        push_origin(BoardZoneKey::new(dst_side, DuelZone::GY));
-        push_origin(BoardZoneKey::new(dst_side, DuelZone::Banished));
+        if step.uses_self_as_material {
+            push_origin(BoardZoneKey::new(dst_side, DuelZone::MonsterZone));
+        }
+    } else {
+        if step.uses_self_as_material {
+            push_origin(BoardZoneKey::new(dst_side, DuelZone::MonsterZone));
+        }
+        if step.uses_opponent_field_as_material {
+            // Emit Opponent MZ as a converging material trail whenever Opponent MZ is not rendered as a standalone arc.
+            let opp_mz = BoardZoneKey::new(dst_side.mirrored(), DuelZone::MonsterZone);
+            if include_opp_field_trail || !route.transitions.iter().any(|(s, _)| *s == opp_mz) {
+                push_origin(opp_mz);
+            }
+            // Cards like Super Polymerization use monsters from EITHER field — include Player MZ too.
+            push_origin(BoardZoneKey::new(dst_side, DuelZone::MonsterZone));
+        }
+        if is_banish {
+            push_origin(BoardZoneKey::new(dst_side, DuelZone::GY));
+            push_origin(BoardZoneKey::new(dst_side, DuelZone::MonsterZone));
+        } else if is_shuffle {
+            push_origin(BoardZoneKey::new(dst_side, DuelZone::GY));
+            push_origin(BoardZoneKey::new(dst_side, DuelZone::Banished));
+        }
     }
 
     let mut trails = Vec::with_capacity(origins.len());
     for (idx, origin) in origins.into_iter().enumerate() {
-        let (ox, oy) = resolve_zone_port(origin.side, origin.zone, idx, 2);
+        let zi = board_zone_spec_index(origin.side, origin.zone);
+        let (ox, oy) = companion_src_coords[zi]
+            .unwrap_or_else(|| resolve_zone_port(origin.side, origin.zone, 0, 1));
         if (ox - dst_x).abs() <= 4 && (oy - dst_y).abs() <= 4 {
             continue;
         }
@@ -2852,14 +3475,14 @@ const fn delayed_phase_return_label(phase: Option<DuelPhase>) -> &'static str {
 
 #[inline]
 fn is_emz_slot_lit(
-    emz_active: bool,
+    emz_slot_active: [bool; 2],
     emz_summon_accent: &[Option<(&'static str, SummonMechanic)>; 2],
     slot_idx: usize,
 ) -> bool {
     if emz_summon_accent.iter().any(Option::is_some) {
         emz_summon_accent[slot_idx].is_some()
     } else {
-        emz_active
+        emz_slot_active[slot_idx]
     }
 }
 
@@ -3069,12 +3692,22 @@ fn collect_deduplicated_dest_vfx(arcs: &[ArcTransition]) -> Vec<DestVfxItem> {
     items
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SubZoneAnchorEdge {
+    Auto,
+    /// Inner edge facing center stage (top of Player Deck / bottom of Opponent Deck).
+    Inner,
+    /// Outer edge facing playmat rim (bottom of Player Deck / top of Opponent Deck).
+    Outer,
+}
+
 fn push_unique_sub_zone_indicator(
     indicators: &mut Vec<SubZoneIndicator>,
     side: BoardSide,
     zone: DuelZone,
     label: &'static str,
     color: &'static str,
+    edge: SubZoneAnchorEdge,
     placed_badges: &mut Vec<BadgeRect>,
 ) {
     if indicators
@@ -3099,10 +3732,28 @@ fn push_unique_sub_zone_indicator(
     } else {
         spec.slot_body_y + spec.slot_body_h - 9
     };
-    let iy = match same_zone_count {
-        0 => outer_y,
-        1 => inner_y,
-        _ => spec.slot_cy,
+    let preferred_y = match edge {
+        SubZoneAnchorEdge::Inner => inner_y,
+        SubZoneAnchorEdge::Outer => outer_y,
+        SubZoneAnchorEdge::Auto => match same_zone_count {
+            0 => outer_y,
+            1 => inner_y,
+            _ => spec.slot_cy,
+        },
+    };
+    let occupied_at = |y: i32| {
+        indicators
+            .iter()
+            .any(|ind| ind.side == side && ind.zone == zone && (ind.y - y).abs() < 12)
+    };
+    let iy = if !occupied_at(preferred_y) {
+        preferred_y
+    } else if !occupied_at(outer_y) {
+        outer_y
+    } else if !occupied_at(inner_y) {
+        inner_y
+    } else {
+        spec.slot_cy
     };
     let rect = BadgeRect::from_center(ix, iy, 46, 15);
     if !placed_badges.contains(&rect) {
@@ -3122,6 +3773,58 @@ fn push_unique_sub_zone_indicator(
         label,
         color,
     });
+}
+
+/// Derives the Player-side playmat origin `(x, y)` for LP Burn launch and PayCost sink points
+/// from structured compiler/aura context (activation origin beacon -> explicit step source zone ->
+/// card-type default physical board zone).
+fn resolve_lp_effect_origin_point(
+    step: &VisualStep,
+    card_type: Option<CardType>,
+    aura_state: Option<&BoardAuraState>,
+) -> (i32, i32) {
+    let zone_center = |z: DuelZone| -> (i32, i32) {
+        let spec = board_zone_spec(BoardSide::Player, z);
+        (spec.x + spec.w / 2, spec.slot_cy)
+    };
+    if let Some(aura) = aura_state {
+        if !aura.origin_beacons.is_empty() {
+            let origin_zone = if aura.origin_beacons.contains(&SelfOriginKind::Hand) {
+                DuelZone::Hand
+            } else if aura.origin_beacons.contains(&SelfOriginKind::Gy) {
+                DuelZone::GY
+            } else if aura.origin_beacons.contains(&SelfOriginKind::Banished) {
+                DuelZone::Banished
+            } else if aura.origin_beacons.contains(&SelfOriginKind::Deck) {
+                DuelZone::Deck
+            } else {
+                DuelZone::ExtraDeck
+            };
+            return zone_center(origin_zone);
+        }
+    }
+    if step.from_zones.len() == 1 {
+        let z = match step.from_zones[0] {
+            DuelZone::XyzMaterial => DuelZone::MonsterZone,
+            other => other,
+        };
+        if z == DuelZone::MonsterZone && card_type.is_some_and(|ct| ct.contains(CardType::LINK)) {
+            let emz = EMZ_SLOTS[emz_slot_for_side(BoardSide::Player)];
+            return (emz.cx, emz.cy);
+        }
+        return zone_center(z);
+    }
+    match card_type {
+        Some(ct) if ct.contains(CardType::FIELD) => zone_center(DuelZone::Field),
+        Some(ct) if ct.contains(CardType::SPELL) || ct.contains(CardType::TRAP) => {
+            zone_center(DuelZone::SpellTrapZone)
+        }
+        Some(ct) if ct.contains(CardType::LINK) => {
+            let emz = EMZ_SLOTS[emz_slot_for_side(BoardSide::Player)];
+            (emz.cx, emz.cy)
+        }
+        _ => zone_center(DuelZone::MonsterZone),
+    }
 }
 
 fn build_board_overlays_with_context_and_flags(
@@ -3268,8 +3971,72 @@ fn build_board_overlays_with_context_and_flags(
         }
     }
 
-    let anchor_slots =
-        resolve_step_anchor_slots(active_slice, &step_routes, chain_flags, &suppressed_pulses);
+    let anchor_slots = resolve_step_anchor_slots(
+        active_slice,
+        &step_routes,
+        chain_flags,
+        &suppressed_pulses,
+        ctx.card_type,
+    );
+    // Pre-resolve primary source slot coordinates for co-sliced material movement steps
+    // (`CompanionMaterialMove` or material `Send`/`Banish`/`Return`/`Tribute`) so Extra Deck
+    // `build_material_trails` always depart from the EXACT same Monster/GY/Banished slot as
+    // the companion material arrow (`Super Polymerization`, `Fallen of Albaz`, `Miracle Fusion`).
+    let mut companion_material_src_coords: [Option<(i32, i32)>; 16] = [None; 16];
+    {
+        let has_explicit_companion = active_slice
+            .iter()
+            .any(|s| s.sub_detail == SubActionDetail::CompanionMaterialMove);
+        let mut mat_trans_cursor = 0usize;
+        for ((step, route), &is_chain_link) in active_slice
+            .iter()
+            .zip(step_routes.iter())
+            .zip(chain_flags.iter())
+        {
+            if is_chain_link {
+                mat_trans_cursor += route.destinations.len();
+                continue;
+            }
+            let is_material_move = if has_explicit_companion {
+                step.sub_detail == SubActionDetail::CompanionMaterialMove
+            } else {
+                step.timing == StepTiming::Resolution
+                    && step.action == ActionKind::Move
+                    && matches!(
+                        step.move_reason,
+                        Some(
+                            MoveReason::Send
+                                | MoveReason::Banish
+                                | MoveReason::Return
+                                | MoveReason::Tribute
+                        )
+                    )
+            };
+            for &(src_k, dst_k) in &route.transitions {
+                let (src_slot, _) = anchor_slots.transition_slots[mat_trans_cursor];
+                mat_trans_cursor += 1;
+                if !is_material_move || src_k == dst_k || src_k.zone == DuelZone::ExtraDeck {
+                    continue;
+                }
+                let zi = board_zone_spec_index(src_k.side, src_k.zone);
+                if companion_material_src_coords[zi].is_none() {
+                    let coord = if is_self_link_monster_emz(
+                        ctx.card_type,
+                        src_k.side,
+                        src_k.zone,
+                        step.targets_self,
+                    ) {
+                        let emz = EMZ_SLOTS[emz_slot_for_side(BoardSide::Player)];
+                        (emz.cx, emz.cy)
+                    } else {
+                        let total = anchor_slots.port_totals[zi];
+                        resolve_zone_port(src_k.side, src_k.zone, src_slot, total)
+                    };
+                    companion_material_src_coords[zi] = Some(coord);
+                }
+            }
+        }
+    }
     let (obstacles, obs_len) =
         build_playmat_badge_obstacles(chain_link_active, center_stage.as_ref().map(|c| c.rect));
     let obs_slice = &obstacles[..obs_len];
@@ -3287,15 +4054,24 @@ fn build_board_overlays_with_context_and_flags(
     // Spell/Trap column seals) so neither sibling pulse badges nor co-located arc badges overlap
     // any in-slot animation on the playmat.
     let mut pre_pulse_cursor = 0usize;
-    for (((step, route), &is_chain_link), &is_pend_scale) in active_slice
+    for (step_offset, (((step, route), &is_chain_link), &is_pend_scale)) in active_slice
         .iter()
         .zip(step_routes.iter())
         .zip(chain_flags.iter())
         .zip(step_is_pend_scale.iter())
+        .enumerate()
     {
         if !is_chain_link && route.transitions.is_empty() {
+            let (scoped_prior, _) =
+                scope_prior_and_prefix(prior_steps, active_slice, step_offset, ctx);
             let is_counter_distribute = step.action == ActionKind::CounterAction
                 && step.sub_detail == SubActionDetail::DistributeCounters;
+            let prior_targeted_two = step.is_plural_anaphora
+                && !step.targets_self
+                && scoped_prior
+                    .iter()
+                    .rev()
+                    .any(|ps| matches!(ps.count, CountSpec::Exact(2) | CountSpec::UpTo(2)));
             for (s_idx, &src_key) in route.sources.iter().enumerate() {
                 let p_idx = pre_pulse_cursor;
                 let slot_idx = anchor_slots.pulse_slots[p_idx];
@@ -3331,11 +4107,65 @@ fn build_board_overlays_with_context_and_flags(
                             }
                         }
                     }
+                } else if (step.targets_self
+                    && src_key.zone == DuelZone::MonsterZone
+                    && ctx.card_type.is_some_and(|ct| ct.contains(CardType::LINK)))
+                    || is_self_link_monster_emz(
+                        ctx.card_type,
+                        src_key.side,
+                        src_key.zone,
+                        step.targets_self,
+                    )
+                {
+                    let emz = EMZ_SLOTS[emz_slot_for_side(BoardSide::Player)];
+                    let emz_rect = BadgeRect::from_center(emz.cx, emz.cy, 46, 54);
+                    if !placed_badges.contains(&emz_rect) {
+                        placed_badges.push(emz_rect);
+                    }
+                } else if matches!(
+                    src_key.zone,
+                    DuelZone::MonsterZone | DuelZone::SpellTrapZone
+                ) && kind != InSlotVisualKind::CounterDistribute
+                    && (step.is_board_wipe
+                        || step.count == CountSpec::All
+                        || prior_targeted_two
+                        || (!step.targets_self
+                            && matches!(step.count, CountSpec::Exact(2..) | CountSpec::UpTo(2..))))
+                {
+                    let zone_cy = board_zone_spec(src_key.side, src_key.zone).slot_cy;
+                    let slot_indices: &[usize] =
+                        if step.is_board_wipe || step.count == CountSpec::All {
+                            &[0, 1, 2, 3, 4]
+                        } else if prior_targeted_two {
+                            &[1, 3]
+                        } else {
+                            match step.count {
+                                CountSpec::Exact(2) | CountSpec::UpTo(2) => &[1, 3],
+                                CountSpec::Exact(3) | CountSpec::UpTo(3) => &[1, 2, 3],
+                                CountSpec::Exact(4) | CountSpec::UpTo(4) => &[0, 1, 3, 4],
+                                _ => &[0, 1, 2, 3, 4],
+                            }
+                        };
+                    for &idx in slot_indices {
+                        let sx = match src_key.side {
+                            BoardSide::Player => PLAYER_5SLOT_X[idx],
+                            BoardSide::Opponent => PLAYMAT_WIDTH - PLAYER_5SLOT_X[idx],
+                        };
+                        let slot_rect = BadgeRect::from_center(sx, zone_cy, 46, 54);
+                        if !placed_badges.contains(&slot_rect) {
+                            placed_badges.push(slot_rect);
+                        }
+                    }
                 } else {
                     let total =
                         anchor_slots.port_totals[board_zone_spec_index(src_key.side, src_key.zone)];
                     let (cx, cy) = resolve_zone_port(src_key.side, src_key.zone, slot_idx, total);
-                    let circle_rect = BadgeRect::from_center(cx, cy, 46, 54);
+                    let (pw, ph) = if kind == InSlotVisualKind::PropTrapMonsterShimmer {
+                        (46, 60)
+                    } else {
+                        (46, 54)
+                    };
+                    let circle_rect = BadgeRect::from_center(cx, cy, pw, ph);
                     if !placed_badges.contains(&circle_rect) {
                         placed_badges.push(circle_rect);
                     }
@@ -3426,18 +4256,40 @@ fn build_board_overlays_with_context_and_flags(
         );
     }
 
-    // Pre-reserve Ticket 3 multi-element VFX clusters (Token spawn slots, MoveMonsterZone columns,
-    // Equip tether endpoints, and active Xyz overlay stack slots) so floating badges never collide
-    // with any animation cluster.
+    // Pre-reserve Ticket 3 multi-element VFX clusters (MoveMonsterZone columns, Equip tether
+    // endpoints, active/passive Xyz overlay stack slots, and Token spawn slots avoiding any
+    // Xyz-occupied MMZ slots) so floating badges and overlays never collide with each other.
     let card_has_xyz_material = ctx.has_xyz_material
         || is_xyz_material_active(active_slice)
         || is_xyz_material_active(prior_steps);
-    let mut pre_reserved_xyz_stack = false;
-    let mut pre_trans_cursor = 0usize;
+    let (fallback_scoped_prior, _) = scope_prior_and_prefix(prior_steps, active_slice, 0, ctx);
+    let allow_passive_player_xyz_fallback = card_has_xyz_material
+        && (ctx.card_type.is_some_and(|ct| ct.contains(CardType::XYZ))
+            || has_player_xyz_activity(fallback_scoped_prior)
+            || has_player_xyz_activity(active_slice));
+    let mut pre_emz_summon_side = [false; 2];
     for ((step, route), &is_chain_link) in active_slice
         .iter()
         .zip(step_routes.iter())
         .zip(chain_flags.iter())
+    {
+        if is_chain_link {
+            continue;
+        }
+        for &(src_key, dst_key) in &route.transitions {
+            if should_anchor_extra_deck_emz(step, src_key.zone, dst_key.zone) {
+                pre_emz_summon_side[usize::from(dst_key.side == BoardSide::Opponent)] = true;
+            }
+        }
+    }
+    let mut mmz_occupied_xs: [Vec<i32>; 2] = [Vec::new(), Vec::new()];
+    let mut pre_reserved_xyz_stack = false;
+    let mut pre_trans_cursor = 0usize;
+    for (step_offset, ((step, route), &is_chain_link)) in active_slice
+        .iter()
+        .zip(step_routes.iter())
+        .zip(chain_flags.iter())
+        .enumerate()
     {
         if is_chain_link {
             pre_trans_cursor += route.destinations.len();
@@ -3447,14 +4299,7 @@ fn build_board_overlays_with_context_and_flags(
         pre_trans_cursor += route.transitions.len();
 
         if step.summon_mechanic == SummonMechanic::Token {
-            for &dst_key in &route.destinations {
-                for (tx, ty) in token_spawn_slot_centers(dst_key.side, step.count) {
-                    let rect = BadgeRect::from_center(tx, ty, 52, 64);
-                    if !placed_badges.contains(&rect) {
-                        placed_badges.push(rect);
-                    }
-                }
-            }
+            // Reserved in a dedicated pass immediately below once `mmz_occupied_xs` is finalized.
         } else if step.sub_detail == SubActionDetail::MoveMonsterZone {
             for &src_key in &route.sources {
                 let ((sx, sy), (dx, dy)) = move_monster_column_pair(src_key.side);
@@ -3466,8 +4311,17 @@ fn build_board_overlays_with_context_and_flags(
                 }
             }
         } else if step.move_reason == Some(MoveReason::Equip) {
+            let (scoped_prior, scoped_prefix) =
+                scope_prior_and_prefix(prior_steps, active_slice, step_offset, ctx);
+            let prior_targeted_player_host =
+                has_prior_targeted_player_equip_host(step, scoped_prior, scoped_prefix);
             for &dst_key in &route.destinations {
-                let (mx, my) = resolve_equip_tether_target(step, dst_key.side);
+                let ((mx, my), _) = resolve_equip_tether_target(
+                    step,
+                    dst_key.side,
+                    ctx.card_type,
+                    prior_targeted_player_host,
+                );
                 let rect = BadgeRect::from_center(mx, my, 44, 44);
                 if !placed_badges.contains(&rect) {
                     placed_badges.push(rect);
@@ -3476,8 +4330,15 @@ fn build_board_overlays_with_context_and_flags(
         } else if step.move_reason == Some(MoveReason::Attach)
             || step.to_zone == Some(DuelZone::XyzMaterial)
         {
+            let (scoped_prior, _) =
+                scope_prior_and_prefix(prior_steps, active_slice, step_offset, ctx);
             for (t_idx, &(src_key, dst_key)) in route.transitions.iter().enumerate() {
-                let (sx, sy) = if src_key == dst_key {
+                let attach_to_emz = dst_key.zone == DuelZone::MonsterZone
+                    && is_side_emz_summon_active(dst_key.side, pre_emz_summon_side, scoped_prior);
+                let (sx, sy) = if attach_to_emz {
+                    let emz = EMZ_SLOTS[emz_slot_for_side(dst_key.side)];
+                    (emz.cx, emz.cy)
+                } else if src_key == dst_key {
                     xyz_attach_same_zone_pair(dst_key.side).1
                 } else {
                     let (_, dst_slot) = anchor_slots.transition_slots[step_trans_start + t_idx];
@@ -3485,6 +4346,12 @@ fn build_board_overlays_with_context_and_flags(
                         anchor_slots.port_totals[board_zone_spec_index(dst_key.side, dst_key.zone)];
                     resolve_xyz_attach_stack_center(route, dst_key, dst_slot, dst_total)
                 };
+                if !attach_to_emz && dst_key.zone == DuelZone::MonsterZone {
+                    let side_idx = usize::from(dst_key.side == BoardSide::Opponent);
+                    if !mmz_occupied_xs[side_idx].contains(&sx) {
+                        mmz_occupied_xs[side_idx].push(sx);
+                    }
+                }
                 let rect = BadgeRect::from_center(sx, sy, 56, 72);
                 if !placed_badges.contains(&rect) {
                     placed_badges.push(rect);
@@ -3497,6 +4364,12 @@ fn build_board_overlays_with_context_and_flags(
                 let src_total =
                     anchor_slots.port_totals[board_zone_spec_index(src_key.side, src_key.zone)];
                 let (sx, sy) = resolve_zone_port(src_key.side, src_key.zone, src_slot, src_total);
+                if src_key.zone == DuelZone::MonsterZone {
+                    let side_idx = usize::from(src_key.side == BoardSide::Opponent);
+                    if !mmz_occupied_xs[side_idx].contains(&sx) {
+                        mmz_occupied_xs[side_idx].push(sx);
+                    }
+                }
                 let rect = BadgeRect::from_center(sx, sy, 56, 72);
                 if !placed_badges.contains(&rect) {
                     placed_badges.push(rect);
@@ -3510,13 +4383,107 @@ fn build_board_overlays_with_context_and_flags(
         {
             pre_reserved_xyz_stack = true;
         }
+
+        // Pre-reserve Trap-Monster shimmer card footprint (46x60) at the Monster Zone landing slot
+        // so co-located transition badges (e.g., "Effect: Special Summon") never overlap the card
+        // silhouette or its embedded TRAP/MON pill.
+        if ctx.card_type.is_some_and(|ct| ct.contains(CardType::TRAP))
+            && step.move_reason == Some(MoveReason::SpecialSummon)
+        {
+            for (t_idx, &(src_key, dst_key)) in route.transitions.iter().enumerate() {
+                if dst_key.zone == DuelZone::MonsterZone
+                    && (src_key.zone == DuelZone::SpellTrapZone || step.targets_self)
+                {
+                    let (_, dst_slot) = anchor_slots.transition_slots[step_trans_start + t_idx];
+                    let dst_total =
+                        anchor_slots.port_totals[board_zone_spec_index(dst_key.side, dst_key.zone)];
+                    let (dx, dy) =
+                        resolve_zone_port(dst_key.side, dst_key.zone, dst_slot, dst_total);
+                    let rect = BadgeRect::from_center(dx, dy, 46, 60);
+                    if !placed_badges.contains(&rect) {
+                        placed_badges.push(rect);
+                    }
+                }
+            }
+        }
     }
 
-    if card_has_xyz_material && !pre_reserved_xyz_stack {
-        let mz_cy = board_zone_spec(BoardSide::Player, DuelZone::MonsterZone).slot_cy;
-        let rect = BadgeRect::from_center(PLAYER_5SLOT_X[2], mz_cy, 56, 72);
+    if allow_passive_player_xyz_fallback && !pre_reserved_xyz_stack {
+        let passive_on_emz = is_side_emz_summon_active(
+            BoardSide::Player,
+            pre_emz_summon_side,
+            fallback_scoped_prior,
+        );
+        let (rx, ry) = if passive_on_emz {
+            let emz = EMZ_SLOTS[emz_slot_for_side(BoardSide::Player)];
+            (emz.cx, emz.cy)
+        } else {
+            let mz_cy = board_zone_spec(BoardSide::Player, DuelZone::MonsterZone).slot_cy;
+            if !mmz_occupied_xs[0].contains(&PLAYER_5SLOT_X[2]) {
+                mmz_occupied_xs[0].push(PLAYER_5SLOT_X[2]);
+            }
+            (PLAYER_5SLOT_X[2], mz_cy)
+        };
+        let rect = BadgeRect::from_center(rx, ry, 56, 72);
         if !placed_badges.contains(&rect) {
             placed_badges.push(rect);
+        }
+    }
+
+    // Non-EMZ `AuraScope::SingleCard` shields/locks render their single-card frame anchored on
+    // MonsterZone Slot 3 (representing the host monster itself). Exclude that center slot from
+    // Token spawn placement so spawned Tokens land in unoccupied adjacent slots without colliding
+    // with the host monster's self-aura shield/lock frame.
+    if let Some(aura) = ctx.aura_state {
+        let mut mark_single_card_mmz_center = |side: BoardSide| {
+            let side_idx = usize::from(side == BoardSide::Opponent);
+            let center_x = match side {
+                BoardSide::Player => PLAYER_5SLOT_X[2],
+                BoardSide::Opponent => PLAYMAT_WIDTH - PLAYER_5SLOT_X[2],
+            };
+            if !mmz_occupied_xs[side_idx].contains(&center_x) {
+                mmz_occupied_xs[side_idx].push(center_x);
+            }
+        };
+        for sh in &aura.shields {
+            if !sh.on_emz
+                && sh.target == AuraShieldTarget::Zone(DuelZone::MonsterZone)
+                && matches!(sh.scope, AuraScope::SingleCard)
+            {
+                mark_single_card_mmz_center(sh.side);
+            }
+        }
+        for lk in &aura.locks {
+            if !lk.on_emz
+                && lk.kind != AuraFloodgateKind::ZoneLock
+                && lk.zone == DuelZone::MonsterZone
+                && matches!(lk.scope, AuraScope::SingleCard)
+            {
+                mark_single_card_mmz_center(lk.side);
+            }
+        }
+    }
+
+    for ((step, route), &is_chain_link) in active_slice
+        .iter()
+        .zip(step_routes.iter())
+        .zip(chain_flags.iter())
+    {
+        if is_chain_link || step.summon_mechanic != SummonMechanic::Token {
+            continue;
+        }
+        for &dst_key in &route.destinations {
+            let side_idx = usize::from(dst_key.side == BoardSide::Opponent);
+            for (tx, ty) in token_spawn_slot_centers_avoiding(
+                dst_key.side,
+                step.count,
+                &mmz_occupied_xs[side_idx],
+            ) {
+                let rect = BadgeRect::from_center(tx, ty, 52, 64);
+                if !placed_badges.contains(&rect) {
+                    placed_badges.push(rect);
+                }
+            }
         }
     }
 
@@ -3528,6 +4495,8 @@ fn build_board_overlays_with_context_and_flags(
     let mut xyz_stacks: Vec<XyzStackVisual> = Vec::new();
     let mut sub_zone_indicators: Vec<SubZoneIndicator> = Vec::new();
     let mut emz_summon_accent: [Option<(&'static str, SummonMechanic)>; 2] = [None, None];
+    let mut emz_summon_side = [false; 2];
+    let mut emz_slot_active = [false; 2];
     let mut trans_cursor = 0usize;
     let mut pulse_cursor = 0usize;
 
@@ -3612,18 +4581,50 @@ fn build_board_overlays_with_context_and_flags(
                     let (vis_kind, traj_color, d_path, mirror_pt, anchor_x, anchor_y) =
                         match lp_kind {
                             LpRailVisualKind::Burn => {
+                                let (p_ox, p_oy) = resolve_lp_effect_origin_point(
+                                    step,
+                                    ctx.card_type,
+                                    ctx.aura_state,
+                                );
+                                let origin_is_emz = (p_ox, p_oy)
+                                    == (
+                                        EMZ_SLOTS[emz_slot_for_side(BoardSide::Player)].cx,
+                                        EMZ_SLOTS[emz_slot_for_side(BoardSide::Player)].cy,
+                                    );
                                 let (sx, sy) = if target_sides.len() > 1 {
-                                    (PLAYMAT_CENTER_X, PLAYMAT_CENTER_Y)
+                                    if origin_is_emz {
+                                        let emz_idx = emz_slot_for_side(BoardSide::Player);
+                                        emz_slot_active[emz_idx] = true;
+                                        (p_ox, p_oy)
+                                    } else {
+                                        (PLAYMAT_CENTER_X, PLAYMAT_CENTER_Y)
+                                    }
                                 } else if side == BoardSide::Opponent {
-                                    (PLAYMAT_CENTER_X, 445)
+                                    if origin_is_emz {
+                                        emz_slot_active[emz_slot_for_side(BoardSide::Player)] =
+                                            true;
+                                    }
+                                    (p_ox, p_oy)
                                 } else {
-                                    (PLAYMAT_CENTER_X, 235)
+                                    if origin_is_emz {
+                                        emz_slot_active[emz_slot_for_side(BoardSide::Opponent)] =
+                                            true;
+                                    }
+                                    (PLAYMAT_WIDTH - p_ox, PLAYMAT_HEIGHT - p_oy)
                                 };
                                 let (dx, dy) = (hud.port_x, hud.port_y);
+                                let mid_x = (sx + dx) / 2;
+                                let mid_y = (sy + dy) / 2;
                                 let (cx, cy) = if side == BoardSide::Opponent {
-                                    (520, 260)
+                                    (
+                                        (mid_x + 28).clamp(80, PLAYMAT_WIDTH - 80),
+                                        (mid_y - 24).clamp(60, PLAYMAT_HEIGHT - 60),
+                                    )
                                 } else {
-                                    (200, 420)
+                                    (
+                                        (mid_x - 28).clamp(80, PLAYMAT_WIDTH - 80),
+                                        (mid_y + 24).clamp(60, PLAYMAT_HEIGHT - 60),
+                                    )
                                 };
                                 (
                                     LpOverlayVisualKind::Burn,
@@ -3681,10 +4682,35 @@ fn build_board_overlays_with_context_and_flags(
                             }
                             LpRailVisualKind::PayCost => {
                                 let (sx, sy) = (hud.port_x, hud.port_y);
-                                let (dx, dy, cx, cy) = if side == BoardSide::Player {
-                                    (360, 536, 224, 542)
+                                let (p_ox, p_oy) = resolve_lp_effect_origin_point(
+                                    step,
+                                    ctx.card_type,
+                                    ctx.aura_state,
+                                );
+                                let origin_is_emz = (p_ox, p_oy)
+                                    == (
+                                        EMZ_SLOTS[emz_slot_for_side(BoardSide::Player)].cx,
+                                        EMZ_SLOTS[emz_slot_for_side(BoardSide::Player)].cy,
+                                    );
+                                let (dx, dy) = if side == BoardSide::Player {
+                                    if origin_is_emz {
+                                        emz_slot_active[emz_slot_for_side(BoardSide::Player)] =
+                                            true;
+                                    }
+                                    (p_ox, p_oy)
                                 } else {
-                                    (360, 144, 496, 138)
+                                    if origin_is_emz {
+                                        emz_slot_active[emz_slot_for_side(BoardSide::Opponent)] =
+                                            true;
+                                    }
+                                    (PLAYMAT_WIDTH - p_ox, PLAYMAT_HEIGHT - p_oy)
+                                };
+                                let mid_x = (sx + dx) / 2;
+                                let mid_y = (sy + dy) / 2;
+                                let (cx, cy) = if side == BoardSide::Player {
+                                    (mid_x, (mid_y - 26).clamp(60, PLAYMAT_HEIGHT - 30))
+                                } else {
+                                    (mid_x, (mid_y + 26).clamp(30, PLAYMAT_HEIGHT - 60))
                                 };
                                 (
                                     LpOverlayVisualKind::PayCost,
@@ -3755,14 +4781,29 @@ fn build_board_overlays_with_context_and_flags(
                     } else {
                         &mut opp_lp
                     };
+                    let attacker_is_self_link =
+                        ctx.card_type.is_some_and(|ct| ct.contains(CardType::LINK))
+                            && step.targets_self;
+                    let combat_origin = |target_side: BoardSide, emz_active: &mut [bool; 2]| {
+                        if attacker_is_self_link {
+                            let attacker_side = if target_side == BoardSide::Opponent {
+                                BoardSide::Player
+                            } else {
+                                BoardSide::Opponent
+                            };
+                            let emz_idx = emz_slot_for_side(attacker_side);
+                            emz_active[emz_idx] = true;
+                            (EMZ_SLOTS[emz_idx].cx, EMZ_SLOTS[emz_idx].cy)
+                        } else if target_side == BoardSide::Opponent {
+                            (360, 445)
+                        } else {
+                            (360, 235)
+                        }
+                    };
                     let (vis_kind, traj_color, pill, mood, d_path, pierce_pt, mod_pt, ax, ay) =
                         match combat_kind {
                             CombatLpVisualKind::DirectAttack => {
-                                let (sx, sy) = if side == BoardSide::Opponent {
-                                    (360, 445)
-                                } else {
-                                    (360, 235)
-                                };
+                                let (sx, sy) = combat_origin(side, &mut emz_slot_active);
                                 let (dx, dy) = (hud.port_x, hud.port_y);
                                 let (cx, cy) = if side == BoardSide::Opponent {
                                     (540, 230)
@@ -3783,11 +4824,7 @@ fn build_board_overlays_with_context_and_flags(
                             }
                             CombatLpVisualKind::PiercingDamage => {
                                 let def_pt = compute_pierce_def_pt(side);
-                                let (sx, sy) = if side == BoardSide::Opponent {
-                                    (360, 445)
-                                } else {
-                                    (360, 235)
-                                };
+                                let (sx, sy) = combat_origin(side, &mut emz_slot_active);
                                 let (ax, ay) = if side == BoardSide::Opponent {
                                     (490, 168)
                                 } else {
@@ -3818,11 +4855,7 @@ fn build_board_overlays_with_context_and_flags(
                                 if side == BoardSide::Player { 556 } else { 124 },
                             ),
                             CombatLpVisualKind::DoubleDamage => {
-                                let (sx, sy) = if side == BoardSide::Opponent {
-                                    (360, 445)
-                                } else {
-                                    (360, 235)
-                                };
+                                let (sx, sy) = combat_origin(side, &mut emz_slot_active);
                                 let (dx, dy) = (hud.port_x, hud.port_y);
                                 let (cx, cy) = compute_combat_modifier_ctrl_pt(side);
                                 let (mx, my) = compute_combat_modifier_pt(side);
@@ -3844,11 +4877,7 @@ fn build_board_overlays_with_context_and_flags(
                                 )
                             }
                             CombatLpVisualKind::HalveDamage => {
-                                let (sx, sy) = if side == BoardSide::Opponent {
-                                    (360, 445)
-                                } else {
-                                    (360, 235)
-                                };
+                                let (sx, sy) = combat_origin(side, &mut emz_slot_active);
                                 let (dx, dy) = (hud.port_x, hud.port_y);
                                 let (cx, cy) = compute_combat_modifier_ctrl_pt(side);
                                 let (mx, my) = compute_combat_modifier_pt(side);
@@ -4078,14 +5107,21 @@ fn build_board_overlays_with_context_and_flags(
                     zone: DuelZone::Field,
                     cx: src_x,
                     cy: src_y,
+                    base_cy: src_y,
                     leader_y,
                     is_chain_link: true,
                     is_temporary: step.phase_timing.delayed_phase.is_some(),
                     is_non_targeting: false,
+                    draw_nontarget_outline: false,
                     count: step.count,
                     aux_origin: None,
                     scale_pair_cx: None,
                     column_beam: None,
+                    extra_slot_xs: Vec::new(),
+                    is_zone_wide: false,
+                    is_colocated_stack: false,
+                    colocated_stack_size: 1,
+                    stat_axis: step.stat_axis,
                     badge_x,
                     badge_y,
                     badge_w,
@@ -4105,13 +5141,17 @@ fn build_board_overlays_with_context_and_flags(
                 CountSpec::All => "TOKEN MAX".to_string(),
             };
             for (d_idx, &dst_key) in route.destinations.iter().enumerate() {
-                let slots = token_spawn_slot_centers(dst_key.side, step.count);
+                let side_idx = usize::from(dst_key.side == BoardSide::Opponent);
+                let slots = token_spawn_slot_centers_avoiding(
+                    dst_key.side,
+                    step.count,
+                    &mmz_occupied_xs[side_idx],
+                );
                 let ideal_cx = PLAYMAT_CENTER_X;
-                let mz_cy = board_zone_spec(dst_key.side, DuelZone::MonsterZone).slot_cy;
                 let ideal_cy = if dst_key.side == BoardSide::Player {
-                    mz_cy - 34
+                    547
                 } else {
-                    mz_cy + 34
+                    133
                 };
                 let show_b = d_idx == 0;
                 let b_txt = if show_b {
@@ -4130,9 +5170,8 @@ fn build_board_overlays_with_context_and_flags(
                     0
                 };
                 let (badge_x, badge_y) = if show_b {
-                    let pos = resolve_collision_free_badge_pos(
-                        ideal_cx,
-                        ideal_cy,
+                    let pos = resolve_token_spawn_badge_pos(
+                        dst_key.side,
                         bw,
                         18,
                         obs_slice,
@@ -4161,385 +5200,444 @@ fn build_board_overlays_with_context_and_flags(
 
         if !route.transitions.is_empty() {
             if is_step_or_junction_routed(step, route, is_chain_link) {
-                let dst_key = route.destinations[0];
-                let mut candidates: Vec<(BoardZoneKey, i32, i32)> =
-                    Vec::with_capacity(route.transitions.len());
-                let mut primary_dst_slot = 0usize;
-                let mut has_primary_dst_slot = false;
-                let mut self_loop_t_idx: Option<usize> = None;
+                let step_trans_start = trans_cursor;
+                trans_cursor += route.transitions.len();
 
-                for (t_idx, &(src_key, t_dst)) in route.transitions.iter().enumerate() {
-                    let (src_slot, dst_slot) = anchor_slots.transition_slots[trans_cursor];
-                    trans_cursor += 1;
-                    if t_dst != dst_key {
-                        continue;
-                    }
-                    if src_key == dst_key {
-                        self_loop_t_idx = Some(t_idx);
-                        continue;
-                    }
-                    if !has_primary_dst_slot {
-                        primary_dst_slot = dst_slot;
-                        has_primary_dst_slot = true;
-                    }
-                    if !candidates.iter().any(|(k, _, _)| *k == src_key) {
-                        let src_total = anchor_slots.port_totals
-                            [board_zone_spec_index(src_key.side, src_key.zone)];
-                        let (sx, sy) =
-                            resolve_zone_port(src_key.side, src_key.zone, src_slot, src_total);
-                        candidates.push((src_key, sx, sy));
-                    }
-                }
+                for (dst_idx, &dst_key) in route.destinations.iter().enumerate() {
+                    let kind = classify_transition_visual(step, dst_key.zone);
+                    let mut candidates: Vec<(BoardZoneKey, i32, i32)> =
+                        Vec::with_capacity(route.transitions.len());
+                    let mut primary_dst_slot = 0usize;
+                    let mut has_primary_dst_slot = false;
+                    let mut self_loop_t_idx: Option<usize> = None;
 
-                let dst_total =
-                    anchor_slots.port_totals[board_zone_spec_index(dst_key.side, dst_key.zone)];
-                let (mut dst_x, mut dst_y) =
-                    resolve_zone_port(dst_key.side, dst_key.zone, primary_dst_slot, dst_total);
-
-                let kind = classify_transition_visual(step, dst_key.zone);
-                let stroke_color = kind.accent_color(is_cost_or_target);
-                let marker_url = kind.marker_url(is_cost_or_target);
-                let is_face_down = step.is_face_down || step.move_reason == Some(MoveReason::Set);
-                let arc_offset = (step_offset as i32) * 18;
-
-                let mut equip_tether: Option<(i32, i32)> = None;
-                let mut material_trails: Vec<MaterialTrail> = Vec::new();
-                let mut boomerang_path: Option<String> = None;
-
-                if kind == TransitionVisualKind::SpecialSummon(SummonMechanic::Ritual) {
-                    material_trails =
-                        build_material_trails(step, dst_key.side, dst_x, dst_y, route, false);
-                } else if kind == TransitionVisualKind::PlacePendulum
-                    && dst_key.zone == DuelZone::SpellTrapZone
-                {
-                    let (px, py) = pendulum_place_slot_center(dst_key.side, 0);
-                    dst_x = px;
-                    dst_y = py;
-                } else if matches!(
-                    kind,
-                    TransitionVisualKind::DeckStackTop | TransitionVisualKind::DeckStackBottom
-                ) && dst_key.zone == DuelZone::Deck
-                {
-                    let dir_y: i32 = if dst_key.side == BoardSide::Player {
-                        -1
-                    } else {
-                        1
-                    };
-                    dst_y = if kind == TransitionVisualKind::DeckStackTop {
-                        dst_y + dir_y * 20
-                    } else {
-                        dst_y - dir_y * 20
-                    };
-                } else if kind == TransitionVisualKind::XyzAttach {
-                    let under_dy: i32 = if dst_key.side == BoardSide::Player {
-                        14
-                    } else {
-                        -14
-                    };
-                    let (stack_x, stack_y) = resolve_xyz_attach_stack_center(
-                        route,
-                        dst_key,
-                        primary_dst_slot,
-                        dst_total,
-                    );
-                    dst_x = stack_x;
-                    dst_y = stack_y + under_dy;
-                    push_unique_xyz_stack(
-                        &mut xyz_stacks,
-                        XyzStackVisual {
-                            side: dst_key.side,
-                            cx: stack_x,
-                            cy: stack_y,
-                            on_emz: false,
-                            is_attaching: true,
-                            is_detaching: false,
-                        },
-                    );
-                } else if kind == TransitionVisualKind::Equip {
-                    equip_tether = Some(resolve_equip_tether_target(step, dst_key.side));
-                }
-
-                // Compute collision-free `[ OR • Pick N ]` junction hub between candidate source centroid and destination.
-                let cand_count = candidates.len() as i32;
-                let (sum_x, sum_y) = candidates
-                    .iter()
-                    .fold((0i32, 0i32), |(ax, ay), &(_, sx, sy)| (ax + sx, ay + sy));
-                let src_cx = sum_x / cand_count.max(1);
-                let src_cy = sum_y / cand_count.max(1);
-                let mut ideal_hub_x = (src_cx * 3 + dst_x * 2) / 5;
-                let mut ideal_hub_y = (src_cy * 3 + dst_y * 2) / 5;
-                if (ideal_hub_x - dst_x).abs() + (ideal_hub_y - dst_y).abs() < 42 {
-                    ideal_hub_x = (src_cx * 4 + dst_x) / 5;
-                    ideal_hub_y = (src_cy * 4 + dst_y) / 5;
-                }
-
-                let hub_label = format_or_junction_hub_label(step.count);
-                let hub_w = compute_or_junction_hub_width(&hub_label);
-                let hub_h = OR_JUNCTION_HUB_H;
-                let (hub_x, hub_y) = resolve_collision_free_badge_pos(
-                    ideal_hub_x,
-                    ideal_hub_y,
-                    hub_w,
-                    hub_h,
-                    obs_slice,
-                    &placed_badges,
-                );
-                placed_badges.push(BadgeRect::from_center(hub_x, hub_y, hub_w, hub_h));
-
-                let total_feeders = candidates.len();
-                let mut feeders = Vec::with_capacity(total_feeders);
-                for (f_idx, &(src_key, sx, sy)) in candidates.iter().enumerate() {
-                    let _ = src_key;
-                    feeders.push(OrJunctionFeeder {
-                        #[cfg(test)]
-                        src_side: src_key.side,
-                        #[cfg(test)]
-                        src_zone: src_key.zone,
-                        src_x: sx,
-                        src_y: sy,
-                        d_path: build_or_feeder_path(sx, sy, hub_x, hub_y, f_idx, total_feeders),
-                    });
-                }
-
-                let first_src_key = candidates[0].0;
-                or_junctions.push(DisjunctiveOrJunction {
-                    key: format!("or-junction-{step_offset}"),
-                    feeders,
-                    hub_x,
-                    hub_y,
-                    hub_w,
-                    hub_h,
-                    hub_label,
-                    stroke_color,
-                    is_cost_or_target,
-                });
-
-                // Sub-zone micro-indicators on destination / Extra Deck candidates.
-                if kind == TransitionVisualKind::DeckStackTop && dst_key.zone == DuelZone::Deck {
-                    push_unique_sub_zone_indicator(
-                        &mut sub_zone_indicators,
-                        dst_key.side,
-                        DuelZone::Deck,
-                        "▲ TOP",
-                        "#818CF8",
-                        &mut placed_badges,
-                    );
-                } else if kind == TransitionVisualKind::DeckStackBottom
-                    && dst_key.zone == DuelZone::Deck
-                {
-                    push_unique_sub_zone_indicator(
-                        &mut sub_zone_indicators,
-                        dst_key.side,
-                        DuelZone::Deck,
-                        "▼ BTM",
-                        "#818CF8",
-                        &mut placed_badges,
-                    );
-                } else if kind == TransitionVisualKind::AddExtraFaceUp
-                    && dst_key.zone == DuelZone::ExtraDeck
-                {
-                    push_unique_sub_zone_indicator(
-                        &mut sub_zone_indicators,
-                        dst_key.side,
-                        DuelZone::ExtraDeck,
-                        "▲ FU",
-                        "#2DD4BF",
-                        &mut placed_badges,
-                    );
-                }
-                if is_face_down && dst_key.zone == DuelZone::Banished {
-                    push_unique_sub_zone_indicator(
-                        &mut sub_zone_indicators,
-                        dst_key.side,
-                        DuelZone::Banished,
-                        "▼ FD",
-                        "#A855F7",
-                        &mut placed_badges,
-                    );
-                } else if is_face_down {
-                    for &(cand_key, _, _) in &candidates {
-                        if cand_key.zone == DuelZone::ExtraDeck {
-                            push_unique_sub_zone_indicator(
-                                &mut sub_zone_indicators,
-                                cand_key.side,
-                                DuelZone::ExtraDeck,
-                                "▼ FD",
-                                "#818CF8",
-                                &mut placed_badges,
-                            );
+                    for (t_idx, &(src_key, t_dst)) in route.transitions.iter().enumerate() {
+                        let (src_slot, dst_slot) =
+                            anchor_slots.transition_slots[step_trans_start + t_idx];
+                        if t_dst != dst_key {
+                            continue;
+                        }
+                        if src_key == dst_key {
+                            if kind == TransitionVisualKind::XyzAttach
+                                && dst_key.zone == DuelZone::MonsterZone
+                            {
+                                if !candidates.iter().any(|(k, _, _)| *k == src_key) {
+                                    let (sx, sy) = xyz_attach_same_zone_pair(dst_key.side).0;
+                                    candidates.push((src_key, sx, sy));
+                                }
+                            } else {
+                                self_loop_t_idx = Some(t_idx);
+                            }
+                            continue;
+                        }
+                        if !has_primary_dst_slot {
+                            primary_dst_slot = dst_slot;
+                            has_primary_dst_slot = true;
+                        }
+                        if !candidates.iter().any(|(k, _, _)| *k == src_key) {
+                            let (sx, sy) = if is_self_link_monster_emz(
+                                ctx.card_type,
+                                src_key.side,
+                                src_key.zone,
+                                step.targets_self,
+                            ) {
+                                let emz_idx = emz_slot_for_side(BoardSide::Player);
+                                emz_slot_active[emz_idx] = true;
+                                let emz = EMZ_SLOTS[emz_idx];
+                                (emz.cx, emz.cy)
+                            } else {
+                                let src_total = anchor_slots.port_totals
+                                    [board_zone_spec_index(src_key.side, src_key.zone)];
+                                resolve_zone_port(src_key.side, src_key.zone, src_slot, src_total)
+                            };
+                            candidates.push((src_key, sx, sy));
                         }
                     }
-                }
-                if kind == TransitionVisualKind::BanishTemp {
-                    push_unique_sub_zone_indicator(
-                        &mut sub_zone_indicators,
-                        dst_key.side,
-                        dst_key.zone,
-                        delayed_phase_return_label(step.phase_timing.delayed_phase),
-                        "#22D3EE",
-                        &mut placed_badges,
-                    );
-                }
 
-                // Single primary `ArcTransition` departing from `(hub_x, hub_y)` -> `(dst_x, dst_y)`.
-                let mid_x = (hub_x + dst_x) / 2;
-                let mid_y = (hub_y + dst_y) / 2;
-                let (ctrl_x, ctrl_y) = if kind == TransitionVisualKind::XyzAttach {
-                    let under_bow = if dst_key.side == BoardSide::Player {
-                        32 + arc_offset
-                    } else {
-                        -32 - arc_offset
-                    };
-                    (mid_x, mid_y + under_bow)
-                } else if (hub_y - dst_y).abs() <= 14 {
-                    let dy = if hub_y >= PLAYMAT_CENTER_Y {
-                        -30 - arc_offset
-                    } else {
-                        30 + arc_offset
-                    };
-                    (mid_x, mid_y + dy)
-                } else if (hub_x - dst_x).abs() <= 24 {
-                    let dx = if hub_x >= PLAYMAT_CENTER_X {
-                        -34 - arc_offset
-                    } else {
-                        34 + arc_offset
-                    };
-                    (mid_x + dx, mid_y)
-                } else {
-                    let dy = if mid_y >= PLAYMAT_CENTER_Y {
-                        -24 - arc_offset
-                    } else {
-                        24 + arc_offset
-                    };
-                    (mid_x, mid_y + dy)
-                };
+                    if candidates.is_empty() {
+                        continue;
+                    }
 
-                if kind == TransitionVisualKind::BanishTemp {
-                    boomerang_path = Some(build_boomerang_return_path(
-                        hub_x, hub_y, dst_x, dst_y, ctrl_x, ctrl_y,
-                    ));
-                }
+                    let dst_total =
+                        anchor_slots.port_totals[board_zone_spec_index(dst_key.side, dst_key.zone)];
+                    let (mut dst_x, mut dst_y) =
+                        resolve_zone_port(dst_key.side, dst_key.zone, primary_dst_slot, dst_total);
 
-                let d_path = format!("M {hub_x} {hub_y} Q {ctrl_x} {ctrl_y} {dst_x} {dst_y}");
-                let anchor_x = (hub_x + 2 * ctrl_x + dst_x) / 4;
-                let anchor_y = (hub_y + 2 * ctrl_y + dst_y) / 4;
+                    let stroke_color = kind.accent_color(is_cost_or_target);
+                    let marker_url = kind.marker_url(is_cost_or_target);
+                    let is_face_down =
+                        step.is_face_down || step.move_reason == Some(MoveReason::Set);
+                    let arc_offset = (step_offset as i32) * 18;
 
-                let (badge_x, badge_y) = {
-                    let pos = resolve_collision_free_badge_pos(
-                        anchor_x,
-                        anchor_y,
-                        badge_w,
-                        18,
-                        obs_slice,
-                        &placed_badges,
-                    );
-                    placed_badges.push(BadgeRect::from_center(pos.0, pos.1, badge_w, 18));
-                    pos
-                };
+                    let mut equip_tether: Option<(i32, i32)> = None;
+                    let mut material_trails: Vec<MaterialTrail> = Vec::new();
+                    let mut boomerang_path: Option<String> = None;
 
-                arcs.push(ArcTransition {
-                    key: format!("arc-{step_offset}-or-primary"),
-                    kind,
-                    is_cost_or_target,
-                    is_from_or_junction: true,
-                    src_side: first_src_key.side,
-                    src_zone: first_src_key.zone,
-                    dst_side: dst_key.side,
-                    dst_zone: dst_key.zone,
-                    src_x: hub_x,
-                    src_y: hub_y,
-                    dst_x,
-                    dst_y,
-                    d_path,
-                    stroke_color,
-                    marker_url,
-                    is_face_down,
-                    is_board_wipe: false,
-                    wipe_paths: Vec::new(),
-                    boomerang_path,
-                    equip_tether,
-                    #[cfg(test)]
-                    target_emz: None,
-                    material_trails,
-                    column_shift_pair: None,
-                    anchor_x,
-                    anchor_y,
-                    badge_x,
-                    badge_y,
-                    badge_w,
-                    badge_text: badge_text_opt.take().unwrap_or_default(),
-                    show_badge: true,
-                });
-
-                // Preserve any co-present self-loop transition (e.g., `Hand, GY, or Deck -> Deck`
-                // or `Field or GY -> XyzAttach`) without duplicating the step action badge.
-                if let Some(loop_t_idx) = self_loop_t_idx {
-                    if dst_key.zone == DuelZone::Deck {
-                        let loop_geo = build_deck_stack_loop_path(dst_key.side, kind);
-                        arcs.push(ArcTransition {
-                            key: format!("arc-{step_offset}-{loop_t_idx}-self"),
-                            kind,
-                            is_cost_or_target,
-                            is_from_or_junction: false,
-                            src_side: dst_key.side,
-                            src_zone: dst_key.zone,
-                            dst_side: dst_key.side,
-                            dst_zone: dst_key.zone,
-                            src_x: loop_geo.src.0,
-                            src_y: loop_geo.src.1,
-                            dst_x: loop_geo.dst.0,
-                            dst_y: loop_geo.dst.1,
-                            d_path: loop_geo.d_path,
-                            stroke_color,
-                            marker_url,
-                            is_face_down,
-                            is_board_wipe: false,
-                            wipe_paths: Vec::new(),
-                            boomerang_path: None,
-                            equip_tether: None,
-                            #[cfg(test)]
-                            target_emz: None,
-                            material_trails: Vec::new(),
-                            column_shift_pair: None,
-                            anchor_x: loop_geo.anchor.0,
-                            anchor_y: loop_geo.anchor.1,
-                            badge_x: loop_geo.anchor.0,
-                            badge_y: loop_geo.anchor.1,
-                            badge_w: 0,
-                            badge_text: String::new(),
-                            show_badge: false,
-                        });
+                    if kind == TransitionVisualKind::SpecialSummon(SummonMechanic::Ritual) {
+                        material_trails = build_material_trails(
+                            step,
+                            dst_key.side,
+                            dst_x,
+                            dst_y,
+                            route,
+                            false,
+                            &companion_material_src_coords,
+                        );
+                    } else if kind == TransitionVisualKind::PlacePendulum
+                        && dst_key.zone == DuelZone::SpellTrapZone
+                    {
+                        let (px, py) = pendulum_place_slot_center(dst_key.side, 0);
+                        dst_x = px;
+                        dst_y = py;
+                    } else if matches!(
+                        kind,
+                        TransitionVisualKind::DeckStackTop | TransitionVisualKind::DeckStackBottom
+                    ) && dst_key.zone == DuelZone::Deck
+                    {
+                        let dir_y: i32 = if dst_key.side == BoardSide::Player {
+                            -1
+                        } else {
+                            1
+                        };
+                        dst_y = if kind == TransitionVisualKind::DeckStackTop {
+                            dst_y + dir_y * 14
+                        } else {
+                            dst_y - dir_y * 14
+                        };
                     } else if kind == TransitionVisualKind::XyzAttach {
                         let under_dy: i32 = if dst_key.side == BoardSide::Player {
                             14
                         } else {
                             -14
                         };
-                        let ((sx, sy), (dx, dy)) = xyz_attach_same_zone_pair(dst_key.side);
-                        let loop_dst_y = dy + under_dy;
-                        let loop_mid_x = (sx + dx) / 2;
-                        let loop_mid_y = (sy + loop_dst_y) / 2;
+                        let (stack_x, stack_y) = resolve_xyz_attach_stack_center(
+                            route,
+                            dst_key,
+                            primary_dst_slot,
+                            dst_total,
+                        );
+                        dst_x = stack_x;
+                        dst_y = stack_y + under_dy;
+                        push_unique_xyz_stack(
+                            &mut xyz_stacks,
+                            XyzStackVisual {
+                                side: dst_key.side,
+                                cx: stack_x,
+                                cy: stack_y,
+                                on_emz: false,
+                                is_attaching: true,
+                                is_detaching: false,
+                            },
+                        );
+                    } else if kind == TransitionVisualKind::Equip {
+                        let (scoped_prior, scoped_prefix) =
+                            scope_prior_and_prefix(prior_steps, active_slice, step_offset, ctx);
+                        let prior_targeted_player_host =
+                            has_prior_targeted_player_equip_host(step, scoped_prior, scoped_prefix);
+                        let (tether_pt, tether_on_emz) = resolve_equip_tether_target(
+                            step,
+                            dst_key.side,
+                            ctx.card_type,
+                            prior_targeted_player_host,
+                        );
+                        if tether_on_emz {
+                            emz_slot_active[emz_slot_for_side(BoardSide::Player)] = true;
+                        }
+                        // Prevent a non-Link same-side OR-junction `MonsterZone -> SpellTrapZone`
+                        // equip (`Superheavy Samurai Soulpiercer`, `ZW - Lightning Blade`) from
+                        // colliding its MAIN MONSTER ZONES feeder origin with the Slot 3 tether.
+                        for (src_key, sx, sy) in &mut candidates {
+                            if src_key.zone == DuelZone::MonsterZone
+                                && !is_self_link_monster_emz(
+                                    ctx.card_type,
+                                    src_key.side,
+                                    src_key.zone,
+                                    step.targets_self,
+                                )
+                                && (*sx - tether_pt.0).abs() <= 4
+                                && (*sy - tether_pt.1).abs() <= 4
+                            {
+                                *sx = match src_key.side {
+                                    BoardSide::Player => PLAYER_5SLOT_X[1],
+                                    BoardSide::Opponent => PLAYMAT_WIDTH - PLAYER_5SLOT_X[1],
+                                };
+                            }
+                        }
+                        equip_tether = Some(tether_pt);
+                    }
+
+                    // Compute collision-free `[ OR • Pick N ]` junction hub between candidate source centroid and destination.
+                    let cand_count = candidates.len() as i32;
+                    let (sum_x, sum_y) = candidates
+                        .iter()
+                        .fold((0i32, 0i32), |(ax, ay), &(_, sx, sy)| (ax + sx, ay + sy));
+                    let src_cx = sum_x / cand_count.max(1);
+                    let src_cy = sum_y / cand_count.max(1);
+                    let mut ideal_hub_x = (src_cx * 3 + dst_x * 2) / 5;
+                    let mut ideal_hub_y = (src_cy * 3 + dst_y * 2) / 5;
+                    if (ideal_hub_x - dst_x).abs() + (ideal_hub_y - dst_y).abs() < 42 {
+                        ideal_hub_x = (src_cx * 4 + dst_x) / 5;
+                        ideal_hub_y = (src_cy * 4 + dst_y) / 5;
+                    }
+
+                    let hub_label = format_or_junction_hub_label(step.count);
+                    let hub_w = compute_or_junction_hub_width(&hub_label);
+                    let hub_h = OR_JUNCTION_HUB_H;
+                    let (hub_x, hub_y) = resolve_collision_free_badge_pos(
+                        ideal_hub_x,
+                        ideal_hub_y,
+                        hub_w,
+                        hub_h,
+                        obs_slice,
+                        &placed_badges,
+                    );
+                    placed_badges.push(BadgeRect::from_center(hub_x, hub_y, hub_w, hub_h));
+
+                    let total_feeders = candidates.len();
+                    let mut feeders = Vec::with_capacity(total_feeders);
+                    for (f_idx, &(src_key, sx, sy)) in candidates.iter().enumerate() {
+                        let _ = src_key;
+                        feeders.push(OrJunctionFeeder {
+                            #[cfg(test)]
+                            src_side: src_key.side,
+                            #[cfg(test)]
+                            src_zone: src_key.zone,
+                            src_x: sx,
+                            src_y: sy,
+                            d_path: build_or_feeder_path(
+                                sx,
+                                sy,
+                                hub_x,
+                                hub_y,
+                                f_idx,
+                                total_feeders,
+                            ),
+                        });
+                    }
+
+                    let first_src_key = candidates[0].0;
+                    or_junctions.push(DisjunctiveOrJunction {
+                        key: if dst_idx == 0 {
+                            format!("or-junction-{step_offset}")
+                        } else {
+                            format!("or-junction-{step_offset}-{dst_idx}")
+                        },
+                        feeders,
+                        hub_x,
+                        hub_y,
+                        hub_w,
+                        hub_h,
+                        hub_label,
+                        stroke_color,
+                        is_cost_or_target,
+                    });
+
+                    // Sub-zone micro-indicators on destination / Extra Deck candidates.
+                    if kind == TransitionVisualKind::DeckStackTop && dst_key.zone == DuelZone::Deck
+                    {
+                        push_unique_sub_zone_indicator(
+                            &mut sub_zone_indicators,
+                            dst_key.side,
+                            DuelZone::Deck,
+                            "▲ TOP",
+                            "#818CF8",
+                            SubZoneAnchorEdge::Inner,
+                            &mut placed_badges,
+                        );
+                    } else if kind == TransitionVisualKind::DeckStackBottom
+                        && dst_key.zone == DuelZone::Deck
+                    {
+                        push_unique_sub_zone_indicator(
+                            &mut sub_zone_indicators,
+                            dst_key.side,
+                            DuelZone::Deck,
+                            "▼ BTM",
+                            "#818CF8",
+                            SubZoneAnchorEdge::Outer,
+                            &mut placed_badges,
+                        );
+                    } else if kind == TransitionVisualKind::AddExtraFaceUp
+                        && dst_key.zone == DuelZone::ExtraDeck
+                    {
+                        push_unique_sub_zone_indicator(
+                            &mut sub_zone_indicators,
+                            dst_key.side,
+                            DuelZone::ExtraDeck,
+                            "▲ FU",
+                            "#2DD4BF",
+                            SubZoneAnchorEdge::Auto,
+                            &mut placed_badges,
+                        );
+                    }
+                    if is_face_down && dst_key.zone == DuelZone::Banished {
+                        push_unique_sub_zone_indicator(
+                            &mut sub_zone_indicators,
+                            dst_key.side,
+                            DuelZone::Banished,
+                            "▼ FD",
+                            "#A855F7",
+                            SubZoneAnchorEdge::Auto,
+                            &mut placed_badges,
+                        );
+                    } else if is_face_down {
+                        for &(cand_key, _, _) in &candidates {
+                            if cand_key.zone == DuelZone::ExtraDeck {
+                                push_unique_sub_zone_indicator(
+                                    &mut sub_zone_indicators,
+                                    cand_key.side,
+                                    DuelZone::ExtraDeck,
+                                    "▼ FD",
+                                    "#818CF8",
+                                    SubZoneAnchorEdge::Auto,
+                                    &mut placed_badges,
+                                );
+                            }
+                        }
+                    }
+                    if kind == TransitionVisualKind::BanishTemp {
+                        push_unique_sub_zone_indicator(
+                            &mut sub_zone_indicators,
+                            dst_key.side,
+                            dst_key.zone,
+                            delayed_phase_return_label(step.phase_timing.delayed_phase),
+                            "#22D3EE",
+                            SubZoneAnchorEdge::Auto,
+                            &mut placed_badges,
+                        );
+                    }
+
+                    // Single primary `ArcTransition` departing from `(hub_x, hub_y)` -> `(dst_x, dst_y)`.
+                    let mid_x = (hub_x + dst_x) / 2;
+                    let mid_y = (hub_y + dst_y) / 2;
+                    let (ctrl_x, ctrl_y) = if kind == TransitionVisualKind::XyzAttach {
                         let under_bow = if dst_key.side == BoardSide::Player {
                             32 + arc_offset
                         } else {
                             -32 - arc_offset
                         };
-                        let loop_ctrl_y = loop_mid_y + under_bow;
+                        (mid_x, mid_y + under_bow)
+                    } else if (hub_y - dst_y).abs() <= 14 {
+                        let dy = if hub_y >= PLAYMAT_CENTER_Y {
+                            -30 - arc_offset
+                        } else {
+                            30 + arc_offset
+                        };
+                        (mid_x, mid_y + dy)
+                    } else if (hub_x - dst_x).abs() <= 24 {
+                        let dx = if hub_x >= PLAYMAT_CENTER_X {
+                            -34 - arc_offset
+                        } else {
+                            34 + arc_offset
+                        };
+                        (mid_x + dx, mid_y)
+                    } else {
+                        let dy = if mid_y >= PLAYMAT_CENTER_Y {
+                            -24 - arc_offset
+                        } else {
+                            24 + arc_offset
+                        };
+                        (mid_x, mid_y + dy)
+                    };
+
+                    if kind == TransitionVisualKind::BanishTemp {
+                        boomerang_path = Some(build_boomerang_return_path(
+                            hub_x, hub_y, dst_x, dst_y, ctrl_x, ctrl_y,
+                        ));
+                    }
+
+                    let d_path = format!("M {hub_x} {hub_y} Q {ctrl_x} {ctrl_y} {dst_x} {dst_y}");
+                    let anchor_x = (hub_x + 2 * ctrl_x + dst_x) / 4;
+                    let anchor_y = (hub_y + 2 * ctrl_y + dst_y) / 4;
+
+                    let show_primary_badge = dst_idx == 0;
+                    let (badge_x, badge_y) = if show_primary_badge {
+                        let pos = resolve_collision_free_badge_pos(
+                            anchor_x,
+                            anchor_y,
+                            badge_w,
+                            18,
+                            obs_slice,
+                            &placed_badges,
+                        );
+                        placed_badges.push(BadgeRect::from_center(pos.0, pos.1, badge_w, 18));
+                        pos
+                    } else {
+                        (anchor_x, anchor_y)
+                    };
+
+                    arcs.push(ArcTransition {
+                        key: if dst_idx == 0 {
+                            format!("arc-{step_offset}-or-primary")
+                        } else {
+                            format!("arc-{step_offset}-or-primary-{dst_idx}")
+                        },
+                        kind,
+                        is_cost_or_target,
+                        is_from_or_junction: true,
+                        src_side: first_src_key.side,
+                        src_zone: first_src_key.zone,
+                        dst_side: dst_key.side,
+                        dst_zone: dst_key.zone,
+                        src_x: hub_x,
+                        src_y: hub_y,
+                        dst_x,
+                        dst_y,
+                        d_path,
+                        stroke_color,
+                        marker_url,
+                        is_face_down,
+                        is_board_wipe: false,
+                        wipe_paths: Vec::new(),
+                        boomerang_path,
+                        equip_tether,
+                        #[cfg(test)]
+                        target_emz: None,
+                        material_trails,
+                        column_shift_pair: None,
+                        anchor_x,
+                        anchor_y,
+                        badge_x,
+                        badge_y,
+                        badge_w: if show_primary_badge { badge_w } else { 0 },
+                        badge_text: if show_primary_badge {
+                            badge_text_opt.take().unwrap_or_default()
+                        } else {
+                            String::new()
+                        },
+                        show_badge: show_primary_badge,
+                    });
+
+                    // Multi-card Pendulum placement populates both Blue Scale (slot 0) and Red Scale (slot 1).
+                    if kind == TransitionVisualKind::PlacePendulum
+                        && dst_key.zone == DuelZone::SpellTrapZone
+                        && matches!(step.count, CountSpec::Exact(n) | CountSpec::UpTo(n) if n >= 2)
+                    {
+                        let (red_x, red_y) = pendulum_place_slot_center(dst_key.side, 1);
+                        let r_mid_x = (hub_x + red_x) / 2;
+                        let r_mid_y = (hub_y + red_y) / 2;
+                        let r_dy = if r_mid_y >= PLAYMAT_CENTER_Y {
+                            -30 - arc_offset
+                        } else {
+                            30 + arc_offset
+                        };
+                        let r_ctrl_y = r_mid_y + r_dy;
+                        let r_anchor_x = (hub_x + 2 * r_mid_x + red_x) / 4;
+                        let r_anchor_y = (hub_y + 2 * r_ctrl_y + red_y) / 4;
                         arcs.push(ArcTransition {
-                            key: format!("arc-{step_offset}-{loop_t_idx}-self"),
+                            key: format!("arc-{step_offset}-or-pend-red-{dst_idx}"),
                             kind,
                             is_cost_or_target,
-                            is_from_or_junction: false,
-                            src_side: dst_key.side,
-                            src_zone: dst_key.zone,
+                            is_from_or_junction: true,
+                            src_side: first_src_key.side,
+                            src_zone: first_src_key.zone,
                             dst_side: dst_key.side,
                             dst_zone: dst_key.zone,
-                            src_x: sx,
-                            src_y: sy,
-                            dst_x: dx,
-                            dst_y: loop_dst_y,
+                            src_x: hub_x,
+                            src_y: hub_y,
+                            dst_x: red_x,
+                            dst_y: red_y,
                             d_path: format!(
-                                "M {sx} {sy} Q {loop_mid_x} {loop_ctrl_y} {dx} {loop_dst_y}"
+                                "M {hub_x} {hub_y} Q {r_mid_x} {r_ctrl_y} {red_x} {red_y}"
                             ),
                             stroke_color,
                             marker_url,
@@ -4552,14 +5650,55 @@ fn build_board_overlays_with_context_and_flags(
                             target_emz: None,
                             material_trails: Vec::new(),
                             column_shift_pair: None,
-                            anchor_x: loop_mid_x,
-                            anchor_y: loop_mid_y,
-                            badge_x: loop_mid_x,
-                            badge_y: loop_mid_y,
+                            anchor_x: r_anchor_x,
+                            anchor_y: r_anchor_y,
+                            badge_x: r_anchor_x,
+                            badge_y: r_anchor_y,
                             badge_w: 0,
                             badge_text: String::new(),
                             show_badge: false,
                         });
+                    }
+
+                    // Preserve any co-present self-loop transition (e.g., `Hand, GY, or Deck -> Deck`)
+                    // without duplicating the step action badge.
+                    if let Some(loop_t_idx) = self_loop_t_idx {
+                        if dst_key.zone == DuelZone::Deck {
+                            let loop_geo = build_deck_stack_loop_path(dst_key.side, kind);
+                            arcs.push(ArcTransition {
+                                key: format!("arc-{step_offset}-{loop_t_idx}-self"),
+                                kind,
+                                is_cost_or_target,
+                                is_from_or_junction: false,
+                                src_side: dst_key.side,
+                                src_zone: dst_key.zone,
+                                dst_side: dst_key.side,
+                                dst_zone: dst_key.zone,
+                                src_x: loop_geo.src.0,
+                                src_y: loop_geo.src.1,
+                                dst_x: loop_geo.dst.0,
+                                dst_y: loop_geo.dst.1,
+                                d_path: loop_geo.d_path,
+                                stroke_color,
+                                marker_url,
+                                is_face_down,
+                                is_board_wipe: false,
+                                wipe_paths: Vec::new(),
+                                boomerang_path: None,
+                                equip_tether: None,
+                                #[cfg(test)]
+                                target_emz: None,
+                                material_trails: Vec::new(),
+                                column_shift_pair: None,
+                                anchor_x: loop_geo.anchor.0,
+                                anchor_y: loop_geo.anchor.1,
+                                badge_x: loop_geo.anchor.0,
+                                badge_y: loop_geo.anchor.1,
+                                badge_w: 0,
+                                badge_text: String::new(),
+                                show_badge: false,
+                            });
+                        }
                     }
                 }
                 continue;
@@ -4582,8 +5721,20 @@ fn build_board_overlays_with_context_and_flags(
                     anchor_slots.port_totals[board_zone_spec_index(src_key.side, src_key.zone)];
                 let dst_total =
                     anchor_slots.port_totals[board_zone_spec_index(dst_key.side, dst_key.zone)];
-                let (mut src_x, mut src_y) =
-                    resolve_zone_port(src_key.side, src_key.zone, src_slot, src_total);
+                let src_is_self_link_emz = is_self_link_monster_emz(
+                    ctx.card_type,
+                    src_key.side,
+                    src_key.zone,
+                    step.targets_self,
+                );
+                let (mut src_x, mut src_y) = if src_is_self_link_emz {
+                    let emz_idx = emz_slot_for_side(BoardSide::Player);
+                    emz_slot_active[emz_idx] = true;
+                    let emz = EMZ_SLOTS[emz_idx];
+                    (emz.cx, emz.cy)
+                } else {
+                    resolve_zone_port(src_key.side, src_key.zone, src_slot, src_total)
+                };
                 let (mut dst_x, mut dst_y) =
                     resolve_zone_port(dst_key.side, dst_key.zone, dst_slot, dst_total);
 
@@ -4629,6 +5780,8 @@ fn build_board_overlays_with_context_and_flags(
                     dst_y = loop_geo.dst.1;
                     (loop_geo.d_path, loop_geo.anchor.0, loop_geo.anchor.1)
                 } else {
+                    let is_extra_to_emz = src_key.zone == DuelZone::ExtraDeck
+                        && should_anchor_extra_deck_emz(step, src_key.zone, dst_key.zone);
                     if should_anchor_extra_deck_emz(step, src_key.zone, dst_key.zone) {
                         let emz_idx = emz_slot_for_side(dst_key.side);
                         let emz = EMZ_SLOTS[emz_idx];
@@ -4639,6 +5792,8 @@ fn build_board_overlays_with_context_and_flags(
                             target_emz = Some(emz_idx);
                         }
                         emz_summon_accent[emz_idx] = Some((stroke_color, step.summon_mechanic));
+                        emz_summon_side[usize::from(dst_key.side == BoardSide::Opponent)] = true;
+                        emz_slot_active[emz_idx] = true;
                         if step.summon_mechanic == SummonMechanic::Xyz {
                             push_unique_xyz_stack(
                                 &mut xyz_stacks,
@@ -4660,14 +5815,22 @@ fn build_board_overlays_with_context_and_flags(
                                 dst_y,
                                 route,
                                 has_primary_extra_deck_summon,
+                                &companion_material_src_coords,
                             );
                             emitted_material_trails = true;
                         }
                     } else if kind == TransitionVisualKind::SpecialSummon(SummonMechanic::Ritual)
                         && !emitted_material_trails
                     {
-                        material_trails =
-                            build_material_trails(step, dst_key.side, dst_x, dst_y, route, false);
+                        material_trails = build_material_trails(
+                            step,
+                            dst_key.side,
+                            dst_x,
+                            dst_y,
+                            route,
+                            false,
+                            &companion_material_src_coords,
+                        );
                         emitted_material_trails = true;
                     } else if kind == TransitionVisualKind::PlacePendulum
                         && dst_key.zone == DuelZone::SpellTrapZone
@@ -4686,9 +5849,9 @@ fn build_board_overlays_with_context_and_flags(
                             1
                         };
                         dst_y = if kind == TransitionVisualKind::DeckStackTop {
-                            dst_y + dir_y * 20
+                            dst_y + dir_y * 14
                         } else {
-                            dst_y - dir_y * 20
+                            dst_y - dir_y * 14
                         };
                     } else if kind == TransitionVisualKind::XyzAttach {
                         let under_dy: i32 = if dst_key.side == BoardSide::Player {
@@ -4696,7 +5859,53 @@ fn build_board_overlays_with_context_and_flags(
                         } else {
                             -14
                         };
-                        if src_key == dst_key {
+                        let dst_side_idx = usize::from(dst_key.side == BoardSide::Opponent);
+                        let (attach_prior, _) =
+                            scope_prior_and_prefix(prior_steps, active_slice, step_offset, ctx);
+                        let attach_to_emz = dst_key.zone == DuelZone::MonsterZone
+                            && (emz_summon_side[dst_side_idx]
+                                || attach_prior.iter().rev().any(|ps| {
+                                    ps.to_zone == Some(DuelZone::MonsterZone)
+                                        && (ps.summon_mechanic.is_extra_deck_summon()
+                                            || (ps.from_zones.contains(&DuelZone::ExtraDeck)
+                                                && ps.move_reason
+                                                    == Some(MoveReason::SpecialSummon)))
+                                        && sides_for_controller(
+                                            if ps.to_controller.is_specified() {
+                                                ps.to_controller
+                                            } else {
+                                                ps.affected_controller
+                                            },
+                                        )
+                                        .contains(&dst_key.side)
+                                }));
+                        if attach_to_emz {
+                            let emz_idx = emz_slot_for_side(dst_key.side);
+                            let emz = EMZ_SLOTS[emz_idx];
+                            emz_slot_active[emz_idx] = true;
+                            if src_key == dst_key {
+                                let mz = board_zone_spec(dst_key.side, DuelZone::MonsterZone);
+                                src_x = PLAYMAT_CENTER_X;
+                                src_y = mz.slot_cy;
+                            }
+                            dst_x = emz.cx;
+                            dst_y = emz.cy + under_dy;
+                            #[cfg(test)]
+                            {
+                                target_emz = Some(emz_idx);
+                            }
+                            push_unique_xyz_stack(
+                                &mut xyz_stacks,
+                                XyzStackVisual {
+                                    side: dst_key.side,
+                                    cx: emz.cx,
+                                    cy: emz.cy,
+                                    on_emz: true,
+                                    is_attaching: true,
+                                    is_detaching: false,
+                                },
+                            );
+                        } else if src_key == dst_key {
                             let ((sx, sy), (dx, dy)) = xyz_attach_same_zone_pair(dst_key.side);
                             src_x = sx;
                             src_y = sy;
@@ -4751,7 +5960,34 @@ fn build_board_overlays_with_context_and_flags(
                             },
                         );
                     } else if kind == TransitionVisualKind::Equip {
-                        equip_tether = Some(resolve_equip_tether_target(step, dst_key.side));
+                        let (scoped_prior, scoped_prefix) =
+                            scope_prior_and_prefix(prior_steps, active_slice, step_offset, ctx);
+                        let prior_targeted_player_host =
+                            has_prior_targeted_player_equip_host(step, scoped_prior, scoped_prefix);
+                        let (tether_pt, tether_on_emz) = resolve_equip_tether_target(
+                            step,
+                            dst_key.side,
+                            ctx.card_type,
+                            prior_targeted_player_host,
+                        );
+                        if tether_on_emz {
+                            emz_slot_active[emz_slot_for_side(BoardSide::Player)] = true;
+                        }
+                        // Prevent a non-Link same-side `MonsterZone -> SpellTrapZone` equip from
+                        // visually equipping a monster to itself in Slot 3: shift the source slot
+                        // to Slot 2 (`PLAYER_5SLOT_X[1]` / 180° mirror) when `(src_x, src_y)` equals
+                        // the equip tether target.
+                        if !src_is_self_link_emz
+                            && src_key.zone == DuelZone::MonsterZone
+                            && (src_x - tether_pt.0).abs() <= 4
+                            && (src_y - tether_pt.1).abs() <= 4
+                        {
+                            src_x = match src_key.side {
+                                BoardSide::Player => PLAYER_5SLOT_X[1],
+                                BoardSide::Opponent => PLAYMAT_WIDTH - PLAYER_5SLOT_X[1],
+                            };
+                        }
+                        equip_tether = Some(tether_pt);
                         if src_key == dst_key {
                             let lift_dy: i32 = if dst_key.side == BoardSide::Player {
                                 40
@@ -4766,7 +6002,15 @@ fn build_board_overlays_with_context_and_flags(
                     let mid_x = (src_x + dst_x) / 2;
                     let mid_y = (src_y + dst_y) / 2;
 
-                    let (ctrl_x, ctrl_y) = if kind == TransitionVisualKind::XyzAttach {
+                    let (ctrl_x, ctrl_y) = if is_extra_to_emz {
+                        // Sweep outward below the EXTRA rim header so the curve never slices
+                        // through the top-right `-1` / `1? OR` corner delta pill (180° mirrored).
+                        if src_key.side == BoardSide::Player {
+                            (src_x + 144 + arc_offset, src_y - 46)
+                        } else {
+                            (src_x - 144 - arc_offset, src_y + 46)
+                        }
+                    } else if kind == TransitionVisualKind::XyzAttach {
                         let under_bow = if dst_key.side == BoardSide::Player {
                             32 + arc_offset
                         } else {
@@ -4820,6 +6064,7 @@ fn build_board_overlays_with_context_and_flags(
                         DuelZone::Deck,
                         "▲ TOP",
                         "#818CF8",
+                        SubZoneAnchorEdge::Inner,
                         &mut placed_badges,
                     );
                 } else if kind == TransitionVisualKind::DeckStackBottom
@@ -4831,6 +6076,7 @@ fn build_board_overlays_with_context_and_flags(
                         DuelZone::Deck,
                         "▼ BTM",
                         "#818CF8",
+                        SubZoneAnchorEdge::Outer,
                         &mut placed_badges,
                     );
                 } else if kind == TransitionVisualKind::AddExtraFaceUp
@@ -4842,6 +6088,7 @@ fn build_board_overlays_with_context_and_flags(
                         DuelZone::ExtraDeck,
                         "▲ FU",
                         "#2DD4BF",
+                        SubZoneAnchorEdge::Auto,
                         &mut placed_badges,
                     );
                 }
@@ -4852,6 +6099,7 @@ fn build_board_overlays_with_context_and_flags(
                         DuelZone::Banished,
                         "▼ FD",
                         "#A855F7",
+                        SubZoneAnchorEdge::Auto,
                         &mut placed_badges,
                     );
                 } else if is_face_down && src_key.zone == DuelZone::ExtraDeck {
@@ -4861,6 +6109,7 @@ fn build_board_overlays_with_context_and_flags(
                         DuelZone::ExtraDeck,
                         "▼ FD",
                         "#818CF8",
+                        SubZoneAnchorEdge::Auto,
                         &mut placed_badges,
                     );
                 }
@@ -4871,6 +6120,7 @@ fn build_board_overlays_with_context_and_flags(
                         dst_key.zone,
                         delayed_phase_return_label(step.phase_timing.delayed_phase),
                         "#22D3EE",
+                        SubZoneAnchorEdge::Auto,
                         &mut placed_badges,
                     );
                 }
@@ -4929,6 +6179,109 @@ fn build_board_overlays_with_context_and_flags(
                     },
                     show_badge,
                 });
+
+                // Trap Monster Special Summons (`SpellTrapZone -> MonsterZone` or `targets_self` on
+                // a Trap card) emit `PropTrapMonsterShimmer` directly at the Monster Zone landing slot.
+                if ctx.card_type.is_some_and(|ct| ct.contains(CardType::TRAP))
+                    && step.move_reason == Some(MoveReason::SpecialSummon)
+                    && dst_key.zone == DuelZone::MonsterZone
+                    && (src_key.zone == DuelZone::SpellTrapZone || step.targets_self)
+                {
+                    pulses.push(PulseIndicator {
+                        key: format!("pulse-{step_offset}-{t_idx}-trap-monster"),
+                        kind: InSlotVisualKind::PropTrapMonsterShimmer,
+                        side: dst_key.side,
+                        zone: DuelZone::MonsterZone,
+                        cx: dst_x,
+                        cy: dst_y,
+                        base_cy: dst_y,
+                        leader_y: dst_y,
+                        is_chain_link: false,
+                        is_temporary: false,
+                        is_non_targeting: false,
+                        draw_nontarget_outline: false,
+                        count: step.count,
+                        aux_origin: None,
+                        scale_pair_cx: None,
+                        column_beam: None,
+                        extra_slot_xs: Vec::new(),
+                        is_zone_wide: false,
+                        is_colocated_stack: false,
+                        colocated_stack_size: 1,
+                        stat_axis: StatAxis::Unknown,
+                        badge_x: dst_x,
+                        badge_y: dst_y,
+                        badge_w: 0,
+                        stroke_color: InSlotVisualKind::PropTrapMonsterShimmer
+                            .accent_color(is_cost_or_target),
+                        badge_text: String::new(),
+                    });
+                }
+
+                // Multi-card single-source `PlacePendulum` (e.g., D/D/D Abyss King Gilgamesh)
+                // populates both Blue Scale Slot 1 (primary arc above) and Red Scale Slot 5.
+                if kind == TransitionVisualKind::PlacePendulum
+                    && dst_key.zone == DuelZone::SpellTrapZone
+                    && route.transitions.len() == 1
+                    && matches!(step.count, CountSpec::Exact(n) | CountSpec::UpTo(n) if n >= 2)
+                {
+                    let (red_x, red_y) = pendulum_place_slot_center(dst_key.side, 1);
+                    let r_mid_x = (src_x + red_x) / 2;
+                    let r_mid_y = (src_y + red_y) / 2;
+                    let r_arc_offset = arc_offset + 12;
+                    let (r_ctrl_x, r_ctrl_y) = if (src_y - red_y).abs() <= 10 {
+                        let dy = if src_y >= PLAYMAT_CENTER_Y {
+                            -32 - r_arc_offset
+                        } else {
+                            32 + r_arc_offset
+                        };
+                        (r_mid_x, r_mid_y + dy)
+                    } else {
+                        let dy = if r_mid_y >= PLAYMAT_CENTER_Y {
+                            -26 - r_arc_offset
+                        } else {
+                            26 + r_arc_offset
+                        };
+                        (r_mid_x, r_mid_y + dy)
+                    };
+                    let r_anchor_x = (src_x + 2 * r_ctrl_x + red_x) / 4;
+                    let r_anchor_y = (src_y + 2 * r_ctrl_y + red_y) / 4;
+                    arcs.push(ArcTransition {
+                        key: format!("arc-{step_offset}-{t_idx}-pend-red"),
+                        kind,
+                        is_cost_or_target,
+                        is_from_or_junction: false,
+                        src_side: src_key.side,
+                        src_zone: src_key.zone,
+                        dst_side: dst_key.side,
+                        dst_zone: dst_key.zone,
+                        src_x,
+                        src_y,
+                        dst_x: red_x,
+                        dst_y: red_y,
+                        d_path: format!(
+                            "M {src_x} {src_y} Q {r_ctrl_x} {r_ctrl_y} {red_x} {red_y}"
+                        ),
+                        stroke_color,
+                        marker_url,
+                        is_face_down,
+                        is_board_wipe: false,
+                        wipe_paths: Vec::new(),
+                        boomerang_path: None,
+                        equip_tether: None,
+                        #[cfg(test)]
+                        target_emz: None,
+                        material_trails: Vec::new(),
+                        column_shift_pair: None,
+                        anchor_x: r_anchor_x,
+                        anchor_y: r_anchor_y,
+                        badge_x: r_anchor_x,
+                        badge_y: r_anchor_y,
+                        badge_w: 0,
+                        badge_text: String::new(),
+                        show_badge: false,
+                    });
+                }
             }
         } else {
             let (scoped_prior, scoped_prefix) =
@@ -4947,12 +6300,56 @@ fn build_board_overlays_with_context_and_flags(
                 if is_suppressed {
                     continue;
                 }
+                let side_idx = usize::from(src_key.side == BoardSide::Opponent);
+                // D3.10 + Link EMZ: Anchor self-targeted in-slot pulses on Link Monsters
+                // (`Apollousa`, `Avramax`, `Arrival @Ignister`, `Powerload Ogre`, `Decode Talker`)
+                // AND anaphoric pulses following an EMZ Extra Deck Summon (`Utopia Double`)
+                // directly to the EMZ slot center rather than Main Monster Zone slot 3.
+                let is_link_self_pulse = step.targets_self
+                    && src_key.zone == DuelZone::MonsterZone
+                    && ctx.card_type.is_some_and(|ct| ct.contains(CardType::LINK));
+                let anchored_to_emz = is_link_self_pulse
+                    || (step.is_anaphoric
+                        && !step.targets_self
+                        && src_key.zone == DuelZone::MonsterZone
+                        && (emz_summon_side[side_idx]
+                            || scoped_prior.iter().rev().any(|ps| {
+                                ps.to_zone == Some(DuelZone::MonsterZone)
+                                    && (ps.summon_mechanic.is_extra_deck_summon()
+                                        || (ps.from_zones.contains(&DuelZone::ExtraDeck)
+                                            && ps.move_reason == Some(MoveReason::SpecialSummon)))
+                                    && sides_for_controller(if ps.to_controller.is_specified() {
+                                        ps.to_controller
+                                    } else {
+                                        ps.affected_controller
+                                    })
+                                    .contains(&src_key.side)
+                            })));
+
+                let mut extra_slot_xs: Vec<i32> = Vec::new();
+                let mut is_zone_wide = false;
+
                 let (cx, cy, scale_pair_cx) = if kind.is_pendulum_scale()
                     && src_key.zone == DuelZone::SpellTrapZone
                 {
                     let (blue_x, red_x) = pendulum_scale_slot_centers(src_key.side);
                     let st_cy = board_zone_spec(src_key.side, DuelZone::SpellTrapZone).slot_cy;
-                    (blue_x, st_cy, Some((blue_x, red_x)))
+                    // D3.2: Highlight BOTH Pendulum Scale slots when modifying 2+ / All / Variable
+                    // or plural-anaphoric (`D/D Scale Surveyor`) scales (`!targets_self`).
+                    let is_dual_scale = !step.targets_self
+                        && (step.is_plural_anaphora
+                            || matches!(
+                                step.count,
+                                CountSpec::Exact(2..)
+                                    | CountSpec::UpTo(2..)
+                                    | CountSpec::All
+                                    | CountSpec::Variable
+                            ));
+                    if is_dual_scale {
+                        (blue_x, st_cy, Some((blue_x, red_x)))
+                    } else {
+                        (blue_x, st_cy, None)
+                    }
                 } else if kind == InSlotVisualKind::NegateColumnBeam {
                     let st_cy = board_zone_spec(src_key.side, DuelZone::SpellTrapZone).slot_cy;
                     let shared_x = if let Some(existing_x) = col_negate_x {
@@ -4966,12 +6363,83 @@ fn build_board_overlays_with_context_and_flags(
                         px
                     };
                     (shared_x, st_cy, None)
+                } else if anchored_to_emz {
+                    // Link Monster self-targeted pulses (`Borrelend Dragon` Eff ② `"This card can
+                    // attack all monsters your opponent controls"`) ALWAYS belong to the Player's
+                    // own Link Monster in EMZ Left (`EMZ_SLOTS[0]`), never Opponent's EMZ Right.
+                    let emz_side = if is_link_self_pulse {
+                        BoardSide::Player
+                    } else {
+                        src_key.side
+                    };
+                    let emz_idx = emz_slot_for_side(emz_side);
+                    emz_slot_active[emz_idx] = true;
+                    let emz = EMZ_SLOTS[emz_idx];
+                    (emz.cx, emz.cy, None)
+                } else if matches!(
+                    src_key.zone,
+                    DuelZone::MonsterZone | DuelZone::SpellTrapZone
+                ) && kind != InSlotVisualKind::CounterDistribute
+                    && (step.is_board_wipe
+                        || step.count == CountSpec::All
+                        || (step.is_plural_anaphora
+                            && !step.targets_self
+                            && scoped_prior.iter().rev().any(|ps| {
+                                matches!(ps.count, CountSpec::Exact(2) | CountSpec::UpTo(2))
+                            }))
+                        || (!step.targets_self
+                            && matches!(step.count, CountSpec::Exact(2..) | CountSpec::UpTo(2..))))
+                {
+                    // D3.1 + D4.3: Expand multi-card (`Exact(2+)` / `UpTo(2+)` / plural-anaphoric pair)
+                    // and board-wide (`All` / `is_board_wipe`) in-slot pulses across symmetric 5-slot centers.
+                    // Place center Slot 3 (`PLAYMAT_CENTER_X`) first for 5-slot / 3-slot expansions so
+                    // `pulse.cx` itself anchors to the zone center rather than far-edge Slot 1 / Slot 5.
+                    let zone_cy = board_zone_spec(src_key.side, src_key.zone).slot_cy;
+                    let slot_indices: &[usize] =
+                        if step.is_board_wipe || step.count == CountSpec::All {
+                            is_zone_wide = true;
+                            &[2, 0, 1, 3, 4]
+                        } else {
+                            match step.count {
+                                CountSpec::Exact(2) | CountSpec::UpTo(2) => &[1, 3],
+                                CountSpec::Exact(3) | CountSpec::UpTo(3) => &[2, 1, 3],
+                                CountSpec::Exact(4) | CountSpec::UpTo(4) => &[0, 1, 3, 4],
+                                _ if step.is_plural_anaphora => &[1, 3],
+                                _ => {
+                                    is_zone_wide = true;
+                                    &[2, 0, 1, 3, 4]
+                                }
+                            }
+                        };
+                    let xs: Vec<i32> = slot_indices
+                        .iter()
+                        .map(|&idx| match src_key.side {
+                            BoardSide::Player => PLAYER_5SLOT_X[idx],
+                            BoardSide::Opponent => PLAYMAT_WIDTH - PLAYER_5SLOT_X[idx],
+                        })
+                        .collect();
+                    let primary_x = xs[0];
+                    extra_slot_xs.extend_from_slice(&xs[1..]);
+                    (primary_x, zone_cy, None)
                 } else {
                     let total =
                         anchor_slots.port_totals[board_zone_spec_index(src_key.side, src_key.zone)];
                     let (px, py) = resolve_zone_port(src_key.side, src_key.zone, slot_idx, total);
                     (px, py, None)
                 };
+
+                if kind == InSlotVisualKind::InfoDeckOrder && src_key.zone == DuelZone::Deck {
+                    push_unique_sub_zone_indicator(
+                        &mut sub_zone_indicators,
+                        src_key.side,
+                        DuelZone::Deck,
+                        "▲ TOP",
+                        "#818CF8",
+                        SubZoneAnchorEdge::Inner,
+                        &mut placed_badges,
+                    );
+                }
+
                 let aux_origin = if kind == InSlotVisualKind::CopyEffect {
                     resolve_copy_source_origin(step, src_key, scoped_prior, scoped_prefix)
                         .map(|k| resolve_zone_port(k.side, k.zone, 0, 1))
@@ -4985,20 +6453,62 @@ fn build_board_overlays_with_context_and_flags(
                 };
                 let show_pulse_badge = !emitted_pulse_for_step;
                 emitted_pulse_for_step = true;
-                let ideal_bx = if scale_pair_cx.is_some() {
+                let ideal_bx = if scale_pair_cx.is_some() || !extra_slot_xs.is_empty() {
                     PLAYMAT_CENTER_X
                 } else {
                     cx
                 };
+                let effective_side = if is_link_self_pulse {
+                    BoardSide::Player
+                } else {
+                    src_key.side
+                };
+                // D3.3 + Multi-slot rim clearance: Keep dual-scale badges clear of the resonance
+                // beam, and keep wide 5-slot MonsterZone badges strictly on their OWN player's
+                // half of the board so they never jump 150px across the EMZ midline.
+                let ideal_by = if scale_pair_cx.is_some() {
+                    if effective_side == BoardSide::Player {
+                        cy - 22
+                    } else {
+                        cy + 22
+                    }
+                } else if is_zone_wide {
+                    let z = board_zone_spec(effective_side, src_key.zone);
+                    if src_key.zone == DuelZone::MonsterZone && badge_w > 118 {
+                        if effective_side == BoardSide::Player {
+                            z.y + z.h + 14
+                        } else {
+                            z.y - 14
+                        }
+                    } else if effective_side == BoardSide::Player {
+                        z.y - 11
+                    } else {
+                        z.y + z.h + 11
+                    }
+                } else {
+                    cy - 8
+                };
                 let (badge_x, badge_y) = if show_pulse_badge {
-                    let pos = resolve_collision_free_badge_pos(
-                        ideal_bx,
-                        cy - 8,
-                        badge_w,
-                        18,
-                        obs_slice,
-                        &placed_badges,
-                    );
+                    let pos = if is_zone_wide {
+                        resolve_same_side_zone_wide_badge_pos(
+                            effective_side,
+                            ideal_bx,
+                            ideal_by,
+                            badge_w,
+                            18,
+                            obs_slice,
+                            &placed_badges,
+                        )
+                    } else {
+                        resolve_collision_free_badge_pos(
+                            ideal_bx,
+                            ideal_by,
+                            badge_w,
+                            18,
+                            obs_slice,
+                            &placed_badges,
+                        )
+                    };
                     placed_badges.push(BadgeRect::from_center(pos.0, pos.1, badge_w, 18));
                     pos
                 } else {
@@ -5007,18 +6517,25 @@ fn build_board_overlays_with_context_and_flags(
                 pulses.push(PulseIndicator {
                     key: format!("pulse-{step_offset}-{s_idx}"),
                     kind,
-                    side: src_key.side,
+                    side: effective_side,
                     zone: src_key.zone,
                     cx,
                     cy,
+                    base_cy: cy,
                     leader_y: cy,
                     is_chain_link: false,
                     is_temporary,
                     is_non_targeting,
+                    draw_nontarget_outline: is_non_targeting,
                     count: step.count,
                     aux_origin,
                     scale_pair_cx,
                     column_beam,
+                    extra_slot_xs,
+                    is_zone_wide,
+                    is_colocated_stack: false,
+                    colocated_stack_size: 1,
+                    stat_axis: step.stat_axis,
                     badge_x,
                     badge_y,
                     badge_w,
@@ -5033,19 +6550,88 @@ fn build_board_overlays_with_context_and_flags(
         }
     }
 
+    // D3.4: When 2+ single-slot pulses share the exact same card slot (`side, zone, cx, cy`),
+    // stack them vertically inside the same slot in compact mode so both effects clearly apply
+    // to the same single card without overlapping each other.
+    {
+        let mut visited = vec![false; pulses.len()];
+        for i in 0..pulses.len() {
+            if visited[i]
+                || pulses[i].is_chain_link
+                || pulses[i].column_beam.is_some()
+                || pulses[i].scale_pair_cx.is_some()
+                || !pulses[i].extra_slot_xs.is_empty()
+            {
+                continue;
+            }
+            let (side, zone, cx, base_cy) =
+                (pulses[i].side, pulses[i].zone, pulses[i].cx, pulses[i].cy);
+            let mut group = vec![i];
+            for (j, pj) in pulses.iter().enumerate().skip(i + 1) {
+                if !visited[j]
+                    && !pj.is_chain_link
+                    && pj.column_beam.is_none()
+                    && pj.scale_pair_cx.is_none()
+                    && pj.extra_slot_xs.is_empty()
+                    && pj.side == side
+                    && pj.zone == zone
+                    && pj.cx == cx
+                    && pj.cy == base_cy
+                {
+                    group.push(j);
+                }
+            }
+            if group.len() >= 2 {
+                let n = group.len() as i32;
+                let span = if n == 2 { 30 } else { 40 };
+                let stack_sz = group.len().min(u8::MAX as usize) as u8;
+                for (pos, &idx) in group.iter().enumerate() {
+                    visited[idx] = true;
+                    let offset = if n == 2 {
+                        if pos == 0 {
+                            -span / 2
+                        } else {
+                            span / 2
+                        }
+                    } else {
+                        -span / 2 + (span * pos as i32) / (n - 1)
+                    };
+                    pulses[idx].cy = base_cy + offset;
+                    pulses[idx].leader_y = pulses[idx].cy;
+                    pulses[idx].is_colocated_stack = true;
+                    pulses[idx].colocated_stack_size = stack_sz;
+                    if pos > 0 {
+                        pulses[idx].draw_nontarget_outline = false;
+                    }
+                }
+            }
+        }
+    }
+
     // Keep peeking Xyz Overlay cards visible beneath the active Xyz Monster slot whenever the
-    // card as a whole manipulates Xyz Materials (`is_xyz_material_active`), even on non-Attach/Detach steps.
-    if card_has_xyz_material && xyz_stacks.is_empty() {
-        let mz_cy = board_zone_spec(BoardSide::Player, DuelZone::MonsterZone).slot_cy;
+    // card is an Xyz Monster or a Player-side Xyz summon/attach/detach has occurred, anchoring
+    // to EMZ Left when a Player Extra Deck Xyz Summon is active in this effect.
+    if allow_passive_player_xyz_fallback && xyz_stacks.is_empty() {
+        let passive_on_emz =
+            is_side_emz_summon_active(BoardSide::Player, emz_summon_side, fallback_scoped_prior);
+        let (sx, sy) = if passive_on_emz {
+            let emz_idx = emz_slot_for_side(BoardSide::Player);
+            emz_slot_active[emz_idx] = true;
+            let emz = EMZ_SLOTS[emz_idx];
+            (emz.cx, emz.cy)
+        } else {
+            let mz_cy = board_zone_spec(BoardSide::Player, DuelZone::MonsterZone).slot_cy;
+            (PLAYER_5SLOT_X[2], mz_cy)
+        };
         xyz_stacks.push(XyzStackVisual {
             side: BoardSide::Player,
-            cx: PLAYER_5SLOT_X[2],
-            cy: mz_cy,
-            on_emz: false,
+            cx: sx,
+            cy: sy,
+            on_emz: passive_on_emz,
             is_attaching: false,
             is_detaching: false,
         });
-        let rect = BadgeRect::from_center(PLAYER_5SLOT_X[2], mz_cy, 56, 72);
+        let rect = BadgeRect::from_center(sx, sy, 56, 72);
         if !placed_badges.contains(&rect) {
             placed_badges.push(rect);
         }
@@ -5053,17 +6639,57 @@ fn build_board_overlays_with_context_and_flags(
 
     let dest_vfx_items = collect_deduplicated_dest_vfx(&arcs);
 
+    let occupied_pulse_centers: Vec<(BoardSide, DuelZone, i32, i32)> = pulses
+        .iter()
+        .filter(|p| !p.is_chain_link)
+        .flat_map(|p| {
+            std::iter::once((p.side, p.zone, p.cx, p.cy)).chain(
+                p.extra_slot_xs
+                    .iter()
+                    .map(move |&ex| (p.side, p.zone, ex, p.cy)),
+            )
+        })
+        .collect();
+
     let aura_overlays = if let Some(aura) = ctx.aura_state {
-        layout_board_aura_overlays(
+        layout_board_aura_overlays_with_pulses(
             aura,
             chain_link_active,
             center_stage.as_ref(),
             obs_slice,
+            &occupied_pulse_centers,
             &mut placed_badges,
         )
     } else {
         BoardAuraGeometry::default()
     };
+
+    if aura_overlays.lp_shields[0] && player_lp.mood == LpHudMood::Idle {
+        player_lp.mood = LpHudMood::Shield;
+        player_lp.delta_label = Some("0 DMG".to_string());
+    }
+    if aura_overlays.lp_shields[1] && opp_lp.mood == LpHudMood::Idle {
+        opp_lp.mood = LpHudMood::Shield;
+        opp_lp.delta_label = Some("0 DMG".to_string());
+    }
+
+    for sh in &aura_overlays.shields {
+        if sh.on_emz {
+            emz_slot_active[emz_slot_for_side(sh.side)] = true;
+        }
+    }
+    for lk in &aura_overlays.locks {
+        if lk.on_emz {
+            emz_slot_active[emz_slot_for_side(lk.side)] = true;
+        }
+    }
+    for st in active_slice {
+        if st.sub_detail == SubActionDetail::MaterialExtension
+            && st.summon_mechanic.is_extra_deck_summon()
+        {
+            emz_slot_active[emz_slot_for_side(BoardSide::Player)] = true;
+        }
+    }
 
     BoardOverlayGeometry {
         arcs,
@@ -5074,6 +6700,7 @@ fn build_board_overlays_with_context_and_flags(
         xyz_stacks,
         sub_zone_indicators,
         emz_summon_accent,
+        emz_slot_active,
         chain_link_active,
         player_lp,
         opp_lp,
@@ -6537,6 +8164,7 @@ pub fn DuelBoardView(
     #[props(default)] card_name: String,
     #[props(default = 0)] pendulum_step_count: usize,
     #[props(default)] card_type: Option<CardType>,
+    #[props(default)] link_markers: Option<LinkMarkers>,
     #[props(default)] effect_step_starts: Rc<[usize]>,
     #[props(default)] document: Option<Rc<CardDocument>>,
     #[props(default)] gist: Option<Rc<CardGist>>,
@@ -6754,12 +8382,13 @@ pub fn DuelBoardView(
         &[]
     };
 
-    let aura_state = extract_board_aura_state(
+    let aura_state = extract_board_aura_state_with_link_markers(
         document.as_deref(),
         gist.as_deref(),
         &visual_steps,
         card_type,
         (range_start, range_count),
+        link_markers,
     );
     let overlay_ctx = OverlayBuildContext {
         range_start,
@@ -6788,6 +8417,7 @@ pub fn DuelBoardView(
         xyz_stacks,
         sub_zone_indicators,
         emz_summon_accent,
+        emz_slot_active,
         chain_link_active,
         player_lp,
         opp_lp,
@@ -6802,12 +8432,6 @@ pub fn DuelBoardView(
         active_chain_link_flags,
         overlay_ctx,
     );
-
-    let emz_active = active_slice.iter().any(|st| {
-        st.summon_mechanic.is_extra_deck_summon()
-            || st.from_zones.contains(&DuelZone::ExtraDeck)
-                && st.to_zone == Some(DuelZone::MonsterZone)
-    });
 
     let timeline_items = build_timeline_items(&visual_steps, &scope.visible_frames);
     let hud_model = build_active_step_hud_model(
@@ -7595,10 +9219,11 @@ pub fn DuelBoardView(
                         }
                         linearGradient {
                             id: "pendulum-scale-beam-grad",
-                            x1: "0%",
-                            y1: "0%",
-                            x2: "100%",
-                            y2: "0%",
+                            "gradientUnits": "userSpaceOnUse",
+                            x1: "177",
+                            y1: "0",
+                            x2: "543",
+                            y2: "0",
                             stop { offset: "0%", "stop-color": "#38BDF8", "stop-opacity": "0.9" }
                             stop { offset: "50%", "stop-color": "#A78BFA", "stop-opacity": "0.65" }
                             stop { offset: "100%", "stop-color": "#F43F5E", "stop-opacity": "0.9" }
@@ -7876,7 +9501,8 @@ pub fn DuelBoardView(
                     for (e_idx , emz) in EMZ_SLOTS.iter().enumerate() {
                         {
                             let summon_accent = emz_summon_accent[e_idx];
-                            let is_slot_lit = is_emz_slot_lit(emz_active, &emz_summon_accent, e_idx);
+                            let is_slot_lit =
+                                is_emz_slot_lit(emz_slot_active, &emz_summon_accent, e_idx);
                             let emz_cls = if is_slot_lit {
                                 "emz-slot emz-active playmat-card-slot"
                             } else {
@@ -8349,7 +9975,7 @@ pub fn DuelBoardView(
                             key: "aura-chip-{a_idx}",
                             class: "aura-status-chip {item.badge_class}",
                             title: "{item.detail}",
-                            "{item.badge_label}: {item.zone_tag}"
+                            "{item.chip_label}"
                         }
                     }
                 }
@@ -8380,7 +10006,18 @@ pub fn DuelBoardView(
                         }
                     }
                 } else {
-                    for (local_pos , &idx) in scope.visible_step_indices.iter().enumerate() {
+                    for (local_pos , &idx) in scope
+                        .visible_step_indices
+                        .iter()
+                        .filter(|&&i| {
+                            !is_paired_hidden_temp_banish_return(
+                                &visual_steps,
+                                &scope.visible_frames,
+                                i,
+                            )
+                        })
+                        .enumerate()
+                    {
                         {
                             let step = &visual_steps[idx];
                             let is_active = active_indices.contains(&idx);
@@ -9159,48 +10796,65 @@ fn render_dest_vfx_item_svg(item: &DestVfxItem) -> Element {
                 }
             }
         },
-        DestVfxKind::FaceDownLanding => rsx! {
-            g { key: "{item.key}", class: "duel-facedown-landing",
-                rect {
-                    x: "{dx - 11}",
-                    y: "{dy - 15}",
-                    width: "22",
-                    height: "30",
-                    rx: "3",
-                    fill: "rgba(15, 23, 42, 0.92)",
-                    stroke: "#94A3B8",
-                    "stroke-width": "1.4",
-                    "stroke-dasharray": "3 2",
-                }
-                ellipse {
-                    cx: "{dx}",
-                    cy: "{dy}",
-                    rx: "5",
-                    ry: "8",
-                    fill: "none",
-                    stroke: "#64748B",
-                    "stroke-width": "1.1",
-                }
-            }
-        },
-        DestVfxKind::DeckRiffle => rsx! {
-            g { key: "{item.key}", class: "duel-anim-deck-riffle",
-                for layer in 0..3i32 {
+        DestVfxKind::FaceDownLanding => {
+            let (card_w, card_h, rx, oval_rx, oval_ry) = if is_single_slot_flank_zone(item.dst_zone)
+            {
+                (36, 50, "3", "8", "13")
+            } else {
+                (50, 62, "3.5", "11", "17")
+            };
+            rsx! {
+                g { key: "{item.key}", class: "duel-facedown-landing",
                     rect {
-                        key: "{item.key}-riffle-{layer}",
-                        x: "{dx - 16 + layer * 3}",
-                        y: "{dy - 14 - layer * 3}",
-                        width: "28",
-                        height: "28",
-                        rx: "3",
+                        x: "{dx - card_w / 2}",
+                        y: "{dy - card_h / 2}",
+                        width: "{card_w}",
+                        height: "{card_h}",
+                        rx: "{rx}",
+                        fill: "rgba(15, 23, 42, 0.92)",
+                        stroke: "#94A3B8",
+                        "stroke-width": "1.4",
+                        "stroke-dasharray": "3 2",
+                    }
+                    ellipse {
+                        cx: "{dx}",
+                        cy: "{dy}",
+                        rx: "{oval_rx}",
+                        ry: "{oval_ry}",
                         fill: "none",
-                        stroke: "#A5B4FC",
-                        "stroke-width": "1.3",
-                        "stroke-opacity": "0.8",
+                        stroke: "#64748B",
+                        "stroke-width": "1.1",
                     }
                 }
             }
-        },
+        }
+        DestVfxKind::DeckRiffle => {
+            let card_w = FLANK_CARD_W - 8;
+            let card_h = FLANK_CARD_H - 10;
+            rsx! {
+                g { key: "{item.key}", class: "duel-anim-deck-riffle",
+                    for layer in 0..3i32 {
+                        {
+                            let offset = (layer - 1) * 3;
+                            rsx! {
+                                rect {
+                                    key: "{item.key}-riffle-{layer}",
+                                    x: "{dx - card_w / 2 + offset}",
+                                    y: "{dy - card_h / 2 - offset}",
+                                    width: "{card_w}",
+                                    height: "{card_h}",
+                                    rx: "3",
+                                    fill: "none",
+                                    stroke: "#A5B4FC",
+                                    "stroke-width": "1.3",
+                                    "stroke-opacity": "0.8",
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
         DestVfxKind::DeckStackLip => rsx! {
             line {
                 key: "{item.key}",
@@ -9254,20 +10908,26 @@ fn render_dest_vfx_item_svg(item: &DestVfxItem) -> Element {
                 }
             }
         }
-        DestVfxKind::AddExtraFaceUp => rsx! {
-            rect {
-                key: "{item.key}",
-                class: "duel-anim-shield-pulse",
-                x: "{dx - 16}",
-                y: "{dy - 22}",
-                width: "32",
-                height: "44",
-                rx: "3",
-                fill: "rgba(45, 212, 191, 0.16)",
-                stroke: "#2DD4BF",
-                "stroke-width": "1.8",
+        DestVfxKind::AddExtraFaceUp => {
+            let card_w = FLANK_CARD_W - 4;
+            let card_h = FLANK_CARD_H - 4;
+            let top_cx = dx - 3;
+            let top_cy = dy + 3;
+            rsx! {
+                rect {
+                    key: "{item.key}",
+                    class: "duel-anim-shield-pulse",
+                    x: "{top_cx - card_w / 2}",
+                    y: "{top_cy - card_h / 2}",
+                    width: "{card_w}",
+                    height: "{card_h}",
+                    rx: "3",
+                    fill: "rgba(45, 212, 191, 0.16)",
+                    stroke: "#2DD4BF",
+                    "stroke-width": "1.8",
+                }
             }
-        },
+        }
         DestVfxKind::SummonSigil(SummonMechanic::Fusion) => rsx! {
             g { key: "{item.key}", class: "duel-summon-sigil duel-anim-summon-vortex",
                 circle {
@@ -9458,6 +11118,8 @@ fn render_dest_vfx_item_svg(item: &DestVfxItem) -> Element {
 
 /// Renders holographic Token card silhouettes materializing directly inside target MonsterZone slots.
 fn render_token_spawn_svg(spawn: &TokenSpawnOverlay) -> Element {
+    let card_w = CARD_SLOT_W - 6;
+    let card_h = CARD_SLOT_H - 6;
     rsx! {
         g {
             key: "{spawn.key}",
@@ -9467,33 +11129,33 @@ fn render_token_spawn_svg(spawn: &TokenSpawnOverlay) -> Element {
                 {
                     let gem_pts = format!(
                         "{tx},{} {},{} {tx},{} {},{}",
-                        ty - 16,
-                        tx + 7,
-                        ty - 9,
-                        ty - 2,
-                        tx - 7,
-                        ty - 9
+                        ty - 19,
+                        tx + 8,
+                        ty - 11,
+                        ty - 3,
+                        tx - 8,
+                        ty - 11
                     );
                     rsx! {
                         g {
                             key: "{spawn.key}-slot-{s_idx}",
                             class: "duel-anim-token-materialize",
                             rect {
-                                x: "{tx - 21}",
-                                y: "{ty - 28}",
-                                width: "42",
-                                height: "56",
-                                rx: "4",
+                                x: "{tx - card_w / 2}",
+                                y: "{ty - card_h / 2}",
+                                width: "{card_w}",
+                                height: "{card_h}",
+                                rx: "3.5",
                                 fill: "url(#token-holo-grad)",
                                 stroke: "#67E8F9",
                                 "stroke-width": "1.7",
                                 "stroke-dasharray": "4 2",
                             }
                             rect {
-                                x: "{tx - 15}",
-                                y: "{ty - 21}",
-                                width: "30",
-                                height: "24",
+                                x: "{tx - 19}",
+                                y: "{ty - 25}",
+                                width: "38",
+                                height: "28",
                                 rx: "2",
                                 fill: "rgba(15, 23, 42, 0.55)",
                                 stroke: "#A5F3FC",
@@ -9507,10 +11169,10 @@ fn render_token_spawn_svg(spawn: &TokenSpawnOverlay) -> Element {
                             }
                             text {
                                 x: "{tx}",
-                                y: "{ty + 17}",
+                                y: "{ty + 20}",
                                 "text-anchor": "middle",
                                 fill: "#E0F2FE",
-                                "font-size": "6.8",
+                                "font-size": "7.2",
                                 "font-weight": "800",
                                 "letter-spacing": "0.06em",
                                 "TOKEN"
@@ -9568,7 +11230,25 @@ fn render_xyz_overlay_stack_svg(stack: &XyzStackVisual, idx: usize) -> Element {
     } else {
         "#A855F7"
     };
-    let pip_y = stack.cy + dir_y * 24;
+    let card_w = CARD_SLOT_W - 6;
+    let card_h = CARD_SLOT_H - 10;
+    let peek_step = 3;
+    let card_x = stack.cx - card_w / 2;
+    let top_y = stack.cy - card_h / 2 - dir_y * peek_step;
+    let mid_y = top_y + dir_y * peek_step;
+    let bot_y = top_y + dir_y * (peek_step * 2);
+    let pip_y = top_y + card_h / 2 + dir_y * 20;
+    let top_fill = if is_active_xyz_op {
+        "rgba(18, 18, 24, 0.88)"
+    } else {
+        "rgba(18, 18, 24, 0.72)"
+    };
+    let top_stroke = if is_active_xyz_op {
+        "#FACC15"
+    } else {
+        "#94A3B8"
+    };
+    let top_stroke_w = if is_active_xyz_op { "1.5" } else { "1.2" };
     rsx! {
         g {
             key: "xyz-overlay-stack-{idx}-{side_slug}",
@@ -9576,10 +11256,10 @@ fn render_xyz_overlay_stack_svg(stack: &XyzStackVisual, idx: usize) -> Element {
             "data-xyz-side": "{side_slug}",
             // Bottom overlay unit peeking farthest beneath the Xyz Monster
             rect {
-                x: "{stack.cx - 22}",
-                y: "{stack.cy - 26 + dir_y * 10}",
-                width: "44",
-                height: "52",
+                x: "{card_x}",
+                y: "{bot_y}",
+                width: "{card_w}",
+                height: "{card_h}",
                 rx: "3.5",
                 fill: "#090714",
                 stroke: "#7C3AED",
@@ -9587,27 +11267,27 @@ fn render_xyz_overlay_stack_svg(stack: &XyzStackVisual, idx: usize) -> Element {
             }
             // Middle overlay unit
             rect {
-                x: "{stack.cx - 22}",
-                y: "{stack.cy - 26 + dir_y * 5}",
-                width: "44",
-                height: "52",
+                x: "{card_x}",
+                y: "{mid_y}",
+                width: "{card_w}",
+                height: "{card_h}",
                 rx: "3.5",
                 fill: "#110D24",
                 stroke: "{ring_color}",
                 "stroke-width": "1.4",
             }
+            // Top Xyz Monster card silhouette (always rendered so passive steps stay balanced and centered)
+            rect {
+                x: "{card_x}",
+                y: "{top_y}",
+                width: "{card_w}",
+                height: "{card_h}",
+                rx: "3.5",
+                fill: "{top_fill}",
+                stroke: "{top_stroke}",
+                "stroke-width": "{top_stroke_w}",
+            }
             if is_active_xyz_op {
-                // Top Xyz Monster frame silhouette + OVL micro-pip during Attach/Detach/Xyz Summon
-                rect {
-                    x: "{stack.cx - 22}",
-                    y: "{stack.cy - 26}",
-                    width: "44",
-                    height: "52",
-                    rx: "3.5",
-                    fill: "rgba(18, 18, 24, 0.88)",
-                    stroke: "#FACC15",
-                    "stroke-width": "1.5",
-                }
                 rect {
                     x: "{stack.cx - 14}",
                     y: "{pip_y - 5}",
@@ -9667,19 +11347,33 @@ fn render_sub_zone_indicator_svg(ind: &SubZoneIndicator) -> Element {
 /// inside `#board-transition-badge-layer` (above all halos, beams, and slot animations).
 fn render_in_slot_badge_svg(pulse: &PulseIndicator) -> Element {
     let bw = pulse.badge_w;
-    let anchor_x = if pulse.scale_pair_cx.is_some() {
+    let anchor_x = if pulse.scale_pair_cx.is_some() || !pulse.extra_slot_xs.is_empty() {
         PLAYMAT_CENTER_X
     } else {
         pulse.cx
     };
-    let leader_dist_sq =
-        (pulse.badge_x - anchor_x).pow(2) + (pulse.badge_y - pulse.leader_y).pow(2);
+    let anchor_y = if pulse.is_zone_wide {
+        let z = board_zone_spec(pulse.side, pulse.zone);
+        if pulse.badge_y < z.slot_cy {
+            z.slot_body_y + 2
+        } else {
+            z.slot_body_y + z.slot_body_h - 2
+        }
+    } else {
+        pulse.leader_y
+    };
+    let leader_dist_sq = (pulse.badge_x - anchor_x).pow(2) + (pulse.badge_y - anchor_y).pow(2);
+    let show_leader = if pulse.is_zone_wide {
+        leader_dist_sq > 900
+    } else {
+        leader_dist_sq > 324
+    };
     rsx! {
         g { key: "{pulse.key}-badge",
-            if leader_dist_sq > 324 {
+            if show_leader {
                 line {
                     x1: "{anchor_x}",
-                    y1: "{pulse.leader_y}",
+                    y1: "{anchor_y}",
                     x2: "{pulse.badge_x}",
                     y2: "{pulse.badge_y}",
                     stroke: "{pulse.stroke_color}",
@@ -9711,56 +11405,52 @@ fn render_in_slot_badge_svg(pulse: &PulseIndicator) -> Element {
     }
 }
 
-/// Dispatches an in-place `PulseIndicator` to its mechanic-specific living SVG animation.
-fn render_in_slot_effect_svg(pulse: &PulseIndicator) -> Element {
-    let slug = pulse.kind.id_slug();
-    let temp_attr = if pulse.is_temporary { "true" } else { "false" };
-    let nontarget_attr = if pulse.is_non_targeting {
-        "true"
-    } else {
-        "false"
-    };
-    let vfx_body = match pulse.kind {
+/// Dispatches an in-place `PulseIndicator` to its mechanic-specific living SVG animation
+/// at the given horizontal slot center `cx` without cloning `PulseIndicator` for extra slots.
+fn render_single_slot_vfx_body(pulse: &PulseIndicator, cx: i32) -> Element {
+    match pulse.kind {
         InSlotVisualKind::StatGain
         | InSlotVisualKind::StatLose
         | InSlotVisualKind::StatSetZero
         | InSlotVisualKind::StatDouble
         | InSlotVisualKind::StatHalve
         | InSlotVisualKind::StatSwitch
-        | InSlotVisualKind::StatBecome => render_stat_vfx_svg(pulse),
+        | InSlotVisualKind::StatBecome => render_stat_vfx_svg(pulse, cx),
 
         InSlotVisualKind::PosToDefense
         | InSlotVisualKind::PosToAttack
         | InSlotVisualKind::PosSwitch
         | InSlotVisualKind::PosFlipFaceDown
-        | InSlotVisualKind::PosFlipFaceUp => render_position_vfx_svg(pulse),
+        | InSlotVisualKind::PosFlipFaceUp => render_position_vfx_svg(pulse, cx),
 
         InSlotVisualKind::LevelIncrease
         | InSlotVisualKind::LevelDecrease
         | InSlotVisualKind::LevelModulate
         | InSlotVisualKind::PendulumScaleIncrease
         | InSlotVisualKind::PendulumScaleDecrease
-        | InSlotVisualKind::PendulumScaleModulate => render_level_scale_vfx_svg(pulse),
+        | InSlotVisualKind::PendulumScaleModulate => render_level_scale_vfx_svg(pulse, cx),
 
         InSlotVisualKind::CounterPlace
         | InSlotVisualKind::CounterRemove
-        | InSlotVisualKind::CounterDistribute => render_counter_vfx_svg(pulse),
+        | InSlotVisualKind::CounterDistribute => render_counter_vfx_svg(pulse, cx),
 
         InSlotVisualKind::BattleMultiAttack
         | InSlotVisualKind::BattleRedirectOrLock
         | InSlotVisualKind::BattleDefAttack { .. }
-        | InSlotVisualKind::BattleGeneric => render_battle_vfx_svg(pulse),
+        | InSlotVisualKind::BattleGeneric => render_battle_vfx_svg(pulse, cx),
 
         InSlotVisualKind::CopyEffect
         | InSlotVisualKind::PropChangeAttrOrRace
         | InSlotVisualKind::PropBecomeName
         | InSlotVisualKind::PropTreatAsTuner
         | InSlotVisualKind::PropMaterialExtension
-        | InSlotVisualKind::PropTrapMonsterShimmer => render_property_copy_vfx_svg(pulse),
+        | InSlotVisualKind::PropTrapMonsterShimmer => render_property_copy_vfx_svg(pulse, cx),
 
         InSlotVisualKind::InfoLookScan
         | InSlotVisualKind::InfoRevealFan
-        | InSlotVisualKind::InfoExcavateFan => render_info_vfx_svg(pulse),
+        | InSlotVisualKind::InfoExcavateFan
+        | InSlotVisualKind::InfoDeckOrder
+        | InSlotVisualKind::InfoDeckShuffle => render_info_vfx_svg(pulse, cx),
 
         InSlotVisualKind::TargetCrosshair
         | InSlotVisualKind::NegateAttack
@@ -9768,7 +11458,7 @@ fn render_in_slot_effect_svg(pulse: &PulseIndicator) -> Element {
         | InSlotVisualKind::NegateOnBoard
         | InSlotVisualKind::NegateGySeal
         | InSlotVisualKind::NegateColumnBeam
-        | InSlotVisualKind::NegateChainLink => render_target_and_negate_vfx_svg(pulse),
+        | InSlotVisualKind::NegateChainLink => render_target_and_negate_vfx_svg(pulse, cx),
 
         InSlotVisualKind::GenericPulse => {
             let pulse_r = if pulse.is_chain_link { "14" } else { "18" };
@@ -9779,7 +11469,7 @@ fn render_in_slot_effect_svg(pulse: &PulseIndicator) -> Element {
             };
             rsx! {
                 circle {
-                    cx: "{pulse.cx}",
+                    cx: "{cx}",
                     cy: "{pulse.cy}",
                     r: "{pulse_r}",
                     fill: "none",
@@ -9795,6 +11485,78 @@ fn render_in_slot_effect_svg(pulse: &PulseIndicator) -> Element {
                 }
             }
         }
+    }
+}
+
+fn render_copy_effect_transfer_arc_svg(pulse: &PulseIndicator, cx: i32) -> Element {
+    if pulse.kind != InSlotVisualKind::CopyEffect {
+        return rsx! {};
+    }
+    let Some((ox, oy)) = pulse.aux_origin else {
+        return rsx! {};
+    };
+    let cy = pulse.cy;
+    let mid_x = (ox + cx) / 2;
+    let mid_y = (oy + cy) / 2 - 26;
+    let copy_arc = format!("M {ox} {oy} Q {mid_x} {mid_y} {cx} {cy}");
+    rsx! {
+        g { class: "duel-copy-transfer-arc",
+            path {
+                d: "{copy_arc}",
+                fill: "none",
+                stroke: "rgba(7, 11, 20, 0.8)",
+                "stroke-width": "5",
+                "stroke-linecap": "round",
+            }
+            path {
+                d: "{copy_arc}",
+                fill: "none",
+                stroke: "#C084FC",
+                "stroke-width": "2.4",
+                "stroke-dasharray": "5 3",
+                "marker-end": "url(#arrow-copy)",
+            }
+            rect {
+                x: "-6",
+                y: "-8",
+                width: "12",
+                height: "16",
+                rx: "2",
+                fill: "rgba(192, 132, 252, 0.55)",
+                stroke: "#E9D5FF",
+                "stroke-width": "1.1",
+                animateMotion {
+                    dur: "1.2s",
+                    "repeatCount": "indefinite",
+                    path: "{copy_arc}",
+                }
+            }
+        }
+    }
+}
+
+fn render_in_slot_effect_svg(pulse: &PulseIndicator) -> Element {
+    let slug = pulse.kind.id_slug();
+    let temp_attr = if pulse.is_temporary { "true" } else { "false" };
+    let nontarget_attr = if pulse.is_non_targeting {
+        "true"
+    } else {
+        "false"
+    };
+    let zone_wide_attr = if pulse.is_zone_wide { "true" } else { "false" };
+    let vfx_body = render_single_slot_vfx_body(pulse, pulse.cx);
+    let zone_spec = board_zone_spec(pulse.side, pulse.zone);
+    let (nt_w, nt_h) = if pulse.zone == DuelZone::Hand {
+        (HAND_CARD_W + 4, HAND_CARD_H + 4)
+    } else if is_single_slot_flank_zone(pulse.zone) {
+        (FLANK_CARD_W - 4, FLANK_CARD_H - 4)
+    } else {
+        (50, 62)
+    };
+    let stack_scale = if pulse.colocated_stack_size >= 3 {
+        "0.36"
+    } else {
+        "0.54"
     };
 
     rsx! {
@@ -9804,30 +11566,75 @@ fn render_in_slot_effect_svg(pulse: &PulseIndicator) -> Element {
             "data-vfx": "{slug}",
             "data-temporary": "{temp_attr}",
             "data-non-targeting": "{nontarget_attr}",
+            "data-zone-wide": "{zone_wide_attr}",
+            // Coordinated zone-wide sweep frame for `CountSpec::All` / `is_board_wipe` in-slot effects.
+            if pulse.is_zone_wide {
+                rect {
+                    class: "duel-zone-wide-in-slot-band",
+                    x: "{zone_spec.x + 8}",
+                    y: "{zone_spec.slot_body_y + 2}",
+                    width: "{zone_spec.w - 16}",
+                    height: "{zone_spec.slot_body_h - 4}",
+                    rx: "6",
+                    fill: "{pulse.stroke_color}",
+                    "fill-opacity": "0.06",
+                    stroke: "{pulse.stroke_color}",
+                    "stroke-width": "1.3",
+                    "stroke-dasharray": "6 4",
+                    "stroke-opacity": "0.55",
+                }
+            }
             // Softly pulsing dashed non-targeting selection outline (e.g., Forbidden Droplet),
             // visually distinct from `TargetCrosshair`'s contracting amber lock-on reticle.
-            if pulse.is_non_targeting {
+            // Deduplicated per co-located stack and anchored to unshifted `base_cy`.
+            if pulse.draw_nontarget_outline {
                 rect {
                     class: "duel-nontarget-outline duel-anim-nontarget-pulse",
-                    x: "{pulse.cx - 25}",
-                    y: "{pulse.cy - 31}",
-                    width: "50",
-                    height: "62",
+                    x: "{pulse.cx - nt_w / 2}",
+                    y: "{pulse.base_cy - nt_h / 2}",
+                    width: "{nt_w}",
+                    height: "{nt_h}",
                     rx: "5",
                     fill: "rgba(56, 189, 248, 0.06)",
                     stroke: "#38BDF8",
                     "stroke-width": "1.6",
                     "stroke-dasharray": "4 3",
                 }
+                for (ex_idx , &ex) in pulse.extra_slot_xs.iter().enumerate() {
+                    rect {
+                        key: "{pulse.key}-nt-extra-{ex_idx}",
+                        class: "duel-nontarget-outline duel-anim-nontarget-pulse",
+                        x: "{ex - nt_w / 2}",
+                        y: "{pulse.base_cy - nt_h / 2}",
+                        width: "{nt_w}",
+                        height: "{nt_h}",
+                        rx: "5",
+                        fill: "rgba(56, 189, 248, 0.06)",
+                        stroke: "#38BDF8",
+                        "stroke-width": "1.6",
+                        "stroke-dasharray": "4 3",
+                    }
+                }
             }
-            {vfx_body}
+            // Hoisted CopyEffect transfer arc stays in unscaled global playmat coordinates even
+            // when co-located with another in-slot effect (e.g., Phantom of Chaos).
+            {render_copy_effect_transfer_arc_svg(pulse, pulse.cx)}
+            if pulse.is_colocated_stack {
+                g { transform: "translate({pulse.cx}, {pulse.cy}) scale({stack_scale}) translate({-pulse.cx}, {-pulse.cy})",
+                    {vfx_body}
+                }
+            } else {
+                {vfx_body}
+            }
+            for (idx , &ex) in pulse.extra_slot_xs.iter().enumerate() {
+                g { key: "{pulse.key}-extra-vfx-{idx}", {render_single_slot_vfx_body(pulse, ex)} }
+            }
         }
     }
 }
 
 /// 1. Animated ATK/DEF Stat Modifications (all 7 `SubActionDetail` variants + permanent vs temporary aura).
-fn render_stat_vfx_svg(pulse: &PulseIndicator) -> Element {
-    let cx = pulse.cx;
+fn render_stat_vfx_svg(pulse: &PulseIndicator, cx: i32) -> Element {
     let cy = pulse.cy;
     let color = pulse.stroke_color;
     let aura_dash = if pulse.is_temporary { "4 3" } else { "none" };
@@ -9877,100 +11684,126 @@ fn render_stat_vfx_svg(pulse: &PulseIndicator) -> Element {
             }
 
             match pulse.kind {
-                InSlotVisualKind::StatGain => rsx! {
-                    for (idx , delay) in offsets.iter().enumerate() {
-                        path {
-                            key: "gain-chev-{idx}",
-                            d: "M -11 6 L 0 -3 L 11 6",
-                            fill: "none",
-                            stroke: "#34D399",
-                            "stroke-width": "2.4",
-                            "stroke-linecap": "round",
-                            "stroke-linejoin": "round",
-                            animateTransform {
-                                "attributeName": "transform",
-                                r#type: "translate",
-                                values: "0 13;0 -15",
-                                dur: "1.15s",
-                                begin: "{delay}",
-                                "repeatCount": "indefinite",
-                            }
-                            animate {
-                                "attributeName": "opacity",
-                                values: "0;1;0",
-                                dur: "1.15s",
-                                begin: "{delay}",
-                                "repeatCount": "indefinite",
-                            }
-                        }
-                    }
-                    rect {
-                        x: "-15",
-                        y: "13",
-                        width: "30",
-                        height: "11",
-                        rx: "3",
-                        fill: "#062318",
-                        stroke: "#10B981",
-                        "stroke-width": "1",
-                    }
-                    text {
-                        x: "0",
-                        y: "21",
-                        "text-anchor": "middle",
-                        fill: "#6EE7B7",
-                        "font-size": "7.2",
-                        "font-weight": "900",
-                        "ATK ▲"
-                    }
-                },
-                InSlotVisualKind::StatLose => rsx! {
-                    for (idx , delay) in offsets.iter().enumerate() {
-                        path {
-                            key: "lose-chev-{idx}",
-                            d: "M -11 -6 L 0 3 L 11 -6",
-                            fill: "none",
-                            stroke: "#FB7185",
-                            "stroke-width": "2.4",
-                            "stroke-linecap": "round",
-                            "stroke-linejoin": "round",
-                            animateTransform {
-                                "attributeName": "transform",
-                                r#type: "translate",
-                                values: "0 -13;0 15",
-                                dur: "1.15s",
-                                begin: "{delay}",
-                                "repeatCount": "indefinite",
-                            }
-                            animate {
-                                "attributeName": "opacity",
-                                values: "0;1;0",
-                                dur: "1.15s",
-                                begin: "{delay}",
-                                "repeatCount": "indefinite",
+                InSlotVisualKind::StatGain => {
+                    let gain_lbl = match pulse.stat_axis {
+                        StatAxis::Atk => "ATK ▲",
+                        StatAxis::Def => "DEF ▲",
+                        StatAxis::AtkDef => "A/D ▲",
+                        StatAxis::Unknown => "STAT ▲",
+                    };
+                    let pill_w = if pulse.stat_axis == StatAxis::Unknown {
+                        34
+                    } else {
+                        30
+                    };
+                    rsx! {
+                        for (idx , delay) in offsets.iter().enumerate() {
+                            path {
+                                key: "gain-chev-{idx}",
+                                d: "M -11 6 L 0 -3 L 11 6",
+                                fill: "none",
+                                stroke: "#34D399",
+                                "stroke-width": "2.4",
+                                "stroke-linecap": "round",
+                                "stroke-linejoin": "round",
+                                animateTransform {
+                                    "attributeName": "transform",
+                                    r#type: "translate",
+                                    values: "0 13;0 -15",
+                                    dur: "1.15s",
+                                    begin: "{delay}",
+                                    "repeatCount": "indefinite",
+                                }
+                                animate {
+                                    "attributeName": "opacity",
+                                    values: "0;1;0",
+                                    dur: "1.15s",
+                                    begin: "{delay}",
+                                    "repeatCount": "indefinite",
+                                }
                             }
                         }
+                        rect {
+                            x: "{-pill_w / 2}",
+                            y: "13",
+                            width: "{pill_w}",
+                            height: "11",
+                            rx: "3",
+                            fill: "#062318",
+                            stroke: "#10B981",
+                            "stroke-width": "1",
+                        }
+                        text {
+                            x: "0",
+                            y: "21",
+                            "text-anchor": "middle",
+                            fill: "#6EE7B7",
+                            "font-size": "7.2",
+                            "font-weight": "900",
+                            "{gain_lbl}"
+                        }
                     }
-                    rect {
-                        x: "-15",
-                        y: "13",
-                        width: "30",
-                        height: "11",
-                        rx: "3",
-                        fill: "#2A0A14",
-                        stroke: "#F43F5E",
-                        "stroke-width": "1",
+                }
+                InSlotVisualKind::StatLose => {
+                    let lose_lbl = match pulse.stat_axis {
+                        StatAxis::Atk => "ATK ▼",
+                        StatAxis::Def => "DEF ▼",
+                        StatAxis::AtkDef => "A/D ▼",
+                        StatAxis::Unknown => "STAT ▼",
+                    };
+                    let pill_w = if pulse.stat_axis == StatAxis::Unknown {
+                        34
+                    } else {
+                        30
+                    };
+                    rsx! {
+                        for (idx , delay) in offsets.iter().enumerate() {
+                            path {
+                                key: "lose-chev-{idx}",
+                                d: "M -11 -6 L 0 3 L 11 -6",
+                                fill: "none",
+                                stroke: "#FB7185",
+                                "stroke-width": "2.4",
+                                "stroke-linecap": "round",
+                                "stroke-linejoin": "round",
+                                animateTransform {
+                                    "attributeName": "transform",
+                                    r#type: "translate",
+                                    values: "0 -13;0 15",
+                                    dur: "1.15s",
+                                    begin: "{delay}",
+                                    "repeatCount": "indefinite",
+                                }
+                                animate {
+                                    "attributeName": "opacity",
+                                    values: "0;1;0",
+                                    dur: "1.15s",
+                                    begin: "{delay}",
+                                    "repeatCount": "indefinite",
+                                }
+                            }
+                        }
+                        rect {
+                            x: "{-pill_w / 2}",
+                            y: "13",
+                            width: "{pill_w}",
+                            height: "11",
+                            rx: "3",
+                            fill: "#2A0A14",
+                            stroke: "#F43F5E",
+                            "stroke-width": "1",
+                        }
+                        text {
+                            x: "0",
+                            y: "21",
+                            "text-anchor": "middle",
+                            fill: "#FDA4AF",
+                            "font-size": "7.2",
+                            "font-weight": "900",
+                            "{lose_lbl}"
+                        }
                     }
-                    text {
-                        x: "0",
-                        y: "21",
-                        "text-anchor": "middle",
-                        fill: "#FDA4AF",
-                        "font-size": "7.2",
-                        "font-weight": "900",
-                        "ATK ▼"
-                    }
-                },
+                }
                 InSlotVisualKind::StatSetZero => rsx! {
                     // Radiating shatter fractures + drifting shards
                     path {
@@ -10270,8 +12103,7 @@ fn render_stat_vfx_svg(pulse: &PulseIndicator) -> Element {
 
 /// 2. Animated Battle Position Rotation (live 90° `<animateTransform type="rotate">`) &
 ///    Card Flip (horizontal `scaleX` `1 -> 0 -> 1` revealing dark card back / radiant face-up front).
-fn render_position_vfx_svg(pulse: &PulseIndicator) -> Element {
-    let cx = pulse.cx;
+fn render_position_vfx_svg(pulse: &PulseIndicator, cx: i32) -> Element {
     let cy = pulse.cy;
 
     rsx! {
@@ -10292,14 +12124,14 @@ fn render_position_vfx_svg(pulse: &PulseIndicator) -> Element {
                     }
                     // Curved 90° rotation guide arc
                     path {
-                        d: "M 13 -20 A 23 23 0 0 1 22 6",
+                        d: "M 14 -23 A 26 26 0 0 1 25 7",
                         fill: "none",
                         stroke: "#7DD3FC",
                         "stroke-width": "1.6",
                         "stroke-linecap": "round",
                     }
-                    polygon { points: "22,9 18,3 25,4", fill: "#7DD3FC" }
-                    // Live rotating miniature card silhouette (0° -> 90° DEF)
+                    polygon { points: "25,10 21,4 28,5", fill: "#7DD3FC" }
+                    // Live rotating miniature card silhouette (0° -> 90° DEF, 32x46 fits cleanly in 58x70 & 48x34 DEF reticle)
                     g {
                         animateTransform {
                             "attributeName": "transform",
@@ -10310,38 +12142,38 @@ fn render_position_vfx_svg(pulse: &PulseIndicator) -> Element {
                             "repeatCount": "indefinite",
                         }
                         rect {
-                            x: "-12",
-                            y: "-17",
-                            width: "24",
-                            height: "34",
+                            x: "-16",
+                            y: "-23",
+                            width: "32",
+                            height: "46",
                             rx: "2.5",
                             fill: "#13294B",
                             stroke: "#38BDF8",
                             "stroke-width": "1.5",
                         }
                         rect {
-                            x: "-9",
-                            y: "-13",
-                            width: "18",
-                            height: "14",
+                            x: "-12",
+                            y: "-18",
+                            width: "24",
+                            height: "20",
                             rx: "1.5",
                             fill: "rgba(56, 189, 248, 0.35)",
                             stroke: "#7DD3FC",
                             "stroke-width": "0.8",
                         }
                         line {
-                            x1: "-8",
-                            y1: "6",
-                            x2: "8",
-                            y2: "6",
+                            x1: "-11",
+                            y1: "8",
+                            x2: "11",
+                            y2: "8",
                             stroke: "#94A3B8",
                             "stroke-width": "1.2",
                         }
                         line {
-                            x1: "-8",
-                            y1: "10",
-                            x2: "5",
-                            y2: "10",
+                            x1: "-11",
+                            y1: "13",
+                            x2: "7",
+                            y2: "13",
                             stroke: "#64748B",
                             "stroke-width": "1.0",
                         }
@@ -10362,14 +12194,14 @@ fn render_position_vfx_svg(pulse: &PulseIndicator) -> Element {
                     }
                     // Curved 90° upright guide arc
                     path {
-                        d: "M 22 6 A 23 23 0 0 0 13 -20",
+                        d: "M 25 7 A 26 26 0 0 0 14 -23",
                         fill: "none",
                         stroke: "#FCD34D",
                         "stroke-width": "1.6",
                         "stroke-linecap": "round",
                     }
-                    polygon { points: "11,-22 18,-21 13,-16", fill: "#FCD34D" }
-                    // Live rotating miniature card silhouette (90° DEF -> 0° ATK)
+                    polygon { points: "12,-25 19,-24 14,-19", fill: "#FCD34D" }
+                    // Live rotating miniature card silhouette (90° DEF -> 0° ATK, 32x46)
                     g {
                         animateTransform {
                             "attributeName": "transform",
@@ -10380,45 +12212,53 @@ fn render_position_vfx_svg(pulse: &PulseIndicator) -> Element {
                             "repeatCount": "indefinite",
                         }
                         rect {
-                            x: "-12",
-                            y: "-17",
-                            width: "24",
-                            height: "34",
+                            x: "-16",
+                            y: "-23",
+                            width: "32",
+                            height: "46",
                             rx: "2.5",
                             fill: "#2C1907",
                             stroke: "#F59E0B",
                             "stroke-width": "1.5",
                         }
                         rect {
-                            x: "-9",
-                            y: "-13",
-                            width: "18",
-                            height: "14",
+                            x: "-12",
+                            y: "-18",
+                            width: "24",
+                            height: "20",
                             rx: "1.5",
                             fill: "rgba(245, 158, 11, 0.35)",
                             stroke: "#FDE68A",
                             "stroke-width": "0.8",
                         }
                         line {
-                            x1: "-8",
-                            y1: "6",
-                            x2: "8",
-                            y2: "6",
+                            x1: "-11",
+                            y1: "8",
+                            x2: "11",
+                            y2: "8",
                             stroke: "#FCD34D",
                             "stroke-width": "1.2",
+                        }
+                        line {
+                            x1: "-11",
+                            y1: "13",
+                            x2: "7",
+                            y2: "13",
+                            stroke: "#B45309",
+                            "stroke-width": "1.0",
                         }
                     }
                 },
                 InSlotVisualKind::PosSwitch => rsx! {
                     // Twin bidirectional rotation arcs
                     path {
-                        d: "M 13 -20 A 23 23 0 0 1 22 6",
+                        d: "M 14 -23 A 26 26 0 0 1 25 7",
                         fill: "none",
                         stroke: "#38BDF8",
                         "stroke-width": "1.5",
                     }
                     path {
-                        d: "M -13 20 A 23 23 0 0 1 -22 -6",
+                        d: "M -14 23 A 26 26 0 0 1 -25 -7",
                         fill: "none",
                         stroke: "#F59E0B",
                         "stroke-width": "1.5",
@@ -10433,168 +12273,202 @@ fn render_position_vfx_svg(pulse: &PulseIndicator) -> Element {
                             "repeatCount": "indefinite",
                         }
                         rect {
-                            x: "-12",
-                            y: "-17",
-                            width: "24",
-                            height: "34",
+                            x: "-16",
+                            y: "-23",
+                            width: "32",
+                            height: "46",
                             rx: "2.5",
                             fill: "#10213A",
                             stroke: "#38BDF8",
                             "stroke-width": "1.5",
                         }
                         rect {
-                            x: "-9",
-                            y: "-13",
-                            width: "18",
-                            height: "14",
+                            x: "-12",
+                            y: "-18",
+                            width: "24",
+                            height: "20",
                             rx: "1.5",
                             fill: "rgba(56, 189, 248, 0.3)",
                             stroke: "#F59E0B",
                             "stroke-width": "0.8",
                         }
-                    }
-                },
-                InSlotVisualKind::PosFlipFaceDown => rsx! {
-                    // Horizontal scaleX card-flip (1 -> 0 -> 1) transitioning face-up front -> dark card back
-                    path {
-                        d: "M -16 -22 Q 0 -29 16 -22",
-                        fill: "none",
-                        stroke: "#818CF8",
-                        "stroke-width": "1.4",
-                        "stroke-dasharray": "3 2",
-                    }
-                    polygon { points: "18,-21 12,-24 14,-18", fill: "#818CF8" }
-                    g { class: "duel-anim-card-flip-x",
-                        // Face-up card front (fades out at midpoint)
-                        g { class: "duel-anim-flip-front",
-                            rect {
-                                x: "-13",
-                                y: "-18",
-                                width: "26",
-                                height: "36",
-                                rx: "2.5",
-                                fill: "#2B1B08",
-                                stroke: "#F59E0B",
-                                "stroke-width": "1.5",
-                            }
-                            rect {
-                                x: "-9",
-                                y: "-13",
-                                width: "18",
-                                height: "15",
-                                rx: "1.5",
-                                fill: "rgba(251, 191, 36, 0.38)",
-                                stroke: "#FDE68A",
-                                "stroke-width": "0.9",
-                            }
-                            line {
-                                x1: "-8",
-                                y1: "8",
-                                x2: "8",
-                                y2: "8",
-                                stroke: "#FCD34D",
-                                "stroke-width": "1.2",
-                            }
-                        }
-                        // Dark Konami-style card back (revealed after scaleX passes 0)
-                        g { class: "duel-anim-flip-back",
-                            rect {
-                                x: "-13",
-                                y: "-18",
-                                width: "26",
-                                height: "36",
-                                rx: "2.5",
-                                fill: "#1A1026",
-                                stroke: "#818CF8",
-                                "stroke-width": "1.6",
-                            }
-                            rect {
-                                x: "-10",
-                                y: "-15",
-                                width: "20",
-                                height: "30",
-                                rx: "1.5",
-                                fill: "#2E150A",
-                                stroke: "#92400E",
-                                "stroke-width": "1.0",
-                            }
-                            ellipse {
-                                cx: "0",
-                                cy: "0",
-                                rx: "6",
-                                ry: "10",
-                                fill: "#070B14",
-                                stroke: "#B45309",
-                                "stroke-width": "1.1",
-                            }
+                        line {
+                            x1: "-11",
+                            y1: "8",
+                            x2: "11",
+                            y2: "8",
+                            stroke: "#94A3B8",
+                            "stroke-width": "1.2",
                         }
                     }
                 },
-                _ => rsx! {
-                    // PosFlipFaceUp: dark card back flips horizontally (scaleX) into radiant face-up front
-                    g { class: "duel-anim-card-flip-x",
-                        // Initial dark card back
-                        g { class: "duel-anim-flip-front",
-                            rect {
-                                x: "-13",
-                                y: "-18",
-                                width: "26",
-                                height: "36",
-                                rx: "2.5",
-                                fill: "#1A1026",
-                                stroke: "#6366F1",
-                                "stroke-width": "1.5",
-                            }
-                            ellipse {
-                                cx: "0",
-                                cy: "0",
-                                rx: "6",
-                                ry: "10",
-                                fill: "#070B14",
-                                stroke: "#92400E",
-                                "stroke-width": "1.1",
-                            }
-                        }
-                        // Radiant face-up card front revealed
-                        g { class: "duel-anim-flip-back",
-                            rect {
-                                x: "-13",
-                                y: "-18",
-                                width: "26",
-                                height: "36",
-                                rx: "2.5",
-                                fill: "#1E293B",
-                                stroke: "#FACC15",
-                                "stroke-width": "1.7",
-                            }
-                            rect {
-                                x: "-9",
-                                y: "-13",
-                                width: "18",
-                                height: "15",
-                                rx: "1.5",
-                                fill: "rgba(250, 204, 21, 0.42)",
-                                stroke: "#FEF08A",
-                                "stroke-width": "0.9",
-                            }
-                            line {
-                                x1: "-8",
-                                y1: "8",
-                                x2: "8",
-                                y2: "8",
-                                stroke: "#E2E8F0",
-                                "stroke-width": "1.2",
-                            }
-                        }
-                    }
-                    // Radiant starburst glint synced to face-up reveal without shifting scaleX pivot
-                    g { class: "duel-anim-flip-back",
+                InSlotVisualKind::PosFlipFaceDown => {
+                    // D3.6: On MonsterZone, face-down monsters are horizontal Defense Position
+                    // matching DEF_RETICLE_W x DEF_RETICLE_H (48x34), whereas Spell/Trap Zone flips
+                    // remain vertical portrait cards (42x54) inside the 58x70 slot.
+                    let is_monster = pulse.zone == DuelZone::MonsterZone;
+                    let (cw, ch, cx0, cy0, iw, ih, ix0, iy0, rx_ov, ry_ov) = if is_monster {
+                        (DEF_RETICLE_W, DEF_RETICLE_H, -24, -17, 40, 26, -20, -13, 13, 8)
+                    } else {
+                        (42, 54, -21, -27, 34, 46, -17, -23, 9, 14)
+                    };
+                    let (ax0, ay0, aw, ah) = if is_monster {
+                        (-19, -12, 20, 24)
+                    } else {
+                        (-15, -21, 30, 24)
+                    };
+                    let (arc_d, arrow_pts) = if is_monster {
+                        ("M -18 -21 Q 0 -29 18 -21", "20,-20 14,-23 16,-17")
+                    } else {
+                        ("M -16 -29 Q 0 -34 16 -29", "18,-28 12,-31 14,-25")
+                    };
+                    let orient_attr = if is_monster { "horizontal" } else { "vertical" };
+                    rsx! {
+                        // Horizontal scaleX card-flip (1 -> 0 -> 1) transitioning face-up front -> dark card back
                         path {
-                            d: "M 13 -19 L 15 -14 L 20 -12 L 15 -10 L 13 -5 L 11 -10 L 6 -12 L 11 -14 Z",
-                            fill: "#FEF08A",
+                            d: "{arc_d}",
+                            fill: "none",
+                            stroke: "#818CF8",
+                            "stroke-width": "1.4",
+                            "stroke-dasharray": "3 2",
+                        }
+                        polygon { points: "{arrow_pts}", fill: "#818CF8" }
+                        g { class: "duel-anim-card-flip-x", "data-card-orientation": "{orient_attr}",
+                            // Face-up card front (fades out at midpoint)
+                            g { class: "duel-anim-flip-front",
+                                rect {
+                                    x: "{cx0}",
+                                    y: "{cy0}",
+                                    width: "{cw}",
+                                    height: "{ch}",
+                                    rx: "3",
+                                    fill: "#2B1B08",
+                                    stroke: "#F59E0B",
+                                    "stroke-width": "1.5",
+                                }
+                                rect {
+                                    x: "{ax0}",
+                                    y: "{ay0}",
+                                    width: "{aw}",
+                                    height: "{ah}",
+                                    rx: "1.5",
+                                    fill: "rgba(251, 191, 36, 0.38)",
+                                    stroke: "#FDE68A",
+                                    "stroke-width": "0.9",
+                                }
+                            }
+                            // Dark Konami-style card back (revealed after scaleX passes 0)
+                            g { class: "duel-anim-flip-back",
+                                rect {
+                                    x: "{cx0}",
+                                    y: "{cy0}",
+                                    width: "{cw}",
+                                    height: "{ch}",
+                                    rx: "3",
+                                    fill: "#1A1026",
+                                    stroke: "#818CF8",
+                                    "stroke-width": "1.6",
+                                }
+                                rect {
+                                    x: "{ix0}",
+                                    y: "{iy0}",
+                                    width: "{iw}",
+                                    height: "{ih}",
+                                    rx: "1.5",
+                                    fill: "#2E150A",
+                                    stroke: "#92400E",
+                                    "stroke-width": "1.0",
+                                }
+                                ellipse {
+                                    cx: "0",
+                                    cy: "0",
+                                    rx: "{rx_ov}",
+                                    ry: "{ry_ov}",
+                                    fill: "#070B14",
+                                    stroke: "#B45309",
+                                    "stroke-width": "1.1",
+                                }
+                            }
                         }
                     }
-                },
+                }
+                _ => {
+                    // PosFlipFaceUp: horizontal 48x34 landscape Defense card back on MonsterZone,
+                    // vertical 42x54 on Spell/Trap Zone.
+                    let is_monster = pulse.zone == DuelZone::MonsterZone;
+                    let (cw, ch, cx0, cy0, rx_ov, ry_ov) = if is_monster {
+                        (DEF_RETICLE_W, DEF_RETICLE_H, -24, -17, 13, 8)
+                    } else {
+                        (42, 54, -21, -27, 9, 14)
+                    };
+                    let (ax0, ay0, aw, ah) = if is_monster {
+                        (-19, -12, 20, 24)
+                    } else {
+                        (-15, -21, 30, 24)
+                    };
+                    let glint_d = if is_monster {
+                        "M 17 -22 L 19 -17 L 24 -15 L 19 -13 L 17 -8 L 15 -13 L 10 -15 L 15 -17 Z"
+                    } else {
+                        "M 15 -29 L 17 -24 L 22 -22 L 17 -20 L 15 -15 L 13 -20 L 8 -22 L 13 -24 Z"
+                    };
+                    let orient_attr = if is_monster { "horizontal" } else { "vertical" };
+                    rsx! {
+                        g { class: "duel-anim-card-flip-x", "data-card-orientation": "{orient_attr}",
+                            // Initial dark card back
+                            g { class: "duel-anim-flip-front",
+                                rect {
+                                    x: "{cx0}",
+                                    y: "{cy0}",
+                                    width: "{cw}",
+                                    height: "{ch}",
+                                    rx: "3",
+                                    fill: "#1A1026",
+                                    stroke: "#6366F1",
+                                    "stroke-width": "1.5",
+                                }
+                                ellipse {
+                                    cx: "0",
+                                    cy: "0",
+                                    rx: "{rx_ov}",
+                                    ry: "{ry_ov}",
+                                    fill: "#070B14",
+                                    stroke: "#92400E",
+                                    "stroke-width": "1.1",
+                                }
+                            }
+                            // Radiant face-up card front revealed
+                            g { class: "duel-anim-flip-back",
+                                rect {
+                                    x: "{cx0}",
+                                    y: "{cy0}",
+                                    width: "{cw}",
+                                    height: "{ch}",
+                                    rx: "3",
+                                    fill: "#1E293B",
+                                    stroke: "#FACC15",
+                                    "stroke-width": "1.7",
+                                }
+                                rect {
+                                    x: "{ax0}",
+                                    y: "{ay0}",
+                                    width: "{aw}",
+                                    height: "{ah}",
+                                    rx: "1.5",
+                                    fill: "rgba(250, 204, 21, 0.42)",
+                                    stroke: "#FEF08A",
+                                    "stroke-width": "0.9",
+                                }
+                            }
+                        }
+                        // Radiant starburst glint synced to face-up reveal without shifting scaleX pivot
+                        g { class: "duel-anim-flip-back",
+                            path {
+                                d: "{glint_d}",
+                                fill: "#FEF08A",
+                            }
+                        }
+                    }
+                }
             }
         }
     }
@@ -10602,7 +12476,7 @@ fn render_position_vfx_svg(pulse: &PulseIndicator) -> Element {
 
 /// 3. Animated Level/Rank Star Pips (`★+` / `★-` / `★=`) on MonsterZone &
 ///    Blue/Red Pendulum Scale Diamond Beams (`◆+` / `◆-` / `◆=`) on S/T slots 1 & 5.
-fn render_level_scale_vfx_svg(pulse: &PulseIndicator) -> Element {
+fn render_level_scale_vfx_svg(pulse: &PulseIndicator, cx: i32) -> Element {
     if let Some((blue_x, red_x)) = pulse.scale_pair_cx {
         let cy = pulse.cy;
         let (glyph, dir_vals) = match pulse.kind {
@@ -10701,7 +12575,6 @@ fn render_level_scale_vfx_svg(pulse: &PulseIndicator) -> Element {
         };
     }
 
-    let cx = pulse.cx;
     let cy = pulse.cy;
     let star_xs = [-11, 0, 11];
     let star_delays = ["0s", "-0.36s", "-0.72s"];
@@ -10804,6 +12677,61 @@ fn render_level_scale_vfx_svg(pulse: &PulseIndicator) -> Element {
                         "★-"
                     }
                 },
+                InSlotVisualKind::PendulumScaleIncrease
+                | InSlotVisualKind::PendulumScaleDecrease
+                | InSlotVisualKind::PendulumScaleModulate => {
+                    let (glyph, dir_vals, is_directional) = match pulse.kind {
+                        InSlotVisualKind::PendulumScaleIncrease => ("◆+", "0 8;0 -10", true),
+                        InSlotVisualKind::PendulumScaleDecrease => ("◆-", "0 -8;0 10", true),
+                        _ => ("◆=", "0 0;0 0", false),
+                    };
+                    rsx! {
+                        polygon {
+                            points: "0,-17 15,0 0,17 -15,0",
+                            fill: "rgba(56, 189, 248, 0.16)",
+                            stroke: "#38BDF8",
+                            "stroke-width": "1.8",
+                        }
+                        if is_directional {
+                            polygon {
+                                points: "0,-6 5,0 0,6 -5,0",
+                                fill: "#7DD3FC",
+                                animateTransform {
+                                    "attributeName": "transform",
+                                    r#type: "translate",
+                                    values: "{dir_vals}",
+                                    dur: "1.1s",
+                                    "repeatCount": "indefinite",
+                                }
+                                animate {
+                                    "attributeName": "opacity",
+                                    values: "0;1;0",
+                                    dur: "1.1s",
+                                    "repeatCount": "indefinite",
+                                }
+                            }
+                        }
+                        rect {
+                            x: "-13",
+                            y: "11",
+                            width: "26",
+                            height: "13",
+                            rx: "3",
+                            fill: "#071E34",
+                            stroke: "#38BDF8",
+                            "stroke-width": "1.2",
+                        }
+                        text {
+                            x: "0",
+                            y: "20.5",
+                            "text-anchor": "middle",
+                            fill: "#BAE6FD",
+                            "font-size": "8.2",
+                            "font-weight": "900",
+                            "{glyph}"
+                        }
+                    }
+                }
                 _ => rsx! {
                     g {
                         animateTransform {
@@ -10859,8 +12787,7 @@ fn render_level_scale_vfx_svg(pulse: &PulseIndicator) -> Element {
 }
 
 /// 4. Animated Counter Orbs & Distribution (`+N ◆` drop, `-N ◆` lift/dissolve, curved scatter mini-arcs).
-fn render_counter_vfx_svg(pulse: &PulseIndicator) -> Element {
-    let cx = pulse.cx;
+fn render_counter_vfx_svg(pulse: &PulseIndicator, cx: i32) -> Element {
     let cy = pulse.cy;
     let delays = ["0s", "-0.38s", "-0.76s"];
     let gem_xs = [-10, 0, 10];
@@ -11048,8 +12975,7 @@ fn render_counter_vfx_svg(pulse: &PulseIndicator) -> Element {
 
 /// 5. Animated Monster-Side Battle Modifiers (MultiAttack slash fan, Redirect/Lock vector,
 ///    and horizontal DEF-Position Attack lunging card + cyan lance).
-fn render_battle_vfx_svg(pulse: &PulseIndicator) -> Element {
-    let cx = pulse.cx;
+fn render_battle_vfx_svg(pulse: &PulseIndicator, cx: i32) -> Element {
     let cy = pulse.cy;
     // Exact 180° symmetry: Player attacks upward (-1), Opponent attacks downward (+1).
     let dir_y: i32 = if pulse.side == BoardSide::Player {
@@ -11175,8 +13101,8 @@ fn render_battle_vfx_svg(pulse: &PulseIndicator) -> Element {
                 InSlotVisualKind::BattleDefAttack { apply_def } => {
                     let lunge_vals = format!("0 0;0 {};0 0", dir_y * 7);
                     let lance_path = format!("M 0 {} L 0 {}", dir_y * 12, dir_y * 30);
-                    let badge_txt = if apply_def { "DEF→ATK" } else { "DEF ⚔" };
-                    let badge_w = if apply_def { 40 } else { 32 };
+                    let badge_txt = if apply_def { "USE DEF" } else { "DEF ⚔" };
+                    let badge_w = if apply_def { 38 } else { 32 };
                     rsx! {
                         // Horizontal DEF-position card silhouette lunging forward
                         g {
@@ -11270,55 +13196,11 @@ fn render_battle_vfx_svg(pulse: &PulseIndicator) -> Element {
 
 /// 6. Animated Property / Effect Copy & Identity Transformation (`CopyEffect`, DNA/ripple morph,
 ///    Tuner star ring, Material Extension link, and Dual Trap-Monster shimmer).
-fn render_property_copy_vfx_svg(pulse: &PulseIndicator) -> Element {
-    let cx = pulse.cx;
+fn render_property_copy_vfx_svg(pulse: &PulseIndicator, cx: i32) -> Element {
     let cy = pulse.cy;
 
     rsx! {
         g {
-            // Optional mirror/clone transfer arc from copied source card (GY / Opponent Field)
-            if pulse.kind == InSlotVisualKind::CopyEffect {
-                if let Some((ox, oy)) = pulse.aux_origin {
-                    {
-                        let mid_x = (ox + cx) / 2;
-                        let mid_y = (oy + cy) / 2 - 26;
-                        let copy_arc = format!("M {ox} {oy} Q {mid_x} {mid_y} {cx} {cy}");
-                        rsx! {
-                            path {
-                                d: "{copy_arc}",
-                                fill: "none",
-                                stroke: "rgba(7, 11, 20, 0.8)",
-                                "stroke-width": "5",
-                                "stroke-linecap": "round",
-                            }
-                            path {
-                                d: "{copy_arc}",
-                                fill: "none",
-                                stroke: "#C084FC",
-                                "stroke-width": "2.4",
-                                "stroke-dasharray": "5 3",
-                                "marker-end": "url(#arrow-copy)",
-                            }
-                            rect {
-                                x: "-6",
-                                y: "-8",
-                                width: "12",
-                                height: "16",
-                                rx: "2",
-                                fill: "rgba(192, 132, 252, 0.55)",
-                                stroke: "#E9D5FF",
-                                "stroke-width": "1.1",
-                                animateMotion {
-                                    dur: "1.2s",
-                                    "repeatCount": "indefinite",
-                                    path: "{copy_arc}",
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-
             g { transform: "translate({cx}, {cy})",
                 match pulse.kind {
                     InSlotVisualKind::CopyEffect => rsx! {
@@ -11602,13 +13484,13 @@ fn render_property_copy_vfx_svg(pulse: &PulseIndicator) -> Element {
                         }
                     },
                     _ => rsx! {
-                        // PropTrapMonsterShimmer: dual Trap magenta <-> Monster amber shimmer
+                        // PropTrapMonsterShimmer: dual Trap magenta <-> Monster amber shimmer (42x54 matching in-slot card size)
                         rect {
-                            x: "-14",
-                            y: "-19",
-                            width: "28",
-                            height: "38",
-                            rx: "3",
+                            x: "-21",
+                            y: "-27",
+                            width: "42",
+                            height: "54",
+                            rx: "3.5",
                             fill: "url(#trap-monster-split-grad)",
                             stroke: "#F472B6",
                             "stroke-width": "1.6",
@@ -11620,10 +13502,10 @@ fn render_property_copy_vfx_svg(pulse: &PulseIndicator) -> Element {
                             }
                         }
                         line {
-                            x1: "-14",
-                            y1: "19",
-                            x2: "14",
-                            y2: "-19",
+                            x1: "-21",
+                            y1: "27",
+                            x2: "21",
+                            y2: "-27",
                             stroke: "#FEF08A",
                             "stroke-width": "1.8",
                         }
@@ -11655,8 +13537,7 @@ fn render_property_copy_vfx_svg(pulse: &PulseIndicator) -> Element {
 
 /// 7. Animated Information / Reveal / Look / Excavate (`LookAtDeckOrHand` scanning eye & beam,
 ///    `RevealHandOrDeck` fanning reveal card, and `Excavate` top-N fanned cards sliding out of Deck).
-fn render_info_vfx_svg(pulse: &PulseIndicator) -> Element {
-    let cx = pulse.cx;
+fn render_info_vfx_svg(pulse: &PulseIndicator, cx: i32) -> Element {
     let cy = pulse.cy;
     let dir_y: i32 = if pulse.side == BoardSide::Player {
         -1
@@ -11732,40 +13613,69 @@ fn render_info_vfx_svg(pulse: &PulseIndicator) -> Element {
                     } else {
                         "duel-anim-reveal-fan-opp"
                     };
+                    let (cw, ch) = if pulse.zone == DuelZone::Hand {
+                        (HAND_CARD_W, HAND_CARD_H)
+                    } else if is_single_slot_flank_zone(pulse.zone) {
+                        (38, 52)
+                    } else {
+                        (42, 54)
+                    };
+                    let art_w = cw - 10;
+                    let art_h = ch * 42 / 100;
+                    let art_y = -ch / 2 + 5;
+                    let line_half_w = (cw - 12) / 2;
+                    let line_y = ch / 2 - 9;
+                    let gx = cw / 2;
+                    let gy = -ch / 2 + 2;
+                    let glint_d = format!(
+                        "M {gx} {} L {} {} L {} {gy} L {} {} L {gx} {} L {} {} L {} {gy} L {} {} Z",
+                        gy - 7,
+                        gx + 2,
+                        gy - 2,
+                        gx + 7,
+                        gx + 2,
+                        gy + 2,
+                        gy + 7,
+                        gx - 2,
+                        gy + 2,
+                        gx - 7,
+                        gx - 2,
+                        gy - 2
+                    );
                     rsx! {
                         // Card fanning / flipping open to flash its face and return (180° symmetric)
                         g { class: "{fan_cls}",
                             rect {
-                                x: "-12",
-                                y: "-17",
-                                width: "24",
-                                height: "34",
-                                rx: "2.5",
+                                x: "{-cw / 2}",
+                                y: "{-ch / 2}",
+                                width: "{cw}",
+                                height: "{ch}",
+                                rx: "3",
                                 fill: "#1B2845",
                                 stroke: "#FACC15",
                                 "stroke-width": "1.7",
                             }
                             rect {
-                                x: "-8",
-                                y: "-12",
-                                width: "16",
-                                height: "14",
+                                x: "{-art_w / 2}",
+                                y: "{art_y}",
+                                width: "{art_w}",
+                                height: "{art_h}",
                                 rx: "1.5",
                                 fill: "rgba(250, 204, 21, 0.36)",
                                 stroke: "#FEF08A",
                                 "stroke-width": "0.9",
                             }
                             line {
-                                x1: "-7",
-                                y1: "8",
-                                x2: "7",
-                                y2: "8",
+                                x1: "{-line_half_w}",
+                                y1: "{line_y}",
+                                x2: "{line_half_w}",
+                                y2: "{line_y}",
                                 stroke: "#E2E8F0",
                                 "stroke-width": "1.2",
                             }
                         }
                         path {
-                            d: "M 12 -19 L 14 -14 L 19 -12 L 14 -10 L 12 -5 L 10 -10 L 5 -12 L 10 -14 Z",
+                            d: "{glint_d}",
                             fill: "#FEF08A",
                             animate {
                                 "attributeName": "opacity",
@@ -11776,6 +13686,102 @@ fn render_info_vfx_svg(pulse: &PulseIndicator) -> Element {
                         }
                     }
                 }
+                InSlotVisualKind::InfoDeckOrder => rsx! {
+                    // Ordered stacked Deck cards (e.g., Kashtira Ogre: KeepDeckOrder)
+                    for (idx , (ox , oy)) in [(-5, 6), (0, 2), (5, -2)].iter().enumerate() {
+                        rect {
+                            key: "deck-ord-card-{idx}",
+                            x: "{ox - 10}",
+                            y: "{oy - 13}",
+                            width: "20",
+                            height: "26",
+                            rx: "2",
+                            fill: "#131730",
+                            stroke: "#818CF8",
+                            "stroke-width": if idx == 2 { "1.6" } else { "1.1" },
+                            "stroke-opacity": if idx == 2 { "0.95" } else { "0.65" },
+                        }
+                    }
+                    rect {
+                        x: "-16",
+                        y: "9",
+                        width: "32",
+                        height: "12",
+                        rx: "3",
+                        fill: "#131730",
+                        stroke: "#818CF8",
+                        "stroke-width": "1.1",
+                    }
+                    text {
+                        x: "0",
+                        y: "18",
+                        "text-anchor": "middle",
+                        fill: "#C7D2FE",
+                        "font-size": "7.2",
+                        "font-weight": "900",
+                        "ORDER"
+                    }
+                },
+                InSlotVisualKind::InfoDeckShuffle => rsx! {
+                    // Animated Deck riffle-shuffle (e.g., Pot of Duality Step 3: ShuffleDeck)
+                    g {
+                        animateTransform {
+                            "attributeName": "transform",
+                            r#type: "translate",
+                            values: "-6 0;-11 -3;-6 0",
+                            dur: "1.1s",
+                            "repeatCount": "indefinite",
+                        }
+                        rect {
+                            x: "-10",
+                            y: "-15",
+                            width: "20",
+                            height: "28",
+                            rx: "2.5",
+                            fill: "#131730",
+                            stroke: "#818CF8",
+                            "stroke-width": "1.5",
+                        }
+                    }
+                    g {
+                        animateTransform {
+                            "attributeName": "transform",
+                            r#type: "translate",
+                            values: "6 0;11 3;6 0",
+                            dur: "1.1s",
+                            "repeatCount": "indefinite",
+                        }
+                        rect {
+                            x: "-10",
+                            y: "-15",
+                            width: "20",
+                            height: "28",
+                            rx: "2.5",
+                            fill: "#1E1B4B",
+                            stroke: "#A5B4FC",
+                            "stroke-width": "1.5",
+                        }
+                    }
+                    rect {
+                        x: "-19",
+                        y: "11",
+                        width: "38",
+                        height: "12",
+                        rx: "3",
+                        fill: "#131730",
+                        stroke: "#818CF8",
+                        "stroke-width": "1.1",
+                    }
+                    text {
+                        x: "0",
+                        y: "20",
+                        "text-anchor": "middle",
+                        fill: "#C7D2FE",
+                        "font-size": "6.8",
+                        "font-weight": "900",
+                        "SHUFFLE"
+                    }
+                },
                 _ => {
                     // InfoExcavateFan: top-N cards sliding out & fanning open above/below Deck
                     let top_label = match pulse.count {
@@ -11854,8 +13860,7 @@ fn render_info_vfx_svg(pulse: &PulseIndicator) -> Element {
 /// 8. Animated Targeting Reticle (`TargetCrosshair` contracting & rotating amber lock-on `⌖`) &
 ///    5 distinct Negation animations (`NegateAttack`, `NegateSummon`, `NegateOnBoard`, `NegateGySeal`,
 ///    `NegateColumnBeam`, plus `NegateChainLink`).
-fn render_target_and_negate_vfx_svg(pulse: &PulseIndicator) -> Element {
-    let cx = pulse.cx;
+fn render_target_and_negate_vfx_svg(pulse: &PulseIndicator, cx: i32) -> Element {
     let cy = pulse.cy;
 
     if pulse.kind == InSlotVisualKind::NegateColumnBeam {
@@ -11963,43 +13968,77 @@ fn render_target_and_negate_vfx_svg(pulse: &PulseIndicator) -> Element {
     rsx! {
         g { transform: "translate({cx}, {cy})",
             match pulse.kind {
-                InSlotVisualKind::TargetCrosshair => rsx! {
-                    // Rotating outer segmented amber reticle ring
-                    g { class: "duel-anim-tuner-spin",
-                        circle {
-                            cx: "0",
-                            cy: "0",
-                            r: "20",
-                            fill: "none",
-                            stroke: "#F59E0B",
-                            "stroke-width": "1.5",
-                            "stroke-dasharray": "7 5",
+                InSlotVisualKind::TargetCrosshair => {
+                    let count_badge = match pulse.count {
+                        CountSpec::Exact(n) if n >= 2 => Some(format!("×{n}")),
+                        CountSpec::UpTo(n) if n >= 2 => Some(format!("≤{n}")),
+                        CountSpec::All => Some("ALL".to_string()),
+                        _ => None,
+                    };
+                    let compact_reticle =
+                        is_single_slot_flank_zone(pulse.zone) || pulse.zone == DuelZone::Hand;
+                    let reticle_scale = if compact_reticle { "scale(0.80)" } else { "" };
+                    rsx! {
+                        g { transform: "{reticle_scale}",
+                            // Rotating outer segmented amber reticle ring
+                            g { class: "duel-anim-tuner-spin",
+                                circle {
+                                    cx: "0",
+                                    cy: "0",
+                                    r: "20",
+                                    fill: "none",
+                                    stroke: "#F59E0B",
+                                    "stroke-width": "1.5",
+                                    "stroke-dasharray": "7 5",
+                                }
+                            }
+                            // Contracting 4-corner lock-on brackets + cardinal ticks
+                            g { class: "duel-anim-target-lock",
+                                path {
+                                    d: "M -16 -9 L -16 -16 L -9 -16 M 9 -16 L 16 -16 L 16 -9 M 16 9 L 16 16 L 9 16 M -9 16 L -16 16 L -16 9",
+                                    fill: "none",
+                                    stroke: "#FDE68A",
+                                    "stroke-width": "2.2",
+                                    "stroke-linecap": "round",
+                                    "stroke-linejoin": "round",
+                                }
+                                path {
+                                    d: "M 0 -22 L 0 -13 M 0 13 L 0 22 M -22 0 L -13 0 M 13 0 L 22 0",
+                                    stroke: "#F59E0B",
+                                    "stroke-width": "1.7",
+                                    "stroke-linecap": "round",
+                                }
+                            }
+                            circle {
+                                cx: "0",
+                                cy: "0",
+                                r: "3.2",
+                                fill: "#FDE68A",
+                            }
+                        }
+                        if let Some(cnt) = count_badge {
+                            rect {
+                                x: "-13",
+                                y: "14",
+                                width: "26",
+                                height: "12",
+                                rx: "3",
+                                fill: "#271705",
+                                stroke: "#F59E0B",
+                                "stroke-width": "1.1",
+                            }
+                            text {
+                                x: "0",
+                                y: "23",
+                                "text-anchor": "middle",
+                                fill: "#FDE68A",
+                                "font-size": "7.8",
+                                "font-weight": "900",
+                                "{cnt}"
+                            }
                         }
                     }
-                    // Contracting 4-corner lock-on brackets + cardinal ticks
-                    g { class: "duel-anim-target-lock",
-                        path {
-                            d: "M -16 -9 L -16 -16 L -9 -16 M 9 -16 L 16 -16 L 16 -9 M 16 9 L 16 16 L 9 16 M -9 16 L -16 16 L -16 9",
-                            fill: "none",
-                            stroke: "#FDE68A",
-                            "stroke-width": "2.2",
-                            "stroke-linecap": "round",
-                            "stroke-linejoin": "round",
-                        }
-                        path {
-                            d: "M 0 -22 L 0 -13 M 0 13 L 0 22 M -22 0 L -13 0 M 13 0 L 22 0",
-                            stroke: "#F59E0B",
-                            "stroke-width": "1.7",
-                            "stroke-linecap": "round",
-                        }
-                    }
-                    circle {
-                        cx: "0",
-                        cy: "0",
-                        r: "3.2",
-                        fill: "#FDE68A",
-                    }
-                },
+                }
                 InSlotVisualKind::NegateAttack => {
                     let inc_dir: i32 = if pulse.side == BoardSide::Opponent { 1 } else { -1 };
                     let y_start = -inc_dir * 22;
@@ -12051,21 +14090,21 @@ fn render_target_and_negate_vfx_svg(pulse: &PulseIndicator) -> Element {
                     }
                 }
                 InSlotVisualKind::NegateSummon => rsx! {
-                    // Emerging silhouette slammed back down by rejected summon barrier X
+                    // Emerging silhouette slammed back down by rejected summon barrier X (40x52 centered symmetrically)
                     rect {
-                        x: "-11",
-                        y: "-14",
-                        width: "22",
-                        height: "28",
-                        rx: "2.5",
+                        x: "-20",
+                        y: "-26",
+                        width: "40",
+                        height: "52",
+                        rx: "3",
                         fill: "rgba(244, 63, 94, 0.16)",
                         stroke: "#FB7185",
-                        "stroke-width": "1.2",
+                        "stroke-width": "1.4",
                         "stroke-dasharray": "3 2",
                         animateTransform {
                             "attributeName": "transform",
                             r#type: "translate",
-                            values: "0 5;0 -4;0 8;0 5",
+                            values: "0 2;0 -4;0 4;0 2",
                             dur: "1.25s",
                             "repeatCount": "indefinite",
                         }
@@ -12553,14 +14592,14 @@ fn render_lp_trajectory_svg(traj: &LpTrajectoryOverlay) -> Element {
                 }
             }
 
-            // Horizontal DEF-Position Monster Card + Shatter Burst for PiercingDamage
+            // Horizontal DEF-Position Monster Card + Shatter Burst for PiercingDamage (exact DEF_RETICLE_W x DEF_RETICLE_H)
             if let Some((px, py)) = traj.pierce_def_pt {
                 g { class: "lp-pierce-def-slot",
                     rect {
-                        x: "{px - 22}",
-                        y: "{py - 14}",
-                        width: "44",
-                        height: "28",
+                        x: "{px - DEF_RETICLE_W / 2}",
+                        y: "{py - DEF_RETICLE_H / 2}",
+                        width: "{DEF_RETICLE_W}",
+                        height: "{DEF_RETICLE_H}",
                         rx: "3",
                         fill: "rgba(30, 41, 59, 0.92)",
                         stroke: "#FDA4AF",
@@ -13886,6 +15925,7 @@ mod tests {
             declaration_kind: DeclarationKind::Unspecified,
             targets_field_spell_zone: false,
             is_summon_time_stat_setter: false,
+            stat_axis: StatAxis::Unknown,
         }
     }
 
@@ -14913,7 +16953,8 @@ mod tests {
             Some("+1")
         );
 
-        // Fallen of Albaz (#68468459): Step 2 uses self + opponent monster as material -> summons to Player MonsterZone (+1)
+        // Fallen of Albaz (#68468459): Step 2 uses self (Player MZ, -1) + opponent monster (Opp MZ, -1)
+        // as Fusion Material and Fusion Summons from Extra Deck (-1) into EMZ (not MMZ).
         let albaz_doc = ygo_psct_core::compile_card_text(
             "If this card is Normal or Special Summoned (except during the Damage Step): You can discard 1 card; Fusion Summon 1 Fusion Monster from your Extra Deck, using monsters on either field as Fusion Material, including this card, but you cannot use other monsters you control as Fusion Material. You can only use this effect of \"Fallen of Albaz\" once per turn.",
             None,
@@ -14930,7 +16971,13 @@ mod tests {
             albaz_states
                 .get(&BoardZoneKey::new(BoardSide::Player, DuelZone::MonsterZone))
                 .and_then(|s| s.badge_label.as_deref()),
-            Some("+1")
+            Some("-1")
+        );
+        assert!(
+            !albaz_states
+                .get(&BoardZoneKey::new(BoardSide::Player, DuelZone::MonsterZone))
+                .is_some_and(|s| s.is_to),
+            "EMZ-anchored Fusion Summon must not mark Player MMZ as a destination"
         );
         assert_eq!(
             albaz_states
@@ -15013,8 +17060,8 @@ mod tests {
             Some("≤2? OR")
         );
 
-        // Tearlaments Scheiren (#572850) Step 5: multi-source non-wipe step in multi-action clause renders choice badges
-        let scheiren_step5 = make_step(
+        // Tearlaments Scheiren (#572850) Step 5: disjunctive multi-source step ("hand, field, and/or GY") renders choice badges
+        let mut scheiren_step5 = make_step(
             StepTiming::Resolution,
             ActionKind::Move,
             Some(MoveReason::Send),
@@ -15022,6 +17069,7 @@ mod tests {
             Some(DuelZone::Deck),
             CountSpec::Exact(1),
         );
+        scheiren_step5.is_disjunctive = true;
         let scheiren_states = compute_active_zone_states(&[scheiren_step5]);
         for z in [
             DuelZone::Hand,
@@ -15471,18 +17519,24 @@ mod tests {
             destroy_anaphoric.clone(),
         ]);
         assert!(!chain_overlays.chain_link_active);
-        assert_eq!(chain_overlays.port_totals[opp_mz_zi], 2);
+        assert_eq!(chain_overlays.port_totals[opp_mz_zi], 1);
         assert_eq!(chain_overlays.pulses.len(), 2);
         assert_eq!(chain_overlays.arcs.len(), 1);
+        assert_eq!(
+            chain_overlays.pulses[0].cx, chain_overlays.pulses[1].cx,
+            "Simultaneous anaphoric pulses targeting the exact same card must share its slot X"
+        );
         assert_ne!(
-            (chain_overlays.pulses[0].cx, chain_overlays.pulses[0].cy),
-            (chain_overlays.pulses[1].cx, chain_overlays.pulses[1].cy),
-            "Simultaneous in-place pulses on a 5-slot zone must fan onto distinct slots"
+            chain_overlays.pulses[0].cy, chain_overlays.pulses[1].cy,
+            "Co-located pulses inside the same slot must sub-offset vertically without overlapping"
+        );
+        assert!(
+            chain_overlays.pulses[0].is_colocated_stack
+                && chain_overlays.pulses[1].is_colocated_stack
         );
         assert_eq!(
-            (chain_overlays.arcs[0].src_x, chain_overlays.arcs[0].src_y),
-            (chain_overlays.pulses[1].cx, chain_overlays.pulses[1].cy),
-            "Anaphoric outgoing transition must still originate from its predecessor's exact slot"
+            chain_overlays.arcs[0].src_x, chain_overlays.pulses[1].cx,
+            "Anaphoric outgoing transition must still originate from the same card slot"
         );
         assert_eq!(chain_overlays.arcs[0].badge_text, "If negated → Destroy");
         assert_overlay_badges_collision_free(&chain_overlays);
@@ -16852,7 +18906,7 @@ mod tests {
         assert!(
             collect_badges(&dp_destroy_overlays)
                 .iter()
-                .any(|b| b == "If returned → Destroy"),
+                .any(|b| b == "If returned → Destroy" || b == "If returned → Destroy (OR)"),
             "Bystial Dis Pater Destroy branch must emit `If returned → Destroy`, got {:?}",
             collect_badges(&dp_destroy_overlays)
         );
@@ -19116,6 +21170,7 @@ mod tests {
                 CountSpec::Exact(1),
             );
             perm_step.sub_detail = detail;
+            perm_step.stat_axis = StatAxis::Atk;
             let perm_ov = build_board_overlays(&[perm_step.clone()]);
             assert_eq!(perm_ov.pulses.len(), 1);
             let p = &perm_ov.pulses[0];
@@ -19214,6 +21269,7 @@ mod tests {
             );
             scale_step.sub_detail = detail;
             scale_step.from_controller = TargetController::SelfControl;
+            // Single-card Pendulum Scale anchors to Blue Scale only (`scale_pair_cx == None`).
             let ov = build_board_overlays_for_card(
                 &[],
                 &[scale_step.clone()],
@@ -19225,21 +21281,34 @@ mod tests {
             assert_eq!(ov.pulses.len(), 1);
             assert_eq!(ov.pulses[0].zone, DuelZone::SpellTrapZone);
             assert_eq!(ov.pulses[0].kind, expected_kind);
-            assert_eq!(ov.pulses[0].scale_pair_cx, Some((p_blue, p_red)));
+            assert_eq!(ov.pulses[0].cx, p_blue);
+            assert_eq!(ov.pulses[0].scale_pair_cx, None);
             assert_eq!(
                 in_place_role_badge(&scale_step, true).as_deref(),
                 Some(expected_badge)
             );
+            // Multi-card (`Exact(2)`) Pendulum Scale highlights BOTH Blue & Red Scale slots.
+            let mut dual_scale_step = scale_step.clone();
+            dual_scale_step.count = CountSpec::Exact(2);
+            let dual_ov = build_board_overlays_for_card(
+                &[],
+                &[dual_scale_step],
+                0,
+                1,
+                Some(CardType::MONSTER | CardType::PENDULUM | CardType::EFFECT),
+                &[],
+            );
+            assert_eq!(dual_ov.pulses[0].scale_pair_cx, Some((p_blue, p_red)));
         }
 
-        // Opponent Pendulum Scale mirrors to Opponent S/T slots 1 & 5.
+        // Opponent dual-card Pendulum Scale mirrors to Opponent S/T slots 1 & 5.
         let mut opp_scale = make_step(
             StepTiming::Resolution,
             ActionKind::ChangeLevelRankScale,
             None,
             vec![DuelZone::SpellTrapZone],
             None,
-            CountSpec::Exact(1),
+            CountSpec::Exact(2),
         );
         opp_scale.sub_detail = SubActionDetail::DecreaseLevel;
         opp_scale.from_controller = TargetController::OpponentControl;
@@ -20029,8 +22098,9 @@ mod tests {
             .iter()
             .any(|p| matches!(p.kind, InSlotVisualKind::BattleDefAttack { .. })));
 
-        // 11. Performapal Trumpanda (#32787239): Pendulum Scale modulation routes to S/T slots 1 & 5
-        // (never MonsterZone), while Monster Effect routes NegateAttack cleanly.
+        // 11. Performapal Trumpanda (#32787239): self Pendulum Scale modulation routes to a single
+        // Pendulum Scale slot (`scale_pair_cx == None`, anchored at Blue Scale), while Monster Effect
+        // routes NegateAttack cleanly.
         let (tr_p, _) = compile_all_pulses_and_arcs(
             "Performapal Trumpanda",
             "[ Pendulum Effect ]\nOnce per turn: You can increase this card's Pendulum Scale by 1 (max. 12).\n----------------------------------------\n[ Monster Effect ]\nWhen your Pendulum Monster is targeted for an attack: You can negate the attack. You can only use this effect of \"Performapal Trumpanda\" once per turn.",
@@ -20039,7 +22109,8 @@ mod tests {
         assert!(tr_p.iter().any(|p| {
             p.kind == InSlotVisualKind::PendulumScaleIncrease
                 && p.zone == DuelZone::SpellTrapZone
-                && p.scale_pair_cx == Some(pendulum_scale_slot_centers(BoardSide::Player))
+                && p.cx == pendulum_scale_slot_centers(BoardSide::Player).0
+                && p.scale_pair_cx.is_none()
         }));
         assert!(tr_p
             .iter()
@@ -21666,8 +23737,8 @@ mod tests {
             assert_eq!(sigils[0].y, EMZ_SLOTS[0].cy);
 
             // Defect 4 check on the same Extra Deck summon: only EMZ Left lights up; EMZ Right stays inactive.
-            assert!(is_emz_slot_lit(true, &ov.emz_summon_accent, 0));
-            assert!(!is_emz_slot_lit(true, &ov.emz_summon_accent, 1));
+            assert!(is_emz_slot_lit(ov.emz_slot_active, &ov.emz_summon_accent, 0));
+            assert!(!is_emz_slot_lit(ov.emz_slot_active, &ov.emz_summon_accent, 1));
         }
 
         // 2. Defect 2: Multi-source transitions into single-slot flank zones (`Banished`, `O.BAN`)
@@ -21846,13 +23917,17 @@ mod tests {
             let mut o_inds = Vec::new();
             let mut p_placed = Vec::new();
             let mut o_placed = Vec::new();
-            for (lbl, col) in [("▼ BTM", "#818CF8"), ("▲ TOP", "#818CF8")] {
+            for (lbl, col, edge) in [
+                ("▼ BTM", "#818CF8", SubZoneAnchorEdge::Outer),
+                ("▲ TOP", "#818CF8", SubZoneAnchorEdge::Inner),
+            ] {
                 push_unique_sub_zone_indicator(
                     &mut p_inds,
                     BoardSide::Player,
                     DuelZone::Deck,
                     lbl,
                     col,
+                    edge,
                     &mut p_placed,
                 );
                 push_unique_sub_zone_indicator(
@@ -21861,6 +23936,7 @@ mod tests {
                     DuelZone::Deck,
                     lbl,
                     col,
+                    edge,
                     &mut o_placed,
                 );
             }
@@ -21885,17 +23961,17 @@ mod tests {
         // 4. Defect 4: `is_emz_slot_lit` scopes active state to anchored EMZ slot(s) only.
         {
             let player_only = [Some(("#C084FC", SummonMechanic::Fusion)), None];
-            assert!(is_emz_slot_lit(true, &player_only, 0));
-            assert!(!is_emz_slot_lit(true, &player_only, 1));
+            assert!(is_emz_slot_lit([true, true], &player_only, 0));
+            assert!(!is_emz_slot_lit([true, true], &player_only, 1));
 
             let opp_only = [None, Some(("#38BDF8", SummonMechanic::Link))];
-            assert!(!is_emz_slot_lit(true, &opp_only, 0));
-            assert!(is_emz_slot_lit(true, &opp_only, 1));
+            assert!(!is_emz_slot_lit([true, true], &opp_only, 0));
+            assert!(is_emz_slot_lit([true, true], &opp_only, 1));
 
             let none_specific: [Option<(&'static str, SummonMechanic)>; 2] = [None, None];
-            assert!(is_emz_slot_lit(true, &none_specific, 0));
-            assert!(is_emz_slot_lit(true, &none_specific, 1));
-            assert!(!is_emz_slot_lit(false, &none_specific, 0));
+            assert!(is_emz_slot_lit([true, false], &none_specific, 0));
+            assert!(!is_emz_slot_lit([true, false], &none_specific, 1));
+            assert!(!is_emz_slot_lit([false, false], &none_specific, 0));
         }
 
         // 5A. Defect 5A: Opponent Tribute beam, downward chevron, gradient, and animation class are 180°-symmetric and aligned.
@@ -22781,7 +24857,7 @@ mod tests {
                             ));
                         }
                     } else {
-                        let (px, py) = lock_padlock_center(lk.side, lk.zone);
+                        let (px, py) = lock_padlock_center(lk.side, lk.zone, lk.scope, lk.on_emz);
                         vfx_emblems.push((
                             format!("{}@padlock({px},{py})", lk.key),
                             BadgeRect::from_center(px, py, 22, 22),
@@ -25848,6 +27924,4262 @@ mod tests {
             etoile[1].1,
             vec![2],
             "Flowering Etoile post-banish step must be #2, not #3"
+        );
+    }
+
+    #[test]
+    fn ticket2_critic2_transitions_emz_or_junctions_pendulum_and_deck_lip_invariants() {
+        // D2.1: Temporary Banish paired with hidden TemporaryBanishReturn preserves Banished (+N)
+        //       and MonsterZone (source, not destination).
+        let sp_ct = CardType::MONSTER | CardType::LINK | CardType::EFFECT;
+        let sp_doc = ygo_psct_core::compile_card_text(
+            "2 Effect Monsters\nWhen your opponent activates a card or effect (Quick Effect): You can target 2 face-up monsters on the field, including a monster you control; banish both until the End Phase.",
+            Some(sp_ct),
+            None,
+        );
+        let sp_steps: Vec<VisualStep> = sp_doc.all_visual_steps().into_iter().cloned().collect();
+        let sp_frames = ygo_psct_core::visualizer::build_conjunction_playback_frames(&sp_steps);
+        let sp_banish_frame = sp_frames
+            .iter()
+            .find(|f| {
+                f.steps
+                    .iter()
+                    .any(|s| s.sub_detail == SubActionDetail::TemporaryBanishUntilEndPhase)
+            })
+            .expect("S:P Little Knight temp banish frame");
+        let sp_start = sp_banish_frame.indices[0];
+        let sp_states = compute_active_zone_states_with_full_context(
+            &sp_steps[..sp_start],
+            &sp_banish_frame.steps,
+            &vec![false; sp_banish_frame.steps.len()],
+            OverlayBuildContext {
+                range_start: sp_start,
+                card_type: Some(sp_ct),
+                ..OverlayBuildContext::default()
+            },
+        );
+        let p_ban = sp_states
+            .get(&BoardZoneKey::new(BoardSide::Player, DuelZone::Banished))
+            .expect("Player Banished must be active");
+        assert!(p_ban.is_to, "Banished must be destination (is_to=true)");
+        assert!(
+            !p_ban.is_from,
+            "Hidden TemporaryBanishReturn must not flip Banished to is_from=true"
+        );
+        assert!(
+            p_ban
+                .badge_label
+                .as_deref()
+                .is_some_and(|l| l.starts_with('+')),
+            "Banished delta must be positive, got {:?}",
+            p_ban.badge_label
+        );
+        if let Some(p_mz) =
+            sp_states.get(&BoardZoneKey::new(BoardSide::Player, DuelZone::MonsterZone))
+        {
+            assert!(
+                !p_mz.is_to,
+                "MonsterZone must not be flipped to destination by hidden TemporaryBanishReturn"
+            );
+        }
+
+        // D2.2 & D2.3: Extra Deck -> EMZ summon (Branded Fusion) must NOT mark MMZ as destination (+1),
+        //              and the Extra Deck -> EMZ arc must clear the EXTRA top-right corner delta pill.
+        let bf_doc = ygo_psct_core::compile_card_text(
+            "Fusion Summon 1 Fusion Monster that mentions \"Fallen of Albaz\" as material from your Extra Deck, using 2 monsters from your hand, Deck, or field as Fusion Material.",
+            Some(CardType::SPELL),
+            None,
+        );
+        let bf_steps: Vec<VisualStep> = bf_doc.all_visual_steps().into_iter().cloned().collect();
+        let bf_states = compute_active_zone_states_with_full_context(
+            &[],
+            &bf_steps,
+            &vec![false; bf_steps.len()],
+            OverlayBuildContext {
+                card_type: Some(CardType::SPELL),
+                ..OverlayBuildContext::default()
+            },
+        );
+        assert!(
+            !bf_states
+                .get(&BoardZoneKey::new(BoardSide::Player, DuelZone::MonsterZone))
+                .is_some_and(|s| s.is_to),
+            "EMZ-anchored Branded Fusion must NOT highlight Player MMZ as destination"
+        );
+        let bf_ov = build_board_overlays_with_context_and_flags(
+            &[],
+            &bf_steps,
+            &vec![false; bf_steps.len()],
+            OverlayBuildContext {
+                card_type: Some(CardType::SPELL),
+                ..OverlayBuildContext::default()
+            },
+        );
+        let extra_arc = bf_ov
+            .arcs
+            .iter()
+            .find(|a| a.src_zone == DuelZone::ExtraDeck && a.target_emz == Some(0))
+            .expect("Branded Fusion Extra Deck -> EMZ Left arc");
+        // Parse quadratic Bezier `M sx sy Q cx cy dx dy` and verify every sampled point clears
+        // the Player EXTRA top-right delta pill rect (`x = 81..115, y = 497..510`).
+        let nums: Vec<f64> = extra_arc
+            .d_path
+            .split_whitespace()
+            .filter_map(|tok| tok.parse::<f64>().ok())
+            .collect();
+        assert_eq!(
+            nums.len(),
+            6,
+            "Expected M Q Bezier coords, got {:?}",
+            extra_arc.d_path
+        );
+        for step in 0..=40 {
+            let t = step as f64 / 40.0;
+            let omt = 1.0 - t;
+            let x = omt * omt * nums[0] + 2.0 * omt * t * nums[2] + t * t * nums[4];
+            let y = omt * omt * nums[1] + 2.0 * omt * t * nums[3] + t * t * nums[5];
+            let hits_pill = (79.0..=117.0).contains(&x) && (495.0..=512.0).contains(&y);
+            assert!(
+                !hits_pill,
+                "Extra Deck -> EMZ arc passed through EXTRA corner delta pill at ({x:.1}, {y:.1}) in `{}`",
+                extra_arc.d_path
+            );
+        }
+
+        // D2.4: Baronne de Fleur emits 2 per-destination OR hubs & `+1?` disjunctive destinations;
+        //       Cyber Dragon Infinity emits 1 OR hub with 2 feeders (Opp MZ + Player MZ).
+        let baronne_ct = CardType::MONSTER | CardType::SYNCHRO | CardType::EFFECT;
+        let baronne_doc = ygo_psct_core::compile_card_text(
+            "1 Tuner + 1+ non-Tuner monsters\nOnce per turn: You can target 1 card on the field; destroy it.",
+            Some(baronne_ct),
+            None,
+        );
+        let baronne_steps: Vec<VisualStep> = baronne_doc
+            .all_visual_steps()
+            .into_iter()
+            .cloned()
+            .collect();
+        let baronne_destroy_idx = baronne_steps
+            .iter()
+            .position(|s| s.move_reason == Some(MoveReason::Destroy))
+            .expect("Baronne destroy step");
+        let baronne_states = compute_active_zone_states_with_full_context(
+            &baronne_steps[..baronne_destroy_idx],
+            &baronne_steps[baronne_destroy_idx..=baronne_destroy_idx],
+            &[false],
+            OverlayBuildContext {
+                range_start: baronne_destroy_idx,
+                card_type: Some(baronne_ct),
+                ..OverlayBuildContext::default()
+            },
+        );
+        for side in [BoardSide::Player, BoardSide::Opponent] {
+            let gy = baronne_states
+                .get(&BoardZoneKey::new(side, DuelZone::GY))
+                .expect("Baronne GY active");
+            assert!(
+                gy.is_disjunctive_choice,
+                "Baronne {side:?} GY must be disjunctive choice"
+            );
+            assert_eq!(gy.badge_label.as_deref(), Some("+1?"));
+        }
+        let baronne_ov = build_board_overlays_with_context(
+            &baronne_steps[..baronne_destroy_idx],
+            &baronne_steps[baronne_destroy_idx..=baronne_destroy_idx],
+        );
+        assert_eq!(
+            baronne_ov.or_junctions.len(),
+            2,
+            "Baronne destroy must emit 2 per-destination OR hubs (Player GY + Opp GY)"
+        );
+        assert!(baronne_ov.or_junctions.iter().all(|j| j.feeders.len() == 2));
+
+        let cdi_ct = CardType::MONSTER | CardType::XYZ | CardType::EFFECT;
+        let cdi_doc = ygo_psct_core::compile_card_text(
+            "3 Level 6 LIGHT Machine monsters\nOnce per turn: You can target 1 face-up Attack Position monster on the field; attach it to this card as material.",
+            Some(cdi_ct),
+            None,
+        );
+        let cdi_steps: Vec<VisualStep> = cdi_doc.all_visual_steps().into_iter().cloned().collect();
+        let cdi_attach_idx = cdi_steps
+            .iter()
+            .position(|s| s.move_reason == Some(MoveReason::Attach))
+            .expect("Cyber Dragon Infinity attach step");
+        let cdi_ov = build_board_overlays_with_context(
+            &cdi_steps[..cdi_attach_idx],
+            &cdi_steps[cdi_attach_idx..=cdi_attach_idx],
+        );
+        assert_eq!(
+            cdi_ov.or_junctions.len(),
+            1,
+            "Cyber Dragon Infinity must route cross-side + same-zone attach through 1 OR hub"
+        );
+        assert_eq!(cdi_ov.or_junctions[0].feeders.len(), 2);
+
+        // D2.5: PSY-Framelord Omega conjunctive banish must NOT show `OR` pills or `(OR)` badges
+        let omega_ct = CardType::MONSTER | CardType::SYNCHRO | CardType::EFFECT;
+        let omega_doc = ygo_psct_core::compile_card_text(
+            "1 Tuner + 1+ non-Tuner monsters\nOnce per turn, during the Main Phase (Quick Effect): You can banish both this face-up card from the field and 1 random card from your opponent's hand, face-up, until your next Standby Phase.",
+            Some(omega_ct),
+            None,
+        );
+        let omega_steps: Vec<VisualStep> =
+            omega_doc.all_visual_steps().into_iter().cloned().collect();
+        let omega_banish_idx = omega_steps
+            .iter()
+            .position(|s| s.sub_detail == SubActionDetail::TemporaryBanishUntilEndPhase)
+            .expect("Omega banish step");
+        let omega_states = compute_active_zone_states_with_full_context(
+            &[],
+            &omega_steps[omega_banish_idx..=omega_banish_idx],
+            &[false],
+            OverlayBuildContext {
+                range_start: omega_banish_idx,
+                card_type: Some(omega_ct),
+                ..OverlayBuildContext::default()
+            },
+        );
+        for st in omega_states.values() {
+            assert!(
+                !st.is_disjunctive_choice,
+                "Conjunctive Omega banish must not mark zones as disjunctive: {st:?}"
+            );
+            assert!(
+                !st.badge_label.as_deref().unwrap_or("").ends_with("OR"),
+                "Conjunctive Omega banish must not emit OR zone pill: {:?}",
+                st.badge_label
+            );
+        }
+
+        // D2.6: Self-referential monster field move (Farfa / Robina) must NOT activate SpellTrapZone
+        let robina_ct = CardType::MONSTER | CardType::EFFECT;
+        let robina_doc = ygo_psct_core::compile_card_text(
+            "If this face-up card would leave the field, banish it instead.",
+            Some(robina_ct),
+            None,
+        );
+        let robina_steps: Vec<VisualStep> =
+            robina_doc.all_visual_steps().into_iter().cloned().collect();
+        for (idx, step) in robina_steps.iter().enumerate() {
+            if step.targets_self && step.from_zones.contains(&DuelZone::Field) {
+                let st = compute_active_zone_states_with_full_context(
+                    &[],
+                    std::slice::from_ref(step),
+                    &[false],
+                    OverlayBuildContext {
+                        range_start: idx,
+                        card_type: Some(robina_ct),
+                        ..OverlayBuildContext::default()
+                    },
+                );
+                assert!(
+                    !st.contains_key(&BoardZoneKey::new(
+                        BoardSide::Player,
+                        DuelZone::SpellTrapZone
+                    )),
+                    "Monster self-field move must not activate Player SpellTrapZone"
+                );
+            }
+        }
+
+        // D2.7: D/D/D Abyss King Gilgamesh multi-card PlacePendulum populates both Blue (slot 0) and Red (slot 1) Scales
+        let gilgamesh_ct = CardType::MONSTER | CardType::LINK | CardType::EFFECT;
+        let gilgamesh_doc = ygo_psct_core::compile_card_text(
+            "2 \"D/D\" monsters\nIf this card is Special Summoned: You can activate this effect; you cannot Special Summon monsters for the rest of this turn, except \"D/D\" monsters, also place 2 \"D/D\" Pendulum Monsters with different names from your Deck in your Pendulum Zones, and if you do, take 1000 damage.",
+            Some(gilgamesh_ct),
+            None,
+        );
+        let gilgamesh_steps: Vec<VisualStep> = gilgamesh_doc
+            .all_visual_steps()
+            .into_iter()
+            .cloned()
+            .collect();
+        let pend_place_step = gilgamesh_steps
+            .iter()
+            .find(|s| s.sub_detail == SubActionDetail::PlaceInPendulumZone)
+            .expect("Gilgamesh PlaceInPendulumZone step");
+        let gilg_ov = build_board_overlays(std::slice::from_ref(pend_place_step));
+        let blue_pos = pendulum_place_slot_center(BoardSide::Player, 0);
+        let red_pos = pendulum_place_slot_center(BoardSide::Player, 1);
+        assert_eq!(
+            gilg_ov.arcs.len(),
+            2,
+            "Exact(2) PlacePendulum must emit 2 arcs (Blue Scale Slot 1 + Red Scale Slot 5)"
+        );
+        assert!(gilg_ov.arcs.iter().any(|a| (a.dst_x, a.dst_y) == blue_pos));
+        assert!(gilg_ov.arcs.iter().any(|a| (a.dst_x, a.dst_y) == red_pos));
+        let pend_vfx_count = gilg_ov
+            .dest_vfx_items
+            .iter()
+            .filter(|v| v.kind == DestVfxKind::PlacePendulum)
+            .count();
+        assert_eq!(
+            pend_vfx_count, 2,
+            "Exact(2) PlacePendulum must emit both Blue and Red DestVfxKind::PlacePendulum flares"
+        );
+
+        // D2.8: Plaguespreader Zombie (`▲ TOP`) aligns with top/inner Deck edge clear of DeckStackLip,
+        //       Adamancipator Researcher (`▼ BTM`) aligns with bottom/outer Deck edge clear of DeckStackLip.
+        let deck_spec = board_zone_spec(BoardSide::Player, DuelZone::Deck);
+        let mut top_step = make_step(
+            StepTiming::Cost,
+            ActionKind::Move,
+            Some(MoveReason::Return),
+            vec![DuelZone::Hand],
+            Some(DuelZone::Deck),
+            CountSpec::Exact(1),
+        );
+        top_step.sub_detail = SubActionDetail::PlaceOnTopOrBottomOfDeck;
+        top_step.item_class = AffectedItemClass::TopOfDeck;
+        let top_ov = build_board_overlays(&[top_step]);
+        let top_ind = top_ov
+            .sub_zone_indicators
+            .iter()
+            .find(|i| i.label == "▲ TOP")
+            .expect("▲ TOP indicator");
+        let top_lip = top_ov
+            .dest_vfx_items
+            .iter()
+            .find(|v| v.kind == DestVfxKind::DeckStackLip)
+            .expect("DeckStackTop lip");
+        assert!(
+            top_ind.y < deck_spec.slot_cy,
+            "Player ▲ TOP indicator ({}) must sit in top half of Deck (< {})",
+            top_ind.y,
+            deck_spec.slot_cy
+        );
+        assert!(
+            (top_ind.y - top_lip.y).abs() >= 10,
+            "▲ TOP pill (y={}) must not occlude DeckStackLip (y={})",
+            top_ind.y,
+            top_lip.y
+        );
+
+        let mut btm_step = make_step(
+            StepTiming::Resolution,
+            ActionKind::Move,
+            Some(MoveReason::Return),
+            vec![DuelZone::Deck],
+            Some(DuelZone::Deck),
+            CountSpec::Variable,
+        );
+        btm_step.sub_detail = SubActionDetail::PlaceOnTopOrBottomOfDeck;
+        btm_step.item_class = AffectedItemClass::AnyCard;
+        let btm_ov = build_board_overlays(&[btm_step]);
+        let btm_ind = btm_ov
+            .sub_zone_indicators
+            .iter()
+            .find(|i| i.label == "▼ BTM")
+            .expect("▼ BTM indicator");
+        let btm_lip = btm_ov
+            .dest_vfx_items
+            .iter()
+            .find(|v| v.kind == DestVfxKind::DeckStackLip)
+            .expect("DeckStackBottom lip");
+        assert!(
+            btm_ind.y > deck_spec.slot_cy,
+            "Player ▼ BTM indicator ({}) must sit in bottom half of Deck (> {})",
+            btm_ind.y,
+            deck_spec.slot_cy
+        );
+        assert!(
+            (btm_ind.y - btm_lip.y).abs() >= 10,
+            "▼ BTM pill (y={}) must not occlude DeckStackLip (y={})",
+            btm_ind.y,
+            btm_lip.y
+        );
+    }
+
+    #[test]
+    fn ticket3_critic3_in_slot_multi_slot_scale_colocated_stat_flip_trap_and_aura_invariants() {
+        use crate::components::duel_board_aura::AuraRuleModifierKind;
+
+        // D3.1: Board-wide (CountSpec::All) and multi-card (Exact(2)) in-slot pulses expand across
+        // symmetric 5-slot centers while keeping a single floating badge per step.
+        let bagooska_ct = CardType::MONSTER | CardType::XYZ | CardType::EFFECT;
+        let bagooska_doc = ygo_psct_core::compile_card_text(
+            "2 Level 4 monsters\nWhile this card is in face-up Defense Position, change all face-up monsters on the field to Defense Position, also negate the activated effects of monsters that were in Defense Position when that effect was activated.",
+            Some(bagooska_ct),
+            None,
+        );
+        let bagooska_steps: Vec<VisualStep> = bagooska_doc
+            .all_visual_steps()
+            .into_iter()
+            .cloned()
+            .collect();
+        let pos_step = bagooska_steps
+            .iter()
+            .find(|s| s.action == ActionKind::ChangePosition)
+            .expect("Bagooska ChangePosition step");
+        let bagooska_ov = build_board_overlays(std::slice::from_ref(pos_step));
+        assert!(
+            bagooska_ov
+                .pulses
+                .iter()
+                .any(|p| p.is_zone_wide && p.extra_slot_xs.len() == 4),
+            "CountSpec::All in-slot ChangePosition must span all 5 slots (1 primary + 4 extra)\nstep={pos_step:#?}\npulses={:#?}",
+            bagooska_ov.pulses
+        );
+        assert_eq!(
+            bagooska_ov
+                .pulses
+                .iter()
+                .filter(|p| !p.badge_text.is_empty())
+                .count(),
+            1,
+            "Multi-slot expansion must emit only 1 floating step badge"
+        );
+
+        let mut two_card_stat = make_step(
+            StepTiming::Resolution,
+            ActionKind::ChangeStat,
+            None,
+            vec![DuelZone::MonsterZone],
+            None,
+            CountSpec::Exact(2),
+        );
+        two_card_stat.sub_detail = SubActionDetail::StatGain;
+        two_card_stat.from_controller = TargetController::SelfControl;
+        let two_ov = build_board_overlays(&[two_card_stat]);
+        assert_eq!(two_ov.pulses.len(), 1);
+        assert!(!two_ov.pulses[0].is_zone_wide);
+        assert_eq!(two_ov.pulses[0].cx, PLAYER_5SLOT_X[1]);
+        assert_eq!(two_ov.pulses[0].extra_slot_xs, vec![PLAYER_5SLOT_X[3]]);
+
+        // D3.2 & D3.3: Single-card Pendulum Scale (Performapal Trumpanda) anchors to 1 slot only;
+        // dual-card Pendulum Scale shifts its badge clear of the horizontal resonance beam at `cy`.
+        let mut dual_scale = make_step(
+            StepTiming::Resolution,
+            ActionKind::ChangeLevelRankScale,
+            None,
+            vec![DuelZone::SpellTrapZone],
+            None,
+            CountSpec::Exact(2),
+        );
+        dual_scale.sub_detail = SubActionDetail::IncreaseLevel;
+        dual_scale.from_controller = TargetController::SelfControl;
+        let dual_scale_ov = build_board_overlays(&[dual_scale]);
+        assert!(dual_scale_ov.pulses[0].scale_pair_cx.is_some());
+        assert!(
+            (dual_scale_ov.pulses[0].badge_y - dual_scale_ov.pulses[0].cy).abs() >= 18,
+            "Dual-scale floating badge (y={}) must clear resonance beam (cy={})",
+            dual_scale_ov.pulses[0].badge_y,
+            dual_scale_ov.pulses[0].cy
+        );
+
+        // D3.4: Gorgonic Guardian simultaneous anaphoric `ATK -> 0` + `Negate` share the exact same
+        // single Monster Zone slot X with compact vertical stacking (`is_colocated_stack`).
+        let gorgonic_ct = CardType::MONSTER | CardType::XYZ | CardType::EFFECT;
+        let gorgonic_doc = ygo_psct_core::compile_card_text(
+            "2 Level 3 Rock monsters\nOnce per turn (Quick Effect): You can detach 1 material from this card, then target 1 face-up monster your opponent controls; until the end of this turn, its ATK becomes 0, and if it does, its effects are negated.",
+            Some(gorgonic_ct),
+            None,
+        );
+        let gorgonic_steps: Vec<VisualStep> = gorgonic_doc
+            .all_visual_steps()
+            .into_iter()
+            .cloned()
+            .collect();
+        let gorgonic_frames =
+            ygo_psct_core::visualizer::build_conjunction_playback_frames(&gorgonic_steps);
+        let sim_frame = gorgonic_frames
+            .iter()
+            .find(|f| {
+                f.steps.iter().any(|s| s.action == ActionKind::ChangeStat)
+                    && f.steps.iter().any(|s| s.action == ActionKind::Negate)
+            })
+            .expect("Gorgonic Guardian simultaneous StatSetZero + Negate frame");
+        let start = sim_frame.indices[0];
+        let gorgonic_ov =
+            build_board_overlays_with_context(&gorgonic_steps[..start], &sim_frame.steps);
+        let zero_p = gorgonic_ov
+            .pulses
+            .iter()
+            .find(|p| p.kind == InSlotVisualKind::StatSetZero)
+            .expect("Gorgonic StatSetZero pulse");
+        let neg_p = gorgonic_ov
+            .pulses
+            .iter()
+            .find(|p| p.kind == InSlotVisualKind::NegateOnBoard)
+            .expect("Gorgonic NegateOnBoard pulse");
+        assert_eq!(
+            zero_p.cx, neg_p.cx,
+            "Gorgonic Guardian simultaneous anaphoric effects must share the exact same card slot X"
+        );
+        assert_ne!(
+            zero_p.cy, neg_p.cy,
+            "Co-located pulses inside one slot must stack vertically"
+        );
+        assert!(zero_p.is_colocated_stack && neg_p.is_colocated_stack);
+
+        // D3.5: Inzektor Gauntlet (`gains 1000 DEF`) emits StatAxis::Def, Dragoon (`gains 1000 ATK`)
+        // emits StatAxis::Atk, and ATK/DEF buff emits StatAxis::AtkDef.
+        let gauntlet_doc = ygo_psct_core::compile_card_text(
+            "Target 1 \"Inzektor\" monster you control; equip this card to that target. It gains 1000 DEF.",
+            Some(CardType::TRAP),
+            None,
+        );
+        let gauntlet_stat = gauntlet_doc
+            .all_visual_steps()
+            .into_iter()
+            .find(|s| s.sub_detail == SubActionDetail::StatGain)
+            .expect("Inzektor Gauntlet StatGain step");
+        assert_eq!(gauntlet_stat.stat_axis, StatAxis::Def);
+
+        let atkdef_doc = ygo_psct_core::compile_card_text(
+            "All monsters you control gain 500 ATK/DEF.",
+            Some(CardType::SPELL),
+            None,
+        );
+        let atkdef_stat = atkdef_doc
+            .all_visual_steps()
+            .into_iter()
+            .find(|s| s.sub_detail == SubActionDetail::StatGain)
+            .expect("ATK/DEF StatGain step");
+        assert_eq!(atkdef_stat.stat_axis, StatAxis::AtkDef);
+
+        // D3.6 & D3.7: PosFlipFaceDown on MonsterZone renders horizontal 36x26 Defense card back
+        // (and BattleDefAttack { apply_def: true } renders "USE DEF" instead of "DEF→ATK").
+        // Verified via rendered VDOM SVG inspection on Book of Moon & Superheavy Samurai Big Benkei.
+        {
+            use crate::components::card_hover_preview::tests::TestDom;
+            use dioxus::dioxus_core::VirtualDom;
+
+            #[derive(Props, Clone)]
+            struct PulseRenderHarnessProps {
+                pulse: PulseIndicator,
+            }
+            impl PartialEq for PulseRenderHarnessProps {
+                fn eq(&self, other: &Self) -> bool {
+                    self.pulse == other.pulse
+                }
+            }
+            #[component]
+            fn PulseRenderHarness(props: PulseRenderHarnessProps) -> Element {
+                rsx! { svg { {render_in_slot_effect_svg(&props.pulse)} } }
+            }
+
+            let mut bom_step = make_step(
+                StepTiming::Resolution,
+                ActionKind::ChangePosition,
+                None,
+                vec![DuelZone::MonsterZone],
+                None,
+                CountSpec::Exact(1),
+            );
+            bom_step.sub_detail = SubActionDetail::FlipFaceDown;
+            let bom_ov = build_board_overlays(&[bom_step]);
+            let mut vdom = VirtualDom::new_with_props(
+                PulseRenderHarness,
+                PulseRenderHarnessProps {
+                    pulse: bom_ov.pulses[0].clone(),
+                },
+            );
+            let mut dom = TestDom::new();
+            vdom.rebuild(&mut dom);
+            assert!(
+                !dom.find_by_attr(0, "data-card-orientation", Some("horizontal"))
+                    .is_empty(),
+                "MonsterZone PosFlipFaceDown must render horizontal Defense orientation"
+            );
+
+            let mut benkei_step = make_step(
+                StepTiming::Resolution,
+                ActionKind::BattleModifier,
+                None,
+                vec![DuelZone::MonsterZone],
+                None,
+                CountSpec::Exact(1),
+            );
+            benkei_step.sub_detail = SubActionDetail::DefensePositionAttackApplyDef;
+            let benkei_ov = build_board_overlays(&[benkei_step]);
+            let mut vdom_b = VirtualDom::new_with_props(
+                PulseRenderHarness,
+                PulseRenderHarnessProps {
+                    pulse: benkei_ov.pulses[0].clone(),
+                },
+            );
+            let mut dom_b = TestDom::new();
+            vdom_b.rebuild(&mut dom_b);
+            let text_b = dom_b.node_text(0);
+            assert!(
+                text_b.contains("USE DEF") && !text_b.contains("DEF→ATK"),
+                "BattleDefAttack(apply_def=true) must display USE DEF, got {text_b:?}"
+            );
+        }
+
+        // D3.8: Trap Monster Special Summon emits PropTrapMonsterShimmer at MonsterZone landing slot.
+        let brigandine_ct = CardType::TRAP;
+        let brigandine_doc = ygo_psct_core::compile_card_text(
+            "Special Summon this card in Defense Position as a Normal Monster (Warrior/DARK/Level 4/ATK 0/DEF 300). (This card is NOT treated as a Trap.)",
+            Some(brigandine_ct),
+            None,
+        );
+        let brigandine_steps: Vec<VisualStep> = brigandine_doc
+            .all_visual_steps()
+            .into_iter()
+            .cloned()
+            .collect();
+        let brig_ov = build_board_overlays_with_context_and_flags(
+            &[],
+            &brigandine_steps,
+            &vec![false; brigandine_steps.len()],
+            OverlayBuildContext {
+                card_type: Some(brigandine_ct),
+                ..OverlayBuildContext::default()
+            },
+        );
+        assert!(
+            brig_ov
+                .pulses
+                .iter()
+                .any(|p| p.kind == InSlotVisualKind::PropTrapMonsterShimmer
+                    && p.zone == DuelZone::MonsterZone),
+            "Trap Monster Special Summon must emit PropTrapMonsterShimmer at MonsterZone landing"
+        );
+
+        // D3.9: KeepDeckOrder (Kashtira Ogre) maps to InfoDeckOrder, NOT InfoRevealFan.
+        let mut keep_order = make_step(
+            StepTiming::Resolution,
+            ActionKind::RevealOrLook,
+            None,
+            vec![DuelZone::Deck],
+            None,
+            CountSpec::Variable,
+        );
+        keep_order.sub_detail = SubActionDetail::KeepDeckOrder;
+        let ko_ov = build_board_overlays(&[keep_order]);
+        assert_eq!(ko_ov.pulses[0].kind, InSlotVisualKind::InfoDeckOrder);
+
+        // D3.10: Number 39: Utopia Double anaphoric StatDouble after EMZ Xyz Summon anchors to EMZ Left.
+        let utopia_ct = CardType::MONSTER | CardType::XYZ | CardType::EFFECT;
+        let utopia_doc = ygo_psct_core::compile_card_text(
+            "2 Level 4 monsters\n(Quick Effect): You can detach 1 material from this card; add 1 \"Double or Nothing!\" from your Deck to your hand, then Special Summon from your Extra Deck, 1 \"Utopia\" Xyz Monster, except \"Number 39: Utopia Double\", by using this face-up card you control as material, and if you do, its ATK becomes doubled, but it cannot attack directly.",
+            Some(utopia_ct),
+            None,
+        );
+        let utopia_steps: Vec<VisualStep> =
+            utopia_doc.all_visual_steps().into_iter().cloned().collect();
+        let dbl_idx = utopia_steps
+            .iter()
+            .position(|s| s.sub_detail == SubActionDetail::StatDouble)
+            .expect("Utopia Double StatDouble step");
+        let utopia_ov = build_board_overlays_with_context(
+            &utopia_steps[..dbl_idx],
+            &utopia_steps[dbl_idx..=dbl_idx],
+        );
+        let dbl_pulse = utopia_ov
+            .pulses
+            .iter()
+            .find(|p| p.kind == InSlotVisualKind::StatDouble)
+            .expect("Utopia Double StatDouble pulse");
+        let emz_left = EMZ_SLOTS[0];
+        assert_eq!(
+            (dbl_pulse.cx, dbl_pulse.cy),
+            (emz_left.cx, emz_left.cy),
+            "Anaphoric StatDouble following EMZ Extra Deck Summon must anchor to EMZ Left"
+        );
+
+        // D3.11: Co-located ExtraNormalSummon (`NS +1`) aura shifts to an adjacent unoccupied slot
+        // when Slot 3 holds an active PulseIndicator (e.g., PropMaterialExtension `MAT+`).
+        let mut mat_ext_step = make_step(
+            StepTiming::Resolution,
+            ActionKind::CopyOrChangeProperty,
+            None,
+            vec![DuelZone::MonsterZone],
+            None,
+            CountSpec::Exact(1),
+        );
+        mat_ext_step.sub_detail = SubActionDetail::MaterialExtension;
+        mat_ext_step.from_controller = TargetController::SelfControl;
+
+        let mut ns_aura = BoardAuraState::default();
+        ns_aura.push_rule_modifier(AuraRuleModifierKind::ExtraNormalSummon);
+        let ns_ov = build_board_overlays_with_context_and_flags(
+            &[],
+            &[mat_ext_step],
+            &[false],
+            OverlayBuildContext {
+                aura_state: Some(&ns_aura),
+                ..OverlayBuildContext::default()
+            },
+        );
+        let mat_pulse = ns_ov
+            .pulses
+            .iter()
+            .find(|p| p.kind == InSlotVisualKind::PropMaterialExtension)
+            .expect("MAT+ pulse");
+        let ns_rule = ns_ov
+            .aura_overlays
+            .rule_modifiers
+            .iter()
+            .find(|r| r.kind == AuraRuleModifierKind::ExtraNormalSummon)
+            .expect("NS +1 rule aura");
+        assert!(
+            (ns_rule.cx - mat_pulse.cx).abs() >= 48,
+            "ExtraNormalSummon aura (cx={}) must shift away from co-located PulseIndicator (cx={})",
+            ns_rule.cx,
+            mat_pulse.cx
+        );
+    }
+
+    #[test]
+    fn ticket4_critic4_negate_scope_target_badges_temp_banish_column_shuffle_and_lp_origin_invariants(
+    ) {
+        use crate::components::card_hover_preview::tests::TestDom;
+        use crate::components::duel_board_aura::AuraRuleModifierKind;
+        use dioxus::dioxus_core::VirtualDom;
+        use ygo_psct_core::gist::extract_card_gist;
+        use ygo_psct_core::types::{Attribute, CardData, Race};
+
+        // D4.1: Dark Ruler No More (CountSpec::All) vs Effect Veiler (Exact(1)) vs Crazy Box (multi-zone disjunctive)
+        let drnm_doc = ygo_psct_core::compile_card_text(
+            "Negate the effects of all face-up monsters your opponent currently controls, until the end of this turn, also, for the rest of this turn after this card resolves, your opponent takes no damage. Neither player can activate monster effects in response to this card's activation.",
+            Some(CardType::SPELL),
+            None,
+        );
+        let drnm_steps: Vec<VisualStep> =
+            drnm_doc.all_visual_steps().into_iter().cloned().collect();
+        let drnm_neg = drnm_steps
+            .iter()
+            .find(|s| s.action == ActionKind::Negate)
+            .expect("DRNM Negate step");
+        let drnm_ov = build_board_overlays(std::slice::from_ref(drnm_neg));
+        let drnm_p = drnm_ov
+            .pulses
+            .iter()
+            .find(|p| p.kind == InSlotVisualKind::NegateOnBoard)
+            .expect("DRNM NegateOnBoard pulse");
+        assert!(drnm_p.is_zone_wide && drnm_p.extra_slot_xs.len() == 4);
+        let drnm_states = compute_active_zone_states(std::slice::from_ref(drnm_neg));
+        let drnm_opp_mz = drnm_states
+            .get(&BoardZoneKey::new(
+                BoardSide::Opponent,
+                DuelZone::MonsterZone,
+            ))
+            .expect("DRNM Opp MZ active");
+        assert!(drnm_opp_mz.is_from);
+        assert_eq!(drnm_opp_mz.badge_label.as_deref(), Some("NEG ALL"));
+
+        let veiler_doc = ygo_psct_core::compile_card_text(
+            "During your opponent's Main Phase (Quick Effect): You can send this card from your hand to the GY, then target 1 Effect Monster your opponent controls; negate the effects of that face-up monster your opponent controls, until the end of this turn.",
+            Some(CardType::MONSTER | CardType::EFFECT),
+            None,
+        );
+        let veiler_steps: Vec<VisualStep> =
+            veiler_doc.all_visual_steps().into_iter().cloned().collect();
+        let veiler_tgt_idx = veiler_steps
+            .iter()
+            .position(|s| s.action == ActionKind::Target)
+            .expect("Veiler Target step");
+        let veiler_neg_idx = veiler_steps
+            .iter()
+            .position(|s| s.action == ActionKind::Negate)
+            .expect("Veiler Negate step");
+        let veiler_neg_ov = build_board_overlays_with_context(
+            &veiler_steps[..veiler_neg_idx],
+            &veiler_steps[veiler_neg_idx..=veiler_neg_idx],
+        );
+        let veiler_neg_p = veiler_neg_ov
+            .pulses
+            .iter()
+            .find(|p| p.kind == InSlotVisualKind::NegateOnBoard)
+            .expect("Veiler NegateOnBoard pulse");
+        assert!(!veiler_neg_p.is_zone_wide && veiler_neg_p.extra_slot_xs.is_empty());
+        let veiler_neg_states = compute_active_zone_states_with_context(
+            &veiler_steps[..veiler_neg_idx],
+            &veiler_steps[veiler_neg_idx..=veiler_neg_idx],
+        );
+        let veiler_opp_mz = veiler_neg_states
+            .get(&BoardZoneKey::new(
+                BoardSide::Opponent,
+                DuelZone::MonsterZone,
+            ))
+            .expect("Veiler Opp MZ entry");
+        assert!(
+            !veiler_opp_mz.is_from,
+            "Single-card Effect Veiler negate must not light full 5-slot container as zone-from"
+        );
+        assert_eq!(veiler_opp_mz.badge_label.as_deref(), Some("NEGATE"));
+
+        // Multi-zone single-card Negate (Crazy Box Outcome 4) gets disjunctive `1? OR`
+        let mut crazy_neg = make_step(
+            StepTiming::Resolution,
+            ActionKind::Negate,
+            None,
+            vec![DuelZone::Field],
+            None,
+            CountSpec::Exact(1),
+        );
+        crazy_neg.from_controller = TargetController::AllOnField;
+        crazy_neg.affected_controller = TargetController::AllOnField;
+        let crazy_states = compute_active_zone_states(&[crazy_neg]);
+        assert!(crazy_states.len() >= 2);
+        for st in crazy_states.values() {
+            assert!(st.is_disjunctive_choice);
+            assert_eq!(st.badge_label.as_deref(), Some("1? OR"));
+        }
+
+        // D4.2 & D4.3: Target steps emit "Target" / "Target ×5" / "Target ≤2" (never "Cost: Target"),
+        // Pot of Avarice renders "×5" on TargetCrosshair & "TGT ×5", Twin Twisters expands to 2 slots,
+        // and Scrap Dragon marks [MZ, ST] with disjunctive "1? OR".
+        let veiler_tgt_ov = build_board_overlays_with_context(
+            &veiler_steps[..veiler_tgt_idx],
+            &veiler_steps[veiler_tgt_idx..=veiler_tgt_idx],
+        );
+        assert_eq!(veiler_tgt_ov.pulses[0].badge_text, "Target");
+
+        let mut avarice_tgt = make_step(
+            StepTiming::Target,
+            ActionKind::Target,
+            None,
+            vec![DuelZone::GY],
+            None,
+            CountSpec::Exact(5),
+        );
+        avarice_tgt.from_controller = TargetController::SelfControl;
+        let avarice_ov = build_board_overlays(&[avarice_tgt.clone()]);
+        assert_eq!(avarice_ov.pulses[0].badge_text, "Target ×5");
+        let avarice_states = compute_active_zone_states(&[avarice_tgt]);
+        assert_eq!(
+            avarice_states
+                .get(&BoardZoneKey::new(BoardSide::Player, DuelZone::GY))
+                .and_then(|s| s.badge_label.as_deref()),
+            Some("TGT ×5")
+        );
+        {
+            #[derive(Props, Clone)]
+            struct TgtHarnessProps {
+                pulse: PulseIndicator,
+            }
+            impl PartialEq for TgtHarnessProps {
+                fn eq(&self, other: &Self) -> bool {
+                    self.pulse == other.pulse
+                }
+            }
+            #[component]
+            fn TgtHarness(props: TgtHarnessProps) -> Element {
+                rsx! { svg { {render_in_slot_effect_svg(&props.pulse)} } }
+            }
+            let mut vdom = VirtualDom::new_with_props(
+                TgtHarness,
+                TgtHarnessProps {
+                    pulse: avarice_ov.pulses[0].clone(),
+                },
+            );
+            let mut dom = TestDom::new();
+            vdom.rebuild(&mut dom);
+            assert!(
+                dom.node_text(0).contains("×5"),
+                "Pot of Avarice TargetCrosshair must display ×5 sub-badge"
+            );
+        }
+
+        let mut tt_tgt = make_step(
+            StepTiming::Target,
+            ActionKind::Target,
+            None,
+            vec![DuelZone::SpellTrapZone],
+            None,
+            CountSpec::UpTo(2),
+        );
+        tt_tgt.from_controller = TargetController::OpponentControl;
+        let tt_ov = build_board_overlays(&[tt_tgt]);
+        assert_eq!(tt_ov.pulses[0].badge_text, "Target ≤2");
+        assert_eq!(tt_ov.pulses[0].extra_slot_xs.len(), 1);
+
+        let mut scrap_tgt = make_step(
+            StepTiming::Target,
+            ActionKind::Target,
+            None,
+            vec![DuelZone::Field],
+            None,
+            CountSpec::Exact(1),
+        );
+        scrap_tgt.from_controller = TargetController::SelfControl;
+        let scrap_states = compute_active_zone_states(&[scrap_tgt]);
+        for z in [DuelZone::MonsterZone, DuelZone::SpellTrapZone] {
+            let st = scrap_states
+                .get(&BoardZoneKey::new(BoardSide::Player, z))
+                .expect("Scrap Dragon candidate zone");
+            assert!(st.is_disjunctive_choice);
+            assert_eq!(st.badge_label.as_deref(), Some("1? OR"));
+        }
+
+        // D4.4: PSY-Framelord Omega Tab 1 `.visual-steps-list` filters hidden TemporaryBanishReturn
+        // rows so it renders 1 row matching the HUD & scrubber (`Step 1 of 1`).
+        {
+            let omega_ct = CardType::MONSTER | CardType::SYNCHRO | CardType::EFFECT;
+            let omega_desc = "1 Tuner + 1+ non-Tuner monsters\nOnce per turn, during the Main Phase (Quick Effect): You can banish both this face-up card from the field and 1 random card from your opponent's hand, face-up, until your next Standby Phase.";
+            let omega_doc = ygo_psct_core::compile_card_text(omega_desc, Some(omega_ct), None);
+            let omega_steps: Vec<VisualStep> =
+                omega_doc.all_visual_steps().into_iter().cloned().collect();
+            let omega_card = CardData {
+                id: 74586817,
+                alias: 0,
+                conditional_alias: None,
+                name: "PSY-Framelord Omega".to_string(),
+                card_type: omega_ct,
+                atk: 2800,
+                def: 2200,
+                level: 8,
+                race: Race::empty(),
+                attribute: Attribute::empty(),
+                setcode: 0,
+                desc: omega_desc.to_string(),
+                art: None,
+                release_date: 0,
+            };
+            let omega_gist = extract_card_gist(&omega_card, &omega_doc, &omega_steps);
+            let mini_idx = Rc::new(CardIndex::from_cards_and_archetypes(
+                vec![omega_card],
+                Vec::new(),
+            ));
+
+            #[derive(Props, Clone)]
+            struct OmegaHarnessProps {
+                steps: Rc<[VisualStep]>,
+                doc: Rc<CardDocument>,
+                gist: Rc<CardGist>,
+                idx: Rc<CardIndex>,
+            }
+            impl PartialEq for OmegaHarnessProps {
+                fn eq(&self, other: &Self) -> bool {
+                    Rc::ptr_eq(&self.steps, &other.steps)
+                }
+            }
+            #[component]
+            fn OmegaHarness(props: OmegaHarnessProps) -> Element {
+                let active_step_idx = use_signal(|| Some(0usize));
+                let active_step_range = use_signal(|| (0usize, props.steps.len()));
+                let active_query = use_signal(|| None::<ActiveRequirementQuery>);
+                let is_playing = use_signal(|| false);
+                let card_index = use_signal(|| Rc::clone(&props.idx));
+                rsx! {
+                    DuelBoardView {
+                        visual_steps: props.steps,
+                        active_step_idx,
+                        active_step_range,
+                        active_query,
+                        is_playing,
+                        card_id: 74586817,
+                        card_name: "PSY-Framelord Omega".to_string(),
+                        card_type: Some(CardType::MONSTER | CardType::SYNCHRO | CardType::EFFECT),
+                        document: Some(props.doc),
+                        gist: Some(props.gist),
+                        card_index: Some(card_index),
+                    }
+                }
+            }
+
+            let mut vdom = VirtualDom::new_with_props(
+                OmegaHarness,
+                OmegaHarnessProps {
+                    steps: Rc::from(omega_steps),
+                    doc: Rc::new(omega_doc),
+                    gist: Rc::new(omega_gist),
+                    idx: mini_idx,
+                },
+            );
+            let mut dom = TestDom::new();
+            vdom.rebuild(&mut dom);
+            let list_id = dom.find_by_attr(0, "id", Some("visual-steps-list"))[0];
+            assert_eq!(
+                dom.find_by_class(list_id, "visual-step-card").len(),
+                1,
+                "PSY-Framelord Omega .visual-steps-list must filter paired TemporaryBanishReturn rows"
+            );
+        }
+
+        // D4.5: Infinite Impermanence Step 3 suppresses full-width zone-from highlight on both S/T
+        // zones (`COL NEG`) and shifts `TrapFromHand` lightning bolt clear of the column X-seal.
+        let imp_ct = CardType::TRAP;
+        let imp_desc = "Target 1 face-up monster your opponent controls; negate its effects (until the end of this turn), then, if this card was Set before activation and is on the field at resolution, for the rest of this turn all other Spell/Trap effects in this column are negated. If you control no cards, you can activate this card from your hand.";
+        let imp_doc = ygo_psct_core::compile_card_text(imp_desc, Some(imp_ct), None);
+        let imp_steps: Vec<VisualStep> = imp_doc.all_visual_steps().into_iter().cloned().collect();
+        let imp_card = CardData {
+            id: 10045474,
+            alias: 0,
+            conditional_alias: None,
+            name: "Infinite Impermanence".to_string(),
+            card_type: imp_ct,
+            atk: 0,
+            def: 0,
+            level: 0,
+            race: Race::empty(),
+            attribute: Attribute::empty(),
+            setcode: 0,
+            desc: imp_desc.to_string(),
+            art: None,
+            release_date: 0,
+        };
+        let imp_gist = extract_card_gist(&imp_card, &imp_doc, &imp_steps);
+        let imp_starts = collect_effect_step_starts(&imp_doc);
+        let imp_col_idx = imp_steps
+            .iter()
+            .rposition(|s| s.action == ActionKind::Negate)
+            .expect("Imperm column negate step");
+        let imp_aura = extract_board_aura_state(
+            Some(&imp_doc),
+            Some(&imp_gist),
+            &imp_steps,
+            Some(imp_ct),
+            (imp_col_idx, 1),
+        );
+        let imp_ctx = OverlayBuildContext {
+            range_start: imp_col_idx,
+            card_type: Some(imp_ct),
+            effect_step_starts: &imp_starts,
+            aura_state: Some(&imp_aura),
+            ..OverlayBuildContext::default()
+        };
+        let imp_states = compute_active_zone_states_with_full_context(
+            &imp_steps[..imp_col_idx],
+            &imp_steps[imp_col_idx..=imp_col_idx],
+            &[false],
+            imp_ctx,
+        );
+        for side in [BoardSide::Player, BoardSide::Opponent] {
+            let st = imp_states
+                .get(&BoardZoneKey::new(side, DuelZone::SpellTrapZone))
+                .expect("Imperm S/T entry");
+            assert!(
+                !st.is_from,
+                "NegateColumnBeam must not apply full-width zone-from highlight on {side:?} S/T"
+            );
+            assert_eq!(st.badge_label.as_deref(), Some("COL NEG"));
+        }
+        let imp_ov = build_board_overlays_with_context_and_flags(
+            &imp_steps[..imp_col_idx],
+            &imp_steps[imp_col_idx..=imp_col_idx],
+            &[false],
+            imp_ctx,
+        );
+        let col_p = imp_ov
+            .pulses
+            .iter()
+            .find(|p| p.kind == InSlotVisualKind::NegateColumnBeam && p.side == BoardSide::Player)
+            .expect("Imperm Player NegateColumnBeam pulse");
+        if let Some(tfh) = imp_ov
+            .aura_overlays
+            .rule_modifiers
+            .iter()
+            .find(|r| r.kind == AuraRuleModifierKind::TrapFromHand)
+        {
+            assert!(
+                (tfh.cx - col_p.cx).abs() >= 48,
+                "TrapFromHand lightning bolt (cx={}) must clear NegateColumnBeam X-seal (cx={})",
+                tfh.cx,
+                col_p.cx
+            );
+        }
+
+        // D4.6: Same-zone Set -> PosFlipFaceDown + "SET" badge (not GenericPulse / "+1"),
+        //       and ShuffleDeck -> InfoDeckShuffle (not GenericPulse).
+        let mut same_zone_set = make_step(
+            StepTiming::Resolution,
+            ActionKind::Move,
+            Some(MoveReason::Set),
+            vec![DuelZone::SpellTrapZone],
+            Some(DuelZone::SpellTrapZone),
+            CountSpec::Exact(1),
+        );
+        same_zone_set.is_face_down = true;
+        same_zone_set.from_controller = TargetController::SelfControl;
+        same_zone_set.to_controller = TargetController::SelfControl;
+        let set_states = compute_active_zone_states(&[same_zone_set.clone()]);
+        assert_eq!(
+            set_states
+                .get(&BoardZoneKey::new(
+                    BoardSide::Player,
+                    DuelZone::SpellTrapZone
+                ))
+                .and_then(|s| s.badge_label.as_deref()),
+            Some("SET")
+        );
+        let set_ov = build_board_overlays(&[same_zone_set]);
+        if !set_ov.pulses.is_empty() {
+            assert_eq!(set_ov.pulses[0].kind, InSlotVisualKind::PosFlipFaceDown);
+        }
+
+        let mut shuffle_step = make_step(
+            StepTiming::Resolution,
+            ActionKind::DeclareOrRule,
+            None,
+            vec![DuelZone::Deck],
+            None,
+            CountSpec::Exact(1),
+        );
+        shuffle_step.sub_detail = SubActionDetail::ShuffleDeck;
+        let shuf_ov = build_board_overlays(&[shuffle_step]);
+        assert_eq!(shuf_ov.pulses[0].kind, InSlotVisualKind::InfoDeckShuffle);
+
+        // D4.7: Burn & PayCost LP trajectory endpoints derive from structured origin context:
+        //       GY origin -> Player GY center; Trap -> Player S/T center; Hand/GY PayCost -> Player Hand center.
+        let gy_spec = board_zone_spec(BoardSide::Player, DuelZone::GY);
+        let st_spec = board_zone_spec(BoardSide::Player, DuelZone::SpellTrapZone);
+        let hand_spec = board_zone_spec(BoardSide::Player, DuelZone::Hand);
+
+        let mut burn_step = make_step(
+            StepTiming::Resolution,
+            ActionKind::DamageLP,
+            None,
+            vec![],
+            None,
+            CountSpec::Exact(1),
+        );
+        burn_step.affected_controller = TargetController::OpponentControl;
+        burn_step.lp_amount = LpAmountSpec::Exact(1200);
+
+        let mut gy_aura = BoardAuraState::default();
+        gy_aura.push_origin_beacon(SelfOriginKind::Gy);
+        let gy_burn_ov = build_board_overlays_with_context_and_flags(
+            &[],
+            std::slice::from_ref(&burn_step),
+            &[false],
+            OverlayBuildContext {
+                card_type: Some(CardType::MONSTER | CardType::EFFECT),
+                aura_state: Some(&gy_aura),
+                ..OverlayBuildContext::default()
+            },
+        );
+        let gy_prefix = format!("M {} {} ", gy_spec.x + gy_spec.w / 2, gy_spec.slot_cy);
+        assert!(
+            gy_burn_ov.lp_trajectories[0].d_path.starts_with(&gy_prefix),
+            "GY-origin Burn must launch from Player GY center ({gy_prefix}), got {}",
+            gy_burn_ov.lp_trajectories[0].d_path
+        );
+
+        let trap_burn_ov = build_board_overlays_with_context_and_flags(
+            &[],
+            std::slice::from_ref(&burn_step),
+            &[false],
+            OverlayBuildContext {
+                card_type: Some(CardType::TRAP),
+                ..OverlayBuildContext::default()
+            },
+        );
+        let st_prefix = format!("M {} {} ", st_spec.x + st_spec.w / 2, st_spec.slot_cy);
+        assert!(
+            trap_burn_ov.lp_trajectories[0]
+                .d_path
+                .starts_with(&st_prefix),
+            "Trap Burn (Magic Cylinder) must launch from Player S/T center ({st_prefix}), got {}",
+            trap_burn_ov.lp_trajectories[0].d_path
+        );
+
+        let mut pay_step = make_step(
+            StepTiming::Cost,
+            ActionKind::PayLP,
+            None,
+            vec![],
+            None,
+            CountSpec::Exact(1),
+        );
+        pay_step.affected_controller = TargetController::SelfControl;
+        pay_step.lp_amount = LpAmountSpec::HalfLp;
+        let mut hand_gy_aura = BoardAuraState::default();
+        hand_gy_aura.push_origin_beacon(SelfOriginKind::Hand);
+        hand_gy_aura.push_origin_beacon(SelfOriginKind::Gy);
+        let pay_ov = build_board_overlays_with_context_and_flags(
+            &[],
+            &[pay_step],
+            &[false],
+            OverlayBuildContext {
+                card_type: Some(CardType::MONSTER | CardType::EFFECT),
+                aura_state: Some(&hand_gy_aura),
+                ..OverlayBuildContext::default()
+            },
+        );
+        let hand_suffix = format!(" {} {}", hand_spec.x + hand_spec.w / 2, hand_spec.slot_cy);
+        assert!(
+            pay_ov.lp_trajectories[0].d_path.ends_with(&hand_suffix),
+            "Hand/GY PayCost (Destrudo) must terminate at Player Hand center ({hand_suffix}), got {}",
+            pay_ov.lp_trajectories[0].d_path
+        );
+    }
+
+    #[test]
+    fn pass2_ticket6_underworld_goddess_material_trails_link_emz_and_equips() {
+        use crate::components::duel_board_aura::tests::compile_with_gist;
+        let emz_left = EMZ_SLOTS[0];
+        let player_mz = board_zone_spec(BoardSide::Player, DuelZone::MonsterZone);
+
+        // 1. Underworld Goddess Effect 1 (Steps 1-2 Same Time): MAT+ and Send share the EXACT same Opp MZ slot,
+        //    and ONLY Player EMZ Left lights up (Opponent EMZ Right stays unlit).
+        {
+            let ct = CardType::MONSTER | CardType::LINK | CardType::EFFECT;
+            let desc = "4+ Effect Monsters\nYou can also use 1 monster your opponent controls as material to Link Summon this card. If this card is Link Summoned: You can negate the effects of all face-up monsters your opponent currently controls. This Link Summoned card is unaffected by your opponent's activated effects, unless they target this card.";
+            let (doc, gist, steps) =
+                compile_with_gist("Underworld Goddess of the Closed World", desc, ct);
+            assert!(steps.len() >= 2);
+            let aura = extract_board_aura_state(Some(&doc), Some(&gist), &steps, Some(ct), (0, 2));
+            let ov = build_board_overlays_with_context_and_flags(
+                &[],
+                &steps[0..2],
+                &[false, false],
+                OverlayBuildContext {
+                    card_type: Some(ct),
+                    aura_state: Some(&aura),
+                    ..OverlayBuildContext::default()
+                },
+            );
+            let mat_pulse = ov
+                .pulses
+                .iter()
+                .find(|p| p.side == BoardSide::Opponent && p.zone == DuelZone::MonsterZone)
+                .expect("Underworld Goddess Eff 1 must render Opp MZ MAT+ pulse");
+            let send_arc = ov
+                .arcs
+                .iter()
+                .find(|a| a.src_side == BoardSide::Opponent && a.src_zone == DuelZone::MonsterZone)
+                .expect("Underworld Goddess Eff 1 must render Opp MZ Send arc");
+            assert_eq!(
+                (mat_pulse.cx, mat_pulse.cy),
+                (send_arc.src_x, send_arc.src_y),
+                "MAT+ pulse and companion Send arrow must anchor on the EXACT same Opp MZ card slot"
+            );
+            assert!(
+                is_emz_slot_lit(ov.emz_slot_active, &ov.emz_summon_accent, 0),
+                "Underworld Goddess EMZ Left must light up"
+            );
+            assert!(
+                !is_emz_slot_lit(ov.emz_slot_active, &ov.emz_summon_accent, 1),
+                "Underworld Goddess Opponent EMZ Right must NOT light up"
+            );
+        }
+
+        // 2. Super Polymerization (Steps 2-3 Same Time): material trails match companion Send slots
+        //    AND OPP MZ / MAIN MZ have symmetric disjunctive zone states.
+        {
+            let ct = CardType::SPELL | CardType::QUICKPLAY;
+            let desc = "Discard 1 card; Fusion Summon 1 Fusion Monster from your Extra Deck, using monsters from either field as material. Neither player can activate cards or effects in response to this card's activation.";
+            let (_, _, steps) = compile_with_gist("Super Polymerization", desc, ct);
+            assert!(steps.len() >= 3);
+            let slice = &steps[1..3];
+            let flags = vec![false; slice.len()];
+            let ctx = OverlayBuildContext {
+                range_start: 1,
+                card_type: Some(ct),
+                ..OverlayBuildContext::default()
+            };
+            let ov = build_board_overlays_with_context_and_flags(&steps[..1], slice, &flags, ctx);
+            let fusion_arc = ov
+                .arcs
+                .iter()
+                .find(|a| a.src_zone == DuelZone::ExtraDeck)
+                .expect("Super Poly must emit ExtraDeck -> EMZ Fusion arc");
+            assert!(!fusion_arc.material_trails.is_empty());
+            for trail in &fusion_arc.material_trails {
+                // Every trail must depart from center Slot 3 (x = 360), matching companion Send arrows.
+                assert!(
+                    trail
+                        .d_path
+                        .starts_with(&format!("M {} ", PLAYER_5SLOT_X[2])),
+                    "Super Poly material trail must align with companion Send slot (x=360), got {}",
+                    trail.d_path
+                );
+            }
+            for arc in ov
+                .arcs
+                .iter()
+                .filter(|a| a.src_zone == DuelZone::MonsterZone)
+            {
+                assert_eq!(
+                    arc.src_x, PLAYER_5SLOT_X[2],
+                    "Super Poly companion Send arrow must depart from center Slot 3"
+                );
+            }
+            let zstates =
+                compute_active_zone_states_with_full_context(&steps[..1], slice, &flags, ctx);
+            let opp_mz = zstates
+                .get(&BoardZoneKey::new(
+                    BoardSide::Opponent,
+                    DuelZone::MonsterZone,
+                ))
+                .expect("Super Poly must activate Opp MZ");
+            let player_mz = zstates
+                .get(&BoardZoneKey::new(BoardSide::Player, DuelZone::MonsterZone))
+                .expect("Super Poly must activate Player MZ");
+            assert_eq!(
+                opp_mz.is_disjunctive_choice, player_mz.is_disjunctive_choice,
+                "Super Poly Opp MZ and Player MZ must have symmetric disjunctive state"
+            );
+            assert_eq!(
+                opp_mz.badge_label, player_mz.badge_label,
+                "Super Poly Opp MZ and Player MZ must have symmetric delta badge"
+            );
+        }
+
+        // 3. Branded Fusion (Steps 1-2 Same Time): EMZ summon does not inflate Player MZ port_totals
+        {
+            let ct = CardType::SPELL;
+            let desc = "Fusion Summon 1 Fusion Monster that mentions \"Fallen of Albaz\" as material from your Extra Deck, using 2 monsters including \"Fallen of Albaz\" as material from your hand, Deck, or field.";
+            let (_, _, steps) = compile_with_gist("Branded Fusion", desc, ct);
+            assert!(steps.len() >= 2);
+            let slice = &steps[0..2];
+            let flags = vec![false; slice.len()];
+            let ov = build_board_overlays_with_context_and_flags(
+                &[],
+                slice,
+                &flags,
+                OverlayBuildContext {
+                    card_type: Some(ct),
+                    ..OverlayBuildContext::default()
+                },
+            );
+            assert_eq!(
+                ov.port_totals[board_zone_spec_index(BoardSide::Player, DuelZone::MonsterZone)],
+                1,
+                "EMZ-anchored Branded Fusion summon must NOT inflate Player MZ port_totals"
+            );
+        }
+
+        // 4. Linkuriboh: self-Tribute departs from EMZ Left and does NOT highlight MAIN MONSTER ZONES -1
+        {
+            let ct = CardType::MONSTER | CardType::LINK | CardType::EFFECT;
+            let desc = "1 Level 1 Monster\nWhen an opponent's monster declares an attack: You can Tribute this card; change that opponent's monster's ATK to 0, until the end of this turn.";
+            let (_, _, steps) = compile_with_gist("Linkuriboh", desc, ct);
+            let tribute_idx = steps
+                .iter()
+                .position(|s| s.move_reason == Some(MoveReason::Tribute) && s.targets_self)
+                .expect("Linkuriboh must have self-Tribute step");
+            let ctx = OverlayBuildContext {
+                range_start: tribute_idx,
+                card_type: Some(ct),
+                ..OverlayBuildContext::default()
+            };
+            let ov = build_board_overlays_with_context_and_flags(
+                &steps[..tribute_idx],
+                &steps[tribute_idx..=tribute_idx],
+                &[false],
+                ctx,
+            );
+            let trib_arc = ov
+                .arcs
+                .iter()
+                .find(|a| a.kind == TransitionVisualKind::Tribute)
+                .expect("Linkuriboh must render Tribute arc");
+            assert_eq!((trib_arc.src_x, trib_arc.src_y), (emz_left.cx, emz_left.cy));
+            assert!(ov.emz_slot_active[0] && !ov.emz_slot_active[1]);
+            let zstates = compute_active_zone_states_with_full_context(
+                &steps[..tribute_idx],
+                &steps[tribute_idx..=tribute_idx],
+                &[false],
+                ctx,
+            );
+            assert!(
+                !zstates.contains_key(&BoardZoneKey::new(BoardSide::Player, DuelZone::MonsterZone)),
+                "Linkuriboh EMZ self-Tribute must NOT stamp MAIN MONSTER ZONES -1"
+            );
+        }
+
+        // 5. Link Monster Equip tether separation (`Relinquished Anima` & `Fiendsmith's Requiem`)
+        {
+            let ct = CardType::MONSTER | CardType::LINK | CardType::EFFECT;
+            let desc = "1 Level 1 monster, except a Token\nYou can target 1 face-up monster this card points to; equip that face-up monster to this card (max. 1).";
+            let (_, _, steps) = compile_with_gist("Relinquished Anima", desc, ct);
+            let equip_idx = steps
+                .iter()
+                .position(|s| s.move_reason == Some(MoveReason::Equip))
+                .expect("Relinquished Anima must have Equip step");
+            let ov = build_board_overlays_with_context_and_flags(
+                &steps[..equip_idx],
+                &steps[equip_idx..=equip_idx],
+                &[false],
+                OverlayBuildContext {
+                    range_start: equip_idx,
+                    card_type: Some(ct),
+                    ..OverlayBuildContext::default()
+                },
+            );
+            let eq_arc = ov
+                .arcs
+                .iter()
+                .find(|a| a.kind == TransitionVisualKind::Equip)
+                .expect("Relinquished Anima must render Equip arc");
+            assert_eq!(
+                eq_arc.equip_tether,
+                Some((emz_left.cx, emz_left.cy)),
+                "Relinquished Anima Equip tether must anchor to EMZ Left, distinct from source MMZ slot"
+            );
+            assert_ne!((eq_arc.src_x, eq_arc.src_y), (emz_left.cx, emz_left.cy));
+        }
+        {
+            let ct = CardType::MONSTER | CardType::LINK | CardType::EFFECT;
+            let desc = "1 non-Link LIGHT Fiend monster\nYou can target 1 \"Fiendsmith\" non-Link Monster you control; equip this card from your field or GY to that monster you control as an Equip Spell that gives it 600 ATK.";
+            let (_, _, steps) = compile_with_gist("Fiendsmith's Requiem", desc, ct);
+            let equip_idx = steps
+                .iter()
+                .position(|s| s.move_reason == Some(MoveReason::Equip))
+                .expect("Fiendsmith's Requiem must have Equip step");
+            let ov = build_board_overlays_with_context_and_flags(
+                &steps[..equip_idx],
+                &steps[equip_idx..=equip_idx],
+                &[false],
+                OverlayBuildContext {
+                    range_start: equip_idx,
+                    card_type: Some(ct),
+                    ..OverlayBuildContext::default()
+                },
+            );
+            let eq_arc = ov
+                .arcs
+                .iter()
+                .find(|a| a.kind == TransitionVisualKind::Equip)
+                .expect("Fiendsmith's Requiem must render Equip arc");
+            assert_eq!(
+                eq_arc.equip_tether,
+                Some((PLAYMAT_CENTER_X, player_mz.slot_cy)),
+                "Fiendsmith's Requiem Equip tether must anchor to the non-Link host in MMZ Slot 3"
+            );
+            let mz_src = ov
+                .or_junctions
+                .iter()
+                .flat_map(|j| j.feeders.iter())
+                .find(|f| f.src_zone == DuelZone::MonsterZone)
+                .map(|f| (f.src_x, f.src_y))
+                .or_else(|| {
+                    ov.arcs
+                        .iter()
+                        .find(|a| {
+                            a.src_zone == DuelZone::MonsterZone
+                                && a.kind == TransitionVisualKind::Equip
+                        })
+                        .map(|a| (a.src_x, a.src_y))
+                })
+                .expect("Fiendsmith's Requiem must depart from Player MonsterZone (anchored to EMZ Left)");
+            assert_eq!(
+                mz_src,
+                (emz_left.cx, emz_left.cy),
+                "Fiendsmith's Requiem field equip origin must depart from EMZ Left (distinct from MMZ Slot 3 host)"
+            );
+        }
+    }
+
+    #[test]
+    fn pass2_ticket7_continuity_droplet_multislot_hand_mat_and_utopia_double() {
+        use crate::components::duel_board_aura::tests::compile_with_gist;
+        let emz_left = EMZ_SLOTS[0];
+        let player_mz = board_zone_spec(BoardSide::Player, DuelZone::MonsterZone);
+        let opp_mz = board_zone_spec(BoardSide::Opponent, DuelZone::MonsterZone);
+
+        // 1. Underworld Goddess Effect 1 companion Send propagates Exact(1) count
+        {
+            let ct = CardType::MONSTER | CardType::LINK | CardType::EFFECT;
+            let desc = "4+ Effect Monsters\nYou can also use 1 monster your opponent controls as material to Link Summon this card. If this card is Link Summoned: You can negate the effects of all face-up monsters your opponent currently controls.";
+            let (_, _, steps) =
+                compile_with_gist("Underworld Goddess of the Closed World", desc, ct);
+            let comp = steps
+                .iter()
+                .find(|s| s.sub_detail == SubActionDetail::CompanionMaterialMove)
+                .expect("Underworld Goddess must emit CompanionMaterialMove");
+            assert_eq!(
+                comp.count,
+                CountSpec::Exact(1),
+                "Underworld Goddess '1 monster your opponent controls' must propagate Exact(1)"
+            );
+        }
+
+        // 2. Giant Kra-Corn, Phantom of Chaos, Destrudo same-card continuity
+        {
+            let ct = CardType::MONSTER | CardType::EFFECT;
+            let desc = "When an opponent's monster declares an attack: You can Special Summon this card from your hand in Defense Position, and if you do, change the attack target to this card, and perform damage calculation.";
+            let (_, _, steps) = compile_with_gist("Giant Kra-Corn", desc, ct);
+            let ss_idx = steps
+                .iter()
+                .position(|s| s.move_reason == Some(MoveReason::SpecialSummon))
+                .expect("Giant Kra-Corn Special Summon step");
+            let slice = &steps[ss_idx..];
+            let flags = vec![false; slice.len()];
+            let ov = build_board_overlays_with_context_and_flags(
+                &steps[..ss_idx],
+                slice,
+                &flags,
+                OverlayBuildContext {
+                    range_start: ss_idx,
+                    card_type: Some(ct),
+                    ..OverlayBuildContext::default()
+                },
+            );
+            let ss_arc = ov
+                .arcs
+                .iter()
+                .find(|a| a.dst_zone == DuelZone::MonsterZone)
+                .expect("Giant Kra-Corn summon arc");
+            let redirect_p = ov
+                .pulses
+                .iter()
+                .find(|p| p.kind == InSlotVisualKind::BattleRedirectOrLock)
+                .expect("Giant Kra-Corn BattleRedirectOrLock pulse");
+            assert_eq!(
+                (ss_arc.dst_x, ss_arc.dst_y),
+                (redirect_p.cx, redirect_p.base_cy),
+                "Giant Kra-Corn Summon and Redirect Attack Target must share the exact same MZ slot"
+            );
+        }
+        {
+            let ct = CardType::MONSTER | CardType::EFFECT;
+            let desc = "Once per turn: You can target 1 Effect Monster in your GY; banish that target, and if you do, until the End Phase, this card's name and original ATK become that monster's name and original ATK, and replace this effect with that monster's original effects.";
+            let (_, _, steps) = compile_with_gist("Phantom of Chaos", desc, ct);
+            let stat_idx = steps
+                .iter()
+                .position(|s| s.action == ActionKind::ChangeStat)
+                .expect("Phantom of Chaos StatBecome step");
+            let slice = &steps[stat_idx..];
+            let flags = vec![false; slice.len()];
+            let ov = build_board_overlays_with_context_and_flags(
+                &steps[..stat_idx],
+                slice,
+                &flags,
+                OverlayBuildContext {
+                    range_start: stat_idx,
+                    card_type: Some(ct),
+                    ..OverlayBuildContext::default()
+                },
+            );
+            let stat_p = ov
+                .pulses
+                .iter()
+                .find(|p| p.kind == InSlotVisualKind::StatBecome)
+                .expect("Phantom of Chaos =VAL pulse");
+            let copy_p = ov
+                .pulses
+                .iter()
+                .find(|p| p.kind == InSlotVisualKind::CopyEffect)
+                .expect("Phantom of Chaos COPY pulse");
+            assert_eq!(
+                stat_p.cx, copy_p.cx,
+                "Phantom of Chaos =VAL and COPY must co-locate on the exact same card slot"
+            );
+            assert!(stat_p.is_colocated_stack && copy_p.is_colocated_stack);
+        }
+        {
+            let ct = CardType::MONSTER | CardType::EFFECT | CardType::TUNER;
+            let desc = "If this card is in your hand or GY: You can pay half your LP, then target 1 Level 6 or lower monster you control; Special Summon this card, and if you do, this card's Level is reduced by the Level of the targeted monster, also place this card on the bottom of the Deck if it leaves the field.";
+            let (_, _, steps) = compile_with_gist("Destrudo the Lost Dragon's Frisson", desc, ct);
+            let ss_idx = steps
+                .iter()
+                .position(|s| s.move_reason == Some(MoveReason::SpecialSummon))
+                .expect("Destrudo Special Summon step");
+            let slice = &steps[ss_idx..];
+            let flags = vec![false; slice.len()];
+            let ov = build_board_overlays_with_context_and_flags(
+                &steps[..ss_idx],
+                slice,
+                &flags,
+                OverlayBuildContext {
+                    range_start: ss_idx,
+                    card_type: Some(ct),
+                    ..OverlayBuildContext::default()
+                },
+            );
+            for arc in ov
+                .arcs
+                .iter()
+                .filter(|a| a.dst_zone == DuelZone::MonsterZone)
+            {
+                assert_eq!(
+                    arc.dst_x, PLAYER_5SLOT_X[2],
+                    "Destrudo Hand/GY summon arcs must converge onto center Slot 3"
+                );
+            }
+            let lvl_p = ov
+                .pulses
+                .iter()
+                .find(|p| p.zone == DuelZone::MonsterZone)
+                .expect("Destrudo LevelDecrease pulse");
+            assert_eq!(lvl_p.cx, PLAYER_5SLOT_X[2]);
+            let deck_arc = ov
+                .arcs
+                .iter()
+                .find(|a| a.dst_zone == DuelZone::Deck)
+                .expect("Destrudo bottom-of-Deck drawback arc");
+            assert_eq!(
+                deck_arc.src_x, PLAYER_5SLOT_X[2],
+                "Destrudo bottom-of-Deck drawback must depart from the exact same Slot 3"
+            );
+        }
+
+        // 3. Forbidden Droplet: SINGLE unshifted duel-nontarget-outline centered at opp_mz.slot_cy
+        {
+            let ct = CardType::SPELL | CardType::QUICKPLAY;
+            let desc = "Send any number of other cards from your hand and/or field to the GY; choose that many Effect Monsters your opponent controls, and until the end of this turn, their ATK is halved, also their effects are negated.";
+            let (_, _, steps) = compile_with_gist("Forbidden Droplet", desc, ct);
+            let halve_idx = steps
+                .iter()
+                .position(|s| s.sub_detail == SubActionDetail::StatHalve)
+                .expect("Forbidden Droplet StatHalve step");
+            let slice = &steps[halve_idx..];
+            let flags = vec![false; slice.len()];
+            let ov = build_board_overlays_with_context_and_flags(
+                &steps[..halve_idx],
+                slice,
+                &flags,
+                OverlayBuildContext {
+                    range_start: halve_idx,
+                    card_type: Some(ct),
+                    ..OverlayBuildContext::default()
+                },
+            );
+            let outlined: Vec<&PulseIndicator> = ov
+                .pulses
+                .iter()
+                .filter(|p| p.zone == DuelZone::MonsterZone && p.draw_nontarget_outline)
+                .collect();
+            assert_eq!(
+                outlined.len(),
+                1,
+                "Forbidden Droplet co-located MonsterZone stack must draw exactly ONE non-target outline, got {}",
+                outlined.len()
+            );
+            assert_eq!(
+                outlined[0].base_cy, opp_mz.slot_cy,
+                "Non-target outline must stay centered at unshifted slot_cy (not ±14)"
+            );
+        }
+
+        // 4. 5-slot multi-slot badge clearance (`Underworld Goddess Eff 2`): badge clears all 5 slot rects
+        {
+            let ct = CardType::MONSTER | CardType::LINK | CardType::EFFECT;
+            let desc = "4+ Effect Monsters\nYou can also use 1 monster your opponent controls as material to Link Summon this card. If this card is Link Summoned: You can negate the effects of all face-up monsters your opponent currently controls.";
+            let (_, _, steps) =
+                compile_with_gist("Underworld Goddess of the Closed World", desc, ct);
+            let neg_idx = steps
+                .iter()
+                .position(|s| s.action == ActionKind::Negate)
+                .expect("Underworld Goddess Eff 2 Negate step");
+            let ov = build_board_overlays_with_context_and_flags(
+                &steps[..neg_idx],
+                &steps[neg_idx..=neg_idx],
+                &[false],
+                OverlayBuildContext {
+                    range_start: neg_idx,
+                    card_type: Some(ct),
+                    ..OverlayBuildContext::default()
+                },
+            );
+            let neg_p = ov
+                .pulses
+                .iter()
+                .find(|p| p.is_zone_wide)
+                .expect("Underworld Goddess Eff 2 must be zone-wide 5-slot pulse");
+            let badge_rect =
+                BadgeRect::from_center(neg_p.badge_x, neg_p.badge_y, neg_p.badge_w, 18);
+            for &sx in &PLAYER_5SLOT_X {
+                let slot_rect = BadgeRect::from_center(sx, opp_mz.slot_cy, 44, 52);
+                assert!(
+                    !badge_rect.intersects(&slot_rect, 0),
+                    "5-slot Negate badge {badge_rect:?} must NOT overlap slot icon {slot_rect:?}"
+                );
+            }
+        }
+
+        // 5. `in_place_role_badge` StatAxis labels (`Inzektor Gauntlet`, `Spikeshield with Chain`)
+        for (name, ct, desc) in [
+            (
+                "Inzektor Gauntlet",
+                CardType::TRAP,
+                "Target 1 face-up \"Inzektor\" monster you control; equip this card to that target. It gains 1000 DEF, and cannot be destroyed by your opponent's card effects.",
+            ),
+            (
+                "Spikeshield with Chain",
+                CardType::TRAP,
+                "If the equipped monster battles while in Defense Position, it gains DEF equal to its ATK during damage calculation only.",
+            ),
+        ] {
+            let (_, _, steps) = compile_with_gist(name, desc, ct);
+            let def_step = steps
+                .iter()
+                .find(|s| s.sub_detail == SubActionDetail::StatGain)
+                .unwrap_or_else(|| panic!("{name} must have StatGain step"));
+            assert_eq!(def_step.stat_axis, StatAxis::Def);
+            assert_eq!(in_place_role_badge(def_step, false).as_deref(), Some("DEF+"));
+        }
+
+        // 6. Hand-zone `MaterialExtension` (`Micro Coder`, `Zenna's Deceiving Doll Maidens`)
+        for (name, ct, desc) in [
+            (
+                "Micro Coder",
+                CardType::MONSTER | CardType::EFFECT,
+                "If a Cyberse monster you control would be used as Link Material for a \"Code Talker\" monster, this card in your hand can also be used as material.",
+            ),
+            (
+                "Zenna's Deceiving Doll Maidens",
+                CardType::MONSTER | CardType::LINK | CardType::EFFECT,
+                "2+ Effect Monsters\nYou can also use 1 monster in your hand as material to Link Summon this card.",
+            ),
+        ] {
+            let (_, _, steps) = compile_with_gist(name, desc, ct);
+            let mat_step = steps
+                .iter()
+                .find(|s| s.sub_detail == SubActionDetail::MaterialExtension)
+                .unwrap_or_else(|| panic!("{name} must emit MaterialExtension step"));
+            assert!(
+                mat_step.from_zones.contains(&DuelZone::Hand),
+                "{name} MaterialExtension must include DuelZone::Hand, got {:?}",
+                mat_step.from_zones
+            );
+        }
+
+        // 7. Big Benkei (5-slot), Infinitrack Harvester (2-slot), D/D Scale Surveyor (dual-scale)
+        {
+            let ct = CardType::MONSTER | CardType::EFFECT;
+            let desc = "\"Superheavy Samurai\" monsters you control can attack while in face-up Defense Position. If they do, apply their DEF for damage calculation.";
+            let (_, _, steps) = compile_with_gist("Superheavy Samurai Big Benkei", desc, ct);
+            let def_idx = steps
+                .iter()
+                .position(|s| s.action == ActionKind::BattleModifier)
+                .expect("Big Benkei BattleModifier step");
+            let ov = build_board_overlays_with_context_and_flags(
+                &steps[..def_idx],
+                &steps[def_idx..=def_idx],
+                &[false],
+                OverlayBuildContext {
+                    range_start: def_idx,
+                    card_type: Some(ct),
+                    ..OverlayBuildContext::default()
+                },
+            );
+            assert!(
+                ov.pulses
+                    .iter()
+                    .any(|p| p.is_zone_wide && p.extra_slot_xs.len() == 4),
+                "Big Benkei must expand across all 5 Monster Zone slots"
+            );
+        }
+        {
+            let ct = CardType::MONSTER | CardType::EFFECT;
+            let desc = "You can target 1 other Machine monster you control; the Levels of both that monster and this card become the combined original Levels of those 2 monsters, until the end of this turn.";
+            let (_, _, steps) = compile_with_gist("Infinitrack Harvester", desc, ct);
+            let lvl_idx = steps
+                .iter()
+                .position(|s| s.action == ActionKind::ChangeLevelRankScale)
+                .expect("Infinitrack Harvester Level step");
+            let ov = build_board_overlays_with_context_and_flags(
+                &steps[..lvl_idx],
+                &steps[lvl_idx..=lvl_idx],
+                &[false],
+                OverlayBuildContext {
+                    range_start: lvl_idx,
+                    card_type: Some(ct),
+                    ..OverlayBuildContext::default()
+                },
+            );
+            assert!(
+                ov.pulses.iter().any(|p| p.extra_slot_xs.len() == 1),
+                "Infinitrack Harvester must expand across 2 Monster Zone slots, got {:?}",
+                ov.pulses
+            );
+        }
+        {
+            let ct = CardType::MONSTER | CardType::EFFECT | CardType::PENDULUM;
+            let desc = "[ Pendulum Effect ]\nDuring the Standby Phase: You can target up to 2 cards in the Pendulum Zones; their Pendulum Scales become 0 until the end of this turn.\n----------------------------------------\n[ Monster Effect ]\nIf you control a \"D/D\" Pendulum Monster Card: You can Special Summon this card from your hand.";
+            let (doc, _, steps) = compile_with_gist("D/D Scale Surveyor", desc, ct);
+            let pend_count = count_pendulum_visual_steps(&doc);
+            let scale_idx = steps
+                .iter()
+                .position(|s| s.action == ActionKind::ChangeLevelRankScale)
+                .expect("D/D Scale Surveyor scale step");
+            let ov = build_board_overlays_with_context_and_flags(
+                &steps[..scale_idx],
+                &steps[scale_idx..=scale_idx],
+                &[false],
+                OverlayBuildContext {
+                    range_start: scale_idx,
+                    pendulum_step_count: pend_count,
+                    card_type: Some(ct),
+                    ..OverlayBuildContext::default()
+                },
+            );
+            assert!(
+                ov.pulses.iter().any(|p| p.scale_pair_cx.is_some()),
+                "D/D Scale Surveyor must highlight BOTH Blue & Red Pendulum Scales with resonance beam\nstep={:#?}\npulses={:#?}",
+                steps[scale_idx],
+                ov.pulses
+            );
+        }
+
+        // 8. Number 39: Utopia Double Steps 3-5: Summon + Attach + ×2 + THIS CARD: NO ATTACK all on EMZ Left
+        {
+            let ct = CardType::MONSTER | CardType::XYZ | CardType::EFFECT;
+            let desc = "2 Level 4 monsters\n(Quick Effect): You can detach 1 material from this card; add 1 \"Double or Nothing!\" from your Deck to your hand, then Special Summon from your Extra Deck, 1 \"Utopia\" Xyz Monster, except \"Number 39: Utopia Double\", by using this face-up card you control as material, and if you do, its ATK becomes doubled, but it cannot attack directly. (This is treated as an Xyz Summon. Transfer its materials to the Summoned monster.)";
+            let (doc, gist, steps) = compile_with_gist("Number 39: Utopia Double", desc, ct);
+            let ss_idx = steps
+                .iter()
+                .position(|s| s.move_reason == Some(MoveReason::SpecialSummon))
+                .expect("Utopia Double Xyz Summon step");
+            let slice = &steps[ss_idx..];
+            let flags = vec![false; slice.len()];
+            let aura = extract_board_aura_state(
+                Some(&doc),
+                Some(&gist),
+                &steps,
+                Some(ct),
+                (ss_idx, slice.len()),
+            );
+            let ov = build_board_overlays_with_context_and_flags(
+                &steps[..ss_idx],
+                slice,
+                &flags,
+                OverlayBuildContext {
+                    range_start: ss_idx,
+                    card_type: Some(ct),
+                    aura_state: Some(&aura),
+                    ..OverlayBuildContext::default()
+                },
+            );
+            let attach_arc = ov
+                .arcs
+                .iter()
+                .find(|a| a.kind == TransitionVisualKind::XyzAttach)
+                .expect("Utopia Double must render XyzAttach arc");
+            assert_eq!(
+                attach_arc.target_emz,
+                Some(0),
+                "Utopia Double Step 4 XyzAttach must target EMZ Left"
+            );
+            assert!(
+                ov.xyz_stacks.iter().all(|s| s.on_emz && s.cx == emz_left.cx && s.cy == emz_left.cy),
+                "Utopia Double must keep its single OVL stack in EMZ Left (no MMZ Slot 3 duplicate), got {:?}",
+                ov.xyz_stacks
+            );
+            let dbl_p = ov
+                .pulses
+                .iter()
+                .find(|p| p.kind == InSlotVisualKind::StatDouble)
+                .expect("Utopia Double ×2 pulse");
+            assert_eq!((dbl_p.cx, dbl_p.cy), (emz_left.cx, emz_left.cy));
+            assert!(
+                aura.locks.iter().any(|l| l.is_self_lock && l.on_emz),
+                "Utopia Double THIS CARD: NO ATTACK self-lock must anchor to EMZ Left, got {:?}",
+                aura.locks
+            );
+            let _ = player_mz;
+        }
+    }
+
+    #[test]
+    fn pass2_ticket8_link_emz_lp_combat_and_multislot_badge_clearance() {
+        use crate::components::duel_board_aura::tests::compile_with_gist;
+        let emz_left = EMZ_SLOTS[0];
+        let emz_prefix = format!("M {} {}", emz_left.cx, emz_left.cy);
+        let emz_suffix = format!("{} {}", emz_left.cx, emz_left.cy);
+        let link_ct = CardType::MONSTER | CardType::LINK | CardType::EFFECT;
+
+        // 1. Sky Striker Ace - Hayate: Direct Attack launches from EMZ Left & lights EMZ Left only
+        {
+            let desc = "1 non-WIND \"Sky Striker Ace\" monster\nYou can only Special Summon \"Sky Striker Ace - Hayate(s)\" once per turn. This card can attack directly. After damage calculation, if this card battled: You can send 1 \"Sky Striker\" card from your Deck to the GY.";
+            let (_, _, steps) = compile_with_gist("Sky Striker Ace - Hayate", desc, link_ct);
+            let da_idx = steps
+                .iter()
+                .position(|s| s.sub_detail == SubActionDetail::DirectAttack)
+                .expect("Hayate DirectAttack step");
+            let ov = build_board_overlays_with_context_and_flags(
+                &steps[..da_idx],
+                &steps[da_idx..=da_idx],
+                &[false],
+                OverlayBuildContext {
+                    range_start: da_idx,
+                    card_type: Some(link_ct),
+                    ..OverlayBuildContext::default()
+                },
+            );
+            let da_traj = ov
+                .lp_trajectories
+                .iter()
+                .find(|t| t.kind == LpOverlayVisualKind::DirectAttack)
+                .expect("Hayate DirectAttack LP trajectory");
+            assert!(
+                da_traj.d_path.starts_with(&emz_prefix),
+                "Sky Striker Ace - Hayate Direct Attack must start at EMZ Left ({emz_prefix}), got {}",
+                da_traj.d_path
+            );
+            assert_eq!(ov.emz_slot_active, [true, false]);
+        }
+
+        // 2. Pentestag: Piercing granted to 'your linked monster' stays on MMZ (NOT self EMZ)
+        {
+            let desc = "2 Effect Monsters\nIf your linked monster attacks a Defense Position monster, inflict piercing battle damage.";
+            let (_, _, steps) = compile_with_gist("Pentestag", desc, link_ct);
+            let p_idx = steps
+                .iter()
+                .position(|s| s.sub_detail == SubActionDetail::PiercingDamage)
+                .expect("Pentestag PiercingDamage step");
+            let ov = build_board_overlays_with_context_and_flags(
+                &steps[..p_idx],
+                &steps[p_idx..=p_idx],
+                &[false],
+                OverlayBuildContext {
+                    range_start: p_idx,
+                    card_type: Some(link_ct),
+                    ..OverlayBuildContext::default()
+                },
+            );
+            let p_traj = ov
+                .lp_trajectories
+                .iter()
+                .find(|t| t.kind == LpOverlayVisualKind::PiercingDamage)
+                .expect("Pentestag Piercing LP trajectory");
+            assert!(
+                p_traj.d_path.starts_with("M 360 445"),
+                "Pentestag linked-monster piercing must stay on MMZ Slot 3, got {}",
+                p_traj.d_path
+            );
+        }
+
+        // 3. Topologic Bomber Dragon & Topologic Trisbaena: Burn launches from EMZ Left
+        for (name, desc) in [
+            (
+                "Topologic Bomber Dragon",
+                "2+ Effect Monsters\nIf another monster is Special Summoned to a zone a Link Monster points to, while this monster is on the field: Destroy all monsters in the Main Monster Zones, also your other monsters cannot attack for the rest of this turn. After damage calculation, if this card attacked an opponent's monster: Inflict damage to your opponent equal to that opponent's monster's original ATK.",
+            ),
+            (
+                "Topologic Trisbaena",
+                "2+ Effect Monsters\nIf a monster(s) is Special Summoned to a zone a Link Monster points to: Banish that monster(s) and as many Spells/Traps on the field as possible, and if you do, inflict 500 damage to your opponent for each of their cards banished by this effect.",
+            ),
+        ] {
+            let (_, _, steps) = compile_with_gist(name, desc, link_ct);
+            let burn_idx = steps
+                .iter()
+                .position(|s| s.action == ActionKind::DamageLP)
+                .unwrap_or_else(|| panic!("{name}: expected DamageLP step"));
+            let ov = build_board_overlays_with_context_and_flags(
+                &steps[..burn_idx],
+                &steps[burn_idx..=burn_idx],
+                &[false],
+                OverlayBuildContext {
+                    range_start: burn_idx,
+                    card_type: Some(link_ct),
+                    ..OverlayBuildContext::default()
+                },
+            );
+            let burn_traj = ov
+                .lp_trajectories
+                .iter()
+                .find(|t| t.kind == LpOverlayVisualKind::Burn)
+                .unwrap_or_else(|| panic!("{name}: expected Burn LP trajectory"));
+            assert!(
+                burn_traj.d_path.starts_with(&emz_prefix),
+                "{name} Burn must start at EMZ Left ({emz_prefix}), got {}",
+                burn_traj.d_path
+            );
+            assert_eq!(ov.emz_slot_active, [true, false], "{name} must light EMZ Left only");
+        }
+
+        // 4. Beyond the Pendulum: PayCost 1200 LP sinks into EMZ Left
+        {
+            let desc = "2 Effect Monsters, including a Pendulum Monster\nIf this card is Link Summoned in the Extra Monster Zone: You can pay 1200 LP; add 1 Pendulum Monster from your Deck to your hand, but for the rest of this turn, unless you Pendulum Summon after this effect resolves, you cannot activate monster effects, and the effects of any cards in your Pendulum Zones are negated.";
+            let (_, _, steps) = compile_with_gist("Beyond the Pendulum", desc, link_ct);
+            let pay_idx = steps
+                .iter()
+                .position(|s| s.action == ActionKind::PayLP)
+                .expect("Beyond the Pendulum PayLP step");
+            let ov = build_board_overlays_with_context_and_flags(
+                &steps[..pay_idx],
+                &steps[pay_idx..=pay_idx],
+                &[false],
+                OverlayBuildContext {
+                    range_start: pay_idx,
+                    card_type: Some(link_ct),
+                    ..OverlayBuildContext::default()
+                },
+            );
+            let pay_traj = ov
+                .lp_trajectories
+                .iter()
+                .find(|t| t.kind == LpOverlayVisualKind::PayCost)
+                .expect("Beyond the Pendulum PayCost trajectory");
+            assert!(
+                pay_traj.d_path.ends_with(&emz_suffix),
+                "Beyond the Pendulum PayCost must sink into EMZ Left ({emz_suffix}), got {}",
+                pay_traj.d_path
+            );
+            assert_eq!(ov.emz_slot_active, [true, false]);
+        }
+
+        // 5. Apollousa, Accesscode Talker, Topologic Zeroboros: EMZ Left + NO MMZ amber zone glow
+        for (name, desc) in [
+            (
+                "Apollousa, Bow of the Goddess",
+                "2+ monsters with different names, except Tokens\nYou can only control 1 \"Apollousa, Bow of the Goddess\". The original ATK of this card becomes 800 x the number of Link Materials used for its Link Summon. Once per Chain, when your opponent activates a monster effect (Quick Effect): You can make this card lose exactly 800 ATK, and if you do, negate the activation.",
+            ),
+            (
+                "Accesscode Talker",
+                "2+ Effect Monsters\nYour opponent cannot activate cards or effects in response to this card's effect activations. If this card is Link Summoned: You can target 1 Link Monster that was used as material for its Link Summon; this card gains ATK equal to that monster's Link Rating x 1000.",
+            ),
+            (
+                "Topologic Zeroboros",
+                "2+ Effect Monsters\nYou cannot Summon/Set monsters to any Extra Monster Zone this card points to. Gains 200 ATK for each banished card.",
+            ),
+        ] {
+            let (_, _, steps) = compile_with_gist(name, desc, link_ct);
+            let stat_idx = steps
+                .iter()
+                .position(|s| s.action == ActionKind::ChangeStat)
+                .unwrap_or_else(|| panic!("{name}: expected ChangeStat step"));
+            let ctx = OverlayBuildContext {
+                range_start: stat_idx,
+                card_type: Some(link_ct),
+                ..OverlayBuildContext::default()
+            };
+            let ov = build_board_overlays_with_context_and_flags(
+                &steps[..stat_idx],
+                &steps[stat_idx..=stat_idx],
+                &[false],
+                ctx,
+            );
+            let p = ov
+                .pulses
+                .iter()
+                .find(|p| p.zone == DuelZone::MonsterZone)
+                .unwrap_or_else(|| panic!("{name}: expected stat pulse"));
+            assert_eq!(
+                (p.cx, p.cy),
+                (emz_left.cx, emz_left.cy),
+                "{name} self stat pulse must anchor to EMZ Left"
+            );
+            assert_eq!(ov.emz_slot_active, [true, false]);
+            let states = compute_active_zone_states_with_full_context(
+                &steps[..stat_idx],
+                &steps[stat_idx..=stat_idx],
+                &[false],
+                ctx,
+            );
+            assert!(
+                !states.contains_key(&BoardZoneKey::new(BoardSide::Player, DuelZone::MonsterZone)),
+                "{name} EMZ self stat pulse must NOT trigger full-width Player MMZ glow, got {:?}",
+                states
+            );
+        }
+
+        // 6. 5-slot Opp MZ NegateOnBoard (Dark Ruler No More & Underworld Goddess E2):
+        // primary_x == PLAYMAT_CENTER_X, extra_slot_xs.len() == 4, badge clears ALL 5 slot rects
+        for (name, desc, ct) in [
+            (
+                "Dark Ruler No More",
+                "Negate the effects of all face-up monsters your opponent currently controls, until the end of this turn, also, for the rest of this turn after this card resolves, your opponent takes no damage. Neither player can activate monster effects in response to this card's activation.",
+                CardType::SPELL,
+            ),
+            (
+                "Underworld Goddess of the Closed World",
+                "4+ Effect Monsters\nYou can also use 1 monster your opponent controls as material to Link Summon this card. If this card is Link Summoned: You can negate the effects of all face-up monsters your opponent currently controls.",
+                link_ct,
+            ),
+        ] {
+            let (_, _, steps) = compile_with_gist(name, desc, ct);
+            let neg_idx = steps
+                .iter()
+                .position(|s| s.action == ActionKind::Negate)
+                .unwrap_or_else(|| panic!("{name}: expected Negate step"));
+            let ov = build_board_overlays_with_context_and_flags(
+                &steps[..neg_idx],
+                &steps[neg_idx..=neg_idx],
+                &[false],
+                OverlayBuildContext {
+                    range_start: neg_idx,
+                    card_type: Some(ct),
+                    ..OverlayBuildContext::default()
+                },
+            );
+            let neg_p = ov
+                .pulses
+                .iter()
+                .find(|p| p.kind == InSlotVisualKind::NegateOnBoard)
+                .unwrap_or_else(|| panic!("{name}: expected NegateOnBoard pulse"));
+            assert_eq!(
+                neg_p.cx, PLAYMAT_CENTER_X,
+                "{name}: 5-slot primary_x must be PLAYMAT_CENTER_X (360)"
+            );
+            assert!(neg_p.is_zone_wide && neg_p.extra_slot_xs.len() == 4);
+            let badge_r = BadgeRect::from_center(neg_p.badge_x, neg_p.badge_y, neg_p.badge_w, 18);
+            for &sx in std::iter::once(&neg_p.cx).chain(neg_p.extra_slot_xs.iter()) {
+                let slot_r = BadgeRect::from_center(sx, neg_p.cy, 46, 54);
+                assert!(
+                    !badge_r.intersects(&slot_r, 0),
+                    "{name}: floating badge {badge_r:?} overlapped slot rect {slot_r:?}"
+                );
+            }
+        }
+
+        // 7. 2-slot TargetCrosshair (Twin Twisters Step 2 & S:P Little Knight E2 Step 1):
+        // badge sits cleanly between Slots 2 & 4 with ZERO overlap against either reticle
+        for (name, desc, ct) in [
+            (
+                "Twin Twisters",
+                "Discard 1 card, then target up to 2 Spells/Traps on the field; destroy them.",
+                CardType::SPELL | CardType::QUICKPLAY,
+            ),
+            (
+                "S:P Little Knight",
+                "2 Effect Monsters\nIf this card is Link Summoned using a Fusion, Synchro, Xyz, or Link Monster as material: You can target 1 card on the field or in either GY; banish it, also your monsters cannot attack directly this turn. When your opponent activates a card or effect (Quick Effect): You can target 2 face-up monsters on the field, including a monster you control; banish both until the End Phase.",
+                link_ct,
+            ),
+        ] {
+            let (_, _, steps) = compile_with_gist(name, desc, ct);
+            let tgt_idx = steps
+                .iter()
+                .position(|s| {
+                    s.action == ActionKind::Target
+                        && matches!(s.count, CountSpec::Exact(2) | CountSpec::UpTo(2))
+                })
+                .unwrap_or_else(|| panic!("{name}: expected 2-card Target step"));
+            let ov = build_board_overlays_with_context_and_flags(
+                &steps[..tgt_idx],
+                &steps[tgt_idx..=tgt_idx],
+                &[false],
+                OverlayBuildContext {
+                    range_start: tgt_idx,
+                    card_type: Some(ct),
+                    ..OverlayBuildContext::default()
+                },
+            );
+            let tgt_p = ov
+                .pulses
+                .iter()
+                .find(|p| p.kind == InSlotVisualKind::TargetCrosshair && !p.badge_text.is_empty())
+                .unwrap_or_else(|| panic!("{name}: expected badged TargetCrosshair pulse"));
+            assert_eq!(tgt_p.extra_slot_xs.len(), 1);
+            let badge_r = BadgeRect::from_center(tgt_p.badge_x, tgt_p.badge_y, tgt_p.badge_w, 18);
+            for &sx in std::iter::once(&tgt_p.cx).chain(tgt_p.extra_slot_xs.iter()) {
+                let slot_r = BadgeRect::from_center(sx, tgt_p.cy, 46, 54);
+                assert!(
+                    !badge_r.intersects(&slot_r, 0),
+                    "{name}: 2-slot badge {badge_r:?} overlapped crosshair slot {slot_r:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn pass3_ticket11_link_non_self_equips_or_equip_shift_and_companion_material_trails() {
+        use crate::components::duel_board_aura::tests::compile_with_gist;
+        let link_ct = CardType::MONSTER | CardType::LINK | CardType::EFFECT;
+        let eff_ct = CardType::MONSTER | CardType::EFFECT;
+        let emz_left = EMZ_SLOTS[0];
+        let player_mz = board_zone_spec(BoardSide::Player, DuelZone::MonsterZone);
+
+        // 1. Link Monsters equipping from Deck/Hand/GY/Banished onto ANOTHER targeted monster
+        //    must tether to MMZ Slot 3, NOT EMZ Left.
+        for (name, desc) in [
+            (
+                "Inzektor Picofalena",
+                "2 Insect monsters\nIf this card is Link Summoned: You can discard 1 card, then target 1 other Insect monster you control; equip 1 Insect monster from your Deck to it as an Equip Spell that gives it 500 ATK/DEF.",
+            ),
+            (
+                "Union Carrier",
+                "2 monsters with the same Type or Attribute\nCannot be used as Link Material the turn it is Link Summoned. You can target 1 face-up monster you control; equip 1 monster to it from your hand or Deck with the same original Type or Attribute, and if you do, the equipped monster gains 1000 ATK.",
+            ),
+            (
+                "Endymion, the Crescent Magistus",
+                "1 Level 4 or lower Spellcaster monster\nIf this card is Link Summoned: You can target 1 \"Magistus\" monster you control; equip it with 1 Spellcaster monster from your GY or banishment.",
+            ),
+        ] {
+            let (_, _, steps) = compile_with_gist(name, desc, link_ct);
+            let eq_idx = steps
+                .iter()
+                .position(|s| s.move_reason == Some(MoveReason::Equip))
+                .unwrap_or_else(|| panic!("{name}: expected Equip step"));
+            let ov = build_board_overlays_with_context_and_flags(
+                &steps[..eq_idx],
+                &steps[eq_idx..=eq_idx],
+                &[false],
+                OverlayBuildContext {
+                    range_start: eq_idx,
+                    card_type: Some(link_ct),
+                    ..OverlayBuildContext::default()
+                },
+            );
+            let tether = ov
+                .arcs
+                .iter()
+                .find_map(|a| a.equip_tether)
+                .unwrap_or_else(|| panic!("{name}: expected equip_tether on arc"));
+            assert_eq!(
+                tether,
+                (PLAYMAT_CENTER_X, player_mz.slot_cy),
+                "{name} must tether to targeted host in MMZ Slot 3, NOT EMZ Left"
+            );
+            assert_eq!(
+                ov.emz_slot_active,
+                [false, false],
+                "{name} non-self-host equip must NOT activate EMZ Left"
+            );
+        }
+
+        // Control check: Relinquished Anima still tethers to EMZ Left
+        {
+            let desc = "1 Level 1 monster, except a Token\nYou can target 1 face-up monster this card points to; equip that face-up monster to this card (max. 1).";
+            let (_, _, steps) = compile_with_gist("Relinquished Anima", desc, link_ct);
+            let eq_idx = steps
+                .iter()
+                .position(|s| s.move_reason == Some(MoveReason::Equip))
+                .expect("Relinquished Anima Equip step");
+            let ov = build_board_overlays_with_context_and_flags(
+                &steps[..eq_idx],
+                &steps[eq_idx..=eq_idx],
+                &[false],
+                OverlayBuildContext {
+                    range_start: eq_idx,
+                    card_type: Some(link_ct),
+                    ..OverlayBuildContext::default()
+                },
+            );
+            let tether = ov
+                .arcs
+                .iter()
+                .find_map(|a| a.equip_tether)
+                .expect("Relinquished Anima equip_tether");
+            assert_eq!(tether, (emz_left.cx, emz_left.cy));
+        }
+
+        // 2. Non-Link OR-junction `Hand or Field -> Spell/Trap` equips shift MAIN MONSTER ZONES
+        //    feeder origin to Slot 2 away from Slot 3 tether (`Soulpiercer`, `ZW - Lightning Blade`).
+        for (name, desc) in [
+            (
+                "Superheavy Samurai Soulpiercer",
+                "You can target 1 \"Superheavy Samurai\" monster you control; equip this monster from your hand or your side of the field to that target.",
+            ),
+            (
+                "ZW - Lightning Blade",
+                "You can target 1 \"Utopia\" monster you control; equip this monster from your hand or your side of the field to that target.",
+            ),
+        ] {
+            let (_, _, steps) = compile_with_gist(name, desc, eff_ct);
+            let eq_idx = steps
+                .iter()
+                .position(|s| s.move_reason == Some(MoveReason::Equip))
+                .unwrap_or_else(|| panic!("{name}: expected Equip step"));
+            let ov = build_board_overlays_with_context_and_flags(
+                &steps[..eq_idx],
+                &steps[eq_idx..=eq_idx],
+                &[false],
+                OverlayBuildContext {
+                    range_start: eq_idx,
+                    card_type: Some(eff_ct),
+                    ..OverlayBuildContext::default()
+                },
+            );
+            let tether = ov
+                .arcs
+                .iter()
+                .find_map(|a| a.equip_tether)
+                .unwrap_or_else(|| panic!("{name}: expected equip_tether on OR-junction arc"));
+            assert_eq!(tether, (PLAYMAT_CENTER_X, player_mz.slot_cy));
+            let junc = ov
+                .or_junctions
+                .first()
+                .unwrap_or_else(|| panic!("{name}: expected OR junction"));
+            let mz_feeder = junc
+                .feeders
+                .iter()
+                .find(|f| (f.src_y - player_mz.slot_cy).abs() <= 4)
+                .unwrap_or_else(|| panic!("{name}: expected MAIN MZ feeder in OR junction"));
+            assert_eq!(
+                mz_feeder.src_x, PLAYER_5SLOT_X[1],
+                "{name}: MAIN MZ OR feeder must shift to Slot 2 ({}) away from Slot 3 tether ({})",
+                PLAYER_5SLOT_X[1], tether.0
+            );
+        }
+
+        // 3. Companion material trails: zero phantom trails on Fiendsmith's Sequence & Necro Fusion;
+        //    active MAIN MONSTER ZONES trail present on Lubellion & Thunder Dragon Fusion.
+        let gy_pt = resolve_zone_port(BoardSide::Player, DuelZone::GY, 0, 1);
+        let ban_pt = resolve_zone_port(BoardSide::Player, DuelZone::Banished, 0, 1);
+        let mz_prefix = format!("M {} {}", PLAYMAT_CENTER_X, player_mz.slot_cy);
+        let gy_prefix = format!("M {} {}", gy_pt.0, gy_pt.1);
+        let ban_prefix = format!("M {} {}", ban_pt.0, ban_pt.1);
+
+        for (name, desc, ct) in [
+            (
+                "Fiendsmith's Sequence",
+                "2 monsters, including a LIGHT Fiend monster\nDuring your Main Phase: You can Fusion Summon 1 Fiend Fusion Monster from your Extra Deck, by shuffling its materials from your GY into the Deck.",
+                link_ct,
+            ),
+            (
+                "Necro Fusion",
+                "Fusion Summon 1 Fusion Monster from your Extra Deck, by banishing Fusion Materials listed on it from your GY face-down, but it cannot attack this turn.",
+                CardType::TRAP,
+            ),
+        ] {
+            let (_, _, steps) = compile_with_gist(name, desc, ct);
+            let fus_idx = steps
+                .iter()
+                .position(|s| s.summon_mechanic == SummonMechanic::Fusion)
+                .unwrap_or_else(|| panic!("{name}: expected Fusion step"));
+            let end_idx = (fus_idx + 2).min(steps.len());
+            let flags = vec![false; end_idx - fus_idx];
+            let ov = build_board_overlays_with_context_and_flags(
+                &steps[..fus_idx],
+                &steps[fus_idx..end_idx],
+                &flags,
+                OverlayBuildContext {
+                    range_start: fus_idx,
+                    card_type: Some(ct),
+                    ..OverlayBuildContext::default()
+                },
+            );
+            let fus_t = ov
+                .arcs
+                .iter()
+                .find(|t| !t.material_trails.is_empty())
+                .unwrap_or_else(|| panic!("{name}: expected Fusion arc with material trails"));
+            assert_eq!(
+                fus_t.material_trails.len(),
+                1,
+                "{name} must emit strictly 1 GY material trail (no phantom Banished/MMZ trails), got {:?}",
+                fus_t.material_trails
+            );
+            assert!(
+                fus_t.material_trails[0].d_path.starts_with(&gy_prefix),
+                "{name} material trail must start at GY ({gy_prefix}), got {}",
+                fus_t.material_trails[0].d_path
+            );
+        }
+
+        for (name, desc, ct) in [
+            (
+                "Lubellion the Searing Dragon",
+                "1 DARK monster + \"Fallen of Albaz\"\nIf this card is Fusion Summoned: You can discard 1 card; Fusion Summon 1 Level 8 or lower Fusion Monster from your Extra Deck, except \"Lubellion the Searing Dragon\", by shuffling Fusion Materials mentioned on it into the Deck, from your monsters on the field, GY, and/or face-up banished cards.",
+                CardType::MONSTER | CardType::FUSION | CardType::EFFECT,
+            ),
+            (
+                "Thunder Dragon Fusion",
+                "Fusion Summon 1 Thunder Fusion Monster from your Extra Deck, by shuffling the Fusion Materials listed on it into the Deck, from among your cards on the field, in your GY, and/or your face-up banished cards.",
+                CardType::SPELL,
+            ),
+        ] {
+            let (_, _, steps) = compile_with_gist(name, desc, ct);
+            let fus_idx = steps
+                .iter()
+                .position(|s| s.summon_mechanic == SummonMechanic::Fusion)
+                .unwrap_or_else(|| panic!("{name}: expected Fusion step"));
+            let end_idx = (fus_idx + 2).min(steps.len());
+            let flags = vec![false; end_idx - fus_idx];
+            let ov = build_board_overlays_with_context_and_flags(
+                &steps[..fus_idx],
+                &steps[fus_idx..end_idx],
+                &flags,
+                OverlayBuildContext {
+                    range_start: fus_idx,
+                    card_type: Some(ct),
+                    ..OverlayBuildContext::default()
+                },
+            );
+            let fus_t = ov
+                .arcs
+                .iter()
+                .find(|t| !t.material_trails.is_empty())
+                .unwrap_or_else(|| panic!("{name}: expected Fusion arc with material trails"));
+            assert!(
+                fus_t.material_trails.iter().any(|m| m.d_path.starts_with(&mz_prefix)),
+                "{name} must include active MAIN MONSTER ZONES material trail ({mz_prefix}), got {:?}",
+                fus_t.material_trails
+            );
+            assert!(
+                fus_t.material_trails.iter().any(|m| m.d_path.starts_with(&gy_prefix)),
+                "{name} must include GY material trail ({gy_prefix}), got {:?}",
+                fus_t.material_trails
+            );
+            assert!(
+                fus_t.material_trails.iter().any(|m| m.d_path.starts_with(&ban_prefix)),
+                "{name} must include Banished material trail ({ban_prefix}), got {:?}",
+                fus_t.material_trails
+            );
+        }
+    }
+
+    #[test]
+    fn pass3_ticket10_same_side_wide_badges_borrelend_emz_giant_kracorn_and_utopia_double() {
+        use crate::components::duel_board_aura::tests::compile_with_gist;
+        let emz_left = EMZ_SLOTS[0];
+        let link_ct = CardType::MONSTER | CardType::LINK | CardType::EFFECT;
+
+        // 1. Wide 5-slot MonsterZone badges stay strictly on their OWN player's half of the board
+        //    (`y <= PLAYMAT_CENTER_Y` for Opponent, `y >= PLAYMAT_CENTER_Y` for Player).
+        for (name, desc, ct, expected_side) in [
+            (
+                "Tearlaments Scream",
+                "If a monster(s) is Normal or Special Summoned, and you control a \"Tearlaments\" monster or \"Visas Starfrost\" (except during the Damage Step): You can send the top 3 cards of your Deck to the GY, also, for the rest of this turn, all monsters your opponent controls lose 500 ATK.",
+                CardType::TRAP | CardType::CONTINUOUS,
+                BoardSide::Opponent,
+            ),
+            (
+                "Buster Dragon",
+                "1 Tuner + 1+ non-Tuner monsters\nAll monsters your opponent controls become Dragon monsters.",
+                CardType::MONSTER | CardType::SYNCHRO | CardType::EFFECT,
+                BoardSide::Opponent,
+            ),
+            (
+                "Ultimate Conductor Tyranno",
+                "Once per turn, during the Main Phase (Quick Effect): You can destroy 1 monster in your hand or field, and if you do, change all face-up monsters your opponent controls to face-down Defense Position.",
+                CardType::MONSTER | CardType::EFFECT,
+                BoardSide::Opponent,
+            ),
+            (
+                "Superheavy Samurai Big Benkei",
+                "\"Superheavy Samurai\" monsters you control can attack while in face-up Defense Position. If they do, apply their DEF for damage calculation.",
+                CardType::MONSTER | CardType::EFFECT,
+                BoardSide::Player,
+            ),
+        ] {
+            let (_, _, steps) = compile_with_gist(name, desc, ct);
+            let wide_idx = steps
+                .iter()
+                .position(|s| {
+                    s.count == CountSpec::All
+                        && matches!(
+                            s.action,
+                            ActionKind::ChangeStat
+                                | ActionKind::CopyOrChangeProperty
+                                | ActionKind::ChangePosition
+                                | ActionKind::BattleModifier
+                        )
+                })
+                .unwrap_or_else(|| panic!("{name}: expected zone-wide MonsterZone step"));
+            let flags = vec![false; steps.len() - wide_idx];
+            let ov = build_board_overlays_with_context_and_flags(
+                &steps[..wide_idx],
+                &steps[wide_idx..],
+                &flags,
+                OverlayBuildContext {
+                    range_start: wide_idx,
+                    card_type: Some(ct),
+                    ..OverlayBuildContext::default()
+                },
+            );
+            let p = ov
+                .pulses
+                .iter()
+                .find(|p| p.is_zone_wide && p.zone == DuelZone::MonsterZone && !p.badge_text.is_empty())
+                .unwrap_or_else(|| panic!("{name}: expected badged zone-wide MonsterZone pulse"));
+            assert_eq!(p.side, expected_side, "{name}: pulse side mismatch");
+            match expected_side {
+                BoardSide::Opponent => assert!(
+                    p.badge_y <= PLAYMAT_CENTER_Y,
+                    "{name}: Opponent zone-wide badge ({}) jumped onto Player's half at y={}",
+                    p.badge_text,
+                    p.badge_y
+                ),
+                BoardSide::Player => assert!(
+                    p.badge_y >= PLAYMAT_CENTER_Y,
+                    "{name}: Player zone-wide badge ({}) jumped onto Opponent's half at y={}",
+                    p.badge_text,
+                    p.badge_y
+                ),
+            }
+        }
+
+        // 2. Borrelend Dragon Effect ②: Link self Multi-Attack anchors to Player EMZ Left (NOT EMZ Right)
+        //    and suppresses spurious Opponent Monster Zone rim glow.
+        {
+            let desc = "3+ Effect Monsters\nCannot be destroyed by battle or card effects, also neither player can target this card with monster effects. This card can attack all monsters your opponent controls, once each.";
+            let (_, _, steps) = compile_with_gist("Borrelend Dragon", desc, link_ct);
+            let atk_idx = steps
+                .iter()
+                .position(|s| s.action == ActionKind::BattleModifier)
+                .expect("Borrelend Dragon Multi-Attack step");
+            let ctx = OverlayBuildContext {
+                range_start: atk_idx,
+                card_type: Some(link_ct),
+                ..OverlayBuildContext::default()
+            };
+            let ov = build_board_overlays_with_context_and_flags(
+                &steps[..atk_idx],
+                &steps[atk_idx..=atk_idx],
+                &[false],
+                ctx,
+            );
+            let p = ov
+                .pulses
+                .iter()
+                .find(|p| p.zone == DuelZone::MonsterZone)
+                .expect("Borrelend Eff 2 Multi-Attack pulse");
+            assert_eq!(
+                (p.cx, p.cy),
+                (emz_left.cx, emz_left.cy),
+                "Borrelend Eff 2 must anchor to Player EMZ Left, NOT Opponent EMZ Right"
+            );
+            assert_eq!(p.side, BoardSide::Player);
+            assert_eq!(ov.emz_slot_active, [true, false]);
+            let states = compute_active_zone_states_with_full_context(
+                &steps[..atk_idx],
+                &steps[atk_idx..=atk_idx],
+                &[false],
+                ctx,
+            );
+            assert!(
+                !states.contains_key(&BoardZoneKey::new(BoardSide::Opponent, DuelZone::MonsterZone)),
+                "Borrelend Eff 2 must NOT light Opponent Monster Zone with spurious rim highlight: {states:?}"
+            );
+        }
+
+        // 3. Giant Kra-Corn Effect ②: "the ATK of that monster and this card become the combined
+        //    original ATK of both monsters" expands to 2 symmetric Monster Zone slots.
+        {
+            let eff_ct = CardType::MONSTER | CardType::EFFECT;
+            let desc = "When your opponent's monster declares a direct attack: You can Special Summon this card from your hand, and if you do, change the attack target to this card. Once per turn: You can target 1 other Attack Position monster you control; the ATK of that monster and this card become the combined original ATK of both monsters until the end of this turn, also that monster cannot attack directly this turn.";
+            let (_, _, steps) = compile_with_gist("Giant Kra-Corn", desc, eff_ct);
+            let stat_idx = steps
+                .iter()
+                .position(|s| s.action == ActionKind::ChangeStat)
+                .expect("Giant Kra-Corn Eff 2 ChangeStat step");
+            assert!(
+                !steps[stat_idx].targets_self,
+                "Giant Kra-Corn Eff 2 paired ATK modification must have targets_self == false"
+            );
+            assert_eq!(steps[stat_idx].count, CountSpec::Exact(2));
+            let ov = build_board_overlays_with_context_and_flags(
+                &steps[..stat_idx],
+                &steps[stat_idx..=stat_idx],
+                &[false],
+                OverlayBuildContext {
+                    range_start: stat_idx,
+                    card_type: Some(eff_ct),
+                    ..OverlayBuildContext::default()
+                },
+            );
+            let p = ov
+                .pulses
+                .iter()
+                .find(|p| p.zone == DuelZone::MonsterZone)
+                .expect("Giant Kra-Corn Eff 2 stat pulse");
+            assert_eq!(
+                p.extra_slot_xs.len(),
+                1,
+                "Giant Kra-Corn Eff 2 must expand to 2 symmetric slots (cx + 1 extra_slot_x), got {:?}",
+                p.extra_slot_xs
+            );
+        }
+
+        // 4. Number 39: Utopia Double Steps 3-5: attaching from MMZ into EMZ Left marks
+        //    MAIN MONSTER ZONES strictly as Source `-1` (NOT cyan Destination `+OVL`).
+        {
+            let xyz_ct = CardType::MONSTER | CardType::XYZ | CardType::EFFECT;
+            let desc = "2 Level 4 monsters\n(Quick Effect): You can detach 1 material from this card; add 1 \"Double or Nothing!\" from your Deck to your hand, then Special Summon from your Extra Deck, 1 \"Utopia\" Xyz Monster, except \"Number 39: Utopia Double\", by using this face-up card you control as material, and if you do, its ATK becomes doubled, but it cannot attack directly. (This is treated as an Xyz Summon. Transfer its materials to the Summoned monster.) You can only use this effect of \"Number 39: Utopia Double\" once per turn.";
+            let (_, _, steps) = compile_with_gist("Number 39: Utopia Double", desc, xyz_ct);
+            let xyz_idx = steps
+                .iter()
+                .position(|s| s.summon_mechanic == SummonMechanic::Xyz)
+                .expect("Utopia Double Xyz Summon step");
+            let slice = &steps[xyz_idx..(xyz_idx + 3).min(steps.len())];
+            let flags = vec![false; slice.len()];
+            let states = compute_active_zone_states_with_full_context(
+                &steps[..xyz_idx],
+                slice,
+                &flags,
+                OverlayBuildContext {
+                    range_start: xyz_idx,
+                    card_type: Some(xyz_ct),
+                    ..OverlayBuildContext::default()
+                },
+            );
+            let mz_state = states
+                .get(&BoardZoneKey::new(BoardSide::Player, DuelZone::MonsterZone))
+                .expect("Utopia Double Steps 3-5 must mark Player MMZ as source");
+            assert!(mz_state.is_from, "Player MMZ must be marked is_from");
+            assert!(
+                !mz_state.is_to,
+                "Player MMZ must NOT be marked cyan Destination (is_to) when attaching to EMZ Left: {mz_state:?}"
+            );
+            assert_eq!(
+                mz_state.badge_label.as_deref(),
+                Some("-1"),
+                "Player MMZ rim badge must be '-1' (not '+OVL'): {mz_state:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn pass4_ticket14_cross_zone_xyz_attach_into_emz_dest_guard() {
+        use crate::components::duel_board_aura::tests::compile_with_gist;
+
+        // 1. Cross-zone XyzAttach onto an EMZ-summoned Xyz Monster (Purrelyly: GY -> XyzMaterial;
+        //    Goblin Biker Grand Pileup: Spell/Trap -> XyzMaterial) MUST treat Player MonsterZone
+        //    strictly as EMZ-only destination, preserving MMZ as amber `-1` Source (is_from=true, is_to=false).
+        for (name, desc, ct) in [
+            (
+                "Purrelyly",
+                "If this card is Normal or Special Summoned: You can add 1 \"Purrely\" card from your Deck to your hand, except a Quick-Play Spell. You can target 1 \"Purrely\" Quick-Play Spell in your GY; Special Summon 1 Xyz Monster from your Extra Deck that mentions that card, by using this card you control as material, and if you do, attach that Spell to the Summoned monster. (This is treated as an Xyz Summon.) You can only use each effect of \"Purrelyly\" once per turn.",
+                CardType::MONSTER | CardType::EFFECT,
+            ),
+            (
+                "Goblin Biker Grand Pileup",
+                "Target 1 Xyz Monster you control; Special Summon 1 \"Goblin\" Xyz Monster from your Extra Deck, by using that target as material, and if you do, attach this card to it as material. (This is treated as an Xyz Summon. Transfer its materials to the Summoned monster.) You can banish this card from your GY, then target 1 \"Goblin\" Xyz Monster you control and 1 card in either GY; attach the targeted card from the GY to that monster on the field as material. You can only use each effect of \"Goblin Biker Grand Pileup\" once per turn.",
+                CardType::TRAP,
+            ),
+        ] {
+            let (doc, _, steps) = compile_with_gist(name, desc, ct);
+            let eff_starts = collect_effect_step_starts(&doc);
+            let xyz_idx = steps
+                .iter()
+                .position(|s| s.summon_mechanic == SummonMechanic::Xyz)
+                .unwrap_or_else(|| panic!("{name}: expected Xyz Summon step"));
+            let next_eff_start = eff_starts
+                .iter()
+                .copied()
+                .find(|&idx| idx > xyz_idx)
+                .unwrap_or(steps.len());
+            let slice = &steps[xyz_idx..next_eff_start];
+            let flags = vec![false; slice.len()];
+            let ctx = OverlayBuildContext {
+                range_start: xyz_idx,
+                card_type: Some(ct),
+                effect_step_starts: &eff_starts,
+                ..OverlayBuildContext::default()
+            };
+            let states =
+                compute_active_zone_states_with_full_context(&steps[..xyz_idx], slice, &flags, ctx);
+            let mz_state = states
+                .get(&BoardZoneKey::new(BoardSide::Player, DuelZone::MonsterZone))
+                .unwrap_or_else(|| panic!("{name}: expected Player MonsterZone source state"));
+            assert!(
+                mz_state.is_from,
+                "{name}: Player MonsterZone must be marked is_from: {mz_state:?}"
+            );
+            assert!(
+                !mz_state.is_to,
+                "{name}: Player MonsterZone must NOT be marked cyan Destination (is_to) on cross-zone XyzAttach to EMZ: {mz_state:?}"
+            );
+            assert_eq!(
+                mz_state.badge_label.as_deref(),
+                Some("-1"),
+                "{name}: Player MonsterZone rim badge must stay '-1' (not '±1'): {mz_state:?}"
+            );
+            let ov = build_board_overlays_with_context_and_flags(
+                &steps[..xyz_idx],
+                slice,
+                &flags,
+                ctx,
+            );
+            let attach_arcs: Vec<_> = ov
+                .arcs
+                .iter()
+                .filter(|a| a.kind == TransitionVisualKind::XyzAttach)
+                .collect();
+            assert!(
+                !attach_arcs.is_empty() && attach_arcs.iter().all(|a| a.target_emz == Some(0)),
+                "{name}: all XyzAttach arcs in this effect must terminate on EMZ Left, got {:?}",
+                attach_arcs
+            );
+        }
+
+        // 2. Non-EMZ XyzAttach controls (Divine Arsenal AA-ZEUS - Sky Thunder & Kashtira Arise-Heart):
+        //    independent attach effects without an active Extra Deck summon in the same effect
+        //    MUST still mark Player MonsterZone as Destination (is_to == true).
+        for (name, desc, ct) in [
+            (
+                "Divine Arsenal AA-ZEUS - Sky Thunder",
+                "2 Level 12 monsters\nOnce per turn, if an Xyz Monster battled this turn, you can also Xyz Summon \"Divine Arsenal AA-ZEUS - Sky Thunder\" by using 1 Xyz Monster you control as material. (Transfer its materials to this card.) (Quick Effect): You can detach 2 materials from this card; send all other cards from the field to the GY. Once per turn, if another card(s) you control is destroyed by battle or an opponent's card effect: You can attach 1 card from your hand, Deck, or Extra Deck to this card as material.",
+                CardType::MONSTER | CardType::XYZ | CardType::EFFECT,
+            ),
+            (
+                "Kashtira Arise-Heart",
+                "3 Level 7 monsters\nOnce per turn, if a \"Kashtira Shangri-Ira\" has activated its effect this turn, you can also Xyz Summon \"Kashtira Arise-Heart\" by using 1 \"Kashtira\" monster you control. (Transfer its materials to this card.) Any card sent to the GY is banished instead. Once per Chain, each time a card(s) is banished: Attach 1 banished card to this card as material. Once per turn (Quick Effect): You can detach 3 materials from this card, then target 1 card on the field; banish it face-down.",
+                CardType::MONSTER | CardType::XYZ | CardType::EFFECT,
+            ),
+        ] {
+            let (doc, _, steps) = compile_with_gist(name, desc, ct);
+            let eff_starts = collect_effect_step_starts(&doc);
+            let attach_idx = steps
+                .iter()
+                .position(|s| {
+                    (s.move_reason == Some(MoveReason::Attach)
+                        || s.to_zone == Some(DuelZone::XyzMaterial))
+                        && !s.from_zones.contains(&DuelZone::MonsterZone)
+                })
+                .unwrap_or_else(|| panic!("{name}: expected cross-zone XyzAttach step"));
+            let ctx = OverlayBuildContext {
+                range_start: attach_idx,
+                card_type: Some(ct),
+                effect_step_starts: &eff_starts,
+                ..OverlayBuildContext::default()
+            };
+            let states = compute_active_zone_states_with_full_context(
+                &steps[..attach_idx],
+                &steps[attach_idx..=attach_idx],
+                &[false],
+                ctx,
+            );
+            let mz_state = states
+                .get(&BoardZoneKey::new(BoardSide::Player, DuelZone::MonsterZone))
+                .unwrap_or_else(|| {
+                    panic!("{name}: non-EMZ XyzAttach must still highlight Player MonsterZone")
+                });
+            assert!(
+                mz_state.is_to,
+                "{name}: non-EMZ XyzAttach must mark Player MonsterZone as Destination (is_to=true): {mz_state:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn pass5_ticket16_xyz_stack_emz_fallback_and_non_xyz_guard() {
+        use crate::components::duel_board_aura::tests::compile_with_gist;
+
+        // 1. Raider's Knight Step 4 ("but destroy it during your opponent's next End Phase"):
+        //    Prior steps Xyz Summoned into EMZ Left, so passive XyzStackVisual MUST anchor to
+        //    EMZ Left (on_emz: true) and activate emz_slot_active[0], NOT Player MMZ Slot 3.
+        {
+            let xyz_ct = CardType::MONSTER | CardType::XYZ | CardType::EFFECT;
+            let desc = "2 Level 4 DARK monsters\n(This card is always treated as a \"The Phantom Knights\" and \"Raidraptor\" card.)\nYou can detach 1 material from this card; Special Summon from your Extra Deck, 1 \"The Phantom Knights\", \"Raidraptor\", or \"Xyz Dragon\" Xyz Monster that is 1 Rank higher or lower than this card, by using this face-up card you control as material, but destroy it during your opponent's next End Phase. (This is treated as an Xyz Summon. Transfer its materials to the Summoned monster.) You can only use this effect of \"Raider's Knight\" once per turn.";
+            let (doc, _, steps) = compile_with_gist("Raider's Knight", desc, xyz_ct);
+            let eff_starts = collect_effect_step_starts(&doc);
+            let destroy_idx = steps
+                .iter()
+                .rposition(|s| s.move_reason == Some(MoveReason::Destroy))
+                .expect("Raider's Knight Step 4 Destroy step");
+            let ov = build_board_overlays_with_context_and_flags(
+                &steps[..destroy_idx],
+                &steps[destroy_idx..=destroy_idx],
+                &[false],
+                OverlayBuildContext {
+                    range_start: destroy_idx,
+                    card_type: Some(xyz_ct),
+                    effect_step_starts: &eff_starts,
+                    has_xyz_material: is_xyz_material_active(&steps),
+                    ..OverlayBuildContext::default()
+                },
+            );
+            assert_eq!(
+                ov.xyz_stacks.len(),
+                1,
+                "Raider's Knight Step 4 must emit 1 passive XyzStackVisual, got {:?}",
+                ov.xyz_stacks
+            );
+            let st = &ov.xyz_stacks[0];
+            let emz = EMZ_SLOTS[0];
+            assert!(
+                st.on_emz,
+                "Raider's Knight Step 4 XyzStackVisual must anchor to EMZ Left, got {:?}",
+                st
+            );
+            assert_eq!((st.cx, st.cy), (emz.cx, emz.cy));
+            assert!(
+                ov.emz_slot_active[0],
+                "Raider's Knight Step 4 must keep EMZ Left active"
+            );
+        }
+
+        // 2. Xyz Encore Step 1 (Quick-Play Spell targeting Opp Xyz Monster):
+        //    MUST NOT spawn a phantom Player MMZ XyzStackVisual.
+        {
+            let qp_ct = CardType::SPELL | CardType::QUICKPLAY;
+            let desc = "Target 1 face-up Xyz Monster your opponent controls that has material; detach all materials from it, and if you do, return it to the Extra Deck, then, if there is a Monster Card in the GY among those detached materials, Special Summon as many of those monsters as possible from the GY to your opponent's field in Defense Position. Their Levels are reduced by 1 on the field. Cards and effects cannot be activated in response to this card's activation.";
+            let (doc, _, steps) = compile_with_gist("Xyz Encore", desc, qp_ct);
+            let eff_starts = collect_effect_step_starts(&doc);
+            let ov = build_board_overlays_with_context_and_flags(
+                &[],
+                &steps[0..1],
+                &[false],
+                OverlayBuildContext {
+                    range_start: 0,
+                    card_type: Some(qp_ct),
+                    effect_step_starts: &eff_starts,
+                    has_xyz_material: is_xyz_material_active(&steps),
+                    ..OverlayBuildContext::default()
+                },
+            );
+            assert!(
+                ov.xyz_stacks.is_empty(),
+                "Xyz Encore Step 1 (Spell targeting Opp Xyz) must NOT spawn phantom Player MMZ stack, got {:?}",
+                ov.xyz_stacks
+            );
+        }
+
+        // 3. Purrelyly Effect 2 Step 1 (Effect Monster targeting GY Spell before Xyz Summon):
+        //    MUST NOT spawn a phantom Player MMZ XyzStackVisual.
+        {
+            let eff_ct = CardType::MONSTER | CardType::EFFECT;
+            let desc = "If this card is Normal or Special Summoned: You can add 1 \"Purrely\" card from your Deck to your hand, except a Quick-Play Spell. You can target 1 \"Purrely\" Quick-Play Spell in your GY; Special Summon 1 Xyz Monster from your Extra Deck that mentions that card, by using this card you control as material, and if you do, attach that Spell to the Summoned monster. (This is treated as an Xyz Summon.) You can only use each effect of \"Purrelyly\" once per turn.";
+            let (doc, _, steps) = compile_with_gist("Purrelyly", desc, eff_ct);
+            let eff_starts = collect_effect_step_starts(&doc);
+            let target_idx = steps
+                .iter()
+                .position(|s| s.timing == StepTiming::Target)
+                .expect("Purrelyly Eff 2 Target step");
+            let ov = build_board_overlays_with_context_and_flags(
+                &steps[..target_idx],
+                &steps[target_idx..=target_idx],
+                &[false],
+                OverlayBuildContext {
+                    range_start: target_idx,
+                    card_type: Some(eff_ct),
+                    effect_step_starts: &eff_starts,
+                    has_xyz_material: is_xyz_material_active(&steps),
+                    ..OverlayBuildContext::default()
+                },
+            );
+            assert!(
+                ov.xyz_stacks.is_empty(),
+                "Purrelyly Eff 2 Step 1 must NOT spawn phantom Player MMZ stack, got {:?}",
+                ov.xyz_stacks
+            );
+        }
+
+        // 4. Number 85: Crazy Box passive step (Xyz Monster with no Extra Deck summon):
+        //    MUST keep passive XyzStackVisual on Player MMZ Slot 3 (on_emz: false).
+        {
+            let xyz_ct = CardType::MONSTER | CardType::XYZ | CardType::EFFECT;
+            let desc = "2 Level 4 monsters\nThis card cannot attack. Once per turn: You can detach 1 Xyz Material from this card; roll a six-sided die and apply the result.";
+            let (doc, _, steps) = compile_with_gist("Number 85: Crazy Box", desc, xyz_ct);
+            let eff_starts = collect_effect_step_starts(&doc);
+            let roll_idx = steps.len() - 1;
+            let ov = build_board_overlays_with_context_and_flags(
+                &steps[..roll_idx],
+                &steps[roll_idx..=roll_idx],
+                &[false],
+                OverlayBuildContext {
+                    range_start: roll_idx,
+                    card_type: Some(xyz_ct),
+                    effect_step_starts: &eff_starts,
+                    has_xyz_material: is_xyz_material_active(&steps),
+                    ..OverlayBuildContext::default()
+                },
+            );
+            assert_eq!(ov.xyz_stacks.len(), 1);
+            let st = &ov.xyz_stacks[0];
+            assert!(!st.on_emz);
+            assert_eq!(st.cx, PLAYER_5SLOT_X[2]);
+        }
+    }
+
+    #[test]
+    fn pass5_ticket17_in_slot_and_piercing_geometry_invariants() {
+        use crate::components::card_hover_preview::tests::TestDom;
+        use crate::components::duel_board_aura::tests::compile_with_gist;
+
+        #[derive(Clone, PartialEq)]
+        struct PulseHarnessProps {
+            pulse: PulseIndicator,
+        }
+        #[component]
+        fn PulseHarness(props: PulseHarnessProps) -> Element {
+            rsx! { svg { {render_in_slot_effect_svg(&props.pulse)} } }
+        }
+
+        #[derive(Clone, PartialEq)]
+        struct LpTrajHarnessProps {
+            traj: LpTrajectoryOverlay,
+        }
+        #[component]
+        fn LpTrajHarness(props: LpTrajHarnessProps) -> Element {
+            rsx! { svg { {render_lp_trajectory_svg(&props.traj)} } }
+        }
+
+        let render_pulse = |pulse: &PulseIndicator| -> TestDom {
+            let mut vdom = VirtualDom::new_with_props(
+                PulseHarness,
+                PulseHarnessProps {
+                    pulse: pulse.clone(),
+                },
+            );
+            let mut dom = TestDom::new();
+            vdom.rebuild(&mut dom);
+            dom
+        };
+
+        // 1. PiercingDamage DEF card aligns pixel-for-pixel with MonsterZone DEF reticle (48x34).
+        for side in [BoardSide::Opponent, BoardSide::Player] {
+            let expected_cy = board_zone_spec(side, DuelZone::MonsterZone).slot_cy;
+            let expected_cx = if side == BoardSide::Opponent {
+                451
+            } else {
+                269
+            };
+            assert_eq!(compute_pierce_def_pt(side), (expected_cx, expected_cy));
+        }
+        {
+            let mut step = make_step(
+                StepTiming::Resolution,
+                ActionKind::BattleModifier,
+                None,
+                vec![DuelZone::MonsterZone],
+                None,
+                CountSpec::Exact(1),
+            );
+            step.sub_detail = SubActionDetail::PiercingDamage;
+            let ov = build_board_overlays(&[step]);
+            let traj = ov
+                .lp_trajectories
+                .iter()
+                .find(|t| t.kind == LpOverlayVisualKind::PiercingDamage)
+                .expect("PiercingDamage trajectory");
+            let (px, py) = traj.pierce_def_pt.expect("pierce_def_pt");
+            assert_eq!((px, py), (451, 231));
+            let mut vdom = VirtualDom::new_with_props(
+                LpTrajHarness,
+                LpTrajHarnessProps { traj: traj.clone() },
+            );
+            let mut dom = TestDom::new();
+            vdom.rebuild(&mut dom);
+            let slot_g = dom.find_by_class(0, "lp-pierce-def-slot");
+            assert_eq!(slot_g.len(), 1);
+            let rects = dom.find_by_tag(slot_g[0], "rect");
+            assert_eq!(rects.len(), 1);
+            assert_eq!(dom.attr(rects[0], "width"), Some("48"));
+            assert_eq!(dom.attr(rects[0], "height"), Some("34"));
+            assert_eq!(dom.attr(rects[0], "x"), Some("427"));
+            assert_eq!(dom.attr(rects[0], "y"), Some("214"));
+        }
+
+        // 2. Co-located CopyEffect transfer arc stays OUTSIDE the compact scale(...) wrapper.
+        {
+            let ct = CardType::MONSTER | CardType::EFFECT;
+            let desc = "Any battle damage your opponent takes from battles involving this card becomes 0. Once per turn: You can target 1 Effect Monster in your GY; banish that target, and if you do, until the End Phase, this card's ATK becomes that monster's ATK, and replace this effect with that monster's original name and effects.";
+            let (doc, _, steps) = compile_with_gist("Phantom of Chaos", desc, ct);
+            let eff_starts = collect_effect_step_starts(&doc);
+            let copy_idx = steps
+                .iter()
+                .position(|s| {
+                    matches!(
+                        s.sub_detail,
+                        SubActionDetail::CopyEffect | SubActionDetail::BecomeName
+                    )
+                })
+                .expect("Phantom of Chaos copy/name step");
+            let slice_start = steps[..=copy_idx]
+                .iter()
+                .rposition(|s| s.sub_detail == SubActionDetail::StatBecome)
+                .unwrap_or(copy_idx);
+            let ov = build_board_overlays_with_context_and_flags(
+                &steps[..slice_start],
+                &steps[slice_start..],
+                &vec![false; steps.len() - slice_start],
+                OverlayBuildContext {
+                    range_start: slice_start,
+                    card_type: Some(ct),
+                    effect_step_starts: &eff_starts,
+                    ..OverlayBuildContext::default()
+                },
+            );
+            let copy_pulse = ov
+                .pulses
+                .iter()
+                .find(|p| p.kind == InSlotVisualKind::CopyEffect)
+                .expect("Phantom of Chaos CopyEffect pulse");
+            assert!(
+                copy_pulse.is_colocated_stack,
+                "Phantom of Chaos CopyEffect should be co-located with stat/name pulses"
+            );
+            assert!(
+                copy_pulse.aux_origin.is_some(),
+                "Phantom of Chaos CopyEffect must keep aux_origin from GY"
+            );
+            let dom = render_pulse(copy_pulse);
+            let scaled_groups: Vec<usize> = dom
+                .find_by_tag(0, "g")
+                .into_iter()
+                .filter(|&id| {
+                    dom.attr(id, "transform")
+                        .is_some_and(|t| t.starts_with("translate(") && t.ends_with(")"))
+                        && dom
+                            .attr(id, "transform")
+                            .is_some_and(|t| t.split("scale(").count() > 1)
+                })
+                .collect();
+            assert_eq!(scaled_groups.len(), 1, "must have 1 compact scale group");
+            assert!(
+                dom.find_by_class(scaled_groups[0], "duel-copy-transfer-arc")
+                    .is_empty(),
+                "CopyEffect transfer arc must NOT be nested inside compact scale(...)"
+            );
+            assert_eq!(
+                dom.find_by_class(0, "duel-copy-transfer-arc").len(),
+                1,
+                "CopyEffect transfer arc must render at unscaled top level"
+            );
+        }
+
+        // 3. Co-located stacked pulses (2-item & 3-item): non-overlapping and contained inside outline/slot.
+        {
+            let mut s1 = make_step(
+                StepTiming::Resolution,
+                ActionKind::ChangeStat,
+                None,
+                vec![DuelZone::MonsterZone],
+                None,
+                CountSpec::Exact(1),
+            );
+            s1.sub_detail = SubActionDetail::StatHalve;
+            s1.affected_controller = TargetController::OpponentControl;
+            s1.targets_self = true;
+
+            let mut s2 = make_step(
+                StepTiming::Resolution,
+                ActionKind::Negate,
+                None,
+                vec![DuelZone::MonsterZone],
+                None,
+                CountSpec::Exact(1),
+            );
+            s2.negate_scope = NegateScope::BoardCardEffects;
+            s2.affected_controller = TargetController::OpponentControl;
+            s2.targets_self = true;
+
+            let ov2 = build_board_overlays(&[s1.clone(), s2.clone()]);
+            assert_eq!(ov2.pulses.len(), 2);
+            let base_cy = ov2.pulses[0].base_cy;
+            assert_eq!(ov2.pulses[0].cy, base_cy - 15);
+            assert_eq!(ov2.pulses[1].cy, base_cy + 15);
+            assert_eq!(ov2.pulses[0].colocated_stack_size, 2);
+            assert_eq!(ov2.pulses[1].colocated_stack_size, 2);
+            let dom2 = render_pulse(&ov2.pulses[0]);
+            assert!(
+                dom2.find_by_tag(0, "g").into_iter().any(|id| {
+                    dom2.attr(id, "transform")
+                        .is_some_and(|t| t.split("scale(0.54)").count() > 1)
+                }),
+                "2-item stack must apply scale(0.54)"
+            );
+
+            let mut s3 = make_step(
+                StepTiming::Resolution,
+                ActionKind::CopyOrChangeProperty,
+                None,
+                vec![DuelZone::MonsterZone],
+                None,
+                CountSpec::Exact(1),
+            );
+            s3.sub_detail = SubActionDetail::ChangeAttributeOrRace;
+            s3.affected_controller = TargetController::OpponentControl;
+            s3.targets_self = true;
+
+            let ov3 = build_board_overlays(&[s1, s2, s3]);
+            assert_eq!(ov3.pulses.len(), 3);
+            assert_eq!(ov3.pulses[0].cy, base_cy - 20);
+            assert_eq!(ov3.pulses[1].cy, base_cy);
+            assert_eq!(ov3.pulses[2].cy, base_cy + 20);
+            assert_eq!(ov3.pulses[0].colocated_stack_size, 3);
+            let dom3 = render_pulse(&ov3.pulses[0]);
+            assert!(
+                dom3.find_by_tag(0, "g").into_iter().any(|id| {
+                    dom3.attr(id, "transform")
+                        .is_some_and(|t| t.split("scale(0.36)").count() > 1)
+                }),
+                "3-item stack must apply scale(0.36)"
+            );
+        }
+
+        // 4. PosToDefense / PosToAttack / PosSwitch rotating card rect is 32x46 centered at (0,0).
+        for detail in [
+            SubActionDetail::ToDefensePosition,
+            SubActionDetail::ToAttackPosition,
+            SubActionDetail::SwitchBattlePosition,
+        ] {
+            let mut st = make_step(
+                StepTiming::Resolution,
+                ActionKind::ChangePosition,
+                None,
+                vec![DuelZone::MonsterZone],
+                None,
+                CountSpec::Exact(1),
+            );
+            st.sub_detail = detail;
+            let ov = build_board_overlays(&[st]);
+            let dom = render_pulse(&ov.pulses[0]);
+            let has_32x46 = dom.find_by_tag(0, "rect").into_iter().any(|id| {
+                dom.attr(id, "x") == Some("-16")
+                    && dom.attr(id, "y") == Some("-23")
+                    && dom.attr(id, "width") == Some("32")
+                    && dom.attr(id, "height") == Some("46")
+            });
+            assert!(
+                has_32x46,
+                "{detail:?} must render 32x46 centered rotating card rect"
+            );
+        }
+
+        // 5. PosFlipFaceDown & PosFlipFaceUp: 48x34 on MonsterZone, 42x54 on SpellTrapZone.
+        for detail in [SubActionDetail::FlipFaceDown, SubActionDetail::FlipFaceUp] {
+            for (zone, exp_x, exp_y, exp_w, exp_h) in [
+                (DuelZone::MonsterZone, "-24", "-17", "48", "34"),
+                (DuelZone::SpellTrapZone, "-21", "-27", "42", "54"),
+            ] {
+                let mut st = make_step(
+                    StepTiming::Resolution,
+                    ActionKind::ChangePosition,
+                    None,
+                    vec![zone],
+                    None,
+                    CountSpec::Exact(1),
+                );
+                st.sub_detail = detail;
+                let ov = build_board_overlays(&[st]);
+                let dom = render_pulse(&ov.pulses[0]);
+                let has_rect = dom.find_by_tag(0, "rect").into_iter().any(|id| {
+                    dom.attr(id, "x") == Some(exp_x)
+                        && dom.attr(id, "y") == Some(exp_y)
+                        && dom.attr(id, "width") == Some(exp_w)
+                        && dom.attr(id, "height") == Some(exp_h)
+                });
+                assert!(
+                    has_rect,
+                    "{detail:?} on {zone:?} must render {exp_w}x{exp_h} card rect"
+                );
+            }
+        }
+
+        // 6. NegateSummon: 40x52 centered rect + symmetric bounce keyframes "0 2;0 -4;0 4;0 2".
+        {
+            let mut st = make_step(
+                StepTiming::Resolution,
+                ActionKind::Negate,
+                None,
+                vec![DuelZone::MonsterZone],
+                None,
+                CountSpec::Exact(1),
+            );
+            st.negate_scope = NegateScope::Summon;
+            let ov = build_board_overlays(&[st]);
+            assert_eq!(ov.pulses[0].kind, InSlotVisualKind::NegateSummon);
+            let dom = render_pulse(&ov.pulses[0]);
+            let has_40x52 = dom.find_by_tag(0, "rect").into_iter().any(|id| {
+                dom.attr(id, "x") == Some("-20")
+                    && dom.attr(id, "y") == Some("-26")
+                    && dom.attr(id, "width") == Some("40")
+                    && dom.attr(id, "height") == Some("52")
+            });
+            assert!(has_40x52, "NegateSummon must render 40x52 card silhouette");
+            let has_sym_bounce = dom
+                .find_by_tag(0, "animateTransform")
+                .into_iter()
+                .any(|id| dom.attr(id, "values") == Some("0 2;0 -4;0 4;0 2"));
+            assert!(
+                has_sym_bounce,
+                "NegateSummon must oscillate symmetrically around slot_cy"
+            );
+        }
+
+        // 7. InfoRevealFan zone-proportional card sizes: Hand 32x46, Flank (Deck) 38x52, MMZ 42x54.
+        for (zone, exp_w, exp_h) in [
+            (DuelZone::Hand, "32", "46"),
+            (DuelZone::Deck, "38", "52"),
+            (DuelZone::MonsterZone, "42", "54"),
+        ] {
+            let mut st = make_step(
+                StepTiming::Resolution,
+                ActionKind::RevealOrLook,
+                None,
+                vec![zone],
+                None,
+                CountSpec::Exact(1),
+            );
+            st.sub_detail = SubActionDetail::RevealHandOrDeck;
+            let ov = build_board_overlays(&[st]);
+            assert_eq!(ov.pulses[0].kind, InSlotVisualKind::InfoRevealFan);
+            let dom = render_pulse(&ov.pulses[0]);
+            let has_sized_card = dom.find_by_tag(0, "rect").into_iter().any(|id| {
+                dom.attr(id, "width") == Some(exp_w) && dom.attr(id, "height") == Some(exp_h)
+            });
+            assert!(
+                has_sized_card,
+                "InfoRevealFan on {zone:?} must render {exp_w}x{exp_h} card"
+            );
+        }
+
+        // 8. Flank/Hand TargetCrosshair applies compact scale(0.80) and duel-nontarget-outline scales per zone.
+        for (zone, expect_compact) in [
+            (DuelZone::GY, true),
+            (DuelZone::Hand, true),
+            (DuelZone::MonsterZone, false),
+        ] {
+            let st = make_step(
+                StepTiming::Target,
+                ActionKind::Target,
+                None,
+                vec![zone],
+                None,
+                CountSpec::Exact(1),
+            );
+            let ov = build_board_overlays(&[st]);
+            assert_eq!(ov.pulses[0].kind, InSlotVisualKind::TargetCrosshair);
+            let dom = render_pulse(&ov.pulses[0]);
+            let has_scale_08 = dom
+                .find_by_tag(0, "g")
+                .into_iter()
+                .any(|id| dom.attr(id, "transform") == Some("scale(0.80)"));
+            assert_eq!(
+                has_scale_08, expect_compact,
+                "TargetCrosshair compact scale(0.80) mismatch on {zone:?}"
+            );
+        }
+        for (zone, exp_w, exp_h) in [
+            (DuelZone::MonsterZone, "50", "62"),
+            (DuelZone::GY, "40", "56"),
+            (DuelZone::Hand, "36", "50"),
+        ] {
+            let mut st = make_step(
+                StepTiming::Resolution,
+                ActionKind::Negate,
+                None,
+                vec![zone],
+                None,
+                CountSpec::Exact(1),
+            );
+            st.negate_scope = NegateScope::BoardCardEffects;
+            st.affected_controller = TargetController::OpponentControl;
+            let ov = build_board_overlays(&[st]);
+            let mut pulse = ov.pulses[0].clone();
+            pulse.is_non_targeting = true;
+            pulse.draw_nontarget_outline = true;
+            let dom = render_pulse(&pulse);
+            let outlines = dom.find_by_class(0, "duel-nontarget-outline");
+            assert_eq!(outlines.len(), 1);
+            assert_eq!(dom.attr(outlines[0], "width"), Some(exp_w));
+            assert_eq!(dom.attr(outlines[0], "height"), Some(exp_h));
+        }
+    }
+
+    #[test]
+    fn pass5_ticket18_xyz_stack_deck_riffle_facedown_and_trap_monster_invariants() {
+        use crate::components::card_hover_preview::tests::TestDom;
+        use crate::components::duel_board_aura::tests::compile_with_gist;
+
+        #[derive(Clone, PartialEq)]
+        struct XyzHarnessProps {
+            stack: XyzStackVisual,
+        }
+        #[component]
+        fn XyzHarness(props: XyzHarnessProps) -> Element {
+            rsx! { svg { {render_xyz_overlay_stack_svg(&props.stack, 0)} } }
+        }
+
+        #[derive(Clone, PartialEq)]
+        struct DestHarnessProps {
+            item: DestVfxItem,
+        }
+        #[component]
+        fn DestHarness(props: DestHarnessProps) -> Element {
+            rsx! { svg { {render_dest_vfx_item_svg(&props.item)} } }
+        }
+
+        #[derive(Clone, PartialEq)]
+        struct PulseHarnessProps {
+            pulse: PulseIndicator,
+        }
+        #[component]
+        fn PulseHarness(props: PulseHarnessProps) -> Element {
+            rsx! { svg { {render_in_slot_effect_svg(&props.pulse)} } }
+        }
+
+        // 1. XyzStackVisual geometry: active & passive, Player & Opponent, EMZ & MMZ.
+        //    Always renders 3 stacked 52x60 card rects centered symmetrically around stack.cy
+        //    with combined bbox [cy - 33, cy + 33] (dy = 0, strictly inside 70px slot).
+        for (side, on_emz, is_attaching, is_detaching, cx, cy) in [
+            (
+                BoardSide::Player,
+                true,
+                false,
+                false,
+                EMZ_SLOTS[0].cx,
+                EMZ_SLOTS[0].cy,
+            ),
+            (
+                BoardSide::Player,
+                false,
+                false,
+                false,
+                PLAYER_5SLOT_X[2],
+                449,
+            ),
+            (
+                BoardSide::Player,
+                false,
+                true,
+                false,
+                PLAYER_5SLOT_X[2],
+                449,
+            ),
+            (
+                BoardSide::Opponent,
+                false,
+                false,
+                true,
+                PLAYMAT_WIDTH - PLAYER_5SLOT_X[2],
+                231,
+            ),
+            (
+                BoardSide::Opponent,
+                false,
+                false,
+                false,
+                PLAYMAT_WIDTH - PLAYER_5SLOT_X[2],
+                231,
+            ),
+        ] {
+            let stack = XyzStackVisual {
+                side,
+                cx,
+                cy,
+                on_emz,
+                is_attaching,
+                is_detaching,
+            };
+            let mut vdom = VirtualDom::new_with_props(XyzHarness, XyzHarnessProps { stack });
+            let mut dom = TestDom::new();
+            vdom.rebuild(&mut dom);
+            let card_rects: Vec<(i32, i32, i32, i32)> = dom
+                .find_by_tag(0, "rect")
+                .into_iter()
+                .filter_map(|id| {
+                    let w: i32 = dom.attr(id, "width")?.parse().ok()?;
+                    let h: i32 = dom.attr(id, "height")?.parse().ok()?;
+                    if w == CARD_SLOT_W - 6 && h == CARD_SLOT_H - 10 {
+                        let x: i32 = dom.attr(id, "x")?.parse().ok()?;
+                        let y: i32 = dom.attr(id, "y")?.parse().ok()?;
+                        Some((x, y, w, h))
+                    } else {
+                        None
+                    }
+                })
+                .collect();
+            assert_eq!(
+                card_rects.len(),
+                3,
+                "XyzStackVisual (side={side:?}, on_emz={on_emz}) must always render all 3 card rects"
+            );
+            let min_x = card_rects.iter().map(|r| r.0).min().unwrap();
+            let max_x = card_rects.iter().map(|r| r.0 + r.2).max().unwrap();
+            let min_y = card_rects.iter().map(|r| r.1).min().unwrap();
+            let max_y = card_rects.iter().map(|r| r.1 + r.3).max().unwrap();
+            assert_eq!(
+                (min_x + max_x) / 2,
+                cx,
+                "XyzStackVisual must be horizontally centered"
+            );
+            assert_eq!(
+                (min_y + max_y) / 2,
+                cy,
+                "XyzStackVisual must be vertically centered"
+            );
+            assert!(
+                min_x >= cx - CARD_SLOT_W / 2 + 2 && max_x <= cx + CARD_SLOT_W / 2 - 2,
+                "XyzStackVisual X bounds [{min_x}, {max_x}] must stay inside slot [{}, {}]",
+                cx - CARD_SLOT_W / 2,
+                cx + CARD_SLOT_W / 2
+            );
+            assert!(
+                min_y >= cy - CARD_SLOT_H / 2 + 2 && max_y <= cy + CARD_SLOT_H / 2 - 2,
+                "XyzStackVisual Y bounds [{min_y}, {max_y}] must stay inside slot [{}, {}]",
+                cy - CARD_SLOT_H / 2,
+                cy + CARD_SLOT_H / 2
+            );
+        }
+
+        // 2. Purrelyly Eff 1 ("add 1 Purrely card from your Deck to your hand") must NOT emit a passive XyzStackVisual.
+        {
+            let eff_ct = CardType::MONSTER | CardType::EFFECT;
+            let desc = "If this card is Normal or Special Summoned: You can add 1 \"Purrely\" card from your Deck to your hand, except a Quick-Play Spell. You can target 1 \"Purrely\" Quick-Play Spell in your GY; Special Summon 1 Xyz Monster from your Extra Deck that mentions that card, by using this card you control as material, and if you do, attach that Spell to the Summoned monster. (This is treated as an Xyz Summon.) You can only use each effect of \"Purrelyly\" once per turn.";
+            let (doc, _, steps) = compile_with_gist("Purrelyly", desc, eff_ct);
+            let eff_starts = collect_effect_step_starts(&doc);
+            let ov = build_board_overlays_with_context_and_flags(
+                &[],
+                &steps[0..1],
+                &[false],
+                OverlayBuildContext {
+                    range_start: 0,
+                    card_type: Some(eff_ct),
+                    effect_step_starts: &eff_starts,
+                    has_xyz_material: is_xyz_material_active(&steps),
+                    ..OverlayBuildContext::default()
+                },
+            );
+            assert!(
+                ov.xyz_stacks.is_empty(),
+                "Purrelyly Eff 1 Search must NOT emit a passive XyzStackVisual, got {:?}",
+                ov.xyz_stacks
+            );
+        }
+
+        // 3. DestVfxKind::DeckRiffle renders 3 portrait 36x50 rects symmetrically centered at (dx, dy)
+        //    with combined bbox 42x56 strictly inside the 44x60 Deck card slot.
+        {
+            let deck_spec = board_zone_spec(BoardSide::Player, DuelZone::Deck);
+            let dx = deck_spec.x + deck_spec.w / 2;
+            let dy = deck_spec.slot_cy;
+            let item = DestVfxItem {
+                key: "test-deck-riffle".to_string(),
+                kind: DestVfxKind::DeckRiffle,
+                dst_side: BoardSide::Player,
+                dst_zone: DuelZone::Deck,
+                x: dx,
+                y: dy,
+            };
+            let mut vdom = VirtualDom::new_with_props(DestHarness, DestHarnessProps { item });
+            let mut dom = TestDom::new();
+            vdom.rebuild(&mut dom);
+            let rects: Vec<(i32, i32, i32, i32)> = dom
+                .find_by_tag(0, "rect")
+                .into_iter()
+                .map(|id| {
+                    (
+                        dom.attr(id, "x").unwrap().parse::<i32>().unwrap(),
+                        dom.attr(id, "y").unwrap().parse::<i32>().unwrap(),
+                        dom.attr(id, "width").unwrap().parse::<i32>().unwrap(),
+                        dom.attr(id, "height").unwrap().parse::<i32>().unwrap(),
+                    )
+                })
+                .collect();
+            assert_eq!(rects.len(), 3);
+            for &(_, _, w, h) in &rects {
+                assert_eq!((w, h), (36, 50), "DeckRiffle cards must be portrait 36x50");
+                assert!(w < h, "DeckRiffle cards must be portrait, not square");
+            }
+            let min_x = rects.iter().map(|r| r.0).min().unwrap();
+            let max_x = rects.iter().map(|r| r.0 + r.2).max().unwrap();
+            let min_y = rects.iter().map(|r| r.1).min().unwrap();
+            let max_y = rects.iter().map(|r| r.1 + r.3).max().unwrap();
+            assert_eq!((min_x + max_x) / 2, dx);
+            assert_eq!((min_y + max_y) / 2, dy);
+            assert_eq!(max_x - min_x, 42);
+            assert_eq!(max_y - min_y, 56);
+            assert!(max_x - min_x <= FLANK_CARD_W && max_y - min_y <= FLANK_CARD_H);
+        }
+
+        // 4. DestVfxKind::FaceDownLanding scales by zone: 50x62 on S/T & MMZ, 36x50 on Flank (Banished).
+        for (zone, exp_w, exp_h) in [
+            (DuelZone::SpellTrapZone, "50", "62"),
+            (DuelZone::Banished, "36", "50"),
+        ] {
+            let spec = board_zone_spec(BoardSide::Player, zone);
+            let dx = if is_single_slot_flank_zone(zone) {
+                spec.x + spec.w / 2
+            } else {
+                PLAYER_5SLOT_X[2]
+            };
+            let dy = spec.slot_cy;
+            let item = DestVfxItem {
+                key: format!("test-fd-{zone:?}"),
+                kind: DestVfxKind::FaceDownLanding,
+                dst_side: BoardSide::Player,
+                dst_zone: zone,
+                x: dx,
+                y: dy,
+            };
+            let mut vdom = VirtualDom::new_with_props(DestHarness, DestHarnessProps { item });
+            let mut dom = TestDom::new();
+            vdom.rebuild(&mut dom);
+            let rects = dom.find_by_tag(0, "rect");
+            assert_eq!(rects.len(), 1);
+            assert_eq!(dom.attr(rects[0], "width"), Some(exp_w));
+            assert_eq!(dom.attr(rects[0], "height"), Some(exp_h));
+            let rx: i32 = dom.attr(rects[0], "x").unwrap().parse().unwrap();
+            let ry: i32 = dom.attr(rects[0], "y").unwrap().parse().unwrap();
+            let rw: i32 = exp_w.parse().unwrap();
+            let rh: i32 = exp_h.parse().unwrap();
+            assert_eq!(rx + rw / 2, dx);
+            assert_eq!(ry + rh / 2, dy);
+        }
+
+        // 5. PropTrapMonsterShimmer (Shade Brigandine): 42x54 centered card rect with TRAP/MON pill
+        //    strictly inside [-27, +27] AND transition arc badge avoids the 46x60 pre-reserved footprint.
+        {
+            let trap_ct = CardType::TRAP;
+            let desc = "Special Summon this card in Defense Position as a Normal Monster (Warrior/DARK/Level 4/ATK 0/DEF 300). (This card is NOT treated as a Trap.) If you have no Traps in your GY, you can activate this card the turn it was Set. You can only activate 1 \"The Phantom Knights of Shade Brigandine\" per turn.";
+            let (doc, _, steps) =
+                compile_with_gist("The Phantom Knights of Shade Brigandine", desc, trap_ct);
+            let eff_starts = collect_effect_step_starts(&doc);
+            let ss_idx = steps
+                .iter()
+                .position(|s| s.move_reason == Some(MoveReason::SpecialSummon))
+                .expect("Shade Brigandine Special Summon step");
+            let ov = build_board_overlays_with_context_and_flags(
+                &steps[..ss_idx],
+                &steps[ss_idx..=ss_idx],
+                &[false],
+                OverlayBuildContext {
+                    range_start: ss_idx,
+                    card_type: Some(trap_ct),
+                    effect_step_starts: &eff_starts,
+                    ..OverlayBuildContext::default()
+                },
+            );
+            let trap_pulse = ov
+                .pulses
+                .iter()
+                .find(|p| p.kind == InSlotVisualKind::PropTrapMonsterShimmer)
+                .expect("Shade Brigandine must emit PropTrapMonsterShimmer");
+            let mut vdom = VirtualDom::new_with_props(
+                PulseHarness,
+                PulseHarnessProps {
+                    pulse: trap_pulse.clone(),
+                },
+            );
+            let mut dom = TestDom::new();
+            vdom.rebuild(&mut dom);
+            let has_42x54 = dom.find_by_tag(0, "rect").into_iter().any(|id| {
+                dom.attr(id, "x") == Some("-21")
+                    && dom.attr(id, "y") == Some("-27")
+                    && dom.attr(id, "width") == Some("42")
+                    && dom.attr(id, "height") == Some("54")
+            });
+            assert!(
+                has_42x54,
+                "PropTrapMonsterShimmer must render 42x54 card silhouette"
+            );
+            let has_inner_pill = dom.find_by_tag(0, "rect").into_iter().any(|id| {
+                dom.attr(id, "x") == Some("-19")
+                    && dom.attr(id, "y") == Some("11")
+                    && dom.attr(id, "width") == Some("38")
+                    && dom.attr(id, "height") == Some("12")
+            });
+            assert!(
+                has_inner_pill,
+                "PropTrapMonsterShimmer TRAP/MON pill must sit cleanly inside lower card interior (y: 11..23 inside -27..+27)"
+            );
+            let card_footprint = BadgeRect::from_center(trap_pulse.cx, trap_pulse.cy, 46, 60);
+            for arc in &ov.arcs {
+                if arc.show_badge {
+                    let badge_rect =
+                        BadgeRect::from_center(arc.badge_x, arc.badge_y, arc.badge_w, 18);
+                    assert!(
+                        !card_footprint.intersects(&badge_rect, 0),
+                        "Shade Brigandine arc badge {:?} at ({}, {}) must not overlap PropTrapMonsterShimmer 46x60 card footprint at ({}, {})",
+                        arc.badge_text,
+                        arc.badge_x,
+                        arc.badge_y,
+                        trap_pulse.cx,
+                        trap_pulse.cy
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn pass6_xyz_stack_token_spawn_disjoint_slots_and_dracossack_aura_half_board_invariants() {
+        use ygo_psct_core::board_aura::extract_board_aura_state;
+        use ygo_psct_core::gist::extract_card_gist;
+        use ygo_psct_core::types::{Attribute, CardData, Race};
+
+        // 1. Unit invariant on `token_spawn_slot_centers_avoiding`: 180° symmetry & disjointness
+        for count in [
+            CountSpec::Exact(1),
+            CountSpec::Exact(2),
+            CountSpec::Exact(3),
+            CountSpec::Variable,
+            CountSpec::Exact(4),
+            CountSpec::All,
+        ] {
+            let p_excl = [PLAYER_5SLOT_X[2]];
+            let o_excl = [PLAYMAT_WIDTH - PLAYER_5SLOT_X[2]];
+            let p_slots = token_spawn_slot_centers_avoiding(BoardSide::Player, count, &p_excl);
+            let o_slots = token_spawn_slot_centers_avoiding(BoardSide::Opponent, count, &o_excl);
+            assert_eq!(p_slots.len(), o_slots.len());
+            for (&(px, py), &(ox, oy)) in p_slots.iter().zip(o_slots.iter()) {
+                assert_ne!(
+                    px, PLAYER_5SLOT_X[2],
+                    "Player token must exclude Xyz Slot 3"
+                );
+                assert_ne!(
+                    ox,
+                    PLAYMAT_WIDTH - PLAYER_5SLOT_X[2],
+                    "Opponent token must exclude mirrored Xyz Slot 3"
+                );
+                assert_eq!(px + ox, PLAYMAT_WIDTH);
+                assert_eq!(py + oy, PLAYMAT_HEIGHT);
+            }
+        }
+
+        let compile_xyz = |id: u32, name: &str, desc: &str| {
+            let ct = CardType::MONSTER | CardType::XYZ | CardType::EFFECT;
+            let doc = ygo_psct_core::compile_card_text(desc, Some(ct), None);
+            let steps: Vec<VisualStep> = doc.all_visual_steps().into_iter().cloned().collect();
+            let card = CardData {
+                id,
+                alias: 0,
+                conditional_alias: None,
+                name: name.to_string(),
+                card_type: ct,
+                atk: 0,
+                def: 0,
+                level: 0,
+                race: Race::empty(),
+                attribute: Attribute::empty(),
+                setcode: 0,
+                desc: desc.to_string(),
+                art: None,
+                release_date: 0,
+            };
+            let gist = extract_card_gist(&card, &doc, &steps);
+            (ct, doc, gist, steps)
+        };
+
+        let mz_spec = board_zone_spec(BoardSide::Player, DuelZone::MonsterZone);
+        let hand_spec = board_zone_spec(BoardSide::Player, DuelZone::Hand);
+        let opp_mz_spec = board_zone_spec(BoardSide::Opponent, DuelZone::MonsterZone);
+
+        // 2. Number 48: Shadow Lich Eff 1 Step 2 (1 Token + passive Xyz stack in Slot 3)
+        {
+            let (ct, doc, gist, steps) = compile_xyz(
+                1426714,
+                "Number 48: Shadow Lich",
+                "2 Level 3 monsters\nOnce per turn, during your opponent's turn: You can detach 1 Xyz Material from this card; Special Summon 1 \"Phantom Token\" (Fiend-Type/DARK/Level 1/ATK 500/DEF 500). (This is a Quick Effect.) While you control a \"Phantom Token\", your opponent cannot target this card for attacks. This card gains 500 ATK for each \"Phantom Token\" you control.",
+            );
+            let eff_starts = collect_effect_step_starts(&doc);
+            let tok_idx = steps
+                .iter()
+                .position(|s| s.summon_mechanic == SummonMechanic::Token)
+                .expect("Shadow Lich Token step");
+            let aura =
+                extract_board_aura_state(Some(&doc), Some(&gist), &steps, Some(ct), (tok_idx, 1));
+            let ov = build_board_overlays_with_context_and_flags(
+                &steps[..tok_idx],
+                &steps[tok_idx..=tok_idx],
+                &[false],
+                OverlayBuildContext {
+                    range_start: tok_idx,
+                    card_type: Some(ct),
+                    effect_step_starts: &eff_starts,
+                    aura_state: Some(&aura),
+                    has_xyz_material: true,
+                    ..OverlayBuildContext::default()
+                },
+            );
+            assert_eq!(ov.xyz_stacks.len(), 1);
+            assert_eq!(ov.token_spawns.len(), 1);
+            let stack = &ov.xyz_stacks[0];
+            assert_eq!((stack.cx, stack.cy), (PLAYER_5SLOT_X[2], mz_spec.slot_cy));
+            assert_eq!(
+                ov.token_spawns[0].slots,
+                vec![(PLAYER_5SLOT_X[1], mz_spec.slot_cy)],
+                "Shadow Lich single Token must spawn in Slot 2 while XyzStackVisual occupies Slot 3"
+            );
+            let stack_rect = BadgeRect::from_center(stack.cx, stack.cy, 52, 66);
+            for &(tx, ty) in &ov.token_spawns[0].slots {
+                assert!(PLAYER_5SLOT_X.contains(&tx));
+                assert_eq!(ty, mz_spec.slot_cy);
+                let tok_rect = BadgeRect::from_center(tx, ty, 52, 64);
+                assert!(
+                    !stack_rect.intersects(&tok_rect, 0),
+                    "Shadow Lich XyzStackVisual {stack_rect:?} must not overlap Token {tok_rect:?}"
+                );
+            }
+        }
+
+        // 3. Number 42: Galaxy Tomahawk Eff 1 Step 2 (MAX Tokens + passive Xyz stack in Slot 3)
+        {
+            let (ct, doc, gist, steps) = compile_xyz(
+                10389142,
+                "Number 42: Galaxy Tomahawk",
+                "2 Level 7 monsters\nOnce per turn: You can detach 2 Xyz Materials from this card; Special Summon as many \"Battle Eagle Tokens\" (Machine-Type/WIND/Level 6/ATK 2000/DEF 0) as possible, destroy them during the End Phase of this turn, also your opponent takes no further battle damage this turn.",
+            );
+            let eff_starts = collect_effect_step_starts(&doc);
+            let tok_idx = steps
+                .iter()
+                .position(|s| s.summon_mechanic == SummonMechanic::Token)
+                .expect("Galaxy Tomahawk Token step");
+            let aura =
+                extract_board_aura_state(Some(&doc), Some(&gist), &steps, Some(ct), (tok_idx, 1));
+            let ov = build_board_overlays_with_context_and_flags(
+                &steps[..tok_idx],
+                &steps[tok_idx..=tok_idx],
+                &[false],
+                OverlayBuildContext {
+                    range_start: tok_idx,
+                    card_type: Some(ct),
+                    effect_step_starts: &eff_starts,
+                    aura_state: Some(&aura),
+                    has_xyz_material: true,
+                    ..OverlayBuildContext::default()
+                },
+            );
+            assert_eq!(ov.xyz_stacks.len(), 1);
+            assert_eq!(ov.token_spawns.len(), 1);
+            let stack = &ov.xyz_stacks[0];
+            assert_eq!((stack.cx, stack.cy), (PLAYER_5SLOT_X[2], mz_spec.slot_cy));
+            assert_eq!(
+                ov.token_spawns[0].slots,
+                vec![
+                    (PLAYER_5SLOT_X[0], mz_spec.slot_cy),
+                    (PLAYER_5SLOT_X[1], mz_spec.slot_cy),
+                    (PLAYER_5SLOT_X[3], mz_spec.slot_cy),
+                    (PLAYER_5SLOT_X[4], mz_spec.slot_cy),
+                ],
+                "Galaxy Tomahawk MAX Tokens must fill remaining MMZ Slots 1,2,4,5 around Slot 3 XyzStackVisual"
+            );
+            let stack_rect = BadgeRect::from_center(stack.cx, stack.cy, 52, 66);
+            for &(tx, ty) in &ov.token_spawns[0].slots {
+                let tok_rect = BadgeRect::from_center(tx, ty, 52, 64);
+                assert!(
+                    !stack_rect.intersects(&tok_rect, 0),
+                    "Galaxy Tomahawk XyzStackVisual {stack_rect:?} must not overlap Token {tok_rect:?}"
+                );
+            }
+        }
+
+        // 4. Mecha Phantom Beast Dracossack Eff 1 Step 2: disjoint Tokens/Xyz AND all Player
+        //    THIS CARD aura badges strictly clamped to Player's half (no Opp MMZ, no Player Hand)
+        {
+            let (ct, doc, gist, steps) = compile_xyz(
+                22110647,
+                "Mecha Phantom Beast Dracossack",
+                "2 Level 7 monsters\nOnce per turn: You can detach 1 material from this card; Special Summon 2 \"Mecha Phantom Beast Tokens\" (Machine/WIND/Level 3/ATK 0/DEF 0). While you control a Token, this card cannot be destroyed by battle or card effects. Once per turn: You can Tribute 1 \"Mecha Phantom Beast\" monster, then target 1 card on the field; destroy that target. This card cannot attack during the turn you activate this effect.",
+            );
+            let eff_starts = collect_effect_step_starts(&doc);
+            let tok_idx = steps
+                .iter()
+                .position(|s| s.summon_mechanic == SummonMechanic::Token)
+                .expect("Dracossack Token step");
+            let aura =
+                extract_board_aura_state(Some(&doc), Some(&gist), &steps, Some(ct), (tok_idx, 1));
+            let ov = build_board_overlays_with_context_and_flags(
+                &steps[..tok_idx],
+                &steps[tok_idx..=tok_idx],
+                &[false],
+                OverlayBuildContext {
+                    range_start: tok_idx,
+                    card_type: Some(ct),
+                    effect_step_starts: &eff_starts,
+                    aura_state: Some(&aura),
+                    has_xyz_material: true,
+                    ..OverlayBuildContext::default()
+                },
+            );
+            assert_eq!(ov.xyz_stacks.len(), 1);
+            assert_eq!(ov.token_spawns.len(), 1);
+            let stack = &ov.xyz_stacks[0];
+            assert_eq!((stack.cx, stack.cy), (PLAYER_5SLOT_X[2], mz_spec.slot_cy));
+            assert_eq!(
+                ov.token_spawns[0].slots,
+                vec![
+                    (PLAYER_5SLOT_X[1], mz_spec.slot_cy),
+                    (PLAYER_5SLOT_X[3], mz_spec.slot_cy),
+                ]
+            );
+
+            let mut card_rects = vec![BadgeRect::from_center(stack.cx, stack.cy, 52, 66)];
+            for &(tx, ty) in &ov.token_spawns[0].slots {
+                card_rects.push(BadgeRect::from_center(tx, ty, 52, 64));
+            }
+            let mut aura_badge_rects: Vec<(&str, BadgeRect)> = Vec::new();
+            for sh in ov
+                .aura_overlays
+                .shields
+                .iter()
+                .filter(|s| s.show_badge && s.side == BoardSide::Player)
+            {
+                aura_badge_rects.push((
+                    sh.badge_text,
+                    BadgeRect::from_center(sh.badge_x, sh.badge_y, sh.badge_w, 18),
+                ));
+            }
+            for lk in ov
+                .aura_overlays
+                .locks
+                .iter()
+                .filter(|l| l.show_badge && l.side == BoardSide::Player)
+            {
+                aura_badge_rects.push((
+                    lk.badge_text,
+                    BadgeRect::from_center(lk.badge_x, lk.badge_y, lk.badge_w, 18),
+                ));
+            }
+            assert!(
+                aura_badge_rects.len() >= 2,
+                "Dracossack Eff 1 Step 2 must emit both Player THIS CARD aura badges, got {aura_badge_rects:?}"
+            );
+
+            let token_badge_rect = BadgeRect::from_center(
+                ov.token_spawns[0].badge_x,
+                ov.token_spawns[0].badge_y,
+                ov.token_spawns[0].badge_w,
+                18,
+            );
+            for (i, &(label, rect)) in aura_badge_rects.iter().enumerate() {
+                assert!(
+                    rect.y >= PLAYMAT_CENTER_Y,
+                    "Dracossack Player badge {label:?} ({rect:?}) crossed center line (y={PLAYMAT_CENTER_Y}) toward Opp MMZ (y..={})",
+                    opp_mz_spec.y + opp_mz_spec.h
+                );
+                assert!(
+                    rect.y + rect.h <= hand_spec.y - 2,
+                    "Dracossack Player badge {label:?} ({rect:?}) dropped into Player Hand (y>={})",
+                    hand_spec.y
+                );
+                assert!(
+                    !rect.intersects(&token_badge_rect, 0),
+                    "Dracossack aura badge {label:?} ({rect:?}) overlapped Token spawn badge ({token_badge_rect:?})"
+                );
+                for card_rect in &card_rects {
+                    assert!(
+                        !rect.intersects(card_rect, 0),
+                        "Dracossack aura badge {label:?} ({rect:?}) overlapped card overlay ({card_rect:?})"
+                    );
+                }
+                for &(other_label, other_rect) in aura_badge_rects.iter().skip(i + 1) {
+                    assert!(
+                        !rect.intersects(&other_rect, 0),
+                        "Dracossack aura badges {label:?} ({rect:?}) and {other_label:?} ({other_rect:?}) overlapped"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn pass7_single_card_self_aura_slot_exclusion_for_non_xyz_token_generators() {
+        use ygo_psct_core::board_aura::extract_board_aura_state;
+        use ygo_psct_core::gist::extract_card_gist;
+        use ygo_psct_core::types::{Attribute, CardData, Race};
+
+        let compile_card = |id: u32, name: &str, ct: CardType, desc: &str| {
+            let doc = ygo_psct_core::compile_card_text(desc, Some(ct), None);
+            let steps: Vec<VisualStep> = doc.all_visual_steps().into_iter().cloned().collect();
+            let card = CardData {
+                id,
+                alias: 0,
+                conditional_alias: None,
+                name: name.to_string(),
+                card_type: ct,
+                atk: 0,
+                def: 0,
+                level: 0,
+                race: Race::empty(),
+                attribute: Attribute::empty(),
+                setcode: 0,
+                desc: desc.to_string(),
+                art: None,
+                release_date: 0,
+            };
+            let gist = extract_card_gist(&card, &doc, &steps);
+            (ct, doc, gist, steps)
+        };
+
+        let mz_spec = board_zone_spec(BoardSide::Player, DuelZone::MonsterZone);
+        let opp_mz_spec = board_zone_spec(BoardSide::Opponent, DuelZone::MonsterZone);
+        let hand_spec = board_zone_spec(BoardSide::Player, DuelZone::Hand);
+        // SingleCard self-aura shield/lock outer frame on Player MMZ Slot 3 (68x77 centered at (360, 449)).
+        let slot3_aura_frame = BadgeRect::from_center(PLAYER_5SLOT_X[2], mz_spec.slot_cy, 68, 77);
+
+        let verify_non_xyz_single_card_token_card =
+            |id: u32, name: &str, ct: CardType, desc: &str, expect_opp_token: bool| {
+                let (ct, doc, gist, steps) = compile_card(id, name, ct, desc);
+                let eff_starts = collect_effect_step_starts(&doc);
+                let tok_idx = steps
+                    .iter()
+                    .position(|s| s.summon_mechanic == SummonMechanic::Token)
+                    .unwrap_or_else(|| panic!("{name} must have a Token summon step"));
+                let aura = extract_board_aura_state(
+                    Some(&doc),
+                    Some(&gist),
+                    &steps,
+                    Some(ct),
+                    (tok_idx, 1),
+                );
+                let ov = build_board_overlays_with_context_and_flags(
+                    &steps[..tok_idx],
+                    &steps[tok_idx..=tok_idx],
+                    &[false],
+                    OverlayBuildContext {
+                        range_start: tok_idx,
+                        card_type: Some(ct),
+                        effect_step_starts: &eff_starts,
+                        aura_state: Some(&aura),
+                        ..OverlayBuildContext::default()
+                    },
+                );
+
+                // Must have at least one non-EMZ SingleCard self-aura on Player MMZ.
+                let has_player_single_card = ov.aura_overlays.shields.iter().any(|s| {
+                    !s.on_emz
+                        && s.side == BoardSide::Player
+                        && s.zone == DuelZone::MonsterZone
+                        && matches!(s.scope, AuraScope::SingleCard)
+                }) || ov.aura_overlays.locks.iter().any(|l| {
+                    !l.on_emz
+                        && l.side == BoardSide::Player
+                        && l.zone == DuelZone::MonsterZone
+                        && matches!(l.scope, AuraScope::SingleCard)
+                });
+                assert!(
+                    has_player_single_card,
+                    "{name} must emit a non-EMZ SingleCard self-aura on Player MMZ Slot 3"
+                );
+
+                let player_spawn = ov
+                    .token_spawns
+                    .iter()
+                    .find(|t| t.side == BoardSide::Player)
+                    .unwrap_or_else(|| panic!("{name} must spawn a Player Token"));
+                assert_eq!(
+                    player_spawn.slots,
+                    vec![(PLAYER_5SLOT_X[1], mz_spec.slot_cy)],
+                    "{name} single Player Token must land in Slot 2 while SingleCard self-aura occupies Slot 3"
+                );
+                for &(tx, ty) in &player_spawn.slots {
+                    let tok_rect = BadgeRect::from_center(tx, ty, 52, 64);
+                    assert!(
+                        !slot3_aura_frame.intersects(&tok_rect, 0),
+                        "{name} SingleCard self-aura frame {slot3_aura_frame:?} must not overlap Token {tok_rect:?}"
+                    );
+                }
+
+                if expect_opp_token {
+                    let opp_spawn = ov
+                        .token_spawns
+                        .iter()
+                        .find(|t| t.side == BoardSide::Opponent)
+                        .unwrap_or_else(|| panic!("{name} must also spawn an Opponent Token"));
+                    assert_eq!(
+                        opp_spawn.slots,
+                        vec![(PLAYMAT_WIDTH - PLAYER_5SLOT_X[2], opp_mz_spec.slot_cy)],
+                        "{name} Opponent Token (no Opp SingleCard aura) should stay in Opp Slot 3"
+                    );
+                }
+
+                let mut aura_badge_rects: Vec<(&str, BadgeRect)> = Vec::new();
+                for sh in ov
+                    .aura_overlays
+                    .shields
+                    .iter()
+                    .filter(|s| s.show_badge && s.side == BoardSide::Player)
+                {
+                    aura_badge_rects.push((
+                        sh.badge_text,
+                        BadgeRect::from_center(sh.badge_x, sh.badge_y, sh.badge_w, 18),
+                    ));
+                }
+                for lk in ov
+                    .aura_overlays
+                    .locks
+                    .iter()
+                    .filter(|l| l.show_badge && l.side == BoardSide::Player)
+                {
+                    aura_badge_rects.push((
+                        lk.badge_text,
+                        BadgeRect::from_center(lk.badge_x, lk.badge_y, lk.badge_w, 18),
+                    ));
+                }
+                assert!(
+                    !aura_badge_rects.is_empty(),
+                    "{name} must emit at least one visible Player aura badge"
+                );
+                let token_badge_rects: Vec<BadgeRect> = ov
+                    .token_spawns
+                    .iter()
+                    .filter(|t| !t.badge_text.is_empty())
+                    .map(|t| BadgeRect::from_center(t.badge_x, t.badge_y, t.badge_w, 18))
+                    .collect();
+                let player_tok_rects: Vec<BadgeRect> = player_spawn
+                    .slots
+                    .iter()
+                    .map(|&(tx, ty)| BadgeRect::from_center(tx, ty, 52, 64))
+                    .collect();
+                for (i, &(label, rect)) in aura_badge_rects.iter().enumerate() {
+                    assert!(
+                        rect.y >= PLAYMAT_CENTER_Y,
+                        "{name} Player aura badge {label:?} ({rect:?}) must stay inside Player's half (y >= {PLAYMAT_CENTER_Y})"
+                    );
+                    assert!(
+                        rect.y + rect.h <= hand_spec.y - 2,
+                        "{name} Player aura badge {label:?} ({rect:?}) must not enter Player Hand"
+                    );
+                    for tb in &token_badge_rects {
+                        assert!(
+                            !rect.intersects(tb, 0),
+                            "{name} aura badge {label:?} ({rect:?}) overlapped Token spawn badge ({tb:?})"
+                        );
+                    }
+                    for tr in &player_tok_rects {
+                        assert!(
+                            !rect.intersects(tr, 0),
+                            "{name} aura badge {label:?} ({rect:?}) overlapped Token card ({tr:?})"
+                        );
+                    }
+                    for &(other_label, other_rect) in aura_badge_rects.iter().skip(i + 1) {
+                        assert!(
+                            !rect.intersects(&other_rect, 0),
+                            "{name} aura badges {label:?} ({rect:?}) and {other_label:?} ({other_rect:?}) overlapped"
+                        );
+                    }
+                }
+            };
+
+        // 1. Phantasmal Lord Ultimitl Bishbaalkin (Eff 3 Step 1: SingleCard shield + lock + Token on both fields)
+        verify_non_xyz_single_card_token_card(
+            90884403,
+            "Phantasmal Lord Ultimitl Bishbaalkin",
+            CardType::MONSTER | CardType::EFFECT | CardType::SYNCHRO,
+            "(This card's original Level is always treated as 12.)\nCannot be Synchro Summoned. Must be Special Summoned (from your Extra Deck) by sending 2 Level 8 or higher monsters you control with the same Level to the Graveyard (1 Tuner and 1 non-Tuner), and cannot be Special Summoned by other ways. Cannot be destroyed by card effects. This card gains 1000 ATK for each monster on the field. Once per turn, during either player's Main Phase: You can Special Summon the same number of \"Utchatzimime Tokens\" (Fiend-Type/DARK/Level 1/ATK 0/DEF 0) on each player's field in Defense Position, so as to Summon as many as possible, also this card cannot attack for the rest of this turn.",
+            true,
+        );
+
+        // 2. Mecha Phantom Beast Tetherwolf (Eff 1 Step 1)
+        verify_non_xyz_single_card_token_card(
+            67922702,
+            "Mecha Phantom Beast Tetherwolf",
+            CardType::MONSTER | CardType::EFFECT,
+            "If this card is Normal Summoned: Special Summon 1 \"Mecha Phantom Beast Token\" (Machine/WIND/Level 3/ATK 0/DEF 0). This card's Level is increased by the total Levels of all \"Mecha Phantom Beast Tokens\" you control. While you control a Token, this card cannot be destroyed by battle or card effects. Once per battle, during the Damage Step, when this card battles an opponent's monster (Quick Effect): You can Tribute 1 Token; this card gains 800 ATK, until the end of this turn.",
+            false,
+        );
+
+        // 3. Mecha Phantom Beast Megaraptor (Eff 1 Step 1)
+        verify_non_xyz_single_card_token_card(
+            31533704,
+            "Mecha Phantom Beast Megaraptor",
+            CardType::MONSTER | CardType::EFFECT,
+            "When a Token(s) is Special Summoned to your side of the field: Special Summon 1 \"Mecha Phantom Beast Token\" (Machine-Type/WIND/Level 3/ATK 0/DEF 0). You can only use this effect of \"Mecha Phantom Beast Megaraptor\" once per turn. This card's Level is increased by the total Levels of all \"Mecha Phantom Beast Tokens\" you control. While you control a Token, this card cannot be destroyed by battle or card effects. Once per turn: You can Tribute 1 Token; add 1 \"Mecha Phantom Beast\" monster from your Deck to your hand.",
+            false,
+        );
+
+        // 4. Mecha Phantom Beast Raiten (Eff 1 Step 2)
+        verify_non_xyz_single_card_token_card(
+            44026393,
+            "Mecha Phantom Beast Raiten",
+            CardType::MONSTER | CardType::EFFECT,
+            "You can discard 1 card; Special Summon 1 \"Mecha Phantom Beast Token\" (Machine/WIND/Level 3/ATK 0/DEF 0), also for the rest of this turn, you can only use \"Mecha Phantom Beast\" monsters as material for a Fusion, Synchro, Xyz, or Link Summon. This card's Level is increased by the total Levels of all \"Mecha Phantom Beast Tokens\" you control. While you control a Token, this card cannot be destroyed by battle or card effects.",
+            false,
+        );
+
+        // 5. Regression guard: Rite of Aramesir (Normal Spell with EntireZone SELF: NO SUMMON,
+        //    NOT a SingleCard MonsterZone self-aura) must still place its Token centered in Slot 3.
+        {
+            let (ct, doc, gist, steps) = compile_card(
+                3285551,
+                "Rite of Aramesir",
+                CardType::SPELL,
+                "If you control no \"Adventurer Token\": Special Summon 1 \"Adventurer Token\" (Fairy/EARTH/Level 4/ATK 2000/DEF 2000), then if you do not control \"Fateful Adventure\", you can place 1 \"Fateful Adventure\" from your Deck face-up in your Spell & Trap Zone. You cannot activate the effects of monsters on the field the turn you activate this card, except Special Summoned monsters'. You can only activate 1 \"Rite of Aramesir\" per turn.",
+            );
+            let eff_starts = collect_effect_step_starts(&doc);
+            let tok_idx = steps
+                .iter()
+                .position(|s| s.summon_mechanic == SummonMechanic::Token)
+                .expect("Rite of Aramesir Token step");
+            let aura =
+                extract_board_aura_state(Some(&doc), Some(&gist), &steps, Some(ct), (tok_idx, 1));
+            let ov = build_board_overlays_with_context_and_flags(
+                &steps[..tok_idx],
+                &steps[tok_idx..=tok_idx],
+                &[false],
+                OverlayBuildContext {
+                    range_start: tok_idx,
+                    card_type: Some(ct),
+                    effect_step_starts: &eff_starts,
+                    aura_state: Some(&aura),
+                    ..OverlayBuildContext::default()
+                },
+            );
+            assert_eq!(ov.token_spawns.len(), 1);
+            assert_eq!(
+                ov.token_spawns[0].slots,
+                vec![(PLAYER_5SLOT_X[2], mz_spec.slot_cy)],
+                "Rite of Aramesir (Spell, not SingleCard MMZ self-aura) must keep its Token in Slot 3"
+            );
+        }
+    }
+
+    #[test]
+    fn pass7_token_spawn_badge_centering_and_mmz_horizontal_containment() {
+        use ygo_psct_core::board_aura::extract_board_aura_state;
+        use ygo_psct_core::gist::extract_card_gist;
+        use ygo_psct_core::types::{Attribute, CardData, Race};
+
+        let compile_card = |id: u32, name: &str, ct: CardType, desc: &str| {
+            let doc = ygo_psct_core::compile_card_text(desc, Some(ct), None);
+            let steps: Vec<VisualStep> = doc.all_visual_steps().into_iter().cloned().collect();
+            let card = CardData {
+                id,
+                alias: 0,
+                conditional_alias: None,
+                name: name.to_string(),
+                card_type: ct,
+                atk: 0,
+                def: 0,
+                level: 0,
+                race: Race::empty(),
+                attribute: Attribute::empty(),
+                setcode: 0,
+                desc: desc.to_string(),
+                art: None,
+                release_date: 0,
+            };
+            let gist = extract_card_gist(&card, &doc, &steps);
+            (ct, doc, gist, steps)
+        };
+
+        let flank_zones: [(&str, BadgeRect); 6] = [
+            ("FIELD", {
+                let s = board_zone_spec(BoardSide::Player, DuelZone::Field);
+                BadgeRect::new(s.x, s.y, s.w, s.h)
+            }),
+            ("GRAVEYARD", {
+                let s = board_zone_spec(BoardSide::Player, DuelZone::GY);
+                BadgeRect::new(s.x, s.y, s.w, s.h)
+            }),
+            ("EXTRA DECK", {
+                let s = board_zone_spec(BoardSide::Player, DuelZone::ExtraDeck);
+                BadgeRect::new(s.x, s.y, s.w, s.h)
+            }),
+            ("MAIN DECK", {
+                let s = board_zone_spec(BoardSide::Player, DuelZone::Deck);
+                BadgeRect::new(s.x, s.y, s.w, s.h)
+            }),
+            ("OPP GY", {
+                let s = board_zone_spec(BoardSide::Opponent, DuelZone::GY);
+                BadgeRect::new(s.x, s.y, s.w, s.h)
+            }),
+            ("OPP FIELD", {
+                let s = board_zone_spec(BoardSide::Opponent, DuelZone::Field);
+                BadgeRect::new(s.x, s.y, s.w, s.h)
+            }),
+        ];
+
+        let verify_token_badge_invariants = |id: u32, name: &str, ct: CardType, desc: &str| {
+            let (ct, doc, gist, steps) = compile_card(id, name, ct, desc);
+            let eff_starts = collect_effect_step_starts(&doc);
+            let tok_idx = steps
+                .iter()
+                .position(|s| s.summon_mechanic == SummonMechanic::Token)
+                .unwrap_or_else(|| panic!("{name} must have a Token summon step"));
+            let aura =
+                extract_board_aura_state(Some(&doc), Some(&gist), &steps, Some(ct), (tok_idx, 1));
+            let ov = build_board_overlays_with_context_and_flags(
+                &steps[..tok_idx],
+                &steps[tok_idx..=tok_idx],
+                &[false],
+                OverlayBuildContext {
+                    range_start: tok_idx,
+                    card_type: Some(ct),
+                    effect_step_starts: &eff_starts,
+                    aura_state: Some(&aura),
+                    ..OverlayBuildContext::default()
+                },
+            );
+            assert!(
+                !ov.token_spawns.is_empty(),
+                "{name} must emit TokenSpawnOverlay"
+            );
+
+            let (obstacles, obs_len) = build_playmat_badge_obstacles(
+                ov.chain_link_active,
+                ov.center_stage.as_ref().map(|c| c.rect),
+            );
+            let obs_slice = &obstacles[..obs_len];
+
+            let mut aura_badge_rects: Vec<(&str, BadgeRect)> = Vec::new();
+            for sh in ov.aura_overlays.shields.iter().filter(|s| s.show_badge) {
+                aura_badge_rects.push((
+                    sh.badge_text,
+                    BadgeRect::from_center(sh.badge_x, sh.badge_y, sh.badge_w, 18),
+                ));
+            }
+            for lk in ov.aura_overlays.locks.iter().filter(|l| l.show_badge) {
+                aura_badge_rects.push((
+                    lk.badge_text,
+                    BadgeRect::from_center(lk.badge_x, lk.badge_y, lk.badge_w, 18),
+                ));
+            }
+
+            let mut checked_badge = false;
+            for spawn in &ov.token_spawns {
+                if spawn.badge_text.is_empty() {
+                    continue;
+                }
+                checked_badge = true;
+                let badge = BadgeRect::from_center(spawn.badge_x, spawn.badge_y, spawn.badge_w, 18);
+                let mmz = board_zone_spec(spawn.side, DuelZone::MonsterZone);
+                assert!(
+                    badge.x >= mmz.x && badge.x + badge.w <= mmz.x + mmz.w,
+                    "{name}: TokenSpawnOverlay badge {:?} ({badge:?}) escaped MMZ horizontal bounds [{}..{}]",
+                    spawn.badge_text,
+                    mmz.x,
+                    mmz.x + mmz.w
+                );
+                assert_eq!(
+                    spawn.badge_x, PLAYMAT_CENTER_X,
+                    "{name}: TokenSpawnOverlay badge {:?} should be centered at PLAYMAT_CENTER_X={PLAYMAT_CENTER_X}, got {}",
+                    spawn.badge_text, spawn.badge_x
+                );
+                match spawn.side {
+                    BoardSide::Player => assert!(
+                        badge.y >= PLAYMAT_CENTER_Y,
+                        "{name}: Player Token badge {badge:?} crossed into Opponent half"
+                    ),
+                    BoardSide::Opponent => assert!(
+                        badge.y + badge.h <= PLAYMAT_CENTER_Y,
+                        "{name}: Opponent Token badge {badge:?} crossed into Player half"
+                    ),
+                }
+                for &(flank_name, flank_rect) in &flank_zones {
+                    assert!(
+                        !badge.intersects(&flank_rect, 0),
+                        "{name}: Token badge {badge:?} overlapped flank zone {flank_name} ({flank_rect:?})"
+                    );
+                }
+                for obs in obs_slice {
+                    assert!(
+                        !badge.intersects(obs, 0),
+                        "{name}: Token badge {badge:?} overlapped playmat obstacle {obs:?}"
+                    );
+                }
+                for &(tx, ty) in &spawn.slots {
+                    let tok_rect = BadgeRect::from_center(tx, ty, 52, 64);
+                    assert!(
+                        !badge.intersects(&tok_rect, 0),
+                        "{name}: Token badge {badge:?} overlapped Token card {tok_rect:?}"
+                    );
+                }
+                for &(aura_label, aura_rect) in &aura_badge_rects {
+                    assert!(
+                        !badge.intersects(&aura_rect, 0),
+                        "{name}: Token badge {badge:?} overlapped aura badge {aura_label:?} ({aura_rect:?})"
+                    );
+                }
+            }
+            assert!(
+                checked_badge,
+                "{name} must have a visible TokenSpawnOverlay badge"
+            );
+        };
+
+        // 1. Nibiru, the Primal Being Step 3 (Opponent TOKEN ×1)
+        verify_token_badge_invariants(
+            27204311,
+            "Nibiru, the Primal Being",
+            CardType::MONSTER | CardType::EFFECT,
+            "During the Main Phase, if your opponent Normal or Special Summoned 5 or more monsters this turn (Quick Effect): You can Tribute as many face-up monsters on the field as possible, and if you do, Special Summon this card from your hand, then Special Summon 1 \"Primal Being Token\" (Rock/LIGHT/Level 11/ATK ?/DEF ?) to your opponent's field. (This Token's ATK/DEF become the combined original ATK/DEF of the Tributed monsters.) You can only use this effect of \"Nibiru, the Primal Being\" once per turn.",
+        );
+
+        // 2. Swordsoul of Mo Ye Step 2 (Player TOKEN ×1)
+        verify_token_badge_invariants(
+            20001443,
+            "Swordsoul of Mo Ye",
+            CardType::MONSTER | CardType::EFFECT,
+            "If this card is Normal or Special Summoned: You can reveal 1 \"Swordsoul\" card or 1 Wyrm monster in your hand; Special Summon 1 \"Swordsoul Token\" (Wyrm/Tuner/WATER/Level 4/ATK 0/DEF 0). While that Token is in the Monster Zone, the player who Summoned it cannot Special Summon monsters from the Extra Deck, except Synchro Monsters. If this card is sent to the GY as Synchro Material: You can draw 1 card. You can only use each effect of \"Swordsoul of Mo Ye\" once per turn.",
+        );
+
+        // 3. Black Garden Eff 1 Step 2 (Opponent TOKEN ×1)
+        verify_token_badge_invariants(
+            71645242,
+            "Black Garden",
+            CardType::SPELL | CardType::FIELD,
+            "If a monster(s) is Normal or Special Summoned face-up, except by the effect of \"Black Garden\": Halve its ATK, then, the controller of that monster Special Summons 1 \"Rose Token\" (Plant/DARK/Level 2/ATK 800/DEF 800) to their opponent's field in Attack Position. (This ATK loss remains even if this card leaves the field.) You can target 1 monster in your GY with ATK equal to the total ATK of all Plant monsters on the field; destroy this card and as many Plant monsters on the field as possible, then, if you destroyed all of them, Special Summon that targeted monster.",
+        );
+
+        // 4. Rite of Aramesir Step 1 (Player TOKEN ×1 + SELF: NO SUMMON)
+        verify_token_badge_invariants(
+            3285551,
+            "Rite of Aramesir",
+            CardType::SPELL,
+            "If you control no \"Adventurer Token\": Special Summon 1 \"Adventurer Token\" (Fairy/EARTH/Level 4/ATK 2000/DEF 2000), then if you do not control \"Fateful Adventure\", you can place 1 \"Fateful Adventure\" from your Deck face-up in your Spell & Trap Zone. You cannot activate the effects of monsters on the field the turn you activate this card, except Special Summoned monsters'. You can only activate 1 \"Rite of Aramesir\" per turn.",
+        );
+
+        // 5. Scapegoat (Player TOKEN ×4 + SELF: NO SUMMON)
+        verify_token_badge_invariants(
+            73915051,
+            "Scapegoat",
+            CardType::SPELL | CardType::QUICKPLAY,
+            "Special Summon 4 \"Sheep Tokens\" (Beast/EARTH/Level 1/ATK 0/DEF 0) in Defense Position. They cannot be Tributed for a Tribute Summon. You cannot Summon other monsters the turn you activate this card (but you can Normal Set).",
+        );
+
+        // 6. Mecha Phantom Beast Auroradon (Player TOKEN ×3 + SELF: NO SUMMON)
+        verify_token_badge_invariants(
+            44097050,
+            "Mecha Phantom Beast Auroradon",
+            CardType::MONSTER | CardType::EFFECT | CardType::LINK,
+            "2+ Machine monsters\nIf this card is Link Summoned: You can activate this effect; Special Summon 3 \"Mecha Phantom Beast Tokens\" (Machine/WIND/Level 3/ATK 0/DEF 0), also you cannot Link Summon for the rest of this turn. Once per turn: You can Tribute up to 3 monsters, then apply 1 of these effects, based on the number Tributed;\n● 1: Destroy 1 card on the field.\n● 2: Special Summon 1 \"Mecha Phantom Beast\" monster from your Deck.\n● 3: Add 1 Trap from your GY to your hand.",
         );
     }
 }

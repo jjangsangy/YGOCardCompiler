@@ -463,6 +463,19 @@ fn split_section(
                                         crate::visualizer::DuelZone::MonsterZone,
                                     );
                                 }
+                                let is_attack_restriction = (r_view.has_seq(&["cannot", "attack"])
+                                    || r_view.has_seq(&["cannot", "declare", "an", "attack"])
+                                    || r_view.has_seq(&["cannot", "declare", "attacks"])
+                                    || r_view.has_seq(&["only", "this", "card", "can", "attack"]))
+                                    && !r_view.has_seq(&["special", "summon"]);
+                                let is_material_restriction =
+                                    r_view.has_seq(&["cannot", "be", "used", "as"]);
+                                let is_single_card_self_lock = is_self_lock
+                                    && !r_view.has_seq(&["you", "cannot"])
+                                    && !r_view.has_seq(&["your", "monsters"])
+                                    && !r_view.has_seq(&["other", "monsters"])
+                                    && !r_view.has_seq(&["monsters", "you", "control"])
+                                    && !r_view.has_seq(&["only", "this", "card", "can", "attack"]);
                                 blocks.push(Block::RestrictionBlock {
                                     span: sent_span,
                                     kind,
@@ -472,6 +485,9 @@ fn split_section(
                                     }],
                                     is_self_lock,
                                     self_lock_zones_mask,
+                                    is_single_card_self_lock,
+                                    is_attack_restriction,
+                                    is_material_restriction,
                                 });
                             }
                             Some(NonEffectSentenceKind::InherentSummon) => {

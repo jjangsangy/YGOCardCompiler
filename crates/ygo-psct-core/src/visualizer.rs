@@ -479,6 +479,17 @@ pub fn build_conjunction_playback_frames(steps: &[VisualStep]) -> Vec<PlaybackFr
     frames
 }
 
+/// Which combat stat axis a `ChangeStat` step modifies, derived strictly from lexed
+/// `Token::StatKw(StatKind::Atk | StatKind::Def)` tokens in the active stat predicate.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum StatAxis {
+    #[default]
+    Unknown,
+    Atk,
+    Def,
+    AtkDef,
+}
+
 /// A semantic mechanic transition extracted from a PSCT clause or sub-clause.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct VisualStep {
@@ -550,6 +561,9 @@ pub struct VisualStep {
     /// rather than applying a continuous live-recalculated stat aura on the field.
     #[serde(default)]
     pub is_summon_time_stat_setter: bool,
+    /// Structured stat axis (`Atk`, `Def`, `AtkDef`, or `Unknown`) for `ChangeStat` steps.
+    #[serde(default)]
+    pub stat_axis: StatAxis,
 }
 
 /// Returns true if `step` is a pre-semicolon `StepTiming::Cost` returning a non-self card to the hand.
@@ -2164,6 +2178,7 @@ fn extract_inherent_summon_steps(
             declaration_kind: DeclarationKind::Unspecified,
             targets_field_spell_zone: false,
             is_summon_time_stat_setter: false,
+            stat_axis: StatAxis::Unknown,
         });
     }
 
@@ -5096,6 +5111,16 @@ fn enrich_sentence_steps_with_context(
                 &["those", "targeted"],
                 &["those", "monsters"],
                 &["those", "cards"],
+                &["their", "pendulum", "scales"],
+                &["their", "scales"],
+                &["their", "levels"],
+                &["their", "ranks"],
+                &["their", "atk"],
+                &["their", "def"],
+                &["their", "original", "atk"],
+                &["their", "original", "def"],
+                &["their", "effects"],
+                &["their", "battle", "positions"],
             ]);
 
         let affects_opponent_or_generic_field = (sub_view
@@ -8707,6 +8732,10 @@ fn enrich_sentence_steps_with_context(
                 step.targets_self || sub_sem.explicit_from_controller == TargetController::SelfCard;
             if !is_inner_quote_step
                 && step.action == ActionKind::ChangeStat
+                && !matches!(
+                    step.count,
+                    CountSpec::Exact(2..) | CountSpec::UpTo(2..) | CountSpec::All
+                )
                 && sub_sem.explicit_from_controller == TargetController::SelfCard
             {
                 step.targets_self = true;
@@ -11510,6 +11539,7 @@ fn make_implicit_target_step(
         declaration_kind: DeclarationKind::Unspecified,
         targets_field_spell_zone: false,
         is_summon_time_stat_setter: false,
+        stat_axis: StatAxis::Unknown,
     }
 }
 
@@ -11562,9 +11592,11 @@ fn make_companion_material_step(
         declaration_kind: DeclarationKind::Unspecified,
         targets_field_spell_zone: false,
         is_summon_time_stat_setter: false,
+        stat_axis: StatAxis::Unknown,
     }
 }
 
+/// Infers the most specific `DuelZone` referenced by tokens in a clause (e.g. a cost/target clause)
 /// Pass A companion step emitter for Fusion Material-to-GY (`Fusion.SummonEffOP`),
 /// Xyz Rank-Up / single-monster overlay (`Duel.Overlay`), Hand Link/Synchro & Fusion
 /// extra-material extensions (`EFFECT_EXTRA_MATERIAL` / `EFFECT_HAND_SYNCHRO`), and
@@ -11924,16 +11956,30 @@ fn append_pass_a_material_and_tribute_steps(
                             mat_zones.push(DuelZone::Field);
                         }
                     }
-                    sub.visual_steps.insert(
-                        xyz_idx + 1,
-                        make_companion_material_step(
-                            MoveReason::Attach,
-                            mat_zones,
-                            DuelZone::XyzMaterial,
-                            TargetController::SelfControl,
-                            "Xyz Material",
-                        ),
+                    let mut comp = make_companion_material_step(
+                        MoveReason::Attach,
+                        mat_zones,
+                        DuelZone::XyzMaterial,
+                        TargetController::SelfControl,
+                        "Xyz Material",
                     );
+                    let mat_view = ClauseTokenView::from_tokens(mat_tokens);
+                    if has_self_ref(mat_tokens)
+                        || mat_view.has_any_seq(&[
+                            &["that", "monster"],
+                            &["that", "target"],
+                            &["that", "card"],
+                            &["1", "monster"],
+                            &["1", "card"],
+                        ])
+                        || mat_view.starts_with_seq(&["it", "as"])
+                    {
+                        comp.count = CountSpec::Exact(1);
+                        if has_self_ref(mat_tokens) {
+                            comp.targets_self = true;
+                        }
+                    }
+                    sub.visual_steps.insert(xyz_idx + 1, comp);
                 }
             }
         }
@@ -12124,13 +12170,17 @@ fn append_pass_a_material_and_tribute_steps(
                 } else {
                     (vec![DuelZone::Field], TargetController::SelfControl)
                 };
-                sub.visual_steps.push(make_companion_material_step(
-                    reason,
-                    src_zones,
-                    dest,
-                    ctrl,
-                    "Extra Material",
-                ));
+                let mut comp =
+                    make_companion_material_step(reason, src_zones, dest, ctrl, "Extra Material");
+                if main_view.has_any_seq(&[
+                    &["1", "monster"],
+                    &["1", "card"],
+                    &["this", "card", "in", "your", "hand"],
+                    &["this", "card", "can", "also", "be", "used"],
+                ]) {
+                    comp.count = CountSpec::Exact(1);
+                }
+                sub.visual_steps.push(comp);
                 if main_uses_self_field_material
                     && main_view.has_seq(&["as", "the", "entire", "material"])
                     && !sub
@@ -13001,6 +13051,7 @@ enum ClauseActionSpec {
     RecoverLp,
     ChangeStat {
         sub_detail: SubActionDetail,
+        stat_axis: StatAxis,
     },
     ChangeLevelRankScale {
         sub_detail: SubActionDetail,
@@ -13124,7 +13175,7 @@ impl ClauseActionSpec {
             | Self::SpecialSummon { sub_detail, .. }
             | Self::PlaceInZone { sub_detail, .. }
             | Self::DamageLp { sub_detail }
-            | Self::ChangeStat { sub_detail }
+            | Self::ChangeStat { sub_detail, .. }
             | Self::ChangeLevelRankScale { sub_detail }
             | Self::ChangePosition { sub_detail }
             | Self::ChangeControl { sub_detail }
@@ -13290,7 +13341,7 @@ impl ClauseActionSpec {
             AffectedItemClass::AnyCard
         };
 
-        let targets_self = match verb_tok {
+        let raw_targets_self = match verb_tok {
             Some(vt) => {
                 let target_scan_tokens = skip_leading_condition_clause(tokens);
                 target_scan_tokens
@@ -13328,6 +13379,25 @@ impl ClauseActionSpec {
                             && !is_negated_token_window(tokens, idx)
                             && verb_targets_self(tokens, idx)
                     })
+                    || (matches!(self, Self::ChangeStat { .. })
+                        && count != CountSpec::All
+                        && !frame_has_universal_all_np(tokens, token_chunk, owner_verb_idx)
+                        && !frame_has_pair_both_np(tokens, token_chunk, owner_verb_idx)
+                        && (verb_view.has_any_seq(&[
+                            &["this", "card", "gains"],
+                            &["this", "card", "loses"],
+                            &["this", "card's", "atk"],
+                            &["this", "card's", "def"],
+                            &["this", "card's", "atk/def"],
+                            &["this", "card's", "original", "atk"],
+                            &["this", "card's", "original", "def"],
+                            &["this", "card's", "name", "and", "original", "atk"],
+                            &["this", "card's", "name", "and", "original", "def"],
+                        ]) || (build_ctx.is_monster()
+                            && target_scan_tokens
+                                .iter()
+                                .find(|t| !t.in_paren)
+                                .is_some_and(|t| t.is_any_word(&["gains", "loses"])))))
             }
             None if matches!(self, Self::Equip) => {
                 tokens
@@ -13359,6 +13429,13 @@ impl ClauseActionSpec {
                 let first_np = tokens.iter().find(|t| !t.in_paren);
                 let implicit_self_monster_subject = build_ctx.is_monster()
                     && first_np.is_some_and(|t| t.is_any_word(&["can", "attacks", "inflicts"]));
+                let redirect_to_self = matches!(
+                    self,
+                    Self::BattleModifier {
+                        sub_detail: SubActionDetail::RedirectOrForceAttack,
+                    }
+                ) && verb_view
+                    .has_any_seq(&[&["to", "this", "card"], &["to", "this", "monster"]]);
                 let explicit_self_subject = verb_view.starts_with_seq(&["this", "card"])
                     || verb_view.starts_with_seq(&["this", "monster"])
                     || verb_view.starts_with_seq(&["if", "this", "card", "attacks"])
@@ -13378,9 +13455,51 @@ impl ClauseActionSpec {
                             &["your", "monsters"],
                             &["equipped", "monster"],
                         ]));
-                implicit_self_monster_subject || explicit_self_subject
+                implicit_self_monster_subject || redirect_to_self || explicit_self_subject
+            }
+            None if matches!(self, Self::ChangeLevelRankScale { .. }) => {
+                count != CountSpec::All
+                    && !frame_has_universal_all_np(tokens, token_chunk, owner_verb_idx)
+                    && !frame_has_pair_both_np(tokens, token_chunk, owner_verb_idx)
+                    && (verb_view.has_any_seq(&[
+                        &["this", "card's", "level"],
+                        &["this", "card's", "rank"],
+                        &["make", "this", "card", "level"],
+                        &["this", "card", "becomes", "level"],
+                    ]) || full_view.has_any_seq(&[
+                        &["this", "card's", "level", "is", "reduced"],
+                        &["this", "card's", "level", "is", "increased"],
+                        &["this", "card's", "level", "becomes"],
+                        &["make", "this", "card", "level"],
+                    ]))
+            }
+            None if matches!(self, Self::CopyOrChangeProperty { .. }) => {
+                count != CountSpec::All
+                    && !frame_has_universal_all_np(tokens, token_chunk, owner_verb_idx)
+                    && (verb_view.has_any_seq(&[
+                        &["replace", "this", "effect"],
+                        &["this", "card's", "name"],
+                        &["this", "card", "gains"],
+                        &["this", "card", "becomes"],
+                    ]) || full_view.has_any_seq(&[
+                        &["replace", "this", "effect", "with"],
+                        &["this", "card's", "name", "and"],
+                    ]))
             }
             None => false,
+        };
+        // Paired 2-card (`"that monster and this card"`, `"both monsters"`) and universal-all
+        // stat/level modifications must NOT collapse to a single self slot (`Giant Kra-Corn` Eff ②).
+        let targets_self = if matches!(
+            self,
+            Self::ChangeStat { .. } | Self::ChangeLevelRankScale { .. }
+        ) && (count == CountSpec::All
+            || frame_has_universal_all_np(tokens, token_chunk, owner_verb_idx)
+            || frame_has_pair_both_np(tokens, token_chunk, owner_verb_idx))
+        {
+            false
+        } else {
+            raw_targets_self
         };
 
         let infer_with_default = |defaults: &[DuelZone]| -> (Vec<DuelZone>, bool) {
@@ -14378,13 +14497,31 @@ impl ClauseActionSpec {
                     SubActionDetail::PreventDamage | SubActionDetail::EndBattlePhase => Vec::new(),
                     _ => vec![DuelZone::MonsterZone],
                 };
+                let battle_count = if count == CountSpec::All
+                    || frame_has_universal_all_np(tokens, token_chunk, owner_verb_idx)
+                    || frame_has_universal_plural_subject(tokens, token_chunk, owner_verb_idx)
+                {
+                    CountSpec::All
+                } else {
+                    CountSpec::Exact(1)
+                };
+                let battle_targets_self = battle_count != CountSpec::All
+                    && (verb_view.has_any_seq(&[
+                        &["to", "this", "card"],
+                        &["this", "card", "can"],
+                        &["this", "card", "gains"],
+                    ]) || full_view.has_any_seq(&[
+                        &["attack", "target", "to", "this", "card"],
+                        &["this", "card", "can", "make"],
+                        &["this", "card", "can", "attack"],
+                    ]));
                 (
                     zones,
                     None,
-                    CountSpec::Exact(1),
+                    battle_count,
                     None,
                     SummonMechanic::Standard,
-                    false,
+                    battle_targets_self,
                     false,
                     false,
                     false,
@@ -14395,6 +14532,8 @@ impl ClauseActionSpec {
                     || frame_has_universal_all_np(tokens, token_chunk, owner_verb_idx)
                 {
                     CountSpec::All
+                } else if frame_has_pair_both_np(tokens, token_chunk, owner_verb_idx) {
+                    CountSpec::Exact(2)
                 } else {
                     CountSpec::Exact(1)
                 };
@@ -14410,7 +14549,27 @@ impl ClauseActionSpec {
                     false,
                 )
             }
-            Self::ChangePosition { .. } | Self::ChangeControl { .. } => (
+            Self::ChangePosition { .. } => {
+                let pos_count = if count == CountSpec::All
+                    || frame_has_universal_all_np(tokens, token_chunk, owner_verb_idx)
+                {
+                    CountSpec::All
+                } else {
+                    CountSpec::Exact(1)
+                };
+                (
+                    vec![DuelZone::MonsterZone],
+                    None,
+                    pos_count,
+                    None,
+                    SummonMechanic::Standard,
+                    false,
+                    false,
+                    false,
+                    false,
+                )
+            }
+            Self::ChangeControl { .. } => (
                 vec![DuelZone::MonsterZone],
                 None,
                 CountSpec::Exact(1),
@@ -14422,10 +14581,13 @@ impl ClauseActionSpec {
                 false,
             ),
             Self::ChangeLevelRankScale { .. } => {
+                let is_pair_both = frame_has_pair_both_np(tokens, token_chunk, owner_verb_idx);
                 let lvl_count = if count == CountSpec::All
                     || frame_has_universal_all_np(tokens, token_chunk, owner_verb_idx)
                 {
                     CountSpec::All
+                } else if is_pair_both {
+                    CountSpec::Exact(2)
                 } else {
                     CountSpec::Exact(1)
                 };
@@ -14441,17 +14603,39 @@ impl ClauseActionSpec {
                     false,
                 )
             }
-            Self::CopyOrChangeProperty { .. } => (
-                vec![DuelZone::MonsterZone],
-                None,
-                CountSpec::Exact(1),
-                None,
-                infer_summon_mechanic(full_tokens, full_tokens, true),
-                false,
-                false,
-                false,
-                false,
-            ),
+            Self::CopyOrChangeProperty { sub_detail } => {
+                let prop_count = if count == CountSpec::All
+                    || frame_has_universal_all_np(tokens, token_chunk, owner_verb_idx)
+                {
+                    CountSpec::All
+                } else {
+                    CountSpec::Exact(1)
+                };
+                let prop_zones = if sub_detail == SubActionDetail::MaterialExtension {
+                    let mut inferred =
+                        token_chunk.infer_source_zones(tokens, &[DuelZone::MonsterZone]);
+                    for z in &mut inferred {
+                        if *z == DuelZone::Field {
+                            *z = DuelZone::MonsterZone;
+                        }
+                    }
+                    inferred.dedup();
+                    inferred
+                } else {
+                    vec![DuelZone::MonsterZone]
+                };
+                (
+                    prop_zones,
+                    None,
+                    prop_count,
+                    None,
+                    infer_summon_mechanic(full_tokens, full_tokens, true),
+                    false,
+                    false,
+                    false,
+                    false,
+                )
+            }
             Self::CounterAction { .. } => (
                 vec![DuelZone::Field],
                 None,
@@ -14547,8 +14731,14 @@ impl ClauseActionSpec {
                     &["without", "tributing"],
                     &["normal", "summon", "this", "card"],
                 ]))
-                || (targets_self && full_view.has_seq(&["summoned", "this", "way"])));
+                || (targets_self
+                    && full_view.has_seq(&["summoned", "this", "way"])
+                    && !full_view.has_seq(&["for", "each"])));
 
+        let stat_axis = match self {
+            Self::ChangeStat { stat_axis, .. } => stat_axis,
+            _ => StatAxis::Unknown,
+        };
         (
             VisualStep {
                 timing: effective_timing,
@@ -14587,10 +14777,99 @@ impl ClauseActionSpec {
                 declaration_kind,
                 targets_field_spell_zone,
                 is_summon_time_stat_setter,
+                stat_axis,
             },
             has_implicit_from_zones,
         )
     }
+}
+
+/// Returns `true` when the owning `PredicateFrame`'s grammatical subject is a bare plural
+/// archetype/controller-wide universal noun phrase without a singular/numeric determiner
+/// (e.g., `Superheavy Samurai Big Benkei`: `"\"Superheavy Samurai\" monsters you control can
+/// attack while in face-up Defense Position"`).
+fn frame_has_universal_plural_subject(
+    tokens: &[SpannedToken<'_>],
+    token_chunk: &crate::chunker::ChunkedSubClause,
+    owner_verb_idx: Option<usize>,
+) -> bool {
+    let range_is_plural_universal = |tr: crate::chunker::TokenRange| -> bool {
+        let cut = tr.slice(tokens);
+        let has_plural_head = cut.iter().any(|t| {
+            !t.in_paren
+                && ((matches!(t.tok, Token::HeadCategory(_)) && t.is_plural_head())
+                    || t.is_any_word(&["monsters", "cards"]))
+        });
+        let has_singular_or_bounded_det = cut.iter().any(|t| {
+            !t.in_paren
+                && (matches!(t.tok, Token::Number(_))
+                    || t.is_any_word(&["a", "an", "this", "that", "both", "up", "other"]))
+        });
+        has_plural_head && !has_singular_or_bounded_det
+    };
+    let frame_matches = |fi: usize, p: &crate::chunker::PredicateFrame| -> bool {
+        if let Some(ref inl) = p.inline_subject {
+            inl.head_span.is_some_and(range_is_plural_universal)
+        } else if fi == 0 {
+            token_chunk
+                .subject
+                .head_span
+                .is_some_and(range_is_plural_universal)
+        } else {
+            false
+        }
+    };
+    if let Some(v_idx) = owner_verb_idx {
+        if let Some(fi) = token_chunk
+            .predicates
+            .iter()
+            .position(|p| p.verb.span.contains(v_idx))
+            .or_else(|| {
+                token_chunk
+                    .predicates
+                    .iter()
+                    .position(|p| p.frame_span.contains(v_idx))
+            })
+        {
+            return frame_matches(fi, &token_chunk.predicates[fi]);
+        }
+    }
+    token_chunk
+        .predicates
+        .iter()
+        .enumerate()
+        .any(|(fi, p)| frame_matches(fi, p))
+}
+
+/// Returns `true` when the owning `PredicateFrame` explicitly modifies a paired 2-card subject
+/// (`"both that monster and this card"`, `"that monster and this card"`, `"those 2 monsters"`),
+/// e.g., `Infinitrack Harvester` / `Giant Kra-Corn` Eff 2.
+fn frame_has_pair_both_np(
+    tokens: &[SpannedToken<'_>],
+    token_chunk: &crate::chunker::ChunkedSubClause,
+    owner_verb_idx: Option<usize>,
+) -> bool {
+    let slice_is_pair = |slice: &[SpannedToken<'_>]| -> bool {
+        let view = ClauseTokenView::from_tokens(slice);
+        view.has_any_seq(&[
+            &["both", "that", "monster", "and", "this", "card"],
+            &["that", "monster", "and", "this", "card"],
+            &["those", "2", "monsters"],
+            &["both", "monsters"],
+        ])
+    };
+    if let Some(v_idx) = owner_verb_idx {
+        if let Some(p) = token_chunk
+            .predicates
+            .iter()
+            .find(|p| p.verb.span.contains(v_idx) || p.frame_span.contains(v_idx))
+        {
+            if slice_is_pair(p.frame_span.slice(tokens)) {
+                return true;
+            }
+        }
+    }
+    slice_is_pair(tokens)
 }
 
 /// Returns `true` when the owning `PredicateFrame`'s grammatical subject or direct object
@@ -19358,15 +19637,44 @@ fn extract_steps_and_spans_from_clause_with_tokens(
                 }
             };
 
+            let classify_stat_axis = |slice: &[SpannedToken<'_>]| -> StatAxis {
+                let mut has_atk = false;
+                let mut has_def = false;
+                for t in slice {
+                    if !t.in_paren {
+                        match t.tok {
+                            Token::StatKw(crate::query::StatKind::Atk) => has_atk = true,
+                            Token::StatKw(crate::query::StatKind::Def) => has_def = true,
+                            _ => {}
+                        }
+                    }
+                }
+                match (has_atk, has_def) {
+                    (true, true) => StatAxis::AtkDef,
+                    (true, false) => StatAxis::Atk,
+                    (false, true) => StatAxis::Def,
+                    (false, false) => StatAxis::Unknown,
+                }
+            };
+
             if active_stat_verbs.len() >= 2 {
                 for (vi, &vpos) in active_stat_verbs.iter().enumerate() {
                     let vend = active_stat_verbs.get(vi + 1).copied().unwrap_or(eq_pos);
-                    let seg_view = ClauseTokenView::from_tokens(&tokens[vpos..vend]);
+                    let seg_slice = &tokens[vpos..vend];
+                    let seg_view = ClauseTokenView::from_tokens(seg_slice);
                     let sub_detail = classify_stat_detail(&seg_view);
-                    specs.push((vpos, ClauseActionSpec::ChangeStat { sub_detail }));
+                    let stat_axis = classify_stat_axis(seg_slice);
+                    specs.push((
+                        vpos,
+                        ClauseActionSpec::ChangeStat {
+                            sub_detail,
+                            stat_axis,
+                        },
+                    ));
                 }
             } else {
                 let sub_detail = classify_stat_detail(&pre_eq_view);
+                let stat_axis = classify_stat_axis(&tokens[..eq_pos]);
                 let pos = active_stat_verbs
                     .first()
                     .copied()
@@ -19376,7 +19684,13 @@ fn extract_steps_and_spans_from_clause_with_tokens(
                             .position(|t| !t.in_paren && matches!(t.tok, Token::StatKw(_)))
                     })
                     .unwrap_or(0);
-                specs.push((pos, ClauseActionSpec::ChangeStat { sub_detail }));
+                specs.push((
+                    pos,
+                    ClauseActionSpec::ChangeStat {
+                        sub_detail,
+                        stat_axis,
+                    },
+                ));
             }
         }
     }

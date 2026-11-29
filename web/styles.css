@@ -4330,7 +4330,7 @@ body:has(.search-overlay-backdrop.open, .shortcuts-modal-backdrop.open) {
   }
   45%,
   60% {
-    transform: translateY(-9px) rotate(-11deg);
+    transform: translateY(-6px) rotate(-11deg);
   }
 }
 
@@ -4341,7 +4341,7 @@ body:has(.search-overlay-backdrop.open, .shortcuts-modal-backdrop.open) {
   }
   45%,
   60% {
-    transform: translateY(9px) rotate(11deg);
+    transform: translateY(6px) rotate(11deg);
   }
 }
 

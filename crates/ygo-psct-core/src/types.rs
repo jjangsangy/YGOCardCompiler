@@ -1053,6 +1053,16 @@ pub enum Block {
         /// (e.g. `"also you cannot Special Summon from the Extra Deck the turn you activate..."`).
         #[serde(default)]
         self_lock_zones_mask: u16,
+        /// `true` when this self-lock applies strictly to this single card (e.g. `"This card cannot attack."`,
+        /// `"Cannot attack directly."`, `"Cannot be used as Link Material the turn it is Link Summoned."`).
+        #[serde(default)]
+        is_single_card_self_lock: bool,
+        /// `true` when this restriction is an attack prohibition rather than a summon restriction.
+        #[serde(default)]
+        is_attack_restriction: bool,
+        /// `true` when this restriction forbids using the card as Summon Material (`"Cannot be used as ... Material"`).
+        #[serde(default)]
+        is_material_restriction: bool,
     },
     /// Normal monster flavor text or parenthetical rule reminder (`(This card is always treated as...)`).
     FlavorOrReminder {
@@ -1526,6 +1536,8 @@ pub struct ParsedSentence {
     #[serde(default)]
     pub is_trap_hand_activation: bool,
     #[serde(default)]
+    pub is_spell_hand_activation: bool,
+    #[serde(default)]
     pub is_trap_set_turn_activation: bool,
     #[serde(default)]
     pub is_quick_effect_continuation: bool,
@@ -1758,6 +1770,10 @@ pub struct CostOrTargetClause {
     /// activation lock (`Sacred Spirit Sword Aiwass`, `Clown Crew Soiree Operations`).
     #[serde(default)]
     pub has_field_lock: bool,
+    /// Exact count of unused zones chosen in a physical zone-lock cost/selection clause
+    /// (e.g. `"choose 1 unused Main Monster Zone or Spell & Trap Zone"` -> `1`).
+    #[serde(default)]
+    pub selected_zone_count: u8,
     #[serde(default)]
     pub summary_label: String,
     #[serde(default)]
@@ -2025,6 +2041,52 @@ pub struct ResolutionSubClause {
     /// `Star Drawing`, `Eclipse Twins`, `Satellarknight Capella`).
     #[serde(default)]
     pub is_xyz_level_treatment: bool,
+    /// `true` for GY-replacement redirect clauses (`"instead of going to the GY"`,
+    /// `"instead of being sent to the GY"`, e.g. `Amazoness Trainee`, `Grave Protector`).
+    #[serde(default)]
+    pub is_gy_replacement_redirect: bool,
+    /// `true` when this clause prohibits activating cards or effects (`"cannot activate"`,
+    /// `"cannot be activated"`, `"must [first] be Set"`), distinct from continuous effect negation.
+    #[serde(default)]
+    pub is_activation_prohibition: bool,
+    /// `true` when this clause prohibits banishing cards (`"cannot banish"`, `"cannot be banished"`).
+    #[serde(default)]
+    pub is_banish_prohibition: bool,
+    /// `true` when the prohibition modal directly governs a Summon verb (excluding temporal
+    /// `"when a monster is Fusion Summoned"` suffixes on activation locks like `Branded Lost`).
+    #[serde(default)]
+    pub is_direct_summon_prohibition: bool,
+    /// `true` for target/zone selection eligibility rules (`"You cannot select a zone that is occupied..."`
+    /// on `Ground Collapse`), which are not gameplay self-locks.
+    #[serde(default)]
+    pub is_zone_select_eligibility_rule: bool,
+    /// Card category strictly inside the prohibition predicate (excluding leading `"If ...,"`
+    /// conditions and trailing `"when ..."`/`"except ..."` clauses), e.g. `SpellTrap` on
+    /// `Secret Village of the Spellcasters`, `Anti-Spell Fragrance`, `Red Reboot`; `Monster` on `Mystic Mine`.
+    #[serde(default)]
+    pub prohibition_item_class: AffectedItemClass,
+    /// Exact count (`1..=5`) of zones chosen in a zone-lock selection sentence
+    /// (`"Choose up to 3 ... Monster Zones"` -> `3`, `"Choose up to 2 ..."` -> `2`, `"Select 2 ..."` -> `2`).
+    #[serde(default)]
+    pub selected_zone_count: u8,
+    /// `true` when the protection clause strictly protects `"this card"` (its grammatical subject
+    /// or direct object is `"this [...] card"`, excluding `"this card points to"` / `"except this card"`).
+    #[serde(default)]
+    pub is_self_card_protection: bool,
+    /// `true` when `is_attack_target_immune` strictly protects `"this card"` (e.g., `"cannot target
+    /// this card for attacks"` on `Ultimaya Tzolkin`, `Sphere Mode`, `Command Knight`, `Otoshidamashi`),
+    /// distinct from multi-monster attack-target shields (`Avramax`, `Watthopper`).
+    #[serde(default)]
+    pub is_self_attack_target_immune: bool,
+    /// `true` when the sub-clause's grammatical subject or object refers to monsters/cards this
+    /// Link Monster points to (`"monsters this card points to"`, `"linked to this card"`), even in
+    /// non-protection clauses (e.g., `Excode Talker` stat gain preceding `"also they cannot be destroyed"`).
+    #[serde(default)]
+    pub is_linked_target_subject: bool,
+    /// `true` when a protection clause protects cards/monsters this Link Monster points to
+    /// (`"monsters this card points to"` on `Spright Elf`, `Protocol Gardna`).
+    #[serde(default)]
+    pub is_linked_target_protection: bool,
     #[serde(default)]
     pub location_semantics: ClauseLocationSemantics,
     #[serde(default)]

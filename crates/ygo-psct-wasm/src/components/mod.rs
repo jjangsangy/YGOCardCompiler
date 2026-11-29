@@ -18,7 +18,9 @@ use ygo_psct_core::svg_card::{
     resolve_frame_style, resolve_orb_style, resolve_property_icon_badge,
 };
 use ygo_psct_core::types::{ArtPointer, Attribute, CardType, Race};
-use ygo_psct_core::visualizer::{is_simultaneous_conjunction, StepTiming, VisualStep};
+use ygo_psct_core::visualizer::{
+    is_simultaneous_conjunction, StepTiming, SubActionDetail, VisualStep,
+};
 use ygo_psct_core::yugilife::build_yugilife_placeholder_artwork_data_uri;
 
 thread_local! {
@@ -164,19 +166,25 @@ pub fn resolve_highlighted_step_range(
     let mut valid_start = start_index.min(steps.len() - 1);
     let mut valid_count = count.max(1).min(steps.len() - valid_start);
 
+    let is_mergeable_resolution = |step: &VisualStep| -> bool {
+        step.timing == StepTiming::Resolution
+            && (is_simultaneous_conjunction(step.conjunction)
+                || matches!(
+                    step.sub_detail,
+                    SubActionDetail::CompanionMaterialMove | SubActionDetail::TemporaryBanishReturn
+                ))
+    };
+
     if valid_count == 1 && steps[valid_start].timing == StepTiming::Resolution {
         while valid_start > 0
-            && steps[valid_start].timing == StepTiming::Resolution
-            && is_simultaneous_conjunction(steps[valid_start].conjunction)
+            && is_mergeable_resolution(&steps[valid_start])
             && steps[valid_start - 1].timing == StepTiming::Resolution
         {
             valid_start -= 1;
         }
         while valid_start + valid_count < steps.len() {
             let next = &steps[valid_start + valid_count];
-            if next.timing == StepTiming::Resolution
-                && is_simultaneous_conjunction(next.conjunction)
-            {
+            if is_mergeable_resolution(next) {
                 valid_count += 1;
             } else {
                 break;
@@ -339,5 +347,67 @@ mod tests {
             toad_steps[toad_neg_idx + 2].conjunction,
             Some(ConjunctionKind::Then)
         );
+    }
+
+    #[test]
+    fn resolve_highlighted_step_range_merges_companion_material_and_temp_banish_steps() {
+        // 1. Underworld Goddess of the Closed World (#98127546) Effect ①:
+        //    Step 0 (Material Extension) + Step 1 (CompanionMaterialMove Extra Material Send).
+        let goddess_doc = ygo_psct_core::compile_card_text(
+            "4+ Effect Monsters\nYou can also use 1 monster your opponent controls as material to Link Summon this card. If this card is Link Summoned: You can negate the effects of all face-up monsters your opponent currently controls. This Link Summoned card is unaffected by your opponent's activated effects, unless they target this card. Once per turn, when your opponent activates a card or effect that includes an effect that Special Summons a monster(s) from the GY (Quick Effect): You can negate the activation.",
+            Some(CardType::MONSTER | CardType::LINK | CardType::EFFECT),
+            None,
+        );
+        let goddess_steps: Vec<VisualStep> = goddess_doc
+            .all_visual_steps()
+            .into_iter()
+            .cloned()
+            .collect();
+        assert_eq!(
+            resolve_highlighted_step_range(&goddess_steps, 0, 1),
+            (0, 2),
+            "Underworld Goddess initial board load (0, 1) must merge companion Extra Material Send -> (0, 2)"
+        );
+        assert_eq!(
+            resolve_highlighted_step_range(&goddess_steps, 1, 1),
+            (0, 2),
+            "Selecting Underworld Goddess companion step 1 must snap back to (0, 2)"
+        );
+
+        // 2. Polymerization (#24094653):
+        //    Step 0 (Fusion Summon) + Step 1 (CompanionMaterialMove Send).
+        let poly_doc = ygo_psct_core::compile_card_text(
+            "Fusion Summon 1 Fusion Monster from your Extra Deck, using monsters from your hand or field as Fusion Material.",
+            Some(CardType::SPELL),
+            None,
+        );
+        let poly_steps: Vec<VisualStep> =
+            poly_doc.all_visual_steps().into_iter().cloned().collect();
+        assert_eq!(
+            resolve_highlighted_step_range(&poly_steps, 0, 1),
+            (0, 2),
+            "Polymerization initial board load (0, 1) must merge companion Material Send -> (0, 2)"
+        );
+        assert_eq!(
+            resolve_highlighted_step_range(&poly_steps, 1, 1),
+            (0, 2),
+            "Selecting Polymerization companion step 1 must snap back to (0, 2)"
+        );
+
+        // Invariant: resolve_highlighted_step_range matches build_conjunction_playback_frames 1-to-1
+        for (name, steps) in [
+            ("Underworld Goddess", &goddess_steps),
+            ("Polymerization", &poly_steps),
+        ] {
+            for frame in build_conjunction_playback_frames(steps) {
+                for &idx in &frame.indices {
+                    assert_eq!(
+                        resolve_highlighted_step_range(steps, idx, 1),
+                        (frame.indices[0], frame.indices.len()),
+                        "{name}: index {idx} must match canonical playback frame"
+                    );
+                }
+            }
+        }
     }
 }

@@ -90,6 +90,7 @@ fn empty_parsed_sentence(
         is_optional_when: false,
         is_destruction_replacement: false,
         is_trap_hand_activation: false,
+        is_spell_hand_activation: false,
         is_trap_set_turn_activation: false,
         is_quick_effect_continuation: false,
         is_conditional_name_alias: false,
@@ -562,6 +563,11 @@ fn parse_sentence_inner(
         &["activate", "this", "card", "from", "your", "hand"],
         &["activated", "from", "your", "hand"],
     ]);
+    let is_spell_hand_activation = !sent_view.has_word("cannot")
+        && sent_view.has_any_word(&["activate", "activates", "activated"])
+        && sent_view.has_seq(&["from", "your", "hand"])
+        && sent_view.has_any_word(&["spell", "spells"])
+        && !sent_view.has_any_word(&["trap", "traps", "spell/trap"]);
     let is_trap_set_turn_activation = sent_view.has_any_seq(&[
         &[
             "activate", "this", "card", "the", "turn", "it", "was", "set",
@@ -746,6 +752,7 @@ fn parse_sentence_inner(
         is_optional_when,
         is_destruction_replacement,
         is_trap_hand_activation,
+        is_spell_hand_activation,
         is_trap_set_turn_activation,
         is_quick_effect_continuation,
         is_conditional_name_alias,
@@ -3981,6 +3988,8 @@ pub(crate) fn build_cost_or_target_clause(
                     || w[6].tok == Token::ActionVerb(ActionVerbToken::SpecialSummon))
         });
 
+    let selected_zone_count = extract_selected_zone_count(cost_tokens);
+
     CostOrTargetClause {
         span: clause_span,
         semicolon_span,
@@ -4002,10 +4011,201 @@ pub(crate) fn build_cost_or_target_clause(
         excludes_damage_step,
         paren_self_lock_zones_mask,
         has_field_lock,
+        selected_zone_count,
         summary_label: format_clause_summary_label(cost_str, 32),
         queries: Vec::new(),
         visual_steps: Vec::new(),
     }
+}
+
+/// Extracts the exact zone slot count (`1..=5`) from a zone-selection clause
+/// (e.g. `"Choose up to 3 of your opponent's unused Monster Zones"` -> `3`,
+/// `"Select 2 Main Monster Zones on the field"` -> `2`,
+/// `"choose 1 unused Main Monster Zone or Spell & Trap Zone"` -> `1`).
+fn extract_selected_zone_count(tokens: &[SpannedToken<'_>]) -> u8 {
+    for (i, tok) in tokens.iter().enumerate() {
+        if tok.in_paren {
+            continue;
+        }
+        let Token::Number(n) = tok.tok else {
+            continue;
+        };
+        if !(1..=5).contains(&n) {
+            continue;
+        }
+        let end = (i + 7).min(tokens.len());
+        for next in &tokens[i + 1..end] {
+            if next.in_paren {
+                continue;
+            }
+            if matches!(
+                next.tok,
+                Token::Period | Token::Semicolon | Token::Colon | Token::Comma
+            ) {
+                break;
+            }
+            if matches!(
+                next.tok,
+                Token::Zone(DuelZone::MonsterZone | DuelZone::SpellTrapZone)
+            ) || next.is_any_word(&["zone", "zones"])
+            {
+                return n as u8;
+            }
+        }
+    }
+    0
+}
+
+/// Structurally extracts `(is_direct_summon_prohibition, prohibition_item_class)` strictly from
+/// the prohibition predicate tokens (skipping leading `"If ...,"` condition clauses and stopping
+/// at trailing `"when"` / `"while"` / `"if"` / `"except"` / `"until"` / `"during"` boundaries).
+fn infer_prohibition_predicate_semantics(tokens: &[SpannedToken<'_>]) -> (bool, AffectedItemClass) {
+    // 1. Skip any leading uncoloned conditional prefix (`"If ..., ..."` / `"While ..., ..."`).
+    let mut start = 0usize;
+    if tokens
+        .first()
+        .is_some_and(|t| !t.in_paren && t.is_any_word(&["if", "while", "when", "during", "for"]))
+    {
+        if let Some(comma_idx) = tokens
+            .iter()
+            .position(|t| !t.in_paren && t.tok == Token::Comma)
+        {
+            start = comma_idx + 1;
+        }
+    }
+    let main_slice = &tokens[start..];
+
+    // 2. Locate the prohibition modal (`cannot` / `can't` / `neither player can` / `can only` / `must`).
+    let modal_idx = main_slice.iter().enumerate().position(|(idx, t)| {
+        !t.in_paren
+            && (t.is_any_word(&["cannot", "can't", "must"])
+                || t.tok == Token::YouCanOnly
+                || (t.is_word("can")
+                    && main_slice
+                        .get(idx + 1)
+                        .is_some_and(|n| !n.in_paren && n.is_word("only")))
+                || (t.is_word("neither")
+                    && main_slice.iter().any(|m| !m.in_paren && m.is_word("can"))))
+    });
+    let Some(m_idx) = modal_idx else {
+        return (false, AffectedItemClass::Unspecified);
+    };
+
+    // 3. Determine whether the prohibition is passive (`"<Subject> cannot be ..."`) or active
+    //    (`"<Actor> cannot <Verb> <Object>"`). For passive prohibitions, also scan the subject
+    //    immediately before `cannot`.
+    let after_modal = &main_slice[m_idx + 1..];
+    let is_passive_cannot = main_slice[m_idx].is_any_word(&["cannot", "can't"])
+        && after_modal
+            .first()
+            .is_some_and(|t| !t.in_paren && t.is_word("be"));
+
+    // Bounded predicate tail stopping at trailing temporal/exception/agent clauses
+    // (`"by card effects"`, `"with card effects"`, `"when ..."`, `"except ..."`).
+    let mut tail_end = after_modal.len();
+    for (idx, t) in after_modal.iter().enumerate() {
+        if t.in_paren {
+            continue;
+        }
+        if t.is_any_word(&[
+            "when", "while", "if", "except", "until", "unless", "by", "with",
+        ]) {
+            tail_end = idx;
+            break;
+        }
+    }
+    let predicate_tail = &after_modal[..tail_end];
+
+    let is_direct_summon = predicate_tail.iter().any(|t| {
+        !t.in_paren
+            && (matches!(
+                t.tok,
+                Token::ActionVerb(
+                    ActionVerbToken::SpecialSummon
+                        | ActionVerbToken::NormalSummon
+                        | ActionVerbToken::ExtraSummon
+                )
+            ) || t.is_any_word(&["summon", "summoned"]))
+    });
+
+    let mut saw_monster = false;
+    let mut saw_spell_trap = false;
+    let mut saw_any_card = false;
+
+    let mut scan_category = |slice: &[SpannedToken<'_>]| {
+        for (i, t) in slice.iter().enumerate() {
+            if t.in_paren {
+                continue;
+            }
+            match t.tok {
+                Token::HeadCategory(
+                    HeadCategory::Monster | HeadCategory::Tuner | HeadCategory::NonTuner,
+                ) => {
+                    saw_monster = true;
+                }
+                Token::HeadCategory(
+                    HeadCategory::Spell | HeadCategory::Trap | HeadCategory::SpellOrTrap,
+                ) => {
+                    saw_spell_trap = true;
+                }
+                Token::HeadCategory(HeadCategory::Card) => {
+                    let prev_is_cat = i > 0
+                        && matches!(
+                            slice[i - 1].tok,
+                            Token::HeadCategory(
+                                HeadCategory::Monster
+                                    | HeadCategory::Spell
+                                    | HeadCategory::Trap
+                                    | HeadCategory::SpellOrTrap
+                            )
+                        );
+                    // Do not treat self-referential demonstrative phrases (`"this card"`,
+                    // `"this face-up card"`, `"that card"`) inside modifying relative clauses
+                    // (e.g., `"monsters this card points to"`, `"monsters in the same column as
+                    // this card"`) as widening a category-specific prohibition to `AnyCard`.
+                    let is_self_ref_demonstrative = (i > 0
+                        && slice[i - 1].is_any_word(&["this", "that"]))
+                        || (i > 1
+                            && slice[i - 2].is_any_word(&["this", "that"])
+                            && slice[i - 1].is_any_word(&[
+                                "face-up",
+                                "face-down",
+                                "link",
+                                "linked",
+                                "co-linked",
+                                "synchro",
+                                "xyz",
+                                "fusion",
+                                "ritual",
+                                "pendulum",
+                                "equipped",
+                                "targeted",
+                            ]));
+                    if !prev_is_cat && !is_self_ref_demonstrative {
+                        saw_any_card = true;
+                    }
+                }
+                _ => {}
+            }
+        }
+    };
+
+    scan_category(predicate_tail);
+    if is_passive_cannot {
+        scan_category(&main_slice[..m_idx]);
+    }
+
+    let item_class = if saw_any_card || (saw_monster && saw_spell_trap) {
+        AffectedItemClass::AnyCard
+    } else if saw_spell_trap {
+        AffectedItemClass::SpellTrap
+    } else if saw_monster {
+        AffectedItemClass::Monster
+    } else {
+        AffectedItemClass::Unspecified
+    };
+
+    (is_direct_summon, item_class)
 }
 
 /// Extracts explicit prohibition zones from parenthetical self-locks inside activation/cost clauses,
@@ -4330,6 +4530,17 @@ fn default_sub_clause(
         is_hand_summon_rule_aura: false,
         is_gy_summon_cost_aura: false,
         is_xyz_level_treatment: false,
+        is_gy_replacement_redirect: false,
+        is_activation_prohibition: false,
+        is_banish_prohibition: false,
+        is_direct_summon_prohibition: false,
+        is_zone_select_eligibility_rule: false,
+        prohibition_item_class: AffectedItemClass::Unspecified,
+        selected_zone_count: 0,
+        is_self_card_protection: false,
+        is_self_attack_target_immune: false,
+        is_linked_target_subject: false,
+        is_linked_target_protection: false,
         location_semantics: ClauseLocationSemantics::default(),
         summary_label: format_clause_summary_label(body_span.slice(raw_text), 28),
     }
@@ -4985,6 +5196,156 @@ fn enrich_resolution_semantics(
             ]);
         let main_tail_tokens = &sub_tokens[(sub_chunk.main_start as usize).min(sub_tokens.len())..];
         let main_tail_view = ClauseTokenView::from_tokens(main_tail_tokens);
+        let np_is_this_card = |span: crate::chunker::TokenRange| -> bool {
+            let start = span.start as usize;
+            let end = (span.end as usize).min(sub_tokens.len());
+            if start >= end {
+                return false;
+            }
+            let slice = &sub_tokens[start..end];
+            let has_this = slice.iter().any(|t| !t.in_paren && t.is_word("this"));
+            let has_card_head = slice.iter().any(|t| {
+                !t.in_paren
+                    && matches!(
+                        t.tok,
+                        Token::HeadCategory(HeadCategory::Card | HeadCategory::Monster)
+                    )
+            });
+            let has_points_to = slice.windows(2).any(|w| {
+                !w[0].in_paren
+                    && !w[1].in_paren
+                    && w[0].is_any_word(&["points", "pointed"])
+                    && w[1].is_word("to")
+            });
+            let has_other_or_except = slice
+                .iter()
+                .any(|t| !t.in_paren && t.is_any_word(&["other", "except"]));
+            let has_plural_cards = slice
+                .iter()
+                .any(|t| !t.in_paren && t.is_any_word(&["cards", "monsters"]));
+            has_this && has_card_head && !has_points_to && !has_other_or_except && !has_plural_cards
+        };
+        let main_tail_pre_cond_end = main_tail_tokens
+            .iter()
+            .position(|t| !t.in_paren && t.is_any_word(&["while", "if", "when", "unless"]))
+            .unwrap_or(main_tail_tokens.len());
+        let main_tail_pre_cond_view =
+            ClauseTokenView::from_tokens(&main_tail_tokens[..main_tail_pre_cond_end]);
+        sub.is_linked_target_subject = main_tail_pre_cond_view.has_any_seq(&[
+            &["monsters", "this", "card", "points", "to"],
+            &["monster", "this", "card", "points", "to"],
+            &["monsters", "it", "points", "to"],
+            &["monster", "it", "points", "to"],
+            &["cards", "this", "card", "points", "to"],
+            &["card", "this", "card", "points", "to"],
+            &["linked", "to", "this", "card"],
+            &["co-linked", "to", "this", "card"],
+        ]) || main_tail_pre_cond_view
+            .has_seq(&["this", "card", "points", "to"]);
+        let has_protection_flag = sub.is_unaffected
+            || sub.is_target_immune
+            || sub.is_destruction_immune
+            || sub.is_battle_indestructible
+            || sub.is_attack_target_immune;
+        sub.is_linked_target_protection = has_protection_flag && sub.is_linked_target_subject;
+        let is_equip_subject_prefix = sub_view.starts_with_seq(&["the", "equipped", "monster"])
+            || sub_view.starts_with_seq(&["a", "monster", "equipped", "with", "this", "card"]);
+        let coordinates_self_and_linked = sub.is_linked_target_protection
+            && (main_tail_view.starts_with_seq(&["this", "card", "and"])
+                || main_tail_view.starts_with_seq(&["this", "linked", "card"])
+                || main_tail_view.starts_with_seq(&["this", "co-linked", "card"])
+                || main_tail_view.starts_with_seq(&["this", "face-up", "card", "and"])
+                || main_tail_view.has_any_seq(&[
+                    &["this", "card", "and", "monsters", "it", "points", "to"],
+                    &[
+                        "this", "card", "and", "monsters", "this", "card", "points", "to",
+                    ],
+                    &[
+                        "this", "linked", "card", "and", "monsters", "it", "points", "to",
+                    ],
+                    &[
+                        "this",
+                        "co-linked",
+                        "card",
+                        "and",
+                        "monsters",
+                        "it",
+                        "points",
+                        "to",
+                    ],
+                ]));
+        let is_subject_dropped_self_protection = !is_activated
+            && !sub.is_linked_target_protection
+            && !sub.location_semantics.is_plural_field_group
+            && !sub.location_semantics.is_anaphoric_object
+            && !is_equip_subject_prefix
+            && sub_chunk.subject.head_span.is_none()
+            && (main_tail_view.starts_with_seq(&["cannot", "be"])
+                || main_tail_view.starts_with_seq(&["can't", "be"])
+                || main_tail_view.starts_with_seq(&["is", "unaffected"])
+                || main_tail_view.starts_with_seq(&["unaffected", "by"]));
+        let leading_cond_tokens =
+            &sub_tokens[..(sub_chunk.main_start as usize).min(sub_tokens.len())];
+        let leading_cond_view = ClauseTokenView::from_tokens(leading_cond_tokens);
+        let is_leading_self_card_anaphora = !is_activated
+            && !sub.is_linked_target_protection
+            && !sub.location_semantics.is_plural_field_group
+            && !is_equip_subject_prefix
+            && sub_chunk.leading_conditions.len() == 1
+            && !leading_cond_view.has_seq(&["equipped", "to"])
+            && (leading_cond_view.starts_with_seq(&["while", "this", "card"])
+                || leading_cond_view.starts_with_seq(&["while", "this", "face-up", "card"])
+                || leading_cond_view.starts_with_seq(&["while", "this", "monster"]))
+            && main_tail_view.has_any_seq(&[
+                &["target", "it"],
+                &["select", "it"],
+                &["destroy", "it"],
+                &["it", "cannot", "be"],
+                &["it", "can't", "be"],
+                &["it", "is", "unaffected"],
+            ]);
+        sub.is_self_card_protection = has_protection_flag
+            && !main_tail_view.has_any_seq(&[&["except", "this"], &["other", "than", "this"]])
+            && (coordinates_self_and_linked
+                || is_subject_dropped_self_protection
+                || is_leading_self_card_anaphora
+                || (!sub.is_linked_target_protection
+                    && (main_tail_view.starts_with_seq(&["this", "card"])
+                        || main_tail_view.has_any_seq(&[
+                            &["target", "this", "card"],
+                            &["select", "this", "card"],
+                            &["destroy", "this", "card"],
+                            &["this", "card", "cannot", "be"],
+                            &["this", "card", "is", "unaffected"],
+                            &["this", "face-up", "card", "cannot", "be"],
+                            &["this", "face-up", "card", "is", "unaffected"],
+                            &["this", "link", "summoned", "card", "is", "unaffected"],
+                        ])
+                        || sub_chunk.subject.head_span.is_some_and(&np_is_this_card)
+                        || sub_chunk
+                            .predicates
+                            .iter()
+                            .flat_map(|p| p.object.iter())
+                            .next()
+                            .is_some_and(|obj| np_is_this_card(obj.span)))));
+        sub.is_self_attack_target_immune = sub.is_attack_target_immune
+            && !sub.is_linked_target_protection
+            && !main_tail_view.has_any_seq(&[
+                &["except", "this"],
+                &["other", "monsters"],
+                &["this", "card", "or"],
+            ])
+            && (sub.is_self_card_protection
+                || main_tail_view.has_any_seq(&[
+                    &["target", "this", "card", "for", "attacks"],
+                    &["target", "this", "card", "for", "an", "attack"],
+                    &["select", "this", "card", "as", "an", "attack", "target"],
+                    &["this", "card", "cannot", "be", "attacked"],
+                    &["this", "card", "cannot", "be", "targeted", "for", "attacks"],
+                    &[
+                        "this", "card", "cannot", "be", "targeted", "for", "an", "attack",
+                    ],
+                ]));
         let is_player_uncond_declare_attack = !has_filtered_declare_attack
             && main_tail_view.has_any_seq(&[
                 &["you", "cannot", "declare", "attacks"],
@@ -5328,6 +5689,30 @@ fn enrich_resolution_semantics(
             sub_view.has_seq(&["would", "be", "destroyed"])
                 && !sub_view.has_any_seq(&[
                     &["if", "this", "card", "would", "be", "destroyed"],
+                    &["if", "this", "face-up", "card", "would", "be", "destroyed"],
+                    &[
+                        "if",
+                        "this",
+                        "card",
+                        "on",
+                        "the",
+                        "field",
+                        "would",
+                        "be",
+                        "destroyed",
+                    ],
+                    &[
+                        "if",
+                        "this",
+                        "face-up",
+                        "card",
+                        "on",
+                        "the",
+                        "field",
+                        "would",
+                        "be",
+                        "destroyed",
+                    ],
                     &[
                         "if",
                         "the",
@@ -5766,6 +6151,36 @@ fn enrich_resolution_semantics(
                 != 0
             && sub_view.has_word("unless")
             && sub_view.has_verb(ActionVerbToken::Tribute);
+        sub.is_gy_replacement_redirect = sub_view.has_any_seq(&[
+            &["instead", "of", "going", "to"],
+            &["instead", "of", "being", "sent", "to"],
+        ]) && sub_view.has_zone(DuelZone::GY);
+        sub.is_banish_prohibition = sub_view.has_any_seq(&[
+            &["cannot", "banish"],
+            &["can't", "banish"],
+            &["cannot", "be", "banished"],
+            &["can't", "be", "banished"],
+            &["neither", "player", "can", "banish"],
+        ]);
+        sub.is_activation_prohibition = !sub.is_unrespondable
+            && sub_view.has_any_seq(&[
+                &["cannot", "activate"],
+                &["can't", "activate"],
+                &["neither", "player", "can", "activate"],
+                &["cannot", "be", "activated"],
+                &["can't", "be", "activated"],
+                &["must", "first", "be", "set"],
+                &["both", "players", "must", "set"],
+                &["nor", "activate"],
+            ]);
+        sub.is_zone_select_eligibility_rule = sub_view.has_any_seq(&[
+            &["cannot", "select", "a", "zone"],
+            &["cannot", "choose", "a", "zone"],
+        ]);
+        let (is_direct_summon, proh_item_class) = infer_prohibition_predicate_semantics(sub_tokens);
+        sub.is_direct_summon_prohibition = is_direct_summon;
+        sub.prohibition_item_class = proh_item_class;
+        sub.selected_zone_count = extract_selected_zone_count(sub_tokens);
 
         let opponent_after_but = match sub_view
             .words()

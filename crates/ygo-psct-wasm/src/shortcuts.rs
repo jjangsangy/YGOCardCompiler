@@ -40,7 +40,7 @@ impl ShortcutContext {
     pub const fn title(self) -> &'static str {
         match self {
             Self::Global => "Global",
-            Self::CardBrowser => "Card Browser & Expanded Lists",
+            Self::CardBrowser => "Card Browser & Full View",
             Self::CardWorkspace => "Card Workspace",
             Self::BoardPlaythrough => "Board Playthrough",
             Self::CustomCardStudio => "Custom Card Studio",
@@ -163,7 +163,7 @@ pub const SHORTCUT_REGISTRY: &[ShortcutSpec] = &[
         chord_joiner: "/",
         description: "Blur field, close modal, hide preview, or clear filter",
     },
-    // Card Browser & Expanded Lists (strictly ZERO printable/single-char or Shift+<key> shortcuts)
+    // Card Browser & Full View (strictly ZERO printable/single-char or Shift+<key> shortcuts)
     ShortcutSpec {
         id: ShortcutActionId::ModalFlushSearch,
         context: ShortcutContext::CardBrowser,
@@ -218,7 +218,7 @@ pub const SHORTCUT_REGISTRY: &[ShortcutSpec] = &[
         context: ShortcutContext::CardBrowser,
         chords: &[&["Esc"]],
         chord_joiner: "/",
-        description: "Close browser or expanded list",
+        description: "Close browser or full view",
     },
     // Card Workspace
     ShortcutSpec {
@@ -268,7 +268,7 @@ pub const SHORTCUT_REGISTRY: &[ShortcutSpec] = &[
         context: ShortcutContext::CardWorkspace,
         chords: &[&["X"]],
         chord_joiner: "/",
-        description: "Expand active card list section",
+        description: "Open active card list in full view",
     },
     // Board Playthrough
     ShortcutSpec {
@@ -892,6 +892,41 @@ mod tests {
             }
         }
         assert_eq!(seen_ids.len(), SHORTCUT_REGISTRY.len());
+
+        // Modal overlay shortcuts must use "Full View" terminology so they never conflict with inline "Expand"
+        assert!(
+            ShortcutContext::CardBrowser.title().contains("Full View"),
+            "CardBrowser shortcut group title must reference Full View: `{}`",
+            ShortcutContext::CardBrowser.title()
+        );
+        let modal_close = SHORTCUT_REGISTRY
+            .iter()
+            .find(|s| s.id == ShortcutActionId::ModalClose)
+            .expect("ModalClose shortcut must be registered");
+        assert!(
+            modal_close
+                .description
+                .to_ascii_lowercase()
+                .contains("full view"),
+            "ModalClose description must reference full view: `{}`",
+            modal_close.description
+        );
+        let open_full_view = SHORTCUT_REGISTRY
+            .iter()
+            .find(|s| s.id == ShortcutActionId::WorkspaceExpandSection)
+            .expect("WorkspaceExpandSection shortcut must be registered");
+        assert!(
+            open_full_view
+                .description
+                .to_ascii_lowercase()
+                .contains("full view")
+                && !open_full_view
+                    .description
+                    .to_ascii_lowercase()
+                    .contains("expand"),
+            "X shortcut description must reference Full View rather than inline Expand: `{}`",
+            open_full_view.description
+        );
     }
 
     #[test]

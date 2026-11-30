@@ -820,8 +820,28 @@ export function blurExplorerSearchInput(): void {
 }
 
 let expandedSectionFocusRafId: number | null = null;
+let inlineSectionFocusRafId: number | null = null;
+let inlineSectionFocusSeq = 0;
+
+function cancelPendingInlineSectionFocus(
+  win: Pick<Window, "cancelAnimationFrame"> | undefined = typeof window !==
+  "undefined"
+    ? window
+    : undefined,
+): void {
+  inlineSectionFocusSeq += 1;
+  if (
+    inlineSectionFocusRafId !== null &&
+    win &&
+    typeof win.cancelAnimationFrame === "function"
+  ) {
+    win.cancelAnimationFrame(inlineSectionFocusRafId);
+    inlineSectionFocusRafId = null;
+  }
+}
 
 function cancelPendingExpandedSectionFocus(): void {
+  cancelPendingInlineSectionFocus();
   if (
     expandedSectionFocusRafId !== null &&
     typeof window !== "undefined" &&
@@ -920,6 +940,141 @@ export function restoreExpandedSectionTriggerFocus(
     }
   }
   scheduleGridResizeMeasurement();
+}
+
+const ALLOWED_INLINE_SECTION_FOCUS_ATTRS = new Set([
+  "data-inline-collapse-section",
+  "data-inline-collapse-archetype",
+  "data-inline-expand-section",
+  "data-inline-expand-archetype",
+  "data-expand-section",
+  "data-expand-archetype",
+]);
+
+function focusAllowedSectionControl(
+  attrName: string,
+  sectionIdx: number,
+  doc: Document,
+): boolean {
+  if (!attrName || !ALLOWED_INLINE_SECTION_FOCUS_ATTRS.has(attrName)) {
+    return false;
+  }
+  const target = doc.querySelector(
+    `button[${attrName}="${sectionIdx}"]`,
+  ) as HTMLElement | null;
+  if (!target || typeof target.focus !== "function") {
+    return false;
+  }
+  const isDisabled =
+    Boolean((target as HTMLButtonElement).disabled) ||
+    (typeof target.hasAttribute === "function" &&
+      target.hasAttribute("disabled"));
+  if (isDisabled) {
+    return false;
+  }
+  if (doc.activeElement === target) {
+    return true;
+  }
+  try {
+    target.focus({ preventScroll: true });
+  } catch {
+    target.focus();
+  }
+  return doc.activeElement === target;
+}
+
+function canApplyDeferredInlineFocus(
+  doc: Document,
+  originEl: Element | null,
+  primaryAttr: string,
+  sectionIdx: number,
+): boolean {
+  const active = doc.activeElement;
+  if (
+    !active ||
+    active === doc.body ||
+    active === doc.documentElement ||
+    active === originEl ||
+    active.isConnected === false
+  ) {
+    return true;
+  }
+  if (
+    ALLOWED_INLINE_SECTION_FOCUS_ATTRS.has(primaryAttr) &&
+    typeof active.getAttribute === "function" &&
+    active.getAttribute(primaryAttr) === String(sectionIdx)
+  ) {
+    return true;
+  }
+  return false;
+}
+
+export function focusInlineSectionControl(
+  primaryAttr: string,
+  sectionIdx: number,
+  fallbackAttr = "",
+  doc: Document | undefined = typeof document !== "undefined"
+    ? document
+    : undefined,
+  win:
+    | Pick<Window, "requestAnimationFrame" | "cancelAnimationFrame">
+    | undefined = typeof window !== "undefined" ? window : undefined,
+): void {
+  if (!doc) {
+    return;
+  }
+  cancelPendingInlineSectionFocus(win);
+  const seq = inlineSectionFocusSeq;
+  const originEl = doc.activeElement;
+
+  const tryPrimary = (): boolean =>
+    focusAllowedSectionControl(primaryAttr, sectionIdx, doc);
+
+  const tryPrimaryOrFallback = (): void => {
+    if (seq !== inlineSectionFocusSeq) {
+      return;
+    }
+    if (!canApplyDeferredInlineFocus(doc, originEl, primaryAttr, sectionIdx)) {
+      return;
+    }
+    if (!tryPrimary() && fallbackAttr && fallbackAttr !== primaryAttr) {
+      focusAllowedSectionControl(fallbackAttr, sectionIdx, doc);
+    }
+  };
+
+  tryPrimary();
+
+  queueMicrotask(() => {
+    if (seq !== inlineSectionFocusSeq) {
+      return;
+    }
+    if (!canApplyDeferredInlineFocus(doc, originEl, primaryAttr, sectionIdx)) {
+      return;
+    }
+    if (!tryPrimary()) {
+      queueMicrotask(() => {
+        if (seq !== inlineSectionFocusSeq) {
+          return;
+        }
+        if (
+          canApplyDeferredInlineFocus(doc, originEl, primaryAttr, sectionIdx)
+        ) {
+          tryPrimary();
+        }
+      });
+    }
+  });
+
+  if (win && typeof win.requestAnimationFrame === "function") {
+    inlineSectionFocusRafId = win.requestAnimationFrame(() => {
+      inlineSectionFocusRafId = null;
+      tryPrimaryOrFallback();
+    });
+  } else {
+    queueMicrotask(() => {
+      tryPrimaryOrFallback();
+    });
+  }
 }
 
 let modalGridFocusRafId: number | null = null;
@@ -1247,7 +1402,7 @@ export function clickActiveExpandSectionBtn(
   const active = doc.activeElement;
   if (active && isDomElementLike(active)) {
     const activeSection = active.closest(
-      ".req-group, .archetype-section, .similar-cards-section",
+      ".requirement-set-box, .req-group, .archetype-section, .similar-cards-section",
     );
     if (activeSection) {
       const scopedBtn = activeSection.querySelector(selector) as HTMLElement | null;
@@ -3539,6 +3694,7 @@ declare global {
       focusExpandedSectionModal: typeof focusExpandedSectionModal;
       restoreExpandedSectionDialogFocus: typeof restoreExpandedSectionDialogFocus;
       restoreExpandedSectionTriggerFocus: typeof restoreExpandedSectionTriggerFocus;
+      focusInlineSectionControl: typeof focusInlineSectionControl;
       registerGlobalShortcutCallback: typeof registerGlobalShortcutCallback;
       focusInputWithSelect: typeof focusInputWithSelect;
       focusAndSeedModalSearchInput: typeof focusAndSeedModalSearchInput;
@@ -3598,6 +3754,7 @@ export function registerYgoStorageBridge(): void {
     focusExpandedSectionModal,
     restoreExpandedSectionDialogFocus,
     restoreExpandedSectionTriggerFocus,
+    focusInlineSectionControl,
     registerGlobalShortcutCallback,
     focusInputWithSelect,
     focusAndSeedModalSearchInput,

@@ -80,6 +80,13 @@ extern "C" {
         section_idx: u32,
     ) -> Result<(), JsValue>;
 
+    #[wasm_bindgen(js_namespace = ["window", "__YGO_STORAGE__"], js_name = focusInlineSectionControl, catch)]
+    fn focus_inline_section_control_js(
+        primary_attr: &str,
+        section_idx: u32,
+        fallback_attr: &str,
+    ) -> Result<(), JsValue>;
+
     #[wasm_bindgen(js_namespace = ["window", "__YGO_STORAGE__"], js_name = registerGlobalShortcutCallback, catch)]
     fn register_global_shortcut_callback_js(cb: &Function) -> Result<(), JsValue>;
 
@@ -260,6 +267,19 @@ pub fn restore_expanded_section_trigger_focus(attr_name: &str, section_idx: usiz
 
 #[cfg(not(target_arch = "wasm32"))]
 pub fn restore_expanded_section_trigger_focus(_attr_name: &str, _section_idx: usize) {}
+
+#[cfg(target_arch = "wasm32")]
+pub fn focus_inline_section_control(primary_attr: &str, section_idx: usize, fallback_attr: &str) {
+    let _ = focus_inline_section_control_js(primary_attr, section_idx as u32, fallback_attr);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub fn focus_inline_section_control(
+    _primary_attr: &str,
+    _section_idx: usize,
+    _fallback_attr: &str,
+) {
+}
 
 #[cfg(target_arch = "wasm32")]
 pub fn register_global_shortcut_callback(cb: &Function) {

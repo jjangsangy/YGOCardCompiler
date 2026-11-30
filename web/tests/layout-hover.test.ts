@@ -17,6 +17,7 @@ import {
   coupleDualLoreBoxFontSizes,
   ensureHoverPreviewResizeObserver,
   fitHoverPreviewStageToViewport,
+  focusInlineSectionControl,
   handleExpandedSectionPageFallback,
   HOVER_COMPACT_LAYOUT_WIDTH_PX,
   HOVER_COMPACT_SPLIT_WIDTH_PX,
@@ -1702,6 +1703,284 @@ describe("installCardHoverController pointerdown dismissal sync", () => {
 
     assert.equal(clickActiveExpandSectionBtn(wsDoc), true);
     assert.equal(expandClicks, 1);
+
+    // Focusing inside a specific `.requirement-set-box` (e.g., on its inline Expand button)
+    // dispatches `X` strictly to that section's Full View trigger (`button[data-expand-section]`),
+    // never to an inline expand button (`button[data-inline-expand-section]`).
+    let scopedFullViewClicks = 0;
+    let scopedInlineExpandClicks = 0;
+    const sectionBox = {
+      querySelector: (sel: string) => {
+        if (sel.includes("data-expand-section") && !sel.includes("inline")) {
+          return {
+            click: () => {
+              scopedFullViewClicks += 1;
+            },
+          };
+        }
+        return {
+          click: () => {
+            scopedInlineExpandClicks += 1;
+          },
+        };
+      },
+    };
+    const focusedInlineBtn = {
+      tagName: "BUTTON",
+      getAttribute: () => null,
+      closest: (sel: string) =>
+        sel.includes(".requirement-set-box") ? sectionBox : null,
+    };
+    const scopedWsDoc = {
+      activeElement: focusedInlineBtn,
+      querySelector: () => null,
+    } as unknown as Document;
+    assert.equal(clickActiveExpandSectionBtn(scopedWsDoc), true);
+    assert.equal(scopedFullViewClicks, 1);
+    assert.equal(scopedInlineExpandClicks, 0);
+  });
+
+  it("hands off focus across microtask/rAF on binary Expand and Collapse toggle so X stays scoped to the active section", async () => {
+    interface MockControl {
+      tagName: string;
+      isConnected: boolean;
+      disabled: boolean;
+      attrs: Record<string, string>;
+      focusCalls: Array<FocusOptions | undefined>;
+      clicks: number;
+      getAttribute: (name: string) => string | null;
+      hasAttribute: (name: string) => boolean;
+      closest: (sel: string) => unknown;
+      focus: (opts?: FocusOptions) => void;
+      click: () => void;
+    }
+
+    const createMultiSectionHarness = () => {
+      const body = { tagName: "BODY", isConnected: true };
+      const docEl = { tagName: "HTML", isConnected: true };
+      let activeEl: unknown = body;
+      const mounted = new Map<string, MockControl>();
+      const sectionBoxes = new Map<
+        number,
+        { querySelector: (sel: string) => MockControl | null }
+      >();
+      let nextRafId = 1;
+      const rafCallbacks = new Map<number, FrameRequestCallback>();
+
+      const makeBtn = (
+        sectionIdx: number,
+        attrName: string,
+      ): MockControl => {
+        const key = `button[${attrName}="${sectionIdx}"]`;
+        const btn: MockControl = {
+          tagName: "BUTTON",
+          isConnected: true,
+          disabled: false,
+          attrs: { [attrName]: String(sectionIdx) },
+          focusCalls: [],
+          clicks: 0,
+          getAttribute: (name: string) => btn.attrs[name] ?? null,
+          hasAttribute: (name: string) => name in btn.attrs,
+          closest: (sel: string) =>
+            sel.includes(".requirement-set-box")
+              ? (sectionBoxes.get(sectionIdx) ?? null)
+              : null,
+          focus: (opts?: FocusOptions) => {
+            btn.focusCalls.push(opts);
+            activeEl = btn;
+          },
+          click: () => {
+            btn.clicks += 1;
+          },
+        };
+        mounted.set(key, btn);
+        return btn;
+      };
+
+      const unmountBtn = (sectionIdx: number, attrName: string): void => {
+        const key = `button[${attrName}="${sectionIdx}"]`;
+        const prev = mounted.get(key);
+        if (prev) {
+          prev.isConnected = false;
+          mounted.delete(key);
+          if (activeEl === prev) {
+            activeEl = body;
+          }
+        }
+      };
+
+      for (const idx of [0, 2, 3]) {
+        sectionBoxes.set(idx, {
+          querySelector: (sel: string) => {
+            if (sel.includes("data-expand-archetype")) {
+              const arch = mounted.get(`button[data-expand-archetype="${idx}"]`);
+              if (arch) return arch;
+            }
+            if (sel.includes("data-expand-section")) {
+              const sec = mounted.get(`button[data-expand-section="${idx}"]`);
+              if (sec) return sec;
+            }
+            return null;
+          },
+        });
+      }
+
+      const visiblePane = {
+        querySelector: (sel: string) => {
+          if (sel.includes("data-expand-archetype")) {
+            const arch0 = mounted.get('button[data-expand-archetype="0"]');
+            if (arch0) return arch0;
+          }
+          if (sel.includes("data-expand-section")) {
+            const sec0 = mounted.get('button[data-expand-section="0"]');
+            if (sec0) return sec0;
+          }
+          return null;
+        },
+      };
+
+      const mockDoc = {
+        body,
+        documentElement: docEl,
+        get activeElement() {
+          return activeEl;
+        },
+        set activeElement(v: unknown) {
+          activeEl = v;
+        },
+        querySelector: (sel: string) => {
+          if (sel.includes(".workspace-pane")) return visiblePane;
+          return mounted.get(sel) ?? null;
+        },
+      } as unknown as Document;
+
+      const mockWin = {
+        requestAnimationFrame: (cb: FrameRequestCallback) => {
+          const id = nextRafId++;
+          rafCallbacks.set(id, cb);
+          return id;
+        },
+        cancelAnimationFrame: (id: number) => {
+          rafCallbacks.delete(id);
+        },
+      };
+
+      const flushMicrotasks = async () => {
+        await Promise.resolve();
+        await Promise.resolve();
+        await Promise.resolve();
+      };
+
+      const flushRafs = () => {
+        const pending = [...rafCallbacks.values()];
+        rafCallbacks.clear();
+        for (const cb of pending) cb(0);
+      };
+
+      return {
+        body,
+        mockDoc,
+        mockWin,
+        makeBtn,
+        unmountBtn,
+        flushMicrotasks,
+        flushRafs,
+      };
+    };
+
+    // 1. Binary Expand on Archetype Section 3 unmounts Expand and mounts Collapse:
+    //    focus transfers with preventScroll: true to Section 3's Collapse button and X opens Section 3.
+    const h1 = createMultiSectionHarness();
+    const arch0FullView = h1.makeBtn(0, "data-expand-archetype");
+    const arch3FullView = h1.makeBtn(3, "data-expand-archetype");
+    const arch3Expand = h1.makeBtn(3, "data-inline-expand-archetype");
+    arch3Expand.focus();
+    focusInlineSectionControl(
+      "data-inline-collapse-archetype",
+      3,
+      "data-expand-archetype",
+      h1.mockDoc,
+      h1.mockWin,
+    );
+    // Simulate Dioxus DOM commit: Expand unmounts (dropping activeElement to BODY), Collapse mounts
+    h1.unmountBtn(3, "data-inline-expand-archetype");
+    const arch3Collapse = h1.makeBtn(3, "data-inline-collapse-archetype");
+    assert.equal(h1.mockDoc.activeElement, h1.body);
+    await h1.flushMicrotasks();
+    h1.flushRafs();
+    assert.equal(h1.mockDoc.activeElement, arch3Collapse);
+    assert.deepEqual(arch3Collapse.focusCalls, [{ preventScroll: true }]);
+    assert.equal(clickActiveExpandSectionBtn(h1.mockDoc), true);
+    assert.equal(arch3FullView.clicks, 1);
+    assert.equal(arch0FullView.clicks, 0);
+
+    // 2. Collapse on Related Cards Section 2 unmounts Collapse and re-mounts Expand:
+    //    focus transfers to Section 2's Expand button and X opens Section 2.
+    const h2 = createMultiSectionHarness();
+    const sec0FullView = h2.makeBtn(0, "data-expand-section");
+    const sec2FullView = h2.makeBtn(2, "data-expand-section");
+    const sec2Collapse = h2.makeBtn(2, "data-inline-collapse-section");
+    sec2Collapse.focus();
+    focusInlineSectionControl(
+      "data-inline-expand-section",
+      2,
+      "data-expand-section",
+      h2.mockDoc,
+      h2.mockWin,
+    );
+    h2.unmountBtn(2, "data-inline-collapse-section");
+    const sec2Expand = h2.makeBtn(2, "data-inline-expand-section");
+    await h2.flushMicrotasks();
+    h2.flushRafs();
+    assert.equal(h2.mockDoc.activeElement, sec2Expand);
+    assert.deepEqual(sec2Expand.focusCalls, [{ preventScroll: true }]);
+    assert.equal(clickActiveExpandSectionBtn(h2.mockDoc), true);
+    assert.equal(sec2FullView.clicks, 1);
+    assert.equal(sec0FullView.clicks, 0);
+
+    // 3. Collapse on Section 2 when Expand does not mount (e.g., filtered down <= base per_page):
+    //    falls back in rAF to Section 2's Full View trigger and keeps X scoped to Section 2.
+    const h3 = createMultiSectionHarness();
+    const sec0FullView3 = h3.makeBtn(0, "data-expand-section");
+    const sec2FullView3 = h3.makeBtn(2, "data-expand-section");
+    const sec2Collapse3 = h3.makeBtn(2, "data-inline-collapse-section");
+    sec2Collapse3.focus();
+    focusInlineSectionControl(
+      "data-inline-expand-section",
+      2,
+      "data-expand-section",
+      h3.mockDoc,
+      h3.mockWin,
+    );
+    h3.unmountBtn(2, "data-inline-collapse-section");
+    await h3.flushMicrotasks();
+    h3.flushRafs();
+    assert.equal(h3.mockDoc.activeElement, sec2FullView3);
+    assert.deepEqual(sec2FullView3.focusCalls, [{ preventScroll: true }]);
+    assert.equal(clickActiveExpandSectionBtn(h3.mockDoc), true);
+    assert.equal(sec2FullView3.clicks, 1);
+    assert.equal(sec0FullView3.clicks, 0);
+
+    // 4. Does not steal focus if the user moved focus to another control before rAF runs
+    const h4 = createMultiSectionHarness();
+    const sec2FullView4 = h4.makeBtn(2, "data-expand-section");
+    const sec2Collapse4 = h4.makeBtn(2, "data-inline-collapse-section");
+    const searchInput = { tagName: "INPUT", isConnected: true };
+    sec2Collapse4.focus();
+    focusInlineSectionControl(
+      "data-inline-expand-section",
+      2,
+      "data-expand-section",
+      h4.mockDoc,
+      h4.mockWin,
+    );
+    h4.unmountBtn(2, "data-inline-collapse-section");
+    (h4.mockDoc as unknown as { activeElement: unknown }).activeElement =
+      searchInput;
+    await h4.flushMicrotasks();
+    h4.flushRafs();
+    assert.equal(h4.mockDoc.activeElement, searchInput);
+    assert.equal(sec2FullView4.focusCalls.length, 0);
   });
 });
 

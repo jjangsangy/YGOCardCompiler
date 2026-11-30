@@ -89,6 +89,15 @@ pub const MIN_EXPLORER_GRID_ROWS: usize = 1;
 /// (`1..=4` cols) never explode to 8..24 vertical rows per section.
 pub const MAX_SECTION_GRID_ROWS: usize = 4;
 
+/// Maximum inline card tiles allowed across all active drawer sections combined (`255`),
+/// reserving `1` slot for the Hero card so `1 + total_inline_cards <= MAX_PAGE_DOWNLOAD_CARDS` (`256`).
+pub const MAX_INLINE_EXPANDED_DRAWER_CARDS: usize = MAX_PAGE_DOWNLOAD_CARDS - 1;
+
+/// Upper bound on rows for a single inline-expanded section (`8`) so massive categories
+/// (e.g., all Dragon monsters) expand to a practical 2x–3x height (`1->3`, `2->6`, `3->8`, `4->8`)
+/// without creating a massive scrollable wall.
+pub const MAX_INLINE_EXPANDED_SECTION_ROWS: usize = 8;
+
 /// Default desktop inner width in CSS pixels for the Explorer modal grid (`#card-list`).
 pub const DEFAULT_EXPLORER_GRID_WIDTH_PX: f64 = 1246.0;
 
@@ -714,6 +723,180 @@ pub fn compute_drawer_section_tiling(
     compute_tiled_section_page_size(cols, active_sections, max_total_budget)
 }
 
+/// Resolved binary inline-expansion tiling plan for a single visible drawer section.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InlineExpandedSectionPlan {
+    /// Default collapsed `GridTiling` for this section (before inline expansion).
+    pub base_tiling: GridTiling,
+    /// Effective `GridTiling` after applying binary inline expansion and enforcing the page-wide
+    /// artwork download budget (`1 Hero + sum(effective_tiling.per_page) <= MAX_PAGE_DOWNLOAD_CARDS`).
+    pub effective_tiling: GridTiling,
+    /// Effective additional rows granted above `base_tiling.rows`.
+    pub extra_rows: usize,
+    /// Whether this section is currently toggled to its inline-expanded state (`Collapse` shown).
+    pub is_expanded: bool,
+    /// Whether the drawer has at least one expandable extra row available across the expanded set
+    /// (`extra_budget_rows >= 1 && max_extra_per_section >= 1`). Independent of whether sibling
+    /// sections are currently expanded so a collapsed sibling with overflow cards never loses its
+    /// `Expand` strip.
+    pub drawer_can_expand: bool,
+}
+
+impl InlineExpandedSectionPlan {
+    /// Returns `true` when this collapsed section can be expanded inline: it is currently
+    /// collapsed, the drawer has expandable row headroom, and `match_count` exceeds
+    /// `base_tiling.per_page`.
+    ///
+    /// Mutually exclusive with `is_expanded`: always returns `false` when `self.is_expanded` is
+    /// `true`.
+    #[inline]
+    pub const fn can_expand(self, match_count: usize) -> bool {
+        !self.is_expanded && self.drawer_can_expand && match_count > self.base_tiling.per_page
+    }
+
+    /// Returns `true` when the bottom inline `Expand` / `Collapse` strip should be rendered:
+    /// - When `is_expanded` is `true`, always shows `Collapse` (even if filtered down).
+    /// - When `is_expanded` is `false`, shows `Expand` iff `can_expand(match_count)` is `true`.
+    #[inline]
+    pub const fn should_show_controls(self, match_count: usize) -> bool {
+        self.is_expanded || self.can_expand(match_count)
+    }
+}
+
+/// Computes per-section binary inline-expanded `GridTiling` plans across all `active_sections`
+/// visible in a drawer, capping each expanded section to a comfortable 2x–3x vertical height
+/// (`expanded_target_rows = (base_tiling.rows * 3).min(MAX_INLINE_EXPANDED_SECTION_ROWS)`) while
+/// respecting the hard page-wide artwork budget
+/// (`1 Hero + sum(effective_tiling.per_page) <= MAX_PAGE_DOWNLOAD_CARDS`).
+///
+/// - `expanded_flags` holds each visible section's binary toggle (`false` = collapsed at
+///   `base_tiling`, `true` = expanded); missing trailing entries default to `false`.
+/// - `section_match_counts` holds each visible section's filtered card count so a small expanded
+///   section only claims the rows it actually needs (`ceil(match_count / cols)`) and never hoards
+///   budget rows needed by larger expanded sibling sections; missing trailing entries default to
+///   requesting up to `expanded_target_rows`.
+/// - When multiple expanded sections collectively need more extra rows than the remaining
+///   page-wide inline budget, extra rows are distributed fairly via water-filling so no section
+///   starves another and `1 Hero + sum(effective_tiling.per_page) <= MAX_PAGE_DOWNLOAD_CARDS`
+///   always holds.
+/// - Collapsed sections always retain `drawer_can_expand` whenever `extra_budget_rows >= 1` and
+///   `max_extra_per_section >= 1` so expanding one section never hides a sibling's `Expand` strip.
+pub fn compute_inline_expanded_drawer_tilings(
+    cols: usize,
+    active_sections: usize,
+    expanded_flags: &[bool],
+    section_match_counts: &[usize],
+    max_drawer_budget: usize,
+    max_total_inline_budget: usize,
+) -> Vec<InlineExpandedSectionPlan> {
+    let sections = active_sections.max(1);
+    let inline_budget = max_total_inline_budget.clamp(1, MAX_INLINE_EXPANDED_DRAWER_CARDS);
+    let effective_cols = cols.clamp(1, inline_budget);
+    let effective_drawer_budget = max_drawer_budget.min(inline_budget);
+    let base_tiling =
+        compute_tiled_section_page_size(effective_cols, sections, effective_drawer_budget);
+
+    let base_total_cards = sections.saturating_mul(base_tiling.per_page);
+    let extra_budget_cards = inline_budget.saturating_sub(base_total_cards);
+    let extra_budget_rows = extra_budget_cards / effective_cols;
+    let expanded_target_rows = base_tiling
+        .rows
+        .saturating_mul(3)
+        .min(MAX_INLINE_EXPANDED_SECTION_ROWS);
+    let max_extra_per_section = expanded_target_rows.saturating_sub(base_tiling.rows);
+    let drawer_can_expand = extra_budget_rows > 0 && max_extra_per_section > 0;
+
+    let any_expanded = expanded_flags.iter().take(sections).any(|&flag| flag);
+    if !any_expanded || !drawer_can_expand {
+        return (0..sections)
+            .map(|idx| InlineExpandedSectionPlan {
+                base_tiling,
+                effective_tiling: base_tiling,
+                extra_rows: 0,
+                is_expanded: expanded_flags.get(idx).copied().unwrap_or(false),
+                drawer_can_expand,
+            })
+            .collect();
+    }
+
+    let mut requested = Vec::with_capacity(sections);
+    let mut total_requested = 0usize;
+    for idx in 0..sections {
+        let is_expanded = expanded_flags.get(idx).copied().unwrap_or(false);
+        let req = if is_expanded {
+            let needed_rows = match section_match_counts.get(idx).copied() {
+                Some(count) => count.div_ceil(effective_cols),
+                None => expanded_target_rows,
+            };
+            needed_rows
+                .saturating_sub(base_tiling.rows)
+                .min(max_extra_per_section)
+        } else {
+            0
+        };
+        requested.push(req);
+        total_requested = total_requested.saturating_add(req);
+    }
+
+    let granted = if total_requested <= extra_budget_rows {
+        requested
+    } else {
+        let mut granted = vec![0usize; sections];
+        let mut remaining = extra_budget_rows;
+        while remaining > 0 {
+            let mut active = 0usize;
+            let mut min_deficit = usize::MAX;
+            for idx in 0..sections {
+                if granted[idx] < requested[idx] {
+                    active += 1;
+                    let deficit = requested[idx] - granted[idx];
+                    if deficit < min_deficit {
+                        min_deficit = deficit;
+                    }
+                }
+            }
+            if active == 0 {
+                break;
+            }
+            let full_round = active.saturating_mul(min_deficit);
+            if remaining >= full_round {
+                for idx in 0..sections {
+                    if granted[idx] < requested[idx] {
+                        granted[idx] += min_deficit;
+                    }
+                }
+                remaining -= full_round;
+            } else {
+                let share = remaining / active;
+                let mut rem = remaining % active;
+                for idx in 0..sections {
+                    if granted[idx] < requested[idx] {
+                        let add = share + usize::from(rem > 0);
+                        rem = rem.saturating_sub(1);
+                        granted[idx] += add;
+                    }
+                }
+                remaining = 0;
+            }
+        }
+        granted
+    };
+
+    let mut plans = Vec::with_capacity(sections);
+    for (idx, extra_rows) in granted.into_iter().enumerate() {
+        let is_expanded = expanded_flags.get(idx).copied().unwrap_or(false);
+        let effective_tiling = GridTiling::new(effective_cols, base_tiling.rows + extra_rows);
+        plans.push(InlineExpandedSectionPlan {
+            base_tiling,
+            effective_tiling,
+            extra_rows,
+            is_expanded,
+            drawer_can_expand,
+        });
+    }
+    plans
+}
+
 /// Computes the 0-based page index in a retiled grid (`new_per_page` cards per page)
 /// that contains the card at `anchor_idx` within a result set of `total_items`.
 ///
@@ -812,5 +995,402 @@ impl TiledPaginationState {
         self.per_page = per_page;
         self.page = compute_retiled_page(self.anchor_idx, per_page, total_items);
         self.page
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn binary_inline_expanded_tiling_obeys_hard_page_budget_and_mutual_exclusivity() {
+        for cols in 1..=10 {
+            for active_sections in 1..=12 {
+                let counts = vec![300usize; active_sections];
+                let collapsed = compute_inline_expanded_drawer_tilings(
+                    cols,
+                    active_sections,
+                    &[],
+                    &counts,
+                    MAX_DRAWER_TOTAL_CARDS,
+                    MAX_INLINE_EXPANDED_DRAWER_CARDS,
+                );
+                assert_eq!(collapsed.len(), active_sections);
+
+                let expected_base =
+                    compute_tiled_section_page_size(cols, active_sections, MAX_DRAWER_TOTAL_CARDS);
+                for plan in &collapsed {
+                    assert_eq!(plan.base_tiling, expected_base);
+                    assert_eq!(plan.effective_tiling, expected_base);
+                    assert_eq!(plan.extra_rows, 0);
+                    assert!(!plan.is_expanded);
+                    assert!(plan.drawer_can_expand);
+                    assert!(plan.can_expand(300));
+                    assert!(plan.should_show_controls(300));
+                }
+                let collapsed_total: usize =
+                    collapsed.iter().map(|p| p.effective_tiling.per_page).sum();
+                assert!(
+                    collapsed_total < MAX_PAGE_DOWNLOAD_CARDS,
+                    "collapsed budget overflow for cols={cols}, sections={active_sections}: 1 + {collapsed_total}"
+                );
+
+                // Expanding section 0 never hides sibling panels' Expand bars and never breaches <= 256
+                let mut single_expanded = vec![false; active_sections];
+                single_expanded[0] = true;
+                let single_plans = compute_inline_expanded_drawer_tilings(
+                    cols,
+                    active_sections,
+                    &single_expanded,
+                    &counts,
+                    MAX_DRAWER_TOTAL_CARDS,
+                    MAX_INLINE_EXPANDED_DRAWER_CARDS,
+                );
+                let total_single: usize = single_plans
+                    .iter()
+                    .map(|p| p.effective_tiling.per_page)
+                    .sum();
+                assert!(
+                    total_single < MAX_PAGE_DOWNLOAD_CARDS,
+                    "1 Hero + {total_single} inline cards exceeded {MAX_PAGE_DOWNLOAD_CARDS} (cols={cols}, sections={active_sections})"
+                );
+                let expected_target_rows = expected_base
+                    .rows
+                    .saturating_mul(3)
+                    .min(MAX_INLINE_EXPANDED_SECTION_ROWS);
+                assert!(single_plans[0].is_expanded);
+                assert!(
+                    !single_plans[0].can_expand(300),
+                    "Expanded section must NEVER report can_expand == true (mutually exclusive)"
+                );
+                assert!(single_plans[0].should_show_controls(300));
+                assert_eq!(
+                    single_plans[0].effective_tiling.rows, expected_target_rows,
+                    "Single expanded massive section must hit exact 2x-3x target rows (cols={cols}, sections={active_sections})"
+                );
+                assert!(single_plans[0].effective_tiling.rows >= expected_base.rows * 2);
+                assert!(single_plans[0].effective_tiling.rows <= expected_base.rows * 3);
+                assert!(single_plans[0].effective_tiling.rows <= MAX_INLINE_EXPANDED_SECTION_ROWS);
+                for sibling in &single_plans[1..] {
+                    assert_eq!(sibling.effective_tiling, expected_base);
+                    assert!(!sibling.is_expanded);
+                    assert!(
+                        sibling.can_expand(300),
+                        "Collapsed sibling must KEEP its Expand bar even when panel 0 is expanded (cols={cols}, sections={active_sections})"
+                    );
+                    assert!(sibling.should_show_controls(300));
+                }
+
+                // Expanding ALL sections simultaneously never breaches 1 + total <= MAX_PAGE_DOWNLOAD_CARDS
+                let all_flags = vec![true; active_sections];
+                let all_expanded = compute_inline_expanded_drawer_tilings(
+                    cols,
+                    active_sections,
+                    &all_flags,
+                    &counts,
+                    MAX_DRAWER_TOTAL_CARDS,
+                    MAX_INLINE_EXPANDED_DRAWER_CARDS,
+                );
+                let total_all: usize = all_expanded
+                    .iter()
+                    .map(|p| p.effective_tiling.per_page)
+                    .sum();
+                assert!(
+                    total_all < MAX_PAGE_DOWNLOAD_CARDS,
+                    "all-expanded multi-section drawer exceeded budget: 1 + {total_all} > {MAX_PAGE_DOWNLOAD_CARDS} (cols={cols}, sections={active_sections})"
+                );
+                for plan in &all_expanded {
+                    assert!(plan.is_expanded);
+                    assert!(!plan.can_expand(300));
+                    assert!(plan.should_show_controls(300));
+                    assert!(plan.effective_tiling.rows >= expected_base.rows);
+                    assert!(plan.effective_tiling.rows <= expected_target_rows);
+                    assert!(plan.effective_tiling.rows <= MAX_INLINE_EXPANDED_SECTION_ROWS);
+                    assert_eq!(
+                        plan.effective_tiling.per_page,
+                        plan.effective_tiling.cols * plan.effective_tiling.rows
+                    );
+                }
+            }
+        }
+
+        // Explicit 2x-3x cap verification on massive categories (e.g., 809 Dragon monsters)
+        assert_eq!(MAX_INLINE_EXPANDED_SECTION_ROWS, 8);
+        let massive_cases = [
+            // (cols, sections, expected_base_rows, expected_expanded_rows, expected_expanded_per_page)
+            (9, 1, 2, 6, 54), // 9-col ultrawide: 18 -> 54 (3.0x, never 24 rows / 216 cards)
+            (10, 1, 2, 6, 60), // 10-col: 20 -> 60 (3.0x)
+            (8, 1, 3, 8, 64), // 8-col: 24 -> 64 (2.67x)
+            (7, 1, 3, 8, 56), // 7-col: 21 -> 56 (2.67x)
+            (6, 1, 4, 8, 48), // 6-col desktop: 24 -> 48 (2.0x)
+            (5, 1, 4, 8, 40), // 5-col desktop: 20 -> 40 (2.0x)
+            (4, 1, 4, 8, 32), // 4-col desktop (1440x900): 16 -> 32 (2.0x)
+            (9, 9, 1, 3, 27), // Cramped 9-section 9-col drawer: 9 -> 27 (3.0x)
+        ];
+        for (cols, sections, exp_base_rows, exp_rows, exp_per_page) in massive_cases {
+            let mut flags = vec![false; sections];
+            flags[0] = true;
+            let counts = vec![809usize; sections];
+            let plan = compute_inline_expanded_drawer_tilings(
+                cols,
+                sections,
+                &flags,
+                &counts,
+                MAX_DRAWER_TOTAL_CARDS,
+                MAX_INLINE_EXPANDED_DRAWER_CARDS,
+            )[0];
+            assert_eq!(
+                plan.base_tiling.rows, exp_base_rows,
+                "cols={cols}, sections={sections}"
+            );
+            assert_eq!(
+                plan.effective_tiling.rows, exp_rows,
+                "cols={cols}, sections={sections}"
+            );
+            assert_eq!(
+                plan.effective_tiling.per_page, exp_per_page,
+                "cols={cols}, sections={sections}"
+            );
+        }
+    }
+
+    #[test]
+    fn multi_panel_independence_and_fair_water_filling_without_hoarding() {
+        // Wide 9-col desktop, 3 sections (e.g., Elemental HERO Neos: 147, 46, 259 cards).
+        // Base = 2 rows * 9 = 18/sec (54 total). Target expanded = 6 rows (3.0x = 54/sec, +4 extra).
+        let counts = [147, 46, 259];
+
+        // 1. Expand only section 2 (259 cards): expands to 6 rows (54/page = 3x, not 216!).
+        //    Collapsed siblings 0 and 1 MUST STILL report can_expand == true!
+        let only_s2 = compute_inline_expanded_drawer_tilings(
+            9,
+            3,
+            &[false, false, true],
+            &counts,
+            MAX_DRAWER_TOTAL_CARDS,
+            MAX_INLINE_EXPANDED_DRAWER_CARDS,
+        );
+        assert_eq!(only_s2[2].effective_tiling.rows, 6);
+        assert_eq!(only_s2[2].effective_tiling.per_page, 54);
+        assert!(only_s2[2].is_expanded && !only_s2[2].can_expand(259));
+        assert!(!only_s2[0].is_expanded && only_s2[0].can_expand(147));
+        assert!(!only_s2[1].is_expanded && only_s2[1].can_expand(46));
+        assert_eq!(
+            only_s2
+                .iter()
+                .map(|p| p.effective_tiling.per_page)
+                .sum::<usize>(),
+            90
+        );
+
+        // 2. Expand ALL 3 sections simultaneously: all 3 comfortably fit at 6 rows (54/page each,
+        //    total = 162 <= 255), showing all 46 cards of section 1 and 54/page of sections 0 & 2.
+        let all_three = compute_inline_expanded_drawer_tilings(
+            9,
+            3,
+            &[true, true, true],
+            &counts,
+            MAX_DRAWER_TOTAL_CARDS,
+            MAX_INLINE_EXPANDED_DRAWER_CARDS,
+        );
+        for (idx, &count) in counts.iter().enumerate() {
+            assert_eq!(all_three[idx].extra_rows, 4);
+            assert_eq!(all_three[idx].effective_tiling.rows, 6);
+            assert_eq!(all_three[idx].effective_tiling.per_page, 54);
+            assert!(all_three[idx].is_expanded && !all_three[idx].can_expand(count));
+        }
+        assert_eq!(
+            all_three
+                .iter()
+                .map(|p| p.effective_tiling.per_page)
+                .sum::<usize>(),
+            162
+        );
+
+        // 3. Fair water-filling under tight page budget: 5 massive sections at 9 cols.
+        //    Base = 5 * 18 = 90 cards. Spare = 255 - 90 = 165 cards -> 18 extra rows.
+        //    Each requests +4 extra rows (20 total > 18) -> fairly split [4, 4, 4, 3, 3] = 252 <= 255.
+        let five_massive = compute_inline_expanded_drawer_tilings(
+            9,
+            5,
+            &[true; 5],
+            &[800; 5],
+            MAX_DRAWER_TOTAL_CARDS,
+            MAX_INLINE_EXPANDED_DRAWER_CARDS,
+        );
+        let extras: Vec<usize> = five_massive.iter().map(|p| p.extra_rows).collect();
+        assert_eq!(extras, vec![4, 4, 4, 3, 3]);
+        let total_five: usize = five_massive
+            .iter()
+            .map(|p| p.effective_tiling.per_page)
+            .sum();
+        assert_eq!(total_five, 252);
+        assert!(total_five < MAX_PAGE_DOWNLOAD_CARDS);
+
+        // 4. Collapsing section 4 immediately frees budget so sections 0..=3 all hit full +4 rows (54/page)
+        //    while collapsed section 4 retains its Expand bar.
+        let after_collapse = compute_inline_expanded_drawer_tilings(
+            9,
+            5,
+            &[true, true, true, true, false],
+            &[800; 5],
+            MAX_DRAWER_TOTAL_CARDS,
+            MAX_INLINE_EXPANDED_DRAWER_CARDS,
+        );
+        for plan in &after_collapse[..4] {
+            assert_eq!(plan.extra_rows, 4);
+            assert_eq!(plan.effective_tiling.per_page, 54);
+        }
+        assert_eq!(after_collapse[4].extra_rows, 0);
+        assert!(!after_collapse[4].is_expanded && after_collapse[4].can_expand(800));
+    }
+
+    #[test]
+    fn small_expanded_panel_does_not_hoard_unused_rows_from_large_sibling() {
+        // 6 cols, 2 sections -> base = 4 rows * 6 = 24/sec, target = 8 rows (2x, +4 extra).
+        // Section 0 has 30 cards (needs 5 rows = +1 extra row), Section 1 has 200 cards (capped at +4).
+        let plans = compute_inline_expanded_drawer_tilings(
+            6,
+            2,
+            &[true, true],
+            &[30, 200],
+            MAX_DRAWER_TOTAL_CARDS,
+            MAX_INLINE_EXPANDED_DRAWER_CARDS,
+        );
+        assert_eq!(plans[0].extra_rows, 1);
+        assert_eq!(plans[0].effective_tiling.per_page, 30);
+        assert_eq!(plans[1].extra_rows, 4);
+        assert_eq!(plans[1].effective_tiling.per_page, 48);
+
+        // Under tight water-filling (5 sections at 9 cols: 18 spare rows total):
+        // Section 0 only has 25 cards (needs 3 rows = +1 extra) so it does NOT hoard rows from
+        // the 4 large Dragon siblings, allowing all 4 large siblings to claim their full +4 rows (54/page).
+        let tight = compute_inline_expanded_drawer_tilings(
+            9,
+            5,
+            &[true; 5],
+            &[25, 800, 800, 800, 800],
+            MAX_DRAWER_TOTAL_CARDS,
+            MAX_INLINE_EXPANDED_DRAWER_CARDS,
+        );
+        assert_eq!(tight[0].extra_rows, 1);
+        assert_eq!(tight[0].effective_tiling.per_page, 27);
+        for plan in &tight[1..] {
+            assert_eq!(plan.extra_rows, 4);
+            assert_eq!(plan.effective_tiling.per_page, 54);
+        }
+
+        // Even when expanded panel 0 is filtered down to 5 cards (<= 24 base), it releases all
+        // extra rows (0 extra) while remaining `is_expanded == true` so Collapse stays accessible.
+        let filtered = compute_inline_expanded_drawer_tilings(
+            6,
+            2,
+            &[true, true],
+            &[5, 200],
+            MAX_DRAWER_TOTAL_CARDS,
+            MAX_INLINE_EXPANDED_DRAWER_CARDS,
+        );
+        assert!(filtered[0].is_expanded);
+        assert_eq!(filtered[0].extra_rows, 0);
+        assert!(!filtered[0].can_expand(5));
+        assert!(filtered[0].should_show_controls(5));
+        assert_eq!(filtered[1].extra_rows, 4);
+    }
+
+    #[test]
+    fn inline_expand_control_visibility_boundary_conditions() {
+        // Desktop single section: 5 cols * 4 rows = 20 cards/page collapsed
+        let collapsed = compute_inline_expanded_drawer_tilings(
+            5,
+            1,
+            &[false],
+            &[100],
+            MAX_DRAWER_TOTAL_CARDS,
+            MAX_INLINE_EXPANDED_DRAWER_CARDS,
+        )[0];
+        assert_eq!(collapsed.base_tiling.per_page, 20);
+        assert!(!collapsed.is_expanded);
+
+        // Hidden when collapsed and all matching cards fit in default collapsed page size
+        for count in [0, 1, 10, 19, 20] {
+            assert!(!collapsed.can_expand(count));
+            assert!(
+                !collapsed.should_show_controls(count),
+                "Expand bar must be omitted when collapsed and match_count={count} <= base per_page=20"
+            );
+        }
+
+        // Shown as soon as match_count exceeds collapsed page size
+        assert!(collapsed.can_expand(21));
+        assert!(collapsed.should_show_controls(21));
+
+        // Expanded in a single click: grows 2x (4 -> 8 rows = 40/page) and shows ONLY Collapse
+        let expanded = compute_inline_expanded_drawer_tilings(
+            5,
+            1,
+            &[true],
+            &[100],
+            MAX_DRAWER_TOTAL_CARDS,
+            MAX_INLINE_EXPANDED_DRAWER_CARDS,
+        )[0];
+        assert!(expanded.is_expanded);
+        assert_eq!(expanded.effective_tiling.rows, 8);
+        assert_eq!(expanded.effective_tiling.per_page, 40);
+        for count in [0, 5, 20, 35, 100, 500] {
+            assert!(
+                !expanded.can_expand(count),
+                "Expanded section must never also allow Expand (count={count})"
+            );
+            assert!(
+                expanded.should_show_controls(count),
+                "Expanded section must always keep Collapse visible (count={count})"
+            );
+        }
+    }
+
+    #[test]
+    fn place_preserving_pagination_retiling_across_inline_expand_and_collapse() {
+        let items: Vec<u32> = (1..=200).collect();
+        let cols = 5;
+        let collapsed = compute_inline_expanded_drawer_tilings(
+            cols,
+            1,
+            &[false],
+            &[items.len()],
+            MAX_DRAWER_TOTAL_CARDS,
+            MAX_INLINE_EXPANDED_DRAWER_CARDS,
+        )[0];
+        let expanded = compute_inline_expanded_drawer_tilings(
+            cols,
+            1,
+            &[true],
+            &[items.len()],
+            MAX_DRAWER_TOTAL_CARDS,
+            MAX_INLINE_EXPANDED_DRAWER_CARDS,
+        )[0];
+
+        assert_eq!(collapsed.effective_tiling.per_page, 20);
+        assert_eq!(expanded.effective_tiling.per_page, 40);
+
+        // Navigate to Page 3 when collapsed (cards 41..=60, anchor_idx = 40)
+        let mut state = TiledPaginationState::new(collapsed.effective_tiling.per_page);
+        state.navigate_to_page(2, items.len());
+        assert_eq!(state.anchor_idx, 40);
+        let anchor_card = items[state.anchor_idx];
+
+        // Expand inline in one click (20 -> 40, 2x): page contains anchor_card
+        let page_expanded = state.retile(expanded.effective_tiling.per_page, items.len());
+        let slice_expanded =
+            paginate_items(&items, page_expanded, expanded.effective_tiling.per_page);
+        assert!(slice_expanded.items.contains(&anchor_card));
+
+        // Collapse back (40 -> 20): lands cleanly back on original Page 3 starting at anchor_card
+        let page_collapsed = state.retile(collapsed.effective_tiling.per_page, items.len());
+        assert_eq!(page_collapsed, 2);
+        let slice_collapsed =
+            paginate_items(&items, page_collapsed, collapsed.effective_tiling.per_page);
+        assert_eq!(slice_collapsed.items[0], anchor_card);
+        assert_eq!(slice_collapsed.display_start, 41);
+        assert_eq!(slice_collapsed.display_end, 60);
     }
 }

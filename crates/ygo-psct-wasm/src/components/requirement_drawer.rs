@@ -1,6 +1,7 @@
 use crate::app::{Route, WorkspaceTab};
 use crate::bridge::{
-    focus_expanded_section_modal, restore_expanded_section_trigger_focus, sleep_ms,
+    focus_expanded_section_modal, focus_inline_section_control,
+    restore_expanded_section_trigger_focus, sleep_ms,
 };
 use crate::components::card_hover_preview::{clear_hover_card_signal, HoveredCardState};
 use crate::components::card_tile::{CardListLoadingView, CardTileVariant, CardTileView};
@@ -21,10 +22,11 @@ pub use ygo_psct_core::pool_filter::{
 };
 use ygo_psct_core::query::{CardSearchFilter, CardSortField};
 use ygo_psct_core::rate_limiter::{
-    compute_explorer_grid_tiling, compute_grid_columns, compute_retiled_page,
-    compute_tiled_section_page_size, paginate_items, GridTiling, CARD_GRID_GAP_PX,
+    compute_explorer_grid_tiling, compute_grid_columns, compute_inline_expanded_drawer_tilings,
+    compute_retiled_page, paginate_items, GridTiling, InlineExpandedSectionPlan, CARD_GRID_GAP_PX,
     CARD_GRID_MIN_TILE_WIDTH_PX, DEFAULT_DRAWER_GRID_WIDTH_PX, DEFAULT_EXPLORER_GRID_WIDTH_PX,
-    DEFAULT_VIEWPORT_HEIGHT_PX, MAX_DRAWER_TOTAL_CARDS, MAX_PAGE_DOWNLOAD_CARDS,
+    DEFAULT_VIEWPORT_HEIGHT_PX, MAX_DRAWER_TOTAL_CARDS, MAX_INLINE_EXPANDED_DRAWER_CARDS,
+    MAX_PAGE_DOWNLOAD_CARDS,
 };
 pub use ygo_psct_core::requirements::{
     expand_requirements_for_drawer, extract_primary_archetype_setcode, format_friendly_group_title,
@@ -38,6 +40,87 @@ pub(crate) fn vec_set<T: Default>(vec: &mut Vec<T>, idx: usize, val: T) {
         vec.resize_with(idx + 1, T::default);
     }
     vec[idx] = val;
+}
+
+/// Formats the drawer subtitle's per-page summary from resolved per-section tiling plans.
+/// Returns `"{n} per page"` when all visible sections share the same page size, or
+/// `"{min}–{max} per page"` when one or more sections are expanded inline.
+pub(crate) fn format_drawer_per_page_summary(plans: &[InlineExpandedSectionPlan]) -> String {
+    let mut min_pp = usize::MAX;
+    let mut max_pp = 0usize;
+    for plan in plans {
+        let pp = plan.effective_tiling.per_page;
+        if pp < min_pp {
+            min_pp = pp;
+        }
+        if pp > max_pp {
+            max_pp = pp;
+        }
+    }
+    if min_pp > max_pp {
+        return "0 per page".to_string();
+    }
+    if min_pp == max_pp {
+        format!("{min_pp} per page")
+    } else {
+        format!("{min_pp}–{max_pp} per page")
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct InlineFocusHandoffTarget {
+    pub(crate) primary_attr: &'static str,
+    pub(crate) fallback_attr: &'static str,
+}
+
+/// Resolves the focus-handoff target when clicking inline `Expand` toggles the section open,
+/// unmounting `Expand` and mounting `Collapse` so focus and `X` stay scoped to this section.
+#[inline]
+pub(crate) const fn resolve_inline_expand_focus_handoff(
+    origin: ExpandedSectionOrigin,
+) -> InlineFocusHandoffTarget {
+    let (primary_attr, fallback_attr) = match origin {
+        ExpandedSectionOrigin::RelatedCards => {
+            ("data-inline-collapse-section", "data-expand-section")
+        }
+        ExpandedSectionOrigin::Archetype => {
+            ("data-inline-collapse-archetype", "data-expand-archetype")
+        }
+    };
+    InlineFocusHandoffTarget {
+        primary_attr,
+        fallback_attr,
+    }
+}
+
+/// Resolves the focus-handoff target when clicking inline `Collapse` unmounts the `Collapse`
+/// button: prefers the section's `Expand` button if it will be rendered, otherwise its `Full View`
+/// trigger so keyboard flow and `X` stay scoped to the active section.
+#[inline]
+pub(crate) const fn resolve_inline_collapse_focus_handoff(
+    origin: ExpandedSectionOrigin,
+    plan: InlineExpandedSectionPlan,
+    match_count: usize,
+) -> InlineFocusHandoffTarget {
+    let (expand_attr, full_view_attr) = match origin {
+        ExpandedSectionOrigin::RelatedCards => {
+            ("data-inline-expand-section", "data-expand-section")
+        }
+        ExpandedSectionOrigin::Archetype => {
+            ("data-inline-expand-archetype", "data-expand-archetype")
+        }
+    };
+    if plan.drawer_can_expand && match_count > plan.base_tiling.per_page {
+        InlineFocusHandoffTarget {
+            primary_attr: expand_attr,
+            fallback_attr: full_view_attr,
+        }
+    } else {
+        InlineFocusHandoffTarget {
+            primary_attr: full_view_attr,
+            fallback_attr: full_view_attr,
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -165,6 +248,84 @@ fn pending_pagination_metrics(
         range_end: end,
         visible_cards: Vec::new(),
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn resolve_section_match_count(
+    pool_owner: SectionPoolOwner,
+    sec_idx: usize,
+    committed_query: &str,
+    is_search_pending: bool,
+    entry_filter: &CardSearchFilter,
+    has_entry_facets: bool,
+    has_entry_sort: bool,
+    idx_rc: &Rc<CardIndex>,
+    popularity_epoch: usize,
+    filter_cache: &std::cell::RefCell<Vec<Option<CachedSectionFilteredCards>>>,
+) -> usize {
+    let pool = pool_owner.cards();
+    let pool_len = pool.len();
+    let unfiltered = committed_query.trim().is_empty() && !has_entry_facets && !has_entry_sort;
+    if unfiltered {
+        return pool_len;
+    }
+    let index_len = idx_rc.cards().len();
+    if is_search_pending {
+        return filter_cache
+            .borrow()
+            .get(sec_idx)
+            .and_then(|opt| opt.as_ref())
+            .filter(|c| {
+                c.matches_key(
+                    &pool_owner,
+                    pool_len,
+                    idx_rc,
+                    index_len,
+                    popularity_epoch,
+                    committed_query,
+                    entry_filter,
+                )
+            })
+            .map(|c| c.matched.len())
+            .unwrap_or(pool_len);
+    }
+
+    let mut cache_borrow = filter_cache.borrow_mut();
+    if sec_idx >= cache_borrow.len() {
+        cache_borrow.resize_with(sec_idx + 1, || None);
+    }
+    if let Some(hit) = cache_borrow[sec_idx].as_ref().filter(|c| {
+        c.matches_key(
+            &pool_owner,
+            pool_len,
+            idx_rc,
+            index_len,
+            popularity_epoch,
+            committed_query,
+            entry_filter,
+        )
+    }) {
+        return hit.matched.len();
+    }
+
+    let computed: Rc<[CardSummary]> =
+        filter_similar_cards_refs(pool, committed_query, entry_filter, Some(idx_rc))
+            .into_iter()
+            .cloned()
+            .collect::<Vec<CardSummary>>()
+            .into();
+    let len = computed.len();
+    cache_borrow[sec_idx] = Some(CachedSectionFilteredCards {
+        pool_owner,
+        pool_len,
+        index: Rc::clone(idx_rc),
+        index_len,
+        popularity_epoch,
+        query: committed_query.to_string(),
+        filter: entry_filter.clone(),
+        matched: computed,
+    });
+    len
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -308,6 +469,7 @@ pub fn RequirementDrawerView(
     let mut section_filters = use_signal(Vec::<CardSearchFilter>::new);
     let mut section_filter_open = use_signal(Vec::<bool>::new);
     let mut section_reset_epochs = use_signal(Vec::<usize>::new);
+    let mut section_inline_expanded = use_signal(Vec::<bool>::new);
     let mut expanded_section = use_signal(|| None::<usize>);
     let section_filter_cache = use_hook(SharedSectionFilterCache::new);
     let last_context =
@@ -346,6 +508,9 @@ pub fn RequirementDrawerView(
         }
         if !section_reset_epochs.peek().is_empty() {
             section_reset_epochs.write().clear();
+        }
+        if !section_inline_expanded.peek().is_empty() {
+            section_inline_expanded.write().clear();
         }
     }
 
@@ -432,9 +597,46 @@ pub fn RequirementDrawerView(
             CARD_GRID_GAP_PX,
         )
     });
-    let section_tiling =
-        compute_tiled_section_page_size(resolved_cols, group_count, MAX_DRAWER_TOTAL_CARDS);
-    let section_page_size = section_tiling.per_page;
+    let section_match_counts: Vec<usize> = {
+        let searches = section_searches.read();
+        let filters = section_filters.read();
+        let default_filter = CardSearchFilter::default();
+        expanded_requirements
+            .iter()
+            .enumerate()
+            .map(|(set_idx, _)| {
+                let committed = searches.committed_query(set_idx);
+                let is_pending = searches.is_pending(set_idx);
+                let entry_filter = filters.get(set_idx).unwrap_or(&default_filter);
+                let has_facets = entry_filter.total_active_filter_count() > 0;
+                let has_sort = entry_filter.has_non_default_sort();
+                resolve_section_match_count(
+                    SectionPoolOwner::RequirementSets(Rc::clone(&expanded_requirements), set_idx),
+                    set_idx,
+                    committed,
+                    is_pending,
+                    entry_filter,
+                    has_facets,
+                    has_sort,
+                    &idx_rc,
+                    popularity_epoch,
+                    section_filter_cache.inner(),
+                )
+            })
+            .collect()
+    };
+    let section_plans = {
+        let inline_expanded = section_inline_expanded.read();
+        compute_inline_expanded_drawer_tilings(
+            resolved_cols,
+            group_count,
+            &inline_expanded,
+            &section_match_counts,
+            MAX_DRAWER_TOTAL_CARDS,
+            MAX_INLINE_EXPANDED_DRAWER_CARDS,
+        )
+    };
+    let per_page_summary = format_drawer_per_page_summary(&section_plans);
 
     rsx! {
         div { class: "requirement-drawer",
@@ -443,7 +645,7 @@ pub fn RequirementDrawerView(
                     div {
                         h3 { "Related & Searchable Cards" }
                         span { class: "drawer-subtitle", id: "drawer-subtitle",
-                            "Cards that work with or can be searched by this effect ({section_page_size} per page)."
+                            "Cards that work with or can be searched by this effect ({per_page_summary})."
                         }
                     }
                     if active_req.is_some() {
@@ -458,6 +660,7 @@ pub fn RequirementDrawerView(
                             onclick: move |_| {
                                 active_query.set(None);
                                 section_anchors.write().clear();
+                                section_inline_expanded.write().clear();
                             },
                             "Show all cards for this effect"
                         }
@@ -503,6 +706,9 @@ pub fn RequirementDrawerView(
                                 .copied()
                                 .unwrap_or(false);
 
+                            let section_plan = section_plans[set_idx];
+                            let section_tiling = section_plan.effective_tiling;
+                            let section_page_size = section_tiling.per_page;
                             let anchor_idx = section_anchors.read().get(set_idx).copied().unwrap_or(0);
                             let SectionPageDisplay {
                                 match_count,
@@ -532,12 +738,15 @@ pub fn RequirementDrawerView(
                             );
                             let count_word = if match_count == 1 { "card" } else { "cards" };
                             let total_count_word = if total_unfiltered == 1 { "card" } else { "cards" };
+                            let show_inline_expand_footer =
+                                section_plan.should_show_controls(match_count);
 
                             rsx! {
                                 div {
                                     key: "req-set-{set_idx}-{friendly_title}",
                                     class: "requirement-set-box",
                                     "data-similar-section": "{set_idx}",
+                                    "data-inline-expanded": "{section_plan.is_expanded}",
                                     div { class: "requirement-set-header",
                                         div { class: "requirement-set-title",
                                             "{friendly_title} "
@@ -555,8 +764,8 @@ pub fn RequirementDrawerView(
                                                     r#type: "button",
                                                     class: "filter-chip section-expand-btn",
                                                     "data-expand-section": "{set_idx}",
-                                                    "aria-label": "Expand {friendly_title} card list to full view",
-                                                    title: "Expand to full view",
+                                                    "aria-label": "Open {friendly_title} card list in Full View",
+                                                    title: "Open in Full View (X)",
                                                     onclick: move |_| {
                                                         if let Some(sig) = hovered_card {
                                                             clear_hover_card_signal(sig);
@@ -565,7 +774,7 @@ pub fn RequirementDrawerView(
                                                         focus_expanded_section_modal();
                                                     },
                                                     span { class: "section-expand-icon", "aria-hidden": "true", "⤢" }
-                                                    span { "Expand" }
+                                                    span { "Full View" }
                                                 }
                                             }
                                         }
@@ -905,6 +1114,76 @@ pub fn RequirementDrawerView(
                                             }
                                         }
                                     }
+
+                                    if show_inline_expand_footer {
+                                        div {
+                                            class: "section-inline-expand-bar",
+                                            "data-inline-expand-bar": "{set_idx}",
+                                            if section_plan.is_expanded {
+                                                button {
+                                                    r#type: "button",
+                                                    class: "section-inline-collapse-btn",
+                                                    "data-inline-collapse-section": "{set_idx}",
+                                                    "aria-label": "Collapse {friendly_title} back to {section_plan.base_tiling.per_page} cards per page",
+                                                    title: "Collapse back to {section_plan.base_tiling.per_page} per page",
+                                                    disabled: is_search_pending,
+                                                    onclick: move |_| {
+                                                        if let Some(sig) = hovered_card {
+                                                            clear_hover_card_signal(sig);
+                                                        }
+                                                        vec_set(
+                                                            &mut section_inline_expanded.write(),
+                                                            set_idx,
+                                                            false,
+                                                        );
+                                                        let target =
+                                                            resolve_inline_collapse_focus_handoff(
+                                                                ExpandedSectionOrigin::RelatedCards,
+                                                                section_plan,
+                                                                match_count,
+                                                            );
+                                                        focus_inline_section_control(
+                                                            target.primary_attr,
+                                                            set_idx,
+                                                            target.fallback_attr,
+                                                        );
+                                                    },
+                                                    span { class: "section-inline-expand-icon", "aria-hidden": "true", "▴" }
+                                                    span { "Collapse" }
+                                                }
+                                            } else {
+                                                button {
+                                                    r#type: "button",
+                                                    class: "section-inline-expand-btn",
+                                                    "data-inline-expand-section": "{set_idx}",
+                                                    "aria-label": "Expand {friendly_title} inline to show more cards",
+                                                    title: "Expand inline to show more cards",
+                                                    disabled: is_search_pending,
+                                                    onclick: move |_| {
+                                                        if let Some(sig) = hovered_card {
+                                                            clear_hover_card_signal(sig);
+                                                        }
+                                                        vec_set(
+                                                            &mut section_inline_expanded.write(),
+                                                            set_idx,
+                                                            true,
+                                                        );
+                                                        let target =
+                                                            resolve_inline_expand_focus_handoff(
+                                                                ExpandedSectionOrigin::RelatedCards,
+                                                            );
+                                                        focus_inline_section_control(
+                                                            target.primary_attr,
+                                                            set_idx,
+                                                            target.fallback_attr,
+                                                        );
+                                                    },
+                                                    span { class: "section-inline-expand-icon", "aria-hidden": "true", "▾" }
+                                                    span { "Expand" }
+                                                }
+                                            }
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -1019,6 +1298,7 @@ pub fn ArchetypeMembershipView(
     let mut section_filters = use_signal(Vec::<CardSearchFilter>::new);
     let mut section_filter_open = use_signal(Vec::<bool>::new);
     let mut section_reset_epochs = use_signal(Vec::<usize>::new);
+    let mut section_inline_expanded = use_signal(Vec::<bool>::new);
     let mut expanded_section = use_signal(|| None::<usize>);
     let section_filter_cache = use_hook(SharedSectionFilterCache::new);
     let mut focused_archetype = use_signal(|| None::<usize>);
@@ -1061,6 +1341,9 @@ pub fn ArchetypeMembershipView(
         }
         if !section_reset_epochs.peek().is_empty() {
             section_reset_epochs.write().clear();
+        }
+        if !section_inline_expanded.peek().is_empty() {
+            section_inline_expanded.write().clear();
         }
     }
 
@@ -1109,9 +1392,53 @@ pub fn ArchetypeMembershipView(
             CARD_GRID_GAP_PX,
         )
     });
-    let section_tiling =
-        compute_tiled_section_page_size(resolved_cols, visible_group_count, MAX_DRAWER_TOTAL_CARDS);
-    let section_page_size = section_tiling.per_page;
+    let visible_match_counts: Vec<usize> = {
+        let searches = section_searches.read();
+        let filters = section_filters.read();
+        let default_filter = CardSearchFilter::default();
+        archetype_sections
+            .iter()
+            .enumerate()
+            .filter(|(idx, _)| active_focus.is_none_or(|f| f == *idx))
+            .map(|(sec_idx, arch_sec)| {
+                let committed = searches.committed_query(sec_idx);
+                let is_pending = searches.is_pending(sec_idx);
+                let entry_filter = filters.get(sec_idx).unwrap_or(&default_filter);
+                let has_facets = entry_filter.total_active_filter_count() > 0;
+                let has_sort = entry_filter.has_non_default_sort();
+                resolve_section_match_count(
+                    SectionPoolOwner::SummarySlice(Rc::clone(&arch_sec.cards)),
+                    sec_idx,
+                    committed,
+                    is_pending,
+                    entry_filter,
+                    has_facets,
+                    has_sort,
+                    &idx_rc,
+                    popularity_epoch,
+                    section_filter_cache.inner(),
+                )
+            })
+            .collect()
+    };
+    let section_plans = {
+        let inline_expanded = section_inline_expanded.read();
+        let focused_flag =
+            active_focus.map(|idx| inline_expanded.get(idx).copied().unwrap_or(false));
+        let active_flags: &[bool] = match focused_flag.as_ref() {
+            Some(flag) => std::slice::from_ref(flag),
+            None => &inline_expanded,
+        };
+        compute_inline_expanded_drawer_tilings(
+            resolved_cols,
+            visible_group_count,
+            active_flags,
+            &visible_match_counts,
+            MAX_DRAWER_TOTAL_CARDS,
+            MAX_INLINE_EXPANDED_DRAWER_CARDS,
+        )
+    };
+    let per_page_summary = format_drawer_per_page_summary(&section_plans);
 
     let subtitle_text = if total_archetypes == 0 {
         "Generic card — does not belong to a specific archetype or series.".to_string()
@@ -1123,23 +1450,23 @@ pub fn ArchetypeMembershipView(
             "cards"
         };
         format!(
-            "Belongs to the \"{}\" archetype ({} {}, {} per page).",
+            "Belongs to the \"{}\" archetype ({} {}, {}).",
             first.name,
             first.cards.len(),
             c_word,
-            section_page_size
+            per_page_summary
         )
     } else if let Some(f_idx) = active_focus {
         let focused = &archetype_sections[f_idx];
         format!(
-            "Viewing \"{}\" ({} of {} archetypes, {} per page).",
+            "Viewing \"{}\" ({} of {} archetypes, {}).",
             focused.name,
             f_idx + 1,
             total_archetypes,
-            section_page_size
+            per_page_summary
         )
     } else {
-        format!("Belongs to {total_archetypes} archetypes ({section_page_size} per page).")
+        format!("Belongs to {total_archetypes} archetypes ({per_page_summary}).")
     };
 
     rsx! {
@@ -1267,12 +1594,16 @@ pub fn ArchetypeMembershipView(
                         }
                     }
                 } else {
-                    for (sec_idx , arch_sec) in archetype_sections
+                    for (visible_idx, (sec_idx, arch_sec)) in archetype_sections
                         .iter()
                         .enumerate()
                         .filter(|(idx, _)| active_focus.is_none_or(|f| f == *idx))
+                        .enumerate()
                     {
                         {
+                            let section_plan = section_plans[visible_idx];
+                            let section_tiling = section_plan.effective_tiling;
+                            let section_page_size = section_tiling.per_page;
                             let arch_title = format!("\"{}\" Archetype", arch_sec.name);
                             let arch_raw_name = arch_sec.name.clone();
                             let setcode_attr = if arch_sec.primary_setcode != 0 {
@@ -1340,6 +1671,8 @@ pub fn ArchetypeMembershipView(
                             );
                             let count_word = if match_count == 1 { "card" } else { "cards" };
                             let total_count_word = if total_unfiltered == 1 { "card" } else { "cards" };
+                            let show_inline_expand_footer =
+                                section_plan.should_show_controls(match_count);
 
                             rsx! {
                                 div {
@@ -1349,6 +1682,7 @@ pub fn ArchetypeMembershipView(
                                     "data-archetype-section": "{sec_idx}",
                                     "data-archetype-name": "{arch_raw_name}",
                                     "data-setcode": "{setcode_attr}",
+                                    "data-inline-expanded": "{section_plan.is_expanded}",
                                     div { class: "requirement-set-header",
                                         div { class: "requirement-set-title",
                                             "{arch_title} "
@@ -1370,8 +1704,8 @@ pub fn ArchetypeMembershipView(
                                                     r#type: "button",
                                                     class: "filter-chip section-expand-btn",
                                                     "data-expand-archetype": "{sec_idx}",
-                                                    "aria-label": "Expand {arch_title} card list to full view",
-                                                    title: "Expand to full view",
+                                                    "aria-label": "Open {arch_title} card list in Full View",
+                                                    title: "Open in Full View (X)",
                                                     onclick: move |_| {
                                                         if let Some(sig) = hovered_card {
                                                             clear_hover_card_signal(sig);
@@ -1380,7 +1714,7 @@ pub fn ArchetypeMembershipView(
                                                         focus_expanded_section_modal();
                                                     },
                                                     span { class: "section-expand-icon", "aria-hidden": "true", "⤢" }
-                                                    span { "Expand" }
+                                                    span { "Full View" }
                                                 }
                                             }
                                         }
@@ -1713,6 +2047,76 @@ pub fn ArchetypeMembershipView(
                                             }
                                         }
                                     }
+
+                                    if show_inline_expand_footer {
+                                        div {
+                                            class: "section-inline-expand-bar",
+                                            "data-inline-expand-archetype-bar": "{sec_idx}",
+                                            if section_plan.is_expanded {
+                                                button {
+                                                    r#type: "button",
+                                                    class: "section-inline-collapse-btn",
+                                                    "data-inline-collapse-archetype": "{sec_idx}",
+                                                    "aria-label": "Collapse {arch_title} back to {section_plan.base_tiling.per_page} cards per page",
+                                                    title: "Collapse back to {section_plan.base_tiling.per_page} per page",
+                                                    disabled: is_search_pending,
+                                                    onclick: move |_| {
+                                                        if let Some(sig) = hovered_card {
+                                                            clear_hover_card_signal(sig);
+                                                        }
+                                                        vec_set(
+                                                            &mut section_inline_expanded.write(),
+                                                            sec_idx,
+                                                            false,
+                                                        );
+                                                        let target =
+                                                            resolve_inline_collapse_focus_handoff(
+                                                                ExpandedSectionOrigin::Archetype,
+                                                                section_plan,
+                                                                match_count,
+                                                            );
+                                                        focus_inline_section_control(
+                                                            target.primary_attr,
+                                                            sec_idx,
+                                                            target.fallback_attr,
+                                                        );
+                                                    },
+                                                    span { class: "section-inline-expand-icon", "aria-hidden": "true", "▴" }
+                                                    span { "Collapse" }
+                                                }
+                                            } else {
+                                                button {
+                                                    r#type: "button",
+                                                    class: "section-inline-expand-btn",
+                                                    "data-inline-expand-archetype": "{sec_idx}",
+                                                    "aria-label": "Expand {arch_title} inline to show more cards",
+                                                    title: "Expand inline to show more cards",
+                                                    disabled: is_search_pending,
+                                                    onclick: move |_| {
+                                                        if let Some(sig) = hovered_card {
+                                                            clear_hover_card_signal(sig);
+                                                        }
+                                                        vec_set(
+                                                            &mut section_inline_expanded.write(),
+                                                            sec_idx,
+                                                            true,
+                                                        );
+                                                        let target =
+                                                            resolve_inline_expand_focus_handoff(
+                                                                ExpandedSectionOrigin::Archetype,
+                                                            );
+                                                        focus_inline_section_control(
+                                                            target.primary_attr,
+                                                            sec_idx,
+                                                            target.fallback_attr,
+                                                        );
+                                                    },
+                                                    span { class: "section-inline-expand-icon", "aria-hidden": "true", "▾" }
+                                                    span { "Expand" }
+                                                }
+                                            }
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -1789,6 +2193,7 @@ pub(crate) mod tests {
     use ygo_psct_core::db::CardIndex;
     use ygo_psct_core::fuzzy::PreparedQuery;
     use ygo_psct_core::query::{compare_sortable_cards, CardQuery, CorpusCategoryFilter};
+    use ygo_psct_core::rate_limiter::compute_tiled_section_page_size;
     use ygo_psct_core::types::{Attribute, CardType, Race};
 
     /// Builds a fast, small representative `CardIndex` cloned from `CardIndex::cached_corpus_index()`
@@ -4148,6 +4553,565 @@ pub(crate) mod tests {
                 ),
                 Ordering::Greater
             );
+        }
+    }
+
+    #[test]
+    fn inline_expand_subtitle_anchor_sync_and_css_invariants() {
+        use std::cell::RefCell;
+        use ygo_psct_core::query::{CardCategoryFilter, CardQuery};
+        use ygo_psct_core::rate_limiter::{
+            compute_inline_expanded_drawer_tilings, MAX_INLINE_EXPANDED_DRAWER_CARDS,
+        };
+
+        // 1. Subtitle formatting across uniform collapsed, single expanded, and mixed multi-section drawers
+        let uniform_collapsed = compute_inline_expanded_drawer_tilings(
+            5,
+            2,
+            &[false, false],
+            &[80, 80],
+            MAX_DRAWER_TOTAL_CARDS,
+            MAX_INLINE_EXPANDED_DRAWER_CARDS,
+        );
+        assert_eq!(
+            format_drawer_per_page_summary(&uniform_collapsed),
+            "20 per page"
+        );
+
+        let mixed_expanded = compute_inline_expanded_drawer_tilings(
+            5,
+            2,
+            &[true, false],
+            &[80, 80],
+            MAX_DRAWER_TOTAL_CARDS,
+            MAX_INLINE_EXPANDED_DRAWER_CARDS,
+        );
+        assert_eq!(
+            format_drawer_per_page_summary(&mixed_expanded),
+            "20–40 per page"
+        );
+
+        let single_expanded = compute_inline_expanded_drawer_tilings(
+            5,
+            1,
+            &[true],
+            &[95],
+            MAX_DRAWER_TOTAL_CARDS,
+            MAX_INLINE_EXPANDED_DRAWER_CARDS,
+        );
+        assert_eq!(
+            format_drawer_per_page_summary(&single_expanded),
+            "40 per page"
+        );
+        assert!(format_drawer_per_page_summary(&[]).contains("0 per page"));
+
+        // 2. End-to-end bidirectional anchor preservation across binary inline expand/collapse and Full View modal
+        let index = Rc::new(sample_drawer_subset_index());
+        let cards: Vec<CardSummary> = (0..95)
+            .map(|i| {
+                let mut base = CardSummary::from(&index.cards()[i % index.cards().len()]);
+                base.id = 90000000 + i as u32;
+                base.name = format!("Sample Card {:03}", i + 1);
+                base
+            })
+            .collect();
+        let req_sets: Rc<[ResolvedRequirementSet]> = Rc::from(vec![ResolvedRequirementSet {
+            label: "Monsters".to_string(),
+            rule_note: String::new(),
+            query: CardQuery::Category(CardCategoryFilter::Monster),
+            cards,
+        }]);
+        let filter_cache = RefCell::new(Vec::new());
+        let default_filter = CardSearchFilter::default();
+
+        // Start collapsed (5 cols * 4 rows = 20/page) on Page 3 (anchor_idx = 40 -> card #41)
+        let collapsed_plan = compute_inline_expanded_drawer_tilings(
+            5,
+            1,
+            &[false],
+            &[95],
+            MAX_DRAWER_TOTAL_CARDS,
+            MAX_INLINE_EXPANDED_DRAWER_CARDS,
+        )[0];
+        let mut anchor_idx = 40usize;
+        let collapsed_page = resolve_section_page_cards(
+            SectionPoolOwner::RequirementSets(Rc::clone(&req_sets), 0),
+            0,
+            "",
+            false,
+            &default_filter,
+            false,
+            false,
+            anchor_idx,
+            collapsed_plan.effective_tiling.per_page,
+            &index,
+            0,
+            &filter_cache,
+        );
+        let anchor_card_id = collapsed_page.visible_cards[0].id;
+        assert_eq!(collapsed_page.current_page, 2);
+        assert_eq!(collapsed_page.range_start, 41);
+        assert_eq!(collapsed_page.range_end, 60);
+
+        // Inline Expand in one click (4 -> 8 rows = 40/page, 2x): anchor card remains visible on Page 2 / 3
+        let expanded_plan = compute_inline_expanded_drawer_tilings(
+            5,
+            1,
+            &[true],
+            &[95],
+            MAX_DRAWER_TOTAL_CARDS,
+            MAX_INLINE_EXPANDED_DRAWER_CARDS,
+        )[0];
+        assert_eq!(expanded_plan.effective_tiling.rows, 8);
+        assert_eq!(expanded_plan.effective_tiling.per_page, 40);
+        let expanded_page = resolve_section_page_cards(
+            SectionPoolOwner::RequirementSets(Rc::clone(&req_sets), 0),
+            0,
+            "",
+            false,
+            &default_filter,
+            false,
+            false,
+            anchor_idx,
+            expanded_plan.effective_tiling.per_page,
+            &index,
+            0,
+            &filter_cache,
+        );
+        assert_eq!(expanded_page.total_pages, 3);
+        assert_eq!(expanded_page.current_page, 1);
+        assert!(expanded_page
+            .visible_cards
+            .iter()
+            .any(|c| c.id == anchor_card_id));
+
+        // Open Full View modal (e.g., 28/page), step Next page inside modal -> updates shared anchor_idx
+        let modal_tiling = compute_explorer_grid_tiling(1246.0, 855.0);
+        let modal_page_before = resolve_section_page_cards(
+            SectionPoolOwner::RequirementSets(Rc::clone(&req_sets), 0),
+            0,
+            "",
+            false,
+            &default_filter,
+            false,
+            false,
+            anchor_idx,
+            modal_tiling.per_page,
+            &index,
+            0,
+            &filter_cache,
+        );
+        assert!(modal_page_before
+            .visible_cards
+            .iter()
+            .any(|c| c.id == anchor_card_id));
+        assert!(modal_page_before.has_next);
+        anchor_idx = (modal_page_before.current_page + 1) * modal_tiling.per_page;
+        let modal_next_first_id = req_sets[0].cards[anchor_idx].id;
+
+        // Close Full View modal: inline expanded section preserves modal's new anchor card
+        let synced_inline = resolve_section_page_cards(
+            SectionPoolOwner::RequirementSets(Rc::clone(&req_sets), 0),
+            0,
+            "",
+            false,
+            &default_filter,
+            false,
+            false,
+            anchor_idx,
+            expanded_plan.effective_tiling.per_page,
+            &index,
+            0,
+            &filter_cache,
+        );
+        assert!(synced_inline
+            .visible_cards
+            .iter()
+            .any(|c| c.id == modal_next_first_id));
+
+        // Collapse inline back to 20/page: still contains modal_next_first_id
+        let synced_collapsed = resolve_section_page_cards(
+            SectionPoolOwner::RequirementSets(Rc::clone(&req_sets), 0),
+            0,
+            "",
+            false,
+            &default_filter,
+            false,
+            false,
+            anchor_idx,
+            collapsed_plan.effective_tiling.per_page,
+            &index,
+            0,
+            &filter_cache,
+        );
+        assert!(synced_collapsed
+            .visible_cards
+            .iter()
+            .any(|c| c.id == modal_next_first_id));
+
+        // 3. CSS styling invariants for seamless full-bleed single-control Expand / Collapse footer strip
+        let css = combined_app_css();
+        let mut rules = Vec::new();
+        parse_css_blocks_in_scope(&css, None, &mut rules);
+        assert_eq!(
+            find_rule_prop(&rules, None, ".requirement-set-box", "padding"),
+            Some("var(--req-box-pad)"),
+            ".requirement-set-box padding must be driven by --req-box-pad so the footer strip stays mathematically flush"
+        );
+        assert!(
+            find_rule_prop(&rules, None, ".requirement-set-box", "--req-box-pad").is_some()
+                && find_rule_prop(
+                    &rules,
+                    Some("(max-width: 680px)"),
+                    ".requirement-set-box",
+                    "--req-box-pad"
+                )
+                .is_some()
+                && find_rule_prop(
+                    &rules,
+                    Some("(max-height: 520px)"),
+                    ".requirement-set-box",
+                    "--req-box-pad"
+                )
+                .is_some()
+                && find_rule_prop(
+                    &rules,
+                    Some("(max-width: 480px)"),
+                    ".requirement-set-box",
+                    "--req-box-pad"
+                )
+                .is_some()
+                && find_rule_prop(
+                    &rules,
+                    Some("(max-width: 360px)"),
+                    ".requirement-set-box",
+                    "--req-box-pad"
+                )
+                .is_some(),
+            ".requirement-set-box must update --req-box-pad across every responsive breakpoint"
+        );
+        assert_eq!(
+            find_rule_prop(&rules, None, ".section-inline-expand-bar", "display"),
+            Some("flex")
+        );
+        assert_eq!(
+            find_rule_prop(&rules, None, ".section-inline-expand-bar", "padding"),
+            Some("0")
+        );
+        assert_eq!(
+            find_rule_prop(&rules, None, ".section-inline-expand-bar", "overflow"),
+            Some("hidden")
+        );
+        assert!(
+            find_rule_prop(&rules, None, ".section-inline-expand-bar", "margin")
+                .is_some_and(|v| v.contains("calc(var(--req-box-pad) * -1)")),
+            ".section-inline-expand-bar must bleed flush to .requirement-set-box left/right/bottom edges via --req-box-pad"
+        );
+        assert_eq!(
+            find_rule_prop(&rules, None, ".section-inline-expand-btn", "width"),
+            Some("100%")
+        );
+        assert_eq!(
+            find_rule_prop(&rules, None, ".section-inline-collapse-btn", "width"),
+            Some("100%")
+        );
+        assert_eq!(
+            find_rule_prop(&rules, None, ".section-inline-expand-btn", "border"),
+            Some("0")
+        );
+        assert!(
+            find_rule_prop(
+                &rules,
+                None,
+                ".section-inline-expand-btn + .section-inline-collapse-btn",
+                "border-left"
+            )
+            .is_none(),
+            "Mutually exclusive binary Expand/Collapse strip must NOT include dual-button split-bar divider CSS"
+        );
+        assert!(
+            find_rule_prop(&rules, None, ".section-inline-expand-btn", "will-change").is_none()
+                && find_rule_prop(&rules, None, ".section-inline-collapse-btn", "will-change")
+                    .is_none()
+                && find_rule_prop(&rules, None, ".section-inline-expand-bar", "animation")
+                    .is_none(),
+            "Inline expand strip must not introduce resting will-change or idle animations"
+        );
+        assert!(
+            find_rule_prop(
+                &rules,
+                None,
+                ".section-inline-expand-btn:focus-visible",
+                "outline"
+            )
+            .is_some()
+                && find_rule_prop(
+                    &rules,
+                    None,
+                    ".section-inline-collapse-btn:focus-visible",
+                    "outline"
+                )
+                .is_some()
+                && find_rule_prop(
+                    &rules,
+                    None,
+                    ".section-inline-expand-btn:focus-visible",
+                    "outline-offset"
+                ) == Some("-2px")
+                && find_rule_prop(
+                    &rules,
+                    None,
+                    ".section-inline-collapse-btn:focus-visible",
+                    "outline-offset"
+                ) == Some("-2px"),
+            "Inline expand and collapse strips must define inset :focus-visible outlines without clipping"
+        );
+        assert!(
+            find_rule_prop(
+                &rules,
+                Some("(max-width: 860px), (max-height: 520px)"),
+                ".section-inline-expand-btn",
+                "padding"
+            )
+            .is_some()
+                && find_rule_prop(
+                    &rules,
+                    Some("(max-height: 520px)"),
+                    ".section-inline-expand-btn",
+                    "padding"
+                )
+                .is_some()
+                && find_rule_prop(
+                    &rules,
+                    Some("(max-width: 480px)"),
+                    ".section-inline-expand-btn",
+                    "padding"
+                )
+                .is_some(),
+            "Inline expand strip must define responsive segment padding across tablet, landscape, and mobile breakpoints"
+        );
+    }
+
+    #[test]
+    fn inline_expand_and_collapse_focus_handoff_preserves_active_section_scope() {
+        use ygo_psct_core::rate_limiter::{
+            compute_inline_expanded_drawer_tilings, MAX_INLINE_EXPANDED_DRAWER_CARDS,
+        };
+
+        // Binary Expand ALWAYS unmounts Expand and mounts Collapse -> hands off focus to Collapse
+        assert_eq!(
+            resolve_inline_expand_focus_handoff(ExpandedSectionOrigin::RelatedCards),
+            InlineFocusHandoffTarget {
+                primary_attr: "data-inline-collapse-section",
+                fallback_attr: "data-expand-section",
+            }
+        );
+        assert_eq!(
+            resolve_inline_expand_focus_handoff(ExpandedSectionOrigin::Archetype),
+            InlineFocusHandoffTarget {
+                primary_attr: "data-inline-collapse-archetype",
+                fallback_attr: "data-expand-archetype",
+            }
+        );
+
+        // Collapse when match_count > base per_page -> prefers Expand with Full View fallback
+        let expanded = compute_inline_expanded_drawer_tilings(
+            4,
+            2,
+            &[true, false],
+            &[50, 80],
+            MAX_DRAWER_TOTAL_CARDS,
+            MAX_INLINE_EXPANDED_DRAWER_CARDS,
+        )[0];
+        assert_eq!(
+            resolve_inline_collapse_focus_handoff(
+                ExpandedSectionOrigin::RelatedCards,
+                expanded,
+                50,
+            ),
+            InlineFocusHandoffTarget {
+                primary_attr: "data-inline-expand-section",
+                fallback_attr: "data-expand-section",
+            }
+        );
+        assert_eq!(
+            resolve_inline_collapse_focus_handoff(ExpandedSectionOrigin::Archetype, expanded, 50),
+            InlineFocusHandoffTarget {
+                primary_attr: "data-inline-expand-archetype",
+                fallback_attr: "data-expand-archetype",
+            }
+        );
+
+        // Collapse when filtered down to <= base per_page -> targets Full View directly
+        assert_eq!(
+            resolve_inline_collapse_focus_handoff(
+                ExpandedSectionOrigin::RelatedCards,
+                expanded,
+                16,
+            ),
+            InlineFocusHandoffTarget {
+                primary_attr: "data-expand-section",
+                fallback_attr: "data-expand-section",
+            }
+        );
+        assert_eq!(
+            resolve_inline_collapse_focus_handoff(ExpandedSectionOrigin::Archetype, expanded, 4),
+            InlineFocusHandoffTarget {
+                primary_attr: "data-expand-archetype",
+                fallback_attr: "data-expand-archetype",
+            }
+        );
+    }
+
+    #[test]
+    fn multi_panel_related_and_archetype_drawers_show_expand_bar_on_every_multi_page_panel_with_2x_3x_cap(
+    ) {
+        use ygo_psct_core::compile_card;
+        use ygo_psct_core::db::CardIndex;
+        use ygo_psct_core::rate_limiter::{
+            compute_inline_expanded_drawer_tilings, MAX_INLINE_EXPANDED_DRAWER_CARDS,
+            MAX_INLINE_EXPANDED_SECTION_ROWS,
+        };
+        use ygo_psct_core::requirements::build_resolved_requirements;
+
+        let index = CardIndex::cached_corpus_index();
+        // Multi-panel Dragon & multi-archetype cards covering Related Cards and Archetype drawers
+        const TEST_CARD_IDS: &[u32] = &[
+            41620959, // Dragon Shrine (Dragon Monsters + Dragon Normal Monsters)
+            6853254,  // Return of the Dragon Lords (Level 7/8 Dragon + Dragon Monsters)
+            89943723, // Elemental HERO Neos (3 archetypes: Elemental HERO, Neos, HERO)
+            16178681, // Odd-Eyes Pendulum Dragon (2 Related + 3 Archetypes: 12, 65, 54)
+            37818794, // Red-Eyes Dark Dragoon (2 Related: 2 & 755 + 3 Archetypes)
+            59822133, // Blue-Eyes Spirit Dragon (3 multi-page Related + 1 Archetype)
+        ];
+
+        for &card_id in TEST_CARD_IDS {
+            let card = index.get_card(card_id).expect("corpus card exists");
+            let doc = compile_card(card, Some(index));
+            let req_sets = build_resolved_requirements(card, &doc, index);
+            let arch_sections = build_resolved_archetype_sections(card, index);
+
+            for cols in [4usize, 6, 9] {
+                let expected_expanded_rows_cap = |base_rows: usize| {
+                    base_rows
+                        .saturating_mul(3)
+                        .min(MAX_INLINE_EXPANDED_SECTION_ROWS)
+                };
+
+                // 1. Audit Related Cards panels
+                if !req_sets.is_empty() {
+                    let counts: Vec<usize> = req_sets.iter().map(|s| s.cards.len()).collect();
+                    let collapsed = compute_inline_expanded_drawer_tilings(
+                        cols,
+                        counts.len(),
+                        &[],
+                        &counts,
+                        MAX_DRAWER_TOTAL_CARDS,
+                        MAX_INLINE_EXPANDED_DRAWER_CARDS,
+                    );
+                    for (idx, (&count, &plan)) in counts.iter().zip(&collapsed).enumerate() {
+                        if count > plan.base_tiling.per_page {
+                            assert!(
+                                plan.should_show_controls(count),
+                                "Related panel {idx} on {} ({count} cards > base {}) MUST show Expand bar at {cols} cols",
+                                card.name,
+                                plan.base_tiling.per_page
+                            );
+                        } else {
+                            assert!(
+                                !plan.should_show_controls(count),
+                                "Single-page Related panel {idx} on {} ({count} cards <= base {}) must omit Expand bar",
+                                card.name,
+                                plan.base_tiling.per_page
+                            );
+                        }
+                    }
+
+                    // Expand each multi-page panel individually: verify 2x-3x cap AND that all
+                    // collapsed multi-page siblings STILL retain their Expand bar.
+                    for expand_idx in 0..counts.len() {
+                        if counts[expand_idx] <= collapsed[expand_idx].base_tiling.per_page {
+                            continue;
+                        }
+                        let mut flags = vec![false; counts.len()];
+                        flags[expand_idx] = true;
+                        let plans = compute_inline_expanded_drawer_tilings(
+                            cols,
+                            counts.len(),
+                            &flags,
+                            &counts,
+                            MAX_DRAWER_TOTAL_CARDS,
+                            MAX_INLINE_EXPANDED_DRAWER_CARDS,
+                        );
+                        let cap_rows =
+                            expected_expanded_rows_cap(plans[expand_idx].base_tiling.rows);
+                        assert!(
+                            plans[expand_idx].effective_tiling.rows <= cap_rows,
+                            "Expanded Related panel {expand_idx} on {} exceeded 2x-3x cap ({} > {cap_rows}) at {cols} cols",
+                            card.name,
+                            plans[expand_idx].effective_tiling.rows
+                        );
+                        assert!(
+                            plans[expand_idx].is_expanded
+                                && !plans[expand_idx].can_expand(counts[expand_idx])
+                        );
+                        for (sib_idx, (&sib_count, &sib_plan)) in
+                            counts.iter().zip(&plans).enumerate()
+                        {
+                            if sib_idx != expand_idx && sib_count > sib_plan.base_tiling.per_page {
+                                assert!(
+                                    sib_plan.can_expand(sib_count)
+                                        && sib_plan.should_show_controls(sib_count),
+                                    "Collapsed Related sibling {sib_idx} on {} lost Expand bar when panel {expand_idx} expanded at {cols} cols",
+                                    card.name
+                                );
+                            }
+                        }
+                    }
+                }
+
+                // 2. Audit Archetype panels (All Archetypes + single-focus chip)
+                if !arch_sections.is_empty() {
+                    let counts: Vec<usize> = arch_sections.iter().map(|s| s.cards.len()).collect();
+                    let collapsed = compute_inline_expanded_drawer_tilings(
+                        cols,
+                        counts.len(),
+                        &[],
+                        &counts,
+                        MAX_DRAWER_TOTAL_CARDS,
+                        MAX_INLINE_EXPANDED_DRAWER_CARDS,
+                    );
+                    for (idx, (&count, &plan)) in counts.iter().zip(&collapsed).enumerate() {
+                        if count > plan.base_tiling.per_page {
+                            assert!(
+                                plan.should_show_controls(count),
+                                "Archetype panel {idx} on {} ({count} cards > base {}) MUST show Expand bar at {cols} cols",
+                                card.name,
+                                plan.base_tiling.per_page
+                            );
+                        } else {
+                            assert!(!plan.should_show_controls(count));
+                        }
+                    }
+
+                    // Single-focus chip view for each archetype section
+                    for &count in &counts {
+                        let focused = compute_inline_expanded_drawer_tilings(
+                            cols,
+                            1,
+                            &[true],
+                            &[count],
+                            MAX_DRAWER_TOTAL_CARDS,
+                            MAX_INLINE_EXPANDED_DRAWER_CARDS,
+                        )[0];
+                        let cap_rows = expected_expanded_rows_cap(focused.base_tiling.rows);
+                        assert!(focused.effective_tiling.rows <= cap_rows);
+                        if count > focused.base_tiling.per_page {
+                            assert!(focused.effective_tiling.rows > focused.base_tiling.rows);
+                        }
+                    }
+                }
+            }
         }
     }
 }

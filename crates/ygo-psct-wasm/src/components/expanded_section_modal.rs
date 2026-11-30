@@ -1441,7 +1441,47 @@ mod tests {
         assert!(
             drawer_src.contains("data-expand-section")
                 && drawer_src.contains("data-expand-archetype"),
-            "Both Related Cards and Archetype headers must expose expand trigger buttons"
+            "Both Related Cards and Archetype headers must expose Full View modal trigger buttons"
+        );
+        assert_eq!(
+            drawer_src.matches("span { \"Full View\" }").count(),
+            2,
+            "Both Related Cards and Archetype modal triggers must be labeled \"Full View\""
+        );
+        assert_eq!(
+            drawer_src.matches("span { \"Expand\" }").count(),
+            2,
+            "Both Related Cards and Archetype bottom bars must label the inline vertical control \"Expand\""
+        );
+        assert_eq!(
+            drawer_src.matches("span { \"Collapse\" }").count(),
+            2,
+            "Both Related Cards and Archetype bottom bars must provide an inline \"Collapse\" action"
+        );
+        assert!(
+            drawer_src.contains("data-inline-expand-section")
+                && drawer_src.contains("data-inline-collapse-section")
+                && drawer_src.contains("data-inline-expand-archetype")
+                && drawer_src.contains("data-inline-collapse-archetype"),
+            "Both drawers must expose distinct inline expand/collapse attributes separate from modal triggers"
+        );
+        assert!(
+            !drawer_src.contains("filter-chip section-inline-expand-btn")
+                && !drawer_src.contains("filter-chip section-inline-collapse-btn"),
+            "Inline expand/collapse footer controls must render as a seamless bottom strip without pill filter-chip chrome"
+        );
+        assert!(
+            !css.contains(".section-inline-expand-btn + .section-inline-collapse-btn"),
+            "Binary inline expand/collapse strip must never include dual-button split-bar CSS"
+        );
+        assert_eq!(
+            drawer_src.matches("if section_plan.is_expanded {").count(),
+            2,
+            "Both Related Cards and Archetype footers must enforce mutually exclusive binary if/else rendering for Collapse vs Expand"
+        );
+        assert!(
+            !drawer_src.contains("title: \"Expand to full view\""),
+            "Modal trigger tooltip must not conflate Full View with inline Expand"
         );
 
         // Stacking context lift ensures expanded section modal paints above sticky .topbar (z-index: 100)

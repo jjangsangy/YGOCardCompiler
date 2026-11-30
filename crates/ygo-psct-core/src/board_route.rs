@@ -13,7 +13,7 @@ use crate::types::{
 };
 use crate::visualizer::{
     ActionKind, CountSpec, DeclarationKind, DuelPhase, DuelZone, MoveReason, StepTiming,
-    SubActionDetail, VisualStep,
+    SubActionDetail, TurnOffset, VisualStep,
 };
 
 /// Composite 2-player zone address `(BoardSide, DuelZone)`.
@@ -79,10 +79,25 @@ pub enum PhaseStripTarget {
 pub enum PhaseStripVisualKind {
     SkipPhase {
         target_phase: Option<DuelPhase>,
+        target_phase_is_any_main: bool,
         skips_whole_turn: bool,
+        skip_count: Option<u8>,
+        turn_offset: TurnOffset,
         affected_players: PhaseStripTarget,
     },
-    EndBattlePhase,
+    CannotConductPhase {
+        target_phase: DuelPhase,
+        turn_offset: TurnOffset,
+        affected_players: PhaseStripTarget,
+    },
+    AdvanceToPhase {
+        target_phase: DuelPhase,
+        turn_offset: TurnOffset,
+        affected_players: PhaseStripTarget,
+    },
+    EndBattlePhase {
+        affected_players: Option<PhaseStripTarget>,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -213,7 +228,44 @@ pub const fn classify_step_visual_channel(step: &VisualStep) -> StepVisualChanne
                 };
                 StepVisualChannel::PhaseStrip(PhaseStripVisualKind::SkipPhase {
                     target_phase: step.phase_timing.target_phase,
+                    target_phase_is_any_main: step.phase_timing.target_phase_is_any_main,
                     skips_whole_turn: step.phase_timing.skips_whole_turn,
+                    skip_count: step.phase_timing.skip_count,
+                    turn_offset: step.phase_timing.target_turn_offset,
+                    affected_players,
+                })
+            }
+            SubActionDetail::CannotConductPhase => {
+                let affected_players = match step.affected_controller {
+                    TargetController::OpponentControl => PhaseStripTarget::Opponent,
+                    TargetController::AllOnField | TargetController::Either => {
+                        PhaseStripTarget::Both
+                    }
+                    _ => PhaseStripTarget::Player,
+                };
+                StepVisualChannel::PhaseStrip(PhaseStripVisualKind::CannotConductPhase {
+                    target_phase: match step.phase_timing.target_phase {
+                        Some(p) => p,
+                        None => DuelPhase::Battle,
+                    },
+                    turn_offset: step.phase_timing.target_turn_offset,
+                    affected_players,
+                })
+            }
+            SubActionDetail::AdvanceToPhase => {
+                let affected_players = match step.affected_controller {
+                    TargetController::OpponentControl => PhaseStripTarget::Opponent,
+                    TargetController::AllOnField | TargetController::Either => {
+                        PhaseStripTarget::Both
+                    }
+                    _ => PhaseStripTarget::Player,
+                };
+                StepVisualChannel::PhaseStrip(PhaseStripVisualKind::AdvanceToPhase {
+                    target_phase: match step.phase_timing.target_phase {
+                        Some(p) => p,
+                        None => DuelPhase::Battle,
+                    },
+                    turn_offset: step.phase_timing.target_turn_offset,
                     affected_players,
                 })
             }
@@ -236,7 +288,19 @@ pub const fn classify_step_visual_channel(step: &VisualStep) -> StepVisualChanne
                 StepVisualChannel::CombatToLp(CombatLpVisualKind::HalveDamage)
             }
             SubActionDetail::EndBattlePhase => {
-                StepVisualChannel::PhaseStrip(PhaseStripVisualKind::EndBattlePhase)
+                let affected_players = match step.affected_controller {
+                    TargetController::OpponentControl => Some(PhaseStripTarget::Opponent),
+                    TargetController::SelfControl | TargetController::SelfCard => {
+                        Some(PhaseStripTarget::Player)
+                    }
+                    TargetController::AllOnField | TargetController::Either => {
+                        Some(PhaseStripTarget::Both)
+                    }
+                    TargetController::Any => None,
+                };
+                StepVisualChannel::PhaseStrip(PhaseStripVisualKind::EndBattlePhase {
+                    affected_players,
+                })
             }
             _ => StepVisualChannel::ZoneBoard,
         },
@@ -953,7 +1017,8 @@ pub fn collect_effect_step_starts(doc: &CardDocument) -> Vec<usize> {
     for block in doc.all_blocks() {
         match block {
             Block::SummonCondition { visual_steps, .. }
-            | Block::InherentSummon { visual_steps, .. } => {
+            | Block::InherentSummon { visual_steps, .. }
+            | Block::RestrictionBlock { visual_steps, .. } => {
                 if !visual_steps.is_empty() {
                     push_start(cursor);
                     cursor += visual_steps.len();
@@ -1017,7 +1082,8 @@ pub fn count_pendulum_visual_steps(doc: &CardDocument) -> usize {
     for block in &doc.pendulum_blocks {
         match block {
             Block::SummonCondition { visual_steps, .. }
-            | Block::InherentSummon { visual_steps, .. } => {
+            | Block::InherentSummon { visual_steps, .. }
+            | Block::RestrictionBlock { visual_steps, .. } => {
                 total += visual_steps.len();
             }
             Block::NumberedEffect { .. } => {
@@ -1231,15 +1297,19 @@ pub fn causal_predecessor_for_step<'a>(
             cur -= 1;
         }
     }
-    if cur == 0 {
-        return None;
+    let mut prev_idx = cur;
+    while prev_idx > 0 {
+        prev_idx -= 1;
+        let cand = step_at(prev_idx);
+        if matches!(
+            cand.sub_detail,
+            SubActionDetail::TemporaryBanishReturn | SubActionDetail::CompanionMaterialMove
+        ) {
+            continue;
+        }
+        return (cand.timing == StepTiming::Resolution).then_some(cand);
     }
-    let prev = step_at(cur - 1);
-    if prev.timing == StepTiming::Resolution {
-        Some(prev)
-    } else {
-        None
-    }
+    None
 }
 
 #[cfg(test)]
@@ -1287,6 +1357,7 @@ mod tests {
             targets_field_spell_zone: false,
             is_summon_time_stat_setter: false,
             stat_axis: crate::visualizer::StatAxis::Unknown,
+            starts_new_sentence: false,
         }
     }
 

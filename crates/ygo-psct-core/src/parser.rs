@@ -10,7 +10,7 @@ use crate::types::{
     NegateScope, OptScope, ParsedSentence, ResolutionClause, ResolutionSubClause, Span,
     TargetController, TriggerKind,
 };
-use crate::visualizer::DuelZone;
+use crate::visualizer::{DuelPhase, DuelZone};
 
 /// Parses a single sentence slice `raw_text[sentence_span.start..sentence_span.end]`
 /// into its PSCT Condition (`:`), Cost/Target (`;`), and Resolution sub-clauses
@@ -104,6 +104,8 @@ fn empty_parsed_sentence(
         establishes_equip_subject: false,
         grants_continuous_effect_bullets: false,
         grants_set_turn_trap_activation: false,
+        is_quick_effect_inline: false,
+        is_anaphoric_set_turn_grant: false,
     }
 }
 
@@ -544,8 +546,15 @@ fn parse_sentence_inner(
     );
 
     let sent_view = ClauseTokenView::from_tokens(tokens);
+    let sent_paren_view = ClauseTokenView::from_tokens_with_parens(tokens);
     let opt_scope = parse_sentence_opt_scope(tokens, &sent_view);
-    let is_quick = condition.as_ref().is_some_and(|c| c.is_quick_effect)
+    let is_quick_effect_inline = tokens.iter().any(|t| t.in_paren)
+        && sent_paren_view.has_any_seq(&[
+            &["this", "is", "a", "quick", "effect"],
+            &["this", "effect", "becomes", "a", "quick", "effect"],
+        ]);
+    let is_quick = is_quick_effect_inline
+        || condition.as_ref().is_some_and(|c| c.is_quick_effect)
         || cost_or_target.as_ref().is_some_and(|c| c.is_quick_effect);
     let after_colon_starts_you_can = match &cost_or_target {
         Some(c) => c.starts_with_you_can,
@@ -568,24 +577,55 @@ fn parse_sentence_inner(
         && sent_view.has_seq(&["from", "your", "hand"])
         && sent_view.has_any_word(&["spell", "spells"])
         && !sent_view.has_any_word(&["trap", "traps", "spell/trap"]);
-    let is_trap_set_turn_activation = sent_view.has_any_seq(&[
-        &[
-            "activate", "this", "card", "the", "turn", "it", "was", "set",
-        ],
-        &["activated", "the", "turn", "it", "was", "set"],
-        &["activate", "it", "the", "turn", "it", "was", "set"],
-    ]) || (!is_activated
-        && (sent_view.starts_with_seq(&["if", "set"])
-            || sent_view.starts_with_seq(&["if", "this", "card", "was", "set"])
-            || sent_view.starts_with_seq(&["that", "set"])
-            || sent_view.starts_with_seq(&["those", "set"])
-            || sent_view.starts_with_seq(&["the", "set"]))
+    let sent_prohibits_set_turn_act = sent_view.has_any_seq(&[
+        &["cannot", "be", "activated"],
+        &["can't", "be", "activated"],
+        &["cannot", "activate"],
+        &["can't", "activate"],
+    ]);
+    let is_trap_set_turn_activation = !sent_prohibits_set_turn_act
+        && (sent_view.has_any_seq(&[
+            &[
+                "activate", "this", "card", "the", "turn", "it", "was", "set",
+            ],
+            &["activated", "the", "turn", "it", "was", "set"],
+            &["activate", "it", "the", "turn", "it", "was", "set"],
+        ]) || (!is_activated
+            && (sent_view.starts_with_seq(&["if", "set"])
+                || sent_view.starts_with_seq(&["if", "this", "card", "was", "set"])
+                || sent_view.starts_with_seq(&["that", "set"])
+                || sent_view.starts_with_seq(&["those", "set"])
+                || sent_view.starts_with_seq(&["the", "set"]))
+            && sent_view.has_any_seq(&[
+                &["can", "be", "activated", "this", "turn"],
+                &["can", "be", "activated", "the", "turn"],
+                &["activate", "it", "this", "turn"],
+                &["activate", "them", "this", "turn"],
+            ])));
+    let has_inline_set_turn_grant = !is_trap_set_turn_activation
+        && !sent_prohibits_set_turn_act
+        && sent_view.has_verb(ActionVerbToken::Set)
+        && sent_view.has_any_word(&["trap", "traps", "quick-play"])
         && sent_view.has_any_seq(&[
-            &["can", "be", "activated", "this", "turn"],
-            &["can", "be", "activated", "the", "turn"],
-            &["activate", "it", "this", "turn"],
-            &["activate", "them", "this", "turn"],
-        ]));
+            &["it", "can", "be", "activated", "this", "turn"],
+            &["they", "can", "be", "activated", "this", "turn"],
+            &["it", "can", "be", "activated", "the", "turn"],
+            &["they", "can", "be", "activated", "the", "turn"],
+            &["you", "can", "activate", "it", "this", "turn"],
+            &["you", "can", "activate", "them", "this", "turn"],
+            &["you", "can", "activate", "it", "the", "turn"],
+            &["you", "can", "activate", "them", "the", "turn"],
+        ]);
+    let is_anaphoric_set_turn_grant = has_inline_set_turn_grant
+        || (!is_activated
+            && !sent_prohibits_set_turn_act
+            && !is_trap_set_turn_activation
+            && (sent_view.starts_with_seq(&["it", "can", "be", "activated", "this", "turn"])
+                || sent_view.starts_with_seq(&["they", "can", "be", "activated", "this", "turn"])
+                || sent_view.starts_with_seq(&["it", "can", "be", "activated", "the", "turn"])
+                || sent_view.starts_with_seq(&["they", "can", "be", "activated", "the", "turn"])
+                || (sent_view.starts_with_seq(&["these", "set"])
+                    && sent_view.has_seq(&["can", "be", "activated", "this", "turn"]))));
     let is_quick_effect_continuation = sent_view
         .starts_with_seq(&["this", "is", "a", "quick", "effect"])
         || sent_view.starts_with_seq(&[
@@ -732,14 +772,17 @@ fn parse_sentence_inner(
             ])
             || (sent_view.has_seq(&["toss", "a", "coin"]) && !sent_view.has_word("call")));
 
-    let grants_set_turn_trap_activation = !is_trap_set_turn_activation
-        && sent_view.has_any_seq(&[
-            &["was", "set", "this", "turn"],
-            &["were", "set", "this", "turn"],
-            &["the", "turn", "it", "was", "set"],
-            &["the", "turn", "they", "were", "set"],
-        ])
-        && sent_view.has_any_word(&["trap", "traps", "quick-play"]);
+    let grants_set_turn_trap_activation = has_inline_set_turn_grant
+        || (!is_trap_set_turn_activation
+            && !sent_prohibits_set_turn_act
+            && sent_view.has_any_word(&["activate", "activated"])
+            && sent_view.has_any_seq(&[
+                &["was", "set", "this", "turn"],
+                &["were", "set", "this", "turn"],
+                &["the", "turn", "it", "was", "set"],
+                &["the", "turn", "they", "were", "set"],
+            ])
+            && sent_view.has_any_word(&["trap", "traps", "quick-play"]));
 
     ParsedSentence {
         span: sentence_span,
@@ -766,6 +809,8 @@ fn parse_sentence_inner(
         establishes_equip_subject,
         grants_continuous_effect_bullets,
         grants_set_turn_trap_activation,
+        is_quick_effect_inline,
+        is_anaphoric_set_turn_grant,
     }
 }
 
@@ -774,18 +819,25 @@ fn parse_sentence_opt_scope(
     sent_view: &ClauseTokenView<'_>,
 ) -> OptScope {
     let full_view = ClauseTokenView::from_tokens_with_parens(tokens);
-    if tokens.iter().any(|t| t.tok == Token::OncePerDuel)
-        || full_view.has_seq(&["once", "per", "duel"])
+    if tokens
+        .iter()
+        .any(|t| matches!(t.tok, Token::OncePerDuel | Token::PerDuel))
+        || full_view.has_any_seq(&[&["once", "per", "duel"], &["per", "duel"]])
     {
         return OptScope::OncePerDuel;
     }
-    let has_turn_limit = tokens.iter().any(|t| {
-        matches!(
-            t.tok,
-            Token::OncePerTurn | Token::PerTurn | Token::EffectPerTurn
-        )
-    }) || full_view.has_seq(&["per", "turn"]);
-    if has_turn_limit {
+    if tokens.iter().any(|t| t.tok == Token::OncePerChain)
+        || full_view.has_seq(&["once", "per", "chain"])
+    {
+        return OptScope::OncePerChain;
+    }
+    if tokens.iter().any(|t| t.tok == Token::OnceWhileFaceUp)
+        || full_view.has_seq(&["once", "while", "face-up"])
+    {
+        return OptScope::OnceWhileFaceUp;
+    }
+    let has_strict_turn_limit = crate::splitter::is_strict_once_per_turn_tokens(tokens);
+    if has_strict_turn_limit {
         if tokens.iter().any(|t| t.tok == Token::YouCanOnly) {
             if full_view.has_seq(&["you", "can", "only", "activate"]) {
                 return OptScope::HardOncePerTurnActivate;
@@ -923,45 +975,152 @@ fn build_condition_clause(
         view.starts_with_seq(&["when", "this", "card", "is", "activated"])
             || view.starts_with_seq(&["when", "you", "activate", "this", "card"]);
 
-    let can_miss_timing_when = !is_card_activation_window
-        && view.starts_with_after_opt(&["when"])
-        && !view.has_any_seq(&[
+    let is_chain_activation_response = !is_card_activation_window
+        && view.has_any_word(&["when", "if"])
+        && (view.has_any_seq(&[
             &["is", "activated"],
+            &["are", "activated"],
             &["activates", "a"],
+            &["activates", "an"],
             &["activates", "its"],
-            &["would", "be"],
-            &["declares", "an", "attack"],
-            &["attack", "is", "declared"],
-        ]);
+            &["activates", "their"],
+            &["activates", "1"],
+            &["activates", "the"],
+        ]) || view.has_seq(&["effect", "is", "activated"]));
 
-    let is_gy_or_banish_event = is_gy_or_banished_self
-        || (view.has_any_seq(&[
-            &["sent", "to", "the", "gy"],
-            &["sent", "to", "the", "graveyard"],
-            &["is", "banished"],
-            &["currently", "banished"],
-        ]) && !view.has_seq(&["each", "time"]));
+    // Structured condition-head `"when"` detection skipping leading comma-delimited frequency,
+    // phase, or state prefixes (`Once per turn,`, `Once, while ...,`, `During your Draw Phase,`,
+    // `Up to twice per turn,`) while excluding Chain activation responses, Battle Step attack
+    // declarations/targets, Damage Step windows, and battle-only destruction triggers (B3-07).
+    let head_is_when = {
+        let words = view.words();
+        if view.starts_with_after_opt(&["when"]) {
+            true
+        } else {
+            let mut found = false;
+            for (idx, &w) in words.iter().enumerate() {
+                if w.eq_ignore_ascii_case("when") && idx > 0 && words[idx - 1] == "," {
+                    let prefix = &words[..idx - 1];
+                    let prefix_is_framing = prefix.first().is_some_and(|fw| {
+                        word_eq_any(
+                            fw,
+                            &[
+                                "once", "twice", "up", "during", "while", "at", "after", "if",
+                            ],
+                        )
+                    });
+                    if prefix_is_framing
+                        && !prefix.iter().any(|pw| {
+                            pw.eq_ignore_ascii_case("if") || pw.eq_ignore_ascii_case("when")
+                        })
+                    {
+                        found = true;
+                        break;
+                    }
+                }
+            }
+            found
+        }
+    };
+    let is_pure_battle_destruction = view.has_seq(&["by", "battle"])
+        && !view.has_any_seq(&[
+            &["or", "card", "effect"],
+            &["or", "by", "card", "effect"],
+            &["or", "an", "opponent's", "card", "effect"],
+            &["or", "by", "an", "opponent's", "card", "effect"],
+            &["or", "opponent's", "card", "effect"],
+            &["or", "a", "card", "effect"],
+            &["or", "by", "a", "card", "effect"],
+        ]);
+    let is_battle_damage_trigger = view.has_seq(&["battle", "damage"])
+        && view.has_any_word(&["inflicts", "inflict", "takes", "take", "inflicted"]);
+
+    let has_turn_except_gy = view.has_any_seq(&[
+        &["except", "the", "turn"],
+        &["except", "during", "the", "turn"],
+        &["except", "on", "the", "turn"],
+    ]);
+    let has_stative_while_in_gy = view.has_any_seq(&[
+        &["while", "this", "card", "is", "in", "your", "gy"],
+        &["while", "this", "card", "is", "in", "the", "gy"],
+        &["while", "this", "card", "is", "in", "your", "graveyard"],
+        &["while", "this", "card", "is", "in", "the", "graveyard"],
+    ]);
+    let is_gy_or_banish_event = if has_turn_except_gy || has_stative_while_in_gy {
+        !view.has_seq(&["each", "time"])
+            && has_gy_or_banish_event_outside_turn_exception(view.words())
+    } else {
+        is_gy_or_banished_self
+            || (view.has_any_seq(&[
+                &["sent", "to", "the", "gy"],
+                &["sent", "to", "the", "graveyard"],
+                &["is", "banished"],
+                &["currently", "banished"],
+            ]) && !view.has_seq(&["each", "time"]))
+    };
 
     let full_view = ClauseTokenView::from_tokens_with_parens(cond_tokens);
-    let has_non_battle_phase_restriction = full_view.has_any_seq(&[
-        &["main", "phase"],
-        &["standby", "phase"],
-        &["end", "phase"],
-        &["draw", "phase"],
-    ]) && !full_view.has_any_seq(&[
-        &["battle", "phase"],
-        &["damage", "step"],
-        &["damage", "calculation"],
-    ]);
+    let (full_activation_phase, full_has_non_battle_phase, full_has_battle_phase) =
+        extract_anchored_condition_phases(&full_view);
+    let _ = full_activation_phase;
+    let has_non_battle_phase_restriction = full_has_non_battle_phase
+        && !full_has_battle_phase
+        && !full_view.has_any_seq(&[&["damage", "step"], &["damage", "calculation"]]);
     let explicit_dmg_step_exclusion = view_excludes_damage_step(&full_view);
-    let excludes_damage_step = explicit_dmg_step_exclusion || has_non_battle_phase_restriction;
     let is_damage_step_window = full_view
         .has_any_seq(&[&["damage", "step"], &["damage", "calculation"]])
-        && !excludes_damage_step;
+        && !explicit_dmg_step_exclusion
+        && !has_non_battle_phase_restriction;
+    let can_miss_timing_when = !is_card_activation_window
+        && !is_chain_activation_response
+        && head_is_when
+        && !is_pure_battle_destruction
+        && !is_battle_damage_trigger
+        && !is_damage_step_window
+        && !view.has_any_seq(&[
+            &["is", "activated"],
+            &["are", "activated"],
+            &["activates", "a"],
+            &["activates", "an"],
+            &["activates", "its"],
+            &["activates", "their"],
+            &["would", "be"],
+            &["declares", "an", "attack"],
+            &["declares", "a", "direct", "attack"],
+            &["attack", "is", "declared"],
+            &["direct", "attack", "is", "declared"],
+            &["targeted", "for", "an", "attack"],
+            &["this", "card", "attacks"],
+            &["monster", "attacks"],
+            &["monster", "you", "control", "attacks"],
+            &["takes", "battle", "damage"],
+            &["take", "battle", "damage"],
+            &["inflicts", "battle", "damage"],
+            &["inflict", "battle", "damage"],
+            &["battle", "damage", "is", "inflicted"],
+            &["at", "the", "start", "of", "the", "damage", "step"],
+            &["before", "damage", "calculation"],
+            &["during", "damage", "calculation"],
+            &["after", "damage", "calculation"],
+            &["at", "the", "end", "of", "the", "damage", "step"],
+        ]);
+    let is_attack_declaration_only = !is_damage_step_window
+        && view.has_any_seq(&[
+            &["declares", "an", "attack"],
+            &["declares", "a", "direct", "attack"],
+            &["attack", "is", "declared"],
+            &["direct", "attack", "is", "declared"],
+            &["targeted", "for", "an", "attack"],
+        ]);
+    let excludes_damage_step = explicit_dmg_step_exclusion
+        || has_non_battle_phase_restriction
+        || is_attack_declaration_only;
 
     let is_battle_or_damage_event = (view.has_any_seq(&[
         &["declares", "an", "attack"],
+        &["declares", "a", "direct", "attack"],
         &["attack", "is", "declared"],
+        &["direct", "attack", "is", "declared"],
         &["targeted", "for", "an", "attack"],
         &["damage", "step"],
         &["damage", "calculation"],
@@ -973,21 +1132,32 @@ fn build_condition_clause(
     ]) && !explicit_dmg_step_exclusion)
         || view.has_any_word(&["battles", "battled", "battling", "attacked"]);
 
-    let has_non_main_phase = view.has_any_word(&["standby", "end", "battle", "draw", "damage"]);
+    let (activation_phase, _, _) = extract_anchored_condition_phases(&view);
+    let has_non_main_phase = matches!(
+        activation_phase,
+        Some(DuelPhase::Standby | DuelPhase::End | DuelPhase::Battle | DuelPhase::Draw)
+    ) || (view.has_any_word(&["damage"]) && !explicit_dmg_step_exclusion);
     let has_trigger_conj =
         view.has_any_word(&["if", "when", "whenever", "after"]) || view.has_seq(&["each", "time"]);
     let is_opp_turn_quick = view.has_seq(&["during", "your", "opponent's"])
         && !view.has_seq(&["except", "during", "your", "opponent's"])
         && !is_on_summon
         && !is_gy_or_banish_event
-        && !view.has_any_word(&["if", "whenever", "after"])
+        && !is_battle_or_damage_event
+        && !view.has_any_word(&["if", "when", "whenever", "after"])
         && !view.has_seq(&["each", "time"])
+        && !matches!(
+            activation_phase,
+            Some(DuelPhase::Standby | DuelPhase::End | DuelPhase::Draw)
+        )
         && !view.has_any_seq(&[
             &["opponent's", "standby", "phase"],
             &["opponent's", "end", "phase"],
             &["opponent's", "draw", "phase"],
             &["declares", "an", "attack"],
+            &["declares", "a", "direct", "attack"],
             &["attack", "is", "declared"],
+            &["direct", "attack", "is", "declared"],
             &["is", "destroyed"],
             &["is", "summoned"],
             &["is", "normal", "summoned"],
@@ -1031,9 +1201,11 @@ fn build_condition_clause(
             && state_tail[4].eq_ignore_ascii_case("in")
             && state_tail[5].eq_ignore_ascii_case("your")
             && state_tail[6].eq_ignore_ascii_case("hand"));
-    let is_ignition_phase = (view.has_seq(&["during", "your", "main", "phase"])
-        || (view.starts_with_seq(&["once", "per", "turn"]) && !has_trigger_conj)
-        || (starts_with_state_guard && !view.has_any_word(&["when", "whenever", "after"])))
+    let is_ignition_condition = !is_quick_effect
+        && (view.has_seq(&["during", "your", "main", "phase"])
+            || view.has_seq(&["during", "the", "main", "phase"])
+            || (view.starts_with_seq(&["once", "per", "turn"]) && !has_trigger_conj)
+            || (starts_with_state_guard && !view.has_any_word(&["when", "whenever", "after"])))
         && !has_non_main_phase
         && !is_battle_or_damage_event
         && !has_present_trigger_event(&view);
@@ -1042,12 +1214,14 @@ fn build_condition_clause(
         TriggerKind::OnSummon
     } else if is_gy_or_banish_event {
         TriggerKind::GyOrBanishEvent
-    } else if is_card_activation_window {
+    } else if is_chain_activation_response {
         TriggerKind::ActivationResponse
-    } else if is_ignition_phase {
-        TriggerKind::PhaseEvent
     } else if is_battle_or_damage_event {
         TriggerKind::BattleOrDamageEvent
+    } else if activation_phase.is_some() {
+        TriggerKind::PhaseEvent
+    } else if is_card_activation_window {
+        TriggerKind::None
     } else {
         TriggerKind::StateEvent
     };
@@ -1116,12 +1290,43 @@ fn build_condition_clause(
         AffectedItemClass::Unspecified
     };
 
-    let opt_scope = if cond_tokens.iter().any(|t| t.tok == Token::OncePerTurn)
+    let opt_scope = if cond_tokens
+        .iter()
+        .any(|t| matches!(t.tok, Token::OncePerDuel | Token::PerDuel))
+        || view.has_any_seq(&[&["once", "per", "duel"], &["per", "duel"]])
+    {
+        OptScope::OncePerDuel
+    } else if cond_tokens.iter().any(|t| t.tok == Token::OncePerChain)
+        || view.has_seq(&["once", "per", "chain"])
+    {
+        OptScope::OncePerChain
+    } else if cond_tokens.iter().any(|t| t.tok == Token::OnceWhileFaceUp)
+        || view.has_seq(&["once", "while", "face-up"])
+    {
+        OptScope::OnceWhileFaceUp
+    } else if cond_tokens.iter().any(|t| t.tok == Token::OncePerTurn)
         || view.has_seq(&["once", "per", "turn"])
     {
         OptScope::SoftOncePerTurn
     } else {
         OptScope::None
+    };
+
+    let trigger_summon_mechanic = {
+        use crate::types::SummonMechanic;
+        if view.has_any_seq(&[&["xyz", "summon"], &["xyz", "summoned"]]) {
+            SummonMechanic::Xyz
+        } else if view.has_any_seq(&[&["synchro", "summon"], &["synchro", "summoned"]]) {
+            SummonMechanic::Synchro
+        } else if view.has_any_seq(&[&["fusion", "summon"], &["fusion", "summoned"]]) {
+            SummonMechanic::Fusion
+        } else if view.has_any_seq(&[&["link", "summon"], &["link", "summoned"]]) {
+            SummonMechanic::Link
+        } else if view.has_any_seq(&[&["ritual", "summon"], &["ritual", "summoned"]]) {
+            SummonMechanic::Ritual
+        } else {
+            SummonMechanic::Standard
+        }
     };
 
     ConditionClause {
@@ -1148,9 +1353,12 @@ fn build_condition_clause(
         is_trap_gy_fast_condition,
         is_opponent_trigger,
         is_card_activation_window,
+        activation_phase,
+        is_ignition_condition,
         is_damage_step_window,
         excludes_damage_step,
         context_item_class,
+        trigger_summon_mechanic,
         opt_scope,
         queries: Vec::new(),
         visual_steps: Vec::new(),
@@ -2283,6 +2491,44 @@ pub(crate) fn analyze_self_condition_attachment_tokens(
     out
 }
 
+/// Returns `true` when `words` contain an actual GY-send or banish trigger event
+/// outside `"except [during|on] the turn ..."` turn-restriction exceptions (B4-11).
+fn has_gy_or_banish_event_outside_turn_exception(words: &[&str]) -> bool {
+    let mut idx = 0usize;
+    while idx < words.len() {
+        if let Some(next_idx) = skip_turn_restriction_exception(words, idx) {
+            idx = next_idx;
+            continue;
+        }
+        let w = words[idx];
+        if w.eq_ignore_ascii_case("sent") {
+            let tail = &words[idx + 1..];
+            if (tail.len() >= 3
+                && tail[0].eq_ignore_ascii_case("to")
+                && (tail[1].eq_ignore_ascii_case("the") || tail[1].eq_ignore_ascii_case("your"))
+                && (tail[2].eq_ignore_ascii_case("gy")
+                    || tail[2].eq_ignore_ascii_case("graveyard")))
+                || (tail
+                    .first()
+                    .is_some_and(|t| t.eq_ignore_ascii_case("there")))
+            {
+                return true;
+            }
+        }
+        if (w.eq_ignore_ascii_case("is")
+            || w.eq_ignore_ascii_case("are")
+            || w.eq_ignore_ascii_case("currently"))
+            && words
+                .get(idx + 1)
+                .is_some_and(|n| n.eq_ignore_ascii_case("banished"))
+        {
+            return true;
+        }
+        idx += 1;
+    }
+    false
+}
+
 fn skip_turn_restriction_exception(words: &[&str], idx: usize) -> Option<usize> {
     if !words[idx].eq_ignore_ascii_case("except") {
         return None;
@@ -2562,6 +2808,18 @@ fn is_passive_event_participle_word(w: &str) -> bool {
             "negated",
             "inflicted",
             "declared",
+            "shuffled",
+            "revealed",
+            "excavated",
+            "attached",
+            "moved",
+            "removed",
+            "resolved",
+            "tossed",
+            "rolled",
+            "halved",
+            "doubled",
+            "recovered",
         ],
     )
 }
@@ -2827,24 +3085,185 @@ fn compute_is_trap_gy_fast_condition(view: &ClauseTokenView<'_>) -> bool {
     true
 }
 
-fn view_excludes_damage_step(view: &ClauseTokenView<'_>) -> bool {
+pub(crate) fn view_excludes_damage_step(view: &ClauseTokenView<'_>) -> bool {
     let words = view.words();
     for (idx, w) in words.iter().enumerate() {
         if w.eq_ignore_ascii_case("damage")
-            && words
-                .get(idx + 1)
-                .is_some_and(|n| n.eq_ignore_ascii_case("step"))
+            && words.get(idx + 1).is_some_and(|n| {
+                n.eq_ignore_ascii_case("step") || n.eq_ignore_ascii_case("calculation")
+            })
         {
             let start = idx.saturating_sub(8);
-            if words[start..idx]
-                .iter()
-                .any(|pw| pw.eq_ignore_ascii_case("except") || pw.eq_ignore_ascii_case("not"))
-            {
+            if words[start..idx].iter().any(|pw| {
+                pw.eq_ignore_ascii_case("except")
+                    || pw.eq_ignore_ascii_case("not")
+                    || pw.eq_ignore_ascii_case("cannot")
+            }) {
                 return true;
             }
         }
     }
     false
+}
+
+/// Preposition-anchored phase extractor for activation `ConditionClause`s (`B3-03`, `B2-09a`).
+/// Recognizes phases governed by `"during"`, `"in"`, or `"at [the start/end of]"` (including
+/// coordinated `"Main or Battle Phase"`), while rejecting duration phrases (`"until ... Phase"`,
+/// e.g. `Max Warrior`) and exclusions (`"except [during] ... Phase"`, e.g. `Droll & Lock Bird`).
+/// Returns `(primary_activation_phase, has_non_battle_phase, has_battle_phase)`.
+fn extract_anchored_condition_phases(
+    view: &ClauseTokenView<'_>,
+) -> (Option<DuelPhase>, bool, bool) {
+    let words = view.words();
+    let mut saw_standby = false;
+    let mut saw_end = false;
+    let mut saw_draw = false;
+    let mut saw_battle = false;
+    let mut saw_main2 = false;
+    let mut saw_main1 = false;
+
+    let mut i = 0;
+    while i < words.len() {
+        let w = words[i];
+        let next_is_phase = words
+            .get(i + 1)
+            .is_some_and(|n| n.eq_ignore_ascii_case("phase") || n.eq_ignore_ascii_case("phases"));
+        let is_coord_main_or_battle = w.eq_ignore_ascii_case("main")
+            && words
+                .get(i + 1)
+                .is_some_and(|n| n.eq_ignore_ascii_case("or"))
+            && words
+                .get(i + 2)
+                .is_some_and(|n| n.eq_ignore_ascii_case("battle"))
+            && words.get(i + 3).is_some_and(|n| {
+                n.eq_ignore_ascii_case("phase") || n.eq_ignore_ascii_case("phases")
+            });
+
+        let phase_opt = if is_coord_main_or_battle {
+            Some((DuelPhase::Main1, true))
+        } else if next_is_phase {
+            if w.eq_ignore_ascii_case("standby") {
+                Some((DuelPhase::Standby, false))
+            } else if w.eq_ignore_ascii_case("end") {
+                Some((DuelPhase::End, false))
+            } else if w.eq_ignore_ascii_case("draw") {
+                Some((DuelPhase::Draw, false))
+            } else if w.eq_ignore_ascii_case("battle") {
+                Some((DuelPhase::Battle, false))
+            } else if w.eq_ignore_ascii_case("main") {
+                let is_mp2 = words.get(i + 2).is_some_and(|n| *n == "2");
+                Some((
+                    if is_mp2 {
+                        DuelPhase::Main2
+                    } else {
+                        DuelPhase::Main1
+                    },
+                    false,
+                ))
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        if let Some((phase, also_battle)) = phase_opt {
+            // Walk backward through determiners/possessives/ordinals/coordination to find the governing preposition.
+            let mut k = i;
+            let mut accepted = false;
+            let min_k = i.saturating_sub(12);
+            while k > min_k {
+                k -= 1;
+                let pw = words[k];
+                if pw.eq_ignore_ascii_case("until") || pw.eq_ignore_ascii_case("except") {
+                    accepted = false;
+                    break;
+                }
+                if pw.eq_ignore_ascii_case("during")
+                    || pw.eq_ignore_ascii_case("in")
+                    || pw.eq_ignore_ascii_case("at")
+                {
+                    let preceded_by_except = k > 0 && words[k - 1].eq_ignore_ascii_case("except");
+                    accepted = !preceded_by_except;
+                    break;
+                }
+                if pw.eq_ignore_ascii_case("the")
+                    || pw.eq_ignore_ascii_case("a")
+                    || pw.eq_ignore_ascii_case("your")
+                    || pw.eq_ignore_ascii_case("opponent's")
+                    || pw.eq_ignore_ascii_case("their")
+                    || pw.eq_ignore_ascii_case("either")
+                    || pw.eq_ignore_ascii_case("both")
+                    || pw.eq_ignore_ascii_case("each")
+                    || pw.eq_ignore_ascii_case("every")
+                    || pw.eq_ignore_ascii_case("player's")
+                    || pw.eq_ignore_ascii_case("players'")
+                    || pw.eq_ignore_ascii_case("next")
+                    || pw.eq_ignore_ascii_case("this")
+                    || pw.eq_ignore_ascii_case("that")
+                    || pw.eq_ignore_ascii_case("current")
+                    || pw.eq_ignore_ascii_case("same")
+                    || pw.eq_ignore_ascii_case("start")
+                    || pw.eq_ignore_ascii_case("end")
+                    || pw.eq_ignore_ascii_case("of")
+                    || pw.eq_ignore_ascii_case("turn")
+                    || pw.eq_ignore_ascii_case("or")
+                    || pw.eq_ignore_ascii_case("main")
+                    || pw.eq_ignore_ascii_case("battle")
+                    || pw.eq_ignore_ascii_case("standby")
+                    || pw.eq_ignore_ascii_case("draw")
+                    || pw.eq_ignore_ascii_case("phase")
+                    || pw.eq_ignore_ascii_case("phases")
+                    || pw == "1"
+                    || pw == "2"
+                    || pw == ","
+                    || pw.eq_ignore_ascii_case("1st")
+                    || pw.eq_ignore_ascii_case("2nd")
+                    || pw.eq_ignore_ascii_case("3rd")
+                    || pw.eq_ignore_ascii_case("4th")
+                    || pw.eq_ignore_ascii_case("5th")
+                    || pw.eq_ignore_ascii_case("first")
+                    || pw.eq_ignore_ascii_case("second")
+                    || pw.eq_ignore_ascii_case("third")
+                {
+                    continue;
+                }
+                break;
+            }
+            if accepted {
+                match phase {
+                    DuelPhase::Standby => saw_standby = true,
+                    DuelPhase::End => saw_end = true,
+                    DuelPhase::Draw => saw_draw = true,
+                    DuelPhase::Battle => saw_battle = true,
+                    DuelPhase::Main2 => saw_main2 = true,
+                    DuelPhase::Main1 => saw_main1 = true,
+                }
+                if also_battle {
+                    saw_battle = true;
+                }
+            }
+        }
+        i += 1;
+    }
+
+    let primary = if saw_standby {
+        Some(DuelPhase::Standby)
+    } else if saw_end {
+        Some(DuelPhase::End)
+    } else if saw_draw {
+        Some(DuelPhase::Draw)
+    } else if saw_battle {
+        Some(DuelPhase::Battle)
+    } else if saw_main2 {
+        Some(DuelPhase::Main2)
+    } else if saw_main1 {
+        Some(DuelPhase::Main1)
+    } else {
+        None
+    };
+    let has_non_battle = saw_standby || saw_end || saw_draw || saw_main2 || saw_main1;
+    (primary, has_non_battle, saw_battle)
 }
 
 /// Matches `this [qualifier*] (card|monster|spell|trap|...)` starting at `start` in `tokens[..limit]`,
@@ -4310,7 +4729,7 @@ fn parse_resolution_clause_with_tokens(
     let mentions_main_deck = res_view.has_zone(DuelZone::Deck);
     let summary_label = format_clause_summary_label(res_str, 56);
 
-    let matches: Vec<(usize, usize, ConjunctionKind)> = tokens
+    let matches: Vec<(usize, usize, Option<ConjunctionKind>)> = tokens
         .iter()
         .enumerate()
         .filter_map(|(idx, t)| match (!t.in_paren, t.tok) {
@@ -4338,7 +4757,11 @@ fn parse_resolution_clause_with_tokens(
                         }
                     }
                 }
-                Some((token_base + t.span.start, token_base + t.span.end, kind))
+                Some((
+                    token_base + t.span.start,
+                    token_base + t.span.end,
+                    Some(kind),
+                ))
             }
             (true, Token::Comma) => {
                 if tokens
@@ -4359,7 +4782,7 @@ fn parse_resolution_clause_with_tokens(
                         Some((
                             token_base + t.span.start,
                             token_base + end_tok.span.end,
-                            ConjunctionKind::AndIfYouDo,
+                            Some(ConjunctionKind::AndIfYouDo),
                         ))
                     } else {
                         // Split an independent passive-replacement redirect clause coordinated after
@@ -4387,8 +4810,147 @@ fn parse_resolution_clause_with_tokens(
                             Some((
                                 token_base + t.span.start,
                                 token_base + end_tok.span.end,
-                                ConjunctionKind::Also,
+                                Some(ConjunctionKind::Also),
                             ))
+                        } else {
+                            None
+                        }
+                    }
+                } else if idx > 0
+                    && tokens
+                        .get(idx + 1)
+                        .is_some_and(|t1| !t1.in_paren && t1.is_word("but"))
+                {
+                    // Split top-level clausal `, but ` / `, but if you do, ` into its own
+                    // `ResolutionSubClause` (with `leading_conjunction: None` so `, but` is not
+                    // mislabeled as an official PSCT conjunction) whenever the RHS introduces a
+                    // finite action, delayed drawback, or prohibition clause, while keeping
+                    // non-clausal quantity/exception phrases (`, but not more than ...`) unsplit (`B4-01`/`B4-14`).
+                    let rhs_all = &tokens[idx + 2..];
+                    let non_clausal_start = rhs_all.first().is_none_or(|rt| {
+                        rt.in_paren
+                            || rt.is_any_word(&[
+                                "not",
+                                "no",
+                                "only",
+                                "at",
+                                "up",
+                                "different",
+                                "with",
+                                "without",
+                                "whose",
+                                "other",
+                                "except",
+                                "lower",
+                                "higher",
+                                "greater",
+                                "less",
+                                "equal",
+                            ])
+                    }) || (rhs_all.len() >= 2
+                        && !rhs_all[0].in_paren
+                        && !rhs_all[1].in_paren
+                        && ((rhs_all[0].is_any_word(&["a", "an"])
+                            && rhs_all[1].is_any_word(&[
+                                "different",
+                                "other",
+                                "lower",
+                                "higher",
+                                "greater",
+                                "less",
+                                "lesser",
+                            ]))
+                            || (rhs_all[0].is_word("the") && rhs_all[1].is_word("same"))));
+                    if non_clausal_start {
+                        None
+                    } else {
+                        let rhs_end = rhs_all
+                            .iter()
+                            .enumerate()
+                            .position(|(ri, nt)| {
+                                !nt.in_paren
+                                    && (matches!(
+                                        nt.tok,
+                                        Token::Conjunction(_) | Token::Semicolon | Token::Period
+                                    ) || (nt.tok == Token::Comma
+                                        && rhs_all
+                                            .get(ri + 1)
+                                            .is_some_and(|n1| !n1.in_paren && n1.is_word("but"))))
+                            })
+                            .unwrap_or(rhs_all.len());
+                        let rhs = &rhs_all[..rhs_end];
+                        let is_finite_clause_token = |(ri, rt): (usize, &SpannedToken<'_>)| {
+                            if rt.in_paren {
+                                return false;
+                            }
+                            let preceded_by_det = ri > 0
+                                && rhs[ri - 1].is_any_word(&[
+                                    "the", "a", "an", "that", "this", "those", "your", "their",
+                                    "its",
+                                ]);
+                            let is_prenominal_participle = preceded_by_det
+                                && (rt.slice.ends_with("ed")
+                                    || rt.slice.ends_with("en")
+                                    || rt.is_any_word(&["sent", "set"]));
+                            if is_prenominal_participle {
+                                return false;
+                            }
+                            matches!(rt.tok, Token::ActionVerb(_))
+                                || rt.is_any_word(&[
+                                    "cannot",
+                                    "can't",
+                                    "neither",
+                                    "is",
+                                    "are",
+                                    "becomes",
+                                    "become",
+                                    "loses",
+                                    "gains",
+                                    "takes",
+                                    "halve",
+                                    "halves",
+                                    "halved",
+                                    "double",
+                                    "doubles",
+                                    "doubled",
+                                    "negated",
+                                    "destroyed",
+                                    "banished",
+                                    "sent",
+                                    "returned",
+                                    "shuffled",
+                                    "unaffected",
+                                    "skip",
+                                    "end",
+                                    "shift",
+                                    "give",
+                                ])
+                        };
+                        let parenthetical_np_modifier = rhs
+                            .iter()
+                            .position(|nt| !nt.in_paren && nt.tok == Token::Comma)
+                            .is_some_and(|c_idx| {
+                                let before_c = &rhs[..c_idx];
+                                let after_c = rhs.get(c_idx + 1);
+                                !before_c.iter().enumerate().any(is_finite_clause_token)
+                                    && !before_c.iter().any(|bt| {
+                                        !bt.in_paren
+                                            && bt.is_any_word(&[
+                                                "if", "during", "until", "for", "while", "when",
+                                                "unless", "after", "before", "at", "once",
+                                            ])
+                                    })
+                                    && after_c.is_some_and(|at| {
+                                        !at.in_paren
+                                            && at.is_any_word(&[
+                                                "from", "to", "into", "in", "on", "of", "with",
+                                            ])
+                                    })
+                            });
+                        let rhs_has_finite_clause = !parenthetical_np_modifier
+                            && rhs.iter().enumerate().any(is_finite_clause_token);
+                        if rhs_has_finite_clause {
+                            Some((token_base + t.span.start, token_base + t.span.start, None))
                         } else {
                             None
                         }
@@ -4420,21 +4982,32 @@ fn parse_resolution_clause_with_tokens(
     let first_span = Span::new(res_span.start, first_end);
     sub_clauses.push(default_sub_clause(first_span, None, first_span, raw_text));
 
-    for (idx, &(c_abs_start, c_abs_end, kind)) in matches.iter().enumerate() {
+    for (idx, &(c_abs_start, c_abs_end, maybe_kind)) in matches.iter().enumerate() {
         let next_abs_start = matches.get(idx + 1).map(|m| m.0).unwrap_or(res_span.end);
         let full_sub_span = Span::new(c_abs_start, next_abs_start);
-        let conj_span = Span::new(c_abs_start, c_abs_end);
-        let body_span = Span::new(c_abs_end, next_abs_start);
-
-        sub_clauses.push(default_sub_clause(
-            full_sub_span,
-            Some(ConjunctionToken {
-                span: conj_span,
-                kind,
-            }),
-            body_span,
-            raw_text,
-        ));
+        match maybe_kind {
+            Some(kind) => {
+                let conj_span = Span::new(c_abs_start, c_abs_end);
+                let body_span = Span::new(c_abs_end, next_abs_start);
+                sub_clauses.push(default_sub_clause(
+                    full_sub_span,
+                    Some(ConjunctionToken {
+                        span: conj_span,
+                        kind,
+                    }),
+                    body_span,
+                    raw_text,
+                ));
+            }
+            None => {
+                sub_clauses.push(default_sub_clause(
+                    full_sub_span,
+                    None,
+                    full_sub_span,
+                    raw_text,
+                ));
+            }
+        }
     }
 
     ResolutionClause {
@@ -4473,7 +5046,7 @@ fn default_sub_clause(
         is_control_or_st_place_removal: false,
         is_hand_rip: false,
         is_direct_st_set: false,
-        is_quick_extra_summon: false,
+        performs_extra_deck_summon: false,
         is_deck_search: false,
         is_grave_banish_recovery: false,
         is_non_targeting_opponent_choice: false,
@@ -4541,6 +5114,7 @@ fn default_sub_clause(
         is_self_attack_target_immune: false,
         is_linked_target_subject: false,
         is_linked_target_protection: false,
+        excludes_damage_step: false,
         location_semantics: ClauseLocationSemantics::default(),
         summary_label: format_clause_summary_label(body_span.slice(raw_text), 28),
     }
@@ -4622,7 +5196,13 @@ fn enrich_resolution_semantics(
                         && (u.is_word("cannot") || u.tok == Token::YouCanOnly)
                 })
         }) {
-            Some(pos) if pos > 0 => ClauseTokenView::from_tokens(&sub_tokens[..pos]),
+            Some(pos)
+                if sub_tokens[..pos]
+                    .iter()
+                    .any(|pt| !pt.in_paren && !matches!(pt.tok, Token::Comma)) =>
+            {
+                ClauseTokenView::from_tokens(&sub_tokens[..pos])
+            }
             _ => ClauseTokenView::from_tokens(sub_tokens),
         };
         let main_has_cannot = sub_chunk.has_main_prohibition()
@@ -4998,7 +5578,7 @@ fn enrich_resolution_semantics(
                             &["directly", "from", "your", "deck"],
                         ]))));
 
-        sub.is_quick_extra_summon = !main_has_cannot
+        sub.performs_extra_deck_summon = !main_has_cannot
             && sub_tokens.iter().enumerate().any(|(idx, t)| {
                 !t.in_paren
                     && t.tok == Token::ActionVerb(ActionVerbToken::ExtraSummon)
@@ -5794,7 +6374,18 @@ fn enrich_resolution_semantics(
             &["cards", "in", "your", "pendulum", "zones", "are", "negated"],
             &["cards", "in", "the", "pendulum", "zones", "are", "negated"],
             &["cards", "in", "your", "pendulum", "zone", "are", "negated"],
-        ]);
+            &["effects", "in", "this", "column", "are", "negated"],
+            &[
+                "effects", "in", "this", "card's", "column", "are", "negated",
+            ],
+            &["effects", "in", "that", "column", "are", "negated"],
+        ]) || (sub_view.has_any_seq(&[
+            &["in", "this", "column"],
+            &["in", "this", "card's", "column"],
+            &["in", "that", "column"],
+        ]) && ((sub_view.has_word("negated")
+            && sub_view.has_any_word(&["spell/trap", "spell", "trap"]))
+            || (!is_activated && sub_view.has_verb(ActionVerbToken::Negate))));
         sub.is_summon_lock = sub_has_cannot
             && (sub_view.has_verb(ActionVerbToken::SpecialSummon)
                 || sub_view.has_verb(ActionVerbToken::NormalSummon)
@@ -6040,26 +6631,86 @@ fn enrich_resolution_semantics(
                 &["name", "is", "also", "treated", "as"],
                 &["name", "is", "always", "treated", "as"],
             ]);
+        sub.excludes_damage_step =
+            view_excludes_damage_step(&ClauseTokenView::from_tokens_with_parens(sub_tokens));
+        let has_active_resolved_normal_summon_verb =
+            sub_tokens.iter().enumerate().any(|(idx, t)| {
+                if t.in_paren
+                    || t.tok != Token::ActionVerb(ActionVerbToken::NormalSummon)
+                    || crate::visualizer::is_negated_token_window(sub_tokens, idx)
+                    || crate::visualizer::is_passive_summon_noun(sub_tokens, idx)
+                {
+                    return false;
+                }
+                // Reject nominal/prepositional references like `"for this card's Tribute Summon"`,
+                // `"for its Tribute Summon"`, `"for a Tribute Summon"`, `"by Tributing"` (`B3-09`).
+                let prev = idx.checked_sub(1).and_then(|pi| sub_tokens.get(pi));
+                if prev.is_some_and(|p| {
+                    p.is_any_word(&[
+                        "for", "of", "from", "with", "as", "by", "after", "before", "during",
+                        "its", "their", "this", "that", "a", "an", "the",
+                    ]) || p.slice.ends_with("'s")
+                        || p.slice.ends_with("s'")
+                }) {
+                    let is_conduct_or_perform = idx >= 2
+                        && sub_tokens[idx - 2].is_any_word(&["conduct", "perform"])
+                        && prev.is_some_and(|p| p.is_any_word(&["a", "the", "1"]));
+                    if !is_conduct_or_perform {
+                        return false;
+                    }
+                }
+                // Also reject when governed by `"for ..."` within a short NP window (e.g.
+                // `"for this card's Tribute Summon"`).
+                let lookback_start = idx.saturating_sub(5);
+                let governed_by_for = sub_tokens[lookback_start..idx]
+                    .iter()
+                    .any(|pt| !pt.in_paren && pt.is_any_word(&["for", "tributed"]))
+                    && !sub_tokens[lookback_start..idx].iter().any(|pt| {
+                        !pt.in_paren
+                            && matches!(
+                                pt.tok,
+                                Token::Comma
+                                    | Token::Semicolon
+                                    | Token::Colon
+                                    | Token::Conjunction(_)
+                            )
+                    });
+                !governed_by_for
+            });
+        let is_effect_resolved_normal_summon = (is_activated
+            || sub_view.has_seq(&["immediately", "after", "this", "effect", "resolves"]))
+            && has_active_resolved_normal_summon_verb
+            && !sub_view.has_any_seq(&[
+                &["when", "this", "card", "is", "normal"],
+                &["when", "this", "card", "is", "tribute"],
+                &["if", "this", "card", "is", "normal"],
+                &["if", "this", "card", "is", "tribute"],
+                &["if", "you", "tribute", "summon"],
+                &["if", "you", "normal", "summon"],
+                &["when", "you", "tribute", "summon"],
+                &["when", "you", "normal", "summon"],
+                &["without", "tributing"],
+                &["to", "have", "it", "become"],
+                &["for", "a", "tribute", "summon"],
+                &["for", "the", "tribute", "summon"],
+                &["for", "this", "card's", "tribute", "summon"],
+                &["for", "its", "tribute", "summon"],
+                &["by", "tributing"],
+                &["this", "tribute", "summoned"],
+                &["this", "normal", "summoned"],
+                &["a", "tribute", "summoned"],
+                &["a", "tribute", "summon"],
+            ]);
         sub.is_extra_normal_summon = !main_has_cannot
             && (sub_view.has_any_seq(&[
                 &["in", "addition", "to", "your", "normal"],
                 &["additional", "normal", "summon"],
                 &["normal", "summon", "1", "more"],
                 &["conduct", "2", "normal", "summons"],
+                &["conduct", "up", "to", "2", "normal", "summons"],
                 &["up", "to", "2", "normal", "summons"],
                 &["up", "to", "3", "normal", "summons"],
-            ]) || (sub_view.has_verb(ActionVerbToken::NormalSummon)
-                && !sub_view.has_any_seq(&[
-                    &["when", "this", "card", "is", "normal"],
-                    &["when", "this", "card", "is", "tribute"],
-                    &["if", "this", "card", "is", "normal"],
-                    &["if", "this", "card", "is", "tribute"],
-                    &["this", "tribute", "summoned"],
-                    &["this", "normal", "summoned"],
-                    &["a", "tribute", "summoned"],
-                    &["a", "tribute", "summon"],
-                    &["for", "a", "tribute", "summon"],
-                ])));
+            ]) || is_effect_resolved_normal_summon);
         let main_pred_tokens = &sub_tokens[(sub_chunk.main_start as usize).min(sub_tokens.len())..];
         let is_fusion_material_permission = sub_view.has_word("can")
             && sub_view.has_word("use")
@@ -6237,6 +6888,7 @@ fn enrich_resolution_semantics(
         } else if sub.is_floodgate || sub.is_self_lock || main_has_cannot {
             let is_trailing_but_self_lock_drawback = !sub.is_floodgate
                 && !sub_chunk.has_main_prohibition()
+                && !sub_view.starts_with_seq(&["but"])
                 && sub_chunk
                     .predicates
                     .first()
@@ -6345,6 +6997,139 @@ fn enrich_resolution_semantics(
             ])
         {
             sub.passive_negate_scope = resolve_negate_scope(&sub_view, cond, cost);
+        }
+    }
+
+    // Shared leading temporal framing & collective trailing parenthetical duration propagation
+    // across coordinated `Also` / `And` sub-clauses (B2-05 / B2-06):
+    // - Forward: `"until the end of this turn, their ATK is halved, also their effects are negated"`
+    //   (`Forbidden Droplet`, `Number 68: Sanaphond`, `Galaxy Satellite Dragon`, `Marincess Marbled Rock`)
+    // - Backward: `"gain 1 Level, also, they become DARK (these effects last until the End Phase)"`
+    //   (`Darklon`)
+    if resolution.sub_clauses.len() >= 2 {
+        let mut active_leading_temp = false;
+        let mut active_leading_single_battle = false;
+        let mut active_leading_until_snap = false;
+        for idx in 0..resolution.sub_clauses.len() {
+            let sub = &mut resolution.sub_clauses[idx];
+            let sub_toks = slice_tokens_in_span(res_tokens, sub.span);
+            let sub_v = ClauseTokenView::from_tokens(sub_toks);
+            let starts_with_shared_duration = sub_v.starts_with_seq(&["until"])
+                || sub_v.starts_with_seq(&["for", "the", "rest", "of", "this", "turn"])
+                || sub_v.starts_with_seq(&["for", "the", "rest", "of", "the", "turn"])
+                || sub_v.starts_with_seq(&["for", "that", "battle"])
+                || sub_v.starts_with_seq(&["during", "that", "battle"])
+                || sub_v.starts_with_seq(&["this", "turn"])
+                || (sub_v.has_any_seq(&[
+                    &["and", "until", "the", "end", "of"],
+                    &["and", "until", "the", "end", "phase"],
+                    &["and", "for", "the", "rest", "of", "this", "turn"],
+                    &["and", "for", "that", "battle"],
+                ]) && sub.location_semantics.has_temporary_duration);
+
+            if starts_with_shared_duration
+                && sub.location_semantics.has_temporary_duration
+                && !sub.location_semantics.has_rest_of_duel_duration
+            {
+                active_leading_temp = true;
+                active_leading_single_battle = sub.location_semantics.has_single_battle_duration;
+                active_leading_until_snap = sub.location_semantics.has_until_end_snapshot_duration;
+                continue;
+            }
+
+            if active_leading_temp {
+                let is_also_or_and = sub.leading_conjunction.as_ref().is_some_and(|c| {
+                    matches!(c.kind, ConjunctionKind::Also | ConjunctionKind::And)
+                });
+                let is_instant_non_modifier = !sub.is_floodgate
+                    && !sub.is_self_lock
+                    && sub.polarity == ClausePolarity::ActiveAction
+                    && sub_v.has_any_word(&[
+                        "draw", "draws", "add", "adds", "destroy", "destroys", "banish",
+                        "banishes", "send", "sends", "inflict", "inflicts", "recover", "recovers",
+                        "tribute", "tributes", "discard", "discards",
+                    ])
+                    && !sub_v.has_any_word(&[
+                        "negated",
+                        "negate",
+                        "halved",
+                        "doubled",
+                        "cannot",
+                        "unaffected",
+                        "atk",
+                        "def",
+                        "level",
+                        "rank",
+                        "type",
+                        "attribute",
+                        "battle",
+                        "damage",
+                    ]);
+                if is_also_or_and
+                    && !sub.location_semantics.has_rest_of_duel_duration
+                    && !is_instant_non_modifier
+                {
+                    if !sub.location_semantics.has_temporary_duration {
+                        sub.location_semantics.has_temporary_duration = true;
+                    }
+                    if active_leading_single_battle {
+                        sub.location_semantics.has_single_battle_duration = true;
+                    }
+                    if active_leading_until_snap
+                        && !sub_v.has_seq(&["for", "the", "rest", "of", "this", "turn"])
+                    {
+                        sub.location_semantics.has_until_end_snapshot_duration = true;
+                    }
+                } else if !is_also_or_and {
+                    active_leading_temp = false;
+                    active_leading_single_battle = false;
+                    active_leading_until_snap = false;
+                }
+            }
+        }
+
+        // Backward collective parenthetical duration (`(these effects last until ...)`).
+        let last_idx = resolution.sub_clauses.len() - 1;
+        let last_toks = slice_tokens_in_span(res_tokens, resolution.sub_clauses[last_idx].span);
+        let last_paren_v = ClauseTokenView::from_tokens_with_parens(last_toks);
+        let has_collective_paren_duration = last_toks.iter().any(|t| t.in_paren)
+            && last_paren_v.has_any_seq(&[
+                &["these", "effects", "last", "until"],
+                &["both", "effects", "last", "until"],
+                &["these", "changes", "last", "until"],
+            ]);
+        if has_collective_paren_duration
+            && resolution.sub_clauses[last_idx]
+                .location_semantics
+                .has_temporary_duration
+        {
+            let snap = resolution.sub_clauses[last_idx]
+                .location_semantics
+                .has_until_end_snapshot_duration;
+            let sb = resolution.sub_clauses[last_idx]
+                .location_semantics
+                .has_single_battle_duration;
+            for idx in (0..last_idx).rev() {
+                let next_is_also_or_and = resolution.sub_clauses[idx + 1]
+                    .leading_conjunction
+                    .as_ref()
+                    .is_some_and(|c| {
+                        matches!(c.kind, ConjunctionKind::Also | ConjunctionKind::And)
+                    });
+                if !next_is_also_or_and {
+                    break;
+                }
+                let prev = &mut resolution.sub_clauses[idx];
+                if !prev.location_semantics.has_rest_of_duel_duration {
+                    prev.location_semantics.has_temporary_duration = true;
+                    if snap {
+                        prev.location_semantics.has_until_end_snapshot_duration = true;
+                    }
+                    if sb {
+                        prev.location_semantics.has_single_battle_duration = true;
+                    }
+                }
+            }
         }
     }
 }
@@ -6482,7 +7267,9 @@ pub(crate) fn resolve_negate_scope(
         || scoped_has_seq(&["equip", "card"])
         || scoped_has_seq(&["equip", "cards"])
         || scoped_has_seq(&["field", "card"])
-        || scoped_has_seq(&["field", "cards"]);
+        || scoped_has_seq(&["field", "cards"])
+        || scoped_has_seq(&["pendulum", "zone"])
+        || scoped_has_seq(&["pendulum", "zones"]);
     let sub_has_mon = scoped_has_word("monster") || scoped_has_word("monsters");
     let sub_has_any_card = sub_view.has_unqualified_card_or_effect()
         || (!sub_has_st

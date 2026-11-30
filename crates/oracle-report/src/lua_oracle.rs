@@ -15770,6 +15770,18 @@ fn inspect_single_call_step(
                 if base == "Duel.SynchroSummon" {
                     summary.uses_synchro_summon = true;
                 }
+                if base == "aux.RemoveUntil" || base == "Auxiliary.RemoveUntil" {
+                    summary.has_reason_temporary = true;
+                    if args.get(7).is_some_and(|ret_arg| {
+                        let compact = expr_to_compact_string(ret_arg);
+                        matches!(
+                            compact.as_str(),
+                            "aux.DefaultFieldReturnOp" | "Auxiliary.DefaultFieldReturnOp"
+                        ) || expr_contains_ident(ret_arg, "ReturnToField")
+                    }) {
+                        summary.actions.insert("ReturnToField");
+                    }
+                }
                 if base == "Duel.SwapControl" {
                     summary.uses_swap_control = true;
                 } else if base == "Duel.GetControl"
@@ -27856,7 +27868,7 @@ fn record_visual_step(
     let to = step.to_zone.map(CanonicalZone::from_duel_zone);
 
     match step.timing {
-        StepTiming::Cost => {
+        StepTiming::Cost if step.sub_detail != SubActionDetail::TemporaryBanishReturn => {
             let is_zonal_cost = matches!(
                 step.action,
                 ActionKind::Move
@@ -27898,7 +27910,7 @@ fn record_visual_step(
                 profile.target_controllers.insert(sc);
             }
         }
-        StepTiming::Resolution => {
+        StepTiming::Resolution | StepTiming::Cost => {
             if step.sub_detail == SubActionDetail::ShuffleDeck {
                 profile.all_zones.insert(CanonicalZone::Deck);
                 return;

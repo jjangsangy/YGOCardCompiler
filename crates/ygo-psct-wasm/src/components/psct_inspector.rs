@@ -8,9 +8,10 @@ use ygo_psct_core::db::CardIndex;
 use ygo_psct_core::query::CardQuery;
 use ygo_psct_core::svg_card::ocg_circled_number;
 use ygo_psct_core::types::{
-    AnnotatedSpan, Block, CardData, CardDocument, ConjunctionKind, EntitySpan, ParsedSentence, Span,
+    AnnotatedSpan, Block, CardData, CardDocument, ConjunctionKind, EntitySpan, ParsedSentence,
+    RestrictionKind, Span,
 };
-use ygo_psct_core::visualizer::VisualStep;
+use ygo_psct_core::visualizer::{ScheduledPhaseSpec, VisualStep};
 
 #[derive(Clone, PartialEq)]
 pub struct IndexedSentence {
@@ -58,6 +59,10 @@ pub enum IndexedBlock {
     },
     RestrictionBlock {
         block_idx: usize,
+        kind: RestrictionKind,
+        span: Span,
+        step_start: usize,
+        step_count: usize,
         leaves: Vec<AnnotatedSpan>,
     },
     FlavorOrReminder {
@@ -201,9 +206,22 @@ pub fn index_blocks_with_offset(blocks: &[Block], cursor: &mut usize) -> Vec<Ind
                     trailing_sentences: indexed_trailing,
                 });
             }
-            Block::RestrictionBlock { leaves, .. } => {
+            Block::RestrictionBlock {
+                span,
+                kind,
+                leaves,
+                visual_steps,
+                ..
+            } => {
+                let step_start = *cursor;
+                let step_count = visual_steps.len();
+                *cursor += step_count;
                 out.push(IndexedBlock::RestrictionBlock {
                     block_idx,
+                    kind: *kind,
+                    span: *span,
+                    step_start,
+                    step_count,
                     leaves: leaves.clone(),
                 });
             }
@@ -257,14 +275,41 @@ pub(crate) fn is_step_range_active(
     false
 }
 
-fn short_conjunction_ruling_tag(kind: ConjunctionKind) -> &'static str {
+/// Maps a structured `RestrictionKind` to its `(badge_label, css_class)` pair (`B4-13`).
+pub(crate) const fn restriction_kind_badge(kind: RestrictionKind) -> (&'static str, &'static str) {
     match kind {
+        RestrictionKind::HardOncePerTurnUse => ("HOPT (Use)", "psct-badge-opt"),
+        RestrictionKind::HardOncePerTurnActivate => ("HOPT (Activate)", "psct-badge-opt"),
+        RestrictionKind::OncePerDuel => ("Once Per Duel", "psct-badge-opd"),
+        RestrictionKind::OncePerChain => ("Once Per Chain", "psct-badge-opc"),
+        RestrictionKind::SoftOncePerTurn => ("Soft OPT", "psct-badge-opt"),
+        RestrictionKind::OtherRestriction => ("Restriction", "psct-badge-restriction"),
+    }
+}
+
+pub(crate) fn short_conjunction_ruling_tag(
+    kind: ConjunctionKind,
+    delayed: Option<ScheduledPhaseSpec>,
+) -> std::borrow::Cow<'static, str> {
+    if let Some(sched) = delayed {
+        let tag = sched.short_tag();
+        return std::borrow::Cow::Owned(match kind {
+            ConjunctionKind::AndIfYouDo | ConjunctionKind::Then => {
+                format!("Delayed ({tag}) • A required")
+            }
+            ConjunctionKind::Also | ConjunctionKind::AlsoAfterThat => {
+                format!("Delayed ({tag}) • Independent")
+            }
+            ConjunctionKind::And => format!("Delayed ({tag}) • Both"),
+        });
+    }
+    std::borrow::Cow::Borrowed(match kind {
         ConjunctionKind::AndIfYouDo => "Same time • A required",
         ConjunctionKind::Then => "Then • A required",
         ConjunctionKind::Also => "Same time • Independent",
         ConjunctionKind::AlsoAfterThat => "After that • Independent",
         ConjunctionKind::And => "Same time • Both",
-    }
+    })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -496,6 +541,15 @@ pub fn PsctInspectorView(
                             code { class: "timing-word-pill", "also, after that" }
                             span { class: "timing-word-desc",
                                 "Happens one after another. Part B still happens even if Part A didn't."
+                            }
+                        }
+                        div {
+                            class: if highlighted_conj == Some(ConjunctionKind::And) { "timing-guide-item conj-row-active" } else { "timing-guide-item" },
+                            "data-conj-row": "And",
+                            onclick: move |_| active_conjunction.set(Some(ConjunctionKind::And)),
+                            code { class: "timing-word-pill", "and" }
+                            span { class: "timing-word-desc",
+                                "Happens at the same time. Both Part A and Part B are required."
                             }
                         }
                     }
@@ -846,16 +900,70 @@ pub fn PsctBlocksView(
                         }
                     }
                 }
-                IndexedBlock::RestrictionBlock { block_idx, leaves } => {
+                IndexedBlock::RestrictionBlock {
+                    block_idx,
+                    kind,
+                    span,
+                    step_start,
+                    step_count,
+                    leaves,
+                } => {
                     let raw = raw_text.clone();
                     let cname = card_name.clone();
+                    let (badge_label, badge_cls) = restriction_kind_badge(kind);
+                    let is_active = step_count > 0
+                        && is_step_range_active(
+                            &visual_steps,
+                            active_step_idx(),
+                            active_step_range(),
+                            step_start,
+                            step_count,
+                        );
+                    let blk_cls = if is_active {
+                        "psct-block psct-restriction clause-step-active"
+                    } else {
+                        "psct-block psct-restriction"
+                    };
+                    let steps_click = visual_steps.clone();
+                    let steps_hover = visual_steps.clone();
                     rsx! {
                         div {
-                            key: "block-{block_idx}",
-                            class: "psct-block psct-restriction",
-                            "data-block-idx": "{block_idx}",
+                            key: "blk-{block_idx}",
+                            class: "{blk_cls}",
+                            "data-restriction-kind": "{kind:?}",
+                            "data-step-start": "{step_start}",
+                            "data-step-count": "{step_count}",
+                            onclick: move |evt| {
+                                if step_count > 0 {
+                                    select_clause_step_range(
+                                        &evt,
+                                        &steps_click,
+                                        step_start,
+                                        step_count,
+                                        &mut is_playing,
+                                        &mut active_step_idx,
+                                        &mut active_step_range,
+                                        active_effect_span,
+                                        Some(span),
+                                    );
+                                }
+                            },
+                            onmouseenter: move |_| {
+                                if step_count > 0 {
+                                    hover_clause_step_range(
+                                        &steps_hover,
+                                        step_start,
+                                        step_count,
+                                        is_playing,
+                                        &mut active_step_idx,
+                                        &mut active_step_range,
+                                        active_effect_span,
+                                        Some(span),
+                                    );
+                                }
+                            },
                             if show_clause_badges {
-                                span { class: "psct-badge psct-badge-opt", "Once Per Turn" }
+                                span { class: "psct-badge {badge_cls}", "{badge_label}" }
                                 " "
                             }
                             PsctLeavesView {
@@ -1052,7 +1160,17 @@ pub fn PsctSentenceView(
                                 let conj_text = conj.span.slice(&raw_text).to_string();
                                 let timeline_str = format!("{:?}", conj_kind.timeline());
                                 let dep_str = format!("{:?}", conj_kind.dependency());
-                                let ruling_tag = short_conjunction_ruling_tag(conj_kind);
+                                let sub_delayed = sub
+                                    .visual_steps
+                                    .first()
+                                    .and_then(|st| st.phase_timing.delayed_execution)
+                                    .filter(|&sched| {
+                                        sub.visual_steps.iter().all(|st| {
+                                            st.phase_timing.delayed_execution == Some(sched)
+                                        })
+                                    });
+                                let ruling_tag =
+                                    short_conjunction_ruling_tag(conj_kind, sub_delayed);
                                 rsx! {
                                     span {
                                         class: "psct-conjunction",

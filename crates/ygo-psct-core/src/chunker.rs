@@ -520,9 +520,9 @@ fn match_banished_instead_after_optional_temporal(
         return true;
     }
     if tokens.get(k).is_some_and(|t| {
-        !t.in_paren && t.is_any_word(&["during", "until", "while", "this", "that", "in"])
+        !t.in_paren && t.is_any_word(&["during", "until", "while", "this", "that", "in", "for"])
     }) {
-        let limit = (k + 8).min(tokens.len());
+        let limit = (k + 12).min(tokens.len());
         k += 1;
         while k < limit {
             let t = &tokens[k];
@@ -598,6 +598,38 @@ pub(crate) fn is_gy_to_banish_redirect_clause(tokens: &[SpannedToken<'_>]) -> bo
                 && match_banished_instead_after_optional_temporal(tokens, j + 1)
             {
                 return true;
+            }
+        } else if is_banished_instead_at(tokens, i) {
+            // Passive-inverted GY-to-banish redirect:
+            // `"is/are banished instead of [going | being sent] to [det*] GY"`
+            // (`Bazoo the Soul-Devourer`, `Winged Kuriboh LV9`).
+            let after_instead = i + 3;
+            if tokens
+                .get(after_instead)
+                .is_some_and(|w| !w.in_paren && w.is_word("of"))
+            {
+                let mut j = after_instead + 1;
+                let scan_limit = (j + 8).min(tokens.len());
+                let mut saw_to = false;
+                while j < scan_limit {
+                    let wt = &tokens[j];
+                    if wt.in_paren {
+                        j += 1;
+                        continue;
+                    }
+                    if matches!(
+                        wt.tok,
+                        Token::Comma | Token::Period | Token::Semicolon | Token::Colon
+                    ) {
+                        break;
+                    }
+                    if wt.is_word("to") {
+                        saw_to = true;
+                    } else if saw_to && wt.tok == Token::Zone(DuelZone::GY) {
+                        return true;
+                    }
+                    j += 1;
+                }
             }
         }
     }
@@ -1359,19 +1391,84 @@ impl ChunkedSubClause {
             }
         }
 
+        let has_rest_of_duel_duration = {
+            let full_pv = ClauseTokenView::from_tokens_with_parens(tokens);
+            full_pv.has_any_seq(&[
+                &["for", "the", "rest", "of", "this", "duel"],
+                &["for", "the", "rest", "of", "the", "duel"],
+            ])
+        };
+        let is_rest_of_duel_slice = |sl: &[SpannedToken<'_>]| -> bool {
+            let pv = ClauseTokenView::from_tokens_with_parens(sl);
+            pv.has_any_seq(&[
+                &["for", "the", "rest", "of", "this", "duel"],
+                &["for", "the", "rest", "of", "the", "duel"],
+            ])
+        };
+        let has_this_or_that_battle_phase = |start: usize, end: usize| -> bool {
+            let mut idx = start;
+            while idx + 2 < end {
+                if !tokens[idx].in_paren
+                    && tokens[idx].is_any_word(&["this", "that"])
+                    && tokens[idx + 1].is_word("battle")
+                    && tokens[idx + 2].is_word("phase")
+                {
+                    let prev = idx.checked_sub(1).map(|p| &tokens[p]);
+                    let prev2 = idx.checked_sub(2).map(|p| &tokens[p]);
+                    let excluded = prev.is_some_and(|t| {
+                        t.is_any_word(&[
+                            "except",
+                            "of",
+                            "end",
+                            "ends",
+                            "skip",
+                            "skips",
+                            "conduct",
+                            "conducting",
+                        ])
+                    }) || (prev.is_some_and(|t| t.is_word("during"))
+                        && prev2.is_some_and(|t| t.is_word("except")));
+                    if !excluded {
+                        return true;
+                    }
+                }
+                idx += 1;
+            }
+            false
+        };
         let has_duration_oblique = self.predicates.iter().any(|frame| {
             frame.obliques.iter().any(|obl| {
-                obl.role == ObliqueRole::DurationOrTiming
-                    && tokens.get(obl.span.start as usize).is_some_and(|t| {
-                        t.is_word("until")
-                            || (t.is_word("for")
-                                && tokens
-                                    .get(obl.span.start as usize + 1)
-                                    .is_some_and(|n1| n1.is_word("the"))
-                                && tokens
-                                    .get(obl.span.start as usize + 2)
-                                    .is_some_and(|n2| n2.is_word("rest")))
-                    })
+                if obl.role != ObliqueRole::DurationOrTiming {
+                    return false;
+                }
+                let s = obl.span.start as usize;
+                let e = (obl.span.end as usize).min(tokens.len());
+                if s >= e {
+                    return false;
+                }
+                if (s > 0 && tokens[s - 1].is_word("except")) || tokens[s].is_word("except") {
+                    return false;
+                }
+                let obl_slice = &tokens[s..e];
+                if is_rest_of_duel_slice(obl_slice) {
+                    return false;
+                }
+                let ov = ClauseTokenView::from_tokens_with_parens(obl_slice);
+                ov.has_word("until")
+                    || has_this_or_that_battle_phase(s, e)
+                    || ov.has_any_seq(&[
+                        &["for", "the", "rest", "of", "this", "turn"],
+                        &["for", "the", "rest", "of", "the", "turn"],
+                        &["during", "the", "damage", "step"],
+                        &["during", "that", "damage", "calculation"],
+                        &["for", "that", "battle"],
+                        &["during", "that", "battle"],
+                        &["in", "that", "battle"],
+                        &["from", "that", "battle"],
+                        &["for", "this", "battle"],
+                        &["from", "this", "battle"],
+                        &["during", "this", "turn"],
+                    ])
             })
         });
         let has_leading_duration_framing = self.leading_conditions.iter().any(|c| {
@@ -1380,15 +1477,24 @@ impl ChunkedSubClause {
             if s >= e {
                 return false;
             }
-            let cv = ClauseTokenView::from_tokens(&tokens[s..e]);
+            if (s > 0 && tokens[s - 1].is_word("except")) || tokens[s].is_word("except") {
+                return false;
+            }
+            let c_slice = &tokens[s..e];
+            if is_rest_of_duel_slice(c_slice) {
+                return false;
+            }
+            let cv = ClauseTokenView::from_tokens(c_slice);
             (c.kind == ConditionChunkKind::Framing
                 && tokens.get(s).is_some_and(|t| {
                     !t.in_paren
                         && (t.is_word("until")
                             || (t.is_word("for")
                                 && tokens.get(s + 1).is_some_and(|n1| n1.is_word("the"))
-                                && tokens.get(s + 2).is_some_and(|n2| n2.is_word("rest"))))
+                                && tokens.get(s + 2).is_some_and(|n2| n2.is_word("rest"))
+                                && !cv.has_word("duel")))
                 }))
+                || has_this_or_that_battle_phase(s, e)
                 || cv.has_seq(&["for", "the", "rest", "of", "this", "turn"])
                 || cv.has_seq(&["for", "the", "rest", "of", "the", "turn"])
                 || cv.has_seq(&["until", "the", "end", "of", "this", "turn"])
@@ -1396,7 +1502,12 @@ impl ChunkedSubClause {
                 || cv.has_seq(&["until", "the", "end", "of", "the", "next", "turn"])
                 || cv.has_seq(&["during", "the", "battle", "phase", "this", "turn"])
                 || cv.has_seq(&["during", "the", "battle", "phase", "of", "this", "turn"])
+                || cv.has_seq(&["during", "the", "damage", "step", "only"])
+                || cv.has_seq(&["during", "that", "damage", "calculation"])
                 || cv.has_seq(&["for", "that", "battle"])
+                || cv.has_seq(&["during", "that", "battle"])
+                || cv.has_seq(&["from", "that", "battle"])
+                || cv.has_seq(&["from", "this", "battle"])
                 || cv.has_seq(&["during", "this", "turn"])
                 || cv.has_seq(&[
                     "until",
@@ -1412,12 +1523,35 @@ impl ChunkedSubClause {
                     && cv.has_any_word(&["battles", "attacks"])
                     && !cv.has_any_word(&["was", "were", "battled", "attacked"]))
         });
-        let main_tail = &tokens[(self.main_start as usize).min(tokens.len())..];
-        let ends_with_this_or_that_turn = main_tail.windows(2).any(|w| {
+        let main_start_idx = (self.main_start as usize).min(tokens.len());
+        let main_tail = &tokens[main_start_idx..];
+        let is_inside_filter_modifier = |abs_idx: usize| -> bool {
+            let in_mods = |mods: &[ModifierChunk]| {
+                mods.iter().any(|m| {
+                    matches!(
+                        m.kind,
+                        ModifierKind::RelativeClause | ModifierKind::ParticipialPassive
+                    ) && m.span.contains(abs_idx)
+                })
+            };
+            if in_mods(&self.subject.modifiers) {
+                return true;
+            }
+            self.predicates.iter().any(|frame| {
+                frame
+                    .inline_subject
+                    .as_ref()
+                    .is_some_and(|s| in_mods(&s.modifiers))
+                    || frame.object.as_ref().is_some_and(|o| in_mods(&o.modifiers))
+            })
+        };
+        let ends_with_this_or_that_turn = main_tail.windows(2).enumerate().any(|(rel, w)| {
+            let abs_idx = main_start_idx + rel;
             !w[0].in_paren
                 && !w[1].in_paren
                 && w[0].is_any_word(&["this", "that"])
                 && w[1].is_word("turn")
+                && !is_inside_filter_modifier(abs_idx)
         }) || main_tail.windows(4).any(|w| {
             !w[0].in_paren
                 && w[0].is_word("the")
@@ -1425,33 +1559,93 @@ impl ChunkedSubClause {
                 && w[2].is_word("you")
                 && w[3].is_any_word(&["activate", "activated"])
         });
-        let has_single_battle_duration = self.leading_conditions.iter().any(|c| {
-            let s = c.span.start as usize;
-            let e = (c.span.end as usize).min(tokens.len());
-            if s >= e {
-                return false;
-            }
-            let cv = ClauseTokenView::from_tokens(&tokens[s..e]);
+        let is_single_battle_slice = |sl: &[SpannedToken<'_>]| -> bool {
+            let cv = ClauseTokenView::from_tokens_with_parens(sl);
             cv.has_any_seq(&[
                 &["for", "that", "battle"],
                 &["during", "that", "battle"],
                 &["in", "that", "battle"],
+                &["from", "that", "battle"],
                 &["for", "this", "battle"],
+                &["from", "this", "battle"],
+                &["during", "the", "damage", "step"],
+                &["during", "that", "damage", "calculation"],
+                &["until", "the", "end", "of", "the", "damage", "step"],
+                &["during", "that", "battle", "phase"],
             ])
+        };
+        let has_single_battle_duration = self.leading_conditions.iter().any(|c| {
+            let s = c.span.start as usize;
+            let e = (c.span.end as usize).min(tokens.len());
+            s < e && is_single_battle_slice(&tokens[s..e])
+        }) || self.predicates.iter().any(|frame| {
+            frame.obliques.iter().any(|obl| {
+                obl.role == ObliqueRole::DurationOrTiming && {
+                    let s = obl.span.start as usize;
+                    let e = (obl.span.end as usize).min(tokens.len());
+                    s < e && is_single_battle_slice(&tokens[s..e])
+                }
+            })
         });
-        let has_temporary_duration =
-            has_duration_oblique || has_leading_duration_framing || ends_with_this_or_that_turn;
+        let has_main_battle_phase_duration = main_tail.windows(3).enumerate().any(|(rel, w)| {
+            let abs_idx = main_start_idx + rel;
+            if w[0].in_paren
+                || w[1].in_paren
+                || w[2].in_paren
+                || !w[0].is_any_word(&["this", "that"])
+                || !w[1].is_word("battle")
+                || !w[2].is_word("phase")
+                || is_inside_filter_modifier(abs_idx)
+            {
+                return false;
+            }
+            let prev = abs_idx.checked_sub(1).map(|p| &tokens[p]);
+            let prev2 = abs_idx.checked_sub(2).map(|p| &tokens[p]);
+            !(prev.is_some_and(|t| {
+                t.is_any_word(&[
+                    "except",
+                    "of",
+                    "end",
+                    "ends",
+                    "skip",
+                    "skips",
+                    "conduct",
+                    "conducting",
+                ])
+            }) || (prev.is_some_and(|t| t.is_word("during"))
+                && prev2.is_some_and(|t| t.is_word("except"))))
+        });
+        let has_temporary_duration = !has_rest_of_duel_duration
+            && (has_duration_oblique
+                || has_leading_duration_framing
+                || ends_with_this_or_that_turn
+                || has_main_battle_phase_duration);
         let has_until_end_snapshot_duration = {
-            let full_v = ClauseTokenView::from_tokens(tokens);
-            full_v.has_any_seq(&[
+            let full_v = ClauseTokenView::from_tokens_with_parens(tokens);
+            (full_v.has_any_seq(&[
                 &["until", "the", "end", "of", "this", "turn"],
                 &["until", "the", "end", "of", "the", "battle", "phase"],
                 &["until", "the", "end", "of", "the", "damage", "step"],
                 &["until", "the", "end", "of", "your", "opponent's", "turn"],
-            ]) && !full_v.has_any_seq(&[
-                &["for", "the", "rest", "of", "this", "turn"],
-                &["for", "the", "rest", "of", "the", "turn"],
-            ])
+            ]) || (full_v.has_seq(&["until", "the", "end", "phase"])
+                && !full_v.has_any_seq(&[
+                    &["until", "the", "end", "phase", "of", "the", "next", "turn"],
+                    &[
+                        "until",
+                        "the",
+                        "end",
+                        "phase",
+                        "of",
+                        "your",
+                        "opponent's",
+                        "next",
+                        "turn",
+                    ],
+                ])))
+                && !full_v.has_any_seq(&[
+                    &["for", "the", "rest", "of", "this", "turn"],
+                    &["for", "the", "rest", "of", "the", "turn"],
+                ])
         };
         let targets_face_up_cards = {
             let mv = ClauseTokenView::from_tokens(main_tail);
@@ -1852,6 +2046,7 @@ impl ChunkedSubClause {
             has_temporary_duration,
             has_single_battle_duration,
             has_until_end_snapshot_duration,
+            has_rest_of_duel_duration,
             targets_face_up_cards,
             has_when_condition_prefix,
             restricted_sent_from_zones_mask,
@@ -2693,7 +2888,22 @@ impl ChunkedSubClause {
 
         let is_excisable_modifier = |m: &ModifierChunk| -> bool {
             match m.kind {
-                ModifierKind::ParticipialPassive | ModifierKind::ExclusionExcept => true,
+                ModifierKind::ExclusionExcept => true,
+                ModifierKind::ParticipialPassive => {
+                    // A participle immediately governed by a finite passive auxiliary (`"is sent"`,
+                    // `"are destroyed"`, `"is also banished"`, e.g. `Sinful Spoils of Doom - Rciela`)
+                    // is a coordinated finite passive predicate, never a post-nominal modifier.
+                    let s = m.span.start as usize;
+                    let preceded_by_passive_aux = (s >= 1
+                        && !tokens[s - 1].in_paren
+                        && tokens[s - 1].is_any_word(&["is", "are"]))
+                        || (s >= 2
+                            && !tokens[s - 2].in_paren
+                            && tokens[s - 2].is_any_word(&["is", "are"])
+                            && !tokens[s - 1].in_paren
+                            && tokens[s - 1].is_word("also"));
+                    !preceded_by_passive_aux
+                }
                 ModifierKind::RelativeClause => {
                     let s = m.span.start as usize;
                     let e = (m.span.end as usize).min(tokens.len());
@@ -2762,6 +2972,7 @@ impl ChunkedSubClause {
                         excluded_ranges.push(obl.span);
                     }
                 } else if obl.role.is_duration_or_timing()
+                    && s > 1
                     && s < tokens.len()
                     && tokens[s].is_word("but")
                     && is_subordinate_modifier_start(tokens, s)
@@ -3120,28 +3331,52 @@ fn parse_leading_conditions(tokens: &[SpannedToken<'_>]) -> (Vec<ConditionChunk>
                     .is_some_and(|n1| n1.is_any_word(&["that", "this"]))
                     && slice.get(2).is_some_and(|n2| n2.is_word("battle")));
             if is_timing_or_for_each {
-                // Comma-less duration prefix (`"for the rest of this turn you cannot Special Summon..."`
-                // or `"until the end of this turn you cannot..."`): terminate the framing chunk right
-                // after `"turn"` / `"duel"` instead of swallowing a main predicate up to a later comma.
-                let is_unpunctuated_duration = slice.len() > 6
+                // Comma-less duration prefix (`"for the rest of this turn [after this card resolves] you cannot..."`
+                // or `"until the end of [this | the next | your opponent's [next]] turn you cannot..."`):
+                // terminate the framing chunk cleanly after `"turn"` / `"duel"` (plus optional `"after this card resolves"`)
+                // instead of swallowing a main predicate up to a later comma.
+                let unpunctuated_dur_end = if slice.len() > 6
                     && slice[1].is_word("the")
                     && slice[3].is_word("of")
-                    && slice[4].is_any_word(&["this", "the"])
-                    && slice[6].tok != Token::Comma
-                    && ((slice[0].is_word("for")
-                        && slice[2].is_word("rest")
-                        && slice[5].is_any_word(&["turn", "duel"]))
-                        || (slice[0].is_word("until")
-                            && slice[2].is_word("end")
-                            && slice[5].is_word("turn")));
-                if is_unpunctuated_duration {
+                    && ((slice[0].is_word("for") && slice[2].is_word("rest"))
+                        || (slice[0].is_word("until") && slice[2].is_word("end")))
+                {
+                    let scan_max = slice.len().min(10);
+                    let mut found_end = None;
+                    for ti in 4..scan_max {
+                        if slice[ti].tok == Token::Comma {
+                            break;
+                        }
+                        if slice[ti].is_any_word(&["turn", "duel"]) {
+                            let mut end = ti + 1;
+                            // Optional trailing `"after this card resolves"` without comma
+                            if slice.get(end).is_some_and(|w| w.is_word("after"))
+                                && slice.get(end + 1).is_some_and(|w| w.is_word("this"))
+                                && slice
+                                    .get(end + 2)
+                                    .is_some_and(|w| w.is_any_word(&["card", "effect"]))
+                                && slice.get(end + 3).is_some_and(|w| w.is_word("resolves"))
+                            {
+                                end += 4;
+                            }
+                            if slice.get(end).is_some_and(|w| w.tok != Token::Comma) {
+                                found_end = Some(end);
+                            }
+                            break;
+                        }
+                    }
+                    found_end
+                } else {
+                    None
+                };
+                if let Some(dur_end) = unpunctuated_dur_end {
                     chunks.push(build_condition_chunk(
                         tokens,
                         cur,
-                        cur + 6,
+                        cur + dur_end,
                         ConditionChunkKind::Framing,
                     ));
-                    cur += 6;
+                    cur += dur_end;
                     continue;
                 }
                 if let Some(comma_idx) = slice[..slice.len().min(16)]
@@ -6950,10 +7185,12 @@ fn match_post_nominal_object_modifier_at(
                     if !next_is_quoted_or_conj {
                         break;
                     }
-                } else if ct.is_any_word(&[
-                    "from", "to", "into", "onto", "in", "on", "as", "until", "unless", "during",
-                    "equal", "equals", "but",
-                ]) || ct.tok == Token::Including
+                } else if !(end == idx + 1
+                    && ct.is_any_word(&["during", "in", "on", "from", "by", "until"]))
+                    && (ct.is_any_word(&[
+                        "from", "to", "into", "onto", "in", "on", "as", "until", "unless",
+                        "during", "equal", "equals", "but",
+                    ]) || ct.tok == Token::Including)
                 {
                     break;
                 }
@@ -7282,7 +7519,8 @@ fn parse_frame_object_and_obliques(
     let mut obliques: Vec<ObliqueChunk> = Vec::new();
     let mut extraposed_modifiers: Vec<ModifierChunk> = Vec::new();
 
-    // 1. Scan for parenthetical `(from ...)` source obliques anywhere in `frame_start..frame_end`
+    // 1. Scan for parenthetical `(from ...)` source obliques and parenthetical duration obliques
+    //    (`(until ...)`, `(for the rest of ...)`, `(these effects last until ...)`) anywhere in `frame_start..frame_end`.
     let mut p_idx = frame_start;
     while p_idx < frame_end {
         if tokens[p_idx].in_paren && tokens[p_idx].is_word("from") {
@@ -7298,6 +7536,33 @@ fn parse_frame_object_and_obliques(
                 effective_actor,
                 clause_mentions_opponent,
             ));
+            p_idx = p_end;
+        } else if tokens[p_idx].in_paren
+            && (tokens[p_idx].is_word("until")
+                || (tokens[p_idx].is_word("for")
+                    && tokens
+                        .get(p_idx + 1)
+                        .is_some_and(|n1| n1.in_paren && n1.is_word("the"))
+                    && tokens
+                        .get(p_idx + 2)
+                        .is_some_and(|n2| n2.in_paren && n2.is_word("rest")))
+                || (tokens[p_idx].is_any_word(&["this", "these"])
+                    && tokens
+                        .get(p_idx + 1)
+                        .is_some_and(|n1| n1.in_paren && n1.is_any_word(&["effect", "effects"]))
+                    && tokens
+                        .get(p_idx + 2)
+                        .is_some_and(|n2| n2.in_paren && n2.is_any_word(&["last", "lasts"]))))
+        {
+            let p_start = p_idx;
+            let mut p_end = p_idx + 1;
+            while p_end < frame_end && tokens[p_end].in_paren {
+                p_end += 1;
+            }
+            obliques.push(ObliqueChunk {
+                span: TokenRange::new(p_start, p_end),
+                role: ObliqueRole::DurationOrTiming,
+            });
             p_idx = p_end;
         } else {
             p_idx += 1;

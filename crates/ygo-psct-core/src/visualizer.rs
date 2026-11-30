@@ -112,6 +112,8 @@ pub enum SubActionDetail {
     DeclareCardOrType,
     MoveMonsterZone,
     SkipPhaseOrTurn,
+    CannotConductPhase,
+    AdvanceToPhase,
     ActivateFromHandRule,
     ShuffleDeck,
     WinDuel,
@@ -213,20 +215,211 @@ impl DuelPhase {
     }
 }
 
-/// Structured phase/turn timing metadata for phase skips, Battle Phase stops,
-/// delayed Standby/End Phase triggers, and turn-countdown win conditions.
+/// Boundary within a turn phase (`During`, `At the start of`, `At the end of`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+pub enum PhaseBoundary {
+    #[default]
+    During,
+    StartOf,
+    EndOf,
+}
+
+/// Whose turn a scheduled phase or phase restriction belongs to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+pub enum PhaseTurnOwner {
+    #[default]
+    Unspecified,
+    Player,
+    Opponent,
+    Both,
+}
+
+/// Turn offset relative to the current turn (`this turn`, `next turn`, `2nd`/`3rd` turn/phase).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+pub enum TurnOffset {
+    #[default]
+    Unspecified,
+    CurrentTurn,
+    NextTurn,
+    Ordinal(u8),
+}
+
+impl TurnOffset {
+    pub fn short_prefix(self) -> String {
+        match self {
+            TurnOffset::Unspecified | TurnOffset::CurrentTurn => String::new(),
+            TurnOffset::NextTurn => "NEXT ".to_string(),
+            TurnOffset::Ordinal(n) => format!("{} ", format_ordinal_upper(n)),
+        }
+    }
+
+    pub fn micro_badge(self) -> Option<String> {
+        match self {
+            TurnOffset::NextTurn => Some("+1".to_string()),
+            TurnOffset::Ordinal(n) => Some(format_ordinal_upper(n)),
+            TurnOffset::Unspecified | TurnOffset::CurrentTurn => None,
+        }
+    }
+}
+
+#[inline]
+pub fn format_ordinal_upper(n: u8) -> String {
+    let suffix = match (n % 100, n % 10) {
+        (11..=13, _) => "TH",
+        (_, 1) => "ST",
+        (_, 2) => "ND",
+        (_, 3) => "RD",
+        _ => "TH",
+    };
+    format!("{n}{suffix}")
+}
+
+/// Fully structured phase timing marker (phase + boundary + turn owner + turn offset + recurrence).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct ScheduledPhaseSpec {
+    pub phase: DuelPhase,
+    #[serde(default)]
+    pub is_any_main: bool,
+    #[serde(default)]
+    pub boundary: PhaseBoundary,
+    #[serde(default)]
+    pub turn_owner: PhaseTurnOwner,
+    #[serde(default)]
+    pub turn_offset: TurnOffset,
+    #[serde(default)]
+    pub is_recurring: bool,
+}
+
+impl ScheduledPhaseSpec {
+    #[inline]
+    pub const fn simple(phase: DuelPhase) -> Self {
+        Self {
+            phase,
+            is_any_main: false,
+            boundary: PhaseBoundary::During,
+            turn_owner: PhaseTurnOwner::Unspecified,
+            turn_offset: TurnOffset::Unspecified,
+            is_recurring: false,
+        }
+    }
+
+    /// Compact uppercase HUD label, e.g., `"EP"`, `"MP"`, `"NEXT EP"`, `"OPP NEXT EP"`, `"2ND SP"`, `"OPP 3RD EP"`, `"BP END"`.
+    pub fn short_tag(&self) -> String {
+        let mut out = String::with_capacity(16);
+        match self.turn_owner {
+            PhaseTurnOwner::Opponent => out.push_str("OPP "),
+            PhaseTurnOwner::Both => out.push_str("BOTH "),
+            PhaseTurnOwner::Player | PhaseTurnOwner::Unspecified => {}
+        }
+        match self.turn_offset {
+            TurnOffset::NextTurn => out.push_str("NEXT "),
+            TurnOffset::Ordinal(n) => {
+                out.push_str(&format_ordinal_upper(n));
+                out.push(' ');
+            }
+            TurnOffset::Unspecified | TurnOffset::CurrentTurn => {}
+        }
+        if self.phase == DuelPhase::Main1 && self.is_any_main {
+            out.push_str("MP");
+        } else {
+            out.push_str(self.phase.short_label());
+        }
+        match self.boundary {
+            PhaseBoundary::StartOf => out.push_str(" START"),
+            PhaseBoundary::EndOf => out.push_str(" END"),
+            PhaseBoundary::During => {}
+        }
+        out
+    }
+}
+
+/// Structured temporary duration expiry for an immediate modifier, banish, or control shift.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum DurationExpirySpec {
+    EndOfCurrentTurn,
+    EndOfNextTurn,
+    Phase(ScheduledPhaseSpec),
+    DamageStep,
+    SingleBattle,
+    RestOfDuel,
+}
+
+impl DurationExpirySpec {
+    #[inline]
+    pub const fn is_temporary(self) -> bool {
+        !matches!(self, DurationExpirySpec::RestOfDuel)
+    }
+
+    #[inline]
+    pub const fn phase(self) -> Option<DuelPhase> {
+        match self {
+            DurationExpirySpec::Phase(spec) => Some(spec.phase),
+            DurationExpirySpec::EndOfCurrentTurn | DurationExpirySpec::EndOfNextTurn => {
+                Some(DuelPhase::End)
+            }
+            DurationExpirySpec::DamageStep | DurationExpirySpec::SingleBattle => {
+                Some(DuelPhase::Battle)
+            }
+            DurationExpirySpec::RestOfDuel => None,
+        }
+    }
+
+    pub fn short_tag(self) -> String {
+        match self {
+            DurationExpirySpec::EndOfCurrentTurn => "TURN END".to_string(),
+            DurationExpirySpec::EndOfNextTurn => "NEXT TURN END".to_string(),
+            DurationExpirySpec::Phase(spec) => spec.short_tag(),
+            DurationExpirySpec::DamageStep => "DMG STEP".to_string(),
+            DurationExpirySpec::SingleBattle => "BATTLE".to_string(),
+            DurationExpirySpec::RestOfDuel => "REST OF DUEL".to_string(),
+        }
+    }
+
+    pub fn return_pill_label(self) -> String {
+        match self {
+            DurationExpirySpec::Phase(spec) => format!("{} ↩", spec.short_tag()),
+            DurationExpirySpec::EndOfCurrentTurn => "EP ↩".to_string(),
+            DurationExpirySpec::EndOfNextTurn => "NEXT EP ↩".to_string(),
+            DurationExpirySpec::DamageStep => "DS ↩".to_string(),
+            DurationExpirySpec::SingleBattle => "BATTLE ↩".to_string(),
+            DurationExpirySpec::RestOfDuel => "DUEL".to_string(),
+        }
+    }
+}
+
+/// Structured phase/turn timing metadata separating:
+/// - phase manipulation targets (`SkipPhaseOrTurn`, `CannotConductPhase`, `AdvanceToPhase`, `EndBattlePhase`),
+/// - activation phase windows (`During the Standby Phase:`),
+/// - delayed scheduled executions (`destroy it during your opponent's next End Phase`),
+/// - temporary duration expiries (`until the end of this turn`, `until the End Phase`), and
+/// - turn countdowns (`20 turns`, `2nd Standby Phase`, `opponent's 3rd End Phase`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 pub struct PhaseTimingSpec {
-    /// Phase skipped by `SkipPhaseOrTurn` or terminated by `EndBattlePhase`.
+    /// Phase targeted by `SkipPhaseOrTurn`, `CannotConductPhase`, `AdvanceToPhase`, or `EndBattlePhase`.
     #[serde(default)]
     pub target_phase: Option<DuelPhase>,
+    /// `true` when unqualified `"Main Phase"` (either Main Phase 1 or 2) is targeted.
+    #[serde(default)]
+    pub target_phase_is_any_main: bool,
     /// `true` when the effect skips an entire turn rather than a single phase.
     #[serde(default)]
     pub skips_whole_turn: bool,
-    /// Delayed resolution/trigger phase marker (e.g., Standby Phase on Snatch Steal, End Phase on Destiny Board).
+    /// Optional multi-phase skip count (e.g., `"next 2 Draw Phases"` -> `Some(2)`).
     #[serde(default)]
-    pub delayed_phase: Option<DuelPhase>,
-    /// Optional turn countdown target (e.g., `20` on Final Countdown).
+    pub skip_count: Option<u8>,
+    /// Turn offset of the targeted phase manipulation (`this turn`, `next turn`, `Ordinal`).
+    #[serde(default)]
+    pub target_turn_offset: TurnOffset,
+    /// Activation phase window extracted strictly from Condition (`:`) clauses (`During the Standby Phase:`).
+    #[serde(default)]
+    pub activation_window: Option<ScheduledPhaseSpec>,
+    /// Future scheduled resolution timing for THIS specific step (`destroy it during your opponent's next End Phase`).
+    #[serde(default)]
+    pub delayed_execution: Option<ScheduledPhaseSpec>,
+    /// Expiry boundary for an immediate temporary modifier, control shift, or temporary banish (`until the end of this turn`, `until the End Phase`).
+    #[serde(default)]
+    pub duration_expiry: Option<DurationExpirySpec>,
+    /// Optional turn countdown target (e.g., `20` on Final Countdown, `2` on Gold Sarcophagus, `3` on Swords of Revealing Light).
     #[serde(default)]
     pub turn_countdown: Option<u8>,
 }
@@ -431,17 +624,60 @@ pub const fn describe_conjunction_badge(conj: Option<ConjunctionKind>) -> &'stat
 pub fn build_conjunction_playback_frames(steps: &[VisualStep]) -> Vec<PlaybackFrame> {
     let mut frames: Vec<PlaybackFrame> = Vec::new();
     for (idx, step) in steps.iter().enumerate() {
-        let is_companion = matches!(
-            step.sub_detail,
-            SubActionDetail::CompanionMaterialMove | SubActionDetail::TemporaryBanishReturn
-        );
+        let is_temp_banish_start = step.sub_detail == SubActionDetail::TemporaryBanishUntilEndPhase;
+        let is_temp_banish_return = step.sub_detail == SubActionDetail::TemporaryBanishReturn;
+        let is_companion_material = step.sub_detail == SubActionDetail::CompanionMaterialMove;
         let can_merge = frames.last().is_some_and(|prev| {
-            step.timing == StepTiming::Resolution
-                && prev
+            // Never merge across a sentence or effect block boundary (`B4-03`).
+            if step.starts_new_sentence {
+                return false;
+            }
+            if is_temp_banish_return {
+                // Strictly pair boomerang return steps with their owning `TemporaryBanishUntilEndPhase`
+                // frame (including dual-zone banishes like `PSY-Framelord Omega`, Cost or Resolution),
+                // never merging onto unrelated steps (`B2-07`, `B4-02`).
+                return prev.steps.iter().all(|s| {
+                    s.timing == step.timing
+                        && matches!(
+                            s.sub_detail,
+                            SubActionDetail::TemporaryBanishUntilEndPhase
+                                | SubActionDetail::TemporaryBanishReturn
+                        )
+                });
+            }
+            // Section 4A.3 temporary-banish scoping (`B4-02`): allow sibling sub-steps of the
+            // same multi-zone temporary banish (`PSY-Framelord Omega`) to share one frame, but
+            // isolate temporary banish + return from unrelated immediate sibling steps before or after it.
+            if is_temp_banish_start {
+                return step.is_subclause_sibling
+                    && prev.steps.iter().all(|s| {
+                        s.timing == step.timing
+                            && s.sub_detail == SubActionDetail::TemporaryBanishUntilEndPhase
+                    });
+            }
+            if prev
+                .steps
+                .iter()
+                .any(|s| s.sub_detail == SubActionDetail::TemporaryBanishUntilEndPhase)
+            {
+                return false;
+            }
+            if step.timing != StepTiming::Resolution
+                || !prev
                     .steps
                     .first()
                     .is_some_and(|s| s.timing == StepTiming::Resolution)
-                && (is_simultaneous_conjunction(step.conjunction) || is_companion)
+            {
+                return false;
+            }
+            if !(is_simultaneous_conjunction(step.conjunction) || is_companion_material) {
+                return false;
+            }
+            // Enforce temporal schedule compatibility: never merge immediate and delayed steps,
+            // nor two steps scheduled for different phases/turn offsets/owners.
+            prev.steps.first().is_some_and(|first| {
+                first.phase_timing.delayed_execution == step.phase_timing.delayed_execution
+            })
         });
         match can_merge {
             true => {
@@ -449,24 +685,36 @@ pub fn build_conjunction_playback_frames(steps: &[VisualStep]) -> Vec<PlaybackFr
                     prev.indices.push(idx);
                     prev.steps.push(step.clone());
                     if let Some(conj) = step.conjunction {
-                        prev.timeline_label = match conj {
-                            ConjunctionKind::AndIfYouDo => {
-                                "SIMULTANEOUS (, and if you do, • A Required for B)".to_string()
-                            }
-                            _ => "SIMULTANEOUS (, also • Independent)".to_string(),
-                        };
+                        if let Some(sched) = prev.steps[0].phase_timing.delayed_execution {
+                            prev.timeline_label =
+                                format!("DELAYED • {} • Simultaneous", sched.short_tag());
+                        } else {
+                            prev.timeline_label = match conj {
+                                ConjunctionKind::AndIfYouDo => {
+                                    "SIMULTANEOUS (, and if you do, • A Required for B)".to_string()
+                                }
+                                ConjunctionKind::And => {
+                                    "SIMULTANEOUS (and • Both Required)".to_string()
+                                }
+                                _ => "SIMULTANEOUS (, also • Independent)".to_string(),
+                            };
+                        }
                     }
                 }
             }
             false => {
-                let timeline_label = match step.conjunction {
-                    Some(ConjunctionKind::Then) => {
-                        "SEQUENTIAL (, then • A Required for B)".to_string()
+                let timeline_label = if let Some(sched) = step.phase_timing.delayed_execution {
+                    format!("DELAYED • {}", sched.short_tag())
+                } else {
+                    match step.conjunction {
+                        Some(ConjunctionKind::Then) => {
+                            "SEQUENTIAL (, then • A Required for B)".to_string()
+                        }
+                        Some(ConjunctionKind::AlsoAfterThat) => {
+                            "SEQUENTIAL (, also, after that, • Independent)".to_string()
+                        }
+                        _ => format!("{} STEP", step.timing.upper_label()),
                     }
-                    Some(ConjunctionKind::AlsoAfterThat) => {
-                        "SEQUENTIAL (, also, after that, • Independent)".to_string()
-                    }
-                    _ => format!("{} STEP", step.timing.upper_label()),
                 };
                 frames.push(PlaybackFrame {
                     indices: vec![idx],
@@ -564,6 +812,11 @@ pub struct VisualStep {
     /// Structured stat axis (`Atk`, `Def`, `AtkDef`, or `Unknown`) for `ChangeStat` steps.
     #[serde(default)]
     pub stat_axis: StatAxis,
+    /// `true` when this step is the first `VisualStep` emitted by a `ParsedSentence` or standalone
+    /// `Block` (`SummonCondition` / `InherentSummon` / `RestrictionBlock`), establishing a hard
+    /// sentence/effect boundary so `build_conjunction_playback_frames` never merges across sentences (`B4-03`).
+    #[serde(default)]
+    pub starts_new_sentence: bool,
 }
 
 /// Returns true if `step` is a pre-semicolon `StepTiming::Cost` returning a non-self card to the hand.
@@ -1206,6 +1459,12 @@ pub(crate) fn populate_visual_steps_with_tokens(
                             &mut inherited_ctx,
                         );
                     }
+                    propagate_block_duration_continuations(
+                        all_tokens,
+                        sentences,
+                        bullets,
+                        trailing_sentences,
+                    );
                     let next_pool_zones = if !inherited_ctx.anaphoric_source_zones.is_empty() {
                         ZoneSet::from_slice(&inherited_ctx.anaphoric_source_zones)
                     } else {
@@ -1333,6 +1592,16 @@ pub(crate) fn populate_visual_steps_with_tokens(
                         }
                     }
                 }
+                Block::RestrictionBlock {
+                    span, visual_steps, ..
+                } => {
+                    let r_toks = slice_tokens_in_span(all_tokens, *span);
+                    if let Some(step) =
+                        extract_cannot_conduct_phase_step_from_tokens(raw_text, r_toks)
+                    {
+                        visual_steps.push(step);
+                    }
+                }
                 _ => {}
             }
         }
@@ -1383,6 +1652,49 @@ pub(crate) fn populate_visual_steps_with_tokens(
                     }
                     _ => {}
                 }
+            }
+        }
+
+        // Stamp hard sentence/block start boundaries on the first emitted `VisualStep` of every
+        // `ParsedSentence` and standalone `Block` so `build_conjunction_playback_frames` never
+        // merges steps across sentences or distinct `NumberedEffect` blocks (`B4-03`).
+        for block in blocks.iter_mut() {
+            match block {
+                Block::SummonCondition { visual_steps, .. }
+                | Block::InherentSummon { visual_steps, .. }
+                | Block::RestrictionBlock { visual_steps, .. } => {
+                    if let Some(first) = visual_steps.first_mut() {
+                        first.starts_new_sentence = true;
+                    }
+                }
+                Block::NumberedEffect {
+                    sentences,
+                    bullets,
+                    trailing_sentences,
+                    ..
+                } => {
+                    for sent in sentences
+                        .iter_mut()
+                        .chain(bullets.iter_mut().flat_map(|b| b.all_sentences_mut()))
+                        .chain(trailing_sentences.iter_mut())
+                    {
+                        if let Some(first_cost) = sent
+                            .cost_or_target
+                            .as_mut()
+                            .and_then(|c| c.visual_steps.first_mut())
+                        {
+                            first_cost.starts_new_sentence = true;
+                        } else if let Some(first_res) = sent
+                            .resolution
+                            .sub_clauses
+                            .iter_mut()
+                            .find_map(|sub| sub.visual_steps.first_mut())
+                        {
+                            first_res.starts_new_sentence = true;
+                        }
+                    }
+                }
+                _ => {}
             }
         }
     }
@@ -2179,6 +2491,7 @@ fn extract_inherent_summon_steps(
             targets_field_spell_zone: false,
             is_summon_time_stat_setter: false,
             stat_axis: StatAxis::Unknown,
+            starts_new_sentence: false,
         });
     }
 
@@ -3119,6 +3432,152 @@ fn has_non_comparative_demonstrative_anaphora(tokens: &[SpannedToken<'_>]) -> bo
     false
 }
 
+/// Propagates temporary `duration_expiry` across structured multi-sentence relationships inside
+/// a `NumberedEffect` block (`B1-03` / `B1-10`):
+/// 1. Trailing duration-only continuation sentences (`"These changes last until the end of this turn."`,
+///    `"These effects last until the end of this turn."`, `"This change lasts until ..."`) back onto
+///    duration-eligible modifier steps in the immediately preceding sentence (`Number 52: Diamond Crab King`,
+///    `Mist Bird Clausolas`, `Riryoku`, `Starving Venom Wing Dragon`, etc.).
+/// 2. Modal preamble sentences with a temporary duration (`"Apply these effects ... until the end of this turn."`,
+///    e.g., `Forbidden Crown`, `Planckton`) onto duration-eligible modifier steps inside their `●` bullets.
+fn propagate_block_duration_continuations(
+    all_tokens: &[SpannedToken<'_>],
+    sentences: &mut [ParsedSentence],
+    bullets: &mut [crate::types::ModalBullet],
+    trailing_sentences: &mut [ParsedSentence],
+) {
+    let is_eligible = |st: &VisualStep| -> bool {
+        matches!(
+            st.action,
+            ActionKind::ChangeStat
+                | ActionKind::ChangeLevelRankScale
+                | ActionKind::Negate
+                | ActionKind::CopyOrChangeProperty
+                | ActionKind::ChangeControl
+                | ActionKind::ChangePosition
+                | ActionKind::BattleModifier
+        ) && st.sub_detail != SubActionDetail::EndBattlePhase
+            && st.phase_timing.delayed_execution.is_none()
+    };
+
+    let parse_trailing_duration_only = |sent: &ParsedSentence| -> Option<DurationExpirySpec> {
+        if sent.is_activated() {
+            return None;
+        }
+        let has_steps = sent
+            .resolution
+            .sub_clauses
+            .iter()
+            .any(|sc| !sc.visual_steps.is_empty());
+        if has_steps {
+            return None;
+        }
+        let toks = slice_tokens_in_span(all_tokens, sent.span);
+        let view = ClauseTokenView::from_tokens_with_parens(toks);
+        let is_duration_cont = view.has_any_seq(&[
+            &["these", "changes", "last", "until"],
+            &["these", "effects", "last", "until"],
+            &["this", "change", "lasts", "until"],
+            &["this", "effect", "lasts", "until"],
+            &["both", "effects", "last", "until"],
+            &["that", "effect", "lasts", "until"],
+            &["those", "effects", "last", "until"],
+            &["these", "changes", "last", "for"],
+            &["these", "effects", "last", "for"],
+            &["this", "change", "lasts", "for"],
+            &["this", "effect", "lasts", "for"],
+        ]);
+        if !is_duration_cont {
+            return None;
+        }
+        parse_duration_expiry_in_view(&view, ActionKind::ChangeStat, SubActionDetail::None)
+            .filter(|d| d.is_temporary())
+    };
+
+    let backfill_sentence = |target: &mut ParsedSentence, exp: DurationExpirySpec| {
+        for sub in &mut target.resolution.sub_clauses {
+            if sub.location_semantics.has_rest_of_duel_duration {
+                continue;
+            }
+            for st in &mut sub.visual_steps {
+                if st.phase_timing.duration_expiry.is_none() && is_eligible(st) {
+                    st.phase_timing.duration_expiry = Some(exp);
+                }
+            }
+        }
+    };
+
+    // 1. Trailing duration-only continuation sentences within `sentences`
+    for i in 1..sentences.len() {
+        if let Some(exp) = parse_trailing_duration_only(&sentences[i]) {
+            backfill_sentence(&mut sentences[i - 1], exp);
+        }
+    }
+    // Also handle duration-only continuations inside each bullet's `trailing_sentences`
+    for bullet in bullets.iter_mut() {
+        if let Some(first_trail) = bullet.trailing_sentences.first() {
+            if let Some(exp) = parse_trailing_duration_only(first_trail) {
+                backfill_sentence(&mut bullet.sentence, exp);
+            }
+        }
+        for i in 1..bullet.trailing_sentences.len() {
+            if let Some(exp) = parse_trailing_duration_only(&bullet.trailing_sentences[i]) {
+                backfill_sentence(&mut bullet.trailing_sentences[i - 1], exp);
+            }
+        }
+    }
+    // And trailing sentences after bullets (`trailing_sentences`)
+    if let Some(first_trail) = trailing_sentences.first() {
+        if let Some(exp) = parse_trailing_duration_only(first_trail) {
+            if !bullets.is_empty() {
+                for bullet in bullets.iter_mut() {
+                    for s in bullet.all_sentences_mut() {
+                        backfill_sentence(s, exp);
+                    }
+                }
+            } else if let Some(last_s) = sentences.last_mut() {
+                backfill_sentence(last_s, exp);
+            }
+        }
+    }
+    for i in 1..trailing_sentences.len() {
+        if let Some(exp) = parse_trailing_duration_only(&trailing_sentences[i]) {
+            backfill_sentence(&mut trailing_sentences[i - 1], exp);
+        }
+    }
+
+    // 2. Modal preamble duration (`Forbidden Crown`, `Planckton`) -> `●` bullets
+    if !bullets.is_empty() {
+        let preamble_expiry = sentences.iter().rev().find_map(|s| {
+            let toks = slice_tokens_in_span(all_tokens, s.resolution.span);
+            let view = ClauseTokenView::from_tokens_with_parens(toks);
+            let has_modal_duration = view.has_any_seq(&[
+                &["apply", "these", "effects"],
+                &["apply", "the", "following", "effects"],
+                &["apply", "this", "effect"],
+                &["apply", "1", "of", "these", "effects"],
+                &["activate", "1", "of", "these", "effects"],
+                &["gains", "these", "effects"],
+                &["gains", "the", "following", "effects"],
+                &["applies", "the", "result"],
+                &["apply", "the", "result"],
+            ]);
+            if !has_modal_duration {
+                return None;
+            }
+            parse_duration_expiry_in_view(&view, ActionKind::ChangeStat, SubActionDetail::None)
+                .filter(|d| d.is_temporary())
+        });
+        if let Some(exp) = preamble_expiry {
+            for bullet in bullets.iter_mut() {
+                for s in bullet.all_sentences_mut() {
+                    backfill_sentence(s, exp);
+                }
+            }
+        }
+    }
+}
+
 /// Returns `true` when `tokens` contains card-anaphoric `"the rest"` (e.g., `"send the rest to the GY"`),
 /// excluding temporal duration phrases like `"for the rest of this turn"` / `"for the rest of this Duel"`.
 fn has_card_anaphoric_the_rest(tokens: &[SpannedToken<'_>]) -> bool {
@@ -3149,7 +3608,7 @@ fn has_card_anaphoric_the_rest(tokens: &[SpannedToken<'_>]) -> bool {
 
 #[allow(clippy::too_many_arguments)]
 fn enrich_sentence_steps_with_context(
-    _raw_text: &str,
+    raw_text: &str,
     all_tokens: &[SpannedToken<'_>],
     sent: &mut ParsedSentence,
     step_spans: &SentenceStepSpans,
@@ -4197,6 +4656,7 @@ fn enrich_sentence_steps_with_context(
             &["takes", "control", "of"],
             &["gain", "control", "of"],
             &["gains", "control", "of"],
+            &["summoned", "without", "tributing"],
         ]);
 
     let mut anaphoric_source_zones = inherited.anaphoric_source_zones.clone();
@@ -4458,15 +4918,16 @@ fn enrich_sentence_steps_with_context(
             let is_opp = cond.is_opponent_trigger
                 || cond.trigger_kind == crate::types::TriggerKind::ActivationResponse
                 || sent_negates
-                || c_view.has_any_seq(&[
-                    &["opponent's", "monster"],
-                    &["opponent's", "monsters"],
-                    &["opponent's", "card"],
-                    &["opponent's", "cards"],
-                    &["opponent", "controls"],
-                    &["is", "activated"],
-                    &["are", "activated"],
-                ]);
+                || (!cond.is_card_activation_window
+                    && c_view.has_any_seq(&[
+                        &["opponent's", "monster"],
+                        &["opponent's", "monsters"],
+                        &["opponent's", "card"],
+                        &["opponent's", "cards"],
+                        &["opponent", "controls"],
+                        &["is", "activated"],
+                        &["are", "activated"],
+                    ]));
             let is_mon_field = c_view.has_any_word(&["summons", "summoned"])
                 || ((cond.context_item_class == AffectedItemClass::Monster
                     || c_view.has_any_word(&["monster", "monsters"]))
@@ -4480,14 +4941,59 @@ fn enrich_sentence_steps_with_context(
             )
         })
         .unwrap_or((sent_negates, false));
-    let cond_delayed_phase = effective_cond.and_then(|cond| {
-        let c_toks = slice_tokens_in_span(all_tokens, cond.span);
-        let c_view = ClauseTokenView::from_tokens(c_toks);
-        detect_delayed_phase_in_view(&c_view)
-    });
+    let (cond_activation_window, cond_delayed_trigger) = effective_cond
+        .map(|cond| {
+            let c_toks = slice_tokens_in_span(all_tokens, cond.span);
+            parse_condition_phase_timing(c_toks)
+        })
+        .unwrap_or((None, None));
+    // Propagate a sentence-leading delayed phase adverbial on non-colon sentences
+    // (e.g. `Blackwing - Simoon the Poison Wind`: `"During the End Phase, if ..., send it to the GY, also take 1000 damage."`)
+    // strictly when the phase phrase appears BEFORE the first ActionVerb of `sub_clauses[0]` (`B4-04`).
+    let leading_res_delayed_trigger = if cond_delayed_trigger.is_none() {
+        sent.resolution.sub_clauses.first().and_then(|first_sc| {
+            let first_toks = slice_tokens_in_span(all_tokens, first_sc.body_span());
+            let first_verb_idx = first_toks
+                .iter()
+                .enumerate()
+                .position(|(ti, t)| {
+                    if t.in_paren {
+                        return false;
+                    }
+                    // Do not stop at `"Draw"` inside `"Draw Phase"` / `"Draw Phases"` (`Afterglow`, B4-04).
+                    if t.tok == Token::ActionVerb(ActionVerbToken::Draw)
+                        && first_toks
+                            .get(ti + 1)
+                            .is_some_and(|n| !n.in_paren && n.is_any_word(&["phase", "phases"]))
+                    {
+                        return false;
+                    }
+                    matches!(t.tok, Token::ActionVerb(_))
+                        || t.is_any_word(&[
+                            "select", "choose", "give", "take", "place", "change", "switch",
+                            "halve", "double", "skip", "shift",
+                        ])
+                })
+                .unwrap_or(0);
+            if first_verb_idx == 0 {
+                None
+            } else {
+                let prefix_view = ClauseTokenView::from_tokens(&first_toks[..first_verb_idx]);
+                parse_delayed_execution_in_view(&prefix_view).filter(|sched| {
+                    !(matches!(sched.phase, DuelPhase::Main1 | DuelPhase::Main2)
+                        && sched.turn_offset == TurnOffset::CurrentTurn
+                        && !sched.is_recurring)
+                })
+            }
+        })
+    } else {
+        None
+    };
+    let effective_delayed_trigger = cond_delayed_trigger.or(leading_res_delayed_trigger);
     let mut sentence_opp_context = cond_is_opp_context || inherited.opp_context;
     let mut saw_any_zone_activation_negate = false;
     let mut prior_summoned_to_field = false;
+    let mut prior_placed_or_controlled_on_field: Option<DuelZone> = None;
     let mut prior_summoned_token = false;
     let mut prior_destroyed_to_gy = false;
     let mut prior_added_from_deck = false;
@@ -4856,14 +5362,20 @@ fn enrich_sentence_steps_with_context(
                 &["but", "destroy", "them"],
                 &["they", "are", "destroyed"],
                 &["it", "is", "destroyed"],
+                &["and", "is", "destroyed"],
+                &["and", "are", "destroyed"],
                 &["they", "are", "banished"],
                 &["it", "is", "banished"],
+                &["and", "is", "banished"],
+                &["and", "are", "banished"],
                 &["it", "is", "returned"],
                 &["they", "are", "returned"],
                 &["it", "returns", "to", "the"],
                 &["they", "return", "to", "the"],
                 &["it", "is", "sent", "to", "the", "gy"],
                 &["they", "are", "sent", "to", "the", "gy"],
+                &["and", "is", "sent", "to", "the", "gy"],
+                &["and", "are", "sent", "to", "the", "gy"],
                 &["that", "special", "summoned", "monster"],
                 &[
                     "summoned", "monster", "to", "the", "gy", "during", "the", "end", "phase",
@@ -4875,12 +5387,12 @@ fn enrich_sentence_steps_with_context(
             || (has_end_or_battle_phase_timing
                 && sub_view.has_seq(&["placed", "by", "this", "effect"])
                 && has_anaphoric_cleanup_verb)
-            || sub_view.starts_with_seq(&[
-                "when", "this", "card", "leaves", "the", "field", ",", "destroy",
-            ])
-            || sub_view.starts_with_seq(&[
-                "when", "this", "card", "leaves", "the", "field", ",", "banish",
-            ])
+            || (effect_summons_monster
+                && (sub_view.starts_with_seq(&[
+                    "when", "this", "card", "leaves", "the", "field", ",", "destroy",
+                ]) || sub_view.starts_with_seq(&[
+                    "when", "this", "card", "leaves", "the", "field", ",", "banish",
+                ])))
             || sub_view.starts_with_seq(&[
                 "when", "it", "leaves", "the", "field", ",", "destroy", "this", "card",
             ])
@@ -4920,6 +5432,29 @@ fn enrich_sentence_steps_with_context(
 
         let has_prior_pool = !cost_target_zones.is_empty() || !anaphoric_source_zones.is_empty();
         let has_the_rest_anaphora = has_card_anaphoric_the_rest(sub_tokens);
+        let sent_is_self_remains_on_field = sent_view.has_seq(&["this", "card's", "activation"])
+            && sent_view.has_seq(&["remains", "on", "the", "field"]);
+        let sub_mentions_opponent_card = sub_view.words().iter().enumerate().any(|(wi, w)| {
+            if w.eq_ignore_ascii_case("opponent") {
+                return true;
+            }
+            if w.eq_ignore_ascii_case("opponent's") {
+                let next_is_temporal = sub_view.words().get(wi + 1).is_some_and(|n| {
+                    n.eq_ignore_ascii_case("turn")
+                        || n.eq_ignore_ascii_case("next")
+                        || n.eq_ignore_ascii_case("1st")
+                        || n.eq_ignore_ascii_case("2nd")
+                        || n.eq_ignore_ascii_case("3rd")
+                        || n.eq_ignore_ascii_case("end")
+                        || n.eq_ignore_ascii_case("standby")
+                        || n.eq_ignore_ascii_case("main")
+                        || n.eq_ignore_ascii_case("battle")
+                        || n.eq_ignore_ascii_case("draw")
+                });
+                return !next_is_temporal;
+            }
+            false
+        });
         let is_pure_self_disposition = !has_the_rest_anaphora
             && (sub_view.has_any_seq(&[
                 &["destroy", "this", "card"],
@@ -4933,6 +5468,7 @@ fn enrich_sentence_steps_with_context(
                 &["send", "this", "monster"],
                 &["return", "this", "monster"],
             ]) || ((sub_view.has_self_ref()
+                || sent_is_self_remains_on_field
                 || sub_view.starts_with_seq(&["if", "you", "cannot", ","])
                 || (!has_prior_pool
                     && !prior_summoned_to_field
@@ -4958,7 +5494,8 @@ fn enrich_sentence_steps_with_context(
                     &["shuffle", "it"],
                     &["place", "it"],
                 ])))
-            && !sub_view.has_any_word(&["opponent", "opponent's", "all", "unless"])
+            && !sub_mentions_opponent_card
+            && !sub_view.has_any_word(&["all", "unless"])
             && sub
                 .visual_steps
                 .iter()
@@ -5101,8 +5638,16 @@ fn enrich_sentence_steps_with_context(
         let has_dem_quoted_np = sub_tokens.windows(2).any(|w| {
             !w[0].in_paren && w[0].is_any_word(&["that", "those"]) && w[1].tok == Token::Quoted
         });
-        let is_anaphoric =
-            is_card_anaphoric || has_dem_quoted_np || sub_view.has_seq(&["the", "rest"]);
+        let is_anaphoric = is_card_anaphoric
+            || has_dem_quoted_np
+            || sub_view.has_seq(&["the", "rest"])
+            || (!cost_target_zones.is_empty()
+                && sub_view.has_any_seq(&[
+                    &["their", "monster"],
+                    &["their", "monsters"],
+                    &["their", "card"],
+                    &["their", "cards"],
+                ]));
         let is_plural_anaphoric = sub_view.has_any_word(&["them", "both"])
             || (sub.location_semantics.is_anaphoric_object && sub_view.has_word("those"))
             || has_dem_quoted_np
@@ -7145,7 +7690,24 @@ fn enrich_sentence_steps_with_context(
             // `Winged Kuriboh LV9`) preserve their explicit concrete source zone(s).
             if !is_inner_quote_step && step.move_reason == Some(MoveReason::Banish) {
                 let is_gy_redirect = crate::chunker::is_gy_to_banish_redirect_clause(sub_tokens);
-                if !sub.location_semantics.has_restricted_sent_from_source && is_gy_redirect {
+                let is_banished_instead = sub_view.has_any_seq(&[
+                    &["is", "banished", "instead"],
+                    &["are", "banished", "instead"],
+                ]);
+                let is_xyz_detached_redirect =
+                    is_banished_instead && sub_view.has_seq(&["xyz", "material", "detached"]);
+                let is_activated_st_redirect = is_banished_instead && {
+                    let sub_chunk = crate::chunker::chunk_sub_clause(sub_tokens);
+                    crate::chunker::has_activated_spell_trap_redirect_subject(
+                        sub_tokens, &sub_chunk,
+                    )
+                };
+                if is_xyz_detached_redirect {
+                    step.from_zones = vec![DuelZone::XyzMaterial];
+                } else if is_activated_st_redirect {
+                    step.from_zones = vec![DuelZone::SpellTrapZone];
+                } else if !sub.location_semantics.has_restricted_sent_from_source && is_gy_redirect
+                {
                     step.from_zones = vec![DuelZone::GY];
                 } else if sub.location_semantics.restricted_sent_from_zones_mask != 0
                     && is_gy_redirect
@@ -7163,23 +7725,6 @@ fn enrich_sentence_steps_with_context(
                             step.from_zones = concrete_zones;
                         }
                     }
-                } else if sub_view.has_seq(&["xyz", "material", "detached"])
-                    && sub_view.has_any_seq(&[
-                        &["is", "banished", "instead"],
-                        &["are", "banished", "instead"],
-                    ])
-                {
-                    step.from_zones = vec![DuelZone::XyzMaterial];
-                } else if sub_view.has_any_seq(&[
-                    &["is", "banished", "instead"],
-                    &["are", "banished", "instead"],
-                ]) {
-                    let sub_chunk = crate::chunker::chunk_sub_clause(sub_tokens);
-                    if crate::chunker::has_activated_spell_trap_redirect_subject(
-                        sub_tokens, &sub_chunk,
-                    ) {
-                        step.from_zones = vec![DuelZone::SpellTrapZone];
-                    }
                 }
             }
 
@@ -7190,15 +7735,18 @@ fn enrich_sentence_steps_with_context(
             // not its pre-summon GY/Hand/Deck zone.
             let is_leaves_field_redirect = sub_view.has_seq(&["leaves", "the", "field"]);
             if !is_inner_quote_step
-                && (!step.targets_self || is_leaves_field_redirect)
+                && (!step.targets_self
+                    || is_leaves_field_redirect
+                    || step.phase_timing.delayed_execution.is_some())
                 && (explicit_sub_sources.is_empty()
                     || (step.is_subclause_sibling
                         && step_has_implicit_from
                         && step.from_zones.contains(&DuelZone::Hand)))
                 && (prior_summoned_to_field
                     || sub_summoned_to_field
+                    || prior_placed_or_controlled_on_field.is_some()
                     || step.is_self_summon_drawback)
-                && (step.phase_timing.delayed_phase.is_some()
+                && (step.phase_timing.delayed_execution.is_some()
                     || step.is_self_summon_drawback
                     || is_leaves_field_redirect
                     || sub_view.has_any_seq(&[
@@ -7215,10 +7763,12 @@ fn enrich_sentence_steps_with_context(
                             | MoveReason::Return
                     )
                 ) || (step.move_reason == Some(MoveReason::Set)
-                    && step.to_zone == Some(DuelZone::Deck)))
+                    && matches!(step.to_zone, Some(DuelZone::Deck | DuelZone::SpellTrapZone))))
                 && (is_anaphoric
                     || sub.location_semantics.is_anaphoric_object
-                    || (step.targets_self && is_leaves_field_redirect))
+                    || (step.targets_self
+                        && (is_leaves_field_redirect
+                            || step.phase_timing.delayed_execution.is_some())))
                 && !step.from_zones.iter().all(|z| {
                     matches!(
                         z,
@@ -7226,7 +7776,11 @@ fn enrich_sentence_steps_with_context(
                     )
                 })
             {
-                step.from_zones = vec![DuelZone::MonsterZone];
+                step.from_zones = vec![if prior_summoned_to_field || sub_summoned_to_field {
+                    DuelZone::MonsterZone
+                } else {
+                    prior_placed_or_controlled_on_field.unwrap_or(DuelZone::MonsterZone)
+                }];
             }
 
             // Drawn-card inspection destruction (`Grinning Grave Virus`: `"look at all cards your
@@ -7343,17 +7897,32 @@ fn enrich_sentence_steps_with_context(
 
             match step.action {
                 ActionKind::Negate => {
-                    let opponent_after_but = match sub_view
+                    let opp_slice = match sub_view
                         .words()
                         .iter()
                         .position(|w| w.eq_ignore_ascii_case("but"))
                     {
-                        Some(b_idx) => sub_view.words()[b_idx + 1..].iter().any(|w| {
-                            w.eq_ignore_ascii_case("opponent")
-                                || w.eq_ignore_ascii_case("opponent's")
-                        }),
-                        None => sub_view.has_any_word(&["opponent", "opponent's"]),
+                        Some(b_idx) => &sub_view.words()[b_idx + 1..],
+                        None => sub_view.words(),
                     };
+                    let opponent_after_but = opp_slice.iter().enumerate().any(|(wi, w)| {
+                        if w.eq_ignore_ascii_case("opponent") {
+                            return true;
+                        }
+                        if w.eq_ignore_ascii_case("opponent's") {
+                            let next_is_temporal = opp_slice.get(wi + 1).is_some_and(|n| {
+                                n.eq_ignore_ascii_case("turn")
+                                    || n.eq_ignore_ascii_case("next")
+                                    || n.eq_ignore_ascii_case("standby")
+                                    || n.eq_ignore_ascii_case("end")
+                                    || n.eq_ignore_ascii_case("draw")
+                                    || n.eq_ignore_ascii_case("main")
+                                    || n.eq_ignore_ascii_case("battle")
+                            });
+                            return !next_is_temporal;
+                        }
+                        false
+                    });
                     if sub_view.has_any_seq(&[
                         &["negate", "the", "attack"],
                         &["negate", "that", "attack"],
@@ -7375,7 +7944,6 @@ fn enrich_sentence_steps_with_context(
                             &["have", "their", "effects", "negated"],
                             &["with", "its", "effects", "negated"],
                             &["with", "their", "effects", "negated"],
-                            &["in", "your", "pendulum", "zones", "are", "negated"],
                         ])
                     {
                         step.is_self_summon_drawback = true;
@@ -7390,7 +7958,21 @@ fn enrich_sentence_steps_with_context(
                     if !step.is_self_summon_drawback
                         && step.from_zones.as_slice() == [DuelZone::Field]
                     {
-                        if !explicit_sub_sources.is_empty() {
+                        let step_own_sources = if sub_steps_len > 1 {
+                            sub_step_metas
+                                .get(step_idx)
+                                .and_then(|m| m.span)
+                                .filter(|sp| sp.end > sp.start)
+                                .map(|sp| {
+                                    infer_source_zones(slice_tokens_in_span(all_tokens, sp), &[])
+                                })
+                                .unwrap_or_default()
+                        } else {
+                            Vec::new()
+                        };
+                        if !step_own_sources.is_empty() {
+                            step.from_zones = step_own_sources;
+                        } else if !explicit_sub_sources.is_empty() && sub_steps_len == 1 {
                             step.from_zones = explicit_sub_sources.clone();
                         } else if (is_anaphoric || sub_view.has_any_word(&["its", "their"]))
                             && !cost_target_zones.is_empty()
@@ -7922,6 +8504,7 @@ fn enrich_sentence_steps_with_context(
                                 && has_default_ss_zones
                                 && effective_cond.is_some_and(|c| {
                                     c.trigger_kind == crate::types::TriggerKind::GyOrBanishEvent
+                                        || c.is_gy_or_banished_self
                                 }))
                                 || (step_has_implicit_from
                                     && step.from_zones.as_slice() == [DuelZone::Hand]
@@ -8208,6 +8791,9 @@ fn enrich_sentence_steps_with_context(
                             } else if !is_inner_quote_step
                                 && matches!(reason, MoveReason::Destroy | MoveReason::Banish)
                                 && !step.targets_self
+                                && !((prior_summoned_to_field || sub_summoned_to_field)
+                                    && (step.phase_timing.delayed_execution.is_some()
+                                        || sub_view.has_seq(&["during", "the", "end", "phase"])))
                                 && (is_anaphoric || step.is_anaphoric)
                                 && step_has_implicit_from
                                 && !sent_targets
@@ -8286,7 +8872,7 @@ fn enrich_sentence_steps_with_context(
                                 && reason == MoveReason::Return
                                 && !step.targets_self
                                 && !((prior_summoned_to_field || sub_summoned_to_field)
-                                    && (step.phase_timing.delayed_phase.is_some()
+                                    && (step.phase_timing.delayed_execution.is_some()
                                         || sub_view.has_seq(&["during", "the", "end", "phase"])))
                                 && (is_anaphoric || step.is_anaphoric)
                                 && step_has_implicit_from
@@ -8356,8 +8942,9 @@ fn enrich_sentence_steps_with_context(
                                     }
                                     if !cond_dest_gy
                                         && !cond_dest_ban
-                                        && cond.trigger_kind
+                                        && (cond.trigger_kind
                                             == crate::types::TriggerKind::GyOrBanishEvent
+                                            || cond.is_gy_or_banished_self)
                                     {
                                         cond_dest_gy = cond_toks.iter().any(|t| {
                                             !t.in_paren && t.tok == Token::Zone(DuelZone::GY)
@@ -8664,17 +9251,34 @@ fn enrich_sentence_steps_with_context(
                             step.affected_controller = TargetController::AllOnField;
                         }
                     }
-                    SubActionDetail::EndBattlePhase if step.phase_timing.target_phase.is_none() => {
-                        step.phase_timing.target_phase = Some(DuelPhase::Battle);
+                    SubActionDetail::EndBattlePhase => {
+                        if step.phase_timing.target_phase.is_none() {
+                            step.phase_timing.target_phase = Some(DuelPhase::Battle);
+                        }
+                        if !step.affected_controller.is_specified() {
+                            if cond_mentions_opp
+                                || sentence_opp_context
+                                || sub_view.has_any_word(&["opponent", "opponent's"])
+                            {
+                                step.affected_controller = TargetController::OpponentControl;
+                            } else if sub_view.has_any_word(&["your", "you"]) {
+                                step.affected_controller = TargetController::SelfControl;
+                            }
+                        }
                     }
                     _ => {}
                 },
                 ActionKind::DeclareOrRule => match step.sub_detail {
-                    SubActionDetail::SkipPhaseOrTurn => {
+                    SubActionDetail::SkipPhaseOrTurn
+                    | SubActionDetail::CannotConductPhase
+                    | SubActionDetail::AdvanceToPhase => {
                         if sub_view.has_any_seq(&[&["both", "players"], &["each", "player"]]) {
                             step.affected_controller = TargetController::AllOnField;
                         } else if sub_view.has_any_word(&["opponent", "opponent's"])
                             || (sub_view.has_any_word(&["their", "they"])
+                                && (cond_mentions_opp || sentence_opp_context))
+                            || (step.sub_detail == SubActionDetail::CannotConductPhase
+                                && sub_view.has_seq(&["there", "is", "no"])
                                 && (cond_mentions_opp || sentence_opp_context))
                         {
                             step.affected_controller = TargetController::OpponentControl;
@@ -8707,9 +9311,85 @@ fn enrich_sentence_steps_with_context(
                 }
                 _ => {}
             }
-            if step.phase_timing.delayed_phase.is_none() {
-                step.phase_timing.delayed_phase =
-                    detect_delayed_phase_in_view(&sub_view).or(cond_delayed_phase);
+            // Stamp activation phase window & explicit delayed trigger from the Condition clause
+            // WITHOUT re-scanning the entire sub-clause (`sub_view`), so trailing `, but ... during the End Phase`
+            // clauses never leak onto preceding immediate sibling predicates (Raider's Knight, The Gaze of Timaeus).
+            let sub_has_own_turn_window = sub_view.has_any_seq(&[
+                &["during", "your", "next", "turn"],
+                &["during", "the", "next", "turn"],
+                &["during", "your", "opponent's", "next", "turn"],
+            ]);
+            if step.phase_timing.activation_window.is_none()
+                && !sub_has_own_turn_window
+                && cond_activation_window.is_some()
+                && step.sub_detail != SubActionDetail::WinDuel
+            {
+                step.phase_timing.activation_window = cond_activation_window;
+            }
+            let is_leaves_field_redirect = step.action == ActionKind::Move
+                && step.move_reason.is_some_and(|r| {
+                    matches!(
+                        r,
+                        MoveReason::Banish
+                            | MoveReason::Send
+                            | MoveReason::Return
+                            | MoveReason::Destroy
+                    )
+                })
+                && sub_view.has_any_seq(&[
+                    &["when", "it", "leaves", "the", "field"],
+                    &["when", "they", "leave", "the", "field"],
+                    &["if", "it", "leaves", "the", "field"],
+                    &["if", "they", "leave", "the", "field"],
+                    &["leaves", "the", "field"],
+                    &["leave", "the", "field"],
+                ]);
+            if is_leaves_field_redirect
+                && (prior_summoned_to_field
+                    || is_self_summon_cleanup
+                    || step.is_self_summon_drawback)
+            {
+                step.from_zones = if prior_summoned_to_field {
+                    vec![DuelZone::MonsterZone]
+                } else {
+                    vec![DuelZone::Field]
+                };
+                step.is_self_summon_drawback = true;
+            }
+            if prior_summoned_to_field
+                && is_self_summon_cleanup
+                && step.action == ActionKind::Move
+                && matches!(
+                    step.move_reason,
+                    Some(MoveReason::Destroy | MoveReason::Banish | MoveReason::Send)
+                )
+                && (step.from_zones.is_empty() || step.from_zones.as_slice() == [DuelZone::Field])
+            {
+                step.item_class = AffectedItemClass::Monster;
+            }
+            if step.phase_timing.delayed_execution.is_none()
+                && step.phase_timing.duration_expiry.is_none()
+                && !is_leaves_field_redirect
+                && !sub_has_own_turn_window
+                && effective_delayed_trigger.is_some()
+                && !matches!(
+                    step.sub_detail,
+                    SubActionDetail::SkipPhaseOrTurn
+                        | SubActionDetail::CannotConductPhase
+                        | SubActionDetail::AdvanceToPhase
+                        | SubActionDetail::WinDuel
+                )
+            {
+                step.phase_timing.delayed_execution = effective_delayed_trigger;
+                if step.phase_timing.turn_countdown.is_none() {
+                    if let Some(ScheduledPhaseSpec {
+                        turn_offset: TurnOffset::Ordinal(n),
+                        ..
+                    }) = effective_delayed_trigger
+                    {
+                        step.phase_timing.turn_countdown = Some(n);
+                    }
+                }
             }
 
             if is_mass_wipe
@@ -9278,7 +9958,7 @@ fn enrich_sentence_steps_with_context(
                 if st.timing != StepTiming::Resolution
                     || st.action != ActionKind::Move
                     || st.is_self_summon_drawback
-                    || st.phase_timing.delayed_phase.is_some()
+                    || st.phase_timing.delayed_execution.is_some()
                     || st.sub_detail == SubActionDetail::CompanionMaterialMove
                 {
                     continue;
@@ -9377,6 +10057,21 @@ fn enrich_sentence_steps_with_context(
                 && s.sub_detail != SubActionDetail::CompanionMaterialMove
         }) {
             prior_summoned_to_field = true;
+        }
+        for s in &sub.visual_steps {
+            if s.action == ActionKind::ChangeControl {
+                prior_placed_or_controlled_on_field = Some(DuelZone::MonsterZone);
+            } else if (matches!(s.move_reason, Some(MoveReason::Set))
+                && matches!(
+                    s.to_zone,
+                    Some(DuelZone::SpellTrapZone | DuelZone::Field | DuelZone::MonsterZone)
+                ))
+                || (s.action == ActionKind::Move
+                    && matches!(s.to_zone, Some(DuelZone::SpellTrapZone | DuelZone::Field))
+                    && s.sub_detail != SubActionDetail::CompanionMaterialMove)
+            {
+                prior_placed_or_controlled_on_field = s.to_zone;
+            }
         }
         if sub_view.has_any_word(&["choose", "select"])
             && sub_view.has_any_seq(&[
@@ -9529,25 +10224,228 @@ fn enrich_sentence_steps_with_context(
         }
     }
 
+    // Propagate shared leading duration expiry across coordinated `Also` / `And` sibling sub-clauses
+    // (`Forbidden Droplet`, `Number 68: Sanaphond`, `Galaxy Satellite Dragon`, `Marincess Marbled Rock`)
+    // and collective trailing parenthetical duration (`Darklon`: `(these effects last until the End Phase)`)
+    // backward onto preceding `Also` / `And` modifier steps (B2-03 / B2-05 / B2-06).
+    let is_duration_eligible_step = |step: &VisualStep| -> bool {
+        matches!(
+            step.action,
+            ActionKind::ChangeStat
+                | ActionKind::ChangeLevelRankScale
+                | ActionKind::Negate
+                | ActionKind::CopyOrChangeProperty
+                | ActionKind::ChangeControl
+                | ActionKind::ChangePosition
+                | ActionKind::BattleModifier
+        ) && step.sub_detail != SubActionDetail::EndBattlePhase
+            && step.phase_timing.delayed_execution.is_none()
+    };
+    {
+        // Run backward collective parenthetical duration FIRST (`Darklon`:
+        // `(these effects last until the End Phase)`) so precise collective expiry is applied
+        // before any generic per-subclause fallback (`B2-05`).
+        if sent.resolution.sub_clauses.len() >= 2 {
+            let last_idx = sent.resolution.sub_clauses.len() - 1;
+            let last_toks =
+                slice_tokens_in_span(all_tokens, sent.resolution.sub_clauses[last_idx].span);
+            let last_paren_v = ClauseTokenView::from_tokens_with_parens(last_toks);
+            let has_collective = last_toks.iter().any(|t| t.in_paren)
+                && last_paren_v.has_any_seq(&[
+                    &["these", "effects", "last", "until"],
+                    &["both", "effects", "last", "until"],
+                    &["these", "changes", "last", "until"],
+                ]);
+            if has_collective {
+                let col_expiry = parse_duration_expiry_in_view(
+                    &last_paren_v,
+                    ActionKind::ChangeStat,
+                    SubActionDetail::None,
+                )
+                .filter(|d| d.is_temporary());
+                if let Some(exp) = col_expiry {
+                    for st in &mut sent.resolution.sub_clauses[last_idx].visual_steps {
+                        if st.phase_timing.duration_expiry.is_none()
+                            && is_duration_eligible_step(st)
+                        {
+                            st.phase_timing.duration_expiry = Some(exp);
+                        }
+                    }
+                    for idx in (0..last_idx).rev() {
+                        let next_is_also_or_and = sent.resolution.sub_clauses[idx + 1]
+                            .leading_conjunction
+                            .as_ref()
+                            .is_some_and(|c| {
+                                matches!(c.kind, ConjunctionKind::Also | ConjunctionKind::And)
+                            });
+                        if !next_is_also_or_and {
+                            break;
+                        }
+                        for st in &mut sent.resolution.sub_clauses[idx].visual_steps {
+                            if st.phase_timing.duration_expiry.is_none()
+                                && is_duration_eligible_step(st)
+                            {
+                                st.phase_timing.duration_expiry = Some(exp);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        let mut active_leading_expiry: Option<DurationExpirySpec> = None;
+        let mut prev_sub_expiry: Option<DurationExpirySpec> = None;
+        for sub in &mut sent.resolution.sub_clauses {
+            let sub_toks = slice_tokens_in_span(all_tokens, sub.span);
+            let sub_v = ClauseTokenView::from_tokens(sub_toks);
+            let is_but_sub =
+                sub_v.starts_with_seq(&[",", "but"]) || sub_v.starts_with_seq(&["but"]);
+            let trimmed_toks = if sub_v.starts_with_seq(&[",", "but"]) && sub_toks.len() > 2 {
+                &sub_toks[2..]
+            } else if sub_v.starts_with_seq(&["but"]) && sub_toks.len() > 1 {
+                &sub_toks[1..]
+            } else {
+                sub_toks
+            };
+            let trimmed_v = ClauseTokenView::from_tokens(trimmed_toks);
+            let starts_with_shared_duration = trimmed_v.starts_with_seq(&["until"])
+                || trimmed_v.starts_with_seq(&["for", "the", "rest", "of", "this", "turn"])
+                || trimmed_v.starts_with_seq(&["for", "the", "rest", "of", "the", "turn"])
+                || trimmed_v.starts_with_seq(&["for", "that", "battle"])
+                || trimmed_v.starts_with_seq(&["during", "that", "battle"])
+                || trimmed_v.starts_with_seq(&["this", "turn"])
+                || (sub_v.has_any_seq(&[
+                    &["and", "until", "the", "end", "of"],
+                    &["and", "until", "the", "end", "phase"],
+                    &["and", "for", "the", "rest", "of", "this", "turn"],
+                    &["and", "for", "that", "battle"],
+                ]) && sub.location_semantics.has_temporary_duration);
+
+            if starts_with_shared_duration && !sub.location_semantics.has_rest_of_duel_duration {
+                let parsed = sub
+                    .visual_steps
+                    .iter()
+                    .find_map(|s| s.phase_timing.duration_expiry)
+                    .or_else(|| {
+                        parse_duration_expiry_in_view(
+                            &trimmed_v,
+                            ActionKind::ChangeStat,
+                            SubActionDetail::None,
+                        )
+                    })
+                    .or_else(|| {
+                        sub.location_semantics.has_temporary_duration.then_some(
+                            if sub.location_semantics.has_single_battle_duration {
+                                DurationExpirySpec::SingleBattle
+                            } else {
+                                DurationExpirySpec::EndOfCurrentTurn
+                            },
+                        )
+                    });
+                active_leading_expiry = parsed.filter(|d| d.is_temporary());
+                if let Some(exp) = active_leading_expiry {
+                    for st in &mut sub.visual_steps {
+                        if st.phase_timing.duration_expiry.is_none()
+                            && is_duration_eligible_step(st)
+                        {
+                            st.phase_timing.duration_expiry = Some(exp);
+                        }
+                    }
+                    prev_sub_expiry = Some(exp);
+                }
+                continue;
+            }
+
+            if let Some(exp) = active_leading_expiry {
+                let is_coupled_sibling = sub.leading_conjunction.as_ref().is_some_and(|c| {
+                    matches!(
+                        c.kind,
+                        ConjunctionKind::Also | ConjunctionKind::And | ConjunctionKind::AndIfYouDo
+                    )
+                }) || is_but_sub;
+                if is_coupled_sibling && !sub.location_semantics.has_rest_of_duel_duration {
+                    for st in &mut sub.visual_steps {
+                        if st.phase_timing.duration_expiry.is_none()
+                            && is_duration_eligible_step(st)
+                        {
+                            st.phase_timing.duration_expiry = Some(exp);
+                        }
+                    }
+                } else if !is_coupled_sibling {
+                    active_leading_expiry = None;
+                }
+            } else if is_but_sub && !sub.location_semantics.has_rest_of_duel_duration {
+                // Propagate a preceding sub-clause's temporary duration onto a coupled `, but ...`
+                // drawback modifier (`Penguin Torpedo`: `"take control of it until the End Phase, but its effects are negated"`)
+                // and promote it into `active_leading_expiry` so coordinated `Also`/`And` siblings
+                // continuing that drawback chain (`D/D/D Headhunt`, `Galaxy-Eyes Cipher Dragon`) inherit it too.
+                if let Some(exp) = prev_sub_expiry {
+                    active_leading_expiry = Some(exp);
+                    for st in &mut sub.visual_steps {
+                        if st.phase_timing.duration_expiry.is_none()
+                            && is_duration_eligible_step(st)
+                        {
+                            st.phase_timing.duration_expiry = Some(exp);
+                        }
+                    }
+                }
+            }
+
+            // Backfill modifier steps inside any temporary sub-clause whose `ClauseLocationSemantics`
+            // already proved a temporary duration (including multi-step sub-clauses, `B2-03`).
+            if !sub.visual_steps.is_empty()
+                && sub.location_semantics.has_temporary_duration
+                && !sub.location_semantics.has_rest_of_duel_duration
+            {
+                let paren_v = ClauseTokenView::from_tokens_with_parens(sub_toks);
+                for st in &mut sub.visual_steps {
+                    if st.phase_timing.duration_expiry.is_none() && is_duration_eligible_step(st) {
+                        st.phase_timing.duration_expiry =
+                            parse_duration_expiry_in_view(&paren_v, st.action, st.sub_detail).or(
+                                Some(if sub.location_semantics.has_single_battle_duration {
+                                    DurationExpirySpec::SingleBattle
+                                } else {
+                                    DurationExpirySpec::EndOfCurrentTurn
+                                }),
+                            );
+                    }
+                }
+            }
+
+            prev_sub_expiry = sub
+                .visual_steps
+                .iter()
+                .find_map(|s| s.phase_timing.duration_expiry)
+                .filter(|d| d.is_temporary());
+        }
+    }
+
     // Cost-timing temporary banish return (`Marincess Cascade`, `Sea Stealth Attack`,
     // `Cosmic Blazar Dragon`, `World Legacy Clash`):
     // `"Banish ... [until the End Phase / until your next Standby Phase]"`:
-    // emit a delayed `TemporaryBanishReturn` resolution step when the Cost banish is temporary.
+    // emit a Cost-paired `TemporaryBanishReturn` immediately after its owning Cost
+    // `TemporaryBanishUntilEndPhase` inside `cost.visual_steps` so it pairs inside the Cost
+    // boomerang frame without polluting Resolution sub-clauses, modal preambles, or auras (`B1-07`, `B2-07`).
     if let Some(cost) = &mut sent.cost_or_target {
-        let cost_temp_banish = cost.visual_steps.iter().find(|s| {
+        let cost_temp_banish_idx = cost.visual_steps.iter().position(|s| {
             s.timing == StepTiming::Cost
                 && s.move_reason == Some(MoveReason::Banish)
                 && s.sub_detail == SubActionDetail::TemporaryBanishUntilEndPhase
-                && s.phase_timing.delayed_phase == Some(DuelPhase::Standby)
+                && s.phase_timing.duration_expiry.is_some()
         });
-        if let Some(cb) = cost_temp_banish.cloned() {
+        if let Some(cb_idx) = cost_temp_banish_idx {
+            let cb = cost.visual_steps[cb_idx].clone();
+            let has_cost_banish_return = cost
+                .visual_steps
+                .iter()
+                .any(|s| s.sub_detail == SubActionDetail::TemporaryBanishReturn);
             let has_res_banish_return = sent.resolution.sub_clauses.iter().any(|sc| {
                 sc.visual_steps.iter().any(|s| {
                     s.move_reason == Some(MoveReason::Return)
                         && s.from_zones.contains(&DuelZone::Banished)
                 })
             });
-            if !has_res_banish_return {
+            if !has_cost_banish_return && !has_res_banish_return {
                 let ret_dest = if cb.from_zones.contains(&DuelZone::Hand)
                     && !cb
                         .from_zones
@@ -9565,23 +10463,11 @@ fn enrich_sentence_steps_with_context(
                     cb.from_controller,
                     "Temp. Banish Return",
                 );
+                ret_step.timing = StepTiming::Cost;
                 ret_step.sub_detail = SubActionDetail::TemporaryBanishReturn;
+                ret_step.conjunction = None;
                 ret_step.phase_timing = cb.phase_timing;
-                if let Some(last_sub) = sent.resolution.sub_clauses.last_mut() {
-                    last_sub.visual_steps.push(ret_step);
-                } else {
-                    let mut synth_sub = crate::types::ResolutionSubClause {
-                        span: sent.resolution.span,
-                        leading_conjunction: None,
-                        leaves: Vec::new(),
-                        queries: Vec::new(),
-                        visual_steps: vec![ret_step],
-                        polarity: crate::types::ClausePolarity::ActiveAction,
-                        ..Default::default()
-                    };
-                    synth_sub.summary_label = "Temp. Banish Return".to_string();
-                    sent.resolution.sub_clauses.push(synth_sub);
-                }
+                cost.visual_steps.insert(cb_idx + 1, ret_step);
             }
         }
 
@@ -10192,34 +11078,33 @@ fn enrich_sentence_steps_with_context(
             }
             apply_step_invariants(step, explicit_src_deck);
         }
-        // Parenthetical delayed destruction (`Abyss Actor - Liberty Dramatist`:
-        // `"(but this effect destroys it during the End Phase)"`): materialize the delayed
-        // `OnField -> GY` destruction step when a Set/Summon sub-clause carries an actionable
-        // parenthetical destroy rule.
-        let has_paren_delayed_destroy = sub_toks_inv.windows(3).any(|w| {
-            w[0].in_paren
-                && w[1].in_paren
-                && w[2].in_paren
-                && w[0].is_any_word(&["destroys", "destroy"])
-                && w[1].is_any_word(&["it", "them"])
-                && w[2].is_word("during")
-        });
-        if has_paren_delayed_destroy
-            && !sub
-                .visual_steps
-                .iter()
-                .any(|s| s.move_reason == Some(MoveReason::Destroy))
-        {
-            let mut des_step = make_companion_material_step(
-                MoveReason::Destroy,
-                vec![DuelZone::Field],
-                DuelZone::GY,
-                TargetController::SelfControl,
-                "Delayed Destroy",
-            );
-            des_step.sub_detail = SubActionDetail::None;
-            des_step.phase_timing.delayed_phase = Some(DuelPhase::End);
-            sub.visual_steps.push(des_step);
+        // Parenthetical delayed cleanup (`Abyss Actor - Liberty Dramatist`:
+        // `"(but this effect destroys it during the End Phase)"`, passive `"(but it is destroyed during...)"`,
+        // or other parenthetical delayed actions): parse the actual delayed phase/turn-offset and inherit
+        // zone/controller from the preceding Set/SpecialSummon step rather than hardcoding `End`/`SelfControl`.
+        let paren_delayed_steps = extract_parenthetical_delayed_steps(
+            raw_text,
+            sub_toks_inv,
+            &sub.visual_steps,
+            build_ctx,
+        );
+        if !paren_delayed_steps.is_empty() {
+            sub.visual_steps.extend(paren_delayed_steps);
+        }
+        // Keep `CompanionMaterialMove` aligned with a delayed primary summon (e.g. `Future Fusion` 2nd Standby Phase).
+        if let Some(summon_delayed) = sub.visual_steps.iter().find_map(|s| {
+            (s.move_reason == Some(MoveReason::SpecialSummon)
+                && s.phase_timing.delayed_execution.is_some())
+            .then_some(s.phase_timing.delayed_execution)
+            .flatten()
+        }) {
+            for s in &mut sub.visual_steps {
+                if s.sub_detail == SubActionDetail::CompanionMaterialMove
+                    && s.phase_timing.delayed_execution.is_none()
+                {
+                    s.phase_timing.delayed_execution = Some(summon_delayed);
+                }
+            }
         }
         // Split compound self+other Resolution move steps whose coordinated non-self conjunct
         // introduces distinct off-field zones (e.g. `"Banish this card, and as many cards as possible
@@ -10527,10 +11412,54 @@ fn enrich_sentence_steps_with_context(
         };
         if let Some((tz, ctrl, label)) = implicit_target {
             if let Some(first_sub) = sent.resolution.sub_clauses.first_mut() {
-                first_sub
-                    .visual_steps
-                    .insert(0, make_implicit_target_step(tz, ctrl, label));
+                let mut t_step = make_implicit_target_step(tz, ctrl, label);
+                if let Some(sched) = effective_delayed_trigger {
+                    t_step.phase_timing.delayed_execution = Some(sched);
+                }
+                first_sub.visual_steps.insert(0, t_step);
                 sent_targets = true;
+            }
+        }
+    }
+
+    // Defer trailing/parenthetical delayed drawback steps (e.g. `Sky Striker Ace - Camellia`'s
+    // `"(but shift control ... during the End Phase)"`, `Abyss Actor - Liberty Dramatist`'s
+    // `"(but this effect destroys it during the End Phase)"`) past subsequent immediate sub-clauses
+    // in the same sentence so `, and if you do,` / `, also` immediate actions remain adjacent.
+    if sent.resolution.sub_clauses.len() >= 2 {
+        let mut deferred_delayed: Vec<VisualStep> = Vec::new();
+        let sub_len = sent.resolution.sub_clauses.len();
+        for idx in 0..sub_len - 1 {
+            let later_has_immediate = sent.resolution.sub_clauses[idx + 1..].iter().any(|later| {
+                later
+                    .visual_steps
+                    .iter()
+                    .any(|s| s.phase_timing.delayed_execution.is_none())
+            });
+            if !later_has_immediate {
+                continue;
+            }
+            let sub_steps = &mut sent.resolution.sub_clauses[idx].visual_steps;
+            let has_earlier_immediate = sub_steps
+                .iter()
+                .any(|s| s.phase_timing.delayed_execution.is_none());
+            if !has_earlier_immediate {
+                continue;
+            }
+            let mut kept = Vec::with_capacity(sub_steps.len());
+            for mut st in sub_steps.drain(..) {
+                if st.is_self_summon_drawback && st.phase_timing.delayed_execution.is_some() {
+                    st.conjunction = None;
+                    deferred_delayed.push(st);
+                } else {
+                    kept.push(st);
+                }
+            }
+            *sub_steps = kept;
+        }
+        if !deferred_delayed.is_empty() {
+            if let Some(last_sub) = sent.resolution.sub_clauses.last_mut() {
+                last_sub.visual_steps.extend(deferred_delayed);
             }
         }
     }
@@ -10957,6 +11886,7 @@ fn populate_sentence_visual_steps(
         slice_tokens_in_span(all_tokens, sent.span),
     );
     out_spans.sub_spans = Vec::with_capacity(sent.resolution.sub_clauses.len());
+    let mut prev_sub_conj: Option<ConjunctionKind> = None;
     for sub in &mut sent.resolution.sub_clauses {
         let body_span = sub.body_span();
         let raw_sub_tokens = slice_tokens_in_span(all_tokens, body_span);
@@ -10965,6 +11895,15 @@ fn populate_sentence_visual_steps(
             sent_is_actionable_paren,
         );
         let mut sub_tokens = unwrapped_sub_tokens.as_ref();
+        let is_split_but_sub = sub.leading_conjunction.is_none()
+            && ((sub_tokens.len() >= 2
+                && !sub_tokens[0].in_paren
+                && sub_tokens[0].tok == Token::Comma
+                && !sub_tokens[1].in_paren
+                && sub_tokens[1].is_word("but"))
+                || (sub_tokens
+                    .first()
+                    .is_some_and(|t| !t.in_paren && t.is_word("but"))));
         // For `"Cannot declare an attack unless you send/banish/Tribute/return ..."`,
         // scope step extraction to the active move clause after `"unless"` so the leading
         // attack prohibition does not mask the active move step.
@@ -11001,7 +11940,7 @@ fn populate_sentence_visual_steps(
         }
         let conj_kind = sub.leading_conjunction.as_ref().map(|c| c.kind);
         let query = sub.queries.first().cloned();
-        let (steps, spans) = extract_steps_and_spans_from_clause_with_tokens(
+        let (mut steps, spans) = extract_steps_and_spans_from_clause_with_tokens(
             raw_text,
             sub_tokens,
             StepTiming::Resolution,
@@ -11009,6 +11948,17 @@ fn populate_sentence_visual_steps(
             query,
             build_ctx,
         );
+        if is_split_but_sub {
+            for st in &mut steps {
+                if st.phase_timing.delayed_execution.is_none() {
+                    if let Some(p_conj) = prev_sub_conj {
+                        st.conjunction = Some(p_conj);
+                    }
+                    st.is_subclause_sibling = true;
+                }
+            }
+        }
+        prev_sub_conj = conj_kind;
         sub.visual_steps = steps;
         out_spans.sub_spans.push(spans);
     }
@@ -11540,6 +12490,7 @@ fn make_implicit_target_step(
         targets_field_spell_zone: false,
         is_summon_time_stat_setter: false,
         stat_axis: StatAxis::Unknown,
+        starts_new_sentence: false,
     }
 }
 
@@ -11593,6 +12544,7 @@ fn make_companion_material_step(
         targets_field_spell_zone: false,
         is_summon_time_stat_setter: false,
         stat_axis: StatAxis::Unknown,
+        starts_new_sentence: false,
     }
 }
 
@@ -11623,7 +12575,7 @@ fn append_pass_a_material_and_tribute_steps(
 
     let has_existing_mat_move = sub.visual_steps.iter().any(|s| {
         !s.is_self_summon_drawback
-            && s.phase_timing.delayed_phase.is_none()
+            && s.phase_timing.delayed_execution.is_none()
             && (matches!(
                 s.move_reason,
                 Some(
@@ -13645,7 +14597,10 @@ impl ClauseActionSpec {
                         &["that", "targeted", "monster"][..],
                         &["the", "targeted", "monsters"][..],
                         &["those", "targeted", "monsters"][..],
-                    ]) {
+                    ]) || (tv
+                        .has_any_seq(&[&["that", "monster"][..], &["those", "monsters"][..]])
+                        && ClauseTokenView::from_tokens(full_tokens).has_word("face-up"))
+                    {
                         vec![DuelZone::MonsterZone]
                     } else if tv.has_any_seq(&[
                         &["equipped", "to"][..],
@@ -14426,18 +15381,32 @@ impl ClauseActionSpec {
                 )
             }
             Self::Negate => {
-                let neg_sum = tokens.iter().any(|t| {
+                let neg_sum = tokens.iter().enumerate().any(|(ti, t)| {
                     if t.in_paren {
                         return false;
                     }
-                    t.is_any_word(&["summon", "summons"])
+                    let is_summon_tok = t.is_any_word(&["summon", "summons"])
                         || (matches!(
                             t.tok,
                             Token::ActionVerb(
                                 ActionVerbToken::SpecialSummon | ActionVerbToken::NormalSummon
                             )
                         ) && !t.slice.ends_with("ed")
-                            && !t.slice.ends_with("ED"))
+                            && !t.slice.ends_with("ED"));
+                    if !is_summon_tok {
+                        return false;
+                    }
+                    // Exclude summon predicates inside conditional `"unless ... Summon"` clauses
+                    // (e.g. `Beyond the Pendulum`: `"unless you Pendulum Summon..., the effects ... are negated"`).
+                    let in_unless_clause = tokens[..ti]
+                        .iter()
+                        .rev()
+                        .take_while(|pt| {
+                            !pt.in_paren
+                                && !matches!(pt.tok, Token::Comma | Token::Semicolon | Token::Colon)
+                        })
+                        .any(|pt| pt.is_word("unless"));
+                    !in_unless_clause
                 });
                 let neg_act = verb_view.has_word("activation");
                 let neg_count = if count == CountSpec::All
@@ -14778,6 +15747,7 @@ impl ClauseActionSpec {
                 targets_field_spell_zone,
                 is_summon_time_stat_setter,
                 stat_axis,
+                starts_new_sentence: false,
             },
             has_implicit_from_zones,
         )
@@ -14927,24 +15897,964 @@ fn frame_has_universal_all_np(
     }
 }
 
-fn detect_phase_in_view(view: &ClauseTokenView<'_>) -> Option<DuelPhase> {
-    if view.has_seq(&["main", "phase", "1"]) {
-        Some(DuelPhase::Main1)
-    } else if view.has_seq(&["main", "phase", "2"]) {
-        Some(DuelPhase::Main2)
-    } else if view.has_any_seq(&[&["main", "phase"], &["main", "phases"]]) {
-        Some(DuelPhase::Main1)
-    } else if view.has_any_seq(&[&["battle", "phase"], &["battle", "phases"]]) {
-        Some(DuelPhase::Battle)
-    } else if view.has_any_seq(&[&["standby", "phase"], &["standby", "phases"]]) {
-        Some(DuelPhase::Standby)
-    } else if view.has_any_seq(&[&["draw", "phase"], &["draw", "phases"]]) {
-        Some(DuelPhase::Draw)
-    } else if view.has_any_seq(&[&["end", "phase"], &["end", "phases"]]) {
-        Some(DuelPhase::End)
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PhasePpKind {
+    DuringOrAt,
+    Until,
+}
+
+fn parse_ordinal_word(word: &str) -> Option<u8> {
+    if word.eq_ignore_ascii_case("first") {
+        return Some(1);
+    }
+    if word.eq_ignore_ascii_case("second") {
+        return Some(2);
+    }
+    if word.eq_ignore_ascii_case("third") {
+        return Some(3);
+    }
+    if word.eq_ignore_ascii_case("fourth") {
+        return Some(4);
+    }
+    if word.eq_ignore_ascii_case("fifth") {
+        return Some(5);
+    }
+    let bytes = word.as_bytes();
+    if bytes.len() < 3 {
+        return None;
+    }
+    let suffix = &word[bytes.len() - 2..];
+    if !suffix.eq_ignore_ascii_case("st")
+        && !suffix.eq_ignore_ascii_case("nd")
+        && !suffix.eq_ignore_ascii_case("rd")
+        && !suffix.eq_ignore_ascii_case("th")
+    {
+        return None;
+    }
+    let digits = &word[..bytes.len() - 2];
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    digits.parse::<u8>().ok().filter(|&n| n >= 1)
+}
+
+fn parse_phase_noun_at(words: &[&str], idx: usize) -> Option<(DuelPhase, bool, usize)> {
+    let phase_word = *words.get(idx)?;
+    let phase_noun = *words.get(idx + 1)?;
+    if !phase_noun.eq_ignore_ascii_case("phase") && !phase_noun.eq_ignore_ascii_case("phases") {
+        return None;
+    }
+    if phase_word.eq_ignore_ascii_case("draw") {
+        Some((DuelPhase::Draw, false, idx + 2))
+    } else if phase_word.eq_ignore_ascii_case("standby") {
+        Some((DuelPhase::Standby, false, idx + 2))
+    } else if phase_word.eq_ignore_ascii_case("main") {
+        match words.get(idx + 2).copied() {
+            Some("1") => Some((DuelPhase::Main1, false, idx + 3)),
+            Some("2") => Some((DuelPhase::Main2, false, idx + 3)),
+            _ => Some((DuelPhase::Main1, true, idx + 2)),
+        }
+    } else if phase_word.eq_ignore_ascii_case("battle") {
+        Some((DuelPhase::Battle, false, idx + 2))
+    } else if phase_word.eq_ignore_ascii_case("end") {
+        Some((DuelPhase::End, false, idx + 2))
     } else {
         None
     }
+}
+
+fn detect_phase_and_any_main_in_view(view: &ClauseTokenView<'_>) -> Option<(DuelPhase, bool)> {
+    let words = view.words();
+    for i in 0..words.len() {
+        if let Some((phase, is_any_main, _)) = parse_phase_noun_at(words, i) {
+            return Some((phase, is_any_main));
+        }
+    }
+    None
+}
+
+fn parse_phase_pp_at(
+    words: &[&str],
+    start: usize,
+) -> Option<(PhasePpKind, ScheduledPhaseSpec, usize)> {
+    // Reject exclusion phrases like `"except during the Battle Phase"` (`Cucumber Horse`, `B1-05`).
+    if start > 0 && words[start - 1].eq_ignore_ascii_case("except") {
+        return None;
+    }
+    let lead = *words.get(start)?;
+    let (kind, mut boundary, mut j) = if lead.eq_ignore_ascii_case("during") {
+        (PhasePpKind::DuringOrAt, PhaseBoundary::During, start + 1)
+    } else if lead.eq_ignore_ascii_case("until") {
+        (PhasePpKind::Until, PhaseBoundary::During, start + 1)
+    } else if lead.eq_ignore_ascii_case("at") {
+        (PhasePpKind::DuringOrAt, PhaseBoundary::During, start + 1)
+    } else {
+        return None;
+    };
+
+    // Parse optional boundary phrase: `[the] (start | end) of`
+    let mut k = j;
+    if words.get(k).is_some_and(|w| w.eq_ignore_ascii_case("the")) {
+        k += 1;
+    }
+    if words
+        .get(k)
+        .is_some_and(|w| w.eq_ignore_ascii_case("start"))
+        && words
+            .get(k + 1)
+            .is_some_and(|w| w.eq_ignore_ascii_case("of"))
+    {
+        boundary = PhaseBoundary::StartOf;
+        j = k + 2;
+    } else if words.get(k).is_some_and(|w| w.eq_ignore_ascii_case("end"))
+        && words
+            .get(k + 1)
+            .is_some_and(|w| w.eq_ignore_ascii_case("of"))
+    {
+        boundary = PhaseBoundary::EndOf;
+        j = k + 2;
+    }
+
+    let mut turn_owner = PhaseTurnOwner::Unspecified;
+    let mut turn_offset = TurnOffset::Unspecified;
+    let mut is_recurring = false;
+
+    let det_start = j;
+    let max_det = (j + 8).min(words.len());
+    while j < max_det {
+        // Stop before `<Phase> Phase`
+        if parse_phase_noun_at(words, j).is_some() {
+            break;
+        }
+        let w = words[j];
+        if w.eq_ignore_ascii_case("each") || w.eq_ignore_ascii_case("every") {
+            is_recurring = true;
+            if words.get(j + 1).is_some_and(|n| {
+                n.eq_ignore_ascii_case("player's") || n.eq_ignore_ascii_case("players'")
+            }) {
+                turn_owner = PhaseTurnOwner::Both;
+                j += 2;
+                continue;
+            }
+            j += 1;
+        } else if w.eq_ignore_ascii_case("either") || w.eq_ignore_ascii_case("both") {
+            turn_owner = PhaseTurnOwner::Both;
+            j += 1;
+            if words.get(j).is_some_and(|n| {
+                n.eq_ignore_ascii_case("player's") || n.eq_ignore_ascii_case("players'")
+            }) {
+                j += 1;
+            }
+        } else if w.eq_ignore_ascii_case("your") {
+            if words
+                .get(j + 1)
+                .is_some_and(|n| n.eq_ignore_ascii_case("opponent's"))
+            {
+                turn_owner = PhaseTurnOwner::Opponent;
+                j += 2;
+            } else {
+                if turn_owner == PhaseTurnOwner::Unspecified {
+                    turn_owner = PhaseTurnOwner::Player;
+                }
+                j += 1;
+            }
+        } else if w.eq_ignore_ascii_case("opponent's") {
+            turn_owner = PhaseTurnOwner::Opponent;
+            j += 1;
+        } else if w.eq_ignore_ascii_case("their") {
+            if turn_owner == PhaseTurnOwner::Unspecified {
+                turn_owner = PhaseTurnOwner::Opponent;
+            }
+            j += 1;
+        } else if w.eq_ignore_ascii_case("this")
+            || w.eq_ignore_ascii_case("same")
+            || w.eq_ignore_ascii_case("current")
+        {
+            if turn_offset == TurnOffset::Unspecified {
+                turn_offset = TurnOffset::CurrentTurn;
+            }
+            j += 1;
+        } else if w.eq_ignore_ascii_case("next") {
+            turn_offset = TurnOffset::NextTurn;
+            j += 1;
+        } else if let Some(ord) = parse_ordinal_word(w) {
+            turn_offset = TurnOffset::Ordinal(ord);
+            j += 1;
+        } else if w.eq_ignore_ascii_case("the")
+            || w.eq_ignore_ascii_case("of")
+            || w.eq_ignore_ascii_case("a")
+            || w.eq_ignore_ascii_case("that")
+            || w.eq_ignore_ascii_case("turn")
+            || w.eq_ignore_ascii_case("player's")
+            || w.eq_ignore_ascii_case("players'")
+        {
+            j += 1;
+        } else {
+            break;
+        }
+    }
+
+    if j == det_start && boundary == PhaseBoundary::During {
+        return None;
+    }
+
+    let (phase, is_any_main, mut end_idx) = parse_phase_noun_at(words, j)?;
+
+    // Parse optional post-nominal genitive turn clause: `of [this | the next | your [next | Nth] | your opponent's [next | Nth]] turn`
+    if words
+        .get(end_idx)
+        .is_some_and(|w| w.eq_ignore_ascii_case("of"))
+    {
+        let mut p = end_idx + 1;
+        let max_p = (end_idx + 7).min(words.len());
+        let mut post_owner = PhaseTurnOwner::Unspecified;
+        let mut post_offset = TurnOffset::Unspecified;
+        let mut saw_turn = false;
+        while p < max_p {
+            let pw = words[p];
+            if pw.eq_ignore_ascii_case("turn") || pw.eq_ignore_ascii_case("turns") {
+                saw_turn = true;
+                end_idx = p + 1;
+                break;
+            } else if pw.eq_ignore_ascii_case("this") || pw.eq_ignore_ascii_case("that") {
+                if post_offset == TurnOffset::Unspecified {
+                    post_offset = TurnOffset::CurrentTurn;
+                }
+                p += 1;
+            } else if pw.eq_ignore_ascii_case("next") {
+                post_offset = TurnOffset::NextTurn;
+                p += 1;
+            } else if let Some(ord) = parse_ordinal_word(pw) {
+                post_offset = TurnOffset::Ordinal(ord);
+                p += 1;
+            } else if pw.eq_ignore_ascii_case("your") {
+                if words
+                    .get(p + 1)
+                    .is_some_and(|n| n.eq_ignore_ascii_case("opponent's"))
+                {
+                    post_owner = PhaseTurnOwner::Opponent;
+                    p += 2;
+                } else {
+                    post_owner = PhaseTurnOwner::Player;
+                    p += 1;
+                }
+            } else if pw.eq_ignore_ascii_case("opponent's") || pw.eq_ignore_ascii_case("their") {
+                post_owner = PhaseTurnOwner::Opponent;
+                p += 1;
+            } else if pw.eq_ignore_ascii_case("either") || pw.eq_ignore_ascii_case("both") {
+                post_owner = PhaseTurnOwner::Both;
+                p += 1;
+            } else if pw.eq_ignore_ascii_case("the")
+                || pw.eq_ignore_ascii_case("player's")
+                || pw.eq_ignore_ascii_case("players'")
+            {
+                p += 1;
+            } else {
+                break;
+            }
+        }
+        if saw_turn {
+            if post_owner != PhaseTurnOwner::Unspecified {
+                turn_owner = post_owner;
+            }
+            if post_offset != TurnOffset::Unspecified {
+                turn_offset = post_offset;
+            }
+        }
+    }
+
+    Some((
+        kind,
+        ScheduledPhaseSpec {
+            phase,
+            is_any_main,
+            boundary,
+            turn_owner,
+            turn_offset,
+            is_recurring,
+        },
+        end_idx,
+    ))
+}
+
+/// Parses a leading phase window PP (including Battle Phase) for `activation_window`.
+fn parse_phase_window_in_view(view: &ClauseTokenView<'_>) -> Option<ScheduledPhaseSpec> {
+    let words = view.words();
+    for i in 0..words.len() {
+        if let Some((PhasePpKind::DuringOrAt, spec, _)) = parse_phase_pp_at(words, i) {
+            return Some(spec);
+        }
+    }
+    None
+}
+
+fn parse_delayed_execution_in_view(view: &ClauseTokenView<'_>) -> Option<ScheduledPhaseSpec> {
+    let words = view.words();
+    for i in 0..words.len() {
+        if let Some((PhasePpKind::DuringOrAt, spec, _)) = parse_phase_pp_at(words, i) {
+            // Do not treat immediate Battle Phase duration/multi-attack phrases
+            // (`"during each Battle Phase"`, `"during this/that Battle Phase [only]"`)
+            // as future delayed executions; reserve Battle Phase delayed execution for explicit
+            // boundaries (`"at the start/end of the Battle Phase"`) or future turns (`"during your next Battle Phase"`).
+            if spec.phase == DuelPhase::Battle
+                && spec.boundary == PhaseBoundary::During
+                && !matches!(
+                    spec.turn_offset,
+                    TurnOffset::NextTurn | TurnOffset::Ordinal(_)
+                )
+            {
+                continue;
+            }
+            return Some(spec);
+        }
+    }
+    None
+}
+
+pub(crate) fn parse_duration_expiry_in_view(
+    view: &ClauseTokenView<'_>,
+    action: ActionKind,
+    sub_detail: SubActionDetail,
+) -> Option<DurationExpirySpec> {
+    let words = view.words();
+    // Pass 1: Explicit `"until ..."` and `"for the rest of ..."` durations take precedence over
+    // incidental battle-noun modifiers like `"in that battle"` (`Lindbloom`, `B2-06`).
+    for i in 0..words.len() {
+        if let Some((PhasePpKind::Until, spec, _)) = parse_phase_pp_at(words, i) {
+            return Some(DurationExpirySpec::Phase(spec));
+        }
+        if words[i].eq_ignore_ascii_case("until") {
+            let tail = &words[i + 1..words.len().min(i + 9)];
+            // `until the end of [the] Damage Step`
+            if tail.len() >= 5
+                && tail[0].eq_ignore_ascii_case("the")
+                && tail[1].eq_ignore_ascii_case("end")
+                && tail[2].eq_ignore_ascii_case("of")
+            {
+                let rest = &tail[3..];
+                if rest.len() >= 2
+                    && rest[0].eq_ignore_ascii_case("the")
+                    && rest[1].eq_ignore_ascii_case("damage")
+                    && rest.get(2).is_some_and(|w| w.eq_ignore_ascii_case("step"))
+                {
+                    return Some(DurationExpirySpec::DamageStep);
+                }
+                if rest.len() >= 2
+                    && rest[0].eq_ignore_ascii_case("damage")
+                    && rest[1].eq_ignore_ascii_case("step")
+                {
+                    return Some(DurationExpirySpec::DamageStep);
+                }
+                // `until the end of [this | the next | your [next] | your opponent's [next]] turn`
+                let mut is_next = false;
+                let mut saw_turn = false;
+                for &rw in rest {
+                    if rw.eq_ignore_ascii_case("turn") {
+                        saw_turn = true;
+                        break;
+                    }
+                    if rw.eq_ignore_ascii_case("next") {
+                        is_next = true;
+                    }
+                }
+                if saw_turn {
+                    return Some(if is_next {
+                        DurationExpirySpec::EndOfNextTurn
+                    } else {
+                        DurationExpirySpec::EndOfCurrentTurn
+                    });
+                }
+            }
+        }
+        if words[i].eq_ignore_ascii_case("for")
+            && words
+                .get(i + 1)
+                .is_some_and(|w| w.eq_ignore_ascii_case("the"))
+            && words
+                .get(i + 2)
+                .is_some_and(|w| w.eq_ignore_ascii_case("rest"))
+            && words
+                .get(i + 3)
+                .is_some_and(|w| w.eq_ignore_ascii_case("of"))
+            && words
+                .get(i + 4)
+                .is_some_and(|w| w.eq_ignore_ascii_case("this") || w.eq_ignore_ascii_case("the"))
+        {
+            if words
+                .get(i + 5)
+                .is_some_and(|w| w.eq_ignore_ascii_case("turn"))
+            {
+                return Some(DurationExpirySpec::EndOfCurrentTurn);
+            }
+            if words
+                .get(i + 5)
+                .is_some_and(|w| w.eq_ignore_ascii_case("duel"))
+            {
+                return Some(DurationExpirySpec::RestOfDuel);
+            }
+        }
+    }
+
+    // Pass 2: Battle/Damage Step/Calculation durations (`"during the Damage Step [only]"`,
+    // `"during [that] damage calculation [only]"`, `"during that/this Battle Phase [only]"`,
+    // `"for/during/in/from that/this battle"`).
+    for i in 0..words.len() {
+        // `"during the Damage Step [only]"` -> `DurationExpirySpec::DamageStep`
+        // (excluding `"except during the Damage Step"`).
+        if words[i].eq_ignore_ascii_case("during")
+            && !(i > 0 && words[i - 1].eq_ignore_ascii_case("except"))
+            && words
+                .get(i + 1)
+                .is_some_and(|w| w.eq_ignore_ascii_case("the"))
+            && words
+                .get(i + 2)
+                .is_some_and(|w| w.eq_ignore_ascii_case("damage"))
+            && words
+                .get(i + 3)
+                .is_some_and(|w| w.eq_ignore_ascii_case("step"))
+        {
+            return Some(DurationExpirySpec::DamageStep);
+        }
+        // `"during [that] damage calculation [only]"` -> `DurationExpirySpec::DamageStep` (`B2-03`)
+        // (excluding `"except during [that] damage calculation"`).
+        if words[i].eq_ignore_ascii_case("during")
+            && !(i > 0 && words[i - 1].eq_ignore_ascii_case("except"))
+        {
+            let dc_off = if words
+                .get(i + 1)
+                .is_some_and(|w| w.eq_ignore_ascii_case("that") || w.eq_ignore_ascii_case("the"))
+            {
+                i + 2
+            } else {
+                i + 1
+            };
+            if words
+                .get(dc_off)
+                .is_some_and(|w| w.eq_ignore_ascii_case("damage"))
+                && words
+                    .get(dc_off + 1)
+                    .is_some_and(|w| w.eq_ignore_ascii_case("calculation"))
+            {
+                return Some(DurationExpirySpec::DamageStep);
+            }
+        }
+        // `"during that/this Battle Phase [only]"` -> `DurationExpirySpec::Phase(Battle)`
+        // (excluding `"except during this/that Battle Phase"` on `Magical Hats`).
+        if words[i].eq_ignore_ascii_case("during")
+            && !(i > 0 && words[i - 1].eq_ignore_ascii_case("except"))
+            && words
+                .get(i + 1)
+                .is_some_and(|w| w.eq_ignore_ascii_case("that") || w.eq_ignore_ascii_case("this"))
+            && words
+                .get(i + 2)
+                .is_some_and(|w| w.eq_ignore_ascii_case("battle"))
+            && words
+                .get(i + 3)
+                .is_some_and(|w| w.eq_ignore_ascii_case("phase"))
+        {
+            return Some(DurationExpirySpec::Phase(ScheduledPhaseSpec {
+                phase: DuelPhase::Battle,
+                is_any_main: false,
+                boundary: PhaseBoundary::During,
+                turn_owner: PhaseTurnOwner::Unspecified,
+                turn_offset: TurnOffset::CurrentTurn,
+                is_recurring: false,
+            }));
+        }
+        // Bare `"this/that Battle Phase"` (`Shootingcode Talker`: `"this Battle Phase, this card can make attacks..."`)
+        // excluding `EndBattlePhase`, `"except ..."`, `"of ..."`, `"during ..."` (handled above with its `except` guard),
+        // and phase-action verbs (`"end"`, `"skip"`, `"conduct"`).
+        if sub_detail != SubActionDetail::EndBattlePhase
+            && (words[i].eq_ignore_ascii_case("this") || words[i].eq_ignore_ascii_case("that"))
+            && !(i > 0
+                && (words[i - 1].eq_ignore_ascii_case("except")
+                    || words[i - 1].eq_ignore_ascii_case("of")
+                    || words[i - 1].eq_ignore_ascii_case("during")
+                    || words[i - 1].eq_ignore_ascii_case("end")
+                    || words[i - 1].eq_ignore_ascii_case("ends")
+                    || words[i - 1].eq_ignore_ascii_case("skip")
+                    || words[i - 1].eq_ignore_ascii_case("skips")
+                    || words[i - 1].eq_ignore_ascii_case("conduct")
+                    || words[i - 1].eq_ignore_ascii_case("conducting")))
+            && words
+                .get(i + 1)
+                .is_some_and(|w| w.eq_ignore_ascii_case("battle"))
+            && words
+                .get(i + 2)
+                .is_some_and(|w| w.eq_ignore_ascii_case("phase"))
+        {
+            return Some(DurationExpirySpec::Phase(ScheduledPhaseSpec {
+                phase: DuelPhase::Battle,
+                is_any_main: false,
+                boundary: PhaseBoundary::During,
+                turn_owner: PhaseTurnOwner::Unspecified,
+                turn_offset: TurnOffset::CurrentTurn,
+                is_recurring: false,
+            }));
+        }
+        // `"for/during/in/from that/this battle"` -> `DurationExpirySpec::SingleBattle`
+        if (words[i].eq_ignore_ascii_case("for")
+            || words[i].eq_ignore_ascii_case("during")
+            || words[i].eq_ignore_ascii_case("in")
+            || words[i].eq_ignore_ascii_case("from"))
+            && !(i > 0 && words[i - 1].eq_ignore_ascii_case("except"))
+            && words
+                .get(i + 1)
+                .is_some_and(|w| w.eq_ignore_ascii_case("that") || w.eq_ignore_ascii_case("this"))
+            && words
+                .get(i + 2)
+                .is_some_and(|w| w.eq_ignore_ascii_case("battle"))
+            && !words.get(i + 3).is_some_and(|w| {
+                w.eq_ignore_ascii_case("phase") || w.eq_ignore_ascii_case("damage")
+            })
+        {
+            return Some(DurationExpirySpec::SingleBattle);
+        }
+    }
+
+    // Trailing `"this turn"` duration on immediate modifier actions (`gains 500 ATK this turn`,
+    // `its effects are negated this turn`, `can attack twice this turn`), excluding event references
+    // (`summoned this turn`, `activated this turn`, `of this turn`).
+    let is_duration_eligible_modifier = matches!(
+        action,
+        ActionKind::ChangeStat
+            | ActionKind::ChangeLevelRankScale
+            | ActionKind::Negate
+            | ActionKind::CopyOrChangeProperty
+            | ActionKind::ChangeControl
+            | ActionKind::BattleModifier
+    ) && sub_detail != SubActionDetail::EndBattlePhase;
+    if is_duration_eligible_modifier {
+        for i in 0..words.len().saturating_sub(1) {
+            if words[i].eq_ignore_ascii_case("this") && words[i + 1].eq_ignore_ascii_case("turn") {
+                let prev = i.checked_sub(1).and_then(|pi| words.get(pi).copied());
+                let is_event_or_genitive = prev.is_some_and(|pw| {
+                    pw.eq_ignore_ascii_case("of")
+                        || pw.eq_ignore_ascii_case("during")
+                        || pw.eq_ignore_ascii_case("summoned")
+                        || pw.eq_ignore_ascii_case("activated")
+                        || pw.eq_ignore_ascii_case("destroyed")
+                        || pw.eq_ignore_ascii_case("sent")
+                        || pw.eq_ignore_ascii_case("banished")
+                        || pw.eq_ignore_ascii_case("inflicted")
+                        || pw.eq_ignore_ascii_case("used")
+                        || pw.eq_ignore_ascii_case("applied")
+                        || pw.eq_ignore_ascii_case("set")
+                        || pw.eq_ignore_ascii_case("declared")
+                });
+                if !is_event_or_genitive {
+                    return Some(DurationExpirySpec::EndOfCurrentTurn);
+                }
+            }
+        }
+    }
+
+    None
+}
+
+/// Parses a Condition (`:`) clause's temporal phase specification, cleanly separating:
+/// - `activation_window`: plain phase activation windows (`During the Standby Phase:`, `Once per turn, during your opponent's End Phase:`), vs.
+/// - `delayed_trigger`: explicit post-event delayed triggers (`During your 2nd Standby Phase after this card's activation:`, `During the Standby Phase of the next turn after this card was banished:`).
+fn parse_condition_phase_timing(
+    cond_tokens: &[SpannedToken<'_>],
+) -> (Option<ScheduledPhaseSpec>, Option<ScheduledPhaseSpec>) {
+    let view = ClauseTokenView::from_tokens(cond_tokens);
+    let words = view.words();
+    let has_opt_recurrence = view.has_any_seq(&[&["once", "per", "turn"], &["each", "turn"]]);
+
+    for i in 0..words.len() {
+        if let Some((PhasePpKind::DuringOrAt, mut spec, end_idx)) = parse_phase_pp_at(words, i) {
+            if has_opt_recurrence {
+                spec.is_recurring = true;
+            }
+            let followed_by_after = words
+                .get(end_idx)
+                .is_some_and(|w| w.eq_ignore_ascii_case("after"));
+            let preceded_by_then = i > 0 && words[i - 1].eq_ignore_ascii_case("then");
+            let is_explicit_delayed_trigger = matches!(spec.turn_offset, TurnOffset::Ordinal(_))
+                || (matches!(spec.turn_offset, TurnOffset::NextTurn)
+                    && (preceded_by_then
+                        || followed_by_after
+                        || view.has_any_seq(&[&["this", "way"], &["that", "way"]])
+                        || view.has_word("if")))
+                || (followed_by_after
+                    && words
+                        .get(end_idx + 1..words.len().min(end_idx + 6))
+                        .is_some_and(|after_w| {
+                            after_w.iter().any(|w| {
+                                w.eq_ignore_ascii_case("activation")
+                                    || w.eq_ignore_ascii_case("banished")
+                                    || w.eq_ignore_ascii_case("destroyed")
+                                    || w.eq_ignore_ascii_case("sent")
+                                    || w.eq_ignore_ascii_case("activated")
+                            })
+                        }));
+            if is_explicit_delayed_trigger {
+                return (None, Some(spec));
+            }
+            return (Some(spec), None);
+        }
+    }
+    (None, None)
+}
+
+/// Detects structured phase-conduct prohibitions (`<subject> cannot conduct ... <Phase>` or
+/// `there is no <Phase> [this turn]`) for `Wattlemur`, `Thunder of Ruler`, `Soul Charge`, etc.
+fn detect_cannot_conduct_phase_in_tokens(
+    tokens: &[SpannedToken<'_>],
+) -> Option<(usize, DuelPhase, bool, TurnOffset)> {
+    let non_paren: Vec<(usize, &str)> = tokens
+        .iter()
+        .enumerate()
+        .filter_map(|(i, t)| {
+            (!t.in_paren && t.slice != "," && t.slice != ".").then_some((i, t.slice))
+        })
+        .collect();
+    let words: Vec<&str> = non_paren.iter().map(|&(_, w)| w).collect();
+
+    for i in 0..words.len() {
+        // Pattern 1: `cannot conduct [your|their|opponent's|a|the|next] <Phase>`
+        // or coordinated `cannot ... or/nor conduct [your|...] <Phase>`
+        // (`Cards from the Sky`, `Missing Force`, `Harpie Lady Phoenix Formation`).
+        if words[i].eq_ignore_ascii_case("cannot") || words[i].eq_ignore_ascii_case("can't") {
+            let mut conduct_idx = if words
+                .get(i + 1)
+                .is_some_and(|w| w.eq_ignore_ascii_case("conduct"))
+            {
+                Some(i + 1)
+            } else {
+                None
+            };
+            if conduct_idx.is_none() {
+                let scan_end = (i + 16).min(words.len().saturating_sub(1));
+                for k in (i + 1)..scan_end {
+                    let w = words[k];
+                    if w.eq_ignore_ascii_case("during")
+                        || w.eq_ignore_ascii_case("until")
+                        || w.eq_ignore_ascii_case("except")
+                        || w.eq_ignore_ascii_case("unless")
+                        || w.eq_ignore_ascii_case("if")
+                        || w.eq_ignore_ascii_case("when")
+                        || w.eq_ignore_ascii_case("while")
+                        || w.eq_ignore_ascii_case("also")
+                        || w.eq_ignore_ascii_case("then")
+                        || (w.eq_ignore_ascii_case("the")
+                            && words
+                                .get(k + 1)
+                                .is_some_and(|n| n.eq_ignore_ascii_case("turn")))
+                    {
+                        break;
+                    }
+                    if (w.eq_ignore_ascii_case("or") || w.eq_ignore_ascii_case("nor"))
+                        && words[k + 1].eq_ignore_ascii_case("conduct")
+                    {
+                        conduct_idx = Some(k + 1);
+                        break;
+                    }
+                }
+            }
+            if let Some(c_idx) = conduct_idx {
+                let tail_end = (c_idx + 9).min(words.len());
+                for j in (c_idx + 1)..tail_end {
+                    if let Some((phase, is_any_main, p_end)) = parse_phase_noun_at(&words, j) {
+                        let post_end = (p_end + 8).min(words.len());
+                        let offset = if words[c_idx + 1..post_end]
+                            .iter()
+                            .any(|w| w.eq_ignore_ascii_case("next"))
+                        {
+                            TurnOffset::NextTurn
+                        } else if words[c_idx + 1..post_end].iter().any(|w| {
+                            w.eq_ignore_ascii_case("this") || w.eq_ignore_ascii_case("turn")
+                        }) {
+                            TurnOffset::CurrentTurn
+                        } else {
+                            TurnOffset::Unspecified
+                        };
+                        return Some((non_paren[i].0, phase, is_any_main, offset));
+                    }
+                }
+            }
+        }
+        // Pattern 2: `there is no [next] <Phase>`
+        if words[i].eq_ignore_ascii_case("there")
+            && words
+                .get(i + 1)
+                .is_some_and(|w| w.eq_ignore_ascii_case("is"))
+            && words
+                .get(i + 2)
+                .is_some_and(|w| w.eq_ignore_ascii_case("no"))
+        {
+            let tail_end = (i + 7).min(words.len());
+            for j in (i + 3)..tail_end {
+                if let Some((phase, is_any_main, p_end)) = parse_phase_noun_at(&words, j) {
+                    let post_end = (p_end + 6).min(words.len());
+                    let offset = if words[i + 3..post_end]
+                        .iter()
+                        .any(|w| w.eq_ignore_ascii_case("next"))
+                    {
+                        TurnOffset::NextTurn
+                    } else if words[i + 3..post_end]
+                        .iter()
+                        .any(|w| w.eq_ignore_ascii_case("this") || w.eq_ignore_ascii_case("turn"))
+                    {
+                        TurnOffset::CurrentTurn
+                    } else {
+                        TurnOffset::Unspecified
+                    };
+                    return Some((non_paren[i].0, phase, is_any_main, offset));
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Detects `"skip to [the start of] <Phase>"` (`Mischief of the Time Goddess`).
+fn detect_advance_to_phase_in_tokens(
+    tokens: &[SpannedToken<'_>],
+) -> Option<(usize, DuelPhase, TurnOffset)> {
+    let non_paren: Vec<(usize, &str)> = tokens
+        .iter()
+        .enumerate()
+        .filter_map(|(i, t)| {
+            (!t.in_paren && t.slice != "," && t.slice != ".").then_some((i, t.slice))
+        })
+        .collect();
+    let words: Vec<&str> = non_paren.iter().map(|&(_, w)| w).collect();
+    for i in 0..words.len() {
+        if (words[i].eq_ignore_ascii_case("skip") || words[i].eq_ignore_ascii_case("skips"))
+            && words
+                .get(i + 1)
+                .is_some_and(|w| w.eq_ignore_ascii_case("to"))
+        {
+            if i > 0 && words[i - 1].eq_ignore_ascii_case("cannot") {
+                continue;
+            }
+            let tail_end = (i + 12).min(words.len());
+            for j in (i + 2)..tail_end {
+                if let Some((phase, _, p_end)) = parse_phase_noun_at(&words, j) {
+                    let post_end = (p_end + 6).min(words.len());
+                    let offset = if words[i + 2..post_end]
+                        .iter()
+                        .any(|w| w.eq_ignore_ascii_case("next"))
+                    {
+                        TurnOffset::NextTurn
+                    } else if words[i + 2..post_end]
+                        .iter()
+                        .any(|w| w.eq_ignore_ascii_case("this"))
+                    {
+                        TurnOffset::CurrentTurn
+                    } else {
+                        TurnOffset::Unspecified
+                    };
+                    return Some((non_paren[i].0, phase, offset));
+                }
+            }
+        }
+    }
+    None
+}
+
+fn extract_cannot_conduct_phase_step_from_tokens(
+    source_text: &str,
+    tokens: &[SpannedToken<'_>],
+) -> Option<VisualStep> {
+    let (_, phase, is_any_main, offset) = detect_cannot_conduct_phase_in_tokens(tokens)?;
+    let view = ClauseTokenView::from_tokens(tokens);
+    let affected_controller = if view.has_any_seq(&[&["both", "players"], &["each", "player"]]) {
+        TargetController::AllOnField
+    } else if view.has_any_word(&["opponent", "opponent's"]) {
+        TargetController::OpponentControl
+    } else {
+        TargetController::SelfControl
+    };
+    Some(VisualStep {
+        timing: StepTiming::Resolution,
+        conjunction: None,
+        action: ActionKind::DeclareOrRule,
+        move_reason: None,
+        subject_label: extract_subject_label(source_text, tokens),
+        query: None,
+        from_zones: Vec::new(),
+        to_zone: None,
+        from_controller: affected_controller,
+        to_controller: affected_controller,
+        targets_self: false,
+        uses_self_as_material: false,
+        uses_opponent_field_as_material: false,
+        count: CountSpec::Exact(1),
+        is_disjunctive: false,
+        is_anaphoric: false,
+        is_plural_anaphora: false,
+        is_any_zone_activation: false,
+        is_any_zone_activation_followup: false,
+        negates_summon: false,
+        negates_activation: false,
+        is_face_down: false,
+        is_board_wipe: false,
+        is_removal: false,
+        is_self_summon_drawback: false,
+        is_subclause_sibling: false,
+        is_summon_time_stat_setter: false,
+        summon_mechanic: SummonMechanic::Standard,
+        negate_scope: NegateScope::None,
+        item_class: AffectedItemClass::Unspecified,
+        sub_detail: SubActionDetail::CannotConductPhase,
+        affected_controller,
+        lp_amount: LpAmountSpec::Unspecified,
+        phase_timing: PhaseTimingSpec {
+            target_phase: Some(phase),
+            target_phase_is_any_main: is_any_main,
+            target_turn_offset: offset,
+            ..Default::default()
+        },
+        declaration_kind: DeclarationKind::Unspecified,
+        targets_field_spell_zone: false,
+        stat_axis: StatAxis::Unknown,
+        starts_new_sentence: false,
+    })
+}
+
+/// Extracts parenthetical delayed cleanup actions (e.g. `Abyss Actor - Liberty Dramatist`'s
+/// `"(but this effect destroys it during the End Phase)"`) by parsing the parenthetical's actual
+/// verb and delayed phase/turn-offset while inheriting zone & controller from the preceding Set/Summon step.
+fn extract_parenthetical_delayed_steps(
+    source_text: &str,
+    sub_tokens: &[SpannedToken<'_>],
+    existing_steps: &[VisualStep],
+    build_ctx: VisualBuildContext,
+) -> Vec<VisualStep> {
+    let mut out = Vec::new();
+    let mut i = 0usize;
+    while i < sub_tokens.len() {
+        if sub_tokens[i].tok == Token::LParen {
+            let start = i + 1;
+            let mut depth = 1usize;
+            let mut end = start;
+            while end < sub_tokens.len() && depth > 0 {
+                match sub_tokens[end].tok {
+                    Token::LParen => depth += 1,
+                    Token::RParen => {
+                        depth -= 1;
+                        if depth == 0 {
+                            break;
+                        }
+                    }
+                    _ => {}
+                }
+                end += 1;
+            }
+            if end > start {
+                let inner_raw = &sub_tokens[start..end];
+                let mut unwrapped: Vec<SpannedToken<'_>> = inner_raw
+                    .iter()
+                    .copied()
+                    .map(|mut t| {
+                        t.in_paren = false;
+                        t
+                    })
+                    .collect();
+                if unwrapped.first().is_some_and(|t| t.is_word("but")) {
+                    unwrapped.remove(0);
+                }
+                let inner_view = ClauseTokenView::from_tokens(&unwrapped);
+                if let Some(sched) = parse_delayed_execution_in_view(&inner_view) {
+                    let already_has_delayed = existing_steps
+                        .iter()
+                        .any(|s| s.phase_timing.delayed_execution.is_some());
+                    if !already_has_delayed {
+                        let parent_anchor = existing_steps.iter().rev().find(|s| {
+                            matches!(
+                                s.move_reason,
+                                Some(MoveReason::Set | MoveReason::SpecialSummon)
+                            ) || matches!(
+                                s.sub_detail,
+                                SubActionDetail::PlaceInSpellTrapZone
+                                    | SubActionDetail::PlaceInFieldZone
+                                    | SubActionDetail::PlaceInPendulumZone
+                            )
+                        });
+                        let inherited_zone = parent_anchor
+                            .and_then(|p| p.to_zone)
+                            .unwrap_or(DuelZone::Field);
+                        let inherited_ctrl = parent_anchor
+                            .map(|p| {
+                                if p.to_controller.is_specified() {
+                                    p.to_controller
+                                } else {
+                                    TargetController::SelfControl
+                                }
+                            })
+                            .unwrap_or(TargetController::SelfControl);
+
+                        let extracted = extract_steps_from_clause_with_tokens_and_ctx(
+                            source_text,
+                            &unwrapped,
+                            StepTiming::Resolution,
+                            None,
+                            None,
+                            build_ctx,
+                        );
+                        if !extracted.is_empty() {
+                            let multi_step = extracted.len() > 1;
+                            for mut st in extracted {
+                                if !multi_step && st.phase_timing.delayed_execution.is_none() {
+                                    st.phase_timing.delayed_execution = Some(sched);
+                                }
+                                if st.phase_timing.delayed_execution.is_none() {
+                                    continue;
+                                }
+                                if let Some(ScheduledPhaseSpec {
+                                    turn_offset: TurnOffset::Ordinal(n),
+                                    ..
+                                }) = st.phase_timing.delayed_execution
+                                {
+                                    st.phase_timing.turn_countdown = Some(n);
+                                }
+                                if st.from_zones.is_empty() || st.from_zones == [DuelZone::Field] {
+                                    st.from_zones = vec![inherited_zone];
+                                }
+                                if !st.from_controller.is_specified()
+                                    || st.from_controller == TargetController::SelfControl
+                                        && inherited_ctrl == TargetController::OpponentControl
+                                        && !inner_view.has_any_word(&["your", "you"])
+                                {
+                                    st.from_controller = inherited_ctrl;
+                                    st.to_controller = inherited_ctrl;
+                                    st.affected_controller = inherited_ctrl;
+                                }
+                                st.is_self_summon_drawback = true;
+                                st.is_subclause_sibling = true;
+                                st.conjunction = None;
+                                out.push(st);
+                            }
+                        } else if inner_view.has_any_word(&["destroys", "destroy", "destroyed"]) {
+                            let mut des_step = make_companion_material_step(
+                                MoveReason::Destroy,
+                                vec![inherited_zone],
+                                DuelZone::GY,
+                                inherited_ctrl,
+                                "Delayed Destroy",
+                            );
+                            des_step.sub_detail = SubActionDetail::None;
+                            des_step.phase_timing.delayed_execution = Some(sched);
+                            if let TurnOffset::Ordinal(n) = sched.turn_offset {
+                                des_step.phase_timing.turn_countdown = Some(n);
+                            }
+                            des_step.is_self_summon_drawback = true;
+                            des_step.is_subclause_sibling = true;
+                            des_step.conjunction = None;
+                            out.push(des_step);
+                        }
+                    }
+                }
+            }
+            i = end + 1;
+        } else {
+            i += 1;
+        }
+    }
+    out
 }
 
 fn detect_direct_attack_target_controller(
@@ -15018,73 +16928,46 @@ fn detect_direct_attack_target_controller(
     TargetController::OpponentControl
 }
 
-fn detect_delayed_phase_in_view(view: &ClauseTokenView<'_>) -> Option<DuelPhase> {
-    // Bounded grammatical pattern:
-    // ("during" | "until" | "at") + 1..=5 determiner/possessor/quantifier/ordinal tokens
-    // + ("end" | "standby") + ("phase" | "phases").
-    // Covers Modern PSCT delayed triggers and durations such as:
-    // - "during your 1st/2nd Standby Phase", "during your next End Phase"
-    // - "during your opponent's next End Phase", "during each of your End Phases"
-    // - "until the End Phase", "at the End Phase", "at the start of the End Phase"
-    // - "until the Standby Phase of your next turn", "until your next Standby Phase"
-    // - "until your next End Phase", "until your opponent's next End Phase"
-    const DETERMINERS: &[&str] = &[
-        "the",
-        "each",
-        "of",
-        "your",
-        "their",
-        "opponent's",
-        "next",
-        "either",
-        "both",
-        "turn",
-        "that",
-        "player's",
-        "players'",
-        "1st",
-        "2nd",
-        "3rd",
-        "4th",
-        "5th",
-        "start",
-    ];
-
-    let words = view.words();
-    let mut found_standby = false;
-    for (i, &w) in words.iter().enumerate() {
-        if !w.eq_ignore_ascii_case("during")
-            && !w.eq_ignore_ascii_case("until")
-            && !w.eq_ignore_ascii_case("at")
-        {
-            continue;
-        }
-        let mut j = i + 1;
-        let max_det = (i + 6).min(words.len());
-        while j < max_det && DETERMINERS.iter().any(|d| words[j].eq_ignore_ascii_case(d)) {
-            j += 1;
-        }
-        if j == i + 1 || j + 1 >= words.len() {
-            continue;
-        }
-        let phase_word = words[j];
-        let phase_noun = words[j + 1];
-        if !phase_noun.eq_ignore_ascii_case("phase") && !phase_noun.eq_ignore_ascii_case("phases") {
-            continue;
-        }
-        if phase_word.eq_ignore_ascii_case("end") {
-            return Some(DuelPhase::End);
-        }
-        if phase_word.eq_ignore_ascii_case("standby") {
-            found_standby = true;
-        }
-    }
-
-    if found_standby {
-        Some(DuelPhase::Standby)
+/// Checks whether `prefix` (the tokens in `full_tokens` strictly preceding `tokens[0]`)
+/// is a pure leading clause-initial temporal/conditional adverbial (e.g.
+/// `"During the Standby Phase of the next turn, "` or `"Once, during this End Phase, if ..., "`)
+/// rather than a prior sibling action predicate.
+fn is_pure_leading_temporal_prefix(prefix: &[SpannedToken<'_>]) -> bool {
+    let prefix = if prefix.len() >= 2
+        && !prefix[0].in_paren
+        && prefix[0].tok == Token::Comma
+        && !prefix[1].in_paren
+        && prefix[1].is_word("but")
+    {
+        &prefix[2..]
+    } else if !prefix.is_empty() && !prefix[0].in_paren && prefix[0].is_word("but") {
+        &prefix[1..]
     } else {
-        None
+        prefix
+    };
+    if prefix.is_empty() {
+        return false;
     }
+    let has_contrasting_conj = prefix.iter().any(|t| {
+        !t.in_paren
+            && (matches!(t.tok, Token::Semicolon | Token::Conjunction(_))
+                || t.is_any_word(&["but", "also", "then"]))
+    });
+    if has_contrasting_conj {
+        return false;
+    }
+    // Reject if a prior active top-level action verb exists BEFORE an `if` clause
+    // (a prior verb inside an `if ...` condition like `if the number of cards ...` is fine).
+    let if_pos = prefix
+        .iter()
+        .position(|t| !t.in_paren && t.is_any_word(&["if", "when"]));
+    let check_slice = match if_pos {
+        Some(pos) => &prefix[..pos],
+        None => prefix,
+    };
+    !check_slice
+        .iter()
+        .any(|t| !t.in_paren && matches!(t.tok, Token::ActionVerb(_)))
 }
 
 /// Slices the immediate subject window preceding a verb token (`verb_pos`), stopping at
@@ -16750,14 +18633,16 @@ fn extract_lp_amount_spec(
 fn extract_phase_timing_spec(
     tokens: &[SpannedToken<'_>],
     full_tokens: &[SpannedToken<'_>],
-    _action: ActionKind,
+    action: ActionKind,
     sub_detail: SubActionDetail,
 ) -> PhaseTimingSpec {
     let view = ClauseTokenView::from_tokens(tokens);
-    let full_view = ClauseTokenView::from_tokens(full_tokens);
 
     let mut target_phase = None;
+    let mut target_phase_is_any_main = false;
     let mut skips_whole_turn = false;
+    let mut skip_count = None;
+    let mut target_turn_offset = TurnOffset::Unspecified;
     let mut turn_countdown = None;
 
     match sub_detail {
@@ -16792,11 +18677,16 @@ fn extract_phase_timing_spec(
                 .or_else(|| find_skip_slice(full_tokens))
                 .unwrap_or(tokens);
             let skip_view = ClauseTokenView::from_tokens(skip_slice);
-            target_phase = detect_phase_in_view(&skip_view).or_else(|| {
-                find_skip_slice(full_tokens)
-                    .map(ClauseTokenView::from_tokens)
-                    .and_then(|fv| detect_phase_in_view(&fv))
-            });
+            if let Some((phase, is_any_main)) = detect_phase_and_any_main_in_view(&skip_view)
+                .or_else(|| {
+                    find_skip_slice(full_tokens)
+                        .map(ClauseTokenView::from_tokens)
+                        .and_then(|fv| detect_phase_and_any_main_in_view(&fv))
+                })
+            {
+                target_phase = Some(phase);
+                target_phase_is_any_main = is_any_main;
+            }
             if target_phase.is_none()
                 && (skip_view.has_any_word(&["turn", "turns"])
                     || find_skip_slice(full_tokens).is_some_and(|fs| {
@@ -16804,6 +18694,49 @@ fn extract_phase_timing_spec(
                     }))
             {
                 skips_whole_turn = true;
+            }
+            if skip_view.has_word("next") {
+                target_turn_offset = TurnOffset::NextTurn;
+            } else if skip_view.has_word("this") {
+                target_turn_offset = TurnOffset::CurrentTurn;
+            } else if let Some(ord) = skip_view.words().iter().find_map(|w| parse_ordinal_word(w)) {
+                target_turn_offset = TurnOffset::Ordinal(ord);
+            }
+            // Multi-phase skip count (e.g. `"skip your next 2 Draw Phases"` -> `skip_count = Some(2)`).
+            for (si, st) in skip_slice.iter().enumerate() {
+                if let Token::Number(n) = st.tok {
+                    if n >= 2
+                        && skip_slice.get(si + 1).is_some_and(|nt| {
+                            !nt.in_paren
+                                && nt.is_any_word(&[
+                                    "draw", "standby", "main", "battle", "end", "turn", "turns",
+                                ])
+                        })
+                    {
+                        skip_count = u8::try_from(n).ok();
+                        break;
+                    }
+                }
+            }
+        }
+        SubActionDetail::CannotConductPhase => {
+            if let Some((_, phase, is_any_main, offset)) =
+                detect_cannot_conduct_phase_in_tokens(tokens)
+                    .or_else(|| detect_cannot_conduct_phase_in_tokens(full_tokens))
+            {
+                target_phase = Some(phase);
+                target_phase_is_any_main = is_any_main;
+                target_turn_offset = offset;
+            } else {
+                target_phase = Some(DuelPhase::Battle);
+            }
+        }
+        SubActionDetail::AdvanceToPhase => {
+            if let Some((_, phase, offset)) = detect_advance_to_phase_in_tokens(tokens)
+                .or_else(|| detect_advance_to_phase_in_tokens(full_tokens))
+            {
+                target_phase = Some(phase);
+                target_turn_offset = offset;
             }
         }
         SubActionDetail::WinDuel => {
@@ -16822,24 +18755,134 @@ fn extract_phase_timing_spec(
         _ => {}
     }
 
-    let delayed_phase = detect_delayed_phase_in_view(&view)
-        .or_else(|| detect_delayed_phase_in_view(&full_view))
+    let is_phase_manipulation_step = matches!(
+        sub_detail,
+        SubActionDetail::SkipPhaseOrTurn
+            | SubActionDetail::CannotConductPhase
+            | SubActionDetail::AdvanceToPhase
+            | SubActionDetail::EndBattlePhase
+    );
+
+    // For phase-manipulation steps (`SkipPhaseOrTurn`, `CannotConductPhase`, `AdvanceToPhase`, `EndBattlePhase`),
+    // check if `full_tokens` begins with a clause-initial `"During <Phase>,"` window (e.g.
+    // `Arcana Force XXI - The World`: `"● Heads: During your End Phase, you can send 2 monsters ... to skip your opponent's next turn."`).
+    let mut activation_window = None;
+    if is_phase_manipulation_step {
+        if let Some(comma_idx) = full_tokens
+            .iter()
+            .position(|t| !t.in_paren && t.tok == Token::Comma)
+        {
+            let head = &full_tokens[..comma_idx];
+            if is_pure_leading_temporal_prefix(head) {
+                let head_view = ClauseTokenView::from_tokens(head);
+                activation_window = parse_phase_window_in_view(&head_view);
+            }
+        }
+    }
+
+    // Strictly scoped delayed execution: inspect ONLY the current predicate's own `tokens`,
+    // plus an optional pure leading clause-initial temporal adverbial prefix BEFORE `tokens[0]`
+    // (e.g. `"During the Standby Phase of the next turn, Special Summon ..."` or
+    // `"Once, during this End Phase, if ..., you must randomly shuffle ..."`).
+    // NEVER inspect the suffix of `full_tokens` after `tokens`, eliminating all sibling leakage!
+    let delayed_execution = if is_phase_manipulation_step {
+        None
+    } else {
+        parse_delayed_execution_in_view(&view).or_else(|| {
+            let first_tok_start = tokens.first()?.span.start;
+            let prefix_end = full_tokens
+                .iter()
+                .position(|t| t.span.start >= first_tok_start)
+                .unwrap_or(0);
+            let leading_prefix = &full_tokens[..prefix_end];
+            if is_pure_leading_temporal_prefix(leading_prefix) {
+                let prefix_view = ClauseTokenView::from_tokens(leading_prefix);
+                parse_delayed_execution_in_view(&prefix_view)
+            } else {
+                None
+            }
+        })
+    };
+
+    // Strictly scoped temporary duration expiry (`until the End Phase`, `until the end of this turn`,
+    // `until your next Standby Phase`, `for the rest of this turn`, `(until the end of this turn)`,
+    // `during the Damage Step only`, `for that battle`, etc.).
+    // Inspect: (1) non-paren tokens of THIS step, (2) parenthetical tokens of THIS step (B2-05:
+    // `Infinite Impermanence`, `Angelechy Disturbance`, `Chaos Allure Queen`, `Darklon`), and
+    // (3) a pure leading duration prefix BEFORE `tokens[0]` in `full_tokens` (`Mind Control`,
+    // `Forbidden Chalice`, `Forbidden Droplet`, `Galaxy Satellite Dragon`, `Marincess Marbled Rock`).
+    let duration_expiry = parse_duration_expiry_in_view(&view, action, sub_detail)
         .or_else(|| {
-            (sub_detail == SubActionDetail::TemporaryBanishUntilEndPhase)
-                .then(|| {
-                    let paren_v = ClauseTokenView::from_tokens_with_parens(tokens);
-                    detect_delayed_phase_in_view(&paren_v)
-                })
-                .flatten()
+            tokens.iter().any(|t| t.in_paren).then(|| {
+                let paren_v = ClauseTokenView::from_tokens_with_parens(tokens);
+                parse_duration_expiry_in_view(&paren_v, action, sub_detail)
+            })?
         })
         .or_else(|| {
-            (sub_detail == SubActionDetail::TemporaryBanishUntilEndPhase).then_some(DuelPhase::End)
+            let first_tok_start = tokens.first()?.span.start;
+            let prefix_end = full_tokens
+                .iter()
+                .position(|t| t.span.start >= first_tok_start)
+                .unwrap_or(0);
+            let leading_prefix = &full_tokens[..prefix_end];
+            if leading_prefix.is_empty() {
+                return None;
+            }
+            // Allow either a pure leading duration prefix (`"until the end of this turn, ..."`)
+            // or a leading `"choose ..., and until the end of this turn, ..."` framing prefix.
+            if is_pure_leading_temporal_prefix(leading_prefix) {
+                let prefix_view = ClauseTokenView::from_tokens(leading_prefix);
+                parse_duration_expiry_in_view(&prefix_view, action, sub_detail)
+            } else if let Some(and_pos) = leading_prefix.iter().rposition(|t| {
+                !t.in_paren
+                    && (t.is_word("and")
+                        || matches!(t.tok, Token::Conjunction(ConjunctionKind::And)))
+            }) {
+                let after_and = &leading_prefix[and_pos + 1..];
+                if is_pure_leading_temporal_prefix(after_and) {
+                    let after_v = ClauseTokenView::from_tokens(after_and);
+                    parse_duration_expiry_in_view(&after_v, action, sub_detail)
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        })
+        .or_else(|| {
+            (sub_detail == SubActionDetail::TemporaryBanishUntilEndPhase).then_some(
+                DurationExpirySpec::Phase(ScheduledPhaseSpec::simple(DuelPhase::End)),
+            )
         });
+
+    // Populate `turn_countdown` uniformly for ordinal delayed triggers & durations
+    // (e.g. `Gold Sarcophagus` 2nd Standby Phase, `Cyber Network` 3rd Standby Phase,
+    // `Swords of Revealing Light` / `Big Evolution Pill` opponent's 3rd turn/End Phase).
+    if turn_countdown.is_none() {
+        if let Some(ScheduledPhaseSpec {
+            turn_offset: TurnOffset::Ordinal(n),
+            ..
+        }) = delayed_execution
+        {
+            turn_countdown = Some(n);
+        } else if let Some(DurationExpirySpec::Phase(ScheduledPhaseSpec {
+            turn_offset: TurnOffset::Ordinal(n),
+            ..
+        })) = duration_expiry
+        {
+            turn_countdown = Some(n);
+        }
+    }
 
     PhaseTimingSpec {
         target_phase,
+        target_phase_is_any_main,
         skips_whole_turn,
-        delayed_phase,
+        skip_count,
+        target_turn_offset,
+        activation_window,
+        delayed_execution,
+        duration_expiry,
         turn_countdown,
     }
 }
@@ -17241,7 +19284,14 @@ pub(crate) fn is_negated_token_window(tokens: &[SpannedToken<'_>], idx: usize) -
                 }
                 saw_lp
             };
-            if introduces_player_subject || introduces_damage_subject || introduces_lp_subject {
+            let introduces_effect_subject = next1
+                .is_some_and(|n1| !n1.in_paren && n1.is_any_word(&["its", "their", "the"]))
+                && next2.is_some_and(|n2| !n2.in_paren && n2.is_any_word(&["effect", "effects"]));
+            if introduces_player_subject
+                || introduces_damage_subject
+                || introduces_lp_subject
+                || introduces_effect_subject
+            {
                 break;
             }
         }
@@ -17270,13 +19320,23 @@ pub(crate) fn is_negated_token_window(tokens: &[SpannedToken<'_>], idx: usize) -
                 }
                 found
             };
+            let is_infinitive_after_negated_obj = tokens
+                .get(idx.wrapping_sub(1))
+                .is_some_and(|p| !p.in_paren && p.is_word("to"))
+                && tokens.get(pos + 1).is_some_and(|n| {
+                    !n.in_paren
+                        && (n.is_word("to")
+                            || matches!(n.tok, Token::Or | Token::AndOr)
+                            || n.is_word("nor"))
+                });
             let is_coord_list = tokens
                 .get(idx.wrapping_sub(1))
                 .is_some_and(|p| matches!(p.tok, Token::Or | Token::AndOr) || p.is_word("nor"))
                 || tokens
                     .get(idx + 1)
                     .is_some_and(|n| matches!(n.tok, Token::Comma | Token::Or | Token::AndOr))
-                || has_trailing_coord_nor_or;
+                || has_trailing_coord_nor_or
+                || is_infinitive_after_negated_obj;
             if !is_coord_list {
                 break;
             }
@@ -17286,6 +19346,7 @@ pub(crate) fn is_negated_token_window(tokens: &[SpannedToken<'_>], idx: usize) -
             || t.slice.eq_ignore_ascii_case("can't")
             || t.slice.eq_ignore_ascii_case("not")
             || t.slice.eq_ignore_ascii_case("neither")
+            || t.slice.eq_ignore_ascii_case("nor")
             || t.slice.eq_ignore_ascii_case("never")
             || (t.slice.eq_ignore_ascii_case("without")
                 && (!tokens.get(pos + 1).is_some_and(|n| n.is_word("tributing")) || pos + 1 == idx))
@@ -17996,6 +20057,23 @@ fn extract_steps_and_spans_from_clause_with_tokens(
         return (Vec::new(), Vec::new());
     }
 
+    let full_tokens = if timing == StepTiming::Resolution
+        && full_tokens.len() >= 2
+        && !full_tokens[0].in_paren
+        && full_tokens[0].tok == Token::Comma
+        && !full_tokens[1].in_paren
+        && full_tokens[1].is_word("but")
+    {
+        &full_tokens[2..]
+    } else if timing == StepTiming::Resolution
+        && full_tokens
+            .first()
+            .is_some_and(|t| !t.in_paren && t.is_word("but"))
+    {
+        &full_tokens[1..]
+    } else {
+        full_tokens
+    };
     let body_tokens = if timing == StepTiming::Resolution {
         skip_leading_condition_clause(full_tokens)
     } else {
@@ -18317,8 +20395,20 @@ fn extract_steps_and_spans_from_clause_with_tokens(
                             || t.slice == "Set"
                             || t.slice.eq_ignore_ascii_case("sent")));
                 if is_nominal_target || is_passive_participle {
-                    // Still break on a coordinated passive sibling predicate like `", and its effects are negated until the End Phase"`.
-                    if seen_sibling_coord && t.is_word("negated") {
+                    // Still break on a coordinated passive sibling predicate like `", and its effects are negated until the End Phase"`
+                    // or `", and that monster is unaffected by card effects until the End Phase"` (B2-08).
+                    if seen_sibling_coord
+                        && t.is_any_word(&[
+                            "negated",
+                            "unaffected",
+                            "halved",
+                            "doubled",
+                            "destroyed",
+                            "returned",
+                            "changed",
+                            "treated",
+                        ])
+                    {
                         tail_bound = ti;
                         break;
                     }
@@ -18337,13 +20427,10 @@ fn extract_steps_and_spans_from_clause_with_tokens(
             let after_banish_slice = &banish_tail[..tail_bound];
             let after_banish_view = ClauseTokenView::from_tokens_with_parens(after_banish_slice);
             let has_ordinal_until_phase = after_banish_slice.iter().enumerate().any(|(ui, ut)| {
-                if ut.in_paren || !ut.is_word("until") {
+                if !ut.is_word("until") {
                     return false;
                 }
                 let mut cursor = ui + 1;
-                while cursor < after_banish_slice.len() && after_banish_slice[cursor].in_paren {
-                    cursor += 1;
-                }
                 // Optional `"your"` / `"your opponent's"` / `"opponent's"` / `"the"` / `"their"`
                 if after_banish_slice
                     .get(cursor)
@@ -18371,31 +20458,29 @@ fn extract_steps_and_spans_from_clause_with_tokens(
                         .get(cursor + 1)
                         .is_some_and(|t| t.is_word("phase"))
             });
-            let after_banish_paren_view =
-                ClauseTokenView::from_tokens_with_parens(after_banish_slice);
             let temp_banish_seqs: &[&[&str]] = &[
                 &["until", "the", "end", "phase"],
                 &["until", "the", "end", "of", "this", "turn"],
                 &["until", "the", "end", "of", "the", "battle", "phase"],
+                &["until", "the", "end", "of", "the", "damage", "step"],
                 &["until", "the", "end", "of", "your", "opponent's"],
                 &["until", "the", "standby", "phase"],
                 &["until", "the", "next", "standby", "phase"],
                 &["until", "the", "next", "end", "phase"],
                 &["until", "your", "next"],
+                &["until", "their", "next"],
                 &["until", "your", "end", "phase"],
                 &["until", "your", "opponent's", "next"],
                 &["until", "your", "opponent's", "end", "phase"],
                 &["until", "the", "battle", "phase"],
+                &["until", "immediately", "after"],
             ];
-            let sub_detail = if has_ordinal_until_phase
-                || after_banish_view.has_any_seq(temp_banish_seqs)
-                || (timing == StepTiming::Cost
-                    && after_banish_paren_view.has_any_seq(temp_banish_seqs))
-            {
-                SubActionDetail::TemporaryBanishUntilEndPhase
-            } else {
-                SubActionDetail::None
-            };
+            let sub_detail =
+                if has_ordinal_until_phase || after_banish_view.has_any_seq(temp_banish_seqs) {
+                    SubActionDetail::TemporaryBanishUntilEndPhase
+                } else {
+                    SubActionDetail::None
+                };
             specs.push((pos, ClauseActionSpec::Banish { sub_detail }));
         }
     }
@@ -18939,6 +21024,12 @@ fn extract_steps_and_spans_from_clause_with_tokens(
                 .iter()
                 .any(|(_, s)| matches!(s, ClauseActionSpec::Banish { .. }))
                 && view.has_any_seq(&[&["standby", "phase"], &["end", "phase"]]))
+            || (view.has_any_seq(&[&["return", "it"], &["return", "them"]])
+                && view.has_any_seq(&[&["standby", "phase"], &["end", "phase"]])
+                && !has_zone(DuelZone::Hand)
+                && !has_zone(DuelZone::Deck)
+                && !has_zone(DuelZone::ExtraDeck)
+                && !has_zone(DuelZone::GY))
         {
             specs.push((pos, ClauseActionSpec::ReturnToField));
         }
@@ -20337,12 +22428,23 @@ fn append_secondary_clause_action_specs(
             ));
             emitted_battle_mod = true;
             prevent_or_end_bp = true;
-        } else if view.has_any_seq(&[
+        }
+
+        // Decoupled from `PreventDamage`/`DirectAttack`/`MultiAttack` so clauses combining e.g.
+        // damage prevention and `"end the Battle Phase"` emit both without shadowing.
+        if view.has_any_seq(&[
             &["end", "the", "battle", "phase"],
             &["end", "this", "battle", "phase"],
+        ]) && !view.has_any_seq(&[
+            &["cannot", "end", "the", "battle", "phase"],
+            &["cannot", "end", "this", "battle", "phase"],
         ]) {
+            let end_bp_pos = tokens
+                .iter()
+                .position(|t| !t.in_paren && t.is_word("end"))
+                .unwrap_or(b_pos);
             specs.push((
-                b_pos,
+                end_bp_pos,
                 ClauseActionSpec::BattleModifier {
                     sub_detail: SubActionDetail::EndBattlePhase,
                 },
@@ -20405,8 +22507,17 @@ fn append_secondary_clause_action_specs(
                     ])
                     && view.has_any_word(&["opponent", "opponent's", "that", "those", "target"]))
             {
+                let redirect_pos = tokens
+                    .iter()
+                    .position(|t| !t.in_paren && t.is_any_word(&["attack", "attacks"]))
+                    .or_else(|| {
+                        tokens.iter().position(|t| {
+                            !t.in_paren && t.is_any_word(&["proceed", "perform", "conduct"])
+                        })
+                    })
+                    .unwrap_or(b_pos);
                 specs.push((
-                    b_pos,
+                    redirect_pos,
                     ClauseActionSpec::BattleModifier {
                         sub_detail: SubActionDetail::RedirectOrForceAttack,
                     },
@@ -20753,35 +22864,6 @@ fn append_secondary_clause_action_specs(
                     sub_detail: SubActionDetail::None,
                 },
             ));
-        } else if !view.has_word("cannot")
-            && view.has_any_seq(&[&["win", "the", "duel"], &["wins", "the", "duel"]])
-        {
-            let win_pos = tokens
-                .iter()
-                .position(|t| !t.in_paren && t.is_any_word(&["win", "wins"]))
-                .unwrap_or(0);
-            specs.push((
-                win_pos,
-                ClauseActionSpec::DeclareOrRule {
-                    sub_detail: SubActionDetail::WinDuel,
-                },
-            ));
-        } else if !view.has_word("cannot")
-            && view.has_any_word(&["skip", "skips"])
-            && view.has_any_word(&[
-                "phase", "phases", "turn", "draw", "standby", "main", "battle",
-            ])
-        {
-            let skip_pos = tokens
-                .iter()
-                .position(|t| !t.in_paren && t.is_any_word(&["skip", "skips"]))
-                .unwrap_or(0);
-            specs.push((
-                skip_pos,
-                ClauseActionSpec::DeclareOrRule {
-                    sub_detail: SubActionDetail::SkipPhaseOrTurn,
-                },
-            ));
         } else if (specs.is_empty()
             || specs
                 .iter()
@@ -20795,6 +22877,68 @@ fn append_secondary_clause_action_specs(
                 0,
                 ClauseActionSpec::DeclareOrRule {
                     sub_detail: SubActionDetail::ActivateFromHandRule,
+                },
+            ));
+        }
+    }
+
+    // Decoupled WinDuel / AdvanceToPhase / SkipPhaseOrTurn / CannotConductPhase rules
+    // (never shadowed by Declare/MoveMonsterZone or a clause-wide `!view.has_word("cannot")` check).
+    if timing == StepTiming::Resolution {
+        if view.has_any_seq(&[&["win", "the", "duel"], &["wins", "the", "duel"]]) {
+            if let Some(win_pos) = tokens
+                .iter()
+                .position(|t| !t.in_paren && t.is_any_word(&["win", "wins"]))
+            {
+                let negated_win = win_pos > 0
+                    && tokens[win_pos.saturating_sub(2)..win_pos]
+                        .iter()
+                        .any(|t| !t.in_paren && t.is_any_word(&["cannot", "not"]));
+                if !negated_win {
+                    specs.push((
+                        win_pos,
+                        ClauseActionSpec::DeclareOrRule {
+                            sub_detail: SubActionDetail::WinDuel,
+                        },
+                    ));
+                }
+            }
+        }
+        if let Some((adv_pos, _, _)) = detect_advance_to_phase_in_tokens(tokens) {
+            specs.push((
+                adv_pos,
+                ClauseActionSpec::DeclareOrRule {
+                    sub_detail: SubActionDetail::AdvanceToPhase,
+                },
+            ));
+        } else if view.has_any_word(&["skip", "skips"])
+            && view.has_any_word(&[
+                "phase", "phases", "turn", "draw", "standby", "main", "battle",
+            ])
+        {
+            if let Some(skip_pos) = tokens
+                .iter()
+                .position(|t| !t.in_paren && t.is_any_word(&["skip", "skips"]))
+            {
+                let negated_skip = skip_pos > 0
+                    && tokens[skip_pos.saturating_sub(2)..skip_pos]
+                        .iter()
+                        .any(|t| !t.in_paren && t.is_any_word(&["cannot", "not"]));
+                if !negated_skip {
+                    specs.push((
+                        skip_pos,
+                        ClauseActionSpec::DeclareOrRule {
+                            sub_detail: SubActionDetail::SkipPhaseOrTurn,
+                        },
+                    ));
+                }
+            }
+        }
+        if let Some((cc_pos, _, _, _)) = detect_cannot_conduct_phase_in_tokens(tokens) {
+            specs.push((
+                cc_pos,
+                ClauseActionSpec::DeclareOrRule {
+                    sub_detail: SubActionDetail::CannotConductPhase,
                 },
             ));
         }
@@ -20922,6 +23066,7 @@ fn materialize_clause_action_steps(
                 ClauseActionSpec::ChangeStat { .. }
                     | ClauseActionSpec::ChangeLevelRankScale { .. }
                     | ClauseActionSpec::Negate
+                    | ClauseActionSpec::BattleModifier { .. }
             );
             let local_chunk_owned;
             let active_chunk = if tokens.len() == body_tokens.len() {
@@ -20947,7 +23092,12 @@ fn materialize_clause_action_steps(
                         if own_end > pos
                             && (next_p.verb.polarity
                                 == crate::chunker::VerbPolarity::ProhibitionCannot
-                                || (is_scoped_non_move_spec && next_p.inline_subject.is_some()))
+                                || (is_scoped_non_move_spec
+                                    && (next_p.inline_subject.is_some()
+                                        || matches!(
+                                            spec,
+                                            ClauseActionSpec::BattleModifier { .. }
+                                        ))))
                         {
                             single_end = single_end.min(own_end);
                         }
@@ -21089,6 +23239,44 @@ fn materialize_clause_action_steps(
             (seg_start, &tokens[seg_start..ctrl_end])
         } else {
             (0, tokens)
+        };
+        let (verb_start, verb_tokens) = if let Some(rel_but) = verb_tokens
+            .iter()
+            .enumerate()
+            .skip(pos.saturating_sub(verb_start) + 1)
+            .find_map(|(vi, vt)| {
+                (!vt.in_paren
+                    && vt.tok == Token::Comma
+                    && verb_tokens
+                        .get(vi + 1)
+                        .is_some_and(|n| !n.in_paren && n.is_word("but"))
+                    && !verb_tokens.get(vi + 2).is_some_and(|n2| {
+                        !n2.in_paren
+                            && n2.is_any_word(&[
+                                "a",
+                                "an",
+                                "not",
+                                "no",
+                                "only",
+                                "different",
+                                "with",
+                                "without",
+                                "whose",
+                                "other",
+                                "except",
+                                "the",
+                                "lower",
+                                "higher",
+                                "greater",
+                                "less",
+                                "equal",
+                            ])
+                    }))
+                .then_some(vi)
+            }) {
+            (verb_start, &verb_tokens[..rel_but])
+        } else {
+            (verb_start, verb_tokens)
         };
         let step_count = match spec {
             ClauseActionSpec::Target => parse_target_count_spec_tokens(&tokens[pos..next_pos]),
@@ -21424,6 +23612,22 @@ fn materialize_clause_action_steps(
                     })
                 };
 
+                let eff_conj_unwrapped: std::borrow::Cow<'_, [SpannedToken<'_>]> = if allow_paren {
+                    std::borrow::Cow::Owned(
+                        eff_conj
+                            .iter()
+                            .copied()
+                            .map(|mut t| {
+                                t.in_paren = false;
+                                t
+                            })
+                            .collect(),
+                    )
+                } else {
+                    std::borrow::Cow::Borrowed(eff_conj)
+                };
+                let eff_conj_slice: &[SpannedToken<'_>] = &eff_conj_unwrapped;
+
                 if !emitted_but_negate
                     && conj_view.has_any_seq(&[
                         &["negate", "its", "effects"],
@@ -21436,8 +23640,8 @@ fn materialize_clause_action_steps(
                     && has_affirmative_verb(&["negate", "negated"])
                 {
                     let (mut neg_step, _) = ClauseActionSpec::Negate.into_visual_step(
-                        eff_conj,
-                        eff_conj,
+                        eff_conj_slice,
+                        eff_conj_slice,
                         None,
                         None,
                         timing,
@@ -21503,8 +23707,8 @@ fn materialize_clause_action_steps(
                 };
                 if let Some(spec) = tail_spec {
                     let (mut cleanup_step, _) = spec.into_visual_step(
-                        eff_conj,
-                        eff_conj,
+                        eff_conj_slice,
+                        eff_conj_slice,
                         None,
                         None,
                         timing,
@@ -21550,7 +23754,8 @@ fn split_but_tail_conjuncts<'a>(
             i += 1;
             continue;
         }
-        let is_also_split = t.is_word("also") && i > seg_start;
+        let is_also_split =
+            (t.is_word("also") || matches!(t.tok, Token::Conjunction(_))) && i > seg_start;
         let is_and_split = t.tok == Token::And && i > seg_start && {
             let next_non_paren = but_tail[i + 1..]
                 .iter()
@@ -23726,9 +25931,10 @@ mod tests {
         assert!(snatch_heal.from_zones.is_empty());
         assert_eq!(snatch_heal.lp_amount, LpAmountSpec::Exact(1000));
         assert_eq!(
-            snatch_heal.phase_timing.delayed_phase,
+            snatch_heal.phase_timing.activation_window.map(|w| w.phase),
             Some(DuelPhase::Standby)
         );
+        assert!(snatch_heal.phase_timing.delayed_execution.is_none());
 
         // 5. Pay LP Cost vs Resolution: Solemn Judgment (half LP) & Skill Drain (1000 LP)
         let solemn = compile_card_text(
@@ -23905,11 +26111,12 @@ mod tests {
             "Destiny Board must emit WinDuel step"
         );
         assert!(
-            destiny_board
-                .all_visual_steps()
-                .iter()
-                .any(|s| s.phase_timing.delayed_phase == Some(DuelPhase::End)),
-            "Destiny Board End Phase step must carry delayed_phase = Some(End)"
+            destiny_board.all_visual_steps().iter().any(|s| s
+                .phase_timing
+                .activation_window
+                .map(|w| w.phase)
+                == Some(DuelPhase::End)),
+            "Destiny Board End Phase step must carry activation_window = Some(End)"
         );
 
         // 10. Phase/Turn Skips: Amorphactor Pain (Skip MP1) & Battle Fader (End Battle Phase)
@@ -24004,7 +26211,11 @@ mod tests {
         );
         assert_eq!(world_skip.phase_timing.target_phase, None);
         assert!(world_skip.phase_timing.skips_whole_turn);
-        assert_eq!(world_skip.phase_timing.delayed_phase, Some(DuelPhase::End));
+        assert_eq!(
+            world_skip.phase_timing.activation_window.map(|w| w.phase),
+            Some(DuelPhase::End)
+        );
+        assert!(world_skip.phase_timing.delayed_execution.is_none());
 
         let yata = compile_card_text(
             "If this card inflicts battle damage to your opponent: Skip the Draw Phase of their next turn.",
@@ -25427,11 +27638,11 @@ mod tests {
         ] {
             let compiled = compile_card_text(text, Some(ct), None);
             assert!(
-                compiled
-                    .all_visual_steps()
-                    .iter()
-                    .any(|s| s.phase_timing.delayed_phase == Some(expected_phase)),
-                "{name} must populate PhaseTimingSpec.delayed_phase = Some({expected_phase:?}), got {:?}",
+                compiled.all_visual_steps().iter().any(|s| {
+                    s.phase_timing.delayed_execution.map(|d| d.phase) == Some(expected_phase)
+                        || s.phase_timing.activation_window.map(|w| w.phase) == Some(expected_phase)
+                }),
+                "{name} must populate PhaseTimingSpec phase = Some({expected_phase:?}), got {:?}",
                 compiled.all_visual_steps()
             );
         }
@@ -25515,55 +27726,79 @@ mod tests {
         // 42. Generalized delayed Standby/End Phase detection across ordinals (`1st`, `2nd`, `3rd`)
         // and `until`/`at` determiner chains: Gold Sarcophagus (#75500286), Future Fusion (#77565204),
         // Fortune Fairy Swee (#5298175), Appointer of the Red Lotus (#43262273), Blustering Winds (#22346472).
-        for (name, text, ct, expected_phase) in [
+        for (name, text, ct, expected_phase, is_delayed_exec) in [
             (
                 "Gold Sarcophagus (#75500286)",
                 "Banish 1 card from your Deck, face-up. During your 2nd Standby Phase after this card's activation, add that card to the hand.",
                 CardType::SPELL,
                 DuelPhase::Standby,
+                true,
             ),
             (
                 "Future Fusion (#77565204)",
                 "During your 1st Standby Phase after this card's activation: Show 1 Fusion Monster in your Extra Deck and send the Fusion Materials listed on it from your Main Deck to the GY. During your 2nd Standby Phase after this card's activation: Fusion Summon 1 Fusion Monster from your Extra Deck with the same name as the monster you showed, and target it with this card.",
                 CardType::SPELL | CardType::CONTINUOUS,
                 DuelPhase::Standby,
+                true,
             ),
             (
                 "Fortune Fairy Swee (#5298175)",
                 "When you draw this card: You can reveal it; Special Summon it from your hand. If this card is Special Summoned from the hand: You can target 1 other face-up monster on the field; banish it until the Standby Phase of your next turn. You can only use each effect of \"Fortune Fairy Swee\" once per turn.",
                 CardType::MONSTER | CardType::EFFECT,
                 DuelPhase::Standby,
+                false,
             ),
             (
                 "Appointer of the Red Lotus (#43262273)",
                 "Pay 2000 LP and reveal your entire hand; look at your opponent's hand and banish 1 card from their hand, until your opponent's next End Phase.",
                 CardType::TRAP,
                 DuelPhase::End,
+                false,
             ),
             (
                 "Blustering Winds (#22346472)",
                 "Target 1 face-up monster you control; it gains 1000 ATK and DEF until your next Standby Phase.",
                 CardType::SPELL,
                 DuelPhase::Standby,
+                false,
             ),
             (
                 "Electromagnetic Bagworm (#7914843)",
                 "FLIP: Target 1 Machine-Type monster your opponent controls; take control of that target until your next End Phase.",
                 CardType::MONSTER | CardType::FLIP | CardType::EFFECT,
                 DuelPhase::End,
+                false,
             ),
         ] {
             let compiled = compile_card_text(text, Some(ct), None);
-            assert!(
-                compiled
-                    .all_visual_steps()
-                    .iter()
-                    .any(|s| s.phase_timing.delayed_phase == Some(expected_phase)),
-                "{name} must detect delayed_phase = Some({expected_phase:?}), got {:?}",
-                compiled.all_visual_steps()
-            );
+            if is_delayed_exec {
+                assert!(
+                    compiled.all_visual_steps().iter().any(|s| {
+                        s.phase_timing.delayed_execution.map(|d| d.phase) == Some(expected_phase)
+                            && s.phase_timing.turn_countdown.is_some()
+                    }),
+                    "{name} must detect delayed_execution phase = Some({expected_phase:?}) with turn_countdown, got {:?}",
+                    compiled.all_visual_steps()
+                );
+            } else {
+                assert!(
+                    compiled.all_visual_steps().iter().any(|s| {
+                        s.phase_timing.duration_expiry.and_then(|d| d.phase())
+                            == Some(expected_phase)
+                    }),
+                    "{name} must detect duration_expiry phase = Some({expected_phase:?}), got {:?}",
+                    compiled.all_visual_steps()
+                );
+                assert!(
+                    compiled
+                        .all_visual_steps()
+                        .iter()
+                        .all(|s| s.phase_timing.delayed_execution.is_none()),
+                    "{name} 'until ... Phase' must populate duration_expiry rather than delayed_execution"
+                );
+            }
         }
-        // Negative boundary: `"until the end of this turn"` has no Phase noun and must NOT set delayed_phase.
+        // Negative boundary: `"until the end of this turn"` sets `duration_expiry = EndOfCurrentTurn` and must NOT set `delayed_execution`.
         let end_of_turn_only = compile_card_text(
             "Target 1 face-up monster you control; it gains 500 ATK until the end of this turn.",
             Some(CardType::SPELL | CardType::QUICKPLAY),
@@ -25573,8 +27808,16 @@ mod tests {
             end_of_turn_only
                 .all_visual_steps()
                 .iter()
-                .all(|s| s.phase_timing.delayed_phase.is_none()),
-            "'until the end of this turn' must not falsely set delayed_phase"
+                .all(|s| s.phase_timing.delayed_execution.is_none()),
+            "'until the end of this turn' must not falsely set delayed_execution"
+        );
+        assert!(
+            end_of_turn_only
+                .all_visual_steps()
+                .iter()
+                .any(|s| s.phase_timing.duration_expiry
+                    == Some(DurationExpirySpec::EndOfCurrentTurn)),
+            "'until the end of this turn' must populate duration_expiry = EndOfCurrentTurn"
         );
 
         // 43. Decoupled combat damage-scale modifiers coexisting with DirectAttack / PiercingDamage:
@@ -26093,6 +28336,3253 @@ mod tests {
                 .iter()
                 .any(|s| s.action == ActionKind::ChangeControl),
             "Sky Striker Ace - Camellia must emit ChangeControl step from '(but shift control...)'"
+        );
+    }
+
+    #[test]
+    fn test_temporal_bucket1_invariants() {
+        use crate::compile_card_text;
+        use crate::types::CardType;
+
+        // B1-01 & B1-04: Raider's Knight & The Gaze of Timaeus — immediate actions must NEVER
+        // inherit trailing `, but ... during ... End Phase`, and delayed actions preserve turn offset + owner.
+        let raiders_knight = compile_card_text(
+            "2 Level 4 DARK monsters\nYou can detach 1 material from this card; Special Summon from your Extra Deck, 1 \"The Phantom Knights\", \"Raidraptor\", or \"Xyz Dragon\" Xyz Monster that is 1 Rank higher or lower than this card, by using this face-up card you control as material, but destroy it during your opponent's next End Phase. (This is treated as an Xyz Summon. Transfer its materials to the Summoned monster.) You can only use this effect of \"Raider's Knight\" once per turn.",
+            Some(CardType::MONSTER | CardType::EFFECT | CardType::XYZ),
+            None,
+        );
+        let rk_steps: Vec<VisualStep> = raiders_knight
+            .all_visual_steps()
+            .into_iter()
+            .cloned()
+            .collect();
+        let rk_ss = rk_steps
+            .iter()
+            .find(|s| s.move_reason == Some(MoveReason::SpecialSummon))
+            .expect("Raider's Knight SpecialSummon");
+        assert_eq!(
+            rk_ss.phase_timing.delayed_execution, None,
+            "Raider's Knight SpecialSummon must be immediate"
+        );
+        let rk_des = rk_steps
+            .iter()
+            .find(|s| s.move_reason == Some(MoveReason::Destroy))
+            .expect("Raider's Knight Destroy");
+        assert_eq!(
+            rk_des.phase_timing.delayed_execution,
+            Some(ScheduledPhaseSpec {
+                phase: DuelPhase::End,
+                is_any_main: false,
+                boundary: PhaseBoundary::During,
+                turn_owner: PhaseTurnOwner::Opponent,
+                turn_offset: TurnOffset::NextTurn,
+                is_recurring: false,
+            })
+        );
+
+        let gaze = compile_card_text(
+            "Target 1 \"Dark Magician\" or \"Dark Magician Girl\" in your field or GY; Fusion Summon 1 Fusion Monster from your Extra Deck that mentions that monster as material, by shuffling it into the Deck as material (this is treated as a Fusion Summon with \"The Eye of Timaeus\"), but banish it during the End Phase of the next turn. You can only activate 1 \"The Gaze of Timaeus\" per turn.",
+            Some(CardType::SPELL | CardType::QUICKPLAY),
+            None,
+        );
+        let gaze_steps: Vec<VisualStep> = gaze.all_visual_steps().into_iter().cloned().collect();
+        for s in &gaze_steps {
+            if s.move_reason == Some(MoveReason::Banish) {
+                assert_eq!(
+                    s.phase_timing.delayed_execution,
+                    Some(ScheduledPhaseSpec {
+                        phase: DuelPhase::End,
+                        is_any_main: false,
+                        boundary: PhaseBoundary::During,
+                        turn_owner: PhaseTurnOwner::Unspecified,
+                        turn_offset: TurnOffset::NextTurn,
+                        is_recurring: false,
+                    }),
+                    "The Gaze of Timaeus Banish must carry End + NextTurn"
+                );
+            } else {
+                assert_eq!(
+                    s.phase_timing.delayed_execution, None,
+                    "The Gaze of Timaeus non-banish step ({:?}) must NOT leak delayed_execution",
+                    s.move_reason
+                );
+            }
+        }
+
+        // B1-01: Fata Dragna, M-X-Saber Invoker, Emergency Teleport, Converging Wishes
+        let fata = compile_card_text(
+            "You can Special Summon 1 Fusion Monster from your Extra Deck in Defense Position (but negate its effects, also return it to the Extra Deck during the End Phase).",
+            Some(CardType::MONSTER | CardType::EFFECT),
+            None,
+        );
+        let fata_steps = fata.all_visual_steps();
+        let fata_neg = fata_steps
+            .iter()
+            .find(|s| s.action == ActionKind::Negate)
+            .expect("Fata Dragna Negate");
+        assert_eq!(
+            fata_neg.phase_timing.delayed_execution, None,
+            "Fata Dragna Negate is immediate"
+        );
+        let fata_ret = fata_steps
+            .iter()
+            .find(|s| s.move_reason == Some(MoveReason::Return))
+            .expect("Fata Dragna Return");
+        assert_eq!(
+            fata_ret.phase_timing.delayed_execution.map(|d| d.phase),
+            Some(DuelPhase::End)
+        );
+
+        // B1-02: Playback frames never mix immediate & delayed steps or distinct delayed phases.
+        for (name, ct, text) in [
+            (
+                "Instant Fusion",
+                CardType::SPELL,
+                "Pay 1000 LP; Special Summon 1 Level 5 or lower Fusion Monster from your Extra Deck, but it cannot attack, also it is destroyed during the End Phase. (This is treated as a Fusion Summon.) You can only activate 1 \"Instant Fusion\" per turn.",
+            ),
+            (
+                "Sky Striker Ace - Camellia",
+                CardType::MONSTER | CardType::EFFECT | CardType::LINK,
+                "If this card is sent to the GY: You can target 1 monster your opponent controls; Special Summon this card to your opponent's field (but shift control to its owner during the End Phase of this turn), and if you do, send that targeted monster to the GY.",
+            ),
+            (
+                "The Legend of Tickets",
+                CardType::SPELL,
+                "Target 1 card in your GY; place it on top of the Deck during the End Phase of this turn, also draw 2 cards instead of 1 for your normal draw during your next Draw Phase.",
+            ),
+            (
+                "Sinister Serpent",
+                CardType::MONSTER | CardType::EFFECT,
+                "During your Standby Phase, if this card is in your GY: You can return it to your hand, also banish 1 \"Sinister Serpent\" from your GY during your opponent's next End Phase.",
+            ),
+        ] {
+            let doc = compile_card_text(text, Some(ct), None);
+            let steps: Vec<VisualStep> = doc.all_visual_steps().into_iter().cloned().collect();
+            let frames = build_conjunction_playback_frames(&steps);
+            for frame in &frames {
+                let first_sched = frame.steps[0].phase_timing.delayed_execution;
+                for st in &frame.steps {
+                    if st.sub_detail != SubActionDetail::TemporaryBanishReturn {
+                        assert_eq!(
+                            st.phase_timing.delayed_execution, first_sched,
+                            "{name}: PlaybackFrame {:?} mixed distinct delayed schedules",
+                            frame.timeline_label
+                        );
+                    }
+                }
+            }
+        }
+
+        // B1-02 + B1-08: Camellia merges SpecialSummon + Send immediately and defers ChangeControl to a delayed frame.
+        let camellia = compile_card_text(
+            "If this card is sent to the GY: You can target 1 monster your opponent controls; Special Summon this card to your opponent's field (but shift control to its owner during the End Phase of this turn), and if you do, send that targeted monster to the GY.",
+            Some(CardType::MONSTER | CardType::EFFECT | CardType::LINK),
+            None,
+        );
+        let cam_steps: Vec<VisualStep> = camellia.all_visual_steps().into_iter().cloned().collect();
+        let cam_frames = build_conjunction_playback_frames(&cam_steps);
+        assert!(
+            cam_frames.iter().any(|f| {
+                f.steps
+                    .iter()
+                    .any(|s| s.move_reason == Some(MoveReason::SpecialSummon))
+                    && f.steps
+                        .iter()
+                        .any(|s| s.move_reason == Some(MoveReason::Send))
+            }),
+            "Camellia must pair immediate SpecialSummon and Send in one frame: {cam_frames:?}"
+        );
+        assert!(
+            cam_frames.last().is_some_and(|f| f.steps.len() == 1
+                && f.steps[0].action == ActionKind::ChangeControl
+                && f.steps[0].phase_timing.delayed_execution.is_some()),
+            "Camellia delayed ChangeControl must be its own final delayed frame: {cam_frames:?}"
+        );
+
+        // B1-08: Abyss Actor - Liberty Dramatist inherits OpponentControl + SpellTrapZone on Delayed Destroy and does not merge with ShuffleDeck.
+        let liberty = compile_card_text(
+            "If this card is Special Summoned from the Pendulum Zone: The owner of this card reveals 3 \"Abyss Script\" Spells from their Deck, their opponent randomly picks 1 for this card's owner to Set on their field (but this effect destroys it during the End Phase), also shuffle the rest into the Deck.",
+            Some(CardType::MONSTER | CardType::EFFECT | CardType::PENDULUM),
+            None,
+        );
+        let lib_steps: Vec<VisualStep> = liberty.all_visual_steps().into_iter().cloned().collect();
+        let lib_des = lib_steps
+            .iter()
+            .find(|s| s.move_reason == Some(MoveReason::Destroy))
+            .expect("Liberty Dramatist Delayed Destroy");
+        let lib_set = lib_steps
+            .iter()
+            .find(|s| s.move_reason == Some(MoveReason::Set))
+            .expect("Liberty Dramatist Set");
+        assert_eq!(lib_des.from_controller, lib_set.to_controller);
+        assert_eq!(
+            lib_des.phase_timing.delayed_execution.map(|d| d.phase),
+            Some(DuelPhase::End)
+        );
+        let lib_frames = build_conjunction_playback_frames(&lib_steps);
+        assert!(
+            lib_frames.iter().all(|f| {
+                !(f.steps
+                    .iter()
+                    .any(|s| s.move_reason == Some(MoveReason::Destroy))
+                    && f.steps
+                        .iter()
+                        .any(|s| s.sub_detail == SubActionDetail::ShuffleDeck))
+            }),
+            "Liberty Dramatist must not merge Delayed Destroy with immediate ShuffleDeck"
+        );
+
+        // B1-03: Activation window vs Delayed execution vs Duration expiry separation
+        let baronne = compile_card_text(
+            "1 Tuner + 1+ non-Tuner monsters\nOnce per turn, during the Standby Phase: You can target 1 Level 9 or lower monster in your GY; return this card to the Extra Deck, and if you do, Special Summon that monster.",
+            Some(CardType::MONSTER | CardType::EFFECT | CardType::SYNCHRO),
+            None,
+        );
+        for s in baronne.all_visual_steps() {
+            assert_eq!(
+                s.phase_timing.delayed_execution, None,
+                "Baronne Standby trigger is an activation window, not delayed_execution"
+            );
+            assert_eq!(s.phase_timing.duration_expiry, None);
+        }
+        assert!(
+            baronne.all_visual_steps().iter().any(|s| s
+                .phase_timing
+                .activation_window
+                .map(|w| w.phase)
+                == Some(DuelPhase::Standby)),
+            "Baronne must record Standby activation_window"
+        );
+
+        let veiler = compile_card_text(
+            "During your opponent's Main Phase (Quick Effect): You can send this card from your hand to the GY, then target 1 Effect Monster your opponent controls; negate the effects of that face-up monster your opponent controls, until the end of this turn.",
+            Some(CardType::MONSTER | CardType::EFFECT | CardType::TUNER),
+            None,
+        );
+        let veiler_neg = veiler
+            .all_visual_steps()
+            .into_iter()
+            .find(|s| s.action == ActionKind::Negate)
+            .expect("Effect Veiler Negate");
+        assert_eq!(
+            veiler_neg.phase_timing.duration_expiry,
+            Some(DurationExpirySpec::EndOfCurrentTurn)
+        );
+        assert_eq!(veiler_neg.phase_timing.delayed_execution, None);
+
+        let flying_elephant = compile_card_text(
+            "Once per turn, during their End Phase, if that effect was applied this turn: Apply the following effect.\n● During your next turn, if this card inflicts battle damage to your opponent by a direct attack, you win the Duel.",
+            Some(CardType::MONSTER | CardType::EFFECT),
+            None,
+        );
+        let fe_win = flying_elephant
+            .all_visual_steps()
+            .into_iter()
+            .find(|s| s.sub_detail == SubActionDetail::WinDuel)
+            .expect("Flying Elephant WinDuel");
+        assert_eq!(
+            fe_win.phase_timing.delayed_execution, None,
+            "Flying Elephant WinDuel must not inherit End Phase"
+        );
+        assert_eq!(
+            fe_win.phase_timing.activation_window, None,
+            "Flying Elephant WinDuel must not inherit End Phase activation window"
+        );
+
+        // B1-04: Ordinal countdowns on non-WinDuel cards
+        let swords = compile_card_text(
+            "After this card's activation, it remains on the field, but destroy it during the End Phase of your opponent's 3rd turn.",
+            Some(CardType::SPELL),
+            None,
+        );
+        let swords_des = swords
+            .all_visual_steps()
+            .into_iter()
+            .find(|s| s.move_reason == Some(MoveReason::Destroy))
+            .expect("Swords Destroy");
+        assert_eq!(swords_des.phase_timing.turn_countdown, Some(3));
+        assert_eq!(
+            swords_des.phase_timing.delayed_execution,
+            Some(ScheduledPhaseSpec {
+                phase: DuelPhase::End,
+                is_any_main: false,
+                boundary: PhaseBoundary::During,
+                turn_owner: PhaseTurnOwner::Opponent,
+                turn_offset: TurnOffset::Ordinal(3),
+                is_recurring: false,
+            })
+        );
+
+        // B1-05: Mulcharmy Fuwalos ("during this End Phase"), Slower Swallow (Draw Phase), Number 52 (end of Battle Phase)
+        let fuwalos = compile_card_text(
+            "Once, during this End Phase, if the number of cards in your hand is more than the number of cards your opponent controls +6, you must randomly shuffle cards from your hand into the Deck equal to the difference.",
+            Some(CardType::MONSTER | CardType::EFFECT),
+            None,
+        );
+        assert!(
+            fuwalos.all_visual_steps().iter().any(|s| {
+                s.phase_timing
+                    .delayed_execution
+                    .map(|d| (d.phase, d.turn_offset))
+                    == Some((DuelPhase::End, TurnOffset::CurrentTurn))
+            }),
+            "Mulcharmy Fuwalos must detect 'during this End Phase': {:?}",
+            fuwalos.all_visual_steps()
+        );
+
+        let slower_swallow = compile_card_text(
+            "You can Tribute this card; draw 2 cards instead of 1 for your normal draw during your next Draw Phase.",
+            Some(CardType::MONSTER | CardType::EFFECT),
+            None,
+        );
+        let ss_draw = slower_swallow
+            .all_visual_steps()
+            .into_iter()
+            .find(|s| s.move_reason == Some(MoveReason::Draw))
+            .expect("Slower Swallow Draw");
+        assert_eq!(
+            ss_draw.phase_timing.delayed_execution,
+            Some(ScheduledPhaseSpec {
+                phase: DuelPhase::Draw,
+                is_any_main: false,
+                boundary: PhaseBoundary::During,
+                turn_owner: PhaseTurnOwner::Player,
+                turn_offset: TurnOffset::NextTurn,
+                is_recurring: false,
+            })
+        );
+
+        let crab_king = compile_card_text(
+            "If this card attacks, it is changed to Defense Position at the end of the Battle Phase.",
+            Some(CardType::MONSTER | CardType::EFFECT | CardType::XYZ),
+            None,
+        );
+        assert!(
+            crab_king.all_visual_steps().iter().any(|s| {
+                s.action == ActionKind::ChangePosition
+                    && s.phase_timing
+                        .delayed_execution
+                        .map(|d| (d.phase, d.boundary))
+                        == Some((DuelPhase::Battle, PhaseBoundary::EndOf))
+            }),
+            "Number 52: Diamond Crab King must detect Battle EndOf: {:?}",
+            crab_king.all_visual_steps()
+        );
+
+        // yoj.5 #1: No false Battle Phase delayed_execution on immediate multi-attack / Battle Phase modifiers
+        // or "except during the Battle Phase" exclusions.
+        for (name, ct, text) in [
+            (
+                "Borrelsword Dragon",
+                CardType::MONSTER | CardType::LINK | CardType::EFFECT,
+                "3+ Effect Monsters\nCannot be destroyed by battle. Once per turn (Quick Effect): You can target 1 Attack Position monster; change it to Defense Position, also, this card can make a second attack during each Battle Phase this turn. Your opponent cannot activate cards or effects in response to this effect's activation. Once per turn, when this card declares an attack on a face-up monster: You can activate this effect; until the end of this turn, this card gains ATK equal to half that monster's current ATK, and if it does, that monster's current ATK is halved.",
+            ),
+            (
+                "Fighting Flame Dragon",
+                CardType::MONSTER | CardType::FUSION | CardType::EFFECT,
+                "1 Dragon monster + 1 FIRE Warrior monster\nExcept during the Damage Step (Quick Effect): You can target 1 Warrior Fusion Monster you control; equip this card from your field or GY to that monster you control as an Equip Spell. You can only use this effect of \"Fighting Flame Dragon\" once per turn. While this card is equipped to \"Flame Swordsman\" or a monster that mentions it, the equipped monster gains 700 ATK and can make a second attack during each Battle Phase.",
+            ),
+            (
+                "X-Krawler Synaphysis",
+                CardType::MONSTER | CardType::LINK | CardType::EFFECT,
+                "2 EARTH monsters\n\"Krawler\" monsters this card points to cannot be destroyed by battle, gain 300 ATK/DEF, and can make up to 2 attacks on monsters during each Battle Phase.",
+            ),
+            (
+                "Cucumber Horse",
+                CardType::MONSTER | CardType::EFFECT,
+                "This card in the Monster Zone is sent to the GY, except during the Battle Phase.",
+            ),
+        ] {
+            let doc = compile_card_text(text, Some(ct), None);
+            for st in doc.all_visual_steps() {
+                assert_ne!(
+                    st.phase_timing.delayed_execution.map(|d| d.phase),
+                    Some(DuelPhase::Battle),
+                    "{name}: must NOT stamp delayed_execution = Battle on step {st:?}"
+                );
+            }
+        }
+
+        // yoj.5 #2: RestrictionBlock step-index sync on Ancient Fairy Dragon
+        let afd_desc = "1 Tuner + 1+ non-Tuner monsters\nDuring your Main Phase: You can Special Summon 1 Level 4 or lower monster from your hand. You cannot conduct your Battle Phase the turn you activate this effect. During your Main Phase: You can destroy as many Field Spells on the field as possible, and if you do, gain 1000 LP, then you can add 1 Field Spell from your Deck to your hand. You can only use each effect of \"Ancient Fairy Dragon\" once per turn.";
+        let afd_ct = CardType::MONSTER | CardType::SYNCHRO | CardType::EFFECT;
+        let afd = compile_card_text(afd_desc, Some(afd_ct), None);
+        let afd_steps = afd.all_visual_steps();
+        let afd_starts = crate::board_route::collect_effect_step_starts(&afd);
+        assert_eq!(afd_steps.len(), 5, "AFD steps: {afd_steps:?}");
+        assert_eq!(
+            afd_starts,
+            vec![0, 1, 2],
+            "AFD effect starts must include RestrictionBlock at idx 1 so Effect 2 starts at idx 2"
+        );
+        assert_eq!(afd_steps[1].sub_detail, SubActionDetail::CannotConductPhase);
+        assert_eq!(afd_steps[2].move_reason, Some(MoveReason::Destroy));
+        assert_eq!(afd_steps[4].move_reason, Some(MoveReason::AddToHand));
+        let afd_owned_steps: Vec<VisualStep> = afd_steps.iter().map(|s| (*s).clone()).collect();
+        let afd_card = crate::types::CardData {
+            id: 25862681,
+            alias: 0,
+            conditional_alias: None,
+            name: "Ancient Fairy Dragon".to_string(),
+            card_type: afd_ct,
+            atk: 2100,
+            def: 3000,
+            level: 7,
+            race: crate::types::Race::DRAGON,
+            attribute: crate::types::Attribute::LIGHT,
+            setcode: 0,
+            desc: afd_desc.to_string(),
+            art: None,
+            release_date: 0,
+        };
+        let afd_gist = crate::gist::extract_card_gist(&afd_card, &afd, &afd_owned_steps);
+        assert_eq!(
+            afd_gist.recipes.len(),
+            2,
+            "AFD recipes: {:?}",
+            afd_gist.recipes
+        );
+        assert_eq!(
+            (
+                afd_gist.recipes[0].step_start,
+                afd_gist.recipes[0].step_count
+            ),
+            (0, 1)
+        );
+        assert_eq!(
+            (
+                afd_gist.recipes[1].step_start,
+                afd_gist.recipes[1].step_count
+            ),
+            (2, 3),
+            "AFD Effect 2 recipe must start at idx 2 (after RestrictionBlock at idx 1), got {:?}",
+            afd_gist.recipes[1]
+        );
+
+        // yoj.5 #3: Trailing duration continuation sentences, modal preamble durations, and multi-subclause leading durations
+        let crab = compile_card_text(
+            "2 Level 4 monsters\nOnce per turn: You can detach 1 Xyz Material from this card; change this card's DEF to 0, and if you do, change its ATK to 3000. These changes last until the end of this turn.",
+            Some(CardType::MONSTER | CardType::XYZ | CardType::EFFECT),
+            None,
+        );
+        for st in crab
+            .all_visual_steps()
+            .into_iter()
+            .filter(|s| s.action == ActionKind::ChangeStat)
+        {
+            assert_eq!(
+                st.phase_timing.duration_expiry,
+                Some(DurationExpirySpec::EndOfCurrentTurn),
+                "Diamond Crab King ChangeStat must inherit EndOfCurrentTurn: {st:?}"
+            );
+        }
+
+        let crown = compile_card_text(
+            "Apply these effects to 1 face-up monster on the field, until the end of this turn.\n● Negate its effects.\n● Cannot attack.",
+            Some(CardType::SPELL | CardType::QUICKPLAY),
+            None,
+        );
+        let crown_neg = crown
+            .all_visual_steps()
+            .into_iter()
+            .find(|s| s.action == ActionKind::Negate)
+            .expect("Forbidden Crown Negate");
+        assert_eq!(
+            crown_neg.phase_timing.duration_expiry,
+            Some(DurationExpirySpec::EndOfCurrentTurn)
+        );
+
+        let planckton = compile_card_text(
+            "Apply these effects until the end of this turn.\n● Rank 3 or lower Xyz Monsters gain 500 ATK and DEF.\n● Rank 4 or higher Xyz Monsters cannot attack.",
+            Some(CardType::TRAP),
+            None,
+        );
+        let pl_stat = planckton
+            .all_visual_steps()
+            .into_iter()
+            .find(|s| s.action == ActionKind::ChangeStat)
+            .expect("Planckton ChangeStat");
+        assert_eq!(
+            pl_stat.phase_timing.duration_expiry,
+            Some(DurationExpirySpec::EndOfCurrentTurn)
+        );
+
+        let borrel = compile_card_text(
+            "3+ Effect Monsters\nOnce per turn, when this card declares an attack on a face-up monster: You can activate this effect; until the end of this turn, this card gains ATK equal to half that monster's current ATK, and if you do, that monster's current ATK is halved.",
+            Some(CardType::MONSTER | CardType::LINK | CardType::EFFECT),
+            None,
+        );
+        let borrel_stats: Vec<_> = borrel
+            .all_visual_steps()
+            .into_iter()
+            .filter(|s| s.action == ActionKind::ChangeStat)
+            .collect();
+        assert_eq!(borrel_stats.len(), 2);
+        for st in borrel_stats {
+            assert_eq!(
+                st.phase_timing.duration_expiry,
+                Some(DurationExpirySpec::EndOfCurrentTurn),
+                "Borrelsword Dragon coupled ATK gain/halve must both carry EndOfCurrentTurn: {st:?}"
+            );
+        }
+
+        // yoj.5 #4: Unqualified "Main Phase" preserves is_any_main and formats as "MP" (not "MP1")
+        let veiler = compile_card_text(
+            "During your opponent's Main Phase (Quick Effect): You can send this card from your hand to the GY, then target 1 Effect Monster your opponent controls; negate the effects of that face-up monster your opponent controls, until the end of this turn.",
+            Some(CardType::MONSTER | CardType::EFFECT | CardType::TUNER),
+            None,
+        );
+        let veiler_win = veiler
+            .all_visual_steps()
+            .into_iter()
+            .find_map(|s| s.phase_timing.activation_window)
+            .expect("Effect Veiler activation_window");
+        assert!(veiler_win.is_any_main);
+        assert_eq!(veiler_win.short_tag(), "OPP MP");
+
+        // yoj.5 #5: Cosmic Blazar Dragon Cost temp-banish return pairs in Cost frame (not before bullets)
+        let blazar = compile_card_text(
+            "1 Tuner Synchro Monster + 2+ non-Tuner Synchro Monsters\nMust be Synchro Summoned. (Quick Effect): You can banish this card until the End Phase to activate 1 of these effects;\n● When your opponent activates a card or effect: Negate the activation, and if you do, destroy that card.\n● When your opponent would Summon a monster(s): Negate the Summon, and if you do, destroy that monster(s).\n● When an opponent's monster declares an attack: Negate the attack, then end the Battle Phase.",
+            Some(CardType::MONSTER | CardType::SYNCHRO | CardType::EFFECT),
+            None,
+        );
+        let blazar_steps: Vec<VisualStep> =
+            blazar.all_visual_steps().into_iter().cloned().collect();
+        let blazar_frames = build_conjunction_playback_frames(&blazar_steps);
+        assert!(
+            blazar_frames[0]
+                .steps
+                .iter()
+                .all(|s| s.timing == StepTiming::Cost)
+                && blazar_frames[0]
+                    .steps
+                    .iter()
+                    .any(|s| s.sub_detail == SubActionDetail::TemporaryBanishUntilEndPhase)
+                && blazar_frames[0]
+                    .steps
+                    .iter()
+                    .any(|s| s.sub_detail == SubActionDetail::TemporaryBanishReturn),
+            "Cosmic Blazar Dragon Cost frame must pair TemporaryBanishUntilEndPhase + TemporaryBanishReturn: {blazar_frames:?}"
+        );
+        assert_eq!(
+            blazar_frames[1].steps[0].action,
+            ActionKind::Negate,
+            "Frame 2 must immediately be Bullet 1 Negate, not an orphaned Return: {blazar_frames:?}"
+        );
+
+        // yoj.5 #7: Sinful Spoils of Doom - Rciela Bullet 1 delayed passive "is sent to the GY"
+        let rciela = compile_card_text(
+            "Target 1 Level 7 or higher Spellcaster monster you control; apply the following effects.\n● While face-up, that monster is unaffected by other monsters' effects this turn, and is sent to the GY during the Standby Phase of the next turn.\n● All monsters your opponent currently controls lose ATK equal to the targeted monster's ATK, then if their ATK becomes 0 by this effect, destroy them.\nYou can only activate 1 \"Sinful Spoils of Doom - Rciela\" per turn.",
+            Some(CardType::SPELL | CardType::QUICKPLAY),
+            None,
+        );
+        let rciela_steps = rciela.all_visual_steps();
+        let rciela_send = rciela_steps
+            .iter()
+            .find(|s| s.move_reason == Some(MoveReason::Send) && s.to_zone == Some(DuelZone::GY))
+            .unwrap_or_else(|| {
+                panic!("Sinful Spoils of Doom - Rciela Bullet 1 must emit delayed Send -> GY step, got {rciela_steps:?}")
+            });
+        assert_eq!(rciela_send.from_zones, vec![DuelZone::MonsterZone]);
+        assert_eq!(
+            rciela_send
+                .phase_timing
+                .delayed_execution
+                .map(|d| (d.phase, d.turn_offset)),
+            Some((DuelPhase::Standby, TurnOffset::NextTurn)),
+            "Sinful Spoils of Doom - Rciela Bullet 1 must emit delayed Send -> GY step: {rciela_send:?}"
+        );
+    }
+
+    #[test]
+    fn test_temporal_bucket1_tail_invariants() {
+        use crate::compile_card_text;
+        use crate::types::CardType;
+
+        // B1-06: CannotConductPhase (Wattlemur, Thunder of Ruler, Soul Charge), AdvanceToPhase (Mischief), AnyMain (Master Peace)
+        let wattlemur = compile_card_text(
+            "If this card in its owner's possession is destroyed by your opponent's card (either by battle or by card effect): Your opponent cannot conduct their Battle Phase during their next turn.",
+            Some(CardType::MONSTER | CardType::EFFECT),
+            None,
+        );
+        let watt_step = wattlemur
+            .all_visual_steps()
+            .into_iter()
+            .find(|s| s.sub_detail == SubActionDetail::CannotConductPhase)
+            .expect("Wattlemur CannotConductPhase");
+        assert_eq!(
+            watt_step.affected_controller,
+            TargetController::OpponentControl
+        );
+        assert_eq!(watt_step.phase_timing.target_phase, Some(DuelPhase::Battle));
+        assert_eq!(
+            watt_step.phase_timing.target_turn_offset,
+            TurnOffset::NextTurn
+        );
+
+        let thunder_ruler = compile_card_text(
+            "During your opponent's Standby Phase: You can activate this card; there is no Battle Phase this turn.",
+            Some(CardType::TRAP),
+            None,
+        );
+        let tr_step = thunder_ruler
+            .all_visual_steps()
+            .into_iter()
+            .find(|s| s.sub_detail == SubActionDetail::CannotConductPhase)
+            .expect("Thunder of Ruler CannotConductPhase");
+        assert_eq!(
+            tr_step.affected_controller,
+            TargetController::OpponentControl
+        );
+        assert_eq!(tr_step.phase_timing.target_phase, Some(DuelPhase::Battle));
+
+        let soul_charge = compile_card_text(
+            "Target any number of monsters in your GY; Special Summon them, and if you do, you lose 1000 LP for each monster Special Summoned by this effect. You cannot conduct your Battle Phase the turn you activate this card. You can only activate 1 \"Soul Charge\" per turn.",
+            Some(CardType::SPELL),
+            None,
+        );
+        let sc_bp = soul_charge
+            .all_visual_steps()
+            .into_iter()
+            .find(|s| s.sub_detail == SubActionDetail::CannotConductPhase)
+            .expect("Soul Charge CannotConductPhase");
+        assert_eq!(sc_bp.affected_controller, TargetController::SelfControl);
+        assert_eq!(sc_bp.phase_timing.target_phase, Some(DuelPhase::Battle));
+
+        let mischief = compile_card_text(
+            "At the end of your Battle Phase: Send this card to the GY, also, immediately after this effect resolves, skip to the start of the Battle Phase of your next turn.",
+            Some(CardType::SPELL | CardType::QUICKPLAY),
+            None,
+        );
+        let mis_adv = mischief
+            .all_visual_steps()
+            .into_iter()
+            .find(|s| s.sub_detail == SubActionDetail::AdvanceToPhase)
+            .expect("Mischief AdvanceToPhase");
+        assert_eq!(mis_adv.phase_timing.target_phase, Some(DuelPhase::Battle));
+        assert_eq!(
+            mis_adv.phase_timing.target_turn_offset,
+            TurnOffset::NextTurn
+        );
+        assert!(mischief
+            .all_visual_steps()
+            .iter()
+            .all(|s| s.sub_detail != SubActionDetail::SkipPhaseOrTurn));
+
+        let master_peace = compile_card_text(
+            "If this card is destroyed by your opponent's card: Your opponent skips their next Main Phase.",
+            Some(CardType::MONSTER | CardType::EFFECT),
+            None,
+        );
+        let mp_skip = master_peace
+            .all_visual_steps()
+            .into_iter()
+            .find(|s| s.sub_detail == SubActionDetail::SkipPhaseOrTurn)
+            .expect("Master Peace SkipPhase");
+        assert!(mp_skip.phase_timing.target_phase_is_any_main);
+        assert_eq!(
+            mp_skip.phase_timing.target_turn_offset,
+            TurnOffset::NextTurn
+        );
+
+        // B1-07: Cost-timing End Phase temporary banish emits Cost-paired TemporaryBanishReturn
+        // without stamping `delayed_execution`, and never leaks `Returns for Cost (;)` or
+        // `+ Return to field` into gist callouts / recipes.
+        let wl_clash_desc = "Banish 1 face-up monster you control (until the End Phase), then target 1 face-up monster your opponent controls; that target loses ATK/DEF equal to the original ATK/DEF of that banished monster.";
+        let wl_clash_ct = CardType::SPELL | CardType::QUICKPLAY;
+        let wl_clash = compile_card_text(wl_clash_desc, Some(wl_clash_ct), None);
+        let wlc_steps: Vec<VisualStep> = wl_clash.all_visual_steps().into_iter().cloned().collect();
+        let wlc_ret = wlc_steps
+            .iter()
+            .find(|s| s.sub_detail == SubActionDetail::TemporaryBanishReturn)
+            .expect("World Legacy Clash TemporaryBanishReturn");
+        assert!(
+            wlc_ret.phase_timing.delayed_execution.is_none(),
+            "Cost-paired TemporaryBanishReturn must keep delayed_execution == None, got {:?}",
+            wlc_ret.phase_timing.delayed_execution
+        );
+        assert!(
+            matches!(
+                wlc_ret.phase_timing.duration_expiry,
+                Some(DurationExpirySpec::Phase(spec)) if spec.phase == DuelPhase::End
+            ),
+            "Cost-paired TemporaryBanishReturn must preserve End Phase duration_expiry, got {:?}",
+            wlc_ret.phase_timing.duration_expiry
+        );
+        let wlc_frames = build_conjunction_playback_frames(&wlc_steps);
+        assert!(
+            wlc_frames.iter().all(|f| {
+                !(f.steps.iter().any(|s| s.action == ActionKind::ChangeStat)
+                    && f.steps.iter().any(|s| s.sub_detail == SubActionDetail::TemporaryBanishReturn))
+            }),
+            "World Legacy Clash must not merge immediate ChangeStat with End Phase TemporaryBanishReturn"
+        );
+
+        let make_card = |name: &str, ct: CardType, desc: &str| crate::types::CardData {
+            id: 0,
+            alias: 0,
+            conditional_alias: None,
+            name: name.to_string(),
+            card_type: ct,
+            atk: 0,
+            def: 0,
+            level: 0,
+            race: crate::types::Race::empty(),
+            attribute: crate::types::Attribute::empty(),
+            setcode: 0,
+            desc: desc.to_string(),
+            art: None,
+            release_date: 0,
+        };
+        let wlc_gist = crate::gist::extract_card_gist(
+            &make_card("World Legacy Clash", wl_clash_ct, wl_clash_desc),
+            &wl_clash,
+            &wlc_steps,
+        );
+        assert!(
+            !wlc_gist
+                .callouts
+                .contains(&crate::gist::RulingCallout::CostAction {
+                    reason: MoveReason::Return,
+                }),
+            "World Legacy Clash must not emit Returns for Cost (;): {:?}",
+            wlc_gist.callouts
+        );
+        assert!(
+            wlc_gist
+                .recipes
+                .iter()
+                .all(|r| !r.summary.contains("Return to field")),
+            "World Legacy Clash recipe cost prefix must not include Return to field: {:?}",
+            wlc_gist.recipes
+        );
+
+        let blazar_desc = "1 Tuner Synchro Monster + 2+ non-Tuner Synchro Monsters\nMust be Synchro Summoned. (Quick Effect): You can banish this card until the End Phase to activate 1 of these effects;\n● When your opponent activates a card or effect: Negate the activation, and if you do, destroy that card.\n● When your opponent would Summon a monster(s): Negate the Summon, and if you do, destroy that monster(s).\n● When an opponent's monster declares an attack: Negate the attack, then end the Battle Phase.";
+        let blazar_ct = CardType::MONSTER | CardType::SYNCHRO | CardType::EFFECT;
+        let blazar_doc = compile_card_text(blazar_desc, Some(blazar_ct), None);
+        let blazar_steps: Vec<VisualStep> =
+            blazar_doc.all_visual_steps().into_iter().cloned().collect();
+        let blazar_ret = blazar_steps
+            .iter()
+            .find(|s| s.sub_detail == SubActionDetail::TemporaryBanishReturn)
+            .expect("Cosmic Blazar Dragon TemporaryBanishReturn");
+        assert!(blazar_ret.phase_timing.delayed_execution.is_none());
+        let blazar_gist = crate::gist::extract_card_gist(
+            &make_card("Cosmic Blazar Dragon", blazar_ct, blazar_desc),
+            &blazar_doc,
+            &blazar_steps,
+        );
+        assert!(
+            !blazar_gist
+                .callouts
+                .contains(&crate::gist::RulingCallout::CostAction {
+                    reason: MoveReason::Return,
+                }),
+            "Cosmic Blazar Dragon must not emit Returns for Cost (;): {:?}",
+            blazar_gist.callouts
+        );
+        assert!(
+            blazar_gist
+                .recipes
+                .iter()
+                .all(|r| !r.summary.contains("Return to field")),
+            "Cosmic Blazar Dragon recipe cost prefix must not include Return to field: {:?}",
+            blazar_gist.recipes
+        );
+
+        // yoj.9 #3: Dice Dungeon modal preamble (`applies the result ... until the end of this turn`)
+        // propagates `DurationExpirySpec::EndOfCurrentTurn` to all 6 bullet `ChangeStat` steps.
+        let dice_dungeon = compile_card_text(
+            "When this card is activated: You can add 1 \"Dimension Dice\" from your Deck to your hand. At the start of the Battle Phase: You can activate this effect; each player rolls a six-sided die and applies the result to all monsters they control, until the end of this turn.\n● 1: Lose 1000 ATK.\n● 2: Gain 1000 ATK.\n● 3: Lose 500 ATK.\n● 4: Gain 500 ATK.\n● 5: Halve their ATK.\n● 6: Double their ATK.",
+            Some(CardType::SPELL | CardType::FIELD),
+            None,
+        );
+        let dice_stat_steps: Vec<_> = dice_dungeon
+            .all_visual_steps()
+            .into_iter()
+            .filter(|s| s.action == ActionKind::ChangeStat)
+            .collect();
+        assert_eq!(
+            dice_stat_steps.len(),
+            6,
+            "Dice Dungeon must emit 6 bullet ChangeStat steps"
+        );
+        for (idx, st) in dice_stat_steps.iter().enumerate() {
+            assert_eq!(
+                st.phase_timing.duration_expiry,
+                Some(DurationExpirySpec::EndOfCurrentTurn),
+                "Dice Dungeon bullet #{idx} ChangeStat must carry EndOfCurrentTurn duration_expiry"
+            );
+        }
+    }
+
+    #[test]
+    fn test_temporal_bucket2_invariants() {
+        use crate::board_aura::{extract_board_aura_state, AuraRedirectDest};
+
+        // B2-01 & B2-02: Banquet of Millions & Change of Heart / Mind Control / Widow Anchor
+        let banquet = compile_card_text(
+            "Banish any number of cards from your Extra Deck face-down, and banish the same number of random face-down cards from your opponent's Extra Deck, face-up, until the End Phase.",
+            Some(CardType::TRAP),
+            None,
+        );
+        let bq_steps = banquet.all_visual_steps();
+        let own_ban = bq_steps
+            .iter()
+            .find(|s| {
+                s.move_reason == Some(MoveReason::Banish)
+                    && s.from_controller == TargetController::SelfControl
+            })
+            .expect("Banquet own banish");
+        assert_eq!(own_ban.sub_detail, SubActionDetail::None);
+        assert_eq!(own_ban.phase_timing.delayed_execution, None);
+        assert_eq!(own_ban.phase_timing.duration_expiry, None);
+        let opp_ban = bq_steps
+            .iter()
+            .find(|s| {
+                s.move_reason == Some(MoveReason::Banish)
+                    && s.from_controller == TargetController::OpponentControl
+            })
+            .expect("Banquet opponent banish");
+        assert_eq!(
+            opp_ban.sub_detail,
+            SubActionDetail::TemporaryBanishUntilEndPhase
+        );
+        assert_eq!(opp_ban.phase_timing.delayed_execution, None);
+        assert!(opp_ban
+            .phase_timing
+            .duration_expiry
+            .is_some_and(|d| d.is_temporary()));
+
+        for (name, ct, text) in [
+            (
+                "Change of Heart",
+                CardType::SPELL,
+                "Target 1 monster your opponent controls; take control of it until the End Phase.",
+            ),
+            (
+                "Mind Control",
+                CardType::SPELL,
+                "Target 1 monster your opponent controls; until the End Phase, take control of that target, but it cannot declare an attack or be Tributed.",
+            ),
+            (
+                "Black Ray Lancer",
+                CardType::MONSTER | CardType::EFFECT | CardType::XYZ,
+                "You can detach 1 material from this card, then target 1 face-up monster on the field; negate that target's effects until the End Phase.",
+            ),
+            (
+                "Armored Bee",
+                CardType::MONSTER | CardType::EFFECT,
+                "Once per turn: You can target 1 face-up monster your opponent controls; halve that target's ATK until the End Phase.",
+            ),
+            (
+                "Blustering Winds",
+                CardType::SPELL,
+                "Target 1 face-up monster you control; it gains 1000 ATK and DEF until your next Standby Phase.",
+            ),
+            (
+                "Sky Striker Mecha - Widow Anchor",
+                CardType::SPELL | CardType::QUICKPLAY,
+                "If you control no monsters in your Main Monster Zone: Target 1 face-up Effect Monster on the field; negate that face-up monster's effects until the end of this turn, then, if you have 3 or more Spells in your GY, you can take control of that monster until the End Phase.",
+            ),
+        ] {
+            let doc = compile_card_text(text, Some(ct), None);
+            let res_steps: Vec<_> = doc
+                .all_visual_steps()
+                .into_iter()
+                .filter(|s| s.timing == StepTiming::Resolution)
+                .collect();
+            assert!(!res_steps.is_empty(), "{name} must emit resolution steps");
+            for s in &res_steps {
+                assert_eq!(
+                    s.phase_timing.delayed_execution, None,
+                    "{name} until-expiry step must NOT set delayed_execution: {s:?}"
+                );
+                assert!(
+                    s.phase_timing.duration_expiry.is_some_and(|d| d.is_temporary()),
+                    "{name} until-expiry step must set temporary duration_expiry: {s:?}"
+                );
+            }
+        }
+
+        // B2-04: Colon activation windows never leak delayed_execution; D.D. Sprite next Standby IS delayed.
+        for (name, ct, text, expected_win) in [
+            (
+                "PSY-Framelord Omega S1",
+                CardType::MONSTER | CardType::EFFECT | CardType::SYNCHRO,
+                "Once per turn, during your opponent's Standby Phase: You can target 1 banished card; return it to the GY.",
+                DuelPhase::Standby,
+            ),
+            (
+                "Time Thief Redoer S0",
+                CardType::MONSTER | CardType::EFFECT | CardType::XYZ,
+                "Once per turn, during the Standby Phase: You can attach the top card of your opponent's Deck to this card as material.",
+                DuelPhase::Standby,
+            ),
+            (
+                "A Bao A Qu S3",
+                CardType::MONSTER | CardType::EFFECT | CardType::LINK,
+                "During your Standby Phase: You can draw cards equal to the number of different Monster Types in your GY, then place cards from your hand on the bottom of the Deck in any order, equal to the number of cards you drew.",
+                DuelPhase::Standby,
+            ),
+        ] {
+            let doc = compile_card_text(text, Some(ct), None);
+            for s in doc
+                .all_visual_steps()
+                .into_iter()
+                .filter(|s| s.timing == StepTiming::Resolution)
+            {
+                assert_eq!(
+                    s.phase_timing.delayed_execution, None,
+                    "{name} activation window must not set delayed_execution"
+                );
+                assert_eq!(
+                    s.phase_timing.activation_window.map(|w| w.phase),
+                    Some(expected_win),
+                    "{name} must record activation_window"
+                );
+            }
+        }
+        let dd_sprite = compile_card_text(
+            "You can Special Summon this card (from your hand) by banishing 1 face-up monster you control. If you Summon this way, during the next Standby Phase: Return the banished monster to the field.",
+            Some(CardType::MONSTER | CardType::EFFECT | CardType::TUNER),
+            None,
+        );
+        let dd_ret = dd_sprite
+            .all_visual_steps()
+            .into_iter()
+            .find(|s| s.move_reason == Some(MoveReason::Return))
+            .expect("D.D. Sprite Return");
+        assert_eq!(
+            dd_ret
+                .phase_timing
+                .delayed_execution
+                .map(|d| (d.phase, d.turn_offset)),
+            Some((DuelPhase::Standby, TurnOffset::NextTurn))
+        );
+
+        // B2-05: Parenthetical durations (`Infinite Impermanence`, `Angelechy Disturbance`, `Chaos Allure Queen`, `Darklon`)
+        let imperm = compile_card_text(
+            "Target 1 face-up monster your opponent controls; negate its effects (until the end of this turn), then, if this card was Set before activation and is on the field at resolution, for the rest of this turn all other Spell/Trap effects in this column are negated.",
+            Some(CardType::TRAP),
+            None,
+        );
+        let imp_subs: Vec<_> = imperm
+            .all_sentences()
+            .flat_map(|s| s.resolution.sub_clauses.iter())
+            .collect();
+        assert!(
+            imp_subs[0].location_semantics.has_temporary_duration,
+            "Infinite Impermanence SUB[0] must detect parenthetical (until the end of this turn)"
+        );
+        assert!(
+            imp_subs.iter().any(|sc| sc.has_lingering_zone_negate),
+            "Infinite Impermanence column negate must set has_lingering_zone_negate"
+        );
+        for neg in imperm
+            .all_visual_steps()
+            .into_iter()
+            .filter(|s| s.action == ActionKind::Negate)
+        {
+            assert!(
+                neg.phase_timing
+                    .duration_expiry
+                    .is_some_and(|d| d.is_temporary()),
+                "Infinite Impermanence Negate step must carry temporary duration_expiry: {neg:?}"
+            );
+        }
+
+        let angelechy = compile_card_text(
+            "Give control of 1 \"Angelechy\" monster you control to your opponent (until the End Phase).",
+            Some(CardType::TRAP),
+            None,
+        );
+        let ang_ctrl = angelechy
+            .all_visual_steps()
+            .into_iter()
+            .find(|s| s.action == ActionKind::ChangeControl)
+            .expect("Angelechy ChangeControl");
+        assert_eq!(
+            ang_ctrl
+                .phase_timing
+                .duration_expiry
+                .and_then(|d| d.phase()),
+            Some(DuelPhase::End)
+        );
+        assert_eq!(ang_ctrl.phase_timing.delayed_execution, None);
+
+        let darklon = compile_card_text(
+            "You can have all face-up monsters you currently control gain 1 Level, also, they become DARK (these effects last until the End Phase).",
+            Some(CardType::MONSTER | CardType::EFFECT),
+            None,
+        );
+        for sc in darklon
+            .all_sentences()
+            .flat_map(|s| s.resolution.sub_clauses.iter())
+        {
+            assert!(
+                sc.location_semantics.has_temporary_duration,
+                "Darklon collective parenthetical duration must scope both sub-clauses"
+            );
+            for st in &sc.visual_steps {
+                assert!(
+                    st.phase_timing
+                        .duration_expiry
+                        .is_some_and(|d| d.is_temporary()),
+                    "Darklon step must carry temporary duration_expiry: {st:?}"
+                );
+            }
+        }
+
+        // B2-06: Shared leading duration across `, also` / `and`, NOT across `, then` instant LP gain
+        let droplet = compile_card_text(
+            "Send any number of other cards from your hand and/or field to the GY; choose that many Effect Monsters your opponent controls, and until the end of this turn, their ATK is halved, also their effects are negated.",
+            Some(CardType::SPELL | CardType::QUICKPLAY),
+            None,
+        );
+        for s in droplet
+            .all_visual_steps()
+            .into_iter()
+            .filter(|s| matches!(s.action, ActionKind::ChangeStat | ActionKind::Negate))
+        {
+            assert_eq!(
+                s.phase_timing.duration_expiry,
+                Some(DurationExpirySpec::EndOfCurrentTurn),
+                "Forbidden Droplet Stat & Negate must both inherit until-end-of-turn: {s:?}"
+            );
+        }
+        let ichiroku = compile_card_text(
+            "Target up to 2 face-up monsters your opponent controls; banish them until the End Phase, then your opponent gains 1000 LP for each monster banished by this effect.",
+            Some(CardType::TRAP),
+            None,
+        );
+        let ich_lp = ichiroku
+            .all_visual_steps()
+            .into_iter()
+            .find(|s| s.action == ActionKind::RecoverLP)
+            .expect("Ichiroku RecoverLP");
+        assert_eq!(
+            ich_lp.phase_timing.duration_expiry, None,
+            "Ichiroku then RecoverLP must NOT inherit banish duration"
+        );
+
+        // B2-08: Battle Phase delayed execution, Damage Step temp banish, next-turn offsets
+        let gepd = compile_card_text(
+            "During the Battle Phase, if this card battles an opponent's monster (Quick Effect): You can target that opponent's monster; banish both it and this card. Return those banished monsters to the field at the end of the Battle Phase.",
+            Some(CardType::MONSTER | CardType::EFFECT),
+            None,
+        );
+        let gepd_ret = gepd
+            .all_visual_steps()
+            .into_iter()
+            .find(|s| s.move_reason == Some(MoveReason::Return))
+            .expect("Galaxy-Eyes Return");
+        assert_eq!(
+            gepd_ret
+                .phase_timing
+                .delayed_execution
+                .map(|d| (d.phase, d.boundary)),
+            Some((DuelPhase::Battle, PhaseBoundary::EndOf))
+        );
+
+        let betud = compile_card_text(
+            "During damage calculation, if your Toon monster is attacked: You can banish it until the end of the Damage Step.",
+            Some(CardType::MONSTER | CardType::EFFECT),
+            None,
+        );
+        let betud_ban = betud
+            .all_visual_steps()
+            .into_iter()
+            .find(|s| s.move_reason == Some(MoveReason::Banish))
+            .expect("Blue-Eyes Toon Ultimate Dragon Banish");
+        assert_eq!(
+            betud_ban.sub_detail,
+            SubActionDetail::TemporaryBanishUntilEndPhase
+        );
+        assert_eq!(
+            betud_ban.phase_timing.duration_expiry,
+            Some(DurationExpirySpec::DamageStep)
+        );
+        assert_eq!(
+            betud_ban
+                .phase_timing
+                .duration_expiry
+                .unwrap()
+                .return_pill_label(),
+            "DS ↩"
+        );
+
+        let dd_seeker = compile_card_text(
+            "Target 1 face-up monster you control; banish it until the End Phase of the next turn.",
+            Some(CardType::MONSTER | CardType::EFFECT),
+            None,
+        );
+        let dds_ban = dd_seeker
+            .all_visual_steps()
+            .into_iter()
+            .find(|s| s.move_reason == Some(MoveReason::Banish))
+            .expect("D.D. Seeker Banish");
+        assert_eq!(
+            dds_ban
+                .phase_timing
+                .duration_expiry
+                .unwrap()
+                .return_pill_label(),
+            "NEXT EP ↩"
+        );
+
+        // B2-09: Damage Step only / that Battle Phase / relative `this turn` / `rest of this Duel`
+        let mimighoul = compile_card_text(
+            "\"Mimighoul\" monsters you control that were not Normal or Special Summoned this turn gain ATK equal to their original DEF.",
+            Some(CardType::SPELL | CardType::FIELD),
+            None,
+        );
+        assert!(
+            mimighoul
+                .all_sentences()
+                .flat_map(|s| s.resolution.sub_clauses.iter())
+                .all(|sc| !sc.location_semantics.has_temporary_duration),
+            "Mimighoul Dungeon relative 'this turn' filter must NOT mark continuous aura temporary"
+        );
+        let dominus = compile_card_text(
+            "If you activated this card from your hand, you cannot activate the effects of LIGHT, EARTH, and WIND monsters for the rest of this Duel.",
+            Some(CardType::TRAP),
+            None,
+        );
+        assert!(
+            dominus
+                .all_sentences()
+                .flat_map(|s| s.resolution.sub_clauses.iter())
+                .all(|sc| !sc.location_semantics.has_temporary_duration
+                    && sc.location_semantics.has_rest_of_duel_duration),
+            "Dominus Impulse 'for the rest of this Duel' must set has_rest_of_duel_duration and NOT has_temporary_duration"
+        );
+        let gust = compile_card_text(
+            "If your opponent's monster attacks a \"Blackwing\" monster you control, the attacking monster loses 300 ATK during the Damage Step only.",
+            Some(CardType::MONSTER | CardType::EFFECT),
+            None,
+        );
+        assert!(
+            gust.all_sentences()
+                .flat_map(|s| s.resolution.sub_clauses.iter())
+                .any(|sc| sc.location_semantics.has_temporary_duration
+                    && sc.location_semantics.has_single_battle_duration),
+            "Blackwing - Gust the Backblast 'during the Damage Step only' must set temporary + single_battle"
+        );
+
+        // B2-10: BoardAuraState distinguishes lingering turn-bound vs continuous auras
+        let shifter_ct = CardType::MONSTER | CardType::EFFECT;
+        let shifter_doc = compile_card_text(
+            "If you have no cards in your GY (Quick Effect): You can send this card from your hand to the GY; until the end of the next turn, any card sent to the GY is banished instead.",
+            Some(shifter_ct),
+            None,
+        );
+        let shifter_steps: Vec<VisualStep> = shifter_doc
+            .all_visual_steps()
+            .into_iter()
+            .cloned()
+            .collect();
+        let shifter_aura = extract_board_aura_state(
+            Some(&shifter_doc),
+            None,
+            &shifter_steps,
+            Some(shifter_ct),
+            (0, shifter_steps.len()),
+        );
+        assert!(
+            shifter_aura
+                .redirects
+                .iter()
+                .any(|r| r.dest == AuraRedirectDest::Banished && r.is_temporary()),
+            "Dimension Shifter redirect must be marked temporary: {:?}",
+            shifter_aura.redirects
+        );
+
+        let macro_ct = CardType::TRAP | CardType::CONTINUOUS;
+        let macro_doc = compile_card_text(
+            "While this card is face-up on the field, any card sent to the GY is banished instead.",
+            Some(macro_ct),
+            None,
+        );
+        let macro_steps: Vec<VisualStep> =
+            macro_doc.all_visual_steps().into_iter().cloned().collect();
+        let macro_aura = extract_board_aura_state(
+            Some(&macro_doc),
+            None,
+            &macro_steps,
+            Some(macro_ct),
+            (0, macro_steps.len()),
+        );
+        assert!(
+            macro_aura
+                .redirects
+                .iter()
+                .all(|r| r.dest == AuraRedirectDest::Banished && !r.is_temporary()),
+            "Macro Cosmos continuous redirect must NOT be marked temporary: {:?}",
+            macro_aura.redirects
+        );
+
+        // B2-11: Passive-inverted GY-to-banish redirect & long temporal lookahead
+        let long_temp_toks = crate::lexer::tokenize_psct(
+            "Any card sent to the GY until the end of your opponent's next turn is banished instead.",
+        );
+        assert!(
+            crate::chunker::is_gy_to_banish_redirect_clause(&long_temp_toks),
+            "Long temporal modifier between GY and 'is banished instead' must be recognized"
+        );
+    }
+
+    #[test]
+    fn test_temporal_yoj6_round2_invariants() {
+        use crate::board_aura::extract_board_aura_state;
+
+        // yoj.6 #1 (B2-07): Sea Stealth Attack Cost temp-banish pairs in Cost and does NOT contaminate Resolution aura expiry
+        let ssa_ct = CardType::TRAP | CardType::CONTINUOUS;
+        let ssa_doc = compile_card_text(
+            "When this card is activated: You can activate 1 \"Umi\" from your hand or GY. While \"Umi\" is on the field, this face-up card gains these effects.\n● Once per turn: You can banish 1 WATER monster you control until the End Phase; this turn, face-up Spells/Traps you control cannot be destroyed by your opponent's card effects (even if this card leaves the field).",
+            Some(ssa_ct),
+            None,
+        );
+        let ssa_steps: Vec<VisualStep> = ssa_doc.all_visual_steps().into_iter().cloned().collect();
+        let ssa_ret = ssa_steps
+            .iter()
+            .find(|s| s.sub_detail == SubActionDetail::TemporaryBanishReturn)
+            .expect("Sea Stealth Attack TemporaryBanishReturn");
+        assert_eq!(ssa_ret.timing, StepTiming::Cost);
+        let ssa_ban_idx = ssa_steps
+            .iter()
+            .position(|s| s.sub_detail == SubActionDetail::TemporaryBanishUntilEndPhase)
+            .expect("Sea Stealth Attack Cost Banish");
+        let ssa_aura = extract_board_aura_state(
+            Some(&ssa_doc),
+            None,
+            &ssa_steps,
+            Some(ssa_ct),
+            (ssa_ban_idx, 2),
+        );
+        assert!(
+            ssa_aura
+                .shields
+                .iter()
+                .any(|s| s.duration_expiry == Some(DurationExpirySpec::EndOfCurrentTurn)),
+            "Sea Stealth Attack Spell/Trap shield must retain EndOfCurrentTurn, got {:?}",
+            ssa_aura.shields
+        );
+
+        // yoj.6 #2 (B2-02 / B2-09a): Advanced Dark, Magnificent Machine Angel, Double or Nothing!, Droll & Lock Bird
+        let adv_dark = compile_card_text(
+            "All \"Crystal Beast\" monsters on the field and in the GYs become DARK. If an \"Ultimate Crystal\" monster attacks, negate the effects of the attack target during that Battle Phase. During damage calculation, if a \"Crystal Beast\" monster you control battles and you would take damage: You can send 1 \"Crystal Beast\" monster from your Deck to the GY; you take no battle damage from that battle.",
+            Some(CardType::SPELL | CardType::FIELD),
+            None,
+        );
+        let adv_neg = adv_dark
+            .all_visual_steps()
+            .into_iter()
+            .find(|s| s.action == ActionKind::Negate)
+            .expect("Advanced Dark Negate");
+        assert_eq!(adv_neg.phase_timing.delayed_execution, None);
+        assert_eq!(
+            adv_neg.phase_timing.duration_expiry.map(|d| d.phase()),
+            Some(Some(DuelPhase::Battle))
+        );
+
+        let droll = compile_card_text(
+            "If a card(s) is added from the Main Deck to your opponent's hand, except during the Draw Phase (Quick Effect): You can send this card from your hand to the GY; for the rest of this turn, cards cannot be added from either player's Main Deck to the hand.",
+            Some(CardType::MONSTER | CardType::EFFECT),
+            None,
+        );
+        let droll_cond = droll
+            .all_sentences()
+            .find_map(|s| s.condition.as_ref())
+            .expect("Droll condition");
+        assert_eq!(
+            droll_cond.activation_phase, None,
+            "Droll & Lock Bird 'except during the Draw Phase' must have activation_phase = None"
+        );
+
+        // yoj.6 #3 (B2-03): Penguin Torpedo multi-step temporary modifier sub-clause & damage calculation
+        let penguin = compile_card_text(
+            "This card can attack directly. When this card inflicts battle damage to your opponent: You can target 1 Level 6 or lower monster your opponent controls; take control of it until the End Phase, but its effects are negated, also it cannot declare an attack.",
+            Some(CardType::MONSTER | CardType::EFFECT),
+            None,
+        );
+        let peng_neg = penguin
+            .all_visual_steps()
+            .into_iter()
+            .find(|s| s.action == ActionKind::Negate)
+            .expect("Penguin Torpedo Negate");
+        assert!(
+            peng_neg
+                .phase_timing
+                .duration_expiry
+                .is_some_and(|d| d.is_temporary()),
+            "Penguin Torpedo Negate must inherit temporary duration_expiry: {peng_neg:?}"
+        );
+        let dc_toks =
+            crate::lexer::tokenize_psct("gains 1000 ATK during that damage calculation only.");
+        let dc_v = ClauseTokenView::from_tokens(&dc_toks);
+        assert_eq!(
+            parse_duration_expiry_in_view(&dc_v, ActionKind::ChangeStat, SubActionDetail::StatGain),
+            Some(DurationExpirySpec::DamageStep)
+        );
+        let fb_toks = crate::lexer::tokenize_psct("you take no battle damage from that battle.");
+        let fb_v = ClauseTokenView::from_tokens(&fb_toks);
+        assert_eq!(
+            parse_duration_expiry_in_view(&fb_v, ActionKind::BattleModifier, SubActionDetail::None),
+            Some(DurationExpirySpec::SingleBattle)
+        );
+
+        // yoj.6 #4 (B2-01 / B2-04): Sorciere de Fleur, Destiny HERO - Drawhand, Cross-Dimensional Duel
+        let sorciere = compile_card_text(
+            "If this card is Normal or Special Summoned: Target 1 monster in your opponent's GY; Special Summon it to your field, but it cannot attack your opponent directly, and is destroyed during the End Phase of this turn.",
+            Some(CardType::MONSTER | CardType::EFFECT),
+            None,
+        );
+        let sorc_ss = sorciere
+            .all_visual_steps()
+            .into_iter()
+            .find(|s| s.move_reason == Some(MoveReason::SpecialSummon))
+            .expect("Sorciere SS");
+        assert_eq!(sorc_ss.phase_timing.delayed_execution, None);
+        for st in sorciere
+            .all_visual_steps()
+            .into_iter()
+            .filter(|s| s.move_reason != Some(MoveReason::Destroy))
+        {
+            assert_eq!(
+                st.phase_timing.delayed_execution, None,
+                "Sorciere de Fleur non-Destroy step must have delayed_execution == None: {st:?}"
+            );
+        }
+        assert!(
+            sorciere
+                .all_visual_steps()
+                .into_iter()
+                .any(|s| s.action == ActionKind::BattleModifier
+                    && s.phase_timing.delayed_execution.is_none()),
+            "Sorciere de Fleur BattleModifier step must have delayed_execution == None"
+        );
+        let sorc_des = sorciere
+            .all_visual_steps()
+            .into_iter()
+            .find(|s| s.move_reason == Some(MoveReason::Destroy))
+            .expect("Sorciere Destroy");
+        assert_eq!(
+            sorc_des.phase_timing.delayed_execution.map(|d| d.phase),
+            Some(DuelPhase::End)
+        );
+
+        let drawhand = compile_card_text(
+            "During the next Standby Phase after this card was sent to the GY: You can Special Summon this card from your GY, but banish it when it leaves the field.",
+            Some(CardType::MONSTER | CardType::EFFECT),
+            None,
+        );
+        let dh_ss = drawhand
+            .all_visual_steps()
+            .into_iter()
+            .find(|s| s.move_reason == Some(MoveReason::SpecialSummon))
+            .expect("Drawhand SS");
+        assert_eq!(
+            dh_ss
+                .phase_timing
+                .delayed_execution
+                .map(|d| (d.phase, d.turn_offset)),
+            Some((DuelPhase::Standby, TurnOffset::NextTurn))
+        );
+        let dh_ban = drawhand
+            .all_visual_steps()
+            .into_iter()
+            .find(|s| s.move_reason == Some(MoveReason::Banish))
+            .expect("Drawhand leaves-field Banish");
+        assert_eq!(
+            dh_ban.phase_timing.delayed_execution, None,
+            "Drawhand leaves-field banish must NOT inherit Standby Phase delayed_execution"
+        );
+
+        let cdd = compile_card_text(
+            "Target 1 \"Ancient Gear\" monster you control; banish it. During the next Standby Phase, return that banished monster to the field, and if you do, its ATK becomes double its original ATK until the end of that turn.",
+            Some(CardType::TRAP),
+            None,
+        );
+        let cdd_stat = cdd
+            .all_visual_steps()
+            .into_iter()
+            .find(|s| s.action == ActionKind::ChangeStat)
+            .expect("Cross-Dimensional Duel ChangeStat");
+        assert_eq!(
+            cdd_stat.phase_timing.delayed_execution, None,
+            "Cross-Dimensional Duel ChangeStat with explicit duration_expiry must NOT get Standby Phase delayed_execution"
+        );
+
+        // yoj.6 #5 (B2-05 / B2-06 / B2-08): Darklon, Lindbloom, Number 68: Sanaphond
+        let darklon = compile_card_text(
+            "Target 1 face-up monster you control; all monsters you currently control gain 1 Level, also, they become DARK (these effects last until the End Phase).",
+            Some(CardType::MONSTER | CardType::EFFECT),
+            None,
+        );
+        for st in darklon.all_visual_steps().into_iter().filter(|s| {
+            matches!(
+                s.action,
+                ActionKind::ChangeLevelRankScale | ActionKind::CopyOrChangeProperty
+            )
+        }) {
+            assert_eq!(
+                st.phase_timing.duration_expiry.and_then(|d| d.phase()),
+                Some(DuelPhase::End),
+                "Darklon collective parenthetical must set Phase(End) on both steps, got {st:?}"
+            );
+        }
+
+        let lindbloom = compile_card_text(
+            "If a monster you control battles an opponent's monster, during damage calculation: The ATK of each monster in that battle becomes equal to their current DEF, until the end of the Damage Step.",
+            Some(CardType::MONSTER | CardType::EFFECT),
+            None,
+        );
+        let lb_stat = lindbloom
+            .all_visual_steps()
+            .into_iter()
+            .find(|s| s.action == ActionKind::ChangeStat)
+            .expect("Lindbloom ChangeStat");
+        assert_eq!(
+            lb_stat.phase_timing.duration_expiry,
+            Some(DurationExpirySpec::DamageStep),
+            "Lindbloom explicit 'until the end of the Damage Step' must beat 'in that battle'"
+        );
+
+        let sanaphond_ct = CardType::MONSTER | CardType::XYZ | CardType::EFFECT;
+        let sanaphond = compile_card_text(
+            "2 Level 8 monsters\nOnce per turn: You can detach 1 material from this card; until the end of your opponent's next turn, this card cannot be destroyed by card effects, also neither player can Special Summon monsters from the GYs.",
+            Some(sanaphond_ct),
+            None,
+        );
+        let sana_steps: Vec<VisualStep> =
+            sanaphond.all_visual_steps().into_iter().cloned().collect();
+        let sana_aura = extract_board_aura_state(
+            Some(&sanaphond),
+            None,
+            &sana_steps,
+            Some(sanaphond_ct),
+            (0, sana_steps.len()),
+        );
+        assert!(
+            !sana_aura.shields.is_empty()
+                && sana_aura
+                    .shields
+                    .iter()
+                    .all(|s| s.duration_expiry == Some(DurationExpirySpec::EndOfNextTurn)),
+            "Number 68: Sanaphond shield must carry EndOfNextTurn: {:?}",
+            sana_aura.shields
+        );
+        assert!(
+            !sana_aura.locks.is_empty()
+                && sana_aura
+                    .locks
+                    .iter()
+                    .all(|l| l.duration_expiry == Some(DurationExpirySpec::EndOfNextTurn)),
+            "Number 68: Sanaphond GY SS lock must carry EndOfNextTurn: {:?}",
+            sana_aura.locks
+        );
+
+        // yoj.10 #4 (B2-03): D/D/D Headhunt, Galaxy-Eyes Cipher Dragon, Shootingcode Talker, Magical Hats
+        let headhunt = compile_card_text(
+            "If you control a \"D/D/D\" monster: Target 1 face-up monster your opponent controls; take control of it until the End Phase of the next turn, but its effects are negated, it cannot declare an attack, also if it is a monster Special Summoned from the Extra Deck, it is also treated as a \"D/D/D\" monster. You can only activate 1 \"D/D/D Headhunt\" per turn.",
+            Some(CardType::TRAP),
+            None,
+        );
+        let hh_prop = headhunt
+            .all_visual_steps()
+            .into_iter()
+            .find(|s| s.action == ActionKind::CopyOrChangeProperty)
+            .expect("D/D/D Headhunt CopyOrChangeProperty");
+        assert!(
+            matches!(
+                hh_prop.phase_timing.duration_expiry,
+                Some(DurationExpirySpec::Phase(spec))
+                    if spec.phase == DuelPhase::End && spec.turn_offset == TurnOffset::NextTurn
+            ),
+            "D/D/D Headhunt CopyOrChangeProperty must inherit End Phase of next turn: {hh_prop:?}"
+        );
+
+        let cipher = compile_card_text(
+            "2 Level 8 monsters\nOnce per turn: You can detach 1 material from this card, then target 1 face-up monster your opponent controls; monsters you control cannot attack your opponent directly for the rest of this turn, except this card, also take control of the targeted monster until the End Phase, but while this effect is applied, it has its effects negated, its ATK becomes 3000, also its name becomes \"Galaxy-Eyes Cipher Dragon\".",
+            Some(CardType::MONSTER | CardType::XYZ | CardType::EFFECT),
+            None,
+        );
+        let cipher_prop = cipher
+            .all_visual_steps()
+            .into_iter()
+            .find(|s| s.action == ActionKind::CopyOrChangeProperty)
+            .expect("Galaxy-Eyes Cipher Dragon CopyOrChangeProperty");
+        assert!(
+            matches!(
+                cipher_prop.phase_timing.duration_expiry,
+                Some(DurationExpirySpec::Phase(spec)) if spec.phase == DuelPhase::End
+            ),
+            "Galaxy-Eyes Cipher Dragon CopyOrChangeProperty must inherit End Phase: {cipher_prop:?}"
+        );
+
+        let shootingcode = compile_card_text(
+            "2+ Cyberse monsters\nAt the start of your Battle Phase: You can activate this effect; this Battle Phase, this card can make attacks on your opponent's monsters, up to the number of monsters this card currently points to +1, but this turn, when it attacks your opponent's only monster, this card loses 400 ATK during that damage calculation only. At the end of each Battle Phase: You can draw cards equal to the number of monsters this card destroyed by battle this turn.",
+            Some(CardType::MONSTER | CardType::LINK | CardType::EFFECT),
+            None,
+        );
+        let sc_bm = shootingcode
+            .all_visual_steps()
+            .into_iter()
+            .find(|s| s.action == ActionKind::BattleModifier)
+            .expect("Shootingcode Talker BattleModifier");
+        assert!(
+            matches!(
+                sc_bm.phase_timing.duration_expiry,
+                Some(DurationExpirySpec::Phase(spec)) if spec.phase == DuelPhase::Battle
+            ),
+            "Shootingcode Talker BattleModifier must carry Battle Phase duration_expiry: {sc_bm:?}"
+        );
+        let sc_sub0 = shootingcode
+            .all_sentences()
+            .next()
+            .expect("Shootingcode Talker sentence 0")
+            .resolution
+            .sub_clauses
+            .first()
+            .expect("Shootingcode Talker SUB[0]");
+        assert!(
+            sc_sub0.location_semantics.has_temporary_duration,
+            "Shootingcode Talker SUB[0] must set has_temporary_duration = true"
+        );
+
+        // yoj.13 #1: Magical Hats end-to-end compilation — `except during this Battle Phase`
+        // must be excised as a full `ExclusionExcept` modifier so no step gets a bogus
+        // `duration_expiry`, while `Destroy` retains `delayed_execution = Some(Battle, EndOf)`.
+        let magical_hats = compile_card_text(
+            "During your opponent's Battle Phase: Choose 2 Spells/Traps from your Deck and 1 monster in your Main Monster Zone. Special Summon them as Normal Monsters (ATK 0/DEF 0) in face-down Defense Position, Set the chosen monster if it is face-up, and shuffle them on the field. The 2 cards chosen from your Deck are destroyed at the end of the Battle Phase, and cannot remain on the field except during this Battle Phase.",
+            Some(CardType::TRAP),
+            None,
+        );
+        let mh_steps = magical_hats.all_visual_steps();
+        assert!(!mh_steps.is_empty(), "Magical Hats must emit visual steps");
+        for step in &mh_steps {
+            assert_eq!(
+                step.phase_timing.duration_expiry, None,
+                "Magical Hats step must not receive bogus duration_expiry from 'except during this Battle Phase': {step:?}"
+            );
+        }
+        let mh_destroy = mh_steps
+            .iter()
+            .find(|s| s.action == ActionKind::Move && s.move_reason == Some(MoveReason::Destroy))
+            .expect("Magical Hats Destroy step");
+        assert!(
+            matches!(
+                mh_destroy.phase_timing.delayed_execution,
+                Some(spec) if spec.phase == DuelPhase::Battle && spec.boundary == PhaseBoundary::EndOf
+            ),
+            "Magical Hats Destroy step must retain Battle/EndOf delayed_execution: {mh_destroy:?}"
+        );
+
+        // yoj.13 #2: Photon Jumper — `then end this Battle Phase` must not stamp a Battle Phase
+        // `duration_expiry` onto `EndBattlePhase`.
+        let photon_jumper = compile_card_text(
+            "When an opponent's monster declares an attack: You can activate this effect; skip your next Battle Phase, also Special Summon this card from your hand, then end this Battle Phase. If this card is sent to the GY: You can add 1 \"Photon\" or \"Galaxy\" Spell/Trap from your Deck to your hand. You can only use each effect of \"Photon Jumper\" once per turn.",
+            Some(CardType::MONSTER | CardType::EFFECT),
+            None,
+        );
+        let pj_end_bp = photon_jumper
+            .all_visual_steps()
+            .into_iter()
+            .find(|s| s.sub_detail == SubActionDetail::EndBattlePhase)
+            .expect("Photon Jumper EndBattlePhase step");
+        assert_eq!(
+            pj_end_bp.phase_timing.duration_expiry, None,
+            "Photon Jumper EndBattlePhase step must have duration_expiry == None: {pj_end_bp:?}"
+        );
+
+        // yoj.13 #3: Supreme King Dragon Lightwurm — `(except during the Damage Step)` must not
+        // stamp `DurationExpirySpec::DamageStep` onto its Synchro/Xyz `SpecialSummon` step.
+        let lightwurm = compile_card_text(
+            "[ Pendulum Effect ]\nIf a monster(s) is Special Summoned and you control \"Supreme King Z-ARC\" and another Pendulum Monster (except during the Damage Step): You can Special Summon this card, then you can make the Level and Attribute of either this card or 1 Pendulum Monster you control become the same Level and Attribute as the other. You can only use this effect of \"Supreme King Dragon Lightwurm\" once per turn.\n----------------------------------------\n[ Monster Effect ]\nIf this card is Normal or Special Summoned: You can add 1 face-up \"Supreme King Dragon\" or \"Supreme King Gate\" Pendulum Monster from your Extra Deck to your hand, then, immediately after this effect resolves (except during the Damage Step), you can Synchro or Xyz Summon 1 \"Supreme King Dragon\" monster. If a face-up Pendulum Monster(s) you control is destroyed by battle or card effect, while this card is face-up in your Extra Deck: You can add this card to your hand. You can only use each effect of \"Supreme King Dragon Lightwurm\" once per turn.",
+            Some(CardType::MONSTER | CardType::EFFECT | CardType::TUNER | CardType::PENDULUM),
+            None,
+        );
+        let lw_ss_steps: Vec<_> = lightwurm
+            .all_visual_steps()
+            .into_iter()
+            .filter(|s| {
+                s.action == ActionKind::Move && s.move_reason == Some(MoveReason::SpecialSummon)
+            })
+            .collect();
+        assert!(
+            lw_ss_steps.len() >= 2,
+            "Supreme King Dragon Lightwurm must emit both Pendulum and Synchro/Xyz SpecialSummon steps, got {lw_ss_steps:?}"
+        );
+        for step in &lw_ss_steps {
+            assert_eq!(
+                step.phase_timing.duration_expiry, None,
+                "Supreme King Dragon Lightwurm SpecialSummon step must have duration_expiry == None: {step:?}"
+            );
+        }
+
+        // yoj.10 #5 (B2-10 / B2-12): Mind Control & Penguin Torpedo emit temporary AttackLock auras
+        let mind_ctrl_ct = CardType::SPELL;
+        let mind_ctrl = compile_card_text(
+            "Target 1 monster your opponent controls; until the End Phase, take control of that target, but it cannot declare an attack or be Tributed.",
+            Some(mind_ctrl_ct),
+            None,
+        );
+        let mc_steps: Vec<VisualStep> = mind_ctrl.all_visual_steps().into_iter().cloned().collect();
+        let mc_aura = extract_board_aura_state(
+            Some(&mind_ctrl),
+            None,
+            &mc_steps,
+            Some(mind_ctrl_ct),
+            (0, mc_steps.len()),
+        );
+        let mc_atk_lock = mc_aura
+            .locks
+            .iter()
+            .find(|l| l.kind == crate::board_aura::AuraFloodgateKind::AttackLock)
+            .expect("Mind Control AttackLock");
+        assert!(
+            mc_atk_lock.is_temporary()
+                && matches!(
+                    mc_atk_lock.duration_expiry,
+                    Some(DurationExpirySpec::Phase(spec)) if spec.phase == DuelPhase::End
+                ),
+            "Mind Control AttackLock must be temporary End Phase, got {mc_atk_lock:?}"
+        );
+
+        let peng_ct = CardType::MONSTER | CardType::EFFECT;
+        let peng_doc = compile_card_text(
+            "This card can attack directly. When this card inflicts battle damage to your opponent: You can target 1 Level 6 or lower monster your opponent controls; take control of it until the End Phase, but its effects are negated, also it cannot declare an attack, while you control it. You can only use this effect of \"Penguin Torpedo\" once per turn. At the end of the Damage Step, if this card attacked: Destroy this card.",
+            Some(peng_ct),
+            None,
+        );
+        let peng_steps: Vec<VisualStep> =
+            peng_doc.all_visual_steps().into_iter().cloned().collect();
+        let peng_ctrl_idx = peng_steps
+            .iter()
+            .position(|s| s.action == ActionKind::ChangeControl)
+            .expect("Penguin Torpedo ChangeControl step");
+        let peng_aura = extract_board_aura_state(
+            Some(&peng_doc),
+            None,
+            &peng_steps,
+            Some(peng_ct),
+            (peng_ctrl_idx, 1),
+        );
+        let peng_atk_lock = peng_aura
+            .locks
+            .iter()
+            .find(|l| l.kind == crate::board_aura::AuraFloodgateKind::AttackLock)
+            .expect("Penguin Torpedo AttackLock");
+        assert!(
+            peng_atk_lock.is_temporary()
+                && matches!(
+                    peng_atk_lock.duration_expiry,
+                    Some(DurationExpirySpec::Phase(spec)) if spec.phase == DuelPhase::End
+                ),
+            "Penguin Torpedo AttackLock must be temporary End Phase, got {peng_atk_lock:?}"
+        );
+    }
+
+    #[test]
+    fn test_temporal_bucket3_invariants() {
+        use crate::board_aura::{extract_board_aura_state, AuraRuleModifierKind};
+        use crate::gist::{
+            extract_card_gist, RecipeLocation, RecipeWindow, RulingCallout, TacticalRoleTag,
+        };
+        use crate::types::{CardData, TriggerKind};
+
+        let make_card = |name: &str, ct: CardType, desc: &str| CardData {
+            id: 0,
+            alias: 0,
+            conditional_alias: None,
+            name: name.to_string(),
+            card_type: ct,
+            atk: 0,
+            def: 0,
+            level: 0,
+            race: crate::types::Race::empty(),
+            attribute: crate::types::Attribute::empty(),
+            setcode: 0,
+            desc: desc.to_string(),
+            art: None,
+            release_date: 0,
+        };
+
+        // B3-01 & B3-03: Condition activation_phase / is_ignition_condition vs TriggerKind::PhaseEvent
+        let fusion_gate_desc = "During the Main Phase: The turn player can Fusion Summon 1 Fusion Monster from their Extra Deck, using monsters from their hand or field as Fusion Material. (Monsters used as Fusion Material are banished instead of being sent to the GY.)";
+        let fg_ct = CardType::SPELL | CardType::FIELD;
+        let fg_doc = compile_card_text(fusion_gate_desc, Some(fg_ct), None);
+        let fg_steps: Vec<VisualStep> = fg_doc.all_visual_steps().into_iter().cloned().collect();
+        let fg_gist = extract_card_gist(
+            &make_card("Fusion Gate", fg_ct, fusion_gate_desc),
+            &fg_doc,
+            &fg_steps,
+        );
+        assert_eq!(fg_gist.recipes[0].window, RecipeWindow::Ignition);
+
+        let baronne_desc = "1 Tuner + 1+ non-Tuner monsters\nOnce per turn: You can target 1 card on the field; destroy it. Once while face-up on the field, when a card or effect is activated (Quick Effect): You can negate the activation, and if you do, destroy that card. You can only use the previous effect of \"Baronne de Fleur\" once per turn. Once per turn, during the Standby Phase: You can target 1 Level 9 or lower monster in your GY; return this card to the Extra Deck, and if you do, Special Summon that monster.";
+        let bar_ct = CardType::MONSTER | CardType::EFFECT | CardType::SYNCHRO;
+        let bar_doc = compile_card_text(baronne_desc, Some(bar_ct), None);
+        let bar_steps: Vec<VisualStep> = bar_doc.all_visual_steps().into_iter().cloned().collect();
+        let bar_gist = extract_card_gist(
+            &make_card("Baronne de Fleur", bar_ct, baronne_desc),
+            &bar_doc,
+            &bar_steps,
+        );
+        let bar_conds: Vec<_> = bar_doc
+            .all_sentences()
+            .filter_map(|s| s.condition.as_ref())
+            .collect();
+        assert!(
+            bar_conds
+                .iter()
+                .any(|c| c.trigger_kind == TriggerKind::ActivationResponse),
+            "Baronne Eff 2 must have TriggerKind::ActivationResponse"
+        );
+        assert!(
+            bar_conds.iter().any(|c| {
+                c.trigger_kind == TriggerKind::PhaseEvent
+                    && c.activation_phase == Some(DuelPhase::Standby)
+            }),
+            "Baronne Eff 3 must have TriggerKind::PhaseEvent + Standby activation_phase"
+        );
+        assert!(
+            bar_gist.callouts.contains(&RulingCallout::DamageStepLegal),
+            "Baronne activation negator must emit DamageStepLegal"
+        );
+        assert!(
+            bar_steps
+                .iter()
+                .all(|s| s.phase_timing.delayed_execution.is_none()),
+            "Baronne immediate Standby activation must not leak delayed_execution"
+        );
+
+        // B3-04: Cauldron of the Old Man self-activation places counter on SelfControl, not OpponentControl
+        let cauldron = compile_card_text(
+            "When this card is activated: Place 1 counter on it. Once per turn, during your Standby Phase: Place 1 counter on this card.",
+            Some(CardType::SPELL | CardType::CONTINUOUS),
+            None,
+        );
+        for s in cauldron.all_sentences() {
+            if let Some(c) = &s.condition {
+                if c.is_card_activation_window {
+                    assert_ne!(c.trigger_kind, TriggerKind::ActivationResponse);
+                }
+            }
+        }
+        for st in cauldron.all_visual_steps() {
+            assert_ne!(
+                st.affected_controller,
+                TargetController::OpponentControl,
+                "Cauldron of the Old Man must NOT target OpponentControl: {st:?}"
+            );
+            assert_eq!(st.phase_timing.delayed_execution, None);
+        }
+
+        // B3-05: Chow Chow Chan (inline quick), Mahaama (not quick), Mathmech Diameter (granted bullet not quick)
+        let chow_desc = "When your opponent activates a Normal Trap Card in response to your monster's attack declaration targeting an opponent's monster: You can discard this card; negate the activation, and if you do, destroy that card (this is a Quick Effect).";
+        let chow_ct = CardType::MONSTER | CardType::EFFECT;
+        let chow_doc = compile_card_text(chow_desc, Some(chow_ct), None);
+        let chow_steps: Vec<VisualStep> =
+            chow_doc.all_visual_steps().into_iter().cloned().collect();
+        let chow_gist = extract_card_gist(
+            &make_card("Chow Chow Chan", chow_ct, chow_desc),
+            &chow_doc,
+            &chow_steps,
+        );
+        assert_eq!(chow_gist.recipes[0].window, RecipeWindow::QuickEffect);
+
+        let mahaama_desc = "During your opponent's turn, when either player takes battle damage: You can Special Summon this card from your hand, then apply 1 of these effects.\n● Gain LP equal to that battle damage.\n● Inflict damage to your opponent equal to that battle damage.";
+        let mah_doc = compile_card_text(mahaama_desc, Some(chow_ct), None);
+        let mah_steps: Vec<VisualStep> = mah_doc.all_visual_steps().into_iter().cloned().collect();
+        let mah_gist = extract_card_gist(
+            &make_card("Mahaama the Fairy Dragon", chow_ct, mahaama_desc),
+            &mah_doc,
+            &mah_steps,
+        );
+        assert_eq!(mah_gist.recipes[0].window, RecipeWindow::Trigger);
+
+        let diam_desc = "When this card is Normal Summoned: You can target 1 Level 4 Cyberse monster in your GY; Special Summon it, but it cannot activate its effects. A \"Mathmech\" monster that was Synchro or Xyz Summoned using this card on the field as material gains the following effect.\n● Once per turn, during the turn this card was Special Summoned, when your opponent activates a card or effect (Quick Effect): You can negate that effect.";
+        let diam_doc = compile_card_text(diam_desc, Some(chow_ct | CardType::TUNER), None);
+        let diam_steps: Vec<VisualStep> =
+            diam_doc.all_visual_steps().into_iter().cloned().collect();
+        let diam_gist = extract_card_gist(
+            &make_card("Mathmech Diameter", chow_ct | CardType::TUNER, diam_desc),
+            &diam_doc,
+            &diam_steps,
+        );
+        assert_eq!(
+            diam_gist.recipes[1].window,
+            RecipeWindow::Continuous,
+            "Mathmech Diameter granted bullet must not leak QuickEffect onto granting card"
+        );
+
+        // B3-06: DamageStepLegal exclusions (Half or Nothing, Battle Fusion, Ash Blossom) & inclusions (Paleozoic Hallucigenia)
+        for (name, ct, desc, expect_dmg_legal) in [
+            (
+                "Half or Nothing",
+                CardType::TRAP,
+                "During your opponent's Battle Phase (except during the Damage Step): Your opponent chooses 1 of these effects.\n● Halve the ATK of all monsters they currently control, until the end of the Battle Phase.\n● End the Battle Phase.",
+                false,
+            ),
+            (
+                "Battle Fusion",
+                CardType::SPELL | CardType::QUICKPLAY,
+                "When an attack is declared involving a Fusion Monster you control and an opponent's monster: That monster you control gains ATK equal to the ATK of the opponent's monster it is battling, until the end of the Battle Phase.",
+                false,
+            ),
+            (
+                "Ash Blossom & Joyous Spring",
+                CardType::MONSTER | CardType::EFFECT | CardType::TUNER,
+                "When a card or effect is activated that includes any of these effects (Quick Effect): You can discard this card; negate that effect.\n● Add a card from the Deck to the hand.",
+                false,
+            ),
+            (
+                "Paleozoic Hallucigenia",
+                CardType::TRAP,
+                "Target 1 face-up monster on the field; its ATK/DEF become half its current ATK/DEF until the end of this turn.",
+                true,
+            ),
+        ] {
+            let doc = compile_card_text(desc, Some(ct), None);
+            let steps: Vec<VisualStep> = doc.all_visual_steps().into_iter().cloned().collect();
+            let gist = extract_card_gist(&make_card(name, ct, desc), &doc, &steps);
+            assert_eq!(
+                gist.callouts.contains(&RulingCallout::DamageStepLegal),
+                expect_dmg_legal,
+                "{name} DamageStepLegal expected {expect_dmg_legal}, got {:?}",
+                gist.callouts
+            );
+        }
+
+        // B3-07: Optional "When" miss-timing (false positives vs false negatives)
+        for (name, ct, desc, expect_miss) in [
+            (
+                "Advanced Crystal Beast Amber Mammoth",
+                chow_ct,
+                "Once per turn, when your \"Advanced Crystal Beast\" monster is targeted for an attack: You can negate that attack.",
+                false,
+            ),
+            (
+                "Arcana Extra Joker",
+                CardType::MONSTER | CardType::EFFECT | CardType::LINK,
+                "When this Link Summoned card is destroyed by battle and sent to the GY: You can Special Summon 1 Level 4 Warrior Normal Monster from your Deck.",
+                false,
+            ),
+            (
+                "Heart of the Underdog",
+                CardType::SPELL | CardType::CONTINUOUS,
+                "During your Draw Phase, when you draw a Normal Monster(s): You can reveal it; draw 1 more card.",
+                true,
+            ),
+            (
+                "D/D Evil",
+                CardType::MONSTER | CardType::EFFECT | CardType::PENDULUM,
+                "[ Pendulum Effect ]\nOnce, while this card is in your Pendulum Zone, when your opponent Pendulum Summons a monster(s) (except during the Damage Step): You can activate this effect; this turn, those Pendulum Summoned monsters cannot attack, also their effects are negated.",
+                true,
+            ),
+        ] {
+            let doc = compile_card_text(desc, Some(ct), None);
+            let steps: Vec<VisualStep> = doc.all_visual_steps().into_iter().cloned().collect();
+            let gist = extract_card_gist(&make_card(name, ct, desc), &doc, &steps);
+            assert_eq!(
+                gist.callouts.contains(&RulingCallout::MissTimingOptionalWhen),
+                expect_miss,
+                "{name} MissTimingOptionalWhen expected {expect_miss}, got {:?}",
+                gist.callouts
+            );
+        }
+
+        // B3-08: Anaphoric Set-Turn Trap activation + negative polarity + tab scoping
+        let apophis_desc = "Special Summon this card as a Normal Monster (Reptile/EARTH/Level 4/ATK 1600/DEF 1800) (this card is also still a Trap), then you can Set 1 \"Apophis\" Trap from your Deck, except \"Apophis the Serpent\". It can be activated this turn.";
+        let apophis_doc = compile_card_text(
+            apophis_desc,
+            Some(CardType::TRAP | CardType::CONTINUOUS),
+            None,
+        );
+        let apophis_steps: Vec<VisualStep> = apophis_doc
+            .all_visual_steps()
+            .into_iter()
+            .cloned()
+            .collect();
+        let apophis_aura = extract_board_aura_state(
+            Some(&apophis_doc),
+            None,
+            &apophis_steps,
+            Some(CardType::TRAP | CardType::CONTINUOUS),
+            (0, apophis_steps.len()),
+        );
+        assert!(
+            apophis_aura
+                .rule_modifiers
+                .contains(&AuraRuleModifierKind::TrapSetTurn),
+            "Apophis the Serpent must emit TrapSetTurn"
+        );
+        let neg_set_turn = compile_card_text(
+            "Set 1 Trap from your Deck, but it cannot be activated the turn it was Set.",
+            Some(CardType::SPELL),
+            None,
+        );
+        let neg_steps: Vec<VisualStep> = neg_set_turn
+            .all_visual_steps()
+            .into_iter()
+            .cloned()
+            .collect();
+        let neg_aura = extract_board_aura_state(
+            Some(&neg_set_turn),
+            None,
+            &neg_steps,
+            Some(CardType::SPELL),
+            (0, neg_steps.len()),
+        );
+        assert!(
+            !neg_aura
+                .rule_modifiers
+                .contains(&AuraRuleModifierKind::TrapSetTurn),
+            "Negated cannot-be-activated Set-Turn must NOT emit TrapSetTurn"
+        );
+
+        let cooclock_desc = "(Quick Effect): You can discard this card; this turn, you can activate 1 Normal Trap Card that was Set this turn, if you control a \"Labrynth\" monster. If a card(s) is sent from your hand to the GY to activate your Normal Trap Card or your \"Labrynth\" card or effect, except \"Labrynth Cooclock\", while this card is in your GY: You can add this card to your hand or Special Summon it.";
+        let coo_doc = compile_card_text(cooclock_desc, Some(chow_ct), None);
+        let coo_steps: Vec<VisualStep> = coo_doc.all_visual_steps().into_iter().cloned().collect();
+        let coo_gist = extract_card_gist(
+            &make_card("Labrynth Cooclock", chow_ct, cooclock_desc),
+            &coo_doc,
+            &coo_steps,
+        );
+        let eff2 = &coo_gist.recipes[1];
+        let coo_eff2_aura = extract_board_aura_state(
+            Some(&coo_doc),
+            Some(&coo_gist),
+            &coo_steps,
+            Some(chow_ct),
+            (eff2.step_start, eff2.step_count),
+        );
+        assert!(
+            !coo_eff2_aura
+                .rule_modifiers
+                .contains(&AuraRuleModifierKind::TrapSetTurn),
+            "Labrynth Cooclock Eff 2 GY tab must NOT leak TrapSetTurn from Eff 1"
+        );
+
+        // B3-09: Beast King Barbaros / Ancient Gear Advance must NOT emit ExtraNormalSummon
+        for (name, ct, desc) in [
+            (
+                "Beast King Barbaros",
+                chow_ct,
+                "You can Normal Summon/Set this card without Tributing, but its original ATK becomes 1900. You can Tribute 3 monsters to Tribute Summon (but not Set) this card.",
+            ),
+            (
+                "Ancient Gear Advance",
+                CardType::SPELL | CardType::CONTINUOUS,
+                "You can Normal Summon \"Ancient Gear Golem\", or Level 5 or higher monsters that mention it, without Tributing.",
+            ),
+        ] {
+            let doc = compile_card_text(desc, Some(ct), None);
+            let steps: Vec<VisualStep> = doc.all_visual_steps().into_iter().cloned().collect();
+            let gist = extract_card_gist(&make_card(name, ct, desc), &doc, &steps);
+            assert!(
+                !gist.role_mask.contains(TacticalRoleTag::ExtraNormalSummon),
+                "{name} must NOT set ExtraNormalSummon"
+            );
+        }
+
+        // B3-10 & B3-11: Sky Striker Ace - Raye & Madolche Dessert
+        let raye_desc = "(Quick Effect): You can Tribute this card; Special Summon 1 \"Sky Striker Ace\" monster from your Extra Deck to the Extra Monster Zone.";
+        let raye_doc = compile_card_text(raye_desc, Some(chow_ct), None);
+        let raye_steps: Vec<VisualStep> =
+            raye_doc.all_visual_steps().into_iter().cloned().collect();
+        let raye_gist = extract_card_gist(
+            &make_card("Sky Striker Ace - Raye", chow_ct, raye_desc),
+            &raye_doc,
+            &raye_steps,
+        );
+        assert!(
+            !raye_gist
+                .role_mask
+                .contains(TacticalRoleTag::QuickExtraSummon),
+            "Sky Striker Ace - Raye cheats from Extra Deck and must NOT set QuickExtraSummon"
+        );
+
+        let dessert_desc = "Target 2 Effect Monsters on the field, including a \"Madolche\" monster; return them to the hand/Extra Deck, then you can Special Summon 1 \"Madolche\" monster from your hand or Extra Deck with ATK less than or equal to the combined original ATK of the monsters returned to the hand/Extra Deck. If a \"Madolche\" card(s) is shuffled from your GY into the Deck/Extra Deck, while this card is in your GY (except during the Damage Step): You can attach this card to an Xyz Monster you control.";
+        let des_doc = compile_card_text(dessert_desc, Some(CardType::TRAP), None);
+        let des_steps: Vec<VisualStep> = des_doc.all_visual_steps().into_iter().cloned().collect();
+        let des_gist = extract_card_gist(
+            &make_card("Madolche Dessert", CardType::TRAP, dessert_desc),
+            &des_doc,
+            &des_steps,
+        );
+        assert!(
+            !des_gist
+                .role_mask
+                .contains(TacticalRoleTag::QuickExtraSummon),
+            "Madolche Dessert must NOT set QuickExtraSummon"
+        );
+        assert!(
+            !des_gist.recipes[1].is_trap_gy_quick,
+            "Madolche Dessert Eff 2 'is shuffled' GY trigger must NOT be Quick"
+        );
+
+        // B3-12: Evil HERO Infernal Prodigy GY window & location
+        let prodigy_desc = "If you control no monsters, you can Special Summon this card (from your hand) in Attack Position. Once per turn, during the End Phase, if this card was Tributed this turn to Tribute Summon a \"HERO\" monster: Draw 1 card.";
+        let prod_doc = compile_card_text(prodigy_desc, Some(chow_ct), None);
+        let prod_steps: Vec<VisualStep> =
+            prod_doc.all_visual_steps().into_iter().cloned().collect();
+        let prod_gist = extract_card_gist(
+            &make_card("Evil HERO Infernal Prodigy", chow_ct, prodigy_desc),
+            &prod_doc,
+            &prod_steps,
+        );
+        assert!(
+            prod_gist.recipes.iter().any(|r| {
+                r.window == RecipeWindow::GyOrBanishTrigger && r.location == RecipeLocation::Gy
+            }),
+            "Evil HERO Infernal Prodigy must classify delayed Tribute End Phase draw as GyOrBanishTrigger in GY: {:?}",
+            prod_gist.recipes
+        );
+
+        // B3-13: Once per Chain must NOT emit HoptActivate
+        let unending_desc = "You can pay 1000 LP, then target 1 face-up Spell/Trap on the field; destroy it. You can only activate this effect of \"Unending Nightmare\" once per Chain.";
+        let un_ct = CardType::TRAP | CardType::CONTINUOUS;
+        let un_doc = compile_card_text(unending_desc, Some(un_ct), None);
+        let un_steps: Vec<VisualStep> = un_doc.all_visual_steps().into_iter().cloned().collect();
+        let un_gist = extract_card_gist(
+            &make_card("Unending Nightmare", un_ct, unending_desc),
+            &un_doc,
+            &un_steps,
+        );
+        assert!(
+            !un_gist.callouts.contains(&RulingCallout::HoptActivate),
+            "Unending Nightmare 'once per Chain' must NOT emit HoptActivate: {:?}",
+            un_gist.callouts
+        );
+
+        // B3-14: PSY-Framelord Omega summary says "until Standby Phase", not "until End Phase"
+        let omega_desc = "Once per turn, during the Main Phase (Quick Effect): You can banish both this face-up card from the field and 1 random card from your opponent's hand, face-up, until your next Standby Phase.";
+        let om_ct = CardType::MONSTER | CardType::EFFECT | CardType::SYNCHRO;
+        let om_doc = compile_card_text(omega_desc, Some(om_ct), None);
+        let om_steps: Vec<VisualStep> = om_doc.all_visual_steps().into_iter().cloned().collect();
+        let om_gist = extract_card_gist(
+            &make_card("PSY-Framelord Omega", om_ct, omega_desc),
+            &om_doc,
+            &om_steps,
+        );
+        assert!(
+            om_gist.recipes[0].summary.contains("until Standby Phase"),
+            "PSY-Framelord Omega recipe summary must say 'until Standby Phase', got {:?}",
+            om_gist.recipes[0].summary
+        );
+    }
+
+    #[test]
+    fn test_temporal_yoj7_round2_invariants() {
+        use crate::board_aura::{extract_board_aura_state, AuraRuleModifierKind};
+        use crate::gist::{
+            extract_card_gist, RecipeLocation, RecipeWindow, RulingCallout, TacticalRoleTag,
+        };
+        use crate::types::{CardData, TriggerKind};
+
+        let make_card = |name: &str, ct: CardType, desc: &str| CardData {
+            id: 0,
+            alias: 0,
+            conditional_alias: None,
+            card_type: ct,
+            name: name.to_string(),
+            atk: 0,
+            def: 0,
+            level: 0,
+            race: crate::types::Race::empty(),
+            attribute: crate::types::Attribute::empty(),
+            setcode: 0,
+            desc: desc.to_string(),
+            art: None,
+            release_date: 0,
+        };
+
+        // yoj.7 #1 (B3-08): All 8 bullet-embedded and inline anaphoric set-turn activation grants
+        for (name, ct, desc) in [
+            (
+                "Amazing Time Ticket",
+                CardType::SPELL | CardType::QUICKPLAY,
+                "Pay 800 LP; apply this effect, depending whose turn it is.\n● Your turn: Add 1 \"Amazement\" card from your Deck to your hand.\n● Your opponent's turn: Set 1 \"Attraction\" Trap directly from your Deck. It can be activated this turn.\nYou can only activate 1 \"Amazing Time Ticket\" per turn.",
+            ),
+            (
+                "Archfiend's Usurpation",
+                CardType::SPELL | CardType::QUICKPLAY,
+                "Activate 1 of these effects;\n● Set 1 \"Archfiend\" Trap from your Deck or GY. It can be activated this turn.\n● Ritual Summon 1 \"Archfiend\" Ritual Monster from your hand or face-up Extra Deck, by Tributing monsters from your hand or field whose total Levels equal or exceed its Level.",
+            ),
+            (
+                "Armament Reincarnation",
+                CardType::TRAP,
+                "Special Summon \"Armament Reincarnation Tokens\" (Warrior/LIGHT/Level 1/ATK 500/DEF 500) up to the number of cards in your GY, that are Equip Spells OR Traps with effects that equip themselves as Equip Cards, then you can apply the following effect, also you cannot Special Summon for the rest of this turn.\n● Destroy as many cards in your Spell & Trap Zone as possible, including this card, then Set as many cards as possible from your GY, that are Equip Spells OR Traps with effects that equip themselves as Equip Cards. These Set Traps can be activated this turn.",
+            ),
+            (
+                "Griffoh",
+                CardType::MONSTER | CardType::EFFECT,
+                "(Quick Effect): You can discard this card, then activate 1 of these effects;\n● The next battle or effect damage you take this turn will become 0.\n● Set 1 Quick-Play Spell or Trap that mentions \"Light and Darkness Ritual\" from your Deck. It can be activated this turn.",
+            ),
+            (
+                "Layer 19",
+                CardType::TRAP,
+                "Activate 1 of these effects;\n● Target 1 Attack Position monster on the field; change it to Defense Position.\n● Set 1 \"Super Quant\" Trap from your Deck. It can be activated this turn.",
+            ),
+            (
+                "Puppet Shark",
+                CardType::TRAP,
+                "Detach 1 material from a monster on either field, and if you do, excavate the top 4 cards of your Deck, choose 1 of them, and apply the appropriate effect based on its card type, also place the rest on top of the Deck in the same order.\n● Monster/Spell: Add it to your hand.\n● Trap: Set it. It can be activated this turn.",
+            ),
+            (
+                "New World Formation",
+                CardType::TRAP,
+                "Target 1 Spell/Trap in your GY that mentions \"Visas Starfrost\"; Set it, and if you Set a Trap or Quick-Play Spell, it can be activated this turn.",
+            ),
+            (
+                "Raidraptor - Wise Strix",
+                CardType::MONSTER | CardType::LINK | CardType::EFFECT,
+                "2 DARK Winged Beast monsters\nIf your \"Raidraptor\" Xyz Monster's effect is activated: Set 1 \"Rank-Up-Magic\" Spell directly from your Deck, and if it is a Quick-Play Spell, it can be activated this turn.",
+            ),
+        ] {
+            let doc = compile_card_text(desc, Some(ct), None);
+            let steps: Vec<VisualStep> = doc.all_visual_steps().into_iter().cloned().collect();
+            let set_idx = steps
+                .iter()
+                .position(|s| s.move_reason == Some(MoveReason::Set))
+                .unwrap_or(0);
+            let aura = extract_board_aura_state(
+                Some(&doc),
+                None,
+                &steps,
+                Some(ct),
+                (set_idx, 1),
+            );
+            assert!(
+                aura.rule_modifiers.contains(&AuraRuleModifierKind::TrapSetTurn),
+                "{name} must emit AuraRuleModifierKind::TrapSetTurn, got {:?}",
+                aura.rule_modifiers
+            );
+        }
+
+        // yoj.7 #2 (B3-06): Passive Continuous Trap buffs & "cannot be negated" protection must NOT emit DamageStepLegal
+        for (name, ct, desc) in [
+            (
+                "Fire Formation - Tenken",
+                CardType::TRAP | CardType::CONTINUOUS,
+                "Activate only during Main Phase 1. When this card is activated: Target 1 Beast-Warrior-Type monster you control; during this phase, its effects are negated, also it is unaffected by the effects of cards other than this card. All Beast-Warrior-Type monsters you control gain 300 ATK.",
+            ),
+            (
+                "Mathmech Induction",
+                CardType::TRAP | CardType::CONTINUOUS,
+                "All Cyberse monsters you control gain 500 ATK. If you control a \"Mathmech\" monster: You can send this face-up card to the GY, then target 1 card your opponent controls; destroy it.",
+            ),
+            (
+                "The Breaking Ruin God",
+                CardType::SPELL | CardType::QUICKPLAY,
+                "The activation of this card, or its effects, cannot be negated, nor can its effects be negated. Special Summon 1 \"Obelisk the Tormentor\" from your hand or GY, and if you do, it is unaffected by your opponent's card effects this turn.",
+            ),
+            (
+                "The Revived Sky God",
+                CardType::TRAP,
+                "The activation of this card, or its effects, cannot be negated, nor can its effects be negated. Special Summon 1 \"Slifer the Sky Dragon\" from your GY, then each player draws until they have 6 cards in their hand.",
+            ),
+        ] {
+            let doc = compile_card_text(desc, Some(ct), None);
+            let steps: Vec<VisualStep> = doc.all_visual_steps().into_iter().cloned().collect();
+            let gist = extract_card_gist(&make_card(name, ct, desc), &doc, &steps);
+            assert!(
+                !gist.callouts.contains(&RulingCallout::DamageStepLegal),
+                "{name} must NOT emit DamageStepLegal, got {:?}",
+                gist.callouts
+            );
+            if name.contains("God") {
+                assert!(
+                    steps.iter().all(|s| s.action != ActionKind::Negate),
+                    "{name} 'cannot be negated, nor can its effects be negated' must NOT emit an active Negate step: {steps:?}"
+                );
+            }
+        }
+
+        // yoj.7 #3 (B3-07 & B3-06): Direct-attack declarations & battle-damage triggers cannot miss timing
+        for (name, ct, desc, expect_excludes_dmg) in [
+            (
+                "Battle Fader",
+                CardType::MONSTER | CardType::EFFECT,
+                "When an opponent's monster declares a direct attack: You can Special Summon this card from your hand, then end the Battle Phase.",
+                true,
+            ),
+            (
+                "Mahaama the Fairy Dragon",
+                CardType::MONSTER | CardType::EFFECT,
+                "When either player takes battle damage during your opponent's turn: You can Special Summon this card from your hand, then apply 1 of these effects.",
+                false,
+            ),
+            (
+                "Ancient Dragon",
+                CardType::MONSTER | CardType::EFFECT,
+                "When this card inflicts battle damage to your opponent by a direct attack: You can increase this card's Level by 1 and ATK by 500.",
+                false,
+            ),
+        ] {
+            let doc = compile_card_text(desc, Some(ct), None);
+            let steps: Vec<VisualStep> = doc.all_visual_steps().into_iter().cloned().collect();
+            let gist = extract_card_gist(&make_card(name, ct, desc), &doc, &steps);
+            assert!(
+                !gist.callouts.contains(&RulingCallout::MissTimingOptionalWhen),
+                "{name} must NOT emit MissTimingOptionalWhen, got {:?}",
+                gist.callouts
+            );
+            let cond = doc.all_sentences().find_map(|s| s.condition.as_ref()).expect("cond");
+            assert_eq!(cond.excludes_damage_step, expect_excludes_dmg, "{name} excludes_damage_step");
+        }
+
+        // yoj.7 #4 (B3-05 & B3-03): Blast Sphere & Max Warrior
+        let blast_desc = "If this face-down Defense Position card was attacked by an opponent's monster, before damage calculation: Equip this card to the attacking monster. Then, during your opponent's next Standby Phase: Destroy the monster this card is equipped to, and if you do, inflict damage to your opponent equal to the ATK the destroyed monster had on the field.";
+        let blast_ct = CardType::MONSTER | CardType::EFFECT;
+        let blast_doc = compile_card_text(blast_desc, Some(blast_ct), None);
+        let blast_steps: Vec<VisualStep> =
+            blast_doc.all_visual_steps().into_iter().cloned().collect();
+        let blast_gist = extract_card_gist(
+            &make_card("Blast Sphere", blast_ct, blast_desc),
+            &blast_doc,
+            &blast_steps,
+        );
+        assert!(
+            blast_gist
+                .recipes
+                .iter()
+                .all(|r| r.window != RecipeWindow::QuickEffect),
+            "Blast Sphere opponent's next Standby Phase trigger must NOT be QuickEffect: {:?}",
+            blast_gist.recipes
+        );
+
+        let max_desc = "If this card destroys an opponent's monster by battle, until your next Standby Phase: Its ATK and DEF are halved.";
+        let max_doc = compile_card_text(max_desc, Some(blast_ct), None);
+        let max_cond = max_doc
+            .all_sentences()
+            .find_map(|s| s.condition.as_ref())
+            .expect("Max Warrior cond");
+        assert_eq!(max_cond.activation_phase, None);
+        assert_ne!(max_cond.trigger_kind, TriggerKind::PhaseEvent);
+        assert!(!max_cond.excludes_damage_step);
+
+        // yoj.7 #5 (B3-09): Dark Alligator must NOT emit ExtraNormalSummon
+        let gator_desc = "You can Tribute Summon this card by Tributing 1 Reptile monster. When this card is Tribute Summoned: You can Special Summon \"Alligator Tokens\" (Reptile/DARK/Level 1/ATK 2000/DEF 0), up to the number of Reptile monsters Tributed for this card's Tribute Summon.";
+        let gator_doc = compile_card_text(gator_desc, Some(blast_ct), None);
+        let gator_steps: Vec<VisualStep> =
+            gator_doc.all_visual_steps().into_iter().cloned().collect();
+        let gator_gist = extract_card_gist(
+            &make_card("Dark Alligator", blast_ct, gator_desc),
+            &gator_doc,
+            &gator_steps,
+        );
+        assert!(!gator_gist
+            .role_mask
+            .contains(TacticalRoleTag::ExtraNormalSummon));
+        let gator_aura = extract_board_aura_state(
+            Some(&gator_doc),
+            None,
+            &gator_steps,
+            Some(blast_ct),
+            (0, gator_steps.len()),
+        );
+        assert!(!gator_aura
+            .rule_modifiers
+            .contains(&AuraRuleModifierKind::ExtraNormalSummon));
+
+        // yoj.7 #6 (B3-10): Albion the Branded Dragon (Spell Speed 1 Trigger) does NOT get QuickExtraSummon
+        let albion_desc = "If this card is Fusion Summoned: You can Fusion Summon 1 Level 8 or lower Fusion Monster from your Extra Deck, except \"Albion the Branded Dragon\", by banishing Fusion Materials listed on it from your hand, field, and/or GY.";
+        let albion_ct = CardType::MONSTER | CardType::FUSION | CardType::EFFECT;
+        let albion_doc = compile_card_text(albion_desc, Some(albion_ct), None);
+        let albion_steps: Vec<VisualStep> =
+            albion_doc.all_visual_steps().into_iter().cloned().collect();
+        let albion_gist = extract_card_gist(
+            &make_card("Albion the Branded Dragon", albion_ct, albion_desc),
+            &albion_doc,
+            &albion_steps,
+        );
+        assert!(!albion_gist
+            .role_mask
+            .contains(TacticalRoleTag::QuickExtraSummon));
+        assert!(albion_doc
+            .all_sentences()
+            .flat_map(|s| s.resolution.sub_clauses.iter())
+            .any(|sc| sc.performs_extra_deck_summon));
+
+        // yoj.7 #7 (B3-12): Smoke Grenade of the Thief emits RecipeLocation::Gy
+        let smoke_desc = "When this card is destroyed by a card effect while equipped to a monster: Look at your opponent's hand and discard 1 card from their hand.";
+        let smoke_ct = CardType::SPELL | CardType::EQUIP;
+        let smoke_doc = compile_card_text(smoke_desc, Some(smoke_ct), None);
+        let smoke_steps: Vec<VisualStep> =
+            smoke_doc.all_visual_steps().into_iter().cloned().collect();
+        let smoke_gist = extract_card_gist(
+            &make_card("Smoke Grenade of the Thief", smoke_ct, smoke_desc),
+            &smoke_doc,
+            &smoke_steps,
+        );
+        assert!(
+            smoke_gist.recipes.iter().any(|r| {
+                r.window == RecipeWindow::GyOrBanishTrigger && r.location == RecipeLocation::Gy
+            }),
+            "Smoke Grenade of the Thief must emit GyOrBanishTrigger + RecipeLocation::Gy: {:?}",
+            smoke_gist.recipes
+        );
+
+        // yoj.11 #1: Standalone leaves-the-field equip/continuous effects must NOT be marked
+        // `is_self_summon_drawback = true` or clobber `from_zones`.
+        let bbs_desc = "The equipped monster gains 400 ATK. If the equipped monster attacks a Defense Position monster, inflict piercing battle damage to your opponent. When this card leaves the field, banish the equipped monster.";
+        let bbs_ct = CardType::SPELL | CardType::EQUIP;
+        let bbs_doc = compile_card_text(bbs_desc, Some(bbs_ct), None);
+        let bbs_steps: Vec<VisualStep> = bbs_doc.all_visual_steps().into_iter().cloned().collect();
+        let bbs_banish = bbs_steps
+            .iter()
+            .find(|s| s.move_reason == Some(MoveReason::Banish))
+            .expect("Big Bang Shot Banish step");
+        assert!(
+            !bbs_banish.is_self_summon_drawback,
+            "Big Bang Shot equip-leave banish must NOT be marked is_self_summon_drawback"
+        );
+        assert_eq!(
+            bbs_banish.item_class,
+            AffectedItemClass::Monster,
+            "Big Bang Shot equip-leave banish must preserve Monster item_class"
+        );
+        let bbs_gist = extract_card_gist(
+            &make_card("Big Bang Shot", bbs_ct, bbs_desc),
+            &bbs_doc,
+            &bbs_steps,
+        );
+        assert!(
+            bbs_gist
+                .recipes
+                .iter()
+                .any(|r| r.summary.contains("Banish")),
+            "Big Bang Shot must keep its leaves-the-field banish in gist.recipes: {:?}",
+            bbs_gist.recipes
+        );
+
+        let grav_desc = "Each of your opponent's monsters in the same column as one of your \"S-Force\" monsters is banished when it leaves the field. If this card is Normal or Special Summoned: You can add 1 \"S-Force\" card from your Deck to your hand, except \"S-Force Gravitino\". You can only use this effect of \"S-Force Gravitino\" once per turn.";
+        let grav_ct = CardType::MONSTER | CardType::EFFECT;
+        let grav_doc = compile_card_text(grav_desc, Some(grav_ct), None);
+        let grav_banish = grav_doc
+            .all_visual_steps()
+            .into_iter()
+            .find(|s| s.move_reason == Some(MoveReason::Banish))
+            .expect("S-Force Gravitino Banish step");
+        assert!(
+            !grav_banish.is_self_summon_drawback,
+            "S-Force Gravitino continuous banish floodgate must NOT be marked is_self_summon_drawback"
+        );
+
+        let rondo_desc = "Equip only to an opponent's monster. While you control a \"Mikanko\" monster, take control of that equipped monster. Neither player can activate the effects of the equipped monster while you control it. When this card leaves the field, send the equipped monster to the GY. You can only control 1 \"Mikanko Reflection Rondo\". You can only activate 1 \"Mikanko Reflection Rondo\" per turn.";
+        let rondo_ct = CardType::SPELL | CardType::EQUIP;
+        let rondo_doc = compile_card_text(rondo_desc, Some(rondo_ct), None);
+        let rondo_send = rondo_doc
+            .all_visual_steps()
+            .into_iter()
+            .find(|s| s.move_reason == Some(MoveReason::Send))
+            .expect("Mikanko Reflection Rondo Send step");
+        assert!(
+            !rondo_send.is_self_summon_drawback,
+            "Mikanko Reflection Rondo equip-leave send must NOT be marked is_self_summon_drawback"
+        );
+
+        // yoj.11 #2 (B3-08): Active-voice inline set-turn activation grant on The Dark Magicians (#50237654)
+        let tdm_desc = "\"Dark Magician\" or \"Dark Magician Girl\" + 1 Spellcaster monster\nOnce per turn, if a Spell/Trap Card or effect is activated (except during the Damage Step): You can draw 1 card, then if it was a Spell/Trap, you can Set it, and if it was a Trap or Quick-Play Spell, you can activate it this turn. If this card is destroyed: You can Special Summon both 1 \"Dark Magician\" and 1 \"Dark Magician Girl\" from your hand, Deck, and/or GY.";
+        let tdm_ct = CardType::MONSTER | CardType::FUSION | CardType::EFFECT;
+        let tdm_doc = compile_card_text(tdm_desc, Some(tdm_ct), None);
+        assert!(
+            tdm_doc
+                .all_sentences()
+                .any(|s| s.is_anaphoric_set_turn_grant),
+            "The Dark Magicians Effect 1 must set is_anaphoric_set_turn_grant = true"
+        );
+        let tdm_steps: Vec<VisualStep> = tdm_doc.all_visual_steps().into_iter().cloned().collect();
+        let tdm_aura =
+            extract_board_aura_state(Some(&tdm_doc), None, &tdm_steps, Some(tdm_ct), (0, 2));
+        assert!(
+            tdm_aura
+                .rule_modifiers
+                .contains(&AuraRuleModifierKind::TrapSetTurn),
+            "The Dark Magicians Effect 1 must emit AuraRuleModifierKind::TrapSetTurn: {:?}",
+            tdm_aura.rule_modifiers
+        );
+
+        // yoj.11 #3 (B3-07): Battle-damage & Damage-Step MissTimingOptionalWhen exclusions
+        let hydra_desc = "2+ monsters you control, Special Summoned from the Extra Deck\nMonsters your opponent controls with the same card type (Fusion, Synchro, Xyz, Pendulum, or Link) as any material used for this card's Fusion Summon lose ATK equal to their own original ATK. When this card inflicts 1000 or more battle damage to your opponent: You can draw 1 card for every 1000 damage you inflicted.";
+        let hydra_ct = CardType::MONSTER | CardType::FUSION | CardType::EFFECT;
+        let hydra_doc = compile_card_text(hydra_desc, Some(hydra_ct), None);
+        let hydra_steps: Vec<VisualStep> =
+            hydra_doc.all_visual_steps().into_iter().cloned().collect();
+        let hydra_gist = extract_card_gist(
+            &make_card("Extox Hydra", hydra_ct, hydra_desc),
+            &hydra_doc,
+            &hydra_steps,
+        );
+        assert!(
+            !hydra_gist
+                .callouts
+                .contains(&RulingCallout::MissTimingOptionalWhen),
+            "Extox Hydra quantified battle damage trigger must not emit MissTimingOptionalWhen: {:?}",
+            hydra_gist.callouts
+        );
+
+        let lady_desc = "[ Pendulum Effect ]\nOnce per turn, when you take battle damage from an opponent's attacking monster: You can activate 1 of these effects;\n● That opponent's monster loses ATK equal to the damage you took (even if this card leaves the field).\n● Add 1 face-up \"Abyss Actor\" Pendulum Monster from your Extra Deck to your hand with ATK less than or equal to the damage you took.\n----------------------------------------\n[ Monster Effect ]\nOnce per turn, when battle damage is inflicted: You can target 1 face-up monster your opponent controls; it loses ATK equal to that battle damage. When this card in its owner's Monster Zone is destroyed by battle, or by an opponent's card effect: You can Set 1 \"Abyss Script\" Spell directly from your Deck.";
+        let lady_ct = CardType::MONSTER | CardType::EFFECT | CardType::PENDULUM;
+        let lady_doc = compile_card_text(lady_desc, Some(lady_ct), None);
+        let lady_m_sent0 = lady_doc
+            .monster_blocks
+            .iter()
+            .flat_map(|b| b.all_sentences())
+            .next()
+            .expect("Abyss Actor - Leading Lady Monster Effect 1");
+        assert!(
+            !lady_m_sent0.is_optional_when,
+            "Abyss Actor - Leading Lady Monster Effect 1 ('when battle damage is inflicted') must have is_optional_when = false"
+        );
+        assert!(
+            !lady_m_sent0
+                .condition
+                .as_ref()
+                .is_some_and(|c| c.can_miss_timing_when),
+            "Abyss Actor - Leading Lady Monster Effect 1 must have can_miss_timing_when = false"
+        );
+
+        let muzu_desc = "2 Level 3 monsters\nWhen a \"Djinn\" Xyz Monster you control is attacking an opponent's monster, during the Damage Step: You can detach 1 Xyz Material from this card; the attacking monster's ATK is doubled until the End Phase. You can only use this effect of \"Muzurhythm the String Djinn\" once per turn.";
+        let muzu_ct = CardType::MONSTER | CardType::XYZ | CardType::EFFECT;
+        let muzu_doc = compile_card_text(muzu_desc, Some(muzu_ct), None);
+        let muzu_steps: Vec<VisualStep> =
+            muzu_doc.all_visual_steps().into_iter().cloned().collect();
+        let muzu_gist = extract_card_gist(
+            &make_card("Muzurhythm the String Djinn", muzu_ct, muzu_desc),
+            &muzu_doc,
+            &muzu_steps,
+        );
+        assert!(
+            !muzu_gist
+                .callouts
+                .contains(&RulingCallout::MissTimingOptionalWhen),
+            "Muzurhythm the String Djinn ('during the Damage Step') must not emit MissTimingOptionalWhen: {:?}",
+            muzu_gist.callouts
+        );
+    }
+
+    #[test]
+    fn test_temporal_bucket4_invariants() {
+        use crate::board_aura::{extract_board_aura_state, AuraFloodgateKind};
+        use crate::compile_card_text;
+        use crate::gist::{extract_card_gist, RulingCallout};
+        use crate::types::{
+            Attribute, Block, CardData, CardType, OptScope, Race, RestrictionKind, TriggerKind,
+        };
+
+        let make_card = |name: &str, ct: CardType, desc: &str| CardData {
+            id: 1,
+            alias: 0,
+            conditional_alias: None,
+            card_type: ct,
+            name: name.to_string(),
+            atk: 0,
+            def: 0,
+            level: 0,
+            race: Race::empty(),
+            attribute: Attribute::empty(),
+            setcode: 0,
+            desc: desc.to_string(),
+            art: None,
+            release_date: 0,
+        };
+
+        // B4-01: Beyond the Pendulum post-`, but` Negate must NOT inherit Deck from before `, but`
+        let btp_ct = CardType::MONSTER | CardType::LINK | CardType::EFFECT;
+        let btp_desc = "2 Effect Monsters, including a Pendulum Monster\nIf this card is Link Summoned in the Extra Monster Zone: You can pay 1200 LP; add 1 Pendulum Monster from your Deck to your hand, but for the rest of this turn, unless you Pendulum Summon after this effect resolves, you cannot activate monster effects, and the effects of any cards in your Pendulum Zones are negated.";
+        let btp_doc = compile_card_text(btp_desc, Some(btp_ct), None);
+        let btp_steps: Vec<VisualStep> = btp_doc.all_visual_steps().into_iter().cloned().collect();
+        let btp_neg = btp_steps
+            .iter()
+            .find(|s| s.action == ActionKind::Negate)
+            .expect("Beyond the Pendulum Negate step");
+        assert!(
+            !btp_neg.from_zones.contains(&DuelZone::Deck),
+            "Beyond the Pendulum Negate must NOT inherit Deck across ', but': {:?}",
+            btp_neg.from_zones
+        );
+
+        // B4-01 + B4-02: Raider's Knight, The Gaze of Timaeus, Instant Fusion, Sneaky "C"
+        for (name, ct, desc) in [
+            (
+                "Raider's Knight",
+                CardType::MONSTER | CardType::XYZ | CardType::EFFECT,
+                "2 Level 4 DARK monsters\nYou can detach 1 material from this card; Special Summon from your Extra Deck, 1 \"The Phantom Knights\", \"Raidraptor\", or \"Xyz Dragon\" Xyz Monster that is 1 Rank higher or lower than this card, by using this face-up card you control as material, but destroy it during your opponent's next End Phase. You can only use this effect of \"Raider's Knight\" once per turn.",
+            ),
+            (
+                "The Gaze of Timaeus",
+                CardType::SPELL | CardType::QUICKPLAY,
+                "Target 1 \"Dark Magician\" or \"Dark Magician Girl\" in your field or GY; Fusion Summon 1 Fusion Monster from your Extra Deck that mentions that monster as material, by shuffling it into the Deck as material (this is treated as a Fusion Summon with \"The Eye of Timaeus\"), but banish it during the End Phase of the next turn. You can only activate 1 \"The Gaze of Timaeus\" per turn.",
+            ),
+            (
+                "Instant Fusion",
+                CardType::SPELL,
+                "Pay 1000 LP; Special Summon 1 Level 5 or lower Fusion Monster from your Extra Deck, but it cannot attack, also it is destroyed during the End Phase. (This is treated as a Fusion Summon.) You can only activate 1 \"Instant Fusion\" per turn.",
+            ),
+            (
+                "Sneaky \"C\"",
+                CardType::MONSTER | CardType::EFFECT,
+                "When your opponent Special Summons a monster(s): You can Special Summon this card from your hand in face-down Defense Position, and if you do, during the End Phase of this turn, change it to face-up Defense Position.",
+            ),
+        ] {
+            let doc = compile_card_text(desc, Some(ct), None);
+            let steps: Vec<VisualStep> = doc.all_visual_steps().into_iter().cloned().collect();
+            let frames = build_conjunction_playback_frames(&steps);
+            for frame in &frames {
+                let first_sched = frame.steps[0].phase_timing.delayed_execution;
+                for st in &frame.steps {
+                    assert_eq!(
+                        st.phase_timing.delayed_execution, first_sched,
+                        "{name}: PlaybackFrame must never mix immediate and delayed steps: {:?}",
+                        frame.steps
+                    );
+                }
+            }
+            assert!(
+                steps.iter().any(|s| s.move_reason == Some(MoveReason::SpecialSummon) && s.phase_timing.delayed_execution.is_none()),
+                "{name}: Special Summon must be immediate"
+            );
+            assert!(
+                steps.iter().any(|s| s.phase_timing.delayed_execution.is_some_and(|d| d.phase == DuelPhase::End)),
+                "{name}: delayed End Phase step must exist"
+            );
+        }
+
+        // B4-03: Cross-sentence & cross-effect PlaybackFrame isolation
+        let assault_ct = CardType::MONSTER | CardType::EFFECT | CardType::UNION;
+        let assault_desc = "Once per turn, you can either: Target 1 LIGHT Machine monster you control; equip this card to that target, OR: Unequip this card and Special Summon it. A monster equipped with this card is unaffected by your opponent's monster effects (except its own), also if the equipped monster would be destroyed by battle or card effect, destroy this card instead.";
+        let assault_doc = compile_card_text(assault_desc, Some(assault_ct), None);
+        let assault_steps: Vec<VisualStep> = assault_doc
+            .all_visual_steps()
+            .into_iter()
+            .cloned()
+            .collect();
+        let assault_frames = build_conjunction_playback_frames(&assault_steps);
+        assert!(
+            assault_frames.iter().all(|f| {
+                let has_ss = f.steps.iter().any(|s| s.move_reason == Some(MoveReason::SpecialSummon));
+                let has_rep = f.steps.iter().any(|s| s.action == ActionKind::DeclareOrRule);
+                !(has_ss && has_rep)
+            }),
+            "A-Assault Core Eff 1 Special Summon and Eff 2 replacement must never merge into one frame"
+        );
+
+        let lean_ct = CardType::TRAP;
+        let lean_desc = "Target 1 banished card; return it to the GY. Once per Chain, when a Trap Card is activated while this card is in your GY: You can Special Summon this card as a Normal Monster (Aqua/WATER/Level 2/ATK 1200/DEF 0). (This card is NOT treated as a Trap.) If Summoned this way, this card is unaffected by monster effects, also banish it when it leaves the field.";
+        let lean_doc = compile_card_text(lean_desc, Some(lean_ct), None);
+        let lean_steps: Vec<VisualStep> =
+            lean_doc.all_visual_steps().into_iter().cloned().collect();
+        let lean_frames = build_conjunction_playback_frames(&lean_steps);
+        assert!(
+            lean_frames.iter().all(|f| {
+                let has_ss = f
+                    .steps
+                    .iter()
+                    .any(|s| s.move_reason == Some(MoveReason::SpecialSummon));
+                let has_ban = f
+                    .steps
+                    .iter()
+                    .any(|s| s.move_reason == Some(MoveReason::Banish));
+                !(has_ss && has_ban)
+            }),
+            "Paleozoic Leanchoilia Summon and leaves-field Banish must be separate frames"
+        );
+
+        let abyss_ct = CardType::MONSTER | CardType::EFFECT;
+        let abyss_desc = "If all monsters you control are WATER (min. 1): You can Special Summon this card from your hand, and if you do, add 1 Level 3, 4, or 5 Fish monster from your Deck to your hand, except \"Abyss Shark\". For the rest of this turn, you cannot Special Summon monsters, except WATER monsters, also, double the first battle damage your opponent takes from a battle involving your \"Number\" monster.";
+        let abyss_doc = compile_card_text(abyss_desc, Some(abyss_ct), None);
+        let abyss_steps: Vec<VisualStep> =
+            abyss_doc.all_visual_steps().into_iter().cloned().collect();
+        let abyss_frames = build_conjunction_playback_frames(&abyss_steps);
+        let ss_frame = abyss_frames
+            .iter()
+            .find(|f| {
+                f.steps
+                    .iter()
+                    .any(|s| s.move_reason == Some(MoveReason::SpecialSummon))
+            })
+            .expect("Abyss Shark SpecialSummon frame");
+        assert!(
+            ss_frame.timeline_label.contains("and if you do"),
+            "Abyss Shark Sentence 1 AndIfYouDo frame must not be overwritten by Sentence 2 Also: {:?}",
+            ss_frame.timeline_label
+        );
+
+        // B4-04: Blackwing - Simoon sentence-leading End Phase propagates to coordinated `, also` burn
+        let simoon_desc = "If you control no monsters and have this card in your hand: You can banish 1 other \"Blackwing\" monster from your hand; place 1 \"Black Whirlwind\" from your Deck face-up in your Spell & Trap Zone, then, either send this card to the GY, or immediately after this effect resolves, Normal Summon it without Tributing. You cannot Special Summon from the Extra Deck for the rest of this turn, except DARK monsters. During the End Phase, if the \"Black Whirlwind\" placed by this effect is still on the field, send it to the GY, also take 1000 damage.";
+        let simoon_doc = compile_card_text(simoon_desc, Some(abyss_ct), None);
+        let simoon_steps: Vec<VisualStep> =
+            simoon_doc.all_visual_steps().into_iter().cloned().collect();
+        let burn_step = simoon_steps
+            .iter()
+            .find(|s| s.action == ActionKind::DamageLP)
+            .expect("Simoon 1000 damage step");
+        assert_eq!(
+            burn_step.phase_timing.delayed_execution.map(|d| d.phase),
+            Some(DuelPhase::End),
+            "Simoon 'also take 1000 damage' must inherit sentence-leading End Phase"
+        );
+
+        // B4-05 + B4-06: Mulcharmy Fuwalos `during this End Phase` + non-HOPT `1 other` restriction
+        let fuw_desc = "If you control no cards (Quick Effect): You can discard this card; apply these effects this turn.\n● Each time your opponent Special Summons a monster(s) from the Deck and/or Extra Deck, immediately draw 1 card.\n● Once, during this End Phase, if the number of cards in your hand is more than the number of cards your opponent controls +6, you must randomly shuffle cards from your hand into the Deck so the number in your hand equals the number your opponent controls +6.\nYou can only activate 1 other \"Mulcharmy\" monster effect, the turn you activate this effect.";
+        let fuw_doc = compile_card_text(fuw_desc, Some(abyss_ct), None);
+        let fuw_steps: Vec<VisualStep> = fuw_doc.all_visual_steps().into_iter().cloned().collect();
+        let fuw_gist = extract_card_gist(
+            &make_card("Mulcharmy Fuwalos", abyss_ct, fuw_desc),
+            &fuw_doc,
+            &fuw_steps,
+        );
+        assert!(
+            fuw_steps.iter().any(|s| s
+                .phase_timing
+                .delayed_execution
+                .is_some_and(|d| d.phase == DuelPhase::End)),
+            "Mulcharmy Fuwalos 'during this End Phase' must set delayed_execution = End"
+        );
+        assert!(
+            !fuw_gist.callouts.contains(&RulingCallout::HoptActivate),
+            "Mulcharmy Fuwalos '1 other' cap must NOT emit HoptActivate: {:?}",
+            fuw_gist.callouts
+        );
+
+        // B4-06: Branded Regained (`once per Chain`) + Exosister Arment / Earthbound Fusion timing clauses
+        for (name, ct, desc, expect_opc) in [
+            (
+                "Branded Regained",
+                CardType::SPELL | CardType::CONTINUOUS,
+                "Once per turn, if a monster is banished: You can target 1 of those monsters; place it on the bottom of the Deck, and if you do, draw 1 card. You can only activate this effect of \"Branded Regained\" once per Chain.",
+                true,
+            ),
+            (
+                "Exosister Arment",
+                CardType::SPELL | CardType::QUICKPLAY,
+                "Pay 800 LP, then target 1 \"Exosister\" monster you control; Special Summon 1 \"Exosister\" Xyz Monster from your Extra Deck, by using that target as material. You can only activate this card during your opponent's turn, unless your opponent controls a monster Special Summoned from the GY.",
+                false,
+            ),
+            (
+                "Earthbound Fusion",
+                CardType::SPELL | CardType::QUICKPLAY,
+                "Fusion Summon 1 DARK Fusion Monster from your Extra Deck, using monsters from your hand or field as material. You can only activate this card during the Main Phase, unless a card is in a Field Zone.",
+                false,
+            ),
+        ] {
+            let doc = compile_card_text(desc, Some(ct), None);
+            let steps: Vec<VisualStep> = doc.all_visual_steps().into_iter().cloned().collect();
+            let gist = extract_card_gist(&make_card(name, ct, desc), &doc, &steps);
+            assert!(
+                !gist.callouts.contains(&RulingCallout::HoptActivate),
+                "{name}: must NOT falsely emit HoptActivate: {:?}",
+                gist.callouts
+            );
+            if expect_opc {
+                assert!(
+                    gist.callouts.contains(&RulingCallout::OncePerChain),
+                    "{name}: must emit OncePerChain: {:?}",
+                    gist.callouts
+                );
+            }
+        }
+
+        // B4-07 + B4-12: Afterglow (`1 "Afterglow" per Duel` + `ConjunctionKind::And` label)
+        let afterglow_desc = "Banish this card, and as many \"Afterglow\" from your hand, Deck, GY, and face-up field as possible, then shuffle 1 of your banished \"Afterglow\" into the Deck. During your next Draw Phase, if you draw \"Afterglow\" for your normal draw: Reveal it; inflict 4000 damage to your opponent. You can only activate 1 \"Afterglow\" per Duel.";
+        let ag_doc = compile_card_text(afterglow_desc, Some(CardType::SPELL), None);
+        let ag_steps: Vec<VisualStep> = ag_doc.all_visual_steps().into_iter().cloned().collect();
+        let ag_gist = extract_card_gist(
+            &make_card("Afterglow", CardType::SPELL, afterglow_desc),
+            &ag_doc,
+            &ag_steps,
+        );
+        assert!(
+            ag_gist.callouts.contains(&RulingCallout::OncePerDuel),
+            "Afterglow 'per Duel' must emit OncePerDuel: {:?}",
+            ag_gist.callouts
+        );
+        assert!(
+            !ag_gist.callouts.contains(&RulingCallout::HoptActivate),
+            "Afterglow 'per Duel' must NOT emit HoptActivate: {:?}",
+            ag_gist.callouts
+        );
+        let ag_frames = build_conjunction_playback_frames(&ag_steps);
+        if ag_steps
+            .iter()
+            .any(|s| s.conjunction == Some(ConjunctionKind::And))
+        {
+            assert!(
+                ag_frames.iter().any(|f| f.timeline_label == "SIMULTANEOUS (and • Both Required)"),
+                "ConjunctionKind::And frame must be labeled 'SIMULTANEOUS (and • Both Required)': {:?}",
+                ag_frames.iter().map(|f| &f.timeline_label).collect::<Vec<_>>()
+            );
+        }
+
+        // B4-08: Majespecter Draco - Ryu & Yuki-Onna `up to twice per turn` != HoptUse
+        for (name, ct, desc) in [
+            (
+                "Majespecter Draco - Ryu",
+                CardType::MONSTER | CardType::XYZ | CardType::EFFECT,
+                "2 Level 4 monsters\nIf a monster(s) is Tributed while this card has a Pendulum Monster as material: You can detach 1 material from this card; Special Summon 1 \"Majespecter\" monster from your Deck. You can only use this effect of \"Majespecter Draco - Ryu\" up to twice per turn.",
+            ),
+            (
+                "Yuki-Onna, the Absolute Zero Mayakashi",
+                CardType::MONSTER | CardType::LINK | CardType::EFFECT,
+                "2+ Zombie monsters\nIf a monster(s) is Special Summoned from the GY: You can target 1 other face-up monster on the field; change its ATK to 0, and if you do, negate its effects. You can use this effect of \"Yuki-Onna, the Absolute Zero Mayakashi\" up to twice per turn.",
+            ),
+        ] {
+            let doc = compile_card_text(desc, Some(ct), None);
+            let steps: Vec<VisualStep> = doc.all_visual_steps().into_iter().cloned().collect();
+            let gist = extract_card_gist(&make_card(name, ct, desc), &doc, &steps);
+            assert!(
+                !gist.callouts.contains(&RulingCallout::HoptUse),
+                "{name} 'up to twice per turn' must NOT emit HoptUse: {:?}",
+                gist.callouts
+            );
+            assert!(
+                doc.monster_blocks.iter().any(|b| matches!(b, Block::RestrictionBlock { kind: RestrictionKind::OtherRestriction, .. })),
+                "{name} 'up to twice per turn' must be classified as RestrictionBlock(OtherRestriction)"
+            );
+        }
+
+        // B4-09: Megalith Phuloch same-Chain lock + Apollousa (OncePerChain) + Baronne (OnceWhileFaceUp)
+        let phuloch_ct = CardType::MONSTER | CardType::RITUAL | CardType::EFFECT;
+        let phuloch_desc = "You can Ritual Summon this card with a \"Megalith\" card. You cannot activate the following effects of \"Megalith Phuloch\" in the same Chain. If this card is Ritual Summoned: You can target 1 \"Megalith\" card in your GY; add it to your hand.";
+        let phuloch_doc = compile_card_text(phuloch_desc, Some(phuloch_ct), None);
+        let phuloch_steps: Vec<VisualStep> = phuloch_doc
+            .all_visual_steps()
+            .into_iter()
+            .cloned()
+            .collect();
+        assert!(
+            phuloch_doc.monster_blocks.iter().any(|b| matches!(
+                b,
+                Block::RestrictionBlock {
+                    is_self_lock: false,
+                    ..
+                }
+            )),
+            "Megalith Phuloch same-Chain sentence must be a non-self-lock RestrictionBlock"
+        );
+        let phuloch_aura = extract_board_aura_state(
+            Some(&phuloch_doc),
+            None,
+            &phuloch_steps,
+            Some(phuloch_ct),
+            (0, 0),
+        );
+        assert!(
+            phuloch_aura.locks.is_empty(),
+            "Megalith Phuloch same-Chain lock must NOT emit a MonsterZone ActivationLock: {:?}",
+            phuloch_aura.locks
+        );
+
+        let apollousa_ct = CardType::MONSTER | CardType::LINK | CardType::EFFECT;
+        let apollousa_desc = "2+ monsters with different names, except Tokens\nYou can only control 1 \"Apollousa, Bow of the Goddess\". Once per Chain, when your opponent activates a monster effect (Quick Effect): You can make this card lose exactly 800 ATK, and if you do, negate the activation.";
+        let apo_doc = compile_card_text(apollousa_desc, Some(apollousa_ct), None);
+        let apo_steps: Vec<VisualStep> = apo_doc.all_visual_steps().into_iter().cloned().collect();
+        let apo_gist = extract_card_gist(
+            &make_card(
+                "Apollousa, Bow of the Goddess",
+                apollousa_ct,
+                apollousa_desc,
+            ),
+            &apo_doc,
+            &apo_steps,
+        );
+        assert!(
+            apo_doc
+                .all_sentences()
+                .any(|s| s.opt_scope == OptScope::OncePerChain),
+            "Apollousa must set OptScope::OncePerChain"
+        );
+        assert!(
+            apo_gist.callouts.contains(&RulingCallout::OncePerChain),
+            "Apollousa must emit RulingCallout::OncePerChain"
+        );
+
+        let baronne_ct = CardType::MONSTER | CardType::SYNCHRO | CardType::EFFECT;
+        let baronne_desc = "1 Tuner + 1+ non-Tuner monsters\nOnce while face-up on the field, when a card or effect is activated (Quick Effect): You can negate the activation, and if you do, destroy that card.";
+        let bar_doc = compile_card_text(baronne_desc, Some(baronne_ct), None);
+        let bar_steps: Vec<VisualStep> = bar_doc.all_visual_steps().into_iter().cloned().collect();
+        let bar_gist = extract_card_gist(
+            &make_card("Baronne de Fleur", baronne_ct, baronne_desc),
+            &bar_doc,
+            &bar_steps,
+        );
+        assert!(
+            bar_doc
+                .all_sentences()
+                .any(|s| s.opt_scope == OptScope::OnceWhileFaceUp),
+            "Baronne must set OptScope::OnceWhileFaceUp"
+        );
+        assert!(
+            bar_gist.callouts.contains(&RulingCallout::OnceWhileFaceUp),
+            "Baronne must emit RulingCallout::OnceWhileFaceUp"
+        );
+
+        // B4-10: Non-summon standalone turn restrictions must NOT become AuraFloodgateKind::SummonLock
+        for (name, ct, desc, expected_kind) in [
+            (
+                "Pot of Prosperity",
+                CardType::SPELL,
+                "Banish 3 or 6 cards of your choice from your Extra Deck, face-down; for the rest of this turn after this card resolves, any damage your opponent takes is halved, also excavate cards from the top of your Deck equal to the number of cards banished, add 1 excavated card to your hand, place the rest on the bottom of your Deck in any order. You can only activate 1 \"Pot of Prosperity\" per turn. You cannot draw cards by card effects the turn you activate this card.",
+                AuraFloodgateKind::GenericFloodgate,
+            ),
+            (
+                "A.I. Meet You",
+                CardType::SPELL,
+                "Reveal 1 Cyberse monster with 2300 ATK in your hand or Extra Deck, and add 1 \"@Ignister\" monster with the same Attribute from your Deck to your hand. You cannot activate monster effects for the rest of this turn after this card resolves, except Cyberse monsters.",
+                AuraFloodgateKind::ActivationLock,
+            ),
+            (
+                "Rite of Aramesir",
+                CardType::SPELL,
+                "If you control no \"Adventurer Token\": Special Summon 1 \"Adventurer Token\" (Fairy/EARTH/Level 4/ATK 2000/DEF 2000). You cannot activate the effects of monsters on the field the turn you activate this card, except Special Summoned monsters'.",
+                AuraFloodgateKind::ActivationLock,
+            ),
+            (
+                "Absorbing Jar",
+                CardType::MONSTER | CardType::EFFECT | CardType::FLIP,
+                "FLIP: Destroy all Set Spell/Trap Cards on the field, then each player draws 1 card for each of the cards they controlled that was destroyed by this effect. You cannot Set any cards this turn.",
+                AuraFloodgateKind::GenericFloodgate,
+            ),
+            (
+                "Artifact Sanctum",
+                CardType::TRAP,
+                "Special Summon 1 \"Artifact\" monster from your Deck. You cannot conduct your Battle Phase the turn you activate this card.",
+                AuraFloodgateKind::AttackLock,
+            ),
+        ] {
+            let doc = compile_card_text(desc, Some(ct), None);
+            let steps: Vec<VisualStep> = doc.all_visual_steps().into_iter().cloned().collect();
+            let aura = extract_board_aura_state(Some(&doc), None, &steps, Some(ct), (0, 0));
+            assert!(
+                aura.locks.iter().all(|l| l.kind != AuraFloodgateKind::SummonLock),
+                "{name}: standalone non-summon turn restriction must NOT emit SummonLock: {:?}",
+                aura.locks
+            );
+            assert!(
+                aura.locks.iter().any(|l| l.kind == expected_kind),
+                "{name}: expected lock kind {expected_kind:?}, got {:?}",
+                aura.locks
+            );
+        }
+
+        // B4-11: `except [during] the turn this card was sent to the GY` must NOT trigger GyOrBanishEvent
+        for (name, ct, desc) in [
+            (
+                "Galaxy Cyclone",
+                CardType::SPELL,
+                "Target 1 Set Spell/Trap on the field; destroy it. During your Main Phase, except the turn this card was sent to the GY: You can banish this card from your GY, then target 1 face-up Spell/Trap on the field; destroy it.",
+            ),
+            (
+                "Magician Navigation",
+                CardType::TRAP,
+                "Special Summon 1 \"Dark Magician\" from your hand. If you control \"Dark Magician\", except the turn this card was sent to the GY: You can banish this card from your GY, then target 1 face-up Spell/Trap your opponent controls; it has its effects negated until the end of this turn.",
+            ),
+            (
+                "Space Insulator",
+                CardType::MONSTER | CardType::LINK | CardType::EFFECT,
+                "2 monsters\nWhen a Cyberse Link Monster is Link Summoned to your field, while this card is in the GY, except the turn this card was sent to the GY: You can Special Summon this card to your zone a Cyberse Link Monster points to.",
+            ),
+        ] {
+            let doc = compile_card_text(desc, Some(ct), None);
+            let gy_cond = doc
+                .all_sentences()
+                .filter_map(|s| s.condition.as_ref())
+                .find(|c| c.self_in_gy)
+                .unwrap_or_else(|| panic!("{name}: expected self_in_gy condition"));
+            assert_ne!(
+                gy_cond.trigger_kind,
+                TriggerKind::GyOrBanishEvent,
+                "{name}: 'except the turn this card was sent to the GY' must NOT set TriggerKind::GyOrBanishEvent"
+            );
+        }
+    }
+
+    #[test]
+    fn test_temporal_yoj8_round2_invariants() {
+        use crate::board_aura::{extract_board_aura_state, AuraFloodgateKind};
+        use crate::board_route::causal_predecessor_for_step;
+        use crate::compile_card_text;
+        use crate::gist::{extract_card_gist, RulingCallout};
+        use crate::types::{Attribute, Block, CardData, CardType, Race, RestrictionKind};
+
+        let make_card = |name: &str, ct: CardType, desc: &str| CardData {
+            id: 1,
+            alias: 0,
+            conditional_alias: None,
+            card_type: ct,
+            name: name.to_string(),
+            atk: 0,
+            def: 0,
+            level: 0,
+            race: Race::empty(),
+            attribute: Attribute::empty(),
+            setcode: 0,
+            desc: desc.to_string(),
+            art: None,
+            release_date: 0,
+        };
+
+        // 1. B4-01 / B4-14 / B4-15: Clausal `, but ` splits into its own ResolutionSubClause so
+        // immediate Special/Fusion Summon and delayed End Phase destruction/banish never share
+        // a ResolutionSubClause or PlaybackFrame on Raider's Knight & The Gaze of Timaeus.
+        for (name, ct, desc, expected_delay_turn) in [
+            (
+                "Raider's Knight",
+                CardType::MONSTER | CardType::XYZ | CardType::EFFECT,
+                "2 Level 4 DARK monsters\n(This card is always treated as a \"The Phantom Knights\" and \"Raidraptor\" card.)\nYou can detach 1 material from this card; Special Summon from your Extra Deck, 1 \"The Phantom Knights\", \"Raidraptor\", or \"Xyz Dragon\" Xyz Monster that is 1 Rank higher or lower than this card, by using this face-up card you control as material, but destroy it during your opponent's next End Phase. You can only use this effect of \"Raider's Knight\" once per turn.",
+                TurnOffset::NextTurn,
+            ),
+            (
+                "The Gaze of Timaeus",
+                CardType::SPELL | CardType::QUICKPLAY,
+                "Target 1 \"Dark Magician\" or \"Dark Magician Girl\" in your field or GY; Fusion Summon 1 Fusion Monster from your Extra Deck that mentions that monster as material, by shuffling it into the Deck as material (this is treated as a Fusion Summon with \"The Eye of Timaeus\"), but banish it during the End Phase of the next turn. You can only activate 1 \"The Gaze of Timaeus\" per turn.",
+                TurnOffset::NextTurn,
+            ),
+        ] {
+            let doc = compile_card_text(desc, Some(ct), None);
+            let res_subs: Vec<_> = doc
+                .all_sentences()
+                .flat_map(|s| s.resolution.sub_clauses.iter())
+                .collect();
+            assert!(
+                res_subs.len() >= 2,
+                "{name}: clausal ', but ' must split into >= 2 ResolutionSubClauses: {res_subs:?}"
+            );
+            for sub in &res_subs {
+                if let Some(first) = sub.visual_steps.first() {
+                    let first_sched = first.phase_timing.delayed_execution;
+                    assert!(
+                        sub.visual_steps
+                            .iter()
+                            .all(|st| st.phase_timing.delayed_execution == first_sched),
+                        "{name}: single ResolutionSubClause must NOT mix immediate & delayed steps: {:?}",
+                        sub.visual_steps
+                    );
+                }
+            }
+            assert!(
+                res_subs.iter().any(|sub| {
+                    sub.visual_steps.iter().any(|s| {
+                        s.move_reason == Some(MoveReason::SpecialSummon)
+                            && s.phase_timing.delayed_execution.is_none()
+                    })
+                }),
+                "{name}: immediate Summon sub-clause must exist"
+            );
+            assert!(
+                res_subs.iter().any(|sub| {
+                    sub.visual_steps.iter().any(|s| {
+                        s.phase_timing.delayed_execution.is_some_and(|d| {
+                            d.phase == DuelPhase::End && d.turn_offset == expected_delay_turn
+                        })
+                    })
+                }),
+                "{name}: delayed End Phase sub-clause must exist"
+            );
+        }
+
+        // 2. B4-04: Afterglow (`During your next Draw Phase, reveal ... and inflict 4000 damage`)
+        // and Arcana Force XVIII - The Moon (`During each of your End Phases, select 1 monster ... and give control`).
+        let ag_desc = "Banish this card, and as many \"Afterglow\" from your hand, Deck, GY, and face-up field as possible, then shuffle 1 of your banished \"Afterglow\" into the Deck. During your next Draw Phase, reveal the card you draw for your normal draw, and inflict 4000 damage to your opponent if it is \"Afterglow\". You can only activate 1 \"Afterglow\" per Duel.";
+        let ag_doc = compile_card_text(ag_desc, Some(CardType::SPELL), None);
+        let ag_steps: Vec<VisualStep> = ag_doc.all_visual_steps().into_iter().cloned().collect();
+        let ag_reveal = ag_steps
+            .iter()
+            .find(|s| s.action == ActionKind::RevealOrLook)
+            .expect("Afterglow Reveal step");
+        let ag_burn = ag_steps
+            .iter()
+            .find(|s| s.action == ActionKind::DamageLP)
+            .expect("Afterglow DamageLP step");
+        assert_eq!(
+            ag_reveal
+                .phase_timing
+                .delayed_execution
+                .map(|d| (d.phase, d.turn_offset)),
+            Some((DuelPhase::Draw, TurnOffset::NextTurn)),
+            "Afterglow Reveal must carry NEXT DP: {:?}",
+            ag_reveal.phase_timing
+        );
+        assert_eq!(
+            ag_burn.phase_timing.delayed_execution.map(|d| (d.phase, d.turn_offset)),
+            Some((DuelPhase::Draw, TurnOffset::NextTurn)),
+            "Afterglow DamageLP must inherit NEXT DP from sentence-leading 'During your next Draw Phase': {:?}",
+            ag_burn.phase_timing
+        );
+
+        let moon_ct = CardType::MONSTER | CardType::EFFECT;
+        let moon_desc = "When this card is Summoned, toss a coin:\n● Heads: During your Standby Phase, you can Special Summon 1 \"Moon Token\" (Fairy-Type/LIGHT/Level 1/ATK 0/DEF 0).\n● Tails: During each of your End Phases, select 1 monster you control and give control of it to your opponent.";
+        let moon_doc = compile_card_text(moon_desc, Some(moon_ct), None);
+        let moon_tails_steps: Vec<VisualStep> = moon_doc
+            .monster_blocks
+            .iter()
+            .filter_map(|b| match b {
+                Block::NumberedEffect { bullets, .. } => bullets.get(1),
+                _ => None,
+            })
+            .flat_map(|b| {
+                let mut v = Vec::new();
+                for s in b.all_sentences() {
+                    s.collect_visual_steps(&mut v);
+                }
+                v.into_iter().cloned()
+            })
+            .collect();
+        assert!(
+            !moon_tails_steps.is_empty(),
+            "Arcana Force XVIII Tails bullet must emit visual steps"
+        );
+        for st in &moon_tails_steps {
+            assert_eq!(
+                st.phase_timing.delayed_execution.map(|d| (d.phase, d.is_recurring)),
+                Some((DuelPhase::End, true)),
+                "Arcana Force XVIII Tails steps (including select) must all carry recurring EP: {st:?}"
+            );
+        }
+
+        // 3. B4-02: TemporaryBanish frames must isolate unrelated immediate steps & causal_predecessor_for_step
+        // must skip TemporaryBanishReturn so `, and if you do,` gates on TemporaryBanishUntilEndPhase.
+        let abao_ct = CardType::MONSTER | CardType::LINK | CardType::EFFECT;
+        let abao_desc = "2+ monsters, including a Fiend monster\nDuring the Main Phase (Quick Effect): You can discard 1 card, then activate 1 of these effects;\n● Destroy 1 card on the field.\n● Banish this card (until the End Phase), and if you do, Special Summon 1 LIGHT or DARK monster from your GY.\nDuring your Standby Phase: You can draw cards equal to the number of different Monster Types in your GY, then place cards from your hand on the bottom of the Deck in any order, equal to the number of cards you drew. You can only use each effect of \"A Bao A Qu, the Lightless Shadow\" once per turn.";
+        let abao_doc = compile_card_text(abao_desc, Some(abao_ct), None);
+        let abao_steps: Vec<VisualStep> =
+            abao_doc.all_visual_steps().into_iter().cloned().collect();
+        let abao_frames = build_conjunction_playback_frames(&abao_steps);
+        for f in &abao_frames {
+            let has_tb = f
+                .steps
+                .iter()
+                .any(|s| matches!(s.sub_detail, SubActionDetail::TemporaryBanishUntilEndPhase));
+            if has_tb {
+                assert!(
+                    f.steps.iter().all(|s| matches!(
+                        s.sub_detail,
+                        SubActionDetail::TemporaryBanishUntilEndPhase
+                            | SubActionDetail::TemporaryBanishReturn
+                    )),
+                    "A Bao A Qu TemporaryBanish frame must NOT merge unrelated SpecialSummon: {:?}",
+                    f.steps
+                );
+            }
+        }
+        let abao_ss_idx = abao_steps
+            .iter()
+            .position(|s| s.move_reason == Some(MoveReason::SpecialSummon))
+            .expect("A Bao A Qu SpecialSummon step");
+        let abao_pred =
+            causal_predecessor_for_step(&abao_steps[..abao_ss_idx], &abao_steps[abao_ss_idx..], 0)
+                .expect("A Bao A Qu SpecialSummon must have a causal predecessor");
+        assert_eq!(
+            abao_pred.sub_detail,
+            SubActionDetail::TemporaryBanishUntilEndPhase,
+            "A Bao A Qu causal predecessor must be TemporaryBanishUntilEndPhase (If banished ->), NOT TemporaryBanishReturn: {abao_pred:?}"
+        );
+
+        let angelica_ct = CardType::MONSTER | CardType::SYNCHRO | CardType::EFFECT;
+        let angelica_desc = "1 Tuner + 1+ non-Tuner monsters\nIf this card is Special Summoned: You can add 1 \"Horn of Olifant\", or 1 card that mentions \"Infernoble Knight Emperor Charles\", from your Deck to your hand. When a card or effect is activated that targets this card on the field, or when this card is targeted for an attack (Quick Effect): You can send 1 FIRE Warrior monster from your Deck to the GY, and if you do, banish this card (until the End Phase), then you can Special Summon 1 \"Roland\" monster from your Deck or Extra Deck. You can only use each effect of \"Angelica, Princess of Noble Arms\" once per turn.";
+        let angelica_doc = compile_card_text(angelica_desc, Some(angelica_ct), None);
+        let angelica_steps: Vec<VisualStep> = angelica_doc
+            .all_visual_steps()
+            .into_iter()
+            .cloned()
+            .collect();
+        for f in build_conjunction_playback_frames(&angelica_steps) {
+            let has_tb = f
+                .steps
+                .iter()
+                .any(|s| matches!(s.sub_detail, SubActionDetail::TemporaryBanishUntilEndPhase));
+            if has_tb {
+                assert!(
+                    f.steps.iter().all(|s| matches!(
+                        s.sub_detail,
+                        SubActionDetail::TemporaryBanishUntilEndPhase
+                            | SubActionDetail::TemporaryBanishReturn
+                    )),
+                    "Angelica TemporaryBanish frame must NOT merge preceding Send: {:?}",
+                    f.steps
+                );
+            }
+        }
+
+        let impasto_ct = CardType::TRAP;
+        let impasto_desc = "If you control an \"Artmage\" monster, you can activate this card the turn it was Set. When your opponent activates a monster effect: You can banish 1 Fusion Monster you control (until the End Phase), and if you do, negate the activation, and if you do that, destroy that monster, then if you have 3 or more different Monster Types on your field, you can return all Spells/Traps your opponent controls to the hand. You can only activate 1 \"Artmage Impasto -Recapture-\" per turn.";
+        let impasto_doc = compile_card_text(impasto_desc, Some(impasto_ct), None);
+        let impasto_steps: Vec<VisualStep> = impasto_doc
+            .all_visual_steps()
+            .into_iter()
+            .cloned()
+            .collect();
+        for f in build_conjunction_playback_frames(&impasto_steps) {
+            let has_tb = f
+                .steps
+                .iter()
+                .any(|s| matches!(s.sub_detail, SubActionDetail::TemporaryBanishUntilEndPhase));
+            if has_tb {
+                assert!(
+                    f.steps.iter().all(|s| matches!(
+                        s.sub_detail,
+                        SubActionDetail::TemporaryBanishUntilEndPhase
+                            | SubActionDetail::TemporaryBanishReturn
+                    )),
+                    "Artmage Impasto TemporaryBanish frame must NOT merge Negate/Destroy: {:?}",
+                    f.steps
+                );
+            }
+        }
+        let impasto_neg_idx = impasto_steps
+            .iter()
+            .position(|s| s.action == ActionKind::Negate)
+            .expect("Artmage Impasto Negate step");
+        let impasto_pred = causal_predecessor_for_step(
+            &impasto_steps[..impasto_neg_idx],
+            &impasto_steps[impasto_neg_idx..],
+            0,
+        )
+        .expect("Artmage Impasto Negate causal predecessor");
+        assert_eq!(
+            impasto_pred.sub_detail,
+            SubActionDetail::TemporaryBanishUntilEndPhase,
+            "Artmage Impasto Negate must gate on TemporaryBanishUntilEndPhase, NOT TemporaryBanishReturn"
+        );
+
+        // 4. B4-01: Beyond the Pendulum Pendulum Zone Negate -> SpellTrapZone + EndOfCurrentTurn
+        let btp_ct = CardType::MONSTER | CardType::LINK | CardType::EFFECT;
+        let btp_desc = "2 Effect Monsters, including a Pendulum Monster\nIf this card is Link Summoned in the Extra Monster Zone: You can pay 1200 LP; add 1 Pendulum Monster from your Deck to your hand, but for the rest of this turn, unless you Pendulum Summon after this effect resolves, you cannot activate monster effects, and the effects of any cards in your Pendulum Zones are negated.";
+        let btp_doc = compile_card_text(btp_desc, Some(btp_ct), None);
+        let btp_steps: Vec<VisualStep> = btp_doc.all_visual_steps().into_iter().cloned().collect();
+        let btp_neg = btp_steps
+            .iter()
+            .find(|s| s.action == ActionKind::Negate)
+            .expect("Beyond the Pendulum Negate step");
+        assert_eq!(
+            btp_neg.from_zones,
+            vec![DuelZone::SpellTrapZone],
+            "Beyond the Pendulum Negate must resolve to SpellTrapZone (Pendulum Zones), not MonsterZone/Deck: {:?}",
+            btp_neg.from_zones
+        );
+        assert_eq!(
+            btp_neg.phase_timing.duration_expiry,
+            Some(DurationExpirySpec::EndOfCurrentTurn),
+            "Beyond the Pendulum Negate must carry EndOfCurrentTurn from 'for the rest of this turn': {:?}",
+            btp_neg.phase_timing
+        );
+
+        // 5. B4-07: Dinowrestler Coelasilat & Unknown Synchron `once per Duel this way` -> OncePerDuel
+        for (name, ct, desc) in [
+            (
+                "Dinowrestler Coelasilat",
+                CardType::MONSTER | CardType::EFFECT | CardType::TUNER,
+                "If you control no monsters, you can Special Summon this card (from your hand). If Summoned this way, this card cannot be used as Link Material, except for the Link Summon of a \"Dinowrestler\" monster. You can only Special Summon \"Dinowrestler Coelasilat\" once per Duel this way.",
+            ),
+            (
+                "Unknown Synchron",
+                CardType::MONSTER | CardType::EFFECT | CardType::TUNER,
+                "If only your opponent controls a monster, you can Special Summon this card (from your hand). You can only Special Summon \"Unknown Synchron\" once per Duel this way.",
+            ),
+        ] {
+            let doc = compile_card_text(desc, Some(ct), None);
+            let steps: Vec<VisualStep> = doc.all_visual_steps().into_iter().cloned().collect();
+            let gist = extract_card_gist(&make_card(name, ct, desc), &doc, &steps);
+            assert!(
+                doc.monster_blocks.iter().any(|b| matches!(
+                    b,
+                    Block::RestrictionBlock {
+                        kind: RestrictionKind::OncePerDuel,
+                        ..
+                    }
+                )),
+                "{name}: must classify 'once per Duel this way' as RestrictionKind::OncePerDuel"
+            );
+            assert!(
+                gist.callouts.contains(&RulingCallout::OncePerDuel),
+                "{name}: must emit RulingCallout::OncePerDuel: {:?}",
+                gist.callouts
+            );
+        }
+
+        // 6. B4-10: Multi-verb standalone self-lock RestrictionBlocks emit BOTH SummonLock and AttackLock
+        for (name, ct, desc) in [
+            (
+                "Cards from the Sky",
+                CardType::SPELL,
+                "Banish 1 LIGHT Fairy monster in your hand, and if you do, draw 2 cards. You cannot Special Summon or conduct your Battle Phase the turn you activate this card.",
+            ),
+            (
+                "Missing Force",
+                CardType::MONSTER | CardType::EFFECT,
+                "If you control no other monsters: You can Tribute this card to target 1 monster your opponent controls; take control of that target until the End Phase. You cannot Special Summon or conduct your Battle Phase during the turn you activate this effect.",
+            ),
+            (
+                "Harpie Lady Phoenix Formation",
+                CardType::SPELL,
+                "If you control 3 or more \"Harpie Lady\" and/or \"Harpie Lady Sisters\": Target as many monsters your opponent controls as possible, but not more than the total number of \"Harpie Lady\" and \"Harpie Lady Sisters\" you control; destroy those targets, and if you do, inflict damage to your opponent equal to the highest original ATK among those destroyed monsters (your choice, if tied). You cannot Special Summon monsters from the Main Deck or Extra Deck, nor conduct your Battle Phase, the turn you activate this card.",
+            ),
+        ] {
+            let doc = compile_card_text(desc, Some(ct), None);
+            let steps: Vec<VisualStep> = doc.all_visual_steps().into_iter().cloned().collect();
+            let aura = extract_board_aura_state(Some(&doc), None, &steps, Some(ct), (0, 0));
+            assert!(
+                aura.locks
+                    .iter()
+                    .any(|l| l.kind == AuraFloodgateKind::SummonLock),
+                "{name}: combined restriction must emit SummonLock: {:?}",
+                aura.locks
+            );
+            assert!(
+                aura.locks
+                    .iter()
+                    .any(|l| l.kind == AuraFloodgateKind::AttackLock),
+                "{name}: combined restriction must emit AttackLock: {:?}",
+                aura.locks
+            );
+            let rb_bp_step = doc
+                .monster_blocks
+                .iter()
+                .find_map(|b| match b {
+                    Block::RestrictionBlock { visual_steps, .. } => visual_steps
+                        .iter()
+                        .find(|s| s.sub_detail == SubActionDetail::CannotConductPhase),
+                    _ => None,
+                })
+                .unwrap_or_else(|| {
+                    panic!(
+                        "{name}: RestrictionBlock must emit a CannotConductPhase visual step: {:?}",
+                        doc.monster_blocks
+                    )
+                });
+            assert_eq!(
+                rb_bp_step.phase_timing.target_phase,
+                Some(DuelPhase::Battle),
+                "{name}: CannotConductPhase must target DuelPhase::Battle"
+            );
+            assert_eq!(
+                rb_bp_step.phase_timing.target_turn_offset,
+                TurnOffset::CurrentTurn,
+                "{name}: CannotConductPhase must target TurnOffset::CurrentTurn"
+            );
+        }
+
+        // 7. yoj.12 #2: Tuner's High (#85821180) comparative NP modifier (`, but 1 Level higher than the discarded monster had in hand.`)
+        // must NOT split into a second ResolutionSubClause.
+        let tuners_high = compile_card_text(
+            "Discard 1 monster; Special Summon from your Deck, 1 Tuner monster with the same original Type and Attribute, but 1 Level higher than the discarded monster had in hand.",
+            Some(CardType::SPELL),
+            None,
+        );
+        let th_sent = tuners_high
+            .all_sentences()
+            .next()
+            .expect("Tuner's High sentence");
+        assert_eq!(
+            th_sent.resolution.sub_clauses.len(),
+            1,
+            "Tuner's High must remain a single ResolutionSubClause, got {:?}",
+            th_sent.resolution.sub_clauses
         );
     }
 }

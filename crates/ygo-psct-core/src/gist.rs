@@ -306,6 +306,8 @@ pub enum RulingCallout {
     HoptUse,
     HoptActivate,
     OncePerDuel,
+    OncePerChain,
+    OnceWhileFaceUp,
     SoftOpt,
     Targets,
     NonTargeting,
@@ -327,6 +329,8 @@ impl RulingCallout {
             Self::HoptUse => "HOPT (Use)",
             Self::HoptActivate => "HOPT (Activate)",
             Self::OncePerDuel => "Once Per Duel",
+            Self::OncePerChain => "Once Per Chain",
+            Self::OnceWhileFaceUp => "Once While Face-Up",
             Self::SoftOpt => "Soft OPT",
             Self::Targets => "Targets",
             Self::NonTargeting => "Non-Targeting",
@@ -363,6 +367,8 @@ impl RulingCallout {
             Self::HoptUse => "hopt-use",
             Self::HoptActivate => "hopt-activate",
             Self::OncePerDuel => "once-per-duel",
+            Self::OncePerChain => "once-per-chain",
+            Self::OnceWhileFaceUp => "once-while-face-up",
             Self::SoftOpt => "soft-opt",
             Self::Targets => "targets",
             Self::NonTargeting => "non-targeting",
@@ -390,6 +396,12 @@ impl RulingCallout {
             Self::OncePerDuel => {
                 "\"Once per Duel\" — Strict restriction across the entire Duel across all copies."
             }
+            Self::OncePerChain => {
+                "\"Once per Chain\" — Can only be activated once within any single Chain, but can be used again in a new Chain."
+            }
+            Self::OnceWhileFaceUp => {
+                "\"Once while face-up on the field\" — Can only be used once while this copy remains face-up; resets if flipped face-down or leaves and returns to the field."
+            }
             Self::SoftOpt => {
                 "\"Once per turn:\" — Per-copy restriction. Resets if flipped face-down, re-summoned, or another copy is used."
             }
@@ -415,7 +427,7 @@ impl RulingCallout {
                 "Name changes only while on the field or in the GY. Does NOT count toward the 3-copy limit during deckbuilding."
             }
             Self::DamageStepLegal => {
-                "Can be activated during the Damage Step (either explicitly or because it directly modifies ATK/DEF as a Quick Effect)."
+                "Can be activated during the Damage Step (explicit Damage Step text, Counter Trap, activation negation, or Spell Speed 2 direct ATK/DEF modification)."
             }
             Self::PayLpCost => {
                 "Pays LP at activation before ';'. Cannot be refunded if negated and does not trigger \"if you take damage\" effects."
@@ -715,26 +727,35 @@ pub fn extract_card_gist(
                     }
                 }
                 Block::RestrictionBlock {
-                    kind, is_self_lock, ..
-                } => match kind {
-                    RestrictionKind::HardOncePerTurnUse => {
-                        push_callout_unique(&mut callouts, RulingCallout::HoptUse);
-                    }
-                    RestrictionKind::HardOncePerTurnActivate => {
-                        push_callout_unique(&mut callouts, RulingCallout::HoptActivate);
-                    }
-                    RestrictionKind::OncePerDuel => {
-                        push_callout_unique(&mut callouts, RulingCallout::OncePerDuel);
-                    }
-                    RestrictionKind::SoftOncePerTurn => {
-                        push_callout_unique(&mut callouts, RulingCallout::SoftOpt);
-                    }
-                    RestrictionKind::OtherRestriction => {
-                        if *is_self_lock {
-                            role_mask.insert(TacticalRoleTag::SelfLock);
+                    kind,
+                    is_self_lock,
+                    visual_steps: blk_steps,
+                    ..
+                } => {
+                    step_cursor += blk_steps.len();
+                    match kind {
+                        RestrictionKind::HardOncePerTurnUse => {
+                            push_callout_unique(&mut callouts, RulingCallout::HoptUse);
+                        }
+                        RestrictionKind::HardOncePerTurnActivate => {
+                            push_callout_unique(&mut callouts, RulingCallout::HoptActivate);
+                        }
+                        RestrictionKind::OncePerDuel => {
+                            push_callout_unique(&mut callouts, RulingCallout::OncePerDuel);
+                        }
+                        RestrictionKind::OncePerChain => {
+                            push_callout_unique(&mut callouts, RulingCallout::OncePerChain);
+                        }
+                        RestrictionKind::SoftOncePerTurn => {
+                            push_callout_unique(&mut callouts, RulingCallout::SoftOpt);
+                        }
+                        RestrictionKind::OtherRestriction => {
+                            if *is_self_lock {
+                                role_mask.insert(TacticalRoleTag::SelfLock);
+                            }
                         }
                     }
-                },
+                }
                 Block::InherentSummon {
                     span,
                     visual_steps: blk_steps,
@@ -809,39 +830,54 @@ pub fn extract_card_gist(
                         .any(|s| s.condition.as_ref().is_some_and(|c| c.is_umbrella_negation));
 
                     let mut parent_targets = false;
-                    let mut parent_is_quick = sentences
+                    let block_has_quick_continuation = sentences
                         .iter()
                         .chain(trailing_sentences.iter())
                         .any(|s| s.is_quick_effect_continuation);
+                    let mut parent_is_quick = block_has_quick_continuation;
+                    let mut parent_excludes_dmg_step = false;
 
                     for (idx, s) in sentences.iter().enumerate() {
                         let s_info = inspect_sentence_ast(
                             card,
                             s,
                             if idx > 0 { parent_targets } else { false },
-                            if idx > 0 { parent_is_quick } else { false },
+                            if idx > 0 {
+                                parent_is_quick
+                            } else {
+                                block_has_quick_continuation
+                            },
+                            if idx > 0 {
+                                parent_excludes_dmg_step
+                            } else {
+                                false
+                            },
                             &mut role_mask,
                             &mut callouts,
                         );
                         parent_targets |= s_info.targets;
                         parent_is_quick |= s_info.is_quick;
+                        parent_excludes_dmg_step |= s_info.excludes_dmg_step;
                     }
 
                     if !is_umbrella_negator {
                         for b in bullets {
                             let mut b_targets = parent_targets;
                             let mut b_quick = parent_is_quick;
+                            let mut b_excludes_dmg = parent_excludes_dmg_step;
                             for s in b.all_sentences() {
                                 let b_info = inspect_sentence_ast(
                                     card,
                                     s,
                                     b_targets,
                                     b_quick,
+                                    b_excludes_dmg,
                                     &mut role_mask,
                                     &mut callouts,
                                 );
                                 b_targets |= b_info.targets;
                                 b_quick |= b_info.is_quick;
+                                b_excludes_dmg |= b_info.excludes_dmg_step;
                             }
                         }
                     }
@@ -852,6 +888,7 @@ pub fn extract_card_gist(
                             s,
                             parent_targets,
                             parent_is_quick,
+                            parent_excludes_dmg_step,
                             &mut role_mask,
                             &mut callouts,
                         );
@@ -950,6 +987,7 @@ pub fn count_sentence_steps(sent: &ParsedSentence) -> usize {
 struct SentenceGistInfo {
     targets: bool,
     is_quick: bool,
+    excludes_dmg_step: bool,
 }
 
 fn inspect_sentence_ast(
@@ -957,11 +995,14 @@ fn inspect_sentence_ast(
     sent: &ParsedSentence,
     inherited_targets: bool,
     inherited_is_quick: bool,
+    inherited_excludes_dmg_step: bool,
     role_mask: &mut RoleTagMask,
     callouts: &mut Vec<RulingCallout>,
 ) -> SentenceGistInfo {
     match sent.opt_scope {
         OptScope::OncePerDuel => push_callout_unique(callouts, RulingCallout::OncePerDuel),
+        OptScope::OncePerChain => push_callout_unique(callouts, RulingCallout::OncePerChain),
+        OptScope::OnceWhileFaceUp => push_callout_unique(callouts, RulingCallout::OnceWhileFaceUp),
         OptScope::HardOncePerTurnActivate => {
             push_callout_unique(callouts, RulingCallout::HoptActivate)
         }
@@ -974,13 +1015,40 @@ fn inspect_sentence_ast(
         push_callout_unique(callouts, RulingCallout::ConditionalAlias { target_id: 0 });
     }
 
+    let is_gy_or_banish_sent = sent
+        .condition
+        .as_ref()
+        .is_some_and(|c| c.self_in_gy || c.self_in_banished || c.is_gy_or_banished_self)
+        || sent
+            .cost_or_target
+            .as_ref()
+            .is_some_and(|c| c.banishes_self_from_gy);
+    let is_fast_qp_sent = is_quick_play_card(card) && !is_gy_or_banish_sent;
+    let is_fast_trap_sent = card.card_type.is_trap()
+        && !(card.card_type.contains(CardType::CONTINUOUS) && !sent.is_activated())
+        && !sent.condition.as_ref().is_some_and(|c| {
+            (c.self_in_gy || c.self_in_banished || c.is_gy_or_banished_self)
+                && !c.is_trap_gy_fast_condition
+        });
+
     let is_quick = inherited_is_quick
+        || sent.is_quick_effect_inline
         || sent.condition.as_ref().is_some_and(|c| c.is_quick_effect)
         || sent
             .cost_or_target
             .as_ref()
             .is_some_and(|c| c.is_quick_effect)
-        || is_quick_play_card(card);
+        || is_fast_qp_sent;
+
+    let sent_excludes_dmg_step = inherited_excludes_dmg_step
+        || sent
+            .condition
+            .as_ref()
+            .is_some_and(|c| c.excludes_damage_step)
+        || sent
+            .cost_or_target
+            .as_ref()
+            .is_some_and(|c| c.excludes_damage_step);
 
     if !card.card_type.is_trap() && !is_quick_play_card(card) && !is_quick && sent.is_optional_when
     {
@@ -997,6 +1065,13 @@ fn inspect_sentence_ast(
         if cond.is_damage_step_window {
             push_callout_unique(callouts, RulingCallout::DamageStepLegal);
         }
+    }
+    if card.card_type.contains(CardType::COUNTER)
+        && !is_gy_or_banish_sent
+        && !sent_excludes_dmg_step
+        && (sent.is_activated() || !sent.resolution.sub_clauses.is_empty())
+    {
+        push_callout_unique(callouts, RulingCallout::DamageStepLegal);
     }
 
     if let Some(cost) = &sent.cost_or_target {
@@ -1015,6 +1090,9 @@ fn inspect_sentence_ast(
         }
 
         for step in &cost.visual_steps {
+            if step.sub_detail == SubActionDetail::TemporaryBanishReturn {
+                continue;
+            }
             if step.timing == StepTiming::Cost {
                 if let Some(reason) = step.move_reason {
                     let is_place_action = reason == MoveReason::Send
@@ -1169,12 +1247,13 @@ fn inspect_sentence_ast(
         if sub.is_direct_st_set {
             role_mask.insert(TacticalRoleTag::DirectSpellTrapSet);
         }
-        if sub.is_quick_extra_summon && (is_quick || card.card_type.is_trap()) {
+        if sub.performs_extra_deck_summon && (is_quick || is_fast_trap_sent) {
             role_mask.insert(TacticalRoleTag::QuickExtraSummon);
         }
         if sub.is_hand_rip {
             role_mask.insert(TacticalRoleTag::HandRip);
         }
+        let sub_excludes_dmg_step = sent_excludes_dmg_step || sub.excludes_damage_step;
 
         for step in &sub.visual_steps {
             if step.timing != StepTiming::Resolution {
@@ -1186,6 +1265,13 @@ fn inspect_sentence_ast(
                         role_mask.insert(TacticalRoleTag::AttackNegateOrRedirect);
                     } else if !step.is_self_summon_drawback {
                         insert_negate_scope_tag(step.negate_scope, role_mask);
+                        if step.negates_activation
+                            && (is_quick || is_fast_trap_sent)
+                            && !sub_excludes_dmg_step
+                            && sub.polarity == ClausePolarity::ActiveAction
+                        {
+                            push_callout_unique(callouts, RulingCallout::DamageStepLegal);
+                        }
                     }
                 }
                 ActionKind::DamageLP => {
@@ -1210,15 +1296,7 @@ fn inspect_sentence_ast(
                                 role_mask.insert(TacticalRoleTag::StatBoostOrOtk);
                             }
                         }
-                        let excludes_dmg_step = sent
-                            .condition
-                            .as_ref()
-                            .is_some_and(|c| c.excludes_damage_step)
-                            || sent
-                                .cost_or_target
-                                .as_ref()
-                                .is_some_and(|c| c.excludes_damage_step);
-                        if is_quick && !excludes_dmg_step {
+                        if (is_quick || is_fast_trap_sent) && !sub_excludes_dmg_step {
                             push_callout_unique(callouts, RulingCallout::DamageStepLegal);
                         }
                     }
@@ -1337,9 +1415,8 @@ fn inspect_sentence_ast(
                             if slice_has_gy_or_banished(&step.from_zones) {
                                 role_mask.insert(TacticalRoleTag::GraveBanishReborn);
                             }
-                            if (is_quick || card.card_type.is_trap())
-                                && (slice_has_zone(&step.from_zones, DuelZone::ExtraDeck)
-                                    || step.summon_mechanic.is_extra_deck_summon())
+                            if (is_quick || is_fast_trap_sent)
+                                && step.summon_mechanic.is_extra_deck_summon()
                             {
                                 role_mask.insert(TacticalRoleTag::QuickExtraSummon);
                             }
@@ -1348,7 +1425,9 @@ fn inspect_sentence_ast(
                             }
                         }
                         MoveReason::NormalSummon => {
-                            role_mask.insert(TacticalRoleTag::ExtraNormalSummon);
+                            if sub.is_extra_normal_summon {
+                                role_mask.insert(TacticalRoleTag::ExtraNormalSummon);
+                            }
                         }
                         MoveReason::Set => {
                             if sub.is_direct_st_set
@@ -1426,6 +1505,7 @@ fn inspect_sentence_ast(
     SentenceGistInfo {
         targets: sent_targets,
         is_quick,
+        excludes_dmg_step: sent_excludes_dmg_step,
     }
 }
 
@@ -1492,31 +1572,42 @@ fn classify_effect_window_ast(
         return RecipeWindow::Continuous;
     };
 
+    let block_grants_bullets_to_other = sentences.iter().any(|s| {
+        s.grants_material_effect_bullets
+            || s.grants_xmaterial_effect_bullets
+            || s.grants_material_check_bullets
+            || s.grants_field_monster_effect_bullets
+            || s.grants_continuous_effect_bullets
+    });
     let any_activated = sentences
         .iter()
         .filter(|s| !(s.is_trap_hand_activation || s.is_trap_set_turn_activation))
         .any(|s| s.is_activated())
-        || bullets
-            .iter()
-            .flat_map(|b| b.all_sentences())
-            .any(|s| s.is_activated());
-
-    let explicit_quick = sent.condition.as_ref().is_some_and(|c| c.is_quick_effect)
+        || (!block_grants_bullets_to_other
+            && bullets
+                .iter()
+                .flat_map(|b| b.all_sentences())
+                .any(|s| s.is_activated()));
+    let explicit_quick = sent.is_quick_effect_inline
+        || sent.condition.as_ref().is_some_and(|c| c.is_quick_effect)
         || sent
             .cost_or_target
             .as_ref()
             .is_some_and(|c| c.is_quick_effect)
         || sentences.iter().any(|s| {
             s.is_quick_effect_continuation
+                || s.is_quick_effect_inline
                 || s.condition.as_ref().is_some_and(|c| c.is_quick_effect)
                 || s.cost_or_target.as_ref().is_some_and(|c| c.is_quick_effect)
         })
-        || (sentences
-            .iter()
-            .filter(|s| !(s.is_trap_hand_activation || s.is_trap_set_turn_activation))
-            .all(|s| !s.is_activated())
+        || (!block_grants_bullets_to_other
+            && sentences
+                .iter()
+                .filter(|s| !(s.is_trap_hand_activation || s.is_trap_set_turn_activation))
+                .all(|s| !s.is_activated())
             && bullets.iter().flat_map(|b| b.all_sentences()).any(|s| {
                 s.is_quick_effect_continuation
+                    || s.is_quick_effect_inline
                     || s.condition.as_ref().is_some_and(|c| c.is_quick_effect)
                     || s.cost_or_target.as_ref().is_some_and(|c| c.is_quick_effect)
             }));
@@ -1550,6 +1641,15 @@ fn classify_effect_window_ast(
             return RecipeWindow::Activate;
         }
         if sent.resolution.starts_with_you_can {
+            let is_self_summon_procedure = sent.resolution.sub_clauses.iter().any(|sc| {
+                !sc.is_extra_normal_summon
+                    && sc.visual_steps.iter().any(|st| {
+                        st.move_reason == Some(MoveReason::NormalSummon) && st.targets_self
+                    })
+            });
+            if is_self_summon_procedure {
+                return RecipeWindow::Continuous;
+            }
             return RecipeWindow::Ignition;
         }
         return RecipeWindow::Continuous;
@@ -1589,9 +1689,14 @@ fn classify_effect_window_ast(
                 && !slice_has_zone(&st.from_zones, DuelZone::SpellTrapZone)
         })
     });
+    let is_non_pendulum_card = !card.card_type.contains(CardType::PENDULUM) && !is_pendulum;
     let is_gy_or_banish = sent.condition.as_ref().is_some_and(|c| {
         c.trigger_kind != TriggerKind::OnSummon
-            && (c.is_gy_or_banished_self || c.self_in_gy || c.self_in_banished)
+            && (c.is_gy_or_banished_self
+                || c.self_in_gy
+                || c.self_in_banished
+                || (is_non_pendulum_card
+                    && (c.self_tributed_end_phase_delayed || c.self_destroyed_while_equipped)))
     }) || cost_from_gy_or_banished
         || res_revives_self_from_gy_or_banished
         || (sent.is_destruction_replacement
@@ -1636,7 +1741,7 @@ fn classify_effect_window_ast(
     }
 
     if let Some(cond) = &sent.condition {
-        if cond.trigger_kind == TriggerKind::PhaseEvent {
+        if cond.is_ignition_condition {
             return RecipeWindow::Ignition;
         }
         return RecipeWindow::Trigger;
@@ -1726,6 +1831,9 @@ fn classify_numbered_effect_location_ast(
                 && !c.self_in_gy
                 && !c.self_in_banished
                 && !c.is_gy_or_banished_self
+                && !(!card.card_type.contains(CardType::PENDULUM)
+                    && !is_pendulum
+                    && (c.self_tributed_end_phase_delayed || c.self_destroyed_while_equipped))
         });
         let cost_has_explicit_off_field_self = sent.cost_or_target.as_ref().is_some_and(|c| {
             c.activates_from_hand_self
@@ -1744,7 +1852,11 @@ fn classify_numbered_effect_location_ast(
                 in_hand = true;
                 cond_has_explicit_self_loc = true;
             }
-            if cond.self_in_gy {
+            if cond.self_in_gy
+                || (!card.card_type.contains(CardType::PENDULUM)
+                    && !is_pendulum
+                    && (cond.self_tributed_end_phase_delayed || cond.self_destroyed_while_equipped))
+            {
                 in_gy = true;
                 cond_has_explicit_self_loc = true;
             }
@@ -1952,7 +2064,12 @@ fn summarize_numbered_effect_ast(
             if !cost.visual_steps.is_empty() {
                 let mut phrase_buf = String::with_capacity(32);
                 let mut last_phrase = String::with_capacity(32);
-                for st in cost.visual_steps.iter().take(3) {
+                for st in cost
+                    .visual_steps
+                    .iter()
+                    .filter(|st| st.sub_detail != SubActionDetail::TemporaryBanishReturn)
+                    .take(3)
+                {
                     if st.action == ActionKind::Target && st.is_subclause_sibling {
                         continue;
                     }
@@ -2058,7 +2175,10 @@ fn summarize_numbered_effect_ast(
                     if !bullets.is_empty()
                         && matches!(
                             st.sub_detail,
-                            SubActionDetail::SkipPhaseOrTurn | SubActionDetail::CopyEffect
+                            SubActionDetail::SkipPhaseOrTurn
+                                | SubActionDetail::CannotConductPhase
+                                | SubActionDetail::AdvanceToPhase
+                                | SubActionDetail::CopyEffect
                         )
                     {
                         continue;
@@ -2158,7 +2278,12 @@ fn summarize_numbered_effect_ast(
             if let Some(cost) = &b_sent.cost_or_target {
                 let mut phrase_buf = String::with_capacity(32);
                 let mut last_phrase = String::with_capacity(32);
-                for st in cost.visual_steps.iter().take(2) {
+                for st in cost
+                    .visual_steps
+                    .iter()
+                    .filter(|st| st.sub_detail != SubActionDetail::TemporaryBanishReturn)
+                    .take(2)
+                {
                     if st.action == ActionKind::Target && st.is_subclause_sibling {
                         continue;
                     }
@@ -2179,9 +2304,14 @@ fn summarize_numbered_effect_ast(
             let mut b_part = String::with_capacity(40);
             let has_non_skip_step = bullet.all_sentences().any(|s| {
                 s.resolution.sub_clauses.iter().any(|sub| {
-                    sub.visual_steps
-                        .iter()
-                        .any(|st| st.sub_detail != SubActionDetail::SkipPhaseOrTurn)
+                    sub.visual_steps.iter().any(|st| {
+                        !matches!(
+                            st.sub_detail,
+                            SubActionDetail::SkipPhaseOrTurn
+                                | SubActionDetail::CannotConductPhase
+                                | SubActionDetail::AdvanceToPhase
+                        )
+                    })
                 })
             });
 
@@ -2200,7 +2330,14 @@ fn summarize_numbered_effect_ast(
                         {
                             continue;
                         }
-                        if has_non_skip_step && st.sub_detail == SubActionDetail::SkipPhaseOrTurn {
+                        if has_non_skip_step
+                            && matches!(
+                                st.sub_detail,
+                                SubActionDetail::SkipPhaseOrTurn
+                                    | SubActionDetail::CannotConductPhase
+                                    | SubActionDetail::AdvanceToPhase
+                            )
+                        {
                             continue;
                         }
                         if b_steps > 0 {
@@ -2570,6 +2707,8 @@ fn write_step_phrase_ast(out: &mut String, step: &VisualStep) {
             SubActionDetail::WinDuel => out.push_str("Win the Duel"),
             SubActionDetail::MoveMonsterZone => out.push_str("Move Monster Zone"),
             SubActionDetail::SkipPhaseOrTurn => out.push_str("Skip Phase/turn"),
+            SubActionDetail::CannotConductPhase => out.push_str("Cannot conduct Phase"),
+            SubActionDetail::AdvanceToPhase => out.push_str("Advance to Phase"),
             SubActionDetail::ActivateFromHandRule => {
                 out.push_str("Activate Spells/Traps from hand")
             }
@@ -2658,10 +2797,24 @@ fn write_step_phrase_ast(out: &mut String, step: &VisualStep) {
                 let has_ed = slice_has_zone(&step.from_zones, DuelZone::ExtraDeck);
                 let has_banish = slice_has_zone(&step.from_zones, DuelZone::Banished);
                 let has_non_field = has_hand || has_deck || has_ed || has_gy || has_banish;
+                let temp_banish_until_phrase = match step.phase_timing.duration_expiry {
+                    Some(crate::visualizer::DurationExpirySpec::DamageStep) => "until Damage Step",
+                    Some(crate::visualizer::DurationExpirySpec::SingleBattle) => "for that battle",
+                    Some(crate::visualizer::DurationExpirySpec::Phase(spec)) => match spec.phase {
+                        crate::visualizer::DuelPhase::Standby => "until Standby Phase",
+                        crate::visualizer::DuelPhase::Battle => "until Battle Phase",
+                        crate::visualizer::DuelPhase::Draw => "until Draw Phase",
+                        crate::visualizer::DuelPhase::Main1
+                        | crate::visualizer::DuelPhase::Main2 => "until Main Phase",
+                        crate::visualizer::DuelPhase::End => "until End Phase",
+                    },
+                    _ => "until End Phase",
+                };
                 if step.targets_self
                     && step.sub_detail == SubActionDetail::TemporaryBanishUntilEndPhase
                 {
-                    out.push_str("Banish this card until End Phase");
+                    out.push_str("Banish this card ");
+                    out.push_str(temp_banish_until_phrase);
                 } else if step.targets_self && has_field && has_gy {
                     out.push_str("Banish self from field/GY");
                 } else if step.targets_self && has_gy {
@@ -2675,12 +2828,15 @@ fn write_step_phrase_ast(out: &mut String, step: &VisualStep) {
                         if n >= 2 {
                             out.push_str("Banish ");
                             out.push_str(&step.count.display_label());
-                            out.push_str(" until End Phase");
+                            out.push(' ');
+                            out.push_str(temp_banish_until_phrase);
                         } else {
-                            out.push_str("Banish until End Phase");
+                            out.push_str("Banish ");
+                            out.push_str(temp_banish_until_phrase);
                         }
                     } else {
-                        out.push_str("Banish until End Phase");
+                        out.push_str("Banish ");
+                        out.push_str(temp_banish_until_phrase);
                     }
                 } else if step.is_board_wipe || step.count == CountSpec::All {
                     out.push_str("Banish All");

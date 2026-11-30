@@ -5,7 +5,8 @@ use crate::lexer::{
 };
 use crate::parser::parse_sentence_with_tokens;
 use crate::types::{
-    AnnotatedSpan, Block, CardType, EntitySpan, ModalBullet, ParsedSentence, RestrictionKind, Span,
+    AnnotatedSpan, Block, CardType, EntitySpan, ModalBullet, ParsedSentence, RestrictionKind,
+    SelfLockKind, Span,
 };
 
 /// Splits raw card text into `(pendulum_blocks, monster_blocks)` in Pass 1.
@@ -417,11 +418,15 @@ fn split_section(
                             }
                             Some(NonEffectSentenceKind::Restriction(kind)) => {
                                 let r_view = ClauseTokenView::from_tokens(sent_tokens);
-                                let is_self_lock = r_view.has_seq(&["you", "cannot"])
-                                    || r_view.has_seq(&["cannot", "attack"])
-                                    || r_view.has_seq(&["cannot", "declare", "an", "attack"])
-                                    || r_view.has_seq(&["cannot", "be", "used", "as"])
-                                    || r_view.has_seq(&["only", "this", "card", "can", "attack"]);
+                                let is_same_chain_restriction =
+                                    r_view.has_seq(&["in", "the", "same", "chain"]);
+                                let is_self_lock = !is_same_chain_restriction
+                                    && (r_view.has_seq(&["you", "cannot"])
+                                        || r_view.has_seq(&["cannot", "attack"])
+                                        || r_view.has_seq(&["cannot", "declare", "an", "attack"])
+                                        || r_view.has_seq(&["cannot", "be", "used", "as"])
+                                        || r_view
+                                            .has_seq(&["only", "this", "card", "can", "attack"]));
                                 let mut self_lock_zones_mask =
                                     if is_self_lock || r_view.has_seq(&["a", "maximum", "of"]) {
                                         crate::chunker::chunk_sub_clause(sent_tokens)
@@ -476,6 +481,15 @@ fn split_section(
                                     && !r_view.has_seq(&["other", "monsters"])
                                     && !r_view.has_seq(&["monsters", "you", "control"])
                                     && !r_view.has_seq(&["only", "this", "card", "can", "attack"]);
+                                let (self_lock_kind, secondary_self_lock_kind) = if is_self_lock {
+                                    classify_restriction_self_lock_kinds(
+                                        sent_tokens,
+                                        is_attack_restriction,
+                                        is_material_restriction,
+                                    )
+                                } else {
+                                    (SelfLockKind::None, SelfLockKind::None)
+                                };
                                 blocks.push(Block::RestrictionBlock {
                                     span: sent_span,
                                     kind,
@@ -488,6 +502,9 @@ fn split_section(
                                     is_single_card_self_lock,
                                     is_attack_restriction,
                                     is_material_restriction,
+                                    self_lock_kind,
+                                    secondary_self_lock_kind,
+                                    visual_steps: Vec::new(),
                                 });
                             }
                             Some(NonEffectSentenceKind::InherentSummon) => {
@@ -1022,12 +1039,180 @@ fn is_summon_condition(tokens: &[SpannedToken<'_>]) -> bool {
     false
 }
 
+/// Returns `true` when `tokens` express a strict once-per-turn frequency cap
+/// (`"once per turn"`, `"1 ... effect per turn"`, `"1 \"<Name>\" per turn"`),
+/// excluding multi-use caps (`"twice per turn"`, `"thrice per turn"`, `"2 times per turn"`,
+/// `"a number of times per turn"`).
+pub(crate) fn is_strict_once_per_turn_tokens(tokens: &[SpannedToken<'_>]) -> bool {
+    for (idx, t) in tokens.iter().enumerate() {
+        match t.tok {
+            Token::OncePerTurn => return true,
+            Token::EffectPerTurn => {
+                let preceded_by_multi = tokens[idx.saturating_sub(3)..idx].iter().any(|prev| {
+                    matches!(prev.tok, Token::Number(2..))
+                        || prev.is_any_word(&["twice", "thrice", "times"])
+                });
+                if !preceded_by_multi {
+                    return true;
+                }
+            }
+            Token::PerTurn => {
+                let preceded_by_multi = tokens[idx.saturating_sub(3)..idx].iter().any(|prev| {
+                    matches!(prev.tok, Token::Number(2..))
+                        || prev.is_any_word(&["twice", "thrice", "times", "time"])
+                });
+                if !preceded_by_multi {
+                    return true;
+                }
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+/// Structurally classifies the prohibition verb(s) of a standalone self-locking `RestrictionBlock`
+/// by inspecting the predicate immediately following `"cannot"` / `"can't"` (never scanning trailing
+/// `"the turn you activate ..."` clauses). Returns `(primary, secondary)` so coordinated two-verb
+/// restrictions (`"You cannot Special Summon or conduct your Battle Phase..."`,
+/// `"You cannot Special Summon ..., nor conduct your Battle Phase, ..."`) preserve both locks (`B4-10`).
+fn classify_restriction_self_lock_kinds(
+    tokens: &[SpannedToken<'_>],
+    is_attack_restriction: bool,
+    is_material_restriction: bool,
+) -> (SelfLockKind, SelfLockKind) {
+    if is_material_restriction {
+        return (SelfLockKind::MaterialLock, SelfLockKind::None);
+    }
+    if let Some(neg_pos) = tokens
+        .iter()
+        .position(|t| !t.in_paren && t.is_any_word(&["cannot", "can't"]))
+    {
+        let tail = &tokens[neg_pos + 1..];
+        let mut pred_end = tail.len().min(24);
+        for (i, tok) in tail.iter().enumerate().take(pred_end) {
+            if tok.in_paren {
+                pred_end = i;
+                break;
+            }
+            if tok.tok == Token::Comma {
+                // Allow coordinated `", nor ..."` / `", or ..."` prohibition predicates to stay inside the
+                // predicate window (e.g. `Harpie Lady Phoenix Formation`), while breaking before trailing
+                // temporal frames (`", the turn you activate ..."`, `", during the turn ..."`).
+                let next_is_coord = tail.get(i + 1).is_some_and(|n| {
+                    !n.in_paren && (n.is_word("nor") || matches!(n.tok, Token::Or | Token::AndOr))
+                });
+                if !next_is_coord {
+                    pred_end = i;
+                    break;
+                }
+            }
+            if i + 2 < tail.len()
+                && tok.is_word("the")
+                && tail[i + 1].is_word("turn")
+                && tail[i + 2].is_word("you")
+            {
+                pred_end = i;
+                break;
+            }
+            if i + 3 < tail.len()
+                && tok.is_word("during")
+                && tail[i + 1].is_word("the")
+                && tail[i + 2].is_word("turn")
+                && tail[i + 3].is_word("you")
+            {
+                pred_end = i;
+                break;
+            }
+            if i + 2 < tail.len()
+                && tok.is_word("for")
+                && tail[i + 1].is_word("the")
+                && tail[i + 2].is_word("rest")
+            {
+                pred_end = i;
+                break;
+            }
+            if tok.is_word("until") {
+                pred_end = i;
+                break;
+            }
+        }
+        let pred = &tail[..pred_end];
+        let pv = ClauseTokenView::from_tokens(pred);
+        let has_summon = pred.iter().any(|t| {
+            matches!(
+                t.tok,
+                Token::ActionVerb(
+                    ActionVerbToken::SpecialSummon
+                        | ActionVerbToken::NormalSummon
+                        | ActionVerbToken::ExtraSummon
+                )
+            )
+        }) || pv.has_word("summon");
+        let has_attack_or_bp = is_attack_restriction
+            || pv.has_any_seq(&[
+                &["conduct", "your", "battle", "phase"],
+                &["conduct", "the", "battle", "phase"],
+                &["conduct", "a", "battle", "phase"],
+                &["enter", "your", "battle", "phase"],
+            ])
+            || pv.has_any_word(&["attack", "attacks"]);
+        let has_activation = pred.iter().any(|t| t.is_word("activate"));
+        let has_draw = pred
+            .iter()
+            .any(|t| t.is_word("draw") || t.tok == Token::ActionVerb(ActionVerbToken::Draw));
+        let has_set = pred
+            .iter()
+            .any(|t| t.is_word("set") || t.tok == Token::ActionVerb(ActionVerbToken::Set));
+        let has_material = pv.has_seq(&["be", "used", "as"]);
+
+        let mut primary = SelfLockKind::None;
+        let mut secondary = SelfLockKind::None;
+        let mut push_kind = |k: SelfLockKind| {
+            if primary == SelfLockKind::None {
+                primary = k;
+            } else if secondary == SelfLockKind::None && primary != k {
+                secondary = k;
+            }
+        };
+        if has_summon {
+            push_kind(SelfLockKind::SummonLock);
+        }
+        if has_attack_or_bp {
+            push_kind(SelfLockKind::AttackOrBattlePhaseLock);
+        }
+        if has_activation {
+            push_kind(SelfLockKind::ActivationLock);
+        }
+        if has_draw {
+            push_kind(SelfLockKind::DrawLock);
+        }
+        if has_set {
+            push_kind(SelfLockKind::SetLock);
+        }
+        if has_material {
+            push_kind(SelfLockKind::MaterialLock);
+        }
+        if primary != SelfLockKind::None {
+            return (primary, secondary);
+        }
+    }
+    if is_attack_restriction {
+        return (SelfLockKind::AttackOrBattlePhaseLock, SelfLockKind::None);
+    }
+    (SelfLockKind::GenericLock, SelfLockKind::None)
+}
+
 fn classify_restriction_sentence(
     tokens: &[SpannedToken<'_>],
     has_prior_effect_or_summon: bool,
 ) -> Option<RestrictionKind> {
-    let has_once_per_duel = tokens.iter().any(|t| t.tok == Token::OncePerDuel);
-    let has_once_per_turn = tokens.iter().any(|t| {
+    let has_per_duel = tokens
+        .iter()
+        .any(|t| matches!(t.tok, Token::OncePerDuel | Token::PerDuel));
+    let has_once_per_chain = tokens.iter().any(|t| t.tok == Token::OncePerChain);
+    let has_strict_once_per_turn = is_strict_once_per_turn_tokens(tokens);
+    let has_any_per_turn = tokens.iter().any(|t| {
         matches!(
             t.tok,
             Token::OncePerTurn | Token::EffectPerTurn | Token::PerTurn
@@ -1044,33 +1229,64 @@ fn classify_restriction_sentence(
                 || second.slice.eq_ignore_ascii_case("gain")
                 || second.slice.eq_ignore_ascii_case("apply")
             {
-                if has_once_per_duel {
+                if has_per_duel {
                     return Some(RestrictionKind::OncePerDuel);
                 }
-                if has_once_per_turn {
+                if has_once_per_chain {
+                    return Some(RestrictionKind::OncePerChain);
+                }
+                if has_strict_once_per_turn {
                     return Some(RestrictionKind::HardOncePerTurnUse);
                 }
+                if has_any_per_turn {
+                    return Some(RestrictionKind::OtherRestriction);
+                }
             } else if second.slice.eq_ignore_ascii_case("activate") {
-                return match has_once_per_duel {
-                    true => Some(RestrictionKind::OncePerDuel),
-                    false => Some(RestrictionKind::HardOncePerTurnActivate),
-                };
-            } else if (second.slice.eq_ignore_ascii_case("control") && !has_clause_sep)
-                || (matches!(
-                    second.tok,
-                    Token::ActionVerb(
-                        ActionVerbToken::SpecialSummon
-                            | ActionVerbToken::ExtraSummon
-                            | ActionVerbToken::NormalSummon
-                    ) | Token::SubType(_)
-                ) && (has_once_per_duel || has_once_per_turn))
+                if has_per_duel {
+                    return Some(RestrictionKind::OncePerDuel);
+                }
+                if has_once_per_chain {
+                    return Some(RestrictionKind::OncePerChain);
+                }
+                if has_strict_once_per_turn {
+                    return Some(RestrictionKind::HardOncePerTurnActivate);
+                }
+                return Some(RestrictionKind::OtherRestriction);
+            } else if second.slice.eq_ignore_ascii_case("control") && !has_clause_sep {
+                return Some(RestrictionKind::OtherRestriction);
+            } else if matches!(
+                second.tok,
+                Token::ActionVerb(
+                    ActionVerbToken::SpecialSummon
+                        | ActionVerbToken::ExtraSummon
+                        | ActionVerbToken::NormalSummon
+                ) | Token::SubType(_)
+            ) && (has_per_duel || has_any_per_turn)
             {
+                if has_per_duel {
+                    return Some(RestrictionKind::OncePerDuel);
+                }
                 return Some(RestrictionKind::OtherRestriction);
             }
         }
     }
 
     if !has_clause_sep && tokens.len() >= 4 {
+        let view = ClauseTokenView::from_tokens(tokens);
+        // `"You can use this effect of \"...\" up to twice per turn."` (without `"only"`, B4-08)
+        if has_any_per_turn && view.has_seq(&["you", "can", "use", "this", "effect", "of"]) {
+            if has_strict_once_per_turn {
+                return Some(RestrictionKind::HardOncePerTurnUse);
+            }
+            return Some(RestrictionKind::OtherRestriction);
+        }
+        // `"You cannot activate the following effects of \"...\" in the same Chain."` (B4-09)
+        if tokens[0].slice.eq_ignore_ascii_case("you")
+            && tokens[1].slice.eq_ignore_ascii_case("cannot")
+            && view.has_seq(&["in", "the", "same", "chain"])
+        {
+            return Some(RestrictionKind::OtherRestriction);
+        }
         let has_turn_word = tokens
             .iter()
             .any(|t| t.slice.eq_ignore_ascii_case("turn") || matches!(t.tok, Token::PerTurn));
@@ -1078,8 +1294,7 @@ fn classify_restriction_sentence(
         if tokens[0].slice.eq_ignore_ascii_case("you")
             && tokens[1].slice.eq_ignore_ascii_case("cannot")
             && has_turn_word
-            && (has_prior_effect_or_summon
-                || ClauseTokenView::from_tokens(tokens).has_seq(&["the", "turn", "you"]))
+            && (has_prior_effect_or_summon || view.has_seq(&["the", "turn", "you"]))
         {
             return Some(RestrictionKind::OtherRestriction);
         }
@@ -1111,16 +1326,21 @@ fn classify_restriction_sentence(
         {
             return Some(RestrictionKind::OtherRestriction);
         }
-        let view = ClauseTokenView::from_tokens(tokens);
         // Passive HOPT (`The/Each/This effect of "..." can only be used/activated once per turn.`)
-        if (has_once_per_turn || has_once_per_duel)
+        if (has_any_per_turn || has_per_duel || has_once_per_chain)
             && view.has_any_seq(&[
                 &["can", "only", "be", "used"],
                 &["can", "only", "be", "activated"],
             ])
         {
-            if has_once_per_duel {
+            if has_per_duel {
                 return Some(RestrictionKind::OncePerDuel);
+            }
+            if has_once_per_chain {
+                return Some(RestrictionKind::OncePerChain);
+            }
+            if !has_strict_once_per_turn {
+                return Some(RestrictionKind::OtherRestriction);
             }
             if view.has_seq(&["can", "only", "be", "activated"]) {
                 return Some(RestrictionKind::HardOncePerTurnActivate);
@@ -1913,10 +2133,9 @@ fn attach_continuation_to_blocks(
         }) => {
             if parsed.is_quick_effect_continuation {
                 let cont_slice = parsed.span.slice(raw_text);
-                let cont_excludes_dmg =
-                    crate::query::contains_ignore_ascii_case(cont_slice, "damage step")
-                        && (crate::query::contains_ignore_ascii_case(cont_slice, "cannot")
-                            || crate::query::contains_ignore_ascii_case(cont_slice, "except"));
+                let cont_tokens = tokenize_psct(cont_slice);
+                let cont_view = ClauseTokenView::from_tokens_with_parens(&cont_tokens);
+                let cont_excludes_dmg = crate::parser::view_excludes_damage_step(&cont_view);
                 for prev in sentences.iter_mut() {
                     if let Some(c) = &mut prev.condition {
                         c.is_quick_effect = true;
@@ -1925,7 +2144,20 @@ fn attach_continuation_to_blocks(
                         }
                     } else if let Some(cost) = &mut prev.cost_or_target {
                         cost.is_quick_effect = true;
+                        if cont_excludes_dmg {
+                            cost.excludes_damage_step = true;
+                        }
                     }
+                    prev.is_optional_when = false;
+                }
+            }
+            if parsed.is_anaphoric_set_turn_grant {
+                let prev_sets_trap_or_st = sentences
+                    .iter()
+                    .chain(bullets.iter().flat_map(|b| b.all_sentences()))
+                    .any(|prev| sentence_sets_trap_or_st(raw_text, prev));
+                if prev_sets_trap_or_st {
+                    parsed.grants_set_turn_trap_activation = true;
                 }
             }
             span.end = parsed.span.end;
@@ -2006,9 +2238,72 @@ fn attach_bullet_to_blocks(
         });
     }
 
-    if let Some(Block::NumberedEffect { span, bullets, .. }) = blocks.last_mut() {
+    if let Some(Block::NumberedEffect {
+        span,
+        sentences,
+        bullets,
+        ..
+    }) = blocks.last_mut()
+    {
+        promote_anaphoric_set_turn_in_bullet(raw_text, sentences, &mut bullet);
         span.end = bullet.span.end;
         bullets.push(bullet);
+    }
+}
+
+fn sentence_sets_trap_or_st(raw_text: &str, prev: &ParsedSentence) -> bool {
+    prev.resolution
+        .sub_clauses
+        .iter()
+        .any(|sc| sc.is_direct_st_set)
+        || {
+            let p_toks = tokenize_psct(prev.span.slice(raw_text));
+            let p_view = ClauseTokenView::from_tokens(&p_toks);
+            p_view.has_verb(ActionVerbToken::Set)
+                && p_view.has_any_word(&[
+                    "trap",
+                    "traps",
+                    "spell/trap",
+                    "spells/traps",
+                    "quick-play",
+                ])
+        }
+}
+
+fn sentence_mentions_set_and_st_context(
+    raw_text: &str,
+    parent_sentences: &[ParsedSentence],
+    bullet_sent: &ParsedSentence,
+) -> bool {
+    if sentence_sets_trap_or_st(raw_text, bullet_sent) {
+        return true;
+    }
+    let b_toks = tokenize_psct(bullet_sent.span.slice(raw_text));
+    let b_view = ClauseTokenView::from_tokens(&b_toks);
+    if !b_view.has_verb(ActionVerbToken::Set) {
+        return false;
+    }
+    parent_sentences.iter().any(|ps| {
+        let p_toks = tokenize_psct(ps.span.slice(raw_text));
+        let p_view = ClauseTokenView::from_tokens(&p_toks);
+        p_view.has_any_word(&["trap", "traps", "spell/trap", "spells/traps", "quick-play"])
+    })
+}
+
+fn promote_anaphoric_set_turn_in_bullet(
+    raw_text: &str,
+    parent_sentences: &[ParsedSentence],
+    bullet: &mut ModalBullet,
+) {
+    let mut prior_sets_st =
+        sentence_mentions_set_and_st_context(raw_text, parent_sentences, &bullet.sentence);
+    for ts in &mut bullet.trailing_sentences {
+        if ts.is_anaphoric_set_turn_grant && prior_sets_st {
+            ts.grants_set_turn_trap_activation = true;
+        }
+        if sentence_mentions_set_and_st_context(raw_text, parent_sentences, ts) {
+            prior_sets_st = true;
+        }
     }
 }
 

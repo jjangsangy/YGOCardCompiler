@@ -1192,8 +1192,8 @@ fn tier1_cdb_engine_oracle_and_psct_cohort_invariants() {
     );
     assert_eq!(
         total.callouts_mask.count_ones(),
-        15,
-        "Expected all 15 RulingCallout variants across corpus, got {}",
+        17,
+        "Expected all 17 RulingCallout variants across corpus, got {}",
         total.callouts_mask.count_ones()
     );
     assert_eq!(
@@ -1964,7 +1964,7 @@ mod tests {
             move_reasons_mask: 0x7FFF,
             sub_details_mask: u64::MAX,
             role_tags_mask: u64::MAX,
-            callouts_mask: 0x7FFF,
+            callouts_mask: 0x1_FFFF,
             windows_mask: 0xFF,
             cross_pass_checked: 1_410,
             cross_pass_zero_gap_cards: 1_409,
@@ -2829,7 +2829,7 @@ mod tests {
             move_reasons_mask: 0x7FFF,
             sub_details_mask: (1u64 << 48) - 1,
             role_tags_mask: (1u64 << 49) - 1,
-            callouts_mask: 0x7FFF,
+            callouts_mask: 0x1_FFFF,
             windows_mask: 0xFF,
             cross_pass_checked: 10_703,
             cross_pass_zero_gap_cards: 10_685,

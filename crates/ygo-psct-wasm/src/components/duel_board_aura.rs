@@ -51,6 +51,7 @@ pub struct AuraShieldOverlay {
     pub zone: DuelZone,
     pub scope: AuraScope,
     pub on_emz: bool,
+    pub is_temporary: bool,
     pub accent_color: &'static str,
     pub badge_x: i32,
     pub badge_y: i32,
@@ -59,8 +60,7 @@ pub struct AuraShieldOverlay {
     pub show_badge: bool,
 }
 
-/// Laid-out SVG geometry for a floodgate barrier, physical zone lock, or self-lock.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AuraLockOverlay {
     pub key: String,
     pub kind: AuraFloodgateKind,
@@ -69,6 +69,7 @@ pub struct AuraLockOverlay {
     pub scope: AuraScope,
     pub on_emz: bool,
     pub is_self_lock: bool,
+    pub is_temporary: bool,
     pub locked_slots: Vec<i32>,
     pub accent_color: &'static str,
     pub badge_x: i32,
@@ -78,11 +79,11 @@ pub struct AuraLockOverlay {
     pub show_badge: bool,
 }
 
-/// Laid-out SVG geometry for a GY-to-Banished or GY-to-Deck detour stream.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AuraRedirectOverlay {
     pub key: String,
     pub dest: AuraRedirectDest,
+    pub is_temporary: bool,
     pub intercept_x: i32,
     pub intercept_y: i32,
     pub d_approach: String,
@@ -996,6 +997,64 @@ pub(crate) const fn lock_padlock_center(
     }
 }
 
+/// Returns the bounding box `(box_x, box_y, box_w, box_h)` of a non-`ZoneLock` lock barrier.
+#[inline]
+pub(crate) const fn lock_bounding_box(
+    side: BoardSide,
+    zone: DuelZone,
+    scope: AuraScope,
+    on_emz: bool,
+) -> (i32, i32, i32, i32) {
+    let single_card_multislot = is_single_card_on_multislot(scope, zone);
+    let single_card_flank = is_single_card_on_flank(scope, zone);
+    let spec = board_zone_spec(side, zone);
+    if on_emz && single_card_multislot && matches!(zone, DuelZone::MonsterZone) {
+        let emz = EMZ_SLOTS[emz_slot_for_side(side)];
+        let w = CARD_SLOT_W + 6;
+        let h = CARD_SLOT_H + 6;
+        (emz.cx - w / 2, emz.cy - h / 2, w, h)
+    } else if single_card_multislot {
+        let w = CARD_SLOT_W + 6;
+        let h = CARD_SLOT_H + 6;
+        (spec.x + spec.w / 2 - w / 2, spec.slot_cy - h / 2, w, h)
+    } else if single_card_flank {
+        let w = FLANK_CARD_W + 6;
+        let h = FLANK_CARD_H + 6;
+        (spec.x + spec.w / 2 - w / 2, spec.slot_cy - h / 2, w, h)
+    } else {
+        (
+            spec.x + 2,
+            spec.slot_body_y + 2,
+            spec.w - 4,
+            spec.slot_body_h - 4,
+        )
+    }
+}
+
+/// Returns the center `(pip_x, pip_y)` of a temporary lock barrier's clock pip in a corner
+/// guaranteed not to collide with `lock_padlock_center`.
+#[inline]
+pub(crate) const fn lock_clock_pip_center(
+    side: BoardSide,
+    zone: DuelZone,
+    scope: AuraScope,
+    on_emz: bool,
+) -> (i32, i32) {
+    let (box_x, box_y, box_w, _box_h) = lock_bounding_box(side, zone, scope, on_emz);
+    let single_card =
+        is_single_card_on_multislot(scope, zone) || is_single_card_on_flank(scope, zone);
+    match side {
+        BoardSide::Player => {
+            if single_card {
+                (box_x + 6, box_y + 6)
+            } else {
+                (box_x + 8, box_y + 8)
+            }
+        }
+        BoardSide::Opponent => (box_x + box_w - 8, box_y + 8),
+    }
+}
+
 /// Computes the Center-Stage or corridor obstacle rect for a rule modifier so `build_board_overlays`
 /// can pre-reserve it BEFORE placing floating arc/pulse/LP badges.
 pub fn pre_reserve_aura_vfx_obstacles(
@@ -1746,6 +1805,7 @@ pub fn layout_board_aura_overlays_with_pulses(
             zone,
             scope: sh.scope,
             on_emz,
+            is_temporary: sh.is_temporary(),
             accent_color: protection_accent_color(sh.primary_kind),
             badge_x: bx,
             badge_y: by,
@@ -1832,6 +1892,7 @@ pub fn layout_board_aura_overlays_with_pulses(
             scope: lk.scope,
             on_emz,
             is_self_lock: lk.is_self_lock,
+            is_temporary: lk.is_temporary(),
             locked_slots,
             accent_color: if lk.is_self_lock {
                 "#F59E0B"
@@ -1926,6 +1987,7 @@ pub fn layout_board_aura_overlays_with_pulses(
         geom.redirects.push(AuraRedirectOverlay {
             key: format!("aura-redir-{idx}"),
             dest: redir.dest,
+            is_temporary: redir.is_temporary(),
             intercept_x: int_x,
             intercept_y: int_y,
             d_approach,
@@ -2483,6 +2545,42 @@ fn render_shield_crest_svg(
     }
 }
 
+/// Compact corner clock pip visually distinguishing temporary (turn/phase/battle-scoped) aura
+/// overlays from permanent continuous auras and Rest-of-Duel self-locks (`B2-10`, `B2-12`).
+fn render_temp_aura_clock_pip_svg(cx: i32, cy: i32, accent: &'static str) -> Element {
+    rsx! {
+        g { class: "board-aura-temp-clock-pip",
+            circle {
+                cx: "{cx}",
+                cy: "{cy}",
+                r: "5.5",
+                fill: "rgba(9, 13, 24, 0.94)",
+                stroke: "{accent}",
+                "stroke-width": "1.25",
+            }
+            line {
+                x1: "{cx}",
+                y1: "{cy}",
+                x2: "{cx}",
+                y2: "{cy - 3}",
+                stroke: "#E0F2FE",
+                "stroke-width": "1.1",
+                "stroke-linecap": "round",
+            }
+            line {
+                x1: "{cx}",
+                y1: "{cy}",
+                x2: "{cx + 2}",
+                y2: "{cy}",
+                stroke: "#E0F2FE",
+                "stroke-width": "1.1",
+                "stroke-linecap": "round",
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn render_single_slot_shield_frame_svg(
     side: BoardSide,
     kind: AuraProtectionKind,
@@ -2491,6 +2589,7 @@ fn render_single_slot_shield_frame_svg(
     slot_cy: i32,
     slot_w: i32,
     slot_h: i32,
+    is_temporary: bool,
 ) -> Element {
     let w = slot_w + 6;
     let h = slot_h + 6;
@@ -2528,6 +2627,7 @@ fn render_single_slot_shield_frame_svg(
     } else {
         "url(#aegis-dome-grad)"
     };
+    let stroke_dash = if is_temporary { "5 3" } else { "none" };
     rsx! {
         g { class: "{anim_cls}",
             path {
@@ -2540,6 +2640,7 @@ fn render_single_slot_shield_frame_svg(
                 fill: "none",
                 stroke: "{accent}",
                 "stroke-width": "2.2",
+                "stroke-dasharray": "{stroke_dash}",
                 "stroke-linecap": "round",
             }
             rect {
@@ -2552,10 +2653,13 @@ fn render_single_slot_shield_frame_svg(
                 "fill-opacity": "0.13",
                 stroke: "{accent}",
                 "stroke-width": "1.65",
-                "stroke-dasharray": "none",
+                "stroke-dasharray": "{stroke_dash}",
             }
         }
         {render_shield_crest_svg(kind, accent, slot_cx, crest_y)}
+        if is_temporary {
+            {render_temp_aura_clock_pip_svg(box_x + w - 4, box_y + 4, accent)}
+        }
     }
 }
 
@@ -2575,6 +2679,7 @@ fn render_protection_shield_svg(shield: &AuraShieldOverlay) -> Element {
                     "data-protection-kind": "{shield.badge_text}",
                     "data-aura-scope": "linked-slots",
                     "data-linked-mask": "{mask}",
+                    "data-temporary": if shield.is_temporary { "true" } else { "false" },
                     for (s_idx , &sx) in xs.iter().enumerate() {
                         g {
                             key: "{shield.key}-linked-{s_idx}",
@@ -2586,6 +2691,7 @@ fn render_protection_shield_svg(shield: &AuraShieldOverlay) -> Element {
                                 spec.slot_cy,
                                 CARD_SLOT_W,
                                 CARD_SLOT_H,
+                                shield.is_temporary,
                             )}
                         }
                     }
@@ -2607,6 +2713,7 @@ fn render_protection_shield_svg(shield: &AuraShieldOverlay) -> Element {
                 "data-protection-kind": "{shield.badge_text}",
                 "data-aura-scope": "single-card",
                 "data-on-emz": "true",
+                "data-temporary": if shield.is_temporary { "true" } else { "false" },
                 {render_single_slot_shield_frame_svg(
                     shield.side,
                     shield.kind,
@@ -2615,6 +2722,7 @@ fn render_protection_shield_svg(shield: &AuraShieldOverlay) -> Element {
                     emz.cy,
                     CARD_SLOT_W,
                     CARD_SLOT_H,
+                    shield.is_temporary,
                 )}
             }
         };
@@ -2636,6 +2744,7 @@ fn render_protection_shield_svg(shield: &AuraShieldOverlay) -> Element {
                 class: "board-aura-shield board-aura-shield-single",
                 "data-protection-kind": "{shield.badge_text}",
                 "data-aura-scope": "single-card",
+                "data-temporary": if shield.is_temporary { "true" } else { "false" },
                 {render_single_slot_shield_frame_svg(
                     shield.side,
                     shield.kind,
@@ -2644,6 +2753,7 @@ fn render_protection_shield_svg(shield: &AuraShieldOverlay) -> Element {
                     spec.slot_cy,
                     slot_w,
                     slot_h,
+                    shield.is_temporary,
                 )}
             }
         };
@@ -2694,6 +2804,7 @@ fn render_protection_shield_svg(shield: &AuraShieldOverlay) -> Element {
             class: "board-aura-shield",
             "data-protection-kind": "{shield.badge_text}",
             "data-aura-scope": "zone",
+            "data-temporary": if shield.is_temporary { "true" } else { "false" },
             g { class: "{anim_cls}",
                 path {
                     d: "{dome_fill_path}",
@@ -2705,6 +2816,7 @@ fn render_protection_shield_svg(shield: &AuraShieldOverlay) -> Element {
                     fill: "none",
                     stroke: "{accent}",
                     "stroke-width": "2.4",
+                    "stroke-dasharray": if shield.is_temporary { "6 3" } else { "none" },
                     "stroke-linecap": "round",
                 }
                 rect {
@@ -2717,10 +2829,13 @@ fn render_protection_shield_svg(shield: &AuraShieldOverlay) -> Element {
                     "fill-opacity": "0.07",
                     stroke: "{accent}",
                     "stroke-width": "1.35",
-                    "stroke-dasharray": if shield.kind == AuraProtectionKind::Unaffected { "none" } else { "6 3" },
+                    "stroke-dasharray": if shield.is_temporary { "4 3" } else { "none" },
                 }
             }
             {render_shield_crest_svg(shield.kind, accent, mid_x, crest_y)}
+            if shield.is_temporary {
+                {render_temp_aura_clock_pip_svg(box_x + box_w - 8, box_y + 8, accent)}
+            }
         }
     }
 }
@@ -2838,27 +2953,8 @@ fn render_lock_barrier_svg(lock: &AuraLockOverlay) -> Element {
     let single_card = single_card_multislot || single_card_flank;
     let on_emz = lock.on_emz && single_card_multislot && lock.zone == DuelZone::MonsterZone;
     let (padlock_x, padlock_y) = lock_padlock_center(lock.side, lock.zone, lock.scope, on_emz);
-    let (box_x, box_y, box_w, box_h) = if on_emz {
-        let emz = EMZ_SLOTS[emz_slot_for_side(lock.side)];
-        let w = CARD_SLOT_W + 6;
-        let h = CARD_SLOT_H + 6;
-        (emz.cx - w / 2, emz.cy - h / 2, w, h)
-    } else if single_card_multislot {
-        let w = CARD_SLOT_W + 6;
-        let h = CARD_SLOT_H + 6;
-        (spec.x + spec.w / 2 - w / 2, spec.slot_cy - h / 2, w, h)
-    } else if single_card_flank {
-        let w = FLANK_CARD_W + 6;
-        let h = FLANK_CARD_H + 6;
-        (spec.x + spec.w / 2 - w / 2, spec.slot_cy - h / 2, w, h)
-    } else {
-        (
-            spec.x + 2,
-            spec.slot_body_y + 2,
-            spec.w - 4,
-            spec.slot_body_h - 4,
-        )
-    };
+    let (box_x, box_y, box_w, box_h) = lock_bounding_box(lock.side, lock.zone, lock.scope, on_emz);
+    let (clock_x, clock_y) = lock_clock_pip_center(lock.side, lock.zone, lock.scope, on_emz);
     let scope_attr = if single_card { "single-card" } else { "zone" };
 
     rsx! {
@@ -2868,6 +2964,7 @@ fn render_lock_barrier_svg(lock: &AuraLockOverlay) -> Element {
             class: if lock.is_self_lock { "board-aura-self-lock" } else { "board-aura-floodgate" },
             "data-aura-scope": "{scope_attr}",
             "data-on-emz": if on_emz { "true" } else { "false" },
+            "data-temporary": if lock.is_temporary { "true" } else { "false" },
             rect {
                 x: "{box_x}",
                 y: "{box_y}",
@@ -2877,8 +2974,11 @@ fn render_lock_barrier_svg(lock: &AuraLockOverlay) -> Element {
                 fill: "{fill_tint}",
                 stroke: "{accent}",
                 "stroke-width": if lock.is_self_lock { "1.7" } else { "2.1" },
-                "stroke-dasharray": if lock.is_self_lock { "4 4" } else { "8 4" },
+                "stroke-dasharray": if lock.is_temporary { "4 4" } else { "none" },
                 class: "{anim_cls}",
+            }
+            if lock.is_temporary {
+                {render_temp_aura_clock_pip_svg(clock_x, clock_y, accent)}
             }
             circle {
                 cx: "{padlock_x}",
@@ -2921,6 +3021,7 @@ fn render_redirect_stream_svg(redir: &AuraRedirectOverlay) -> Element {
             id: "{redir.key}",
             class: "board-aura-redirect",
             "data-redirect-dest": "{redir.badge_text}",
+            "data-temporary": if redir.is_temporary { "true" } else { "false" },
             path {
                 d: "{redir.d_approach}",
                 fill: "none",
@@ -2960,10 +3061,13 @@ fn render_redirect_stream_svg(redir: &AuraRedirectOverlay) -> Element {
                 fill: "none",
                 stroke: "{accent}",
                 "stroke-width": "2.4",
-                "stroke-dasharray": "7 5",
+                "stroke-dasharray": if redir.is_temporary { "7 5" } else { "none" },
                 "stroke-linecap": "round",
                 "marker-end": "{marker}",
                 class: "duel-anim-redirect-stream",
+            }
+            if redir.is_temporary {
+                {render_temp_aura_clock_pip_svg(ix + 12, iy - 12, accent)}
             }
             for (p_idx , begin_s) in ["0s", "0.6s"].iter().enumerate() {
                 circle {

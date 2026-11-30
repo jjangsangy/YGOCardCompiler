@@ -3294,7 +3294,24 @@ body:has(.search-overlay-backdrop.open, .shortcuts-modal-backdrop.open) {
   background: #334155;
   color: #f8fafc;
   margin-right: 0.3rem;
-  vertical-align: baseline;
+}
+
+.psct-badge-opd {
+  background: rgba(185, 28, 28, 0.34);
+  border: 1px solid rgba(248, 113, 113, 0.52);
+  color: #fecaca;
+}
+
+.psct-badge-opc {
+  background: rgba(14, 116, 144, 0.34);
+  border: 1px solid rgba(34, 211, 238, 0.52);
+  color: #a5f3fc;
+}
+
+.psct-badge-restriction {
+  background: rgba(180, 83, 9, 0.32);
+  border: 1px solid rgba(251, 191, 36, 0.48);
+  color: #fde68a;
 }
 
 .psct-badge-quick {
@@ -3652,6 +3669,12 @@ body:has(.search-overlay-backdrop.open, .shortcuts-modal-backdrop.open) {
   background: rgba(139, 92, 246, 0.18);
   border: 1px solid rgba(167, 139, 250, 0.46);
   color: #ddd6fe;
+}
+
+.hud-conj-pill.hud-conj-delayed {
+  background: rgba(245, 158, 11, 0.18);
+  border: 1px solid rgba(251, 191, 36, 0.52);
+  color: #fde68a;
 }
 
 .hud-sim-pill {
@@ -5173,6 +5196,11 @@ body:has(.search-overlay-backdrop.open, .shortcuts-modal-backdrop.open) {
   color: #e0f2fe;
 }
 
+.step-scrubber-bar .step-pill-delayed:not(.active) {
+  border-color: rgba(251, 191, 36, 0.55);
+  color: #fde68a;
+}
+
 .timeline-connector {
   display: inline-flex;
   align-items: center;
@@ -5214,6 +5242,12 @@ body:has(.search-overlay-backdrop.open, .shortcuts-modal-backdrop.open) {
   color: #c4b5fd;
   background: rgba(139, 92, 246, 0.13);
   border-color: rgba(167, 139, 250, 0.4);
+}
+
+.timeline-connector.conn-delayed {
+  color: #fde68a;
+  background: rgba(245, 158, 11, 0.18);
+  border-color: rgba(251, 191, 36, 0.52);
 }
 
 .timeline-connector.conn-arrow {

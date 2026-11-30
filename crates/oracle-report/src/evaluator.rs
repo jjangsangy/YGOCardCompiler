@@ -494,8 +494,8 @@ impl OracleComplianceReport {
         );
         assert_eq!(
             self.callouts_mask.count_ones(),
-            15,
-            "Expected all 15 RulingCallout variants across corpus, got {}",
+            17,
+            "Expected all 17 RulingCallout variants across corpus, got {}",
             self.callouts_mask.count_ones()
         );
         assert_eq!(
@@ -927,6 +927,16 @@ fn check_clause_to_gist_gap(
             "OptScope::OncePerDuel",
         ),
         (
+            OptScope::OncePerChain,
+            RulingCallout::OncePerChain,
+            "OptScope::OncePerChain",
+        ),
+        (
+            OptScope::OnceWhileFaceUp,
+            RulingCallout::OnceWhileFaceUp,
+            "OptScope::OnceWhileFaceUp",
+        ),
+        (
             OptScope::SoftOncePerTurn,
             RulingCallout::SoftOpt,
             "OptScope::SoftOncePerTurn",
@@ -948,6 +958,11 @@ fn check_clause_to_gist_gap(
             RestrictionKind::OncePerDuel,
             RulingCallout::OncePerDuel,
             "RestrictionKind::OncePerDuel",
+        ),
+        (
+            RestrictionKind::OncePerChain,
+            RulingCallout::OncePerChain,
+            "RestrictionKind::OncePerChain",
         ),
         (
             RestrictionKind::SoftOncePerTurn,
@@ -1186,14 +1201,29 @@ fn check_clause_to_gist_gap(
                             "RulingCallout::ConditionalAlias",
                         );
                     }
+                    let is_gy_or_banish_sent = sent.condition.as_ref().is_some_and(|c| {
+                        c.self_in_gy || c.self_in_banished || c.is_gy_or_banished_self
+                    }) || sent
+                        .cost_or_target
+                        .as_ref()
+                        .is_some_and(|c| c.banishes_self_from_gy);
+                    let is_fast_qp_sent =
+                        card.card_type.contains(CardType::QUICKPLAY) && !is_gy_or_banish_sent;
+                    let is_fast_trap_sent = card.card_type.is_trap()
+                        && !(card.card_type.contains(CardType::CONTINUOUS) && !sent.is_activated())
+                        && !sent.condition.as_ref().is_some_and(|c| {
+                            (c.self_in_gy || c.self_in_banished || c.is_gy_or_banished_self)
+                                && !c.is_trap_gy_fast_condition
+                        });
                     let sent_is_quick = parent_is_quick
+                        || sent.is_quick_effect_inline
                         || sent.condition.as_ref().is_some_and(|c| c.is_quick_effect)
                         || sent
                             .cost_or_target
                             .as_ref()
                             .is_some_and(|c| c.is_quick_effect)
-                        || card.card_type.contains(CardType::QUICKPLAY)
-                        || card.card_type.is_trap();
+                        || is_fast_qp_sent
+                        || is_fast_trap_sent;
                     for sub in &sent.resolution.sub_clauses {
                         for &(pred, role_tag, label) in SUB_CLAUSE_TO_ROLE_CHECKS {
                             if pred(sub) && !gist.role_mask.contains(role_tag) {
@@ -1218,14 +1248,14 @@ fn check_clause_to_gist_gap(
                                 "TacticalRoleTag::DestructionProtection",
                             );
                         }
-                        if sub.is_quick_extra_summon
+                        if sub.performs_extra_deck_summon
                             && sent_is_quick
                             && !gist.role_mask.contains(TacticalRoleTag::QuickExtraSummon)
                         {
                             push_gap_unique(
                                 &mut gaps,
                                 GapKind::ClauseToGist,
-                                "SubClause.is_quick_extra_summon",
+                                "SubClause.performs_extra_deck_summon",
                                 "TacticalRoleTag::QuickExtraSummon",
                             );
                         }
@@ -1362,6 +1392,9 @@ fn check_cost_to_callout_gap(
                 );
             }
             for step in &cost.visual_steps {
+                if step.sub_detail == SubActionDetail::TemporaryBanishReturn {
+                    continue;
+                }
                 if step.timing == StepTiming::Cost {
                     if let Some(reason) = step.move_reason {
                         let is_place_action = reason == MoveReason::Send
@@ -1463,7 +1496,9 @@ fn check_step_to_gist_gap(doc: &CardDocument, gist: &CardGist) -> Vec<CrossPassG
                             req_role(&mut gaps, TacticalRoleTag::Excavate);
                         }
                         MoveReason::NormalSummon => {
-                            req_role(&mut gaps, TacticalRoleTag::ExtraNormalSummon);
+                            // Extra Normal Summon role sync is verified strictly from
+                            // `SubClause.is_extra_normal_summon` in `SUB_CLAUSE_TO_ROLE_CHECKS`
+                            // (excluding Tribute-waiver / Gemini Normal Summon procedures).
                         }
                         MoveReason::AddToHand
                             if st.affected_controller != TargetController::OpponentControl
@@ -1774,6 +1809,8 @@ fn callout_variant_bit(callout: &RulingCallout) -> u32 {
         RulingCallout::PayLpCost => 12,
         RulingCallout::RevealForCost => 13,
         RulingCallout::IgnoresSummoningConditions => 14,
+        RulingCallout::OncePerChain => 15,
+        RulingCallout::OnceWhileFaceUp => 16,
     }
 }
 

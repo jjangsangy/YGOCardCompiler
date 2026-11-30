@@ -270,10 +270,16 @@ pub enum Token {
     OncePerTurn,
     #[regex(r"(?i)once[ \t]+per[ \t]+duel", priority = 16)]
     OncePerDuel,
+    #[regex(r"(?i)once[ \t]+per[ \t]+chain", priority = 16)]
+    OncePerChain,
+    #[regex(r"(?i)once[ \t]+while[ \t]+face-up", priority = 16)]
+    OnceWhileFaceUp,
     #[regex(r"(?i)effects?[ \t]+per[ \t]+turn", priority = 16)]
     EffectPerTurn,
     #[regex(r"(?i)per[ \t]+turn", priority = 15)]
     PerTurn,
+    #[regex(r"(?i)per[ \t]+duel", priority = 15)]
+    PerDuel,
 
     // --- Level / Rank / Link / Stat Comparators & Numbers ---
     #[regex(r"(?i)level", |_| LevelKind::Level, priority = 10)]

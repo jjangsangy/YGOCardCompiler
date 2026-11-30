@@ -26,8 +26,9 @@ use ygo_psct_core::types::{
     SummonMechanic, TargetController,
 };
 use ygo_psct_core::visualizer::{
-    build_conjunction_playback_frames, ActionKind, CountSpec, DuelPhase, DuelZone, LpAmountSpec,
-    MoveReason, StatAxis, StepTiming, SubActionDetail, VisualStep,
+    build_conjunction_playback_frames, ActionKind, CountSpec, DuelPhase, DuelZone,
+    DurationExpirySpec, LpAmountSpec, MoveReason, ScheduledPhaseSpec, StatAxis, StepTiming,
+    SubActionDetail, TurnOffset, VisualStep,
 };
 
 pub use ygo_psct_core::visualizer::is_xyz_material_active;
@@ -1474,6 +1475,10 @@ fn format_step_overlay_badge(
     } else {
         ""
     };
+    if let Some(sched) = step.phase_timing.delayed_execution {
+        let tag = sched.short_tag();
+        return format!("⏱ {tag} • {verb}{or_suffix}");
+    }
     if let Some(prev) = prev_causal_step {
         let gate = causal_gate_prefix(prev);
         format!("{gate} → {verb}{or_suffix}")
@@ -2268,7 +2273,7 @@ struct SubZoneIndicator {
     zone: DuelZone,
     x: i32,
     y: i32,
-    label: &'static str,
+    label: Cow<'static, str>,
     color: &'static str,
 }
 
@@ -2318,6 +2323,7 @@ struct ArcTransition {
     marker_url: &'static str,
     is_face_down: bool,
     is_board_wipe: bool,
+    is_delayed_execution: bool,
     wipe_paths: Vec<String>,
     boomerang_path: Option<String>,
     equip_tether: Option<(i32, i32)>,
@@ -2790,12 +2796,87 @@ pub struct CenterStageOverlay {
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct PhaseStripState {
     pub active: bool,
-    pub skipped_phase: Option<DuelPhase>,
+    pub skipped_phases: Vec<DuelPhase>,
+    pub skipped_any_main: bool,
     pub skips_whole_turn: bool,
+    pub skip_count: Option<u8>,
+    pub skip_turn_offset: TurnOffset,
+    pub cannot_conduct_phases: Vec<DuelPhase>,
+    pub cannot_conduct_turn_offset: TurnOffset,
+    pub advance_to_phase: Option<(DuelPhase, TurnOffset)>,
     pub ends_battle_phase: bool,
-    pub delayed_phase: Option<DuelPhase>,
+    pub activation_window: Option<ScheduledPhaseSpec>,
+    pub delayed_executions: Vec<ScheduledPhaseSpec>,
+    pub duration_expiry: Option<DurationExpirySpec>,
     pub affected_players: Option<PhaseStripTarget>,
     pub header_label: String,
+}
+
+fn compute_phase_strip_header(ps: &PhaseStripState) -> String {
+    let who = match ps.affected_players {
+        Some(PhaseStripTarget::Opponent) => "OPP ",
+        Some(PhaseStripTarget::Both) => "BOTH ",
+        Some(PhaseStripTarget::Player) | None => "",
+    };
+    let mut parts: Vec<String> = Vec::new();
+    if ps.skips_whole_turn {
+        parts.push(format!("{who}SKIP TURN"));
+    } else if !ps.skipped_phases.is_empty() {
+        let offset_prefix = ps.skip_turn_offset.short_prefix();
+        let count_prefix = ps
+            .skip_count
+            .filter(|&c| c >= 2)
+            .map(|c| format!("{c} "))
+            .unwrap_or_default();
+        if ps.skipped_any_main {
+            parts.push(format!("{who}SKIP: {offset_prefix}{count_prefix}MP"));
+        } else {
+            let phase_list: Vec<&'static str> =
+                ps.skipped_phases.iter().map(|p| p.short_label()).collect();
+            parts.push(format!(
+                "{who}SKIP: {offset_prefix}{count_prefix}{}",
+                phase_list.join("/")
+            ));
+        }
+    }
+    if !ps.cannot_conduct_phases.is_empty() {
+        let offset_prefix = ps.cannot_conduct_turn_offset.short_prefix();
+        let phase_list: Vec<&'static str> = ps
+            .cannot_conduct_phases
+            .iter()
+            .map(|p| p.short_label())
+            .collect();
+        parts.push(format!("{who}NO {offset_prefix}{}", phase_list.join("/")));
+    }
+    if let Some((adv_p, adv_offset)) = ps.advance_to_phase {
+        let offset_prefix = adv_offset.short_prefix();
+        parts.push(format!("JUMP TO: {offset_prefix}{}", adv_p.short_label()));
+    }
+    if ps.ends_battle_phase {
+        if who.is_empty() {
+            parts.push("END BATTLE PHASE".to_string());
+        } else {
+            parts.push(format!("{who}END BP"));
+        }
+    }
+    if !ps.delayed_executions.is_empty() {
+        let tags: Vec<String> = ps
+            .delayed_executions
+            .iter()
+            .map(ScheduledPhaseSpec::short_tag)
+            .collect();
+        parts.push(format!("DELAYED: {}", tags.join(" · ")));
+    }
+    if parts.is_empty() {
+        if let Some(exp) = ps.duration_expiry {
+            return format!("UNTIL: {}", exp.short_tag());
+        }
+        if let Some(win) = ps.activation_window {
+            return format!("WINDOW: {}", win.short_tag());
+        }
+        return String::new();
+    }
+    parts.join(" · ")
 }
 
 #[cfg_attr(test, derive(Debug))]
@@ -3462,14 +3543,10 @@ const fn is_single_slot_flank_zone(zone: DuelZone) -> bool {
 }
 
 #[inline]
-const fn delayed_phase_return_label(phase: Option<DuelPhase>) -> &'static str {
-    match phase {
-        Some(DuelPhase::Draw) => "DP ↩",
-        Some(DuelPhase::Standby) => "SP ↩",
-        Some(DuelPhase::Main1) => "MP1 ↩",
-        Some(DuelPhase::Battle) => "BP ↩",
-        Some(DuelPhase::Main2) => "MP2 ↩",
-        Some(DuelPhase::End) | None => "EP ↩",
+fn delayed_phase_return_label(expiry: Option<DurationExpirySpec>) -> Cow<'static, str> {
+    match expiry {
+        Some(exp) => Cow::Owned(exp.return_pill_label()),
+        None => Cow::Borrowed("EP ↩"),
     }
 }
 
@@ -3705,11 +3782,12 @@ fn push_unique_sub_zone_indicator(
     indicators: &mut Vec<SubZoneIndicator>,
     side: BoardSide,
     zone: DuelZone,
-    label: &'static str,
+    label: impl Into<Cow<'static, str>>,
     color: &'static str,
     edge: SubZoneAnchorEdge,
     placed_badges: &mut Vec<BadgeRect>,
 ) {
+    let label = label.into();
     if indicators
         .iter()
         .any(|ind| ind.side == side && ind.zone == zone && ind.label == label)
@@ -4506,6 +4584,9 @@ fn build_board_overlays_with_context_and_flags(
         .zip(chain_flags.iter())
         .enumerate()
     {
+        if has_temp_banish_in_slice && step.sub_detail == SubActionDetail::TemporaryBanishReturn {
+            continue;
+        }
         let is_cost_or_target = matches!(step.timing, StepTiming::Cost | StepTiming::Target);
         let prev_causal = causal_predecessor_for_step(prior_steps, active_slice, step_offset);
         let is_disjunctive = !is_chain_link && is_step_disjunctive_multi_source(step, route);
@@ -4518,12 +4599,28 @@ fn build_board_overlays_with_context_and_flags(
         let badge_w = compute_floating_badge_width(&badge_text);
         let mut badge_text_opt = Some(badge_text);
 
-        // Always record delayed Standby/End Phase markers on the Turn/Phase Strip when present.
-        if let Some(dp) = step.phase_timing.delayed_phase {
+        let step_is_delayed_execution = step.phase_timing.delayed_execution.is_some();
+
+        // Record separated temporal roles on the Turn/Phase Strip without overwriting or contradicting headers:
+        // - `delayed_execution` -> amber DELAYED clock marker
+        // - `duration_expiry` -> teal UNTIL expiry marker (NEVER "DELAYED:")
+        // - `activation_window` -> sky/indigo WINDOW marker (NEVER "DELAYED:")
+        if let Some(sched) = step.phase_timing.delayed_execution {
             phase_strip.active = true;
-            phase_strip.delayed_phase = Some(dp);
-            if phase_strip.header_label.is_empty() {
-                phase_strip.header_label = format!("DELAYED: {}", dp.short_label());
+            if !phase_strip.delayed_executions.contains(&sched) {
+                phase_strip.delayed_executions.push(sched);
+            }
+        }
+        if let Some(exp) = step.phase_timing.duration_expiry {
+            phase_strip.active = true;
+            if phase_strip.duration_expiry.is_none() {
+                phase_strip.duration_expiry = Some(exp);
+            }
+        }
+        if let Some(win) = step.phase_timing.activation_window {
+            phase_strip.active = true;
+            if phase_strip.activation_window.is_none() {
+                phase_strip.activation_window = Some(win);
             }
         }
 
@@ -4968,28 +5065,55 @@ fn build_board_overlays_with_context_and_flags(
                 match ps_kind {
                     PhaseStripVisualKind::SkipPhase {
                         target_phase,
+                        target_phase_is_any_main,
                         skips_whole_turn,
+                        skip_count,
+                        turn_offset,
                         affected_players,
                     } => {
-                        phase_strip.skipped_phase = target_phase;
-                        phase_strip.skips_whole_turn = skips_whole_turn;
+                        if let Some(tp) = target_phase {
+                            if !phase_strip.skipped_phases.contains(&tp) {
+                                phase_strip.skipped_phases.push(tp);
+                            }
+                            if target_phase_is_any_main {
+                                phase_strip.skipped_any_main = true;
+                            }
+                        }
+                        phase_strip.skips_whole_turn |= skips_whole_turn;
+                        if skip_count.is_some() {
+                            phase_strip.skip_count = skip_count;
+                        }
+                        if turn_offset != TurnOffset::Unspecified {
+                            phase_strip.skip_turn_offset = turn_offset;
+                        }
                         phase_strip.affected_players = Some(affected_players);
-                        let who = match affected_players {
-                            PhaseStripTarget::Opponent => "OPP ",
-                            PhaseStripTarget::Both => "BOTH ",
-                            PhaseStripTarget::Player => "",
-                        };
-                        phase_strip.header_label = if skips_whole_turn {
-                            format!("{who}SKIP TURN")
-                        } else if let Some(tp) = target_phase {
-                            format!("{who}SKIP: {}", tp.short_label())
-                        } else {
-                            format!("{who}SKIP PHASE")
-                        };
                     }
-                    PhaseStripVisualKind::EndBattlePhase => {
+                    PhaseStripVisualKind::CannotConductPhase {
+                        target_phase,
+                        turn_offset,
+                        affected_players,
+                    } => {
+                        if !phase_strip.cannot_conduct_phases.contains(&target_phase) {
+                            phase_strip.cannot_conduct_phases.push(target_phase);
+                        }
+                        if turn_offset != TurnOffset::Unspecified {
+                            phase_strip.cannot_conduct_turn_offset = turn_offset;
+                        }
+                        phase_strip.affected_players = Some(affected_players);
+                    }
+                    PhaseStripVisualKind::AdvanceToPhase {
+                        target_phase,
+                        turn_offset,
+                        affected_players,
+                    } => {
+                        phase_strip.advance_to_phase = Some((target_phase, turn_offset));
+                        phase_strip.affected_players = Some(affected_players);
+                    }
+                    PhaseStripVisualKind::EndBattlePhase { affected_players } => {
                         phase_strip.ends_battle_phase = true;
-                        phase_strip.header_label = "END BATTLE PHASE".to_string();
+                        if affected_players.is_some() {
+                            phase_strip.affected_players = affected_players;
+                        }
                     }
                 }
                 continue;
@@ -5049,6 +5173,7 @@ fn build_board_overlays_with_context_and_flags(
                         marker_url,
                         is_face_down,
                         is_board_wipe: false,
+                        is_delayed_execution: step_is_delayed_execution,
                         wipe_paths: Vec::new(),
                         boomerang_path: None,
                         equip_tether: None,
@@ -5110,7 +5235,10 @@ fn build_board_overlays_with_context_and_flags(
                     base_cy: src_y,
                     leader_y,
                     is_chain_link: true,
-                    is_temporary: step.phase_timing.delayed_phase.is_some(),
+                    is_temporary: step
+                        .phase_timing
+                        .duration_expiry
+                        .is_some_and(|d| d.is_temporary()),
                     is_non_targeting: false,
                     draw_nontarget_outline: false,
                     count: step.count,
@@ -5494,12 +5622,18 @@ fn build_board_overlays_with_context_and_flags(
                             }
                         }
                     }
-                    if kind == TransitionVisualKind::BanishTemp {
+                    let is_temp_return_arc = kind == TransitionVisualKind::BanishTemp
+                        || (kind == TransitionVisualKind::ControlChange
+                            && step
+                                .phase_timing
+                                .duration_expiry
+                                .is_some_and(|d| d.is_temporary()));
+                    if is_temp_return_arc {
                         push_unique_sub_zone_indicator(
                             &mut sub_zone_indicators,
                             dst_key.side,
                             dst_key.zone,
-                            delayed_phase_return_label(step.phase_timing.delayed_phase),
+                            delayed_phase_return_label(step.phase_timing.duration_expiry),
                             "#22D3EE",
                             SubZoneAnchorEdge::Auto,
                             &mut placed_badges,
@@ -5539,7 +5673,7 @@ fn build_board_overlays_with_context_and_flags(
                         (mid_x, mid_y + dy)
                     };
 
-                    if kind == TransitionVisualKind::BanishTemp {
+                    if is_temp_return_arc {
                         boomerang_path = Some(build_boomerang_return_path(
                             hub_x, hub_y, dst_x, dst_y, ctrl_x, ctrl_y,
                         ));
@@ -5587,6 +5721,7 @@ fn build_board_overlays_with_context_and_flags(
                         marker_url,
                         is_face_down,
                         is_board_wipe: false,
+                        is_delayed_execution: step_is_delayed_execution,
                         wipe_paths: Vec::new(),
                         boomerang_path,
                         equip_tether,
@@ -5643,6 +5778,7 @@ fn build_board_overlays_with_context_and_flags(
                             marker_url,
                             is_face_down,
                             is_board_wipe: false,
+                            is_delayed_execution: step_is_delayed_execution,
                             wipe_paths: Vec::new(),
                             boomerang_path: None,
                             equip_tether: None,
@@ -5683,6 +5819,7 @@ fn build_board_overlays_with_context_and_flags(
                                 marker_url,
                                 is_face_down,
                                 is_board_wipe: false,
+                                is_delayed_execution: step_is_delayed_execution,
                                 wipe_paths: Vec::new(),
                                 boomerang_path: None,
                                 equip_tether: None,
@@ -6040,7 +6177,13 @@ fn build_board_overlays_with_context_and_flags(
                         (mid_x, mid_y + dy)
                     };
 
-                    if kind == TransitionVisualKind::BanishTemp {
+                    let is_temp_return_arc = kind == TransitionVisualKind::BanishTemp
+                        || (kind == TransitionVisualKind::ControlChange
+                            && step
+                                .phase_timing
+                                .duration_expiry
+                                .is_some_and(|d| d.is_temporary()));
+                    if is_temp_return_arc {
                         boomerang_path = Some(build_boomerang_return_path(
                             src_x, src_y, dst_x, dst_y, ctrl_x, ctrl_y,
                         ));
@@ -6113,12 +6256,18 @@ fn build_board_overlays_with_context_and_flags(
                         &mut placed_badges,
                     );
                 }
-                if kind == TransitionVisualKind::BanishTemp {
+                if kind == TransitionVisualKind::BanishTemp
+                    || (kind == TransitionVisualKind::ControlChange
+                        && step
+                            .phase_timing
+                            .duration_expiry
+                            .is_some_and(|d| d.is_temporary()))
+                {
                     push_unique_sub_zone_indicator(
                         &mut sub_zone_indicators,
                         dst_key.side,
                         dst_key.zone,
-                        delayed_phase_return_label(step.phase_timing.delayed_phase),
+                        delayed_phase_return_label(step.phase_timing.duration_expiry),
                         "#22D3EE",
                         SubZoneAnchorEdge::Auto,
                         &mut placed_badges,
@@ -6160,6 +6309,7 @@ fn build_board_overlays_with_context_and_flags(
                     marker_url,
                     is_face_down,
                     is_board_wipe,
+                    is_delayed_execution: step_is_delayed_execution,
                     wipe_paths,
                     boomerang_path,
                     equip_tether,
@@ -6266,6 +6416,7 @@ fn build_board_overlays_with_context_and_flags(
                         marker_url,
                         is_face_down,
                         is_board_wipe: false,
+                        is_delayed_execution: step_is_delayed_execution,
                         wipe_paths: Vec::new(),
                         boomerang_path: None,
                         equip_tether: None,
@@ -6286,7 +6437,10 @@ fn build_board_overlays_with_context_and_flags(
         } else {
             let (scoped_prior, scoped_prefix) =
                 scope_prior_and_prefix(prior_steps, active_slice, step_offset, ctx);
-            let is_temporary = step.phase_timing.delayed_phase.is_some();
+            let is_temporary = step
+                .phase_timing
+                .duration_expiry
+                .is_some_and(|d| d.is_temporary());
             let is_non_targeting =
                 is_non_targeting_selection_step(step, false, scoped_prior, scoped_prefix);
             let mut col_negate_x: Option<i32> = None;
@@ -6691,6 +6845,8 @@ fn build_board_overlays_with_context_and_flags(
         }
     }
 
+    phase_strip.header_label = compute_phase_strip_header(&phase_strip);
+
     BoardOverlayGeometry {
         arcs,
         or_junctions,
@@ -6864,74 +7020,117 @@ fn format_step_zone_tag(step: &VisualStep, is_cl_step: bool) -> String {
             } => "Center Stage • Win Duel".to_string(),
         },
         StepVisualChannel::PhaseStrip(ps) => match ps {
-            PhaseStripVisualKind::EndBattlePhase => "Phase Strip • End BP".to_string(),
-            PhaseStripVisualKind::SkipPhase {
-                target_phase: Some(p),
+            PhaseStripVisualKind::EndBattlePhase { affected_players } => match affected_players {
+                Some(PhaseStripTarget::Opponent) => "Phase Strip • Opp End BP".to_string(),
+                Some(PhaseStripTarget::Both) => "Phase Strip • Both End BP".to_string(),
+                _ => "Phase Strip • End BP".to_string(),
+            },
+            PhaseStripVisualKind::CannotConductPhase {
+                target_phase,
+                turn_offset,
+                affected_players,
+            } => {
+                let who = match affected_players {
+                    PhaseStripTarget::Opponent => "Opp ",
+                    PhaseStripTarget::Both => "Both ",
+                    PhaseStripTarget::Player => "",
+                };
+                format!(
+                    "Phase Strip • {who}No {}{}",
+                    turn_offset.short_prefix(),
+                    target_phase.short_label()
+                )
+            }
+            PhaseStripVisualKind::AdvanceToPhase {
+                target_phase,
+                turn_offset,
                 ..
-            } => format!("Phase Strip • Skip {}", p.short_label()),
+            } => format!(
+                "Phase Strip • Jump to {}{}",
+                turn_offset.short_prefix(),
+                target_phase.short_label()
+            ),
             PhaseStripVisualKind::SkipPhase {
-                skips_whole_turn: true,
+                target_phase,
+                target_phase_is_any_main,
+                skips_whole_turn,
+                skip_count,
+                turn_offset,
                 ..
-            } => "Phase Strip • Skip Turn".to_string(),
-            PhaseStripVisualKind::SkipPhase { .. } => "Phase Strip • Skip Phase".to_string(),
+            } => {
+                let offset = turn_offset.short_prefix();
+                let count = skip_count
+                    .filter(|&c| c >= 2)
+                    .map(|c| format!("{c} "))
+                    .unwrap_or_default();
+                if skips_whole_turn {
+                    format!("Phase Strip • Skip {offset}Turn")
+                } else if target_phase_is_any_main {
+                    format!("Phase Strip • Skip {offset}{count}MP")
+                } else if let Some(p) = target_phase {
+                    format!("Phase Strip • Skip {offset}{count}{}", p.short_label())
+                } else {
+                    "Phase Strip • Skip Phase".to_string()
+                }
+            }
         },
         StepVisualChannel::ZoneBoard => {
-            if step.summon_mechanic == SummonMechanic::Token {
-                return if step.to_controller == TargetController::OpponentControl {
+            let mut base = if step.summon_mechanic == SummonMechanic::Token {
+                if step.to_controller == TargetController::OpponentControl {
                     "Token → Opp. Monster Zone".to_string()
                 } else {
                     "Token → Monster Zone".to_string()
-                };
-            }
-            if step.sub_detail == SubActionDetail::MoveMonsterZone {
-                return "Monster Zone (Column Shift)".to_string();
-            }
-            let from_str = format_zone_list(&step.from_zones, " / ");
-            if step.sub_detail == SubActionDetail::PlaceInFieldZone {
-                return format!("{from_str} → Field Zone");
-            }
-            if step.sub_detail == SubActionDetail::PlaceInPendulumZone {
-                return format!("{from_str} → Pendulum Scale (S/T 1 & 5)");
-            }
-            if step.sub_detail == SubActionDetail::AddToExtraDeckFaceUp {
-                return format!("{from_str} → Extra Deck (Face-Up)");
-            }
-            if step.sub_detail == SubActionDetail::TemporaryBanishUntilEndPhase {
-                return format!("{from_str} → Banished (Temp)");
-            }
-            if step.sub_detail == SubActionDetail::PlaceOnTopOrBottomOfDeck {
-                return if step.item_class == AffectedItemClass::TopOfDeck {
-                    format!("{from_str} → Deck (Top)")
-                } else {
-                    format!("{from_str} → Deck (Bottom/Order)")
-                };
-            }
-            if step.move_reason == Some(MoveReason::Attach)
-                || step.to_zone == Some(DuelZone::XyzMaterial)
-            {
-                return format!("{from_str} → Xyz Overlay");
-            }
-            if step.move_reason == Some(MoveReason::Detach) {
-                return "Xyz Overlay → GY".to_string();
-            }
-            if step.move_reason == Some(MoveReason::Equip) {
-                return format!("{from_str} → Spell/Trap (Equip)");
-            }
-            if let Some(tz) = step.to_zone {
-                if tz == DuelZone::MonsterZone
-                    && (step.summon_mechanic.is_extra_deck_summon()
-                        || (step.from_zones == [DuelZone::ExtraDeck]
-                            && step.move_reason == Some(MoveReason::SpecialSummon)))
-                {
-                    return format!("{from_str} → EMZ");
                 }
-                if step.is_face_down && tz == DuelZone::Banished {
-                    return format!("{from_str} → Banished (Face-Down)");
-                }
-                format!("{from_str} → {}", friendly_zone_name(tz))
+            } else if step.sub_detail == SubActionDetail::MoveMonsterZone {
+                "Monster Zone (Column Shift)".to_string()
             } else {
-                from_str
+                let from_str = format_zone_list(&step.from_zones, " / ");
+                if step.sub_detail == SubActionDetail::PlaceInFieldZone {
+                    format!("{from_str} → Field Zone")
+                } else if step.sub_detail == SubActionDetail::PlaceInPendulumZone {
+                    format!("{from_str} → Pendulum Scale (S/T 1 & 5)")
+                } else if step.sub_detail == SubActionDetail::AddToExtraDeckFaceUp {
+                    format!("{from_str} → Extra Deck (Face-Up)")
+                } else if step.sub_detail == SubActionDetail::TemporaryBanishUntilEndPhase {
+                    format!("{from_str} → Banished (Temp)")
+                } else if step.sub_detail == SubActionDetail::PlaceOnTopOrBottomOfDeck {
+                    if step.item_class == AffectedItemClass::TopOfDeck {
+                        format!("{from_str} → Deck (Top)")
+                    } else {
+                        format!("{from_str} → Deck (Bottom/Order)")
+                    }
+                } else if step.move_reason == Some(MoveReason::Attach)
+                    || step.to_zone == Some(DuelZone::XyzMaterial)
+                {
+                    format!("{from_str} → Xyz Overlay")
+                } else if step.move_reason == Some(MoveReason::Detach) {
+                    "Xyz Overlay → GY".to_string()
+                } else if step.move_reason == Some(MoveReason::Equip) {
+                    format!("{from_str} → Spell/Trap (Equip)")
+                } else if let Some(tz) = step.to_zone {
+                    if tz == DuelZone::MonsterZone
+                        && (step.summon_mechanic.is_extra_deck_summon()
+                            || (step.from_zones == [DuelZone::ExtraDeck]
+                                && step.move_reason == Some(MoveReason::SpecialSummon)))
+                    {
+                        format!("{from_str} → EMZ")
+                    } else if step.is_face_down && tz == DuelZone::Banished {
+                        format!("{from_str} → Banished (Face-Down)")
+                    } else {
+                        format!("{from_str} → {}", friendly_zone_name(tz))
+                    }
+                } else {
+                    from_str
+                }
+            };
+            if let Some(sched) = step.phase_timing.delayed_execution {
+                base.push_str(" • ⏱ ");
+                base.push_str(&sched.short_tag());
+            } else if let Some(exp) = step.phase_timing.duration_expiry {
+                base.push_str(" • ⌛ ");
+                base.push_str(&exp.short_tag());
             }
+            base
         }
     }
 }
@@ -7123,7 +7322,22 @@ pub(crate) const fn hud_timing_pill(timing: StepTiming) -> (&'static str, &'stat
 #[inline]
 pub(crate) const fn hud_conjunction_pill(
     conjunction: Option<ConjunctionKind>,
+    delayed_execution: Option<ScheduledPhaseSpec>,
 ) -> Option<(&'static str, &'static str)> {
+    if delayed_execution.is_some() {
+        return match conjunction {
+            Some(ConjunctionKind::Then) => Some((", then (Delayed • Sequential)", "delayed")),
+            Some(ConjunctionKind::AndIfYouDo) => {
+                Some((", and if you do (Delayed • A Required)", "delayed"))
+            }
+            Some(ConjunctionKind::Also) => Some((", also (Delayed • Independent)", "delayed")),
+            Some(ConjunctionKind::AlsoAfterThat) => {
+                Some((", also, after that (Delayed)", "delayed"))
+            }
+            Some(ConjunctionKind::And) => Some((", and (Delayed • Both)", "delayed")),
+            None => None,
+        };
+    }
     match conjunction {
         Some(ConjunctionKind::Then) => Some((", then (Sequential)", "seq")),
         Some(ConjunctionKind::AndIfYouDo) => Some((", and if you do (Same Time)", "sim")),
@@ -7280,12 +7494,16 @@ pub(crate) fn build_active_step_hud_model(
         format!("Step {local_start_1based} of {local_total}")
     };
 
+    let first_delayed = hud_visible_steps
+        .first()
+        .and_then(|(_, s)| s.phase_timing.delayed_execution);
     let is_simultaneous = hud_visible_steps.len() > 1
         && hud_visible_steps
             .first()
             .is_some_and(|(_, s)| s.timing == StepTiming::Resolution)
         && hud_visible_steps[1..].iter().all(|(_, s)| {
             s.timing == StepTiming::Resolution
+                && s.phase_timing.delayed_execution == first_delayed
                 && matches!(
                     s.conjunction,
                     Some(
@@ -7328,7 +7546,8 @@ pub(crate) fn build_active_step_hud_model(
             row_prior,
         );
         let (timing_label, timing_slug) = hud_timing_pill(step.timing);
-        let conjunction_pill = hud_conjunction_pill(step.conjunction);
+        let conjunction_pill =
+            hud_conjunction_pill(step.conjunction, step.phase_timing.delayed_execution);
         items.push(ActiveStepHudItem {
             global_step_idx,
             local_step_num,
@@ -7686,7 +7905,11 @@ fn effect_tab_badge_parts(
     recipe: &EffectRecipe,
 ) -> (&'static str, &'static str, Option<&'static str>) {
     if recipe.is_pendulum {
-        return ("Pendulum", "pendulum", None);
+        return (
+            "Pendulum",
+            "pendulum",
+            recipe.primary_window_badge().map(|(w_lbl, _)| w_lbl),
+        );
     }
     match (recipe.primary_window_badge(), recipe.location_badge()) {
         (Some((w_lbl, w_slug)), Some((l_lbl, _))) => {
@@ -7983,6 +8206,8 @@ pub(crate) enum TimelineConnectorKind {
     ConditionColon,
     /// Activation cost/target (`;`) transitioning into Resolution.
     CostSemicolon,
+    /// Delayed resolution phase transition (`⏱ EP`, `⏱ NEXT EP`, `⏱ OPP NEXT EP`, etc., `B4-15`).
+    DelayedPhase(ScheduledPhaseSpec),
     /// Sequential `then` (`ConjunctionKind::Then`).
     Then,
     /// Sequential `after that` (`ConjunctionKind::AlsoAfterThat`).
@@ -7995,14 +8220,17 @@ pub(crate) enum TimelineConnectorKind {
 
 impl TimelineConnectorKind {
     #[inline]
-    pub const fn label(self) -> &'static str {
+    pub fn label(self) -> std::borrow::Cow<'static, str> {
         match self {
-            Self::ConditionColon => ":",
-            Self::CostSemicolon => ";",
-            Self::Then => "then",
-            Self::AfterThat => "after that",
-            Self::ConjunctionAmp => "&",
-            Self::Arrow => "→",
+            Self::ConditionColon => std::borrow::Cow::Borrowed(":"),
+            Self::CostSemicolon => std::borrow::Cow::Borrowed(";"),
+            Self::DelayedPhase(sched) => {
+                std::borrow::Cow::Owned(format!("⏱ {}", sched.short_tag()))
+            }
+            Self::Then => std::borrow::Cow::Borrowed("then"),
+            Self::AfterThat => std::borrow::Cow::Borrowed("after that"),
+            Self::ConjunctionAmp => std::borrow::Cow::Borrowed("&"),
+            Self::Arrow => std::borrow::Cow::Borrowed("→"),
         }
     }
 
@@ -8011,6 +8239,7 @@ impl TimelineConnectorKind {
         match self {
             Self::ConditionColon => "colon",
             Self::CostSemicolon => "semicolon",
+            Self::DelayedPhase(_) => "delayed",
             Self::Then => "then",
             Self::AfterThat => "after-that",
             Self::ConjunctionAmp => "amp",
@@ -8019,14 +8248,23 @@ impl TimelineConnectorKind {
     }
 
     #[inline]
-    pub const fn tooltip(self) -> &'static str {
+    pub fn tooltip(self) -> std::borrow::Cow<'static, str> {
         match self {
-            Self::ConditionColon => "Activation condition (:)",
-            Self::CostSemicolon => "Cost or target resolves into effect (;)",
-            Self::Then => "Sequential conjunction: then (requires previous step)",
-            Self::AfterThat => "Sequential conjunction: also, after that",
-            Self::ConjunctionAmp => "Connected conjunction step",
-            Self::Arrow => "Next step in this effect",
+            Self::ConditionColon => std::borrow::Cow::Borrowed("Activation condition (:)"),
+            Self::CostSemicolon => {
+                std::borrow::Cow::Borrowed("Cost or target resolves into effect (;)")
+            }
+            Self::DelayedPhase(sched) => {
+                std::borrow::Cow::Owned(format!("Delayed resolution during {}", sched.short_tag()))
+            }
+            Self::Then => {
+                std::borrow::Cow::Borrowed("Sequential conjunction: then (requires previous step)")
+            }
+            Self::AfterThat => {
+                std::borrow::Cow::Borrowed("Sequential conjunction: also, after that")
+            }
+            Self::ConjunctionAmp => std::borrow::Cow::Borrowed("Connected conjunction step"),
+            Self::Arrow => std::borrow::Cow::Borrowed("Next step in this effect"),
         }
     }
 }
@@ -8042,6 +8280,7 @@ pub(crate) struct TimelineFrameItem {
     /// 1-based local step ordinal within the active effect's visible playthrough.
     pub local_start: usize,
     pub timing: StepTiming,
+    pub delayed_execution: Option<ScheduledPhaseSpec>,
     pub incoming_connector: Option<TimelineConnectorKind>,
 }
 
@@ -8057,7 +8296,7 @@ impl TimelineFrameItem {
 }
 
 /// Derives the PSCT connector between `prev_frame` and `next_frame` strictly from structured
-/// `StepTiming` and `ConjunctionKind` fields.
+/// `StepTiming`, `ScheduledPhaseSpec`, and `ConjunctionKind` fields.
 #[inline]
 pub(crate) fn derive_timeline_connector(
     visual_steps: &[VisualStep],
@@ -8080,6 +8319,11 @@ pub(crate) fn derive_timeline_connector(
     if prev_last.timing == StepTiming::Condition && next_first.timing != StepTiming::Condition {
         return TimelineConnectorKind::ConditionColon;
     }
+    if let Some(sched) = next_first.phase_timing.delayed_execution {
+        if prev_last.phase_timing.delayed_execution != Some(sched) {
+            return TimelineConnectorKind::DelayedPhase(sched);
+        }
+    }
 
     match next_first.conjunction {
         Some(ConjunctionKind::Then) => TimelineConnectorKind::Then,
@@ -8091,10 +8335,25 @@ pub(crate) fn derive_timeline_connector(
     }
 }
 
-/// Formats a local per-effect scrubber pill label (`Step 1` or `Steps 2–3 (Same Time)`).
+/// Formats a local per-effect scrubber pill label (`Step 1`, `Steps 2–3 (Same Time)`, or `Step 3 • EP`).
 #[inline]
-pub(crate) fn format_local_frame_pill_label(local_start_1based: usize, count: usize) -> String {
-    if count > 1 {
+pub(crate) fn format_local_frame_pill_label_with_phase(
+    local_start_1based: usize,
+    count: usize,
+    delayed_execution: Option<ScheduledPhaseSpec>,
+) -> String {
+    if let Some(sched) = delayed_execution {
+        let tag = sched.short_tag();
+        if count > 1 {
+            format!(
+                "Steps {}–{} • {tag}",
+                local_start_1based,
+                local_start_1based + count - 1
+            )
+        } else {
+            format!("Step {local_start_1based} • {tag}")
+        }
+    } else if count > 1 {
         format!(
             "Steps {}–{} (Same Time)",
             local_start_1based,
@@ -8103,6 +8362,13 @@ pub(crate) fn format_local_frame_pill_label(local_start_1based: usize, count: us
     } else {
         format!("Step {local_start_1based}")
     }
+}
+
+/// Formats a local per-effect scrubber pill label (`Step 1` or `Steps 2–3 (Same Time)`).
+#[inline]
+#[allow(dead_code)]
+pub(crate) fn format_local_frame_pill_label(local_start_1based: usize, count: usize) -> String {
+    format_local_frame_pill_label_with_phase(local_start_1based, count, None)
 }
 
 /// Builds connected per-effect timeline items with local `1..N` numbering and PSCT connectors.
@@ -8126,6 +8392,10 @@ pub(crate) fn build_timeline_items(
         let has_tb = slice
             .iter()
             .any(|s| s.sub_detail == SubActionDetail::TemporaryBanishUntilEndPhase);
+        let delayed_execution = slice
+            .iter()
+            .find(|s| !(has_tb && s.sub_detail == SubActionDetail::TemporaryBanishReturn))
+            .and_then(|s| s.phase_timing.delayed_execution);
         let visible_count = if has_tb {
             slice
                 .iter()
@@ -8142,6 +8412,7 @@ pub(crate) fn build_timeline_items(
             visible_count,
             local_start: local_cursor,
             timing,
+            delayed_execution,
             incoming_connector,
         });
         local_cursor += visible_count.max(1);
@@ -8815,13 +9086,21 @@ pub fn DuelBoardView(
                             let timing_slug = item.timing_slug();
                             let is_active_pill = (first_step..first_step + count)
                                 .any(|i| active_indices.contains(&i));
-                            let pill_cls = if is_active_pill {
-                                format!("filter-chip step-pill step-pill-{timing_slug} active")
+                            let delayed_cls = if item.delayed_execution.is_some() {
+                                " step-pill-delayed"
                             } else {
-                                format!("filter-chip step-pill step-pill-{timing_slug}")
+                                ""
                             };
-                            let label =
-                                format_local_frame_pill_label(item.local_start, item.visible_count);
+                            let pill_cls = if is_active_pill {
+                                format!("filter-chip step-pill step-pill-{timing_slug}{delayed_cls} active")
+                            } else {
+                                format!("filter-chip step-pill step-pill-{timing_slug}{delayed_cls}")
+                            };
+                            let label = format_local_frame_pill_label_with_phase(
+                                item.local_start,
+                                item.visible_count,
+                                item.delayed_execution,
+                            );
                             let indices_pill = Rc::clone(&visible_indices_rc);
                             let mut eff_sig = active_effect_span;
                             let mut filter_sig = branch_step_filter;
@@ -9835,15 +10114,16 @@ pub fn DuelBoardView(
                                                     width: "{bw}",
                                                     height: "18",
                                                     rx: "4",
-                                                    fill: "#0B1120",
-                                                    stroke: "{arc.stroke_color}",
-                                                    "stroke-width": "1.3",
+                                                    fill: if arc.is_delayed_execution { "#1C1406" } else { "#0B1120" },
+                                                    stroke: if arc.is_delayed_execution { "#F59E0B" } else { arc.stroke_color },
+                                                    "stroke-width": if arc.is_delayed_execution { "1.5" } else { "1.3" },
+                                                    "stroke-dasharray": if arc.is_delayed_execution { "3 2" } else { "none" },
                                                 }
                                                 text {
                                                     x: "{arc.badge_x}",
                                                     y: "{arc.badge_y + 3}",
                                                     "text-anchor": "middle",
-                                                    fill: "#F8FAFC",
+                                                    fill: if arc.is_delayed_execution { "#FEF3C7" } else { "#F8FAFC" },
                                                     "font-size": "8.5",
                                                     "font-weight": "800",
                                                     "{arc.badge_text}"
@@ -10258,11 +10538,15 @@ fn render_or_junction_hub_svg(junction: &DisjunctiveOrJunction) -> Element {
 /// board-wipe wave, face-down mid-flight flip, origin & destination VFX, temporary-banish
 /// boomerang, Equip energy tether, and converging Extra Deck / Ritual material trails).
 fn render_transition_vfx_svg(arc: &ArcTransition) -> Element {
-    let dash_array = match arc.kind {
-        TransitionVisualKind::XyzAttach => "5 3",
-        TransitionVisualKind::Equip => "7 3",
-        TransitionVisualKind::MoveColumn => "4 3",
-        _ => "6 4",
+    let dash_array = if arc.is_delayed_execution {
+        "3.5 3.5"
+    } else {
+        match arc.kind {
+            TransitionVisualKind::XyzAttach => "5 3",
+            TransitionVisualKind::Equip => "7 3",
+            TransitionVisualKind::MoveColumn => "4 3",
+            _ => "6 4",
+        }
     };
     let kind_slug = arc.kind.id_slug();
     rsx! {
@@ -10272,6 +10556,7 @@ fn render_transition_vfx_svg(arc: &ArcTransition) -> Element {
             "data-transition-kind": "{kind_slug}",
             "data-face-down": if arc.is_face_down { "true" } else { "false" },
             "data-board-wipe": if arc.is_board_wipe { "true" } else { "false" },
+            "data-delayed-execution": if arc.is_delayed_execution { "true" } else { "false" },
 
             // Origin mechanic VFX (skipped when the primary arc departs from an OR junction hub)
             if !arc.is_from_or_junction {
@@ -11626,8 +11911,43 @@ fn render_in_slot_effect_svg(pulse: &PulseIndicator) -> Element {
             } else {
                 {vfx_body}
             }
+            if pulse.is_temporary {
+                {render_temp_duration_pip_svg(pulse.cx, pulse.cy, pulse.stroke_color)}
+            }
             for (idx , &ex) in pulse.extra_slot_xs.iter().enumerate() {
-                g { key: "{pulse.key}-extra-vfx-{idx}", {render_single_slot_vfx_body(pulse, ex)} }
+                g { key: "{pulse.key}-extra-vfx-{idx}",
+                    {render_single_slot_vfx_body(pulse, ex)}
+                    if pulse.is_temporary {
+                        {render_temp_duration_pip_svg(ex, pulse.cy, pulse.stroke_color)}
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Shared corner clock pip rendered on every temporary in-slot VFX (`Stat`, `Negate`, `Level/Scale`,
+/// `Battle`, `Property/Copy`, `Position`) so temporary effects are visually distinct from permanent ones.
+fn render_temp_duration_pip_svg(cx: i32, cy: i32, color: &'static str) -> Element {
+    rsx! {
+        g {
+            class: "duel-temp-duration-pip",
+            transform: "translate({cx + 17}, {cy - 23})",
+            circle {
+                r: "5.5",
+                fill: "#0B1120",
+                stroke: "{color}",
+                "stroke-width": "1.1",
+            }
+            line {
+                class: "duel-anim-clock-sweep",
+                x1: "0",
+                y1: "0",
+                x2: "0",
+                y2: "-3.4",
+                stroke: "#F8FAFC",
+                "stroke-width": "1.1",
+                "stroke-linecap": "round",
             }
         }
     }
@@ -11660,26 +11980,6 @@ fn render_stat_vfx_svg(pulse: &PulseIndicator, cx: i32) -> Element {
                     values: if pulse.is_temporary { "0.35;0.92;0.35" } else { "0.65;1;0.65" },
                     dur: "1.35s",
                     "repeatCount": "indefinite",
-                }
-            }
-            if pulse.is_temporary {
-                g { class: "duel-temp-duration-pip", transform: "translate(17, -23)",
-                    circle {
-                        r: "5.5",
-                        fill: "#0B1120",
-                        stroke: "{color}",
-                        "stroke-width": "1.1",
-                    }
-                    line {
-                        class: "duel-anim-clock-sweep",
-                        x1: "0",
-                        y1: "0",
-                        x2: "0",
-                        y2: "-3.4",
-                        stroke: "#F8FAFC",
-                        "stroke-width": "1.1",
-                        "stroke-linecap": "round",
-                    }
                 }
             }
 
@@ -15209,30 +15509,52 @@ fn render_center_stage_svg(cs: &CenterStageOverlay) -> Element {
     }
 }
 
-/// Computes the skip-over jump arc horizontal span `(from_x, to_x)` and SVG path `d` for
-/// `PHASE_STRIP_HUD`, if a phase skip, whole-turn skip, or End Battle Phase is active.
+/// Computes the skip-over or fast-forward jump arc horizontal span `(from_x, to_x)` and SVG path `d` for
+/// `PHASE_STRIP_HUD`, if a phase skip, whole-turn skip, advance-to-phase, or End Battle Phase is active.
 fn compute_phase_strip_jump_arc(ps: &PhaseStripState) -> Option<(i32, i32, String)> {
     let hud = PHASE_STRIP_HUD;
     if ps.skips_whole_turn {
-        let from_x = phase_pill_cx(DuelPhase::Draw);
-        let to_x = phase_pill_cx(DuelPhase::End);
+        // Vault cleanly past both outer pills (`DP` and `EP`) so the arrowhead never lands inside `EP`.
+        let from_x = hud.x + 8;
+        let to_x = hud.x + hud.w - 8;
         Some((
             from_x,
             to_x,
             format!("M {from_x} 638 Q {} 614 {to_x} 638", hud.cx),
         ))
-    } else if let Some(skip_p) = ps.skipped_phase {
-        let idx = skip_p.index();
-        let from_x = if idx > 0 {
-            phase_pill_cx(DuelPhase::ALL[idx - 1])
+    } else if !ps.skipped_phases.is_empty() {
+        let min_idx = ps
+            .skipped_phases
+            .iter()
+            .map(|p| p.index())
+            .min()
+            .unwrap_or(0);
+        let max_idx = ps
+            .skipped_phases
+            .iter()
+            .map(|p| p.index())
+            .max()
+            .unwrap_or(min_idx);
+        let from_x = if min_idx > 0 {
+            phase_pill_cx(DuelPhase::ALL[min_idx - 1])
         } else {
             hud.x + 8
         };
-        let to_x = if idx + 1 < 6 {
-            phase_pill_cx(DuelPhase::ALL[idx + 1])
+        let to_x = if max_idx + 1 < 6 {
+            phase_pill_cx(DuelPhase::ALL[max_idx + 1])
         } else {
             hud.x + hud.w - 8
         };
+        let mid_x = (from_x + to_x) / 2;
+        Some((
+            from_x,
+            to_x,
+            format!("M {from_x} 638 Q {mid_x} 615 {to_x} 638"),
+        ))
+    } else if let Some((adv_p, _)) = ps.advance_to_phase {
+        // Fast-forward arc landing cleanly ON the destination phase pill (e.g. `Mischief of the Time Goddess` -> `BP`).
+        let from_x = hud.x + 8;
+        let to_x = phase_pill_cx(adv_p);
         let mid_x = (from_x + to_x) / 2;
         Some((
             from_x,
@@ -15268,21 +15590,48 @@ fn compute_phase_strip_clock_pos(ps: &PhaseStripState, phase: DuelPhase) -> (i32
     }
 }
 
+/// Computes `(x, y, text_anchor)` for a delayed turn-offset micro-badge (`+1`, `2ND`, `3RD`),
+/// flipping to the left of the clock whenever right-placement would approach or cross `PHASE_STRIP_HUD`'s
+/// right border (`B1-11`, `B2-13`).
+fn compute_delayed_micro_pos(
+    clock_cx: i32,
+    clock_cy: i32,
+    hud_right: i32,
+) -> (i32, i32, &'static str) {
+    if clock_cx + 22 > hud_right {
+        (clock_cx - 10, clock_cy + 2, "end")
+    } else {
+        (clock_cx + 10, clock_cy + 2, "start")
+    }
+}
+
 /// Renders the compact 6-phase Turn / Phase Strip (`DP · SP · MP1 · BP · MP2 · EP`) with
-/// animated skip-over jump arcs (`SkipPhaseOrTurn` / `EndBattlePhase`) and pulsing delayed
-/// resolution clock markers (`Standby Phase` / `End Phase`).
+/// separated visual treatments for Skip/Lock/End BP (crimson), Advance-To (emerald),
+/// Delayed Execution (amber clock + offset micro-badge), Temporary Expiry (teal hourglass/return),
+/// and Activation Phase Window (sky/indigo diamond).
 fn render_phase_strip_svg(ps: &PhaseStripState) -> Element {
     let hud = PHASE_STRIP_HUD;
-    let is_skip_or_end = ps.skipped_phase.is_some()
+    let is_skip_lock_or_end = !ps.skipped_phases.is_empty()
+        || !ps.cannot_conduct_phases.is_empty()
         || ps.skips_whole_turn
-        || ps.ends_battle_phase
-        || ps.affected_players.is_some();
-    let stroke_col = if is_skip_or_end {
-        "#FB7185"
-    } else if ps.delayed_phase.is_some() {
-        "#F59E0B"
+        || ps.ends_battle_phase;
+    let is_advance = ps.advance_to_phase.is_some();
+    let has_delayed = !ps.delayed_executions.is_empty();
+    let has_expiry = ps.duration_expiry.is_some();
+    let has_window = ps.activation_window.is_some();
+
+    let (stroke_col, header_fill) = if is_skip_lock_or_end {
+        ("#FB7185", "#FDA4AF")
+    } else if is_advance {
+        ("#34D399", "#A7F3D0")
+    } else if has_delayed {
+        ("#F59E0B", "#FDE68A")
+    } else if has_expiry {
+        ("#22D3EE", "#A5F3FC")
+    } else if has_window {
+        ("#38BDF8", "#BAE6FD")
     } else {
-        "#274463"
+        ("#274463", "#94A3B8")
     };
     let header_txt = if ps.header_label.is_empty() {
         "TURN PHASES"
@@ -15291,14 +15640,28 @@ fn render_phase_strip_svg(ps: &PhaseStripState) -> Element {
     };
 
     let jump_arc_path = compute_phase_strip_jump_arc(ps).map(|(_, _, d)| d);
+    let jump_arc_stroke = if is_advance && !is_skip_lock_or_end {
+        "#34D399"
+    } else {
+        "#FB7185"
+    };
     let header_clock_docked = ps
-        .delayed_phase
-        .is_some_and(|dp| compute_phase_strip_clock_pos(ps, dp).2);
-    let header_text_x = if header_clock_docked {
+        .delayed_executions
+        .iter()
+        .any(|d| compute_phase_strip_clock_pos(ps, d.phase).2);
+    let docked_has_micro = header_clock_docked
+        && ps
+            .delayed_executions
+            .iter()
+            .any(|d| d.turn_offset.micro_badge().is_some());
+    let header_text_x = if docked_has_micro {
+        hud.cx - 16
+    } else if header_clock_docked {
         hud.cx - 8
     } else {
         hud.cx
     };
+    let expiry_phase = ps.duration_expiry.and_then(|e| e.phase());
 
     rsx! {
         g {
@@ -15331,10 +15694,10 @@ fn render_phase_strip_svg(ps: &PhaseStripState) -> Element {
                 x: "{header_text_x}",
                 y: "{hud.y + 12}",
                 "text-anchor": "middle",
-                fill: if is_skip_or_end { "#FDA4AF" } else if ps.delayed_phase.is_some() { "#FDE68A" } else { "#94A3B8" },
-                "font-size": "7.5",
+                fill: "{header_fill}",
+                "font-size": "7.2",
                 "font-weight": "800",
-                "letter-spacing": "0.06em",
+                "letter-spacing": "0.05em",
                 "{header_txt}"
             }
 
@@ -15344,9 +15707,45 @@ fn render_phase_strip_svg(ps: &PhaseStripState) -> Element {
                     let px_center = phase_pill_cx(phase);
                     let px = px_center - 13;
                     let py = 639;
-                    let is_skipped = ps.skips_whole_turn || ps.skipped_phase == Some(phase);
+                    let is_skipped = ps.skips_whole_turn
+                        || ps.skipped_phases.contains(&phase)
+                        || (ps.skipped_any_main
+                            && matches!(phase, DuelPhase::Main1 | DuelPhase::Main2));
+                    let is_locked = ps.cannot_conduct_phases.contains(&phase);
                     let is_ended_bp = ps.ends_battle_phase && phase == DuelPhase::Battle;
-                    let is_delayed = ps.delayed_phase == Some(phase);
+                    let is_adv_target = ps.advance_to_phase.is_some_and(|(ap, _)| ap == phase);
+                    let delayed_spec = ps
+                        .delayed_executions
+                        .iter()
+                        .find(|d| {
+                            d.phase == phase
+                                || (d.phase == DuelPhase::Main1
+                                    && d.is_any_main
+                                    && phase == DuelPhase::Main2)
+                        })
+                        .copied();
+                    let is_delayed = delayed_spec.is_some();
+                    let is_expiry_pill = !is_delayed
+                        && (expiry_phase == Some(phase)
+                            || matches!(
+                                ps.duration_expiry,
+                                Some(DurationExpirySpec::Phase(sp))
+                                    if sp.phase == DuelPhase::Main1
+                                        && sp.is_any_main
+                                        && phase == DuelPhase::Main2
+                            ));
+                    let is_window_pill = !is_delayed
+                        && !is_expiry_pill
+                        && !is_adv_target
+                        && !is_skipped
+                        && !is_locked
+                        && !is_ended_bp
+                        && ps.activation_window.is_some_and(|w| {
+                            w.phase == phase
+                                || (w.phase == DuelPhase::Main1
+                                    && w.is_any_main
+                                    && phase == DuelPhase::Main2)
+                        });
                     let (clock_cx, clock_cy, clock_docked) = compute_phase_strip_clock_pos(ps, phase);
                     let clock_r = if clock_docked { "5.2" } else { "6.5" };
                     let clock_pulse_vals = if clock_docked { "5;7.8;5" } else { "6;11;6" };
@@ -15360,13 +15759,21 @@ fn render_phase_strip_svg(ps: &PhaseStripState) -> Element {
                     } else {
                         format!("{:.1}", f64::from(clock_cy) - 4.5)
                     };
-                    let (pill_fill, pill_stroke, pill_text) = if is_skipped || is_ended_bp {
+                    let delayed_micro = delayed_spec.and_then(|d| d.turn_offset.micro_badge());
+                    let (pill_fill, pill_stroke, pill_text) = if is_skipped || is_locked || is_ended_bp {
                         ("#3B0A18", "#FB7185", "#FDA4AF")
+                    } else if is_adv_target {
+                        ("#062E22", "#34D399", "#A7F3D0")
                     } else if is_delayed {
                         ("#311C06", "#F59E0B", "#FDE68A")
+                    } else if is_expiry_pill {
+                        ("#082B36", "#22D3EE", "#A5F3FC")
+                    } else if is_window_pill {
+                        ("#0A2540", "#38BDF8", "#BAE6FD")
                     } else {
                         ("rgba(15, 23, 42, 0.88)", "#334155", "#94A3B8")
                     };
+                    let is_lit = is_skipped || is_locked || is_ended_bp || is_adv_target || is_delayed || is_expiry_pill || is_window_pill;
                     rsx! {
                         g { key: "phase-pill-{phase.short_label()}",
                             rect {
@@ -15377,7 +15784,7 @@ fn render_phase_strip_svg(ps: &PhaseStripState) -> Element {
                                 rx: "3.5",
                                 fill: "{pill_fill}",
                                 stroke: "{pill_stroke}",
-                                "stroke-width": if is_skipped || is_ended_bp || is_delayed { "1.5" } else { "1" },
+                                "stroke-width": if is_lit { "1.5" } else { "1" },
                             }
                             text {
                                 x: "{px_center}",
@@ -15410,6 +15817,27 @@ fn render_phase_strip_svg(ps: &PhaseStripState) -> Element {
                                     "stroke-opacity": "0.85",
                                 }
                             }
+                            // Crimson Prohibition Ring/Slash for CannotConductPhase
+                            if is_locked && !is_skipped {
+                                circle {
+                                    cx: "{px_center}",
+                                    cy: "{py + 10}",
+                                    r: "7.5",
+                                    fill: "none",
+                                    stroke: "#F43F5E",
+                                    "stroke-width": "1.5",
+                                    "stroke-opacity": "0.9",
+                                }
+                                line {
+                                    x1: "{px_center - 5}",
+                                    y1: "{py + 5}",
+                                    x2: "{px_center + 5}",
+                                    y2: "{py + 15}",
+                                    stroke: "#F43F5E",
+                                    "stroke-width": "1.5",
+                                    "stroke-opacity": "0.9",
+                                }
+                            }
                             // End Battle Phase Stop-Gate Bar
                             if is_ended_bp {
                                 line {
@@ -15422,7 +15850,40 @@ fn render_phase_strip_svg(ps: &PhaseStripState) -> Element {
                                     "stroke-linecap": "round",
                                 }
                             }
-                            // Pulsing Delayed Resolution Clock Marker (docks in header corner when a skip arc crosses this pill)
+                            // Emerald Fast-Forward Marker for AdvanceToPhase (offset cleanly above the jump-arc landing at y=638)
+                            if is_adv_target {
+                                text {
+                                    x: "{px_center}",
+                                    y: "{py - 13}",
+                                    "text-anchor": "middle",
+                                    fill: "#34D399",
+                                    "font-size": "7",
+                                    "font-weight": "900",
+                                    ">>"
+                                }
+                            }
+                            // Teal Return/Expiry Marker for Temporary Duration Expiry
+                            if is_expiry_pill {
+                                text {
+                                    x: "{px_center}",
+                                    y: "{py - 3}",
+                                    "text-anchor": "middle",
+                                    fill: "#22D3EE",
+                                    "font-size": "7.5",
+                                    "font-weight": "900",
+                                    "↩"
+                                }
+                            }
+                            // Sky/Indigo Trigger Diamond for Activation Phase Window
+                            if is_window_pill {
+                                polygon {
+                                    points: "{px_center},{py - 8} {px_center + 4},{py - 4} {px_center},{py} {px_center - 4},{py - 4}",
+                                    fill: "#0EA5E9",
+                                    stroke: "#BAE6FD",
+                                    "stroke-width": "0.8",
+                                }
+                            }
+                            // Pulsing Delayed Resolution Clock Marker + optional turn-offset micro-badge (`+1`, `2ND`, `3RD`)
                             if is_delayed {
                                 g { class: "phase-delayed-clock",
                                     circle {
@@ -15475,6 +15936,27 @@ fn render_phase_strip_svg(ps: &PhaseStripState) -> Element {
                                         "stroke-width": "1.1",
                                         "stroke-linecap": "round",
                                     }
+                                    if let Some(mb) = delayed_micro {
+                                        {
+                                            let (mb_x, mb_y, mb_anchor) = compute_delayed_micro_pos(
+                                                clock_cx,
+                                                clock_cy,
+                                                hud.x + hud.w,
+                                            );
+                                            rsx! {
+                                                text {
+                                                    x: "{mb_x}",
+                                                    y: "{mb_y}",
+                                                    "text-anchor": "{mb_anchor}",
+                                                    fill: "#FDE68A",
+                                                    "font-size": "6.2",
+                                                    "font-family": "monospace",
+                                                    "font-weight": "900",
+                                                    "{mb}"
+                                                }
+                                            }
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -15482,21 +15964,21 @@ fn render_phase_strip_svg(ps: &PhaseStripState) -> Element {
                 }
             }
 
-            // Animated Skip-Over Jump Arc
+            // Animated Skip-Over or Fast-Forward Jump Arc
             if let Some(arc_d) = jump_arc_path {
                 path {
                     d: "{arc_d}",
                     fill: "none",
-                    stroke: "#FB7185",
+                    stroke: "{jump_arc_stroke}",
                     "stroke-width": "2.2",
                     "stroke-dasharray": "4 2.5",
-                    "marker-end": "url(#arrow-burn)",
+                    "marker-end": if is_advance && !is_skip_lock_or_end { "url(#arrow-summon)" } else { "url(#arrow-burn)" },
                 }
                 circle {
                     class: "duel-kinetic-layer",
                     r: "3.4",
                     fill: "#FEF08A",
-                    stroke: "#F43F5E",
+                    stroke: "{jump_arc_stroke}",
                     "stroke-width": "1.2",
                     animateMotion {
                         dur: "1.15s",
@@ -15926,6 +16408,7 @@ mod tests {
             targets_field_spell_zone: false,
             is_summon_time_stat_setter: false,
             stat_axis: StatAxis::Unknown,
+            starts_new_sentence: false,
         }
     }
 
@@ -19668,9 +20151,10 @@ mod tests {
         assert_eq!(snatch_ov.opp_lp.mood, LpHudMood::Heal);
         assert_eq!(snatch_ov.opp_lp.delta_label.as_deref(), Some("+1000 LP"));
         assert_eq!(
-            snatch_ov.phase_strip.delayed_phase,
+            snatch_ov.phase_strip.activation_window.map(|w| w.phase),
             Some(DuelPhase::Standby)
         );
+        assert!(snatch_ov.phase_strip.delayed_executions.is_empty());
         assert!(snatch_ov.phase_strip.active);
         assert_all_badges_collision_free(&snatch_ov);
 
@@ -19903,7 +20387,7 @@ mod tests {
         assert!(compute_active_zone_states(&am_steps).is_empty());
         assert!(am_ov.pulses.is_empty());
         assert!(am_ov.phase_strip.active);
-        assert_eq!(am_ov.phase_strip.skipped_phase, Some(DuelPhase::Main1));
+        assert_eq!(am_ov.phase_strip.skipped_phases, vec![DuelPhase::Main1]);
         assert_eq!(
             am_ov.phase_strip.affected_players,
             Some(PhaseStripTarget::Opponent)
@@ -19927,9 +20411,12 @@ mod tests {
             .collect();
         let world_ov = build_board_overlays(&world_skip);
         assert!(world_ov.phase_strip.skips_whole_turn);
-        assert_eq!(world_ov.phase_strip.skipped_phase, None);
+        assert!(world_ov.phase_strip.skipped_phases.is_empty());
         assert_eq!(world_ov.phase_strip.header_label, "OPP SKIP TURN");
-        assert_eq!(world_ov.phase_strip.delayed_phase, Some(DuelPhase::End));
+        assert_eq!(
+            world_ov.phase_strip.activation_window.map(|w| w.phase),
+            Some(DuelPhase::End)
+        );
         let (clk_x, clk_y, clk_docked) =
             compute_phase_strip_clock_pos(&world_ov.phase_strip, DuelPhase::End);
         assert!(
@@ -20048,8 +20535,8 @@ mod tests {
         assert!(compute_active_zone_states(&bf_end).is_empty());
         assert!(bf_ov.phase_strip.active);
         assert!(bf_ov.phase_strip.ends_battle_phase);
-        assert_eq!(
-            bf_ov.phase_strip.skipped_phase, None,
+        assert!(
+            bf_ov.phase_strip.skipped_phases.is_empty(),
             "EndBattlePhase must leave MP2 unskipped"
         );
         let (bp_arc_from, bp_arc_to, _) = compute_phase_strip_jump_arc(&bf_ov.phase_strip)
@@ -20408,7 +20895,7 @@ mod tests {
         assert_eq!(rg_steps.len(), 2);
         let rg_ov = build_board_overlays(&rg_steps);
         assert!(rg_ov.phase_strip.active);
-        assert_eq!(rg_ov.phase_strip.skipped_phase, Some(DuelPhase::Draw));
+        assert_eq!(rg_ov.phase_strip.skipped_phases, vec![DuelPhase::Draw]);
         assert!(compute_phase_strip_jump_arc(&rg_ov.phase_strip).is_some());
 
         // 14. End-to-end board overlay checks for post-nominal symmetric heal (Rain of Mercy,
@@ -20460,12 +20947,13 @@ mod tests {
             .collect();
         let mp_ov = build_board_overlays(&mp_skip);
         assert!(mp_ov.phase_strip.active);
-        assert_eq!(mp_ov.phase_strip.skipped_phase, Some(DuelPhase::Main1));
+        assert_eq!(mp_ov.phase_strip.skipped_phases, vec![DuelPhase::Main1]);
+        assert!(mp_ov.phase_strip.skipped_any_main);
         assert_eq!(
             mp_ov.phase_strip.affected_players,
             Some(PhaseStripTarget::Opponent)
         );
-        assert_eq!(mp_ov.phase_strip.header_label, "OPP SKIP: MP1");
+        assert_eq!(mp_ov.phase_strip.header_label, "OPP SKIP: NEXT MP");
         let (mp_from, mp_to, _) = compute_phase_strip_jump_arc(&mp_ov.phase_strip)
             .expect("Master Peace bare Main Phase skip must emit SP -> BP skip-over arc");
         assert_eq!(
@@ -21186,12 +21674,12 @@ mod tests {
             assert!(seen_slugs.insert(p.kind.id_slug()));
 
             let mut temp_step = perm_step;
-            temp_step.phase_timing.delayed_phase = Some(DuelPhase::End);
+            temp_step.phase_timing.duration_expiry = Some(DurationExpirySpec::EndOfCurrentTurn);
             let temp_ov = build_board_overlays(&[temp_step]);
             assert_eq!(temp_ov.pulses.len(), 1);
             assert!(
                 temp_ov.pulses[0].is_temporary,
-                "{detail:?} with delayed_phase must flag is_temporary = true"
+                "{detail:?} with duration_expiry must flag is_temporary = true"
             );
         }
 
@@ -23803,7 +24291,9 @@ mod tests {
             );
             omega_step.affected_controller = TargetController::OpponentControl;
             omega_step.sub_detail = SubActionDetail::TemporaryBanishUntilEndPhase;
-            omega_step.phase_timing.delayed_phase = Some(DuelPhase::Standby);
+            omega_step.phase_timing.duration_expiry = Some(DurationExpirySpec::Phase(
+                ScheduledPhaseSpec::simple(DuelPhase::Standby),
+            ));
             omega_step.is_face_down = true;
             let ov = build_board_overlays(&[omega_step]);
             assert_eq!(ov.arcs.len(), 3);
@@ -32180,6 +32670,780 @@ mod tests {
             "Mecha Phantom Beast Auroradon",
             CardType::MONSTER | CardType::EFFECT | CardType::LINK,
             "2+ Machine monsters\nIf this card is Link Summoned: You can activate this effect; Special Summon 3 \"Mecha Phantom Beast Tokens\" (Machine/WIND/Level 3/ATK 0/DEF 0), also you cannot Link Summon for the rest of this turn. Once per turn: You can Tribute up to 3 monsters, then apply 1 of these effects, based on the number Tributed;\n● 1: Destroy 1 card on the field.\n● 2: Special Summon 1 \"Mecha Phantom Beast\" monster from your Deck.\n● 3: Add 1 Trap from your GY to your hand.",
+        );
+    }
+
+    #[test]
+    fn test_temporal_bucket1_visualizer_invariants() {
+        use ygo_psct_core::visualizer::{PhaseBoundary, PhaseTurnOwner};
+
+        // B1-09: Multi-phase delayed slice header always reflects every highlighted delayed phase.
+        let mut s_sp = make_step(
+            StepTiming::Resolution,
+            ActionKind::Move,
+            Some(MoveReason::Return),
+            vec![DuelZone::GY],
+            Some(DuelZone::Hand),
+            CountSpec::Exact(1),
+        );
+        s_sp.phase_timing.delayed_execution = Some(ScheduledPhaseSpec::simple(DuelPhase::Standby));
+        let mut s_ep = make_step(
+            StepTiming::Resolution,
+            ActionKind::Move,
+            Some(MoveReason::Banish),
+            vec![DuelZone::GY],
+            Some(DuelZone::Banished),
+            CountSpec::Exact(1),
+        );
+        s_ep.phase_timing.delayed_execution = Some(ScheduledPhaseSpec {
+            phase: DuelPhase::End,
+            is_any_main: false,
+            boundary: PhaseBoundary::During,
+            turn_owner: PhaseTurnOwner::Opponent,
+            turn_offset: TurnOffset::NextTurn,
+            is_recurring: false,
+        });
+        let multi_ov = build_board_overlays(&[s_sp, s_ep]);
+        assert_eq!(multi_ov.phase_strip.delayed_executions.len(), 2);
+        assert_eq!(
+            multi_ov.phase_strip.header_label,
+            "DELAYED: SP · OPP NEXT EP"
+        );
+
+        // B1-10: is_temporary driven by duration_expiry, NOT delayed_execution or activation_window.
+        let veiler = ygo_psct_core::compile_card_text(
+            "During your opponent's Main Phase (Quick Effect): You can send this card from your hand to the GY, then target 1 Effect Monster your opponent controls; negate the effects of that face-up monster your opponent controls, until the end of this turn.",
+            Some(CardType::MONSTER | CardType::EFFECT | CardType::TUNER),
+            None,
+        );
+        let veiler_neg: Vec<VisualStep> = veiler
+            .all_visual_steps()
+            .into_iter()
+            .filter(|s| s.action == ActionKind::Negate)
+            .cloned()
+            .collect();
+        let veiler_ov = build_board_overlays(&veiler_neg);
+        assert!(veiler_ov.pulses.iter().all(|p| p.is_temporary));
+        assert!(
+            !veiler_ov.phase_strip.header_label.starts_with("DELAYED:"),
+            "Effect Veiler must not show DELAYED header: {:?}",
+            veiler_ov.phase_strip.header_label
+        );
+        assert_eq!(veiler_ov.phase_strip.header_label, "UNTIL: TURN END");
+
+        let d_tactics = ygo_psct_core::compile_card_text(
+            "During the Standby Phase: You can have all \"HERO\" monsters you control gain 400 ATK (even if this card leaves the field).",
+            Some(CardType::TRAP | CardType::CONTINUOUS),
+            None,
+        );
+        let dt_steps: Vec<VisualStep> = d_tactics.all_visual_steps().into_iter().cloned().collect();
+        let dt_ov = build_board_overlays(&dt_steps);
+        assert!(
+            dt_ov.pulses.iter().all(|p| !p.is_temporary),
+            "D - Tactics permanent Standby ATK gain must NOT be marked is_temporary"
+        );
+        assert_eq!(dt_ov.phase_strip.header_label, "WINDOW: SP");
+
+        // B1-11: Raider's Knight & The Gaze of Timaeus immediate frames stay clean; delayed frames show turn offset/owner.
+        let rk = ygo_psct_core::compile_card_text(
+            "2 Level 4 DARK monsters\nYou can detach 1 material from this card; Special Summon from your Extra Deck, 1 \"The Phantom Knights\", \"Raidraptor\", or \"Xyz Dragon\" Xyz Monster that is 1 Rank higher or lower than this card, by using this face-up card you control as material, but destroy it during your opponent's next End Phase.",
+            Some(CardType::MONSTER | CardType::EFFECT | CardType::XYZ),
+            None,
+        );
+        let rk_steps: Vec<VisualStep> = rk.all_visual_steps().into_iter().cloned().collect();
+        let rk_frames = build_conjunction_playback_frames(&rk_steps);
+        let rk_ss_frame = rk_frames
+            .iter()
+            .find(|f| {
+                f.steps
+                    .iter()
+                    .any(|s| s.move_reason == Some(MoveReason::SpecialSummon))
+            })
+            .expect("Raider's Knight SS frame");
+        let rk_ss_ov = build_board_overlays(&rk_ss_frame.steps);
+        assert!(
+            !rk_ss_ov.phase_strip.active,
+            "Raider's Knight immediate Xyz Summon frame must NOT activate Phase Strip: {:?}",
+            rk_ss_ov.phase_strip
+        );
+        let rk_des_frame = rk_frames
+            .iter()
+            .find(|f| {
+                f.steps
+                    .iter()
+                    .any(|s| s.move_reason == Some(MoveReason::Destroy))
+            })
+            .expect("Raider's Knight Destroy frame");
+        let rk_des_ov = build_board_overlays(&rk_des_frame.steps);
+        assert_eq!(rk_des_ov.phase_strip.header_label, "DELAYED: OPP NEXT EP");
+        assert!(
+            rk_des_ov
+                .arcs
+                .iter()
+                .any(|a| a.is_delayed_execution && a.badge_text.starts_with("⏱ OPP NEXT EP •")),
+            "Raider's Knight delayed Destroy arrow must carry delayed badge prefix: {:?}",
+            rk_des_ov
+                .arcs
+                .iter()
+                .map(|a| &a.badge_text)
+                .collect::<Vec<_>>()
+        );
+
+        let gaze = ygo_psct_core::compile_card_text(
+            "Target 1 \"Dark Magician\" or \"Dark Magician Girl\" in your field or GY; Fusion Summon 1 Fusion Monster from your Extra Deck that mentions that monster as material, by shuffling it into the Deck as material (this is treated as a Fusion Summon with \"The Eye of Timaeus\"), but banish it during the End Phase of the next turn.",
+            Some(CardType::SPELL | CardType::QUICKPLAY),
+            None,
+        );
+        let gaze_steps: Vec<VisualStep> = gaze.all_visual_steps().into_iter().cloned().collect();
+        let gaze_frames = build_conjunction_playback_frames(&gaze_steps);
+        let gaze_fusion_frame = gaze_frames
+            .iter()
+            .find(|f| {
+                f.steps
+                    .iter()
+                    .any(|s| s.move_reason == Some(MoveReason::SpecialSummon))
+            })
+            .expect("Gaze of Timaeus Fusion frame");
+        let gaze_fusion_ov = build_board_overlays(&gaze_fusion_frame.steps);
+        assert!(
+            !gaze_fusion_ov.phase_strip.active,
+            "The Gaze of Timaeus Fusion Summon frame must NOT activate Phase Strip"
+        );
+        let gaze_banish_frame = gaze_frames
+            .iter()
+            .find(|f| {
+                f.steps
+                    .iter()
+                    .any(|s| s.move_reason == Some(MoveReason::Banish))
+            })
+            .expect("Gaze of Timaeus Banish frame");
+        let gaze_banish_ov = build_board_overlays(&gaze_banish_frame.steps);
+        assert_eq!(gaze_banish_ov.phase_strip.header_label, "DELAYED: NEXT EP");
+
+        // B1-11: PSY-Framelord Omega temporary banish shows "NEXT SP ↩" sub-zone return pill.
+        let omega = ygo_psct_core::compile_card_text(
+            "1 Tuner + 1+ non-Tuner monsters\nOnce per turn, during the Main Phase (Quick Effect): You can banish both this face-up card from the field and 1 random card from your opponent's hand, face-up, until your next Standby Phase.",
+            Some(CardType::MONSTER | CardType::EFFECT | CardType::SYNCHRO),
+            None,
+        );
+        let omega_steps: Vec<VisualStep> = omega.all_visual_steps().into_iter().cloned().collect();
+        let omega_ov = build_board_overlays(&omega_steps[..1]);
+        assert!(
+            omega_ov
+                .sub_zone_indicators
+                .iter()
+                .any(|ind| ind.label == "NEXT SP ↩"),
+            "PSY-Framelord Omega must render 'NEXT SP ↩' sub-zone pill, got: {:?}",
+            omega_ov
+                .sub_zone_indicators
+                .iter()
+                .map(|i| i.label.as_ref())
+                .collect::<Vec<_>>()
+        );
+
+        // B1-12: Whole-turn skip vaults past DP and EP; AdvanceToPhase lands on BP with no red X.
+        let ptolemaeus = ygo_psct_core::compile_card_text(
+            "You can detach 7 materials from this card; skip your opponent's next turn.",
+            Some(CardType::MONSTER | CardType::EFFECT | CardType::XYZ),
+            None,
+        );
+        let pt_skip: Vec<VisualStep> = ptolemaeus
+            .all_visual_steps()
+            .into_iter()
+            .filter(|s| s.sub_detail == SubActionDetail::SkipPhaseOrTurn)
+            .cloned()
+            .collect();
+        let pt_ov = build_board_overlays(&pt_skip);
+        let (pt_from, pt_to, _) =
+            compute_phase_strip_jump_arc(&pt_ov.phase_strip).expect("whole turn skip arc");
+        assert!(pt_from < phase_pill_cx(DuelPhase::Draw));
+        assert!(pt_to > phase_pill_cx(DuelPhase::End));
+
+        let mischief = ygo_psct_core::compile_card_text(
+            "At the end of your Battle Phase: Send this card to the GY, also, immediately after this effect resolves, skip to the start of the Battle Phase of your next turn.",
+            Some(CardType::SPELL | CardType::QUICKPLAY),
+            None,
+        );
+        let mis_adv: Vec<VisualStep> = mischief
+            .all_visual_steps()
+            .into_iter()
+            .filter(|s| s.sub_detail == SubActionDetail::AdvanceToPhase)
+            .cloned()
+            .collect();
+        let mis_ov = build_board_overlays(&mis_adv);
+        assert_eq!(mis_ov.phase_strip.header_label, "JUMP TO: NEXT BP");
+        assert!(mis_ov.phase_strip.skipped_phases.is_empty());
+        let (_, adv_to, _) =
+            compute_phase_strip_jump_arc(&mis_ov.phase_strip).expect("advance to phase arc");
+        assert_eq!(adv_to, phase_pill_cx(DuelPhase::Battle));
+
+        // yoj.5 #6 & yoj.6 #7: Delayed micro-badge geometry stays strictly inside PHASE_STRIP_HUD
+        // for all 6 phases (including EP) and docked header clocks.
+        let hud = PHASE_STRIP_HUD;
+        let hud_right = hud.x + hud.w;
+        for phase in DuelPhase::ALL {
+            let cx = phase_pill_cx(phase);
+            let (mb_x, _, anchor) = compute_delayed_micro_pos(cx, 627, hud_right);
+            if anchor == "start" {
+                assert!(
+                    mb_x >= hud.x + 2 && mb_x + 15 <= hud_right,
+                    "start-anchored micro-badge for {phase:?} at x={mb_x} overflows HUD [{}, {}]",
+                    hud.x,
+                    hud_right
+                );
+            } else {
+                assert!(
+                    mb_x <= hud_right - 2 && mb_x - 15 >= hud.x,
+                    "end-anchored micro-badge for {phase:?} at x={mb_x} overflows HUD [{}, {}]",
+                    hud.x,
+                    hud_right
+                );
+            }
+        }
+        // Docked header clock at hud.x + hud.w - 11 must flip to "end" anchor inside HUD
+        let (dock_x, _, dock_anchor) =
+            compute_delayed_micro_pos(hud.x + hud.w - 11, hud.y + 9, hud_right);
+        assert_eq!(dock_anchor, "end");
+        assert!(dock_x <= hud_right - 2 && dock_x - 15 >= hud.x);
+
+        // yoj.5 #2: index_blocks_with_offset advances cursor across RestrictionBlock visual_steps
+        let afd_doc = ygo_psct_core::compile_card_text(
+            "1 Tuner + 1+ non-Tuner monsters\nDuring your Main Phase: You can Special Summon 1 Level 4 or lower monster from your hand. You cannot conduct your Battle Phase the turn you activate this effect. During your Main Phase: You can destroy as many Field Spells on the field as possible, and if you do, gain 1000 LP, then you can add 1 Field Spell from your Deck to your hand.",
+            Some(CardType::MONSTER | CardType::SYNCHRO | CardType::EFFECT),
+            None,
+        );
+        let mut cursor = 0usize;
+        let indexed = crate::components::psct_inspector::index_blocks_with_offset(
+            &afd_doc.monster_blocks,
+            &mut cursor,
+        );
+        let mut cursor_check = 0usize;
+        for blk in &indexed {
+            match blk {
+                crate::components::psct_inspector::IndexedBlock::RestrictionBlock {
+                    step_start,
+                    step_count,
+                    ..
+                } => {
+                    assert_eq!(*step_start, 1);
+                    assert_eq!(*step_count, 1);
+                    cursor_check += *step_count;
+                }
+                crate::components::psct_inspector::IndexedBlock::NumberedEffect {
+                    effect_index,
+                    step_start,
+                    step_count,
+                    ..
+                } => {
+                    if *effect_index == 2 {
+                        assert_eq!(
+                            *step_start, 2,
+                            "AFD Effect 2 must start at idx 2 after RestrictionBlock"
+                        );
+                        assert_eq!(*step_count, 3, "AFD Effect 2 must cover all 3 steps");
+                    }
+                    cursor_check += *step_count;
+                }
+                _ => {}
+            }
+        }
+        assert_eq!(cursor_check, afd_doc.all_visual_steps().len());
+
+        // yoj.5 #4: Master Peace skipped_any_main & Effect Veiler is_any_main
+        let veiler_ov = build_board_overlays(&veiler_neg);
+        assert!(veiler_ov
+            .phase_strip
+            .activation_window
+            .is_some_and(|w| w.is_any_main));
+        assert_eq!(
+            veiler_ov.phase_strip.activation_window.unwrap().short_tag(),
+            "OPP MP"
+        );
+
+        // yoj.9 #1: Cost-paired TemporaryBanishReturn cards (`Cosmic Blazar Dragon`, `World Legacy Clash`)
+        // render Frame 0 with teal `UNTIL: EP` (never amber `DELAYED: EP`).
+        let blazar_doc = ygo_psct_core::compile_card_text(
+            "1 Tuner Synchro Monster + 2+ non-Tuner Synchro Monsters\nMust be Synchro Summoned. (Quick Effect): You can banish this card until the End Phase to activate 1 of these effects;\n● When your opponent activates a card or effect: Negate the activation, and if you do, destroy that card.\n● When your opponent would Summon a monster(s): Negate the Summon, and if you do, destroy that monster(s).\n● When an opponent's monster declares an attack: Negate the attack, then end the Battle Phase.",
+            Some(CardType::MONSTER | CardType::SYNCHRO | CardType::EFFECT),
+            None,
+        );
+        let blazar_steps: Vec<VisualStep> =
+            blazar_doc.all_visual_steps().into_iter().cloned().collect();
+        let blazar_frames =
+            ygo_psct_core::visualizer::build_conjunction_playback_frames(&blazar_steps);
+        let blazar_f0 = build_board_overlays(&blazar_frames[0].steps);
+        assert_eq!(blazar_f0.phase_strip.header_label, "UNTIL: EP");
+        assert!(blazar_f0.phase_strip.delayed_executions.is_empty());
+
+        let wlc_doc = ygo_psct_core::compile_card_text(
+            "Banish 1 face-up monster you control (until the End Phase), then target 1 face-up monster your opponent controls; that target loses ATK/DEF equal to the original ATK/DEF of that banished monster.",
+            Some(CardType::SPELL | CardType::QUICKPLAY),
+            None,
+        );
+        let wlc_steps: Vec<VisualStep> = wlc_doc.all_visual_steps().into_iter().cloned().collect();
+        let wlc_frames = ygo_psct_core::visualizer::build_conjunction_playback_frames(&wlc_steps);
+        let wlc_f0 = build_board_overlays(&wlc_frames[0].steps);
+        assert_eq!(wlc_f0.phase_strip.header_label, "UNTIL: EP");
+        assert!(wlc_f0.phase_strip.delayed_executions.is_empty());
+    }
+
+    #[test]
+    fn test_temporal_bucket2_visualizer_invariants() {
+        use crate::components::card_hover_preview::tests::TestDom;
+
+        #[derive(Clone, PartialEq)]
+        struct PulseSvgHarnessProps {
+            pulse: PulseIndicator,
+        }
+        #[component]
+        fn PulseSvgHarness(props: PulseSvgHarnessProps) -> Element {
+            rsx! { svg { {render_in_slot_effect_svg(&props.pulse)} } }
+        }
+
+        // B2-12: Temporary Negate (`Effect Veiler`), ChangeStat (`Forbidden Chalice`),
+        // ChangeLevelRankScale (`Isolde`), CopyOrChangeProperty (`Chaos Allure Queen`) all render
+        // the centralized `.duel-temp-duration-pip` clock pip with `data-temporary="true"`.
+        for (name, ct, text, expected_action) in [
+            (
+                "Effect Veiler",
+                CardType::MONSTER | CardType::EFFECT | CardType::TUNER,
+                "During your opponent's Main Phase (Quick Effect): You can send this card from your hand to the GY, then target 1 Effect Monster your opponent controls; negate the effects of that face-up monster your opponent controls, until the end of this turn.",
+                ActionKind::Negate,
+            ),
+            (
+                "Forbidden Chalice",
+                CardType::SPELL | CardType::QUICKPLAY,
+                "Target 1 face-up monster on the field; until the end of this turn, that target gains 400 ATK, but its effects are negated.",
+                ActionKind::ChangeStat,
+            ),
+            (
+                "Isolde, Belle of the Underworld",
+                CardType::MONSTER | CardType::EFFECT,
+                "You can target up to 2 Zombie monsters you control and declare a Level from 5 to 8; they become that Level until the end of this turn, also you cannot Special Summon monsters for the rest of this turn, except Zombie monsters.",
+                ActionKind::ChangeLevelRankScale,
+            ),
+            (
+                "Chaos Allure Queen",
+                CardType::MONSTER | CardType::EFFECT,
+                "You can target 1 monster in either GY; equip it to this card, and if you do, this card's name becomes that equipped monster's name (until the End Phase).",
+                ActionKind::CopyOrChangeProperty,
+            ),
+        ] {
+            let doc = ygo_psct_core::compile_card_text(text, Some(ct), None);
+            let matching_steps: Vec<VisualStep> = doc
+                .all_visual_steps()
+                .into_iter()
+                .filter(|s| s.action == expected_action)
+                .cloned()
+                .collect();
+            assert!(!matching_steps.is_empty(), "{name} must emit {expected_action:?}");
+            let ov = build_board_overlays(&matching_steps);
+            assert!(
+                !ov.pulses.is_empty() && ov.pulses.iter().all(|p| p.is_temporary),
+                "{name} {expected_action:?} pulse must set is_temporary = true: {:?}",
+                ov.pulses
+            );
+            let mut vdom = VirtualDom::new_with_props(
+                PulseSvgHarness,
+                PulseSvgHarnessProps {
+                    pulse: ov.pulses[0].clone(),
+                },
+            );
+            let mut dom = TestDom::new();
+            vdom.rebuild(&mut dom);
+            let pips = dom.find_by_class(0, "duel-temp-duration-pip");
+            let vfx_nodes = dom.find_by_class(0, "duel-in-slot-vfx");
+            assert!(
+                !pips.is_empty()
+                    && vfx_nodes
+                        .iter()
+                        .any(|&n| dom.attr(n, "data-temporary") == Some("true")),
+                "{name} temporary pulse SVG must render duel-temp-duration-pip and data-temporary=true"
+            );
+            assert!(
+                !ov.phase_strip.header_label.starts_with("DELAYED:"),
+                "{name} temporary modifier must NEVER show DELAYED header: {:?}",
+                ov.phase_strip.header_label
+            );
+        }
+
+        // B2-12: Temporary ChangeControl (`Change of Heart`) renders boomerang return arc + `EP ↩` pill,
+        // while permanent ChangeControl (`Crackdown`) renders NO boomerang.
+        let coh = ygo_psct_core::compile_card_text(
+            "Target 1 monster your opponent controls; take control of it until the End Phase.",
+            Some(CardType::SPELL),
+            None,
+        );
+        let coh_ctrl: Vec<VisualStep> = coh
+            .all_visual_steps()
+            .into_iter()
+            .filter(|s| s.action == ActionKind::ChangeControl)
+            .cloned()
+            .collect();
+        let coh_ov = build_board_overlays(&coh_ctrl);
+        assert!(
+            coh_ov.arcs.iter().any(
+                |a| a.kind == TransitionVisualKind::ControlChange && a.boomerang_path.is_some()
+            ),
+            "Change of Heart temporary ChangeControl must emit boomerang_path"
+        );
+        assert!(
+            coh_ov.sub_zone_indicators.iter().any(|s| s.label == "EP ↩"),
+            "Change of Heart must emit EP ↩ sub-zone indicator: {:?}",
+            coh_ov.sub_zone_indicators
+        );
+        assert!(
+            !coh_ov.phase_strip.header_label.starts_with("DELAYED:"),
+            "Change of Heart must NOT show DELAYED header: {:?}",
+            coh_ov.phase_strip.header_label
+        );
+
+        let crackdown = ygo_psct_core::compile_card_text(
+            "Activate by targeting 1 face-up monster your opponent controls; take control of that monster. While you control that monster, it cannot attack or activate effects.",
+            Some(CardType::TRAP | CardType::CONTINUOUS),
+            None,
+        );
+        let cd_ctrl: Vec<VisualStep> = crackdown
+            .all_visual_steps()
+            .into_iter()
+            .filter(|s| s.action == ActionKind::ChangeControl)
+            .cloned()
+            .collect();
+        let cd_ov = build_board_overlays(&cd_ctrl);
+        assert!(
+            cd_ov.arcs.iter().all(|a| a.boomerang_path.is_none()),
+            "Crackdown permanent ChangeControl must NOT emit boomerang_path"
+        );
+
+        // B2-07 & B2-13: Marincess Cascade Resolution frame has zero Return arcs and no DELAYED: SP;
+        // S:P Little Knight & D.D. Seeker temp banish render EP ↩ / NEXT EP ↩ without DELAYED header.
+        let cascade = ygo_psct_core::compile_card_text(
+            "Banish any number of \"Marincess\" Link Monsters you control (until your next Standby Phase), then target 1 face-up monster on the field; it gains ATK equal to the combined Link Ratings of the monsters banished to activate this card x 300, until the end of this turn.",
+            Some(CardType::TRAP),
+            None,
+        );
+        let cas_steps: Vec<VisualStep> = cascade.all_visual_steps().into_iter().cloned().collect();
+        let cas_frames = build_conjunction_playback_frames(&cas_steps);
+        let cas_stat_frame = cas_frames
+            .iter()
+            .find(|f| f.steps.iter().any(|s| s.action == ActionKind::ChangeStat))
+            .expect("Marincess Cascade ChangeStat frame");
+        let cas_stat_ov = build_board_overlays(&cas_stat_frame.steps);
+        assert!(
+            cas_stat_ov.arcs.is_empty(),
+            "Marincess Cascade Resolution ChangeStat frame must not leak Return arcs: {:?}",
+            cas_stat_ov.arcs
+        );
+        assert!(
+            !cas_stat_ov.phase_strip.header_label.starts_with("DELAYED:"),
+            "Marincess Cascade ChangeStat frame must not show DELAYED: SP: {:?}",
+            cas_stat_ov.phase_strip.header_label
+        );
+
+        let sp_lk = ygo_psct_core::compile_card_text(
+            "When your opponent activates a card or effect (Quick Effect): You can target 2 face-up monsters on the field, including a monster you control; banish both until the End Phase.",
+            Some(CardType::MONSTER | CardType::EFFECT | CardType::LINK),
+            None,
+        );
+        let sp_ban: Vec<VisualStep> = sp_lk
+            .all_visual_steps()
+            .into_iter()
+            .filter(|s| s.sub_detail == SubActionDetail::TemporaryBanishUntilEndPhase)
+            .cloned()
+            .collect();
+        let sp_ov = build_board_overlays(&sp_ban);
+        assert!(sp_ov.arcs.iter().any(|a| a.boomerang_path.is_some()));
+        assert!(sp_ov.sub_zone_indicators.iter().any(|s| s.label == "EP ↩"));
+        assert!(!sp_ov.phase_strip.header_label.starts_with("DELAYED:"));
+
+        // yoj.6 #6 (B2-10 / B2-12): Temporary BoardAura overlays render `.board-aura-temp-clock-pip`
+        // + dashed strokes, whereas permanent continuous auras and Rest-of-Duel locks render solid strokes
+        // with zero `.board-aura-temp-clock-pip`.
+        #[derive(Props, Clone, PartialEq)]
+        struct AuraSvgHarnessProps {
+            geom: crate::components::duel_board_aura::BoardAuraGeometry,
+        }
+        #[component]
+        fn AuraSvgHarness(props: AuraSvgHarnessProps) -> Element {
+            rsx! {
+                svg {
+                    {crate::components::duel_board_aura::render_aura_underlay_svg(&props.geom)}
+                }
+            }
+        }
+        let render_aura_dom = |ct: CardType, desc: &str| -> TestDom {
+            let doc = ygo_psct_core::compile_card_text(desc, Some(ct), None);
+            let steps: Vec<VisualStep> = doc.all_visual_steps().into_iter().cloned().collect();
+            let aura = ygo_psct_core::board_aura::extract_board_aura_state(
+                Some(&doc),
+                None,
+                &steps,
+                Some(ct),
+                (0, steps.len()),
+            );
+            let mut placed = Vec::new();
+            let geom = crate::components::duel_board_aura::layout_board_aura_overlays(
+                &aura,
+                false,
+                None,
+                &[],
+                &mut placed,
+            );
+            let mut vdom = VirtualDom::new_with_props(AuraSvgHarness, AuraSvgHarnessProps { geom });
+            let mut dom = TestDom::new();
+            vdom.rebuild(&mut dom);
+            dom
+        };
+        let shifter_dom = render_aura_dom(
+            CardType::MONSTER | CardType::EFFECT,
+            "If you have no cards in your GY (Quick Effect): You can send this card from your hand to the GY; until the end of the next turn, any card sent to the GY is banished instead.",
+        );
+        assert!(
+            !shifter_dom
+                .find_by_class(0, "board-aura-temp-clock-pip")
+                .is_empty(),
+            "Dimension Shifter temporary redirect must render board-aura-temp-clock-pip"
+        );
+        let macro_dom = render_aura_dom(
+            CardType::TRAP | CardType::CONTINUOUS,
+            "While this card is face-up on the field, any card sent to the GY is banished instead.",
+        );
+        assert!(
+            macro_dom
+                .find_by_class(0, "board-aura-temp-clock-pip")
+                .is_empty(),
+            "Macro Cosmos permanent redirect must NOT render board-aura-temp-clock-pip"
+        );
+        let dominus_dom = render_aura_dom(
+            CardType::TRAP,
+            "When a card or effect is activated that includes an effect that Special Summons a monster(s): Negate that effect, then if you have a Trap in your GY, destroy that card. If your opponent controls a card, you can activate this card from your hand. If you activated this card from your hand, you cannot activate the effects of LIGHT, EARTH, and WIND monsters for the rest of this Duel.",
+        );
+        assert!(
+            dominus_dom
+                .find_by_class(0, "board-aura-temp-clock-pip")
+                .is_empty(),
+            "Dominus Impulse Rest-of-Duel self-lock must NOT render board-aura-temp-clock-pip"
+        );
+
+        // yoj.10 #1 (B2-07 / B2-13): Pass 2 skips paired hidden TemporaryBanishReturn so Cosmic Blazar
+        // Dragon Step 1 and S:P Little Knight render teal `UNTIL: EP` with empty `delayed_executions`.
+        let blazar_doc = ygo_psct_core::compile_card_text(
+            "1 Tuner Synchro Monster + 2+ non-Tuner Synchro Monsters\nMust be Synchro Summoned. (Quick Effect): You can banish this card until the End Phase to activate 1 of these effects;\n● When your opponent activates a card or effect: Negate the activation, and if you do, destroy that card.\n● When your opponent would Summon a monster(s): Negate the Summon, and if you do, destroy that monster(s).\n● When an opponent's monster declares an attack: Negate the attack, then end the Battle Phase.",
+            Some(CardType::MONSTER | CardType::SYNCHRO | CardType::EFFECT),
+            None,
+        );
+        let blazar_steps: Vec<VisualStep> =
+            blazar_doc.all_visual_steps().into_iter().cloned().collect();
+        let blazar_frames =
+            ygo_psct_core::visualizer::build_conjunction_playback_frames(&blazar_steps);
+        let blazar_ov = build_board_overlays(&blazar_frames[0].steps);
+        assert!(blazar_ov.phase_strip.delayed_executions.is_empty());
+        assert_eq!(blazar_ov.phase_strip.header_label, "UNTIL: EP");
+
+        let sp_lk_steps: Vec<VisualStep> = sp_lk.all_visual_steps().into_iter().cloned().collect();
+        let sp_lk_frames =
+            ygo_psct_core::visualizer::build_conjunction_playback_frames(&sp_lk_steps);
+        let sp_banish_frame = sp_lk_frames
+            .iter()
+            .find(|f| {
+                f.steps
+                    .iter()
+                    .any(|s| s.sub_detail == SubActionDetail::TemporaryBanishUntilEndPhase)
+            })
+            .expect("S:P Little Knight banish frame");
+        let sp_lk_ov = build_board_overlays(&sp_banish_frame.steps);
+        assert!(sp_lk_ov.phase_strip.delayed_executions.is_empty());
+        assert_eq!(sp_lk_ov.phase_strip.header_label, "UNTIL: EP");
+
+        // yoj.10 #2 (B2-10 / B2-12): Temporary lock clock pip center is >= 16px from padlock center
+        // and strictly inside its lock bounding box across all sides, zones, scopes, and EMZ placements.
+        for side in [BoardSide::Player, BoardSide::Opponent] {
+            for zone in [
+                DuelZone::MonsterZone,
+                DuelZone::SpellTrapZone,
+                DuelZone::Field,
+                DuelZone::GY,
+                DuelZone::Banished,
+                DuelZone::Deck,
+                DuelZone::ExtraDeck,
+                DuelZone::Hand,
+            ] {
+                for scope in [
+                    ygo_psct_core::board_aura::AuraScope::EntireZone,
+                    ygo_psct_core::board_aura::AuraScope::SingleCard,
+                ] {
+                    for on_emz in [false, true] {
+                        let (bx, by, bw, bh) =
+                            crate::components::duel_board_aura::lock_bounding_box(
+                                side, zone, scope, on_emz,
+                            );
+                        let (px, py) = crate::components::duel_board_aura::lock_padlock_center(
+                            side, zone, scope, on_emz,
+                        );
+                        let (cx, cy) = crate::components::duel_board_aura::lock_clock_pip_center(
+                            side, zone, scope, on_emz,
+                        );
+                        assert!(
+                            cx > bx && cx < bx + bw && cy > by && cy < by + bh,
+                            "Clock pip ({cx},{cy}) must be strictly inside lock bbox ({bx},{by},{bw},{bh}) for {side:?}/{zone:?}/{scope:?}/emz={on_emz}"
+                        );
+                        let dx = (cx - px) as f64;
+                        let dy = (cy - py) as f64;
+                        let dist = (dx * dx + dy * dy).sqrt();
+                        assert!(
+                            dist >= 16.0,
+                            "Clock pip ({cx},{cy}) collides with padlock ({px},{py}) (dist={dist:.2}px < 16px) for {side:?}/{zone:?}/{scope:?}/emz={on_emz}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn test_temporal_bucket3_visualizer_invariants() {
+        // B3-14: Pendulum tab preserves activation window badge (Ignition / Trigger)
+        let machinex_ct = CardType::MONSTER | CardType::EFFECT | CardType::PENDULUM;
+        let machinex_desc = "[ Pendulum Effect ]\nOnce per turn: You can target 1 \"Dark Contract\" card you control; destroy it, and if you do, place 1 \"D/D\" Pendulum Monster from your Deck in your Pendulum Zone.\n----------------------------------------\n[ Monster Effect ]\nYou can Special Summon this card from your hand.";
+        let doc = ygo_psct_core::compile_card_text(machinex_desc, Some(machinex_ct), None);
+        let steps: Vec<VisualStep> = doc.all_visual_steps().into_iter().cloned().collect();
+        let card = ygo_psct_core::types::CardData {
+            id: 20715411,
+            alias: 0,
+            conditional_alias: None,
+            card_type: machinex_ct,
+            name: "D/D/D Zero Doom Queen Machinex".to_string(),
+            atk: 0,
+            def: 0,
+            level: 0,
+            race: ygo_psct_core::types::Race::empty(),
+            attribute: ygo_psct_core::types::Attribute::empty(),
+            setcode: 0,
+            desc: machinex_desc.to_string(),
+            art: None,
+            release_date: 0,
+        };
+        let gist = ygo_psct_core::gist::extract_card_gist(&card, &doc, &steps);
+        let pen_recipe = gist
+            .recipes
+            .iter()
+            .find(|r| r.is_pendulum)
+            .expect("Pendulum recipe");
+        let (primary, slug, secondary) = effect_tab_badge_parts(pen_recipe);
+        assert_eq!(primary, "Pendulum");
+        assert_eq!(slug, "pendulum");
+        assert_eq!(
+            secondary,
+            Some("Ignition"),
+            "Pendulum effect tab must preserve primary_window_badge() instead of dropping it"
+        );
+    }
+
+    #[test]
+    fn test_temporal_bucket4_visualizer_invariants() {
+        use crate::components::psct_inspector::{
+            restriction_kind_badge, short_conjunction_ruling_tag,
+        };
+        use crate::components::resolve_highlighted_step_range;
+        use ygo_psct_core::types::RestrictionKind;
+        use ygo_psct_core::visualizer::{
+            build_conjunction_playback_frames, DuelPhase, PhaseBoundary, PhaseTurnOwner,
+            ScheduledPhaseSpec, TurnOffset,
+        };
+
+        // B4-13: RestrictionKind maps to exact distinct inspector badges
+        assert_eq!(
+            restriction_kind_badge(RestrictionKind::HardOncePerTurnUse).0,
+            "HOPT (Use)"
+        );
+        assert_eq!(
+            restriction_kind_badge(RestrictionKind::HardOncePerTurnActivate).0,
+            "HOPT (Activate)"
+        );
+        assert_eq!(
+            restriction_kind_badge(RestrictionKind::OncePerDuel).0,
+            "Once Per Duel"
+        );
+        assert_eq!(
+            restriction_kind_badge(RestrictionKind::OncePerChain).0,
+            "Once Per Chain"
+        );
+        assert_eq!(
+            restriction_kind_badge(RestrictionKind::SoftOncePerTurn).0,
+            "Soft OPT"
+        );
+        assert_eq!(
+            restriction_kind_badge(RestrictionKind::OtherRestriction).0,
+            "Restriction"
+        );
+
+        // B4-14 + B4-15: resolve_highlighted_step_range matches build_conjunction_playback_frames 1-to-1,
+        // and timeline items / connectors / HUD / inspector pills surface delayed phases cleanly.
+        let instant_desc = "Pay 1000 LP; Special Summon 1 Level 5 or lower Fusion Monster from your Extra Deck, but it cannot attack, also it is destroyed during the End Phase. (This is treated as a Fusion Summon.) You can only activate 1 \"Instant Fusion\" per turn.";
+        let instant_doc =
+            ygo_psct_core::compile_card_text(instant_desc, Some(CardType::SPELL), None);
+        let instant_steps: Vec<VisualStep> = instant_doc
+            .all_visual_steps()
+            .into_iter()
+            .cloned()
+            .collect();
+        let instant_frames = build_conjunction_playback_frames(&instant_steps);
+        for f in &instant_frames {
+            for &idx in &f.indices {
+                assert_eq!(
+                    resolve_highlighted_step_range(&instant_steps, idx, 1),
+                    (f.indices[0], f.indices.len()),
+                    "Instant Fusion index {idx} must match canonical playback frame"
+                );
+            }
+        }
+        let visible_frames: Vec<(usize, usize)> = instant_frames
+            .iter()
+            .map(|f| (f.indices[0], f.indices.len()))
+            .collect();
+        let tl_items = build_timeline_items(&instant_steps, &visible_frames);
+        let delayed_item = tl_items
+            .iter()
+            .find(|it| it.delayed_execution.is_some())
+            .expect("Instant Fusion must have a delayed End Phase timeline frame");
+        assert!(
+            matches!(
+                delayed_item.incoming_connector,
+                Some(TimelineConnectorKind::DelayedPhase(_))
+            ),
+            "Delayed frame incoming connector must be DelayedPhase, got {:?}",
+            delayed_item.incoming_connector
+        );
+        let pill_lbl = format_local_frame_pill_label_with_phase(
+            delayed_item.local_start,
+            delayed_item.visible_count,
+            delayed_item.delayed_execution,
+        );
+        assert!(
+            pill_lbl.contains("EP"),
+            "Delayed timeline pill must display phase tag, got {pill_lbl:?}"
+        );
+
+        // B4-15: HUD conjunction pill & Inspector conjunction tag must NEVER say "Same Time" on delayed steps
+        let ep_spec = ScheduledPhaseSpec {
+            phase: DuelPhase::End,
+            is_any_main: false,
+            boundary: PhaseBoundary::During,
+            turn_owner: PhaseTurnOwner::Unspecified,
+            turn_offset: TurnOffset::CurrentTurn,
+            is_recurring: false,
+        };
+        let (hud_lbl, hud_slug) = hud_conjunction_pill(Some(ConjunctionKind::Also), Some(ep_spec))
+            .expect("Delayed Also HUD pill");
+        assert_eq!(hud_slug, "delayed");
+        assert!(
+            !hud_lbl.contains("Same Time"),
+            "Delayed HUD conjunction pill must NOT say 'Same Time', got {hud_lbl:?}"
+        );
+        let insp_tag = short_conjunction_ruling_tag(ConjunctionKind::Also, Some(ep_spec));
+        assert!(
+            insp_tag.starts_with("Delayed (EP)"),
+            "Delayed inspector conjunction tag must start with 'Delayed (EP)', got {insp_tag:?}"
         );
     }
 }

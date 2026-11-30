@@ -5,7 +5,9 @@ use crate::types::{
     CardDocument, CardType, ClauseActor, ClausePolarity, EntitySpan, LinkMarkers, NegateScope,
     ParsedSentence, ResolutionSubClause, TargetController,
 };
-use crate::visualizer::{ActionKind, DuelZone, MoveReason, SubActionDetail, VisualStep};
+use crate::visualizer::{
+    ActionKind, DuelZone, DurationExpirySpec, MoveReason, SubActionDetail, VisualStep,
+};
 
 /// Controller side on the 2-player Yu-Gi-Oh! duel field.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -204,6 +206,8 @@ pub struct AuraShieldSpec {
     /// `true` when this `SingleCard` shield anchors to the Extra Monster Zone (Link Monsters,
     /// material-granted Link recipients, or Extra Deck Monsters summoned to EMZ in the active step).
     pub on_emz: bool,
+    /// Temporary expiry boundary for lingering turn-bound protections (`None` = continuous / rest of Duel).
+    pub duration_expiry: Option<DurationExpirySpec>,
 }
 
 impl AuraShieldSpec {
@@ -212,6 +216,14 @@ impl AuraShieldSpec {
         match self.target {
             AuraShieldTarget::Zone(z) => Some(z),
             AuraShieldTarget::PlayerLp => None,
+        }
+    }
+
+    #[inline]
+    pub const fn is_temporary(&self) -> bool {
+        match self.duration_expiry {
+            Some(d) => d.is_temporary(),
+            None => false,
         }
     }
 }
@@ -228,6 +240,18 @@ pub struct AuraLockSpec {
     /// `true` when this `SingleCard` self-lock anchors to the Extra Monster Zone (Link Monsters
     /// or Extra Deck Monsters summoned to EMZ in the active step).
     pub on_emz: bool,
+    /// Temporary expiry boundary for lingering turn-bound locks (`None` = continuous / rest of Duel).
+    pub duration_expiry: Option<DurationExpirySpec>,
+}
+
+impl AuraLockSpec {
+    #[inline]
+    pub const fn is_temporary(&self) -> bool {
+        match self.duration_expiry {
+            Some(d) => d.is_temporary(),
+            None => false,
+        }
+    }
 }
 
 /// Structured GY-redirect descriptor (pure compiler semantics).
@@ -235,6 +259,18 @@ pub struct AuraLockSpec {
 pub struct AuraRedirectSpec {
     pub side: BoardSide,
     pub dest: AuraRedirectDest,
+    /// Temporary expiry boundary for lingering turn-bound redirects (`None` = continuous while face-up).
+    pub duration_expiry: Option<DurationExpirySpec>,
+}
+
+impl AuraRedirectSpec {
+    #[inline]
+    pub const fn is_temporary(&self) -> bool {
+        match self.duration_expiry {
+            Some(d) => d.is_temporary(),
+            None => false,
+        }
+    }
 }
 
 /// Complete structured aura, lock, protection, redirect, rule-modifier, and origin-beacon state
@@ -616,6 +652,8 @@ pub fn visual_step_action_verb(step: &VisualStep) -> &'static str {
                     }
                 }
                 SubActionDetail::SkipPhaseOrTurn => "Skip Phase / Turn",
+                SubActionDetail::CannotConductPhase => "Cannot Conduct Phase",
+                SubActionDetail::AdvanceToPhase => "Jump to Phase",
                 _ => "Declare / Rule Effect",
             },
             a => a.as_str(),
@@ -1019,6 +1057,7 @@ pub fn upsert_shield_anchored(
             target,
             scope,
             on_emz,
+            duration_expiry: None,
         });
     }
 }
@@ -1077,6 +1116,7 @@ pub fn upsert_lock_anchored(
             locked_slot_count,
             scope,
             on_emz,
+            duration_expiry: None,
         });
     }
 }
@@ -1086,9 +1126,12 @@ pub fn push_unique_redirect(
     side: BoardSide,
     dest: AuraRedirectDest,
 ) {
-    let spec = AuraRedirectSpec { side, dest };
-    if !redirects.contains(&spec) {
-        redirects.push(spec);
+    if !redirects.iter().any(|r| r.side == side && r.dest == dest) {
+        redirects.push(AuraRedirectSpec {
+            side,
+            dest,
+            duration_expiry: None,
+        });
     }
 }
 
@@ -2262,32 +2305,56 @@ pub fn extract_board_aura_state_with_link_markers(
                     }
                 }
                 Block::RestrictionBlock {
+                    visual_steps: blk_steps,
                     is_self_lock,
                     self_lock_zones_mask,
                     is_single_card_self_lock,
                     is_attack_restriction,
                     is_material_restriction,
+                    self_lock_kind,
+                    secondary_self_lock_kind,
                     ..
                 } => {
+                    step_cursor += blk_steps.len();
                     if *is_self_lock {
                         let mut lock_zones = Vec::with_capacity(2);
                         push_unique_zones_from_mask(*self_lock_zones_mask, true, &mut lock_zones);
                         if lock_zones.is_empty() {
                             lock_zones.push(DuelZone::MonsterZone);
                         }
-                        let kind = if *is_attack_restriction {
-                            AuraFloodgateKind::AttackLock
-                        } else if *is_material_restriction {
-                            AuraFloodgateKind::MaterialLock
-                        } else {
-                            AuraFloodgateKind::SummonLock
+                        let map_lock_kind = |k: crate::types::SelfLockKind| match k {
+                            crate::types::SelfLockKind::AttackOrBattlePhaseLock => {
+                                AuraFloodgateKind::AttackLock
+                            }
+                            crate::types::SelfLockKind::MaterialLock => {
+                                AuraFloodgateKind::MaterialLock
+                            }
+                            crate::types::SelfLockKind::ActivationLock => {
+                                AuraFloodgateKind::ActivationLock
+                            }
+                            crate::types::SelfLockKind::SummonLock => AuraFloodgateKind::SummonLock,
+                            crate::types::SelfLockKind::DrawLock
+                            | crate::types::SelfLockKind::SetLock
+                            | crate::types::SelfLockKind::GenericLock => {
+                                AuraFloodgateKind::GenericFloodgate
+                            }
+                            crate::types::SelfLockKind::None => {
+                                if *is_attack_restriction {
+                                    AuraFloodgateKind::AttackLock
+                                } else if *is_material_restriction {
+                                    AuraFloodgateKind::MaterialLock
+                                } else {
+                                    AuraFloodgateKind::SummonLock
+                                }
+                            }
                         };
+                        let kind = map_lock_kind(*self_lock_kind);
                         let scope = if *is_single_card_self_lock {
                             AuraScope::SingleCard
                         } else {
                             AuraScope::EntireZone
                         };
-                        for z in lock_zones {
+                        for &z in &lock_zones {
                             let on_emz = self_aura_anchors_to_emz
                                 && scope == AuraScope::SingleCard
                                 && z == DuelZone::MonsterZone;
@@ -2301,6 +2368,38 @@ pub fn extract_board_aura_state_with_link_markers(
                                 scope,
                                 on_emz,
                             );
+                        }
+                        if *secondary_self_lock_kind != crate::types::SelfLockKind::None {
+                            let sec_kind = map_lock_kind(*secondary_self_lock_kind);
+                            if sec_kind != kind {
+                                let sec_zone = match sec_kind {
+                                    AuraFloodgateKind::AttackLock
+                                    | AuraFloodgateKind::MaterialLock => DuelZone::MonsterZone,
+                                    _ => lock_zones[0],
+                                };
+                                let on_emz = self_aura_anchors_to_emz
+                                    && scope == AuraScope::SingleCard
+                                    && sec_zone == DuelZone::MonsterZone;
+                                if !state.locks.iter().any(|l| {
+                                    l.kind == sec_kind
+                                        && l.side == BoardSide::Player
+                                        && l.zone == sec_zone
+                                        && l.is_self_lock
+                                        && l.scope == scope
+                                        && l.on_emz == on_emz
+                                }) {
+                                    state.locks.push(AuraLockSpec {
+                                        kind: sec_kind,
+                                        side: BoardSide::Player,
+                                        zone: sec_zone,
+                                        is_self_lock: true,
+                                        locked_slot_count: 0,
+                                        scope,
+                                        on_emz,
+                                        duration_expiry: None,
+                                    });
+                                }
+                            }
                         }
                         if *self_lock_zones_mask != 0 {
                             push_unique_zones_from_mask(
@@ -2735,13 +2834,22 @@ pub fn extract_board_aura_state_with_link_markers(
                             collect_sentence_origins(sent, card_type, &mut active_effect_origins);
                         }
 
+                        let emit_visual_aura = !sent_in_activated_context
+                            || blk_steps == 0
+                            || active_range.1 == 0
+                            || is_active_block;
+                        let emit_tab_scoped_rule =
+                            active_range.1 == 0 || is_active_block || blk_steps == 0;
+
                         if sent.is_trap_hand_activation {
-                            let hand_rule = if is_spell_from_hand_sentence(sent, card_type) {
-                                AuraRuleModifierKind::SpellFromHand
-                            } else {
-                                AuraRuleModifierKind::TrapFromHand
-                            };
-                            push_unique_rule(&mut state.rule_modifiers, hand_rule);
+                            if emit_tab_scoped_rule {
+                                let hand_rule = if is_spell_from_hand_sentence(sent, card_type) {
+                                    AuraRuleModifierKind::SpellFromHand
+                                } else {
+                                    AuraRuleModifierKind::TrapFromHand
+                                };
+                                push_unique_rule(&mut state.rule_modifiers, hand_rule);
+                            }
                             if !sent.is_activated()
                                 && card_type.is_some_and(|ct| {
                                     ct.is_monster()
@@ -2754,21 +2862,21 @@ pub fn extract_board_aura_state_with_link_markers(
                         }
                         if sent.is_trap_set_turn_activation || sent.grants_set_turn_trap_activation
                         {
-                            push_unique_rule(
-                                &mut state.rule_modifiers,
-                                AuraRuleModifierKind::TrapSetTurn,
-                            );
-                            if sent.grants_set_turn_trap_activation {
+                            if emit_tab_scoped_rule {
+                                push_unique_rule(
+                                    &mut state.rule_modifiers,
+                                    AuraRuleModifierKind::TrapSetTurn,
+                                );
+                            }
+                            if sent.grants_set_turn_trap_activation
+                                && !sent.is_anaphoric_set_turn_grant
+                            {
                                 push_unique_zone(
                                     &mut state.aura_scope_zones,
                                     DuelZone::SpellTrapZone,
                                 );
                             }
                         }
-                        let emit_visual_aura = !sent_in_activated_context
-                            || blk_steps == 0
-                            || active_range.1 == 0
-                            || is_active_block;
 
                         if sent.is_destruction_replacement {
                             let is_field_group_rep = sent.resolution.sub_clauses.iter().any(|sc| {
@@ -2883,7 +2991,86 @@ pub fn extract_board_aura_state_with_link_markers(
                                 || (s.is_damage_prevention && !active_has_prevent_damage_step)
                         });
 
+                        let mut active_leading_aura_expiry: Option<DurationExpirySpec> = None;
+                        let mut prev_sub_aura_expiry: Option<DurationExpirySpec> = None;
                         for sub in &sent.resolution.sub_clauses {
+                            let sub_shields_before = state.shields.len();
+                            let sub_locks_before = state.locks.len();
+                            let sub_redirects_before = state.redirects.len();
+                            let sub_toks =
+                                crate::lexer::tokenize_psct(sub.body_span().slice(&doc.raw_text));
+                            let sub_v =
+                                crate::lexer::ClauseTokenView::from_tokens_with_parens(&sub_toks);
+                            let is_but_sub = sub_v.starts_with_seq(&[",", "but"])
+                                || sub_v.starts_with_seq(&["but"]);
+                            let parsed_sub_aura_expiry: Option<DurationExpirySpec> =
+                                if sub.location_semantics.has_temporary_duration
+                                    && !sub.location_semantics.has_rest_of_duel_duration
+                                {
+                                    let parsed = crate::visualizer::parse_duration_expiry_in_view(
+                                        &sub_v,
+                                        ActionKind::ChangeStat,
+                                        SubActionDetail::None,
+                                    )
+                                    .filter(|d| d.is_temporary());
+                                    if sub_v.starts_with_seq(&["until"])
+                                        || sub_v.starts_with_seq(&[
+                                            "for", "the", "rest", "of", "this", "turn",
+                                        ])
+                                        || sub_v.starts_with_seq(&[
+                                            "for", "the", "rest", "of", "the", "turn",
+                                        ])
+                                        || sub_v.starts_with_seq(&["for", "that", "battle"])
+                                        || sub_v.starts_with_seq(&["during", "that", "battle"])
+                                        || sub_v.starts_with_seq(&["this", "turn"])
+                                    {
+                                        active_leading_aura_expiry = parsed;
+                                    }
+                                    parsed
+                                } else {
+                                    let is_coupled_sibling =
+                                        sub.leading_conjunction.as_ref().is_some_and(|c| {
+                                            matches!(
+                                                c.kind,
+                                                crate::types::ConjunctionKind::Also
+                                                    | crate::types::ConjunctionKind::And
+                                                    | crate::types::ConjunctionKind::AndIfYouDo
+                                            )
+                                        }) || is_but_sub;
+                                    if !is_coupled_sibling {
+                                        active_leading_aura_expiry = None;
+                                    } else if is_but_sub
+                                        && active_leading_aura_expiry.is_none()
+                                        && !sub.location_semantics.has_rest_of_duel_duration
+                                    {
+                                        if let Some(exp) = prev_sub_aura_expiry {
+                                            active_leading_aura_expiry = Some(exp);
+                                        }
+                                    }
+                                    None
+                                };
+                            let sub_temp_expiry: Option<DurationExpirySpec> =
+                                if sub.location_semantics.has_rest_of_duel_duration {
+                                    None
+                                } else {
+                                    sub.visual_steps
+                                        .iter()
+                                        .find_map(|st| st.phase_timing.duration_expiry)
+                                        .filter(|d| d.is_temporary())
+                                        .or(parsed_sub_aura_expiry)
+                                        .or(active_leading_aura_expiry)
+                                        .or_else(|| {
+                                            sub.location_semantics.has_temporary_duration.then_some(
+                                                if sub.location_semantics.has_single_battle_duration
+                                                {
+                                                    DurationExpirySpec::SingleBattle
+                                                } else {
+                                                    DurationExpirySpec::EndOfCurrentTurn
+                                                },
+                                            )
+                                        })
+                                };
+                            prev_sub_aura_expiry = sub_temp_expiry;
                             let is_xmat_grant_header_sub = sent.grants_xmaterial_effect_bullets
                                 && sub.visual_steps.iter().any(|st| {
                                     st.sub_detail == SubActionDetail::MaterialExtension
@@ -3086,6 +3273,13 @@ pub fn extract_board_aura_state_with_link_markers(
                                     for &side in sides {
                                         push_unique_redirect(&mut state.redirects, side, dest);
                                     }
+                                    if let Some(exp) = sub_temp_expiry {
+                                        for r in &mut state.redirects[sub_redirects_before..] {
+                                            if r.duration_expiry.is_none() {
+                                                r.duration_expiry = Some(exp);
+                                            }
+                                        }
+                                    }
                                 }
                                 // Only unrestricted global GY-replacement floodgates (e.g.
                                 // Macro Cosmos, Dimensional Fissure, Dimension Shifter — no
@@ -3172,18 +3366,39 @@ pub fn extract_board_aura_state_with_link_markers(
                                 || (sent_has_when_prefix
                                     && !sub.location_semantics.is_while_equipped_condition))
                                 && sub.location_semantics.while_presence_zones_mask == 0;
-                            if (sub.is_physical_zone_lock && !sent_in_activated_context)
-                                || sub.has_lingering_zone_negate
-                            {
+                            if sub.is_physical_zone_lock && !sent_in_activated_context {
                                 push_unique_zone(
                                     &mut state.aura_scope_zones,
                                     DuelZone::MonsterZone,
                                 );
                             }
+                            if sub.has_lingering_zone_negate {
+                                let z_mask = sub.location_semantics.explicit_source_zones_mask
+                                    | sub.location_semantics.explicit_prohibition_zones_mask;
+                                if (z_mask & duel_zone_mask_bit(DuelZone::SpellTrapZone)) != 0
+                                    || sub.visual_steps.iter().any(|st| {
+                                        st.from_zones.contains(&DuelZone::SpellTrapZone)
+                                            || st.item_class == AffectedItemClass::SpellTrap
+                                    })
+                                {
+                                    push_unique_zone(
+                                        &mut state.aura_scope_zones,
+                                        DuelZone::SpellTrapZone,
+                                    );
+                                } else {
+                                    push_unique_zone(
+                                        &mut state.aura_scope_zones,
+                                        DuelZone::MonsterZone,
+                                    );
+                                }
+                            }
                             let is_anaphoric_equip_it_rule = prev_sent_established_equip_subject
                                 && sub.starts_with_anaphoric_it_subject
                                 && card_type.is_some_and(|ct| ct.contains(CardType::EQUIP));
-                            if ((sub.is_continuous_battle_rule_aura
+                            let is_activated_modal_bullet =
+                                is_bullet_sent && sent_in_activated_context;
+                            if (((sub.is_continuous_battle_rule_aura
+                                && !is_activated_modal_bullet)
                                 || sub.is_continuous_field_modifier_aura
                                 || sub.is_extra_link_material_aura)
                                 && card_can_have_continuous_aura)
@@ -3246,8 +3461,20 @@ pub fn extract_board_aura_state_with_link_markers(
                                         }));
                             let effective_cost_targets =
                                 cost_targets || (is_bullet_sent && preamble_targets);
-                            let allow_continuous_temp_presence = card_is_continuous_st
-                                && sub.location_semantics.while_presence_zones_mask != 0;
+                            let allow_continuous_temp_presence = (card_is_continuous_st
+                                && sub.location_semantics.while_presence_zones_mask != 0)
+                                || (!sent_in_activated_context
+                                    && sub_effective_equip_ctx
+                                    && sub.location_semantics.has_single_battle_duration
+                                    && sub.visual_steps.iter().any(|st| {
+                                        matches!(
+                                            st.action,
+                                            ActionKind::ChangeStat | ActionKind::Negate
+                                        ) && matches!(
+                                            st.phase_timing.duration_expiry,
+                                            Some(DurationExpirySpec::DamageStep)
+                                        )
+                                    }));
                             if !sent_in_activated_context
                                 && !is_trigger_event_condition
                                 && (!sub.location_semantics.has_temporary_duration
@@ -3322,6 +3549,8 @@ pub fn extract_board_aura_state_with_link_markers(
                                         && !sub.location_semantics.has_temporary_duration
                                         && !is_self_event_if_trigger;
                                     let is_passive_negate_aura = st.action == ActionKind::Negate
+                                        && !st.is_self_summon_drawback
+                                        && sub.polarity != ClausePolarity::SelfSummonDrawback
                                         && !sub_has_active_move
                                         && !sub.references_prior_effect
                                         && !non_field_src_only
@@ -3426,7 +3655,8 @@ pub fn extract_board_aura_state_with_link_markers(
                                             ActionKind::ChangeStat
                                                 | ActionKind::ChangeLevelRankScale
                                         )
-                                        && !sub.location_semantics.has_temporary_duration
+                                        && (!sub.location_semantics.has_temporary_duration
+                                            || allow_continuous_temp_presence)
                                         && !sent_has_currently_controlled_snapshot
                                         && !st.is_summon_time_stat_setter
                                         && !(st.targets_self
@@ -3434,10 +3664,14 @@ pub fn extract_board_aura_state_with_link_markers(
                                             && (st.phase_timing.target_phase
                                                 == Some(crate::visualizer::DuelPhase::End)
                                                 || (st.sub_detail == SubActionDetail::StatLose
-                                                    && st.phase_timing.delayed_phase
-                                                        == Some(
-                                                            crate::visualizer::DuelPhase::End,
-                                                        ))))
+                                                    && (st
+                                                        .phase_timing
+                                                        .duration_expiry
+                                                        .is_some()
+                                                        || st
+                                                            .phase_timing
+                                                            .delayed_execution
+                                                            .is_some()))))
                                         && !(st.action == ActionKind::ChangeLevelRankScale
                                             && sub.is_optional_you_can_treat
                                             && !sub.is_xyz_level_treatment
@@ -3473,8 +3707,8 @@ pub fn extract_board_aura_state_with_link_markers(
                                         && !(st.action == ActionKind::ChangeControl
                                             && (st.phase_timing.target_phase
                                                 == Some(crate::visualizer::DuelPhase::End)
-                                                || st.phase_timing.delayed_phase
-                                                    == Some(crate::visualizer::DuelPhase::End)))
+                                                || st.phase_timing.duration_expiry.is_some()
+                                                || st.phase_timing.delayed_execution.is_some()))
                                         && !is_trap_monster_self_pos_change
                                         && !is_self_event_if_trigger;
                                     let is_trap_equip_continuous_damage = sub_effective_equip_ctx
@@ -4830,6 +5064,18 @@ pub fn extract_board_aura_state_with_link_markers(
                                     );
                                 }
                             }
+                            if let Some(exp) = sub_temp_expiry {
+                                for sh in &mut state.shields[sub_shields_before..] {
+                                    if sh.duration_expiry.is_none() {
+                                        sh.duration_expiry = Some(exp);
+                                    }
+                                }
+                                for lk in &mut state.locks[sub_locks_before..] {
+                                    if lk.duration_expiry.is_none() {
+                                        lk.duration_expiry = Some(exp);
+                                    }
+                                }
+                            }
                         }
 
                         if sent_was_empty_selection
@@ -5120,9 +5366,11 @@ pub fn extract_modal_branch_group(
                     step_cursor += count_sentence_visual_steps_local(s);
                 }
             }
+            Block::RestrictionBlock { visual_steps, .. } => {
+                step_cursor += visual_steps.len();
+            }
             Block::HeaderMarker { .. }
             | Block::MaterialLine { .. }
-            | Block::RestrictionBlock { .. }
             | Block::FlavorOrReminder { .. }
             | Block::TriviaGap { .. } => {}
         }
@@ -5140,6 +5388,10 @@ pub fn extract_modal_branch_group(
                 ..
             }
             | Block::InherentSummon {
+                visual_steps: blk_steps,
+                ..
+            }
+            | Block::RestrictionBlock {
                 visual_steps: blk_steps,
                 ..
             } => {
@@ -5540,16 +5792,28 @@ mod tests {
             let (doc, gist, steps) = compile_with_gist(name, desc, ct);
             let aura = extract_board_aura_state(Some(&doc), Some(&gist), &steps, Some(ct), (0, 1));
             assert!(
-                aura.redirects.contains(&AuraRedirectSpec {
-                    side: BoardSide::Player,
-                    dest: AuraRedirectDest::Banished,
-                }) && aura.redirects.contains(&AuraRedirectSpec {
-                    side: BoardSide::Opponent,
-                    dest: AuraRedirectDest::Banished,
-                }),
+                aura.redirects
+                    .iter()
+                    .any(|r| r.side == BoardSide::Player && r.dest == AuraRedirectDest::Banished)
+                    && aura.redirects.iter().any(|r| {
+                        r.side == BoardSide::Opponent && r.dest == AuraRedirectDest::Banished
+                    }),
                 "{name} must emit symmetric Player+Opponent GY->Banished redirects, got {:?}",
                 aura.redirects
             );
+            if expect_hand_origin {
+                assert!(
+                    aura.redirects.iter().all(|r| r.is_temporary()),
+                    "{name} lingering GY redirect must flag is_temporary() = true, got {:?}",
+                    aura.redirects
+                );
+            } else {
+                assert!(
+                    aura.redirects.iter().all(|r| !r.is_temporary()),
+                    "{name} continuous GY redirect must flag is_temporary() = false, got {:?}",
+                    aura.redirects
+                );
+            }
             if expect_hand_origin {
                 assert!(
                     aura.origin_beacons.contains(&SelfOriginKind::Hand),

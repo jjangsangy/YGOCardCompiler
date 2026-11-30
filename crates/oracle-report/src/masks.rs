@@ -588,7 +588,10 @@ fn sub_clause_implies_categories(sub: &ResolutionSubClause) -> EngineCategory {
         (sub.is_piercing, EngineCategory::PIERCING),
         (sub.is_direct_attack, EngineCategory::DIRECT_ATTACK),
         (sub.is_multi_attack, EngineCategory::MULTI_ATTACK),
-        (sub.is_quick_extra_summon, EngineCategory::SPECIAL_SUMMON),
+        (
+            sub.performs_extra_deck_summon,
+            EngineCategory::SPECIAL_SUMMON,
+        ),
     ];
     for &(cond, bit_mask) in flag_table {
         if cond {
@@ -608,6 +611,16 @@ fn accumulate_sentence_masks(
             *active_res |= EngineCategory::NEGATE_EFFECT;
             *full_doc |= EngineCategory::NEGATE_EFFECT;
         }
+        *full_doc |= match cond.trigger_summon_mechanic {
+            SummonMechanic::Fusion => EngineCategory::FUSION_RELATED,
+            SummonMechanic::Ritual => EngineCategory::RITUAL_RELATED,
+            SummonMechanic::Synchro => EngineCategory::SYNCHRO_RELATED,
+            SummonMechanic::Xyz => EngineCategory::XYZ_RELATED,
+            SummonMechanic::Link => EngineCategory::LINK_RELATED,
+            SummonMechanic::Pendulum | SummonMechanic::Standard | SummonMechanic::Token => {
+                EngineCategory::empty()
+            }
+        };
         for q in &cond.queries {
             *full_doc |= query_implies_categories(q);
         }
@@ -644,9 +657,10 @@ fn accumulate_sentence_masks(
                 }
                 *full_doc |= sub_clause_implies_categories(sub);
             }
-            ClausePolarity::Prohibition
-            | ClausePolarity::Protection
-            | ClausePolarity::Unrespondable => {}
+            ClausePolarity::Prohibition => {
+                *full_doc |= sub_clause_implies_categories(sub) & RELATED_CATEGORY_BITS;
+            }
+            ClausePolarity::Protection | ClausePolarity::Unrespondable => {}
         }
     }
 }

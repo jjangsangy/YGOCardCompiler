@@ -18,9 +18,7 @@ use ygo_psct_core::svg_card::{
     resolve_frame_style, resolve_orb_style, resolve_property_icon_badge,
 };
 use ygo_psct_core::types::{ArtPointer, Attribute, CardType, Race};
-use ygo_psct_core::visualizer::{
-    is_simultaneous_conjunction, StepTiming, SubActionDetail, VisualStep,
-};
+use ygo_psct_core::visualizer::{build_conjunction_playback_frames, VisualStep};
 use ygo_psct_core::yugilife::build_yugilife_placeholder_artwork_data_uri;
 
 thread_local! {
@@ -154,7 +152,7 @@ pub fn describe_frame_tag(bits: u32) -> &'static str {
 }
 
 /// Computes the highlighted step range `(start_idx, count)` when a clause or step is selected,
-/// automatically grouping simultaneous conjunction steps (`, and if you do,`, `, also`).
+/// delegating directly to the compiler's canonical `build_conjunction_playback_frames` (`B4-14`).
 pub fn resolve_highlighted_step_range(
     steps: &[VisualStep],
     start_index: usize,
@@ -163,33 +161,39 @@ pub fn resolve_highlighted_step_range(
     if steps.is_empty() {
         return (0, 0);
     }
-    let mut valid_start = start_index.min(steps.len() - 1);
-    let mut valid_count = count.max(1).min(steps.len() - valid_start);
+    let valid_start = start_index.min(steps.len() - 1);
+    let valid_count = count.max(1).min(steps.len() - valid_start);
+    let frames = build_conjunction_playback_frames(steps);
+    let frame_for_start = frames.iter().find(|f| {
+        let f_start = f.indices[0];
+        let f_end = f_start + f.indices.len();
+        valid_start >= f_start && valid_start < f_end
+    });
 
-    let is_mergeable_resolution = |step: &VisualStep| -> bool {
-        step.timing == StepTiming::Resolution
-            && (is_simultaneous_conjunction(step.conjunction)
-                || matches!(
-                    step.sub_detail,
-                    SubActionDetail::CompanionMaterialMove | SubActionDetail::TemporaryBanishReturn
-                ))
-    };
+    if valid_count == 1 {
+        if let Some(frame) = frame_for_start {
+            return (frame.indices[0], frame.indices.len());
+        }
+        return (valid_start, 1);
+    }
 
-    if valid_count == 1 && steps[valid_start].timing == StepTiming::Resolution {
-        while valid_start > 0
-            && is_mergeable_resolution(&steps[valid_start])
-            && steps[valid_start - 1].timing == StepTiming::Resolution
-        {
-            valid_start -= 1;
+    // Enforce temporal isolation for ANY multi-step selection (`B4-14`): never return a range
+    // whose steps mix differing `phase_timing.delayed_execution` schedules.
+    let slice = &steps[valid_start..valid_start + valid_count];
+    let first_sched = slice[0].phase_timing.delayed_execution;
+    let mixes_delayed_schedules = slice
+        .iter()
+        .any(|st| st.phase_timing.delayed_execution != first_sched);
+    if mixes_delayed_schedules {
+        if let Some(frame) = frame_for_start {
+            return (frame.indices[0], frame.indices.len());
         }
-        while valid_start + valid_count < steps.len() {
-            let next = &steps[valid_start + valid_count];
-            if is_mergeable_resolution(next) {
-                valid_count += 1;
-            } else {
-                break;
-            }
-        }
+        let same_prefix = slice
+            .iter()
+            .take_while(|st| st.phase_timing.delayed_execution == first_sched)
+            .count()
+            .max(1);
+        return (valid_start, same_prefix);
     }
 
     (valid_start, valid_count)
@@ -408,6 +412,56 @@ mod tests {
                     );
                 }
             }
+        }
+    }
+
+    #[test]
+    fn resolve_highlighted_step_range_enforces_temporal_isolation_on_multi_step_selections() {
+        for (name, ct, desc) in [
+            (
+                "Raider's Knight",
+                CardType::MONSTER | CardType::XYZ | CardType::EFFECT,
+                "2 Level 4 DARK monsters\n(This card is always treated as a \"The Phantom Knights\" and \"Raidraptor\" card.)\nYou can detach 1 material from this card; Special Summon from your Extra Deck, 1 \"The Phantom Knights\", \"Raidraptor\", or \"Xyz Dragon\" Xyz Monster that is 1 Rank higher or lower than this card, by using this face-up card you control as material, but destroy it during your opponent's next End Phase. You can only use this effect of \"Raider's Knight\" once per turn.",
+            ),
+            (
+                "The Gaze of Timaeus",
+                CardType::SPELL | CardType::QUICKPLAY,
+                "Target 1 \"Dark Magician\" or \"Dark Magician Girl\" in your field or GY; Fusion Summon 1 Fusion Monster from your Extra Deck that mentions that monster as material, by shuffling it into the Deck as material (this is treated as a Fusion Summon with \"The Eye of Timaeus\"), but banish it during the End Phase of the next turn. You can only activate 1 \"The Gaze of Timaeus\" per turn.",
+            ),
+        ] {
+            let doc = ygo_psct_core::compile_card_text(desc, Some(ct), None);
+            let steps: Vec<VisualStep> = doc.all_visual_steps().into_iter().cloned().collect();
+            let ss_idx = steps
+                .iter()
+                .position(|s| s.move_reason == Some(MoveReason::SpecialSummon))
+                .expect("Summon step");
+            let delayed_idx = steps
+                .iter()
+                .position(|s| s.phase_timing.delayed_execution.is_some())
+                .expect("Delayed End Phase step");
+            assert!(delayed_idx > ss_idx);
+
+            // Even if a caller requests a multi-step span crossing immediate Summon + delayed End Phase,
+            // resolve_highlighted_step_range MUST isolate the canonical frame and never mix schedules.
+            let span_crossing = delayed_idx - ss_idx + 1;
+            let (sel_start, sel_count) = resolve_highlighted_step_range(&steps, ss_idx, span_crossing);
+            let selected = &steps[sel_start..sel_start + sel_count];
+            assert!(
+                selected
+                    .iter()
+                    .all(|s| s.phase_timing.delayed_execution.is_none()),
+                "{name}: multi-step selection starting at Summon must NOT include delayed End Phase step: {selected:?}"
+            );
+
+            // Selecting the delayed step directly must stay strictly on the delayed End Phase frame.
+            let (d_start, d_count) = resolve_highlighted_step_range(&steps, delayed_idx, 1);
+            let d_selected = &steps[d_start..d_start + d_count];
+            assert!(
+                d_selected
+                    .iter()
+                    .all(|s| s.phase_timing.delayed_execution.is_some()),
+                "{name}: delayed End Phase selection must NOT include immediate Summon steps: {d_selected:?}"
+            );
         }
     }
 }

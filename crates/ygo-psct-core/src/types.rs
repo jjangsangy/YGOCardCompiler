@@ -1063,6 +1063,16 @@ pub enum Block {
         /// `true` when this restriction forbids using the card as Summon Material (`"Cannot be used as ... Material"`).
         #[serde(default)]
         is_material_restriction: bool,
+        /// Structured prohibition verb kind for standalone self-locks (`B4-10`).
+        #[serde(default)]
+        self_lock_kind: SelfLockKind,
+        /// Optional second prohibition verb kind for coordinated multi-verb self-locks
+        /// (e.g. `"You cannot Special Summon or conduct your Battle Phase..."`, `B4-10`).
+        #[serde(default)]
+        secondary_self_lock_kind: SelfLockKind,
+        /// Optional visual steps synthesized for structured turn/phase restrictions (e.g., `"You cannot conduct your Battle Phase the turn you activate this card."`).
+        #[serde(default)]
+        visual_steps: Vec<VisualStep>,
     },
     /// Normal monster flavor text or parenthetical rule reminder (`(This card is always treated as...)`).
     FlavorOrReminder {
@@ -1171,7 +1181,8 @@ impl Block {
     pub fn collect_visual_steps<'a>(&'a self, out: &mut Vec<&'a VisualStep>) {
         match self {
             Block::SummonCondition { visual_steps, .. }
-            | Block::InherentSummon { visual_steps, .. } => {
+            | Block::InherentSummon { visual_steps, .. }
+            | Block::RestrictionBlock { visual_steps, .. } => {
                 out.extend(visual_steps.iter());
             }
             Block::NumberedEffect { .. } => {
@@ -1184,11 +1195,25 @@ impl Block {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum SelfLockKind {
+    #[default]
+    None,
+    SummonLock,
+    ActivationLock,
+    AttackOrBattlePhaseLock,
+    MaterialLock,
+    DrawLock,
+    SetLock,
+    GenericLock,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum RestrictionKind {
     HardOncePerTurnUse,
     HardOncePerTurnActivate,
     OncePerDuel,
+    OncePerChain,
     SoftOncePerTurn,
     OtherRestriction,
 }
@@ -1374,9 +1399,13 @@ pub struct ClauseLocationSemantics {
     pub has_single_battle_duration: bool,
     /// True when the sub-clause carries a one-shot `"until the end of this turn / the Battle Phase /
     /// the Damage Step / your opponent's turn"` snapshot bound (as opposed to dynamic `"this turn"`,
-    /// `"for the rest of this turn"`, or multi-turn `"until the end of the next turn"` lingering rules).
+    /// `"for the rest of this turn"`, or continuous field auras).
     #[serde(default)]
     pub has_until_end_snapshot_duration: bool,
+    /// True when the sub-clause carries a permanent `"for the rest of this Duel"` duration
+    /// (e.g. `Dominus Impulse`, `Time-Tearing Morganite`), distinct from turn-expiring temporary durations.
+    #[serde(default)]
+    pub has_rest_of_duel_duration: bool,
     /// True when the sub-clause explicitly modifies `"face-up"` cards on the field
     /// (distinguishing one-shot face-up card snapshots from universal `"all other card effects"` /
     /// `"all Trap effects"` lingering negates).
@@ -1451,7 +1480,7 @@ pub enum TriggerKind {
 }
 
 /// Once-per-turn or once-per-duel restriction scope parsed inside a sentence or clause.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub enum OptScope {
     #[default]
     None,
@@ -1459,6 +1488,8 @@ pub enum OptScope {
     HardOncePerTurnUse,
     HardOncePerTurnActivate,
     OncePerDuel,
+    OncePerChain,
+    OnceWhileFaceUp,
 }
 
 /// Scope of an active or passive negation clause.
@@ -1580,6 +1611,14 @@ pub struct ParsedSentence {
     /// (e.g. `Labrynth Cooclock`: `"this turn, you can activate 1 Normal Trap Card that was Set this turn"`).
     #[serde(default)]
     pub grants_set_turn_trap_activation: bool,
+    /// True when this sentence carries a trailing inline `"(this is a Quick Effect)"` marker
+    /// inside its resolution clause (e.g., `Chow Chow Chan`, `Crystron Quan`, `U.A. Perfect Ace`).
+    #[serde(default)]
+    pub is_quick_effect_inline: bool,
+    /// True when this standalone continuation sentence grants same-turn activation anaphorically
+    /// (`"It can be activated this turn."`, `"They can be activated this turn."`, `"These Set ..."`).
+    #[serde(default)]
+    pub is_anaphoric_set_turn_grant: bool,
 }
 
 impl ParsedSentence {
@@ -1715,12 +1754,24 @@ pub struct ConditionClause {
     pub is_opponent_trigger: bool,
     #[serde(default)]
     pub is_card_activation_window: bool,
+    /// Structured activation phase window extracted strictly from Condition (`:`) clauses
+    /// (`During the Standby Phase:`, `During your Main Phase:`, `During the End Phase:`).
+    #[serde(default)]
+    pub activation_phase: Option<crate::visualizer::DuelPhase>,
+    /// `true` when this Condition clause represents an Ignition-eligible Main Phase / OPT / state guard
+    /// rather than a triggered event (`Fusion Gate`, `Mausoleum of the Emperor`, `Once per turn:`).
+    #[serde(default)]
+    pub is_ignition_condition: bool,
     #[serde(default)]
     pub is_damage_step_window: bool,
     #[serde(default)]
     pub excludes_damage_step: bool,
     #[serde(default)]
     pub context_item_class: AffectedItemClass,
+    /// Structured Extra Deck / Ritual summon mechanic detected on an explicit summon-trigger
+    /// condition (`"When you Xyz Summon..."`, `"Each time you Synchro Summon..."`).
+    #[serde(default)]
+    pub trigger_summon_mechanic: SummonMechanic,
     #[serde(default)]
     pub opt_scope: OptScope,
     #[serde(default)]
@@ -1848,8 +1899,8 @@ pub struct ResolutionSubClause {
     pub is_hand_rip: bool,
     #[serde(default)]
     pub is_direct_st_set: bool,
-    #[serde(default)]
-    pub is_quick_extra_summon: bool,
+    #[serde(default, alias = "is_quick_extra_summon")]
+    pub performs_extra_deck_summon: bool,
     #[serde(default)]
     pub is_deck_search: bool,
     #[serde(default)]
@@ -2087,6 +2138,10 @@ pub struct ResolutionSubClause {
     /// (`"monsters this card points to"` on `Spright Elf`, `Protocol Gardna`).
     #[serde(default)]
     pub is_linked_target_protection: bool,
+    /// `true` when this resolution sub-clause explicitly excludes the Damage Step
+    /// (`"(except during the Damage Step)"`, e.g., `Soul Union`, `Supreme King Dragon Lightwurm`).
+    #[serde(default)]
+    pub excludes_damage_step: bool,
     #[serde(default)]
     pub location_semantics: ClauseLocationSemantics,
     #[serde(default)]

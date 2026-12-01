@@ -454,6 +454,7 @@ pub enum RecipeWindow {
     Ignition = 5,
     Continuous = 6,
     Activate = 7,
+    Restriction = 8,
 }
 
 impl RecipeWindow {
@@ -468,6 +469,7 @@ impl RecipeWindow {
             Self::Ignition => "Ignition",
             Self::Continuous => "Continuous",
             Self::Activate => "Activate",
+            Self::Restriction => "Restriction",
         }
     }
 
@@ -482,6 +484,7 @@ impl RecipeWindow {
             Self::Ignition => "ignition",
             Self::Continuous => "continuous",
             Self::Activate => "activate",
+            Self::Restriction => "restriction",
         }
     }
 }
@@ -682,6 +685,7 @@ pub fn extract_card_gist(
                     tributes_opponent_monsters,
                     summons_from_gy_or_banished,
                     has_self_lock,
+                    self_lock_zones_mask,
                     procedure_summary,
                     visual_steps: blk_steps,
                     ..
@@ -724,15 +728,45 @@ pub fn extract_card_gist(
                             step_count,
                             summary,
                         });
+                    } else if *has_self_lock {
+                        let summary = summarize_restriction_block_ast(
+                            blk_steps,
+                            crate::types::SelfLockKind::SummonLock,
+                            crate::types::SelfLockKind::None,
+                            *self_lock_zones_mask,
+                            false,
+                            false,
+                        );
+                        recipes.push(EffectRecipe {
+                            effect_index: None,
+                            is_pendulum,
+                            is_trap_gy_quick: false,
+                            window: RecipeWindow::Restriction,
+                            location: RecipeLocation::FieldOrDefault,
+                            block_span: *span,
+                            step_start,
+                            step_count,
+                            summary,
+                        });
                     }
                 }
                 Block::RestrictionBlock {
+                    span,
                     kind,
                     is_self_lock,
+                    self_lock_zones_mask,
+                    is_attack_restriction,
+                    is_material_restriction,
+                    self_lock_kind,
+                    secondary_self_lock_kind,
                     visual_steps: blk_steps,
                     ..
                 } => {
-                    step_cursor += blk_steps.len();
+                    let raw_start = step_cursor;
+                    let raw_count = blk_steps.len();
+                    step_cursor += raw_count;
+                    let step_start = raw_start.min(total_steps_cap);
+                    let step_count = raw_count.min(total_steps_cap.saturating_sub(step_start));
                     match kind {
                         RestrictionKind::HardOncePerTurnUse => {
                             push_callout_unique(&mut callouts, RulingCallout::HoptUse);
@@ -749,11 +783,31 @@ pub fn extract_card_gist(
                         RestrictionKind::SoftOncePerTurn => {
                             push_callout_unique(&mut callouts, RulingCallout::SoftOpt);
                         }
-                        RestrictionKind::OtherRestriction => {
-                            if *is_self_lock {
-                                role_mask.insert(TacticalRoleTag::SelfLock);
-                            }
-                        }
+                        RestrictionKind::OtherRestriction => {}
+                    }
+                    if *is_self_lock {
+                        role_mask.insert(TacticalRoleTag::SelfLock);
+                    }
+                    if *is_self_lock || step_count > 0 {
+                        let summary = summarize_restriction_block_ast(
+                            blk_steps,
+                            *self_lock_kind,
+                            *secondary_self_lock_kind,
+                            *self_lock_zones_mask,
+                            *is_attack_restriction,
+                            *is_material_restriction,
+                        );
+                        recipes.push(EffectRecipe {
+                            effect_index: None,
+                            is_pendulum,
+                            is_trap_gy_quick: false,
+                            window: RecipeWindow::Restriction,
+                            location: RecipeLocation::FieldOrDefault,
+                            block_span: *span,
+                            step_start,
+                            step_count,
+                            summary,
+                        });
                     }
                 }
                 Block::InherentSummon {
@@ -1208,7 +1262,7 @@ fn inspect_sentence_ast(
         if sub.ignores_summon_conditions {
             push_callout_unique(callouts, RulingCallout::IgnoresSummoningConditions);
         }
-        if sub.is_unrespondable {
+        if sub.is_unrespondable || sub.is_negation_immune {
             role_mask.insert(TacticalRoleTag::Unrespondable);
         }
         if sub.is_self_lock {
@@ -1341,7 +1395,9 @@ fn inspect_sentence_ast(
                 ActionKind::CopyOrChangeProperty => {
                     if matches!(
                         step.sub_detail,
-                        SubActionDetail::MaterialExtension | SubActionDetail::TreatAsTuner
+                        SubActionDetail::MaterialExtension
+                            | SubActionDetail::TreatAsTuner
+                            | SubActionDetail::TreatAsNonTuner
                     ) {
                         role_mask.insert(TacticalRoleTag::MaterialExtension);
                     } else {
@@ -1627,6 +1683,12 @@ fn classify_effect_window_ast(
             });
         if is_self_gy_banish_replacement {
             return RecipeWindow::GyOrBanishTrigger;
+        }
+        let grants_material_passive = sentences
+            .iter()
+            .any(|s| s.grants_xmaterial_effect_bullets || s.grants_material_effect_bullets);
+        if grants_material_passive {
+            return RecipeWindow::Continuous;
         }
         if !is_pendulum && (card.card_type.is_spell() || card.card_type.is_trap()) {
             if is_continuous_field_or_equip(card) {
@@ -1979,6 +2041,60 @@ fn summarize_inherent_summon_ast(procedure_summary: &str, steps: &[VisualStep]) 
     "Special Summon self".to_string()
 }
 
+fn summarize_restriction_block_ast(
+    steps: &[VisualStep],
+    primary: crate::types::SelfLockKind,
+    secondary: crate::types::SelfLockKind,
+    zones_mask: u16,
+    is_attack_restriction: bool,
+    is_material_restriction: bool,
+) -> String {
+    if let Some(st) = steps.first() {
+        let mut out = String::with_capacity(48);
+        write_step_phrase_ast(&mut out, st);
+        if !out.is_empty() {
+            return out;
+        }
+    }
+    let extra_deck_bit = crate::types::duel_zone_mask_bit(DuelZone::ExtraDeck);
+    let label_for = |kind: crate::types::SelfLockKind| -> &'static str {
+        match kind {
+            crate::types::SelfLockKind::AttackOrBattlePhaseLock => {
+                "Attack / Battle Phase restriction"
+            }
+            crate::types::SelfLockKind::MaterialLock => "Material usage restriction",
+            crate::types::SelfLockKind::ActivationLock => "Activation restriction",
+            crate::types::SelfLockKind::SummonLock => {
+                if (zones_mask & extra_deck_bit) != 0 {
+                    "Extra Deck Summon restriction"
+                } else {
+                    "Summon restriction"
+                }
+            }
+            crate::types::SelfLockKind::DrawLock => "Draw restriction",
+            crate::types::SelfLockKind::SetLock => "Set restriction",
+            crate::types::SelfLockKind::GenericLock => "Self-restriction",
+            crate::types::SelfLockKind::None => {
+                if is_attack_restriction {
+                    "Attack / Battle Phase restriction"
+                } else if is_material_restriction {
+                    "Material usage restriction"
+                } else if (zones_mask & extra_deck_bit) != 0 {
+                    "Extra Deck Summon restriction"
+                } else {
+                    "Summon restriction"
+                }
+            }
+        }
+    };
+    let first = label_for(primary);
+    if secondary != crate::types::SelfLockKind::None && secondary != primary {
+        format!("{first} + {}", label_for(secondary))
+    } else {
+        first.to_string()
+    }
+}
+
 fn write_passive_sub_clause_phrase_ast(
     out: &mut String,
     sent: &ParsedSentence,
@@ -1999,6 +2115,10 @@ fn write_passive_sub_clause_phrase_ast(
         out.push_str("Cannot be destroyed by battle");
     } else if sub.is_attack_target_immune {
         out.push_str("Attack target protection");
+    } else if sub.is_banish_immune && !sub.is_floodgate {
+        out.push_str("Cannot be banished");
+    } else if sub.is_unreleasable {
+        out.push_str("Cannot be Tributed");
     } else if sub.is_damage_prevention {
         out.push_str("Prevent battle/effect damage");
     } else if sub.passive_negate_scope != NegateScope::None
@@ -2016,10 +2136,16 @@ fn write_passive_sub_clause_phrase_ast(
         }
     } else if sub.is_floodgate {
         out.push_str("Floodgate restriction");
-    } else if sub.is_unrespondable {
+    } else if sub.is_unrespondable && sub.is_negation_immune {
         out.push_str("Cannot be responded to / negated");
+    } else if sub.is_unrespondable {
+        out.push_str("Cannot be responded to");
+    } else if sub.is_negation_immune {
+        out.push_str("Cannot be negated");
     } else if sub.is_extra_normal_summon {
         out.push_str("Additional Normal Summon");
+    } else if sub.is_hand_reveal_aura {
+        out.push_str("Keep hand revealed");
     } else if sub.is_material_extension {
         out.push_str("Summon material modifier");
     } else if sub.is_piercing {
@@ -2700,6 +2826,7 @@ fn write_step_phrase_ast(out: &mut String, step: &VisualStep) {
             SubActionDetail::CopyEffect => out.push_str("Copy/apply effect"),
             SubActionDetail::BecomeName => out.push_str("Change card name"),
             SubActionDetail::TreatAsTuner => out.push_str("Treat as Tuner"),
+            SubActionDetail::TreatAsNonTuner => out.push_str("Treat as Non-Tuner"),
             SubActionDetail::MaterialExtension => out.push_str("Summon material modifier"),
             _ => out.push_str("Change Attribute/Type"),
         },

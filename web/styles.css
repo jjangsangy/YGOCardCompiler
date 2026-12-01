@@ -1699,6 +1699,11 @@ body:has(.search-overlay-backdrop.open, .shortcuts-modal-backdrop.open) {
   color: #a7f3d0;
 }
 
+.recipe-window-badge.window-restriction {
+  background: rgba(244, 63, 94, 0.22);
+  color: #fecdd3;
+}
+
 .dossier-recipe-loc.loc-gy,
 .dossier-recipe-loc.loc-field-gy,
 .dossier-recipe-loc.loc-gy-banish,

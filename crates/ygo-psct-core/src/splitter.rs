@@ -420,8 +420,47 @@ fn split_section(
                                 let r_view = ClauseTokenView::from_tokens(sent_tokens);
                                 let is_same_chain_restriction =
                                     r_view.has_seq(&["in", "the", "same", "chain"]);
+                                let is_same_effect_opt_restriction = r_view.has_any_seq(&[
+                                    &["cannot", "apply", "that", "same", "effect"],
+                                    &["cannot", "use", "that", "same", "effect"],
+                                    &["cannot", "activate", "that", "same", "effect"],
+                                    &["cannot", "choose", "the", "same", "effect"],
+                                    &["cannot", "choose", "that", "same", "effect"],
+                                    &["cannot", "apply", "that", "effect"],
+                                    &["cannot", "apply", "the", "same", "effect"],
+                                    &["cannot", "use", "the", "same", "effect"],
+                                    &["cannot", "activate", "the", "same", "effect"],
+                                ]);
+                                let has_coordinated_self_lock =
+                                    r_view.has_any_seq(&[
+                                        &["and", "cannot"],
+                                        &["and", "can't"],
+                                        &["nor", "can", "you"],
+                                        &["nor", "special", "summon"],
+                                        &["nor", "normal", "summon"],
+                                        &["nor", "attack"],
+                                        &["nor", "activate"],
+                                    ]) && (r_view.has_any_word(&[
+                                        "summon", "summons", "attack", "attacks", "activate",
+                                        "draw", "set", "conduct", "tribute",
+                                    ]) || sent_tokens.iter().any(|t| {
+                                        !t.in_paren
+                                            && matches!(
+                                                t.tok,
+                                                Token::ActionVerb(
+                                                    ActionVerbToken::SpecialSummon
+                                                        | ActionVerbToken::NormalSummon
+                                                        | ActionVerbToken::ExtraSummon
+                                                        | ActionVerbToken::Draw
+                                                        | ActionVerbToken::Set
+                                                        | ActionVerbToken::Tribute
+                                                )
+                                            )
+                                    }));
                                 let is_self_lock = !is_same_chain_restriction
+                                    && !is_same_effect_opt_restriction
                                     && (r_view.has_seq(&["you", "cannot"])
+                                        || has_coordinated_self_lock
                                         || r_view.has_seq(&["cannot", "attack"])
                                         || r_view.has_seq(&["cannot", "declare", "an", "attack"])
                                         || r_view.has_seq(&["cannot", "be", "used", "as"])
@@ -477,6 +516,7 @@ fn split_section(
                                     r_view.has_seq(&["cannot", "be", "used", "as"]);
                                 let is_single_card_self_lock = is_self_lock
                                     && !r_view.has_seq(&["you", "cannot"])
+                                    && !has_coordinated_self_lock
                                     && !r_view.has_seq(&["your", "monsters"])
                                     && !r_view.has_seq(&["other", "monsters"])
                                     && !r_view.has_seq(&["monsters", "you", "control"])
@@ -1353,6 +1393,7 @@ fn classify_restriction_sentence(
                 && matches!(tokens[1].tok, Token::HeadCategory(_))
                 && tokens[2].is_word("cannot"));
         if starts_cannot_or_this_card_cannot
+            && !view.has_seq(&["cannot", "be", "tributed"])
             && view.has_any_seq(&[
                 &["cannot", "be", "used", "as"],
                 &["nor", "used", "as", "material"],
@@ -1501,9 +1542,33 @@ fn should_attach_as_continuation(
     {
         return true;
     }
+    let has_intervening_restriction = blocks
+        .iter()
+        .rev()
+        .take_while(|b| {
+            matches!(
+                b,
+                Block::TriviaGap { .. }
+                    | Block::RestrictionBlock { .. }
+                    | Block::FlavorOrReminder {
+                        is_always_treated_as_rule: false,
+                        ..
+                    }
+            )
+        })
+        .any(|b| matches!(b, Block::RestrictionBlock { .. }));
     let view = ClauseTokenView::from_tokens(tokens);
-    let is_in_response_to = (view.has_word("cannot")
-        || view.has_seq(&["neither", "player", "can"]))
+    let is_material_summon_rule = view.has_any_seq(&[
+        &["using", "this", "card", "as", "material"],
+        &["using", "this", "card", "as", "a", "material"],
+        &["using", "this", "card", "as", "synchro", "material"],
+        &["using", "this", "card", "as", "xyz", "material"],
+        &["using", "this", "card", "as", "fusion", "material"],
+        &["using", "this", "card", "as", "link", "material"],
+    ]);
+    let is_in_response_to = !has_intervening_restriction
+        && !is_material_summon_rule
+        && (view.has_word("cannot") || view.has_seq(&["neither", "player", "can"]))
         && (view.has_seq(&["in", "response", "to"])
             || view.has_seq(&["when", "that", "monster", "is"]));
 
@@ -1540,6 +1605,8 @@ fn should_attach_as_continuation(
                         &["choose", "the", "same", "effect"],
                         &["resolve", "each", "effect"],
                         &["choose", "the", "effect", "instead"],
+                        &["activation", "and", "effect", "cannot", "be", "negated"],
+                        &["activation", "cannot", "be", "negated"],
                     ])))
             {
                 return true;
@@ -1739,6 +1806,21 @@ fn should_attach_as_continuation(
         return true;
     }
 
+    if tokens.windows(5).any(|w| {
+        !w[0].in_paren
+            && !w[1].in_paren
+            && !w[2].in_paren
+            && !w[3].in_paren
+            && !w[4].in_paren
+            && w[0].is_word("at")
+            && w[1].is_word("resolution")
+            && w[2].is_word("of")
+            && w[3].is_word("this")
+            && w[4].is_word("effect")
+    }) {
+        return true;
+    }
+
     match tokens {
         // Discourse connectives (`Otherwise, ...`, `Then, ...`, `Then ...`, `Also, ...`, `However, ...`)
         [t0, ..] if t0.is_any_word(&["otherwise", "then", "however"]) => true,
@@ -1837,6 +1919,8 @@ fn should_attach_as_continuation(
                     "player",
                     "summoned",
                     "face-up",
+                    "zone",
+                    "zones",
                 ])) =>
         {
             true

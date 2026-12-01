@@ -38,6 +38,8 @@ pub enum IndexedBlock {
     },
     SummonCondition {
         block_idx: usize,
+        span: Span,
+        has_self_lock: bool,
         leaves: Vec<AnnotatedSpan>,
     },
     InherentSummon {
@@ -61,6 +63,7 @@ pub enum IndexedBlock {
         block_idx: usize,
         kind: RestrictionKind,
         span: Span,
+        is_self_lock: bool,
         step_start: usize,
         step_count: usize,
         leaves: Vec<AnnotatedSpan>,
@@ -120,6 +123,7 @@ pub fn index_blocks_with_offset(blocks: &[Block], cursor: &mut usize) -> Vec<Ind
                 span,
                 leaves,
                 has_inherent_summon_proc,
+                has_self_lock,
                 visual_steps,
                 ..
             } => {
@@ -138,6 +142,8 @@ pub fn index_blocks_with_offset(blocks: &[Block], cursor: &mut usize) -> Vec<Ind
                     *cursor += visual_steps.len();
                     out.push(IndexedBlock::SummonCondition {
                         block_idx,
+                        span: *span,
+                        has_self_lock: *has_self_lock,
                         leaves: leaves.clone(),
                     });
                 }
@@ -209,6 +215,7 @@ pub fn index_blocks_with_offset(blocks: &[Block], cursor: &mut usize) -> Vec<Ind
             Block::RestrictionBlock {
                 span,
                 kind,
+                is_self_lock,
                 leaves,
                 visual_steps,
                 ..
@@ -220,6 +227,7 @@ pub fn index_blocks_with_offset(blocks: &[Block], cursor: &mut usize) -> Vec<Ind
                     block_idx,
                     kind: *kind,
                     span: *span,
+                    is_self_lock: *is_self_lock,
                     step_start,
                     step_count,
                     leaves: leaves.clone(),
@@ -324,19 +332,24 @@ fn select_clause_step_range(
     active_effect_span: Option<Signal<Option<Span>>>,
     span_override: Option<Span>,
 ) {
-    if let Some(mut eff_sig) = active_effect_span {
-        if eff_sig() != span_override {
-            eff_sig.set(span_override);
-        }
-    }
     if count > 0 {
         evt.stop_propagation();
+        if let Some(mut eff_sig) = active_effect_span {
+            if eff_sig() != span_override {
+                eff_sig.set(span_override);
+            }
+        }
         is_playing.set(false);
         let range = resolve_highlighted_step_range(steps, start, count);
         active_step_idx.set(Some(range.0));
         active_step_range.set(range);
     } else if span_override.is_some() {
         evt.stop_propagation();
+        if let Some(mut eff_sig) = active_effect_span {
+            if eff_sig() != span_override {
+                eff_sig.set(span_override);
+            }
+        }
         is_playing.set(false);
         active_step_idx.set(None);
         active_step_range.set((0, 0));
@@ -373,6 +386,8 @@ fn hover_clause_step_range(
                     eff_sig.set(span_override);
                 }
             }
+            active_step_idx.set(None);
+            active_step_range.set((0, 0));
         }
     }
 }
@@ -393,6 +408,36 @@ pub fn PsctInspectorView(
     let pend_indexed = index_blocks_with_offset(&document.pendulum_blocks, &mut step_cursor);
     let monster_indexed = index_blocks_with_offset(&document.monster_blocks, &mut step_cursor);
     let has_pendulum = !pend_indexed.is_empty();
+    let default_passive_span: Option<Span> = if visual_steps.is_empty() {
+        let mut passive_candidates = pend_indexed
+            .iter()
+            .chain(monster_indexed.iter())
+            .filter_map(|b| match b {
+                IndexedBlock::NumberedEffect {
+                    span,
+                    step_count: 0,
+                    ..
+                } => Some(*span),
+                IndexedBlock::RestrictionBlock {
+                    span,
+                    is_self_lock: true,
+                    step_count: 0,
+                    ..
+                } => Some(*span),
+                IndexedBlock::SummonCondition {
+                    span,
+                    has_self_lock: true,
+                    ..
+                } => Some(*span),
+                _ => None,
+            });
+        match (passive_candidates.next(), passive_candidates.next()) {
+            (Some(only), None) => Some(only),
+            _ => None,
+        }
+    } else {
+        None
+    };
     let _ = &card;
 
     // Determine if the active step has a conjunction so the guide highlights automatically when clicked
@@ -453,6 +498,7 @@ pub fn PsctInspectorView(
                             active_query,
                             is_playing,
                             active_effect_span,
+                            default_passive_span,
                             card_id: card.id,
                             card_name: card.name.clone(),
                         }
@@ -488,6 +534,7 @@ pub fn PsctInspectorView(
                         active_query,
                         is_playing,
                         active_effect_span,
+                        default_passive_span,
                         card_id: card.id,
                         card_name: card.name.clone(),
                     }
@@ -571,9 +618,13 @@ pub fn PsctBlocksView(
     active_query: Signal<Option<ActiveRequirementQuery>>,
     is_playing: Signal<bool>,
     #[props(default)] active_effect_span: Option<Signal<Option<Span>>>,
+    #[props(default)] default_passive_span: Option<Span>,
     #[props(default)] card_id: u32,
     #[props(default)] card_name: String,
 ) -> Element {
+    let effective_active_span = active_effect_span
+        .and_then(|s| s())
+        .or(default_passive_span);
     rsx! {
         for block in blocks {
             match block {
@@ -609,14 +660,58 @@ pub fn PsctBlocksView(
                         }
                     }
                 }
-                IndexedBlock::SummonCondition { block_idx, leaves } => {
+                IndexedBlock::SummonCondition {
+                    block_idx,
+                    span,
+                    has_self_lock,
+                    leaves,
+                } => {
                     let raw = raw_text.clone();
                     let cname = card_name.clone();
+                    let steps_click = visual_steps.clone();
+                    let steps_hover = visual_steps.clone();
+                    let is_span_active = has_self_lock
+                        && effective_active_span.is_some_and(|sp| sp == span);
+                    let blk_cls = if is_span_active {
+                        "psct-block psct-summon-cond clause-step-active"
+                    } else {
+                        "psct-block psct-summon-cond"
+                    };
                     rsx! {
                         div {
                             key: "block-{block_idx}",
-                            class: "psct-block psct-summon-cond",
+                            class: "{blk_cls}",
                             "data-block-idx": "{block_idx}",
+                            "data-block-span": "{span.start}..{span.end}",
+                            onclick: move |evt| {
+                                if has_self_lock {
+                                    select_clause_step_range(
+                                        &evt,
+                                        &steps_click,
+                                        0,
+                                        0,
+                                        &mut is_playing,
+                                        &mut active_step_idx,
+                                        &mut active_step_range,
+                                        active_effect_span,
+                                        Some(span),
+                                    );
+                                }
+                            },
+                            onmouseenter: move |_| {
+                                if has_self_lock {
+                                    hover_clause_step_range(
+                                        &steps_hover,
+                                        0,
+                                        0,
+                                        is_playing,
+                                        &mut active_step_idx,
+                                        &mut active_step_range,
+                                        active_effect_span,
+                                        Some(span),
+                                    );
+                                }
+                            },
                             if show_clause_badges {
                                 span { class: "psct-badge psct-badge-summon", "Summon Condition" }
                                 " "
@@ -636,11 +731,16 @@ pub fn PsctBlocksView(
                     let cname = card_name.clone();
                     let steps_click = visual_steps.clone();
                     let steps_hover = visual_steps.clone();
+                    let passive_span_selected = active_effect_span
+                        .is_some_and(|s| s().is_some())
+                        && active_step_idx().is_none()
+                        && active_step_range().1 == 0;
                     let is_span_active = active_effect_span
                         .and_then(|s| s())
                         .is_some_and(|sp| sp == span);
                     let is_active = is_span_active
-                        || (step_count > 0
+                        || (!passive_span_selected
+                            && step_count > 0
                             && is_step_range_active(
                                 &visual_steps,
                                 active_step_idx(),
@@ -714,9 +814,7 @@ pub fn PsctBlocksView(
                     let raw = raw_text.clone();
                     let cname = card_name.clone();
                     let steps_for_effect = visual_steps.clone();
-                    let is_span_active = active_effect_span
-                        .and_then(|s| s())
-                        .is_some_and(|sp| sp == span);
+                    let is_span_active = effective_active_span.is_some_and(|sp| sp == span);
                     let is_bullets_only = sentences.is_empty() && !bullets.is_empty();
                     let eff_cls = match (is_span_active, is_bullets_only) {
                         (true, true) => {
@@ -726,6 +824,9 @@ pub fn PsctBlocksView(
                         (false, true) => "psct-block psct-effect psct-effect-bullets-only",
                         (false, false) => "psct-block psct-effect",
                     };
+                    let passive_span_override = (step_count == 0).then_some(span);
+                    let steps_for_block_click = visual_steps.clone();
+                    let steps_for_block_hover = visual_steps.clone();
                     rsx! {
                         div {
                             key: "block-{block_idx}",
@@ -735,6 +836,35 @@ pub fn PsctBlocksView(
                             "data-block-span": "{span.start}..{span.end}",
                             "data-step-start": "{step_start}",
                             "data-step-count": "{step_count}",
+                            onclick: move |evt: Event<MouseData>| {
+                                if step_count == 0 {
+                                    select_clause_step_range(
+                                        &evt,
+                                        &steps_for_block_click,
+                                        step_start,
+                                        step_count,
+                                        &mut is_playing,
+                                        &mut active_step_idx,
+                                        &mut active_step_range,
+                                        active_effect_span,
+                                        Some(span),
+                                    );
+                                }
+                            },
+                            onmouseenter: move |_| {
+                                if step_count == 0 {
+                                    hover_clause_step_range(
+                                        &steps_for_block_hover,
+                                        step_start,
+                                        step_count,
+                                        is_playing,
+                                        &mut active_step_idx,
+                                        &mut active_step_range,
+                                        active_effect_span,
+                                        Some(span),
+                                    );
+                                }
+                            },
                             span {
                                 class: "psct-effect-num",
                                 title: "Click to highlight Effect {circled}",
@@ -774,6 +904,7 @@ pub fn PsctBlocksView(
                                             active_query,
                                             is_playing,
                                             active_effect_span,
+                                            effect_span_override: passive_span_override,
                                             card_id,
                                             card_name: cname.clone(),
                                         }
@@ -788,13 +919,18 @@ pub fn PsctBlocksView(
                                             {
                                                 let b_start = bullet.step_start;
                                                 let b_count = bullet.step_count;
-                                                let b_active = is_step_range_active(
-                                                    &visual_steps,
-                                                    active_step_idx(),
-                                                    active_step_range(),
-                                                    b_start,
-                                                    b_count,
-                                                );
+                                                let passive_span_selected = active_effect_span
+                                                    .is_some_and(|s| s().is_some())
+                                                    && active_step_idx().is_none()
+                                                    && active_step_range().1 == 0;
+                                                let b_active = !passive_span_selected
+                                                    && is_step_range_active(
+                                                        &visual_steps,
+                                                        active_step_idx(),
+                                                        active_step_range(),
+                                                        b_start,
+                                                        b_count,
+                                                    );
                                                 let b_cls = if b_active {
                                                     "psct-bullet-item clause-step-active"
                                                 } else {
@@ -847,6 +983,7 @@ pub fn PsctBlocksView(
                                                             active_query,
                                                             is_playing,
                                                             active_effect_span,
+                                                            effect_span_override: passive_span_override,
                                                             card_id,
                                                             card_name: b_cname.clone(),
                                                         }
@@ -865,6 +1002,7 @@ pub fn PsctBlocksView(
                                                                     active_query,
                                                                     is_playing,
                                                                     active_effect_span,
+                                                                    effect_span_override: passive_span_override,
                                                                     card_id,
                                                                     card_name: b_cname.clone(),
                                                                 }
@@ -891,6 +1029,7 @@ pub fn PsctBlocksView(
                                             active_query,
                                             is_playing,
                                             active_effect_span,
+                                            effect_span_override: passive_span_override,
                                             card_id,
                                             card_name: cname.clone(),
                                         }
@@ -904,6 +1043,7 @@ pub fn PsctBlocksView(
                     block_idx,
                     kind,
                     span,
+                    is_self_lock,
                     step_start,
                     step_count,
                     leaves,
@@ -911,14 +1051,23 @@ pub fn PsctBlocksView(
                     let raw = raw_text.clone();
                     let cname = card_name.clone();
                     let (badge_label, badge_cls) = restriction_kind_badge(kind);
-                    let is_active = step_count > 0
-                        && is_step_range_active(
-                            &visual_steps,
-                            active_step_idx(),
-                            active_step_range(),
-                            step_start,
-                            step_count,
-                        );
+                    let selectable = step_count > 0 || is_self_lock;
+                    let passive_span_selected = active_effect_span
+                        .is_some_and(|s| s().is_some())
+                        && active_step_idx().is_none()
+                        && active_step_range().1 == 0;
+                    let is_span_active =
+                        selectable && effective_active_span.is_some_and(|sp| sp == span);
+                    let is_active = is_span_active
+                        || (!passive_span_selected
+                            && step_count > 0
+                            && is_step_range_active(
+                                &visual_steps,
+                                active_step_idx(),
+                                active_step_range(),
+                                step_start,
+                                step_count,
+                            ));
                     let blk_cls = if is_active {
                         "psct-block psct-restriction clause-step-active"
                     } else {
@@ -931,10 +1080,11 @@ pub fn PsctBlocksView(
                             key: "blk-{block_idx}",
                             class: "{blk_cls}",
                             "data-restriction-kind": "{kind:?}",
+                            "data-block-span": "{span.start}..{span.end}",
                             "data-step-start": "{step_start}",
                             "data-step-count": "{step_count}",
                             onclick: move |evt| {
-                                if step_count > 0 {
+                                if selectable {
                                     select_clause_step_range(
                                         &evt,
                                         &steps_click,
@@ -949,7 +1099,7 @@ pub fn PsctBlocksView(
                                 }
                             },
                             onmouseenter: move |_| {
-                                if step_count > 0 {
+                                if selectable {
                                     hover_clause_step_range(
                                         &steps_hover,
                                         step_start,
@@ -1011,22 +1161,27 @@ pub fn PsctSentenceView(
     active_query: Signal<Option<ActiveRequirementQuery>>,
     is_playing: Signal<bool>,
     #[props(default)] active_effect_span: Option<Signal<Option<Span>>>,
+    #[props(default)] effect_span_override: Option<Span>,
     #[props(default)] card_id: u32,
     #[props(default)] card_name: String,
 ) -> Element {
     let sent = &indexed_sent.sentence;
+    let passive_span_selected = active_effect_span.is_some_and(|s| s().is_some())
+        && active_step_idx().is_none()
+        && active_step_range().1 == 0;
 
     rsx! {
         span { class: "psct-sentence",
             if let (Some(cond), Some((s_start, s_count))) = (&sent.condition, indexed_sent.cond_range) {
                 {
-                    let is_active = is_step_range_active(
-                        &visual_steps,
-                        active_step_idx(),
-                        active_step_range(),
-                        s_start,
-                        s_count,
-                    );
+                    let is_active = !passive_span_selected
+                        && is_step_range_active(
+                            &visual_steps,
+                            active_step_idx(),
+                            active_step_range(),
+                            s_start,
+                            s_count,
+                        );
                     let cls = if is_active {
                         "psct-condition clause-step-active"
                     } else {
@@ -1053,7 +1208,7 @@ pub fn PsctSentenceView(
                                     &mut active_step_idx,
                                     &mut active_step_range,
                                     active_effect_span,
-                                    None,
+                                    effect_span_override,
                                 );
                             },
                             onmouseenter: move |_| {
@@ -1065,7 +1220,7 @@ pub fn PsctSentenceView(
                                     &mut active_step_idx,
                                     &mut active_step_range,
                                     active_effect_span,
-                                    None,
+                                    effect_span_override,
                                 );
                             },
                             if show_clause_badges {
@@ -1086,13 +1241,14 @@ pub fn PsctSentenceView(
 
             if let (Some(cost), Some((s_start, s_count))) = (&sent.cost_or_target, indexed_sent.cost_range) {
                 {
-                    let is_active = is_step_range_active(
-                        &visual_steps,
-                        active_step_idx(),
-                        active_step_range(),
-                        s_start,
-                        s_count,
-                    );
+                    let is_active = !passive_span_selected
+                        && is_step_range_active(
+                            &visual_steps,
+                            active_step_idx(),
+                            active_step_range(),
+                            s_start,
+                            s_count,
+                        );
                     let cls = if is_active {
                         "psct-cost clause-step-active"
                     } else {
@@ -1119,7 +1275,7 @@ pub fn PsctSentenceView(
                                     &mut active_step_idx,
                                     &mut active_step_range,
                                     active_effect_span,
-                                    None,
+                                    effect_span_override,
                                 );
                             },
                             onmouseenter: move |_| {
@@ -1131,7 +1287,7 @@ pub fn PsctSentenceView(
                                     &mut active_step_idx,
                                     &mut active_step_range,
                                     active_effect_span,
-                                    None,
+                                    effect_span_override,
                                 );
                             },
                             if show_clause_badges {
@@ -1205,13 +1361,14 @@ pub fn PsctSentenceView(
                                 .get(sub_idx)
                                 .copied()
                                 .unwrap_or((0, 0));
-                            let is_active = is_step_range_active(
-                                &visual_steps,
-                                active_step_idx(),
-                                active_step_range(),
-                                s_start,
-                                s_count,
-                            );
+                            let is_active = !passive_span_selected
+                                && is_step_range_active(
+                                    &visual_steps,
+                                    active_step_idx(),
+                                    active_step_range(),
+                                    s_start,
+                                    s_count,
+                                );
                             let cls = if is_active {
                                 "psct-subclause clause-step-active"
                             } else {
@@ -1237,7 +1394,7 @@ pub fn PsctSentenceView(
                                             &mut active_step_idx,
                                             &mut active_step_range,
                                             active_effect_span,
-                                            None,
+                                            effect_span_override,
                                         );
                                     },
                                     onmouseenter: move |_| {
@@ -1249,7 +1406,7 @@ pub fn PsctSentenceView(
                                             &mut active_step_idx,
                                             &mut active_step_range,
                                             active_effect_span,
-                                            None,
+                                            effect_span_override,
                                         );
                                     },
                                     if show_clause_badges && sub_idx == 0 && (sent.condition.is_some() || sent.cost_or_target.is_some()) {

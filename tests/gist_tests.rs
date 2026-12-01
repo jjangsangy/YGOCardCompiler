@@ -2259,6 +2259,10 @@ fn defect_classes_dcc1_through_dcc14_verified() {
         );
     assert_eq!(
         megafleet_gist.recipes[0].summary,
+        "Material usage restriction"
+    );
+    assert_eq!(
+        megafleet_gist.recipes[1].summary,
         "Sending the above cards from either field to the GY -> Special Summon self"
     );
     assert!(megafleet_gist
@@ -2411,10 +2415,7 @@ fn defect_classes_dcc1_through_dcc14_verified() {
     assert!(avida_gist
         .role_mask
         .contains(TacticalRoleTag::Unrespondable));
-    assert_eq!(
-        avida_gist.recipes[0].summary,
-        "Cannot be responded to / negated"
-    );
+    assert_eq!(avida_gist.recipes[0].summary, "Cannot be negated");
     assert_eq!(avida_gist.recipes[1].summary, "Shuffle all into Deck");
 
     // DC-C7: No false Removal on GY/own Attach, Tribute, or Equip (`Epurrely Plump`, `Starry Knight Orbitael`, `Autonomous Action Unit`)
@@ -2659,10 +2660,7 @@ fn defect_classes_dcc1_through_dcc14_verified() {
     assert!(!obelisk_gist
         .role_mask
         .contains(TacticalRoleTag::ExtraNormalSummon));
-    assert_eq!(
-        obelisk_gist.recipes[1].summary,
-        "Cannot be responded to / negated"
-    );
+    assert_eq!(obelisk_gist.recipes[1].summary, "Cannot be negated");
 
     // DC-C13: Illusion battle protection (`Chimera the Illusion Beast`), `treated as a Level` (`Abyss Shark`), `, also <NP>, into` (`Reversible Beetle`)
     let (_, _, _, chimera_gist) = gist_from_card(

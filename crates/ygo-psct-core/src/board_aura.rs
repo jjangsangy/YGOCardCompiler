@@ -3,10 +3,10 @@ use crate::query::{CardCategoryFilter, CardQuery};
 use crate::types::{
     duel_zone_mask_bit, for_each_zone_in_mask, AffectedItemClass, AnnotatedSpan, Block,
     CardDocument, CardType, ClauseActor, ClausePolarity, EntitySpan, LinkMarkers, NegateScope,
-    ParsedSentence, ResolutionSubClause, TargetController,
+    ParsedSentence, ResolutionSubClause, Span, TargetController,
 };
 use crate::visualizer::{
-    ActionKind, DuelZone, DurationExpirySpec, MoveReason, SubActionDetail, VisualStep,
+    ActionKind, DuelZone, DurationExpirySpec, MoveReason, StepTiming, SubActionDetail, VisualStep,
 };
 
 /// Controller side on the 2-player Yu-Gi-Oh! duel field.
@@ -102,13 +102,16 @@ pub enum AuraProtectionKind {
     DestructionImmune,
     BattleIndestructible,
     AttackTargetImmune,
+    BanishImmune,
+    TributeImmune,
+    ControlSwitchImmune,
     DestructionReplacement,
     DamagePrevention,
 }
 
 impl AuraProtectionKind {
     #[inline]
-    pub const fn bit(self) -> u8 {
+    pub const fn bit(self) -> u16 {
         match self {
             Self::Unaffected => 1 << 0,
             Self::TargetImmune => 1 << 1,
@@ -117,6 +120,9 @@ impl AuraProtectionKind {
             Self::DestructionReplacement => 1 << 4,
             Self::DamagePrevention => 1 << 5,
             Self::AttackTargetImmune => 1 << 6,
+            Self::BanishImmune => 1 << 7,
+            Self::TributeImmune => 1 << 8,
+            Self::ControlSwitchImmune => 1 << 9,
         }
     }
 
@@ -124,19 +130,22 @@ impl AuraProtectionKind {
     #[inline]
     pub const fn priority(self) -> u8 {
         match self {
-            Self::Unaffected => 7,
-            Self::DestructionReplacement => 6,
-            Self::TargetImmune => 5,
-            Self::DestructionImmune => 4,
-            Self::BattleIndestructible => 3,
-            Self::AttackTargetImmune => 2,
+            Self::Unaffected => 10,
+            Self::DestructionReplacement => 9,
+            Self::TargetImmune => 8,
+            Self::DestructionImmune => 7,
+            Self::BattleIndestructible => 6,
+            Self::AttackTargetImmune => 5,
+            Self::BanishImmune => 4,
+            Self::TributeImmune => 3,
+            Self::ControlSwitchImmune => 2,
             Self::DamagePrevention => 1,
         }
     }
 }
 
 #[inline]
-pub const fn protection_bit(kind: AuraProtectionKind) -> u8 {
+pub const fn protection_bit(kind: AuraProtectionKind) -> u16 {
     kind.bit()
 }
 
@@ -160,14 +169,17 @@ pub enum AuraRedirectDest {
     Deck,
 }
 
-/// Table-wide chain or rule modifier aura (Unrespondable, Extra Normal Summon, Fast-Track Trap/Spell).
+/// Table-wide chain or rule modifier aura (Unrespondable, Negation Immune, Extra Normal Summon, Fast-Track Trap/Spell, Hand Reveal).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum AuraRuleModifierKind {
     Unrespondable,
+    NegationImmune,
     ExtraNormalSummon,
     TrapFromHand,
     SpellFromHand,
     TrapSetTurn,
+    HandReveal(BoardSide),
+    CostExemption,
 }
 
 /// Zone from which this card itself activates (SelfRange origin).
@@ -199,7 +211,7 @@ impl SelfOriginKind {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct AuraShieldSpec {
     pub primary_kind: AuraProtectionKind,
-    pub flags_mask: u8,
+    pub flags_mask: u16,
     pub side: BoardSide,
     pub target: AuraShieldTarget,
     pub scope: AuraScope,
@@ -281,6 +293,9 @@ pub struct BoardAuraState {
     pub locks: Vec<AuraLockSpec>,
     pub redirects: Vec<AuraRedirectSpec>,
     pub rule_modifiers: Vec<AuraRuleModifierKind>,
+    /// Temporary expiry boundaries attached to lingering turn/phase-scoped `rule_modifiers`
+    /// (empty for permanent continuous rules -> zero heap allocation in the common case).
+    pub rule_modifier_expiries: Vec<(AuraRuleModifierKind, DurationExpirySpec)>,
     pub origin_beacons: Vec<SelfOriginKind>,
     /// Coarse board zones scoped by continuous auras, floodgates, protections, redirects,
     /// and passive property/rule modifiers on this card.
@@ -335,6 +350,32 @@ impl BoardAuraState {
         push_unique_rule(&mut self.rule_modifiers, kind);
     }
 
+    pub fn push_rule_modifier_with_expiry(
+        &mut self,
+        kind: AuraRuleModifierKind,
+        expiry: Option<DurationExpirySpec>,
+    ) {
+        push_unique_rule(&mut self.rule_modifiers, kind);
+        if let Some(exp) = expiry.filter(|e| e.is_temporary()) {
+            if let Some(existing) = self
+                .rule_modifier_expiries
+                .iter_mut()
+                .find(|(k, _)| *k == kind)
+            {
+                existing.1 = exp;
+            } else {
+                self.rule_modifier_expiries.push((kind, exp));
+            }
+        }
+    }
+
+    #[inline]
+    pub fn rule_modifier_expiry(&self, kind: AuraRuleModifierKind) -> Option<DurationExpirySpec> {
+        self.rule_modifier_expiries
+            .iter()
+            .find_map(|&(k, exp)| (k == kind).then_some(exp))
+    }
+
     pub fn push_origin_beacon(&mut self, kind: SelfOriginKind) {
         push_unique_origin(&mut self.origin_beacons, kind);
     }
@@ -356,6 +397,9 @@ pub enum ModalBranchMode {
 pub struct ModalBranchOption {
     pub label: String,
     pub step_indices: Vec<usize>,
+    /// 0-based index into `Block::NumberedEffect.bullets` when this option originates from
+    /// a `●` bullet (including 0-step passive/aura/rule bullets). `None` for non-bullet RNG branches.
+    pub bullet_index: Option<usize>,
 }
 
 /// Structured branch plan for interactive modal/RNG effects.
@@ -363,6 +407,9 @@ pub struct ModalBranchOption {
 pub struct ModalBranchGroup {
     pub mode: ModalBranchMode,
     pub header_label: &'static str,
+    /// Primary `Block::NumberedEffect` span owning this modal group (used to scope 0-step passive
+    /// modal branches cleanly).
+    pub block_span: Option<Span>,
     /// Preamble steps (condition/cost/target/coin-toss) shared across all branches of this effect.
     pub shared_prefix_indices: Vec<usize>,
     /// Steps from other non-modal effects on the same card before the modal block.
@@ -492,7 +539,10 @@ impl ModalBranchGroup {
             .into_iter()
             .filter(|&i| i >= eff_start && i < eff_end)
             .collect();
-        if out.is_empty() && eff_start < eff_end {
+        let selected_is_passive_branch = selected
+            .and_then(|idx| self.branches.get(idx))
+            .is_some_and(|b| b.step_indices.is_empty());
+        if out.is_empty() && !selected_is_passive_branch && eff_start < eff_end {
             out.extend(eff_start..eff_end);
         }
         out
@@ -637,6 +687,7 @@ pub fn visual_step_action_verb(step: &VisualStep) -> &'static str {
                 SubActionDetail::CopyEffect => "Copy Effect",
                 SubActionDetail::BecomeName => "Become Name",
                 SubActionDetail::TreatAsTuner => "Treat as Tuner",
+                SubActionDetail::TreatAsNonTuner => "Treat as Non-Tuner",
                 SubActionDetail::ChangeAttributeOrRace => "Change Type/Attr",
                 SubActionDetail::MaterialExtension => "Material Extension",
                 _ => "Modify Property / Copy",
@@ -658,6 +709,17 @@ pub fn visual_step_action_verb(step: &VisualStep) -> &'static str {
             },
             a => a.as_str(),
         },
+    }
+}
+
+fn query_contains_field_spell(query: &CardQuery) -> bool {
+    match query {
+        CardQuery::Category(CardCategoryFilter::FieldSpell) => true,
+        CardQuery::And(items) | CardQuery::Or(items) => {
+            items.iter().any(query_contains_field_spell)
+        }
+        CardQuery::Except(base, _) => query_contains_field_spell(base),
+        _ => false,
     }
 }
 
@@ -701,7 +763,23 @@ pub fn collect_zones_from_query(query: &CardQuery, out: &mut Vec<DuelZone>) {
                 out.push(zone);
             }
         }
-        CardQuery::And(items) | CardQuery::Or(items) => {
+        CardQuery::And(items) => {
+            let has_field_spell = items.iter().any(query_contains_field_spell);
+            for q in items {
+                if has_field_spell
+                    && matches!(
+                        q,
+                        CardQuery::Category(
+                            CardCategoryFilter::Spell | CardCategoryFilter::SpellOrTrap
+                        )
+                    )
+                {
+                    continue;
+                }
+                collect_zones_from_query(q, out);
+            }
+        }
+        CardQuery::Or(items) => {
             for q in items {
                 collect_zones_from_query(q, out);
             }
@@ -803,16 +881,192 @@ fn resolve_damage_prevention_sides(sub: &ResolutionSubClause) -> &'static [Board
     }
 }
 
+/// Extracts the pre-verb grammatical subject token slice of a protection sub-clause,
+/// skipping any leading `if`/`while`/`when`/`during`/`until`/`at`/`once` adverbial phrase
+/// up to its top-level comma and stopping at `cannot`/`can't`/`unaffected`/`;`/`.`.
+fn protection_subject_tokens<'a>(
+    sub_toks: &'a [crate::lexer::SpannedToken<'a>],
+) -> &'a [crate::lexer::SpannedToken<'a>] {
+    use crate::lexer::Token;
+
+    let mut start = 0usize;
+    if let Some(first_idx) = sub_toks.iter().position(|t| !t.in_paren) {
+        if sub_toks[first_idx]
+            .is_any_word(&["if", "while", "when", "during", "until", "at", "once"])
+        {
+            if let Some(rel_comma) = sub_toks[first_idx..]
+                .iter()
+                .position(|t| !t.in_paren && t.tok == Token::Comma)
+            {
+                start = first_idx + rel_comma + 1;
+            }
+        }
+    }
+    let mut end = sub_toks.len();
+    for (rel, t) in sub_toks[start..].iter().enumerate() {
+        if t.in_paren {
+            continue;
+        }
+        if t.is_any_word(&["cannot", "can't", "unaffected"])
+            || matches!(t.tok, Token::Semicolon | Token::Period)
+        {
+            end = start + rel;
+            break;
+        }
+    }
+    &sub_toks[start..end]
+}
+
+/// Returns `true` when the pre-verb subject of a passive protection/restriction sub-clause
+/// (`cannot be ...`, `can't be ...`, `unaffected`) names opponent-controlled cards
+/// (`"monsters your opponent (currently) controls"`, `"your opponent's monsters"`),
+/// as opposed to active-voice attacker subjects (`"Monsters your opponent controls cannot target
+/// ... you control for attacks"`), instrumental opponent sources (`"by your opponent's card
+/// effects"`), or actor prefixes (`"your opponent cannot ..."`).
+fn has_opponent_controlled_protection_subject(sub_toks: &[crate::lexer::SpannedToken<'_>]) -> bool {
+    use crate::lexer::{ClauseTokenView, Token};
+
+    // Require a passive protection predicate (`cannot/can't be` or `unaffected`) after the subject.
+    let mut start = 0usize;
+    if let Some(first_idx) = sub_toks.iter().position(|t| !t.in_paren) {
+        if sub_toks[first_idx].is_any_word(&[
+            "if", "while", "when", "during", "until", "at", "once", "for",
+        ]) {
+            if let Some(rel_comma) = sub_toks[first_idx..]
+                .iter()
+                .position(|t| !t.in_paren && t.tok == Token::Comma)
+            {
+                start = first_idx + rel_comma + 1;
+            }
+        }
+    }
+    let mut passive_end: Option<usize> = None;
+    for (rel, t) in sub_toks[start..].iter().enumerate() {
+        if t.in_paren {
+            continue;
+        }
+        if matches!(t.tok, Token::Semicolon | Token::Period) {
+            break;
+        }
+        if t.is_word("unaffected") {
+            passive_end = Some(start + rel);
+            break;
+        }
+        if t.is_word("would") {
+            let mut rem = sub_toks[start + rel + 1..].iter().filter(|n| !n.in_paren);
+            if rem.next().is_some_and(|n| n.is_word("be"))
+                && rem.next().is_some_and(|n| n.is_word("destroyed"))
+            {
+                passive_end = Some(start + rel);
+                break;
+            }
+        }
+        if t.is_any_word(&["is", "are"]) {
+            let mut rem = sub_toks[start + rel + 1..].iter().filter(|n| !n.in_paren);
+            if rem.next().is_some_and(|n| n.is_word("not"))
+                && rem.next().is_some_and(|n| n.is_word("destroyed"))
+            {
+                passive_end = Some(start + rel);
+                break;
+            }
+        }
+        if t.is_any_word(&["cannot", "can't"]) {
+            let next_is_be = sub_toks[start + rel + 1..]
+                .iter()
+                .find(|n| !n.in_paren)
+                .is_some_and(|n| n.is_word("be"));
+            if next_is_be {
+                passive_end = Some(start + rel);
+            }
+            break;
+        }
+    }
+    let Some(end) = passive_end else {
+        return false;
+    };
+    let subj = &sub_toks[start..end];
+    if subj.is_empty() {
+        return false;
+    }
+    let sv = ClauseTokenView::from_tokens(subj);
+    if sv.has_any_seq(&[&["you", "control"], &["this", "card"]]) {
+        return false;
+    }
+    if sv.has_any_seq(&[
+        &["opponent", "controls"],
+        &["opponent", "currently", "controls"],
+        &["opponent", "control"],
+        &["opponent", "currently", "control"],
+        &["controlled", "by", "your", "opponent"],
+    ]) {
+        return true;
+    }
+    // Possessive `"opponent's <... monster/card/spell/trap/zone>"` in the pre-verb subject
+    let mut saw_opp_possessive = false;
+    for t in subj {
+        if t.in_paren {
+            continue;
+        }
+        if t.is_word("opponent's") {
+            saw_opp_possessive = true;
+            continue;
+        }
+        if saw_opp_possessive {
+            if matches!(t.tok, Token::Comma)
+                || t.is_any_word(&[
+                    "turn", "main", "battle", "standby", "draw", "end", "phase", "step", "effect",
+                    "effects",
+                ])
+            {
+                saw_opp_possessive = false;
+                continue;
+            }
+            if matches!(t.tok, Token::HeadCategory(_) | Token::Zone(_)) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Returns `true` when the pre-verb subject of a protection sub-clause explicitly scopes to
+/// Player-owned cards via `"you"` or `"your"` (excluding `"your opponent"`).
+fn has_player_possessive_protection_subject(sub_toks: &[crate::lexer::SpannedToken<'_>]) -> bool {
+    let subj = protection_subject_tokens(sub_toks);
+    let mut iter = subj.iter().filter(|t| !t.in_paren).peekable();
+    while let Some(t) = iter.next() {
+        if t.is_word("you") {
+            return true;
+        }
+        if t.is_word("your") {
+            let next_is_opp = iter
+                .peek()
+                .is_some_and(|n| n.is_any_word(&["opponent", "opponent's"]));
+            if !next_is_opp {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 fn resolve_protection_sides(
     sent: &ParsedSentence,
     sub: &ResolutionSubClause,
+    sub_toks: &[crate::lexer::SpannedToken<'_>],
     prior_sub_ctrl: Option<TargetController>,
+    is_field_zone_prot: bool,
+    prior_sub_prot_sides: Option<&'static [BoardSide]>,
+    prior_sub_took_control_to_player: bool,
 ) -> &'static [BoardSide] {
     let has_card_protection = sub.is_unaffected
         || sub.is_target_immune
         || sub.is_destruction_immune
         || sub.is_battle_indestructible
-        || sub.is_attack_target_immune;
+        || sub.is_attack_target_immune
+        || (sub.is_banish_immune && !sub.is_floodgate)
+        || sub.is_unreleasable
+        || sub.is_control_switch_immune;
 
     let cost_ctrl = sent
         .cost_or_target
@@ -826,6 +1080,40 @@ fn resolve_protection_sides(
             prior_sub_ctrl,
             Some(TargetController::SelfControl | TargetController::SelfCard)
         );
+    let opp_controlled_subject = has_opponent_controlled_protection_subject(sub_toks);
+
+    // Controller-unqualified Field Zone / Field Spell protections (`"Zombie World" in the Field
+    // Zone cannot be destroyed...`, `Face-up Field Spells cannot be destroyed...`) and
+    // controller-unqualified plural field-group protections (`Set Spells/Traps cannot be destroyed
+    // by card effects`) apply symmetrically to both players' zones unless restricted to one
+    // controller, self, or a Player-owned anaphoric antecedent.
+    if has_card_protection
+        && (is_field_zone_prot
+            || (sub.location_semantics.is_plural_field_group
+                && !sub.location_semantics.is_anaphoric_object
+                && !sub.is_linked_target_protection
+                && !has_player_possessive_protection_subject(sub_toks)))
+        && !sub.is_self_card_protection
+        && from_ctrl == TargetController::Any
+        && to_ctrl == TargetController::Any
+        && cost_ctrl == TargetController::Any
+        && !anaphoric_prior_player
+    {
+        return &[BoardSide::Player, BoardSide::Opponent];
+    }
+
+    // Propagate symmetric sides across coordinated anaphoric sibling protection clauses
+    // (e.g. `Necroworld Banshee`: `"...in the Field Zone cannot be destroyed..., also ... it ..."`).
+    if has_card_protection
+        && sub.location_semantics.is_anaphoric_object
+        && !sub.is_self_card_protection
+        && !from_ctrl.is_specified()
+        && !to_ctrl.is_specified()
+        && !cost_ctrl.is_specified()
+        && prior_sub_prot_sides == Some(&[BoardSide::Player, BoardSide::Opponent])
+    {
+        return &[BoardSide::Player, BoardSide::Opponent];
+    }
 
     // When both players are the prohibited actors on a symmetric card-protection clause (e.g.,
     // "neither player can target monsters their opponent controls" -> actor=Both,
@@ -860,6 +1148,23 @@ fn resolve_protection_sides(
         return &[BoardSide::Player];
     }
 
+    // When an earlier sub-clause in the same sentence transferred control of the opponent's
+    // target to the Player (`Mind Control`: `"take control of that target, but it cannot declare
+    // an attack or be Tributed"`), anaphoric protections/restrictions on the stolen monster apply
+    // on the Player's side rather than falling back to `cost_ctrl == OpponentControl`.
+    if has_card_protection
+        && prior_sub_took_control_to_player
+        && sub.location_semantics.is_anaphoric_object
+        && to_ctrl != TargetController::OpponentControl
+    {
+        return &[BoardSide::Player];
+    }
+
+    let cost_targets_opponent = sent
+        .cost_or_target
+        .as_ref()
+        .is_some_and(|c| c.targets && c.target_controller == TargetController::OpponentControl);
+
     // When `sent.cost_or_target` or an anaphoric prior sibling sub-clause explicitly identifies
     // Player-owned cards (`SelfControl` / `SelfCard`), do not let
     // `explicit_from_controller == OpponentControl | Either` (which names the opponent's
@@ -868,12 +1173,13 @@ fn resolve_protection_sides(
         && (matches!(
             cost_ctrl,
             TargetController::SelfControl | TargetController::SelfCard
-        ) || anaphoric_prior_player)
+        ) || (anaphoric_prior_player && !cost_targets_opponent))
         && matches!(
             from_ctrl,
             TargetController::OpponentControl | TargetController::Either
         )
         && to_ctrl != TargetController::OpponentControl
+        && !opp_controlled_subject
     {
         return &[BoardSide::Player];
     }
@@ -893,7 +1199,13 @@ fn resolve_protection_sides(
         return &[BoardSide::Player, BoardSide::Opponent];
     }
 
-    let ctrl = if from_ctrl.is_specified() {
+    let ctrl = if sub.location_semantics.is_anaphoric_object
+        && !sub.is_self_card_protection
+        && cost_targets_opponent
+        && to_ctrl != TargetController::SelfControl
+    {
+        TargetController::OpponentControl
+    } else if from_ctrl.is_specified() {
         from_ctrl
     } else if to_ctrl.is_specified() {
         to_ctrl
@@ -904,11 +1216,6 @@ fn resolve_protection_sides(
     } else {
         TargetController::Any
     };
-
-    let cost_targets_opponent = sent
-        .cost_or_target
-        .as_ref()
-        .is_some_and(|c| c.targets && c.target_controller == TargetController::OpponentControl);
 
     // Across all card-protection flags (`is_unaffected`, `is_target_immune`,
     // `is_destruction_immune`, `is_battle_indestructible`, `is_attack_target_immune`), clauses
@@ -929,6 +1236,7 @@ fn resolve_protection_sides(
         && sub.location_semantics.actor != ClauseActor::Both
         && to_ctrl != TargetController::OpponentControl
         && !cost_targets_opponent
+        && !opp_controlled_subject
     {
         return &[BoardSide::Player];
     }
@@ -957,6 +1265,12 @@ fn resolve_floodgate_sides(
     let to_ctrl = sub.location_semantics.explicit_to_controller;
 
     if sub.location_semantics.actor == ClauseActor::Both {
+        if prior_ctrl == Some(TargetController::OpponentControl) {
+            return &[BoardSide::Opponent];
+        }
+        if prior_ctrl == Some(TargetController::SelfControl) {
+            return &[BoardSide::Player];
+        }
         return &[BoardSide::Player, BoardSide::Opponent];
     }
     if from_ctrl == TargetController::OpponentControl {
@@ -1041,13 +1355,23 @@ pub fn upsert_shield_anchored(
     on_emz: bool,
 ) {
     let bit = kind.bit();
-    if let Some(existing) = shields
-        .iter_mut()
-        .find(|s| s.side == side && s.target == target && s.scope == scope && s.on_emz == on_emz)
-    {
+    let scopes_merge = |a: AuraScope, b: AuraScope| -> bool {
+        a == b
+            || matches!(
+                (a, b),
+                (AuraScope::EntireZone, AuraScope::MultiCardGroup)
+                    | (AuraScope::MultiCardGroup, AuraScope::EntireZone)
+            )
+    };
+    if let Some(existing) = shields.iter_mut().find(|s| {
+        s.side == side && s.target == target && scopes_merge(s.scope, scope) && s.on_emz == on_emz
+    }) {
         existing.flags_mask |= bit;
         if kind.priority() > existing.primary_kind.priority() {
             existing.primary_kind = kind;
+        }
+        if matches!(scope, AuraScope::MultiCardGroup) {
+            existing.scope = AuraScope::MultiCardGroup;
         }
     } else {
         shields.push(AuraShieldSpec {
@@ -1100,6 +1424,10 @@ pub fn upsert_lock_anchored(
             && l.is_self_lock == is_self_lock
             && l.scope == scope
             && l.on_emz == on_emz
+            && (l.kind == kind
+                || l.kind == AuraFloodgateKind::GenericFloodgate
+                || kind == AuraFloodgateKind::GenericFloodgate
+                || kind == AuraFloodgateKind::ZoneLock)
     }) {
         if kind == AuraFloodgateKind::ZoneLock {
             existing.kind = AuraFloodgateKind::ZoneLock;
@@ -1139,6 +1467,74 @@ pub fn push_unique_rule(rules: &mut Vec<AuraRuleModifierKind>, kind: AuraRuleMod
     if !rules.contains(&kind) {
         rules.push(kind);
     }
+}
+
+fn resolve_hand_reveal_sides(sub: &ResolutionSubClause) -> &'static [BoardSide] {
+    match sub.location_semantics.actor {
+        ClauseActor::Both => &[BoardSide::Player, BoardSide::Opponent],
+        ClauseActor::Opponent => &[BoardSide::Opponent],
+        ClauseActor::You => {
+            if sub.location_semantics.explicit_from_controller == TargetController::OpponentControl
+                || sub.location_semantics.explicit_to_controller
+                    == TargetController::OpponentControl
+            {
+                &[BoardSide::Opponent]
+            } else {
+                &[BoardSide::Player]
+            }
+        }
+    }
+}
+
+fn extract_sentence_rule_temp_expiry(
+    doc: &CardDocument,
+    sent: &ParsedSentence,
+) -> Option<DurationExpirySpec> {
+    for sub in &sent.resolution.sub_clauses {
+        if sub.location_semantics.has_rest_of_duel_duration {
+            continue;
+        }
+        if let Some(exp) = sub
+            .visual_steps
+            .iter()
+            .find_map(|st| st.phase_timing.duration_expiry)
+            .filter(|d| d.is_temporary())
+        {
+            return Some(exp);
+        }
+        let sub_toks = crate::lexer::tokenize_psct(sub.body_span().slice(&doc.raw_text));
+        let sub_v = crate::lexer::ClauseTokenView::from_tokens_with_parens(&sub_toks);
+        // Distinguish explicit turn-scoped lingering grants ("this turn", "during this turn",
+        // "until the end of this turn") from permanent continuous rules ("the turn it was Set").
+        if sub_v.has_any_seq(&[
+            &["this", "turn"],
+            &["during", "this", "turn"],
+            &["during", "that", "turn"],
+            &["during", "this", "main", "phase"],
+            &["during", "that", "main", "phase"],
+            &["during", "this", "battle", "phase"],
+            &["during", "that", "battle", "phase"],
+            &["for", "that", "battle"],
+            &["during", "that", "battle"],
+            &["for", "the", "rest", "of", "this", "turn"],
+            &["for", "the", "rest", "of", "the", "turn"],
+            &["until", "the", "end", "of", "this", "turn"],
+            &["until", "the", "end", "of", "the", "next", "turn"],
+            &["until", "the", "end", "phase"],
+        ]) {
+            if let Some(parsed) = crate::visualizer::parse_duration_expiry_in_view(
+                &sub_v,
+                ActionKind::ChangeStat,
+                SubActionDetail::None,
+            )
+            .filter(|d| d.is_temporary())
+            {
+                return Some(parsed);
+            }
+            return Some(DurationExpirySpec::EndOfCurrentTurn);
+        }
+    }
+    None
 }
 
 pub fn push_unique_origin(origins: &mut Vec<SelfOriginKind>, kind: SelfOriginKind) {
@@ -1189,6 +1585,16 @@ fn infer_sub_clause_zones(
                 | duel_zone_mask_bit(DuelZone::SpellTrapZone));
         if non_field_proh != 0 {
             push_unique_zones_from_mask(non_field_proh, true, &mut zones);
+            if !zones.is_empty() {
+                return zones;
+            }
+        }
+        let concrete_board_proh = proh_mask
+            & (duel_zone_mask_bit(DuelZone::MonsterZone)
+                | duel_zone_mask_bit(DuelZone::SpellTrapZone));
+        let has_generic_field = (proh_mask & duel_zone_mask_bit(DuelZone::Field)) != 0;
+        if concrete_board_proh != 0 && !has_generic_field {
+            push_unique_zones_from_mask(concrete_board_proh, true, &mut zones);
             if !zones.is_empty() {
                 return zones;
             }
@@ -1299,23 +1705,294 @@ fn infer_sub_clause_zones(
     zones
 }
 
+/// Extracts explicit on-field zones coordinated with `"this card"` in a protection subject
+/// (e.g. `"this card, and any card in your Field Zone, cannot be destroyed"`), ignoring any
+/// zones mentioned inside leading `"if ..."` / `"while ..."` conditions before `"this card"`.
+fn coordinated_self_extra_zones(sub_toks: &[crate::lexer::SpannedToken<'_>]) -> Vec<DuelZone> {
+    use crate::lexer::{HeadCategory, Token};
+
+    let mut out = Vec::with_capacity(2);
+    let mut i = 0usize;
+    while i < sub_toks.len() {
+        if sub_toks[i].in_paren {
+            i += 1;
+            continue;
+        }
+        if sub_toks[i].is_word("this") {
+            // Skip optional modifiers like `"face-up"` / `"linked"` between `"this"` and `"card"`/`"monster"`.
+            let mut j = i + 1;
+            let mut found_head = false;
+            let mut steps = 0usize;
+            while j < sub_toks.len() && steps < 3 {
+                if sub_toks[j].in_paren {
+                    j += 1;
+                    continue;
+                }
+                if matches!(
+                    sub_toks[j].tok,
+                    Token::HeadCategory(HeadCategory::Card | HeadCategory::Monster)
+                ) {
+                    found_head = true;
+                    j += 1;
+                    break;
+                }
+                if sub_toks[j].is_any_word(&["face-up", "linked", "equipped", "set"])
+                    || matches!(sub_toks[j].tok, Token::SubType(_))
+                {
+                    j += 1;
+                    steps += 1;
+                    continue;
+                }
+                break;
+            }
+            if found_head {
+                while j < sub_toks.len()
+                    && (sub_toks[j].in_paren || sub_toks[j].tok == Token::Comma)
+                {
+                    j += 1;
+                }
+                if j < sub_toks.len() && sub_toks[j].is_any_word(&["and", "or"]) {
+                    j += 1;
+                    while j < sub_toks.len() {
+                        if sub_toks[j].in_paren {
+                            j += 1;
+                            continue;
+                        }
+                        if sub_toks[j].is_any_word(&[
+                            "cannot",
+                            "can't",
+                            "is",
+                            "are",
+                            "unaffected",
+                            "neither",
+                        ]) || matches!(sub_toks[j].tok, Token::Semicolon | Token::Period)
+                        {
+                            break;
+                        }
+                        if let Token::Zone(
+                            z @ (DuelZone::MonsterZone | DuelZone::SpellTrapZone | DuelZone::Field),
+                        ) = sub_toks[j].tok
+                        {
+                            push_unique_zone(&mut out, z);
+                        }
+                        j += 1;
+                    }
+                }
+            }
+        }
+        i += 1;
+    }
+    out
+}
+
+/// Returns `true` when the protection subject before `cannot`/`can't`/`unaffected` (excluding
+/// leading `if`/`while` conditions) explicitly names a Field Spell (`Token::SubType(Field)`
+/// immediately followed by `Token::HeadCategory(Spell)`, e.g. `Malefic Stardust Dragon`:
+/// `"Face-up Field Spells cannot be destroyed by card effects."`).
+fn has_subject_field_spell_tokens(sub_toks: &[crate::lexer::SpannedToken<'_>]) -> bool {
+    use crate::lexer::{HeadCategory, SubTypeToken, Token};
+
+    let mut start = 0usize;
+    if sub_toks
+        .first()
+        .is_some_and(|t| !t.in_paren && t.is_any_word(&["if", "while", "when"]))
+    {
+        if let Some(comma) = sub_toks
+            .iter()
+            .position(|t| !t.in_paren && t.tok == Token::Comma)
+        {
+            start = comma + 1;
+        }
+    }
+    let mut prev_field_sub = false;
+    for t in &sub_toks[start..] {
+        if t.in_paren {
+            continue;
+        }
+        if t.is_any_word(&["cannot", "can't", "unaffected"])
+            || matches!(t.tok, Token::Semicolon | Token::Period)
+        {
+            break;
+        }
+        if prev_field_sub && matches!(t.tok, Token::HeadCategory(HeadCategory::Spell)) {
+            return true;
+        }
+        prev_field_sub = matches!(t.tok, Token::SubType(SubTypeToken::Field));
+    }
+    false
+}
+
+/// When a protection sub-clause begins with a leading non-parenthetical `While ...,` condition
+/// clause, extracts protected board zones strictly from the main-clause tail after that comma
+/// (via tail `sub.leaves` and non-instrumental `HeadCategory`/`Zone` tokens) so monster/card
+/// references inside the `While` condition cannot hijack the protected zone set (e.g.,
+/// `Madolche Fresh Sistart`: `"While this card points to a \"Madolche\" monster, \"Madolche\"
+/// Spells/Traps you control cannot be destroyed by card effects"`).
+/// Returns `true` if at least one concrete zone was extracted from the tail.
+fn collect_while_tail_protection_zones(
+    sub: &ResolutionSubClause,
+    sub_toks: &[crate::lexer::SpannedToken<'_>],
+    out: &mut Vec<DuelZone>,
+) -> bool {
+    use crate::lexer::{HeadCategory, SubTypeToken, Token};
+
+    let Some(first_idx) = sub_toks.iter().position(|t| !t.in_paren) else {
+        return false;
+    };
+    if !sub_toks[first_idx].is_word("while") {
+        return false;
+    }
+    let Some(rel_comma) = sub_toks[first_idx..]
+        .iter()
+        .position(|t| !t.in_paren && t.tok == Token::Comma)
+    else {
+        return false;
+    };
+    let tail_start = first_idx + rel_comma + 1;
+    let tail_toks = &sub_toks[tail_start..];
+    let Some(first_tail) = tail_toks.iter().find(|t| !t.in_paren) else {
+        return false;
+    };
+    let tail_start_abs = sub.body_span().start + first_tail.span.start;
+
+    let before_len = out.len();
+    for leaf in &sub.leaves {
+        if leaf.span.start >= tail_start_abs {
+            if let EntitySpan::Requirement { query, .. } = &leaf.entity {
+                collect_zones_from_query(query, out);
+            }
+        }
+    }
+
+    let mut in_instrumental = false;
+    let mut prev_field_sub = false;
+    let mut non_paren_iter = tail_toks.iter().filter(|t| !t.in_paren).peekable();
+    while let Some(t) = non_paren_iter.next() {
+        if matches!(t.tok, Token::Semicolon | Token::Period) {
+            break;
+        }
+        if matches!(t.tok, Token::Comma) {
+            in_instrumental = false;
+            prev_field_sub = false;
+            continue;
+        }
+        if t.is_any_word(&["with", "by", "from"]) {
+            in_instrumental = true;
+            prev_field_sub = false;
+            continue;
+        }
+        if in_instrumental {
+            prev_field_sub = false;
+            continue;
+        }
+        if matches!(t.tok, Token::SubType(SubTypeToken::Field)) {
+            prev_field_sub = true;
+            continue;
+        }
+        let next_is_effect = non_paren_iter
+            .peek()
+            .is_some_and(|n| n.is_any_word(&["effect", "effects"]));
+        if !next_is_effect {
+            match t.tok {
+                Token::Zone(
+                    z @ (DuelZone::MonsterZone | DuelZone::SpellTrapZone | DuelZone::Field),
+                ) => push_unique_zone(out, z),
+                Token::HeadCategory(
+                    HeadCategory::Monster | HeadCategory::Tuner | HeadCategory::NonTuner,
+                ) => push_unique_zone(out, DuelZone::MonsterZone),
+                Token::HeadCategory(HeadCategory::Spell) => push_unique_zone(
+                    out,
+                    if prev_field_sub {
+                        DuelZone::Field
+                    } else {
+                        DuelZone::SpellTrapZone
+                    },
+                ),
+                Token::HeadCategory(HeadCategory::Trap | HeadCategory::SpellOrTrap) => {
+                    push_unique_zone(out, DuelZone::SpellTrapZone);
+                }
+                _ => {}
+            }
+        }
+        prev_field_sub = false;
+    }
+
+    out.len() > before_len
+}
+
 /// Infers candidate protection zones for a card-protection `ResolutionSubClause` strictly from
 /// structured IR fields, preventing `AffectedItemClass::AnyCard` on non-Pendulum monsters,
 /// auxiliary `ChangeStat` steps, or `Equip` steps from leaking `DuelZone::SpellTrapZone`.
+#[allow(clippy::too_many_arguments)]
 fn infer_protection_zones(
     sent: &ParsedSentence,
     sub: &ResolutionSubClause,
+    sub_toks: &[crate::lexer::SpannedToken<'_>],
     fallback_block_zones: &[DuelZone],
     card_type: Option<CardType>,
+    in_pendulum_block: bool,
     is_self_or_equip_prot: bool,
     sub_effective_equip_ctx: bool,
     inherited_self_card_prot: bool,
+    is_monster_granted_bullet: bool,
+    has_explicit_field_zone_token: bool,
 ) -> Vec<DuelZone> {
+    let non_while_field_zone = has_explicit_field_zone_token
+        && (sub.location_semantics.while_presence_zones_mask & duel_zone_mask_bit(DuelZone::Field))
+            == 0;
+    let concrete_field_mask = duel_zone_mask_bit(DuelZone::MonsterZone)
+        | duel_zone_mask_bit(DuelZone::SpellTrapZone)
+        | if non_while_field_zone {
+            duel_zone_mask_bit(DuelZone::Field)
+        } else {
+            0
+        };
+    let explicit_concrete_field_mask = (sub.location_semantics.explicit_prohibition_zones_mask
+        | (sub.location_semantics.explicit_source_zones_mask
+            & !sub.location_semantics.while_presence_zones_mask))
+        & concrete_field_mask;
+
+    // Spell/Trap bullets whose preamble grants or applies effects to a monster on the field
+    // (e.g., `Blaze Cannon`, `Forbidden Crown`) anchor their self/subjectless protections on
+    // `MonsterZone` rather than the Spell/Trap's own zone (unlike self-preamble Field Spells
+    // like `Ancient City - Rainbow Ruins`).
+    if is_monster_granted_bullet
+        && (sub.is_self_card_protection || inherited_self_card_prot || is_self_or_equip_prot)
+        && (explicit_concrete_field_mask
+            & (duel_zone_mask_bit(DuelZone::SpellTrapZone) | duel_zone_mask_bit(DuelZone::Field)))
+            == 0
+    {
+        return vec![DuelZone::MonsterZone];
+    }
+
+    // Single-monster equip protections (`Max Metalmorph`: `"your opponent cannot target it with
+    // monster effects or Spell Cards or effects"`, `Two Toads with One Sting`) always shield the
+    // equipped monster in `MonsterZone` — never let instrumental source phrases (`"with Spell Cards"`)
+    // leak `DuelZone::SpellTrapZone`.
+    if (sub_effective_equip_ctx || sub.is_continuous_equip_subject_rule)
+        && (is_self_or_equip_prot
+            || sub.is_continuous_equip_subject_rule
+            || sub.location_semantics.is_anaphoric_object)
+        && (explicit_concrete_field_mask
+            & (duel_zone_mask_bit(DuelZone::SpellTrapZone) | duel_zone_mask_bit(DuelZone::Field)))
+            == 0
+    {
+        return vec![DuelZone::MonsterZone];
+    }
+
+    let anaphoric_targets_cost_target = sub.location_semantics.is_anaphoric_object
+        && sent
+            .cost_or_target
+            .as_ref()
+            .is_some_and(|c| c.targets && c.target_controller != TargetController::SelfCard);
+
     // Non-equip Spell/Trap self-protections (`"this card cannot be destroyed..."` on Field Spells
     // like `The Most Distant, Deepest Depths` / `The Seal of Orichalcos` or Continuous Spells/Traps
     // like `F.A. Winners`) protect the card in its own Field or Spell/Trap Zone, never MonsterZone.
-    let is_non_equip_st_self_card = !sub_effective_equip_ctx
+    let is_non_equip_st_self_card = !is_monster_granted_bullet
+        && !sub_effective_equip_ctx
         && !sub.is_continuous_equip_subject_rule
+        && !anaphoric_targets_cost_target
         && card_type.is_some_and(|ct| (ct.is_spell() || ct.is_trap()) && !ct.is_monster())
         && (sub.is_self_card_protection
             || inherited_self_card_prot
@@ -1333,11 +2010,58 @@ fn infer_protection_zones(
         ];
     }
 
-    let mut zones = Vec::with_capacity(3);
-    for q in &sub.queries {
-        collect_zones_from_query(q, &mut zones);
+    // Monster self-card protections (outside `[ Pendulum Effect ]` blocks and non-equip contexts)
+    // always shield `MonsterZone` (plus any explicitly coordinated subject zone such as
+    // `"this card, and any card in your Field Zone"` on `Gravekeeper's Supernaturalist`), preventing
+    // instrumental S/T queries (`"Hole" Normal Traps` on Traptrix monsters) or condition Field Zone
+    // clauses (`if face-up cards are in both Field Zones` on `Meowseclick`) from hijacking the zone.
+    let is_monster_self_card = !in_pendulum_block
+        && !sub_effective_equip_ctx
+        && !sub.is_continuous_equip_subject_rule
+        && !anaphoric_targets_cost_target
+        && card_type.is_some_and(|ct| ct.is_monster())
+        && (sub.is_self_card_protection
+            || inherited_self_card_prot
+            || (is_self_or_equip_prot
+                && (sub.location_semantics.explicit_from_controller
+                    == TargetController::SelfCard
+                    || sub.visual_steps.iter().any(|st| st.targets_self))));
+    if is_monster_self_card {
+        let mut out = vec![DuelZone::MonsterZone];
+        for z in coordinated_self_extra_zones(sub_toks) {
+            push_unique_zone(&mut out, z);
+        }
+        return out;
     }
-    collect_zones_from_leaves(&sub.leaves, &mut zones);
+
+    // Prioritize explicit on-field target zones (`in your Pendulum Zones`,
+    // `in your Monster Zones and Pendulum Zones`, `in the Field Zone`) for non-self
+    // protections so earlier card-type queries or fallback search-step zones cannot drop or
+    // override them (`Pendulum Call`, `Dinoster Power`, `Necroworld Banshee`).
+    if !sub.is_self_card_protection
+        && !inherited_self_card_prot
+        && !sub_effective_equip_ctx
+        && !sub.is_continuous_equip_subject_rule
+    {
+        if explicit_concrete_field_mask != 0 {
+            let mut explicit_zones = Vec::with_capacity(3);
+            push_unique_zones_from_mask(explicit_concrete_field_mask, false, &mut explicit_zones);
+            if !explicit_zones.is_empty() {
+                return explicit_zones;
+            }
+        } else if non_while_field_zone || has_subject_field_spell_tokens(sub_toks) {
+            return vec![DuelZone::Field];
+        }
+    }
+
+    let mut zones = Vec::with_capacity(3);
+    let used_while_tail = collect_while_tail_protection_zones(sub, sub_toks, &mut zones);
+    if !used_while_tail {
+        for q in &sub.queries {
+            collect_zones_from_query(q, &mut zones);
+        }
+        collect_zones_from_leaves(&sub.leaves, &mut zones);
+    }
 
     let cost_targets_monster = sent.cost_or_target.as_ref().is_some_and(|c| {
         c.targets
@@ -1350,36 +2074,38 @@ fn infer_protection_zones(
             )
     });
 
-    for st in &sub.visual_steps {
-        let mut step_yielded_concrete = false;
-        for &fz in &st.from_zones {
-            if fz != DuelZone::Field {
-                push_unique_zone(&mut zones, fz);
-                step_yielded_concrete = true;
+    if !used_while_tail {
+        for st in &sub.visual_steps {
+            let mut step_yielded_concrete = false;
+            for &fz in &st.from_zones {
+                if fz != DuelZone::Field {
+                    push_unique_zone(&mut zones, fz);
+                    step_yielded_concrete = true;
+                }
             }
-        }
-        if let Some(tz) = st.to_zone {
-            if tz != DuelZone::Field && st.move_reason != Some(MoveReason::Equip) {
-                push_unique_zone(&mut zones, tz);
-                step_yielded_concrete = true;
+            if let Some(tz) = st.to_zone {
+                if tz != DuelZone::Field && st.move_reason != Some(MoveReason::Equip) {
+                    push_unique_zone(&mut zones, tz);
+                    step_yielded_concrete = true;
+                }
             }
-        }
-        if !step_yielded_concrete {
-            if cost_targets_monster
-                && st.action == ActionKind::ChangeStat
-                && matches!(
-                    st.item_class,
-                    AffectedItemClass::SpellTrap | AffectedItemClass::AnyCard
-                )
-            {
-                push_unique_zone(&mut zones, DuelZone::MonsterZone);
-            } else {
-                infer_protection_item_class_zones(
-                    st.item_class,
-                    card_type,
-                    st.targets_self || is_self_or_equip_prot,
-                    &mut zones,
-                );
+            if !step_yielded_concrete {
+                if cost_targets_monster
+                    && st.action == ActionKind::ChangeStat
+                    && matches!(
+                        st.item_class,
+                        AffectedItemClass::SpellTrap | AffectedItemClass::AnyCard
+                    )
+                {
+                    push_unique_zone(&mut zones, DuelZone::MonsterZone);
+                } else {
+                    infer_protection_item_class_zones(
+                        st.item_class,
+                        card_type,
+                        st.targets_self || is_self_or_equip_prot,
+                        &mut zones,
+                    );
+                }
             }
         }
     }
@@ -1432,14 +2158,47 @@ fn infer_protection_zones(
             }
         }
     }
+    if zones.is_empty()
+        && !is_self_or_equip_prot
+        && !matches!(
+            sub.prohibition_item_class,
+            AffectedItemClass::Unspecified | AffectedItemClass::AnyCard
+        )
+    {
+        infer_item_class_zones(sub.prohibition_item_class, &mut zones);
+    }
+    if zones.is_empty()
+        && !sub.is_self_card_protection
+        && !inherited_self_card_prot
+        && !sub_effective_equip_ctx
+    {
+        let field_proh_mask =
+            sub.location_semantics.explicit_prohibition_zones_mask & concrete_field_mask;
+        let field_src_mask = (sub.location_semantics.explicit_source_zones_mask
+            & !sub.location_semantics.while_presence_zones_mask)
+            & concrete_field_mask;
+        if field_proh_mask != 0 {
+            push_unique_zones_from_mask(field_proh_mask, false, &mut zones);
+        } else if field_src_mask != 0 {
+            push_unique_zones_from_mask(field_src_mask, false, &mut zones);
+        } else if has_explicit_field_zone_token
+            && (sub.location_semantics.while_presence_zones_mask
+                & duel_zone_mask_bit(DuelZone::Field))
+                == 0
+        {
+            push_unique_zone(&mut zones, DuelZone::Field);
+        }
+    }
     if zones.is_empty() && !fallback_block_zones.is_empty() {
         for &z in fallback_block_zones {
             push_unique_zone(&mut zones, z);
         }
     }
     // Plural/field-wide "card(s)" protections on a monster (`Lord of the Heavenly Prison`:
-    // "Set cards on the field cannot be destroyed by card effects") protect Monsters, S/Ts, and Field Spells.
-    if !is_self_or_equip_prot
+    // "Set cards on the field cannot be destroyed by card effects") protect Monsters, S/Ts, and Field Spells
+    // only when no narrower explicit on-field zone (such as Spell & Trap Zone or Field Zone) was already resolved.
+    if zones.is_empty()
+        && !is_self_or_equip_prot
         && !sub.is_linked_target_protection
         && sub.location_semantics.is_plural_field_group
         && sub.prohibition_item_class == AffectedItemClass::AnyCard
@@ -1550,15 +2309,99 @@ fn infer_self_lock_zones(sub: &ResolutionSubClause) -> Vec<DuelZone> {
     zones
 }
 
+fn resolve_gy_redirect_sides(
+    sub: &ResolutionSubClause,
+    sub_v: Option<&crate::lexer::ClauseTokenView<'_>>,
+) -> &'static [BoardSide] {
+    // Battle-partner redirects (`"Monsters destroyed by battle with \"Kozmo\" monsters you control
+    // are shuffled into the Deck instead of going to the Graveyard."`) name `"you control"` inside
+    // the `"with ..."` battle partner phrase rather than restricting the destroyed monster's side.
+    let is_battle_partner_redirect = sub_v.is_some_and(|v| {
+        v.has_any_seq(&[
+            &["destroyed", "by", "battle", "with"],
+            &["by", "battle", "with"],
+        ]) && !v.has_any_seq(&[
+            &["to", "your", "opponent's", "gy"],
+            &["to", "your", "opponent's", "graveyard"],
+            &["to", "your", "gy"],
+            &["to", "your", "graveyard"],
+            &["monsters", "you", "control", "destroyed", "by", "battle"],
+            &[
+                "monsters",
+                "your",
+                "opponent",
+                "controls",
+                "destroyed",
+                "by",
+                "battle",
+            ],
+            &["opponent's", "monsters", "destroyed", "by", "battle"],
+        ])
+    });
+    let explicit_ctrl = if is_battle_partner_redirect {
+        TargetController::Any
+    } else if sub
+        .location_semantics
+        .explicit_from_controller
+        .is_specified()
+    {
+        sub.location_semantics.explicit_from_controller
+    } else if sub.location_semantics.explicit_to_controller.is_specified() {
+        sub.location_semantics.explicit_to_controller
+    } else if sub_v.is_some_and(|v| {
+        v.has_any_seq(&[
+            &["monster", "you", "control"],
+            &["monsters", "you", "control"],
+            &["card", "you", "control"],
+            &["cards", "you", "control"],
+            &["to", "your", "gy"],
+            &["to", "your", "graveyard"],
+        ]) && !v.has_any_word(&["opponent", "opponent's"])
+    }) {
+        TargetController::SelfControl
+    } else if !sub.is_floodgate
+        && ((!sub.visual_steps.is_empty() && sub.visual_steps.iter().all(|st| st.targets_self))
+            || sub_v.is_some_and(|v| {
+                v.has_any_seq(&[
+                    &["if", "this", "card"],
+                    &["if", "this", "face-up", "card"],
+                    &["send", "this", "card"],
+                    &["sending", "this", "card"],
+                    &["banish", "this", "card"],
+                ]) && !v.has_any_word(&["opponent", "opponent's"])
+                    && !v.has_any_seq(&[
+                        &["any", "card"],
+                        &["while", "this", "card"],
+                        &["while", "this", "face-up", "card"],
+                    ])
+            }))
+    {
+        TargetController::SelfCard
+    } else {
+        TargetController::Any
+    };
+    match explicit_ctrl {
+        TargetController::OpponentControl => &[BoardSide::Opponent],
+        TargetController::SelfControl | TargetController::SelfCard => &[BoardSide::Player],
+        _ => &[BoardSide::Player, BoardSide::Opponent],
+    }
+}
+
 fn detect_gy_redirect_dest(
     sub: &ResolutionSubClause,
     sent_in_activated_context: bool,
+    sent_is_destruction_replacement: bool,
+    sub_v: Option<&crate::lexer::ClauseTokenView<'_>>,
 ) -> Option<(AuraRedirectDest, &'static [BoardSide])> {
+    if sent_is_destruction_replacement && !sub.is_gy_replacement_redirect {
+        return None;
+    }
     for st in &sub.visual_steps {
         if st.action != ActionKind::Move {
             continue;
         }
         let dest = if (sub.is_floodgate
+            || sub.is_gy_replacement_redirect
             || (!sent_in_activated_context
                 && sub.location_semantics.has_restricted_sent_from_source))
             && st.move_reason == Some(MoveReason::Banish)
@@ -1577,37 +2420,88 @@ fn detect_gy_redirect_dest(
         };
 
         if let Some(d) = dest {
-            let explicit_ctrl = if sub
-                .location_semantics
-                .explicit_from_controller
-                .is_specified()
-            {
-                sub.location_semantics.explicit_from_controller
-            } else if sub.location_semantics.explicit_to_controller.is_specified() {
-                sub.location_semantics.explicit_to_controller
-            } else {
-                TargetController::Any
-            };
-            let sides: &'static [BoardSide] = match explicit_ctrl {
-                TargetController::OpponentControl => &[BoardSide::Opponent],
-                TargetController::SelfControl | TargetController::SelfCard => &[BoardSide::Player],
-                _ => &[BoardSide::Player, BoardSide::Opponent],
-            };
-            return Some((d, sides));
+            return Some((d, resolve_gy_redirect_sides(sub, sub_v)));
+        }
+    }
+    if sub.is_gy_replacement_redirect {
+        if (sub.location_semantics.explicit_dest_zones_mask
+            & duel_zone_mask_bit(DuelZone::Banished))
+            != 0
+            || sub_v.is_some_and(|v| {
+                v.has_any_seq(&[
+                    &["is", "banished", "instead"],
+                    &["are", "banished", "instead"],
+                    &["banished", "instead", "of"],
+                ])
+            })
+        {
+            return Some((
+                AuraRedirectDest::Banished,
+                resolve_gy_redirect_sides(sub, sub_v),
+            ));
+        }
+        if (sub.location_semantics.explicit_dest_zones_mask & duel_zone_mask_bit(DuelZone::Deck))
+            != 0
+        {
+            return Some((
+                AuraRedirectDest::Deck,
+                resolve_gy_redirect_sides(sub, sub_v),
+            ));
         }
     }
     None
+}
+
+fn extract_block_self_lock_temp_expiry(raw_block_text: &str) -> Option<DurationExpirySpec> {
+    let r_toks = crate::lexer::tokenize_psct(raw_block_text);
+    let r_v = crate::lexer::ClauseTokenView::from_tokens_with_parens(&r_toks);
+    if r_v.has_any_seq(&[
+        &["for", "the", "rest", "of", "this", "duel"],
+        &["for", "the", "rest", "of", "the", "duel"],
+    ]) {
+        None
+    } else {
+        crate::visualizer::parse_duration_expiry_in_view(
+            &r_v,
+            ActionKind::ChangeStat,
+            SubActionDetail::None,
+        )
+        .filter(|d| d.is_temporary())
+        .or_else(|| {
+            r_v.has_any_seq(&[
+                &["the", "turn", "you", "activate"],
+                &["the", "turn", "you", "activated"],
+                &["the", "turn", "you", "special", "summon"],
+                &["the", "turn", "you", "normal", "summon"],
+                &["the", "turn", "you", "summon"],
+                &["the", "turn", "this", "card", "is"],
+                &["the", "turn", "this", "effect", "is"],
+                &["the", "turn", "it", "is"],
+                &["during", "the", "turn", "you", "activate"],
+                &["this", "turn"],
+                &["for", "the", "rest", "of", "this", "turn"],
+                &["for", "the", "rest", "of", "the", "turn"],
+            ])
+            .then_some(DurationExpirySpec::EndOfCurrentTurn)
+        })
+    }
 }
 
 fn classify_floodgate_kind(sub: &ResolutionSubClause, zones: &[DuelZone]) -> AuraFloodgateKind {
     if sub.is_banish_prohibition {
         return AuraFloodgateKind::BanishLock;
     }
+    if zones == [DuelZone::ExtraDeck] && (sub.is_direct_summon_prohibition || sub.is_summon_lock) {
+        return AuraFloodgateKind::SummonLock;
+    }
     if sub.is_attack_lock && !sub.is_activation_prohibition {
         return AuraFloodgateKind::AttackLock;
     }
     if sub.is_activation_prohibition {
         return AuraFloodgateKind::ActivationLock;
+    }
+    if sub.is_material_lock && !sub.is_direct_summon_prohibition {
+        return AuraFloodgateKind::MaterialLock;
     }
     if sub.is_direct_summon_prohibition {
         return AuraFloodgateKind::SummonLock;
@@ -1634,12 +2528,23 @@ fn classify_floodgate_kind(sub: &ResolutionSubClause, zones: &[DuelZone]) -> Aur
     }
     if zones.contains(&DuelZone::Banished) || zones.contains(&DuelZone::GY) {
         AuraFloodgateKind::BanishLock
-    } else if zones.contains(&DuelZone::ExtraDeck) {
+    } else if zones.contains(&DuelZone::ExtraDeck)
+        && (sub.is_summon_lock || sub.is_direct_summon_prohibition)
+    {
         AuraFloodgateKind::SummonLock
     } else if zones.contains(&DuelZone::SpellTrapZone) && !zones.contains(&DuelZone::MonsterZone) {
         AuraFloodgateKind::ActivationLock
     } else {
         AuraFloodgateKind::GenericFloodgate
+    }
+}
+
+fn query_contains_named_card(q: &CardQuery) -> bool {
+    match q {
+        CardQuery::NamedCard(_) => true,
+        CardQuery::And(qs) | CardQuery::Or(qs) => qs.iter().any(query_contains_named_card),
+        CardQuery::Except(base, _) => query_contains_named_card(base),
+        _ => false,
     }
 }
 
@@ -1667,6 +2572,14 @@ fn resolve_protection_scope(
         return AuraScope::SingleCard;
     }
 
+    if (sub_effective_equip_ctx || sub.is_continuous_equip_subject_rule)
+        && (sub.is_continuous_equip_subject_rule
+            || sub.location_semantics.is_anaphoric_object
+            || !sub.location_semantics.is_plural_field_group)
+    {
+        return AuraScope::SingleCard;
+    }
+
     let has_plural_group = sub.location_semantics.is_plural_field_group
         || sub.is_each_monster_count_prot
         || (sub.is_attack_target_immune
@@ -1687,6 +2600,19 @@ fn resolve_protection_scope(
         } else {
             AuraScope::EntireZone
         };
+    }
+
+    if !sub.is_self_card_protection
+        && !sub_effective_equip_ctx
+        && sub.location_semantics.explicit_from_controller != TargetController::SelfCard
+        && !sub.visual_steps.iter().any(|st| st.targets_self)
+        && (sub.queries.iter().any(query_contains_named_card)
+            || sub
+                .leaves
+                .iter()
+                .any(|l| matches!(l.entity, EntitySpan::Card { .. })))
+    {
+        return AuraScope::MultiCardGroup;
     }
 
     let cost_targets_single = sent.cost_or_target.as_ref().is_some_and(|c| {
@@ -1722,6 +2648,7 @@ fn resolve_self_lock_scope(sub: &ResolutionSubClause) -> AuraScope {
             && !sub.is_field_wide_attack_lock
             && !sub.location_semantics.is_plural_field_group)
         || (sub.location_semantics.is_anaphoric_object
+            && !sub.is_summon_lock
             && !sub.location_semantics.is_plural_field_group)
     {
         AuraScope::SingleCard
@@ -1956,10 +2883,24 @@ fn query_has_category(q: &CardQuery, pred: &impl Fn(CardCategoryFilter) -> bool)
     }
 }
 
-fn is_spell_from_hand_sentence(sent: &ParsedSentence, card_type: Option<CardType>) -> bool {
-    if sent.is_spell_hand_activation {
-        return true;
-    }
+fn classify_hand_activation_rules(
+    doc: &CardDocument,
+    sent: &ParsedSentence,
+    card_type: Option<CardType>,
+) -> (bool, bool) {
+    let sent_toks = crate::lexer::tokenize_psct(sent.span.slice(&doc.raw_text));
+    let sent_v = crate::lexer::ClauseTokenView::from_tokens(&sent_toks);
+    let is_dual_spell_trap_text = sent_toks.iter().any(|t| {
+        !t.in_paren
+            && t.tok == crate::lexer::Token::HeadCategory(crate::lexer::HeadCategory::SpellOrTrap)
+    }) || sent_v.has_any_seq(&[
+        &["spell", "trap"],
+        &["spells", "traps"],
+        &["spell", "or", "trap"],
+        &["spells", "or", "traps"],
+        &["spell", "and", "trap"],
+        &["spells", "and", "traps"],
+    ]);
     let is_spell_cat = |cat: CardCategoryFilter| {
         matches!(
             cat,
@@ -1981,9 +2922,14 @@ fn is_spell_from_hand_sentence(sent: &ParsedSentence, card_type: Option<CardType
                 | CardCategoryFilter::CounterTrap
         )
     };
-    let mut saw_spell_query = false;
+    let is_dual_cat = |cat: CardCategoryFilter| matches!(cat, CardCategoryFilter::SpellOrTrap);
+    let mut saw_spell_query = sent.is_spell_hand_activation;
     let mut saw_trap_query = false;
+    let mut saw_dual_query = is_dual_spell_trap_text;
     let mut inspect_query = |q: &CardQuery| {
+        if query_has_category(q, &is_dual_cat) {
+            saw_dual_query = true;
+        }
         if query_has_category(q, &is_spell_cat) {
             saw_spell_query = true;
         }
@@ -2006,16 +2952,24 @@ fn is_spell_from_hand_sentence(sent: &ParsedSentence, card_type: Option<CardType
             }
         }
     }
-    if saw_spell_query && !saw_trap_query {
-        return true;
+    if saw_dual_query || (saw_spell_query && saw_trap_query) {
+        return (true, true);
     }
-    !saw_trap_query
+    if saw_spell_query {
+        return (true, false);
+    }
+    let self_spell_rule = !saw_trap_query
         && card_type.is_some_and(|ct| ct.is_spell())
         && sent.resolution.sub_clauses.iter().any(|sc| {
             sc.visual_steps
                 .iter()
                 .any(|st| st.sub_detail == SubActionDetail::ActivateFromHandRule && st.targets_self)
-        })
+        });
+    if self_spell_rule {
+        (true, false)
+    } else {
+        (false, true)
+    }
 }
 
 /// Extracts all continuous/passive auras, floodgates, physical zone locks, protections,
@@ -2048,7 +3002,60 @@ pub fn extract_board_aura_state_with_link_markers(
     active_range: (usize, usize),
     link_markers: Option<LinkMarkers>,
 ) -> BoardAuraState {
+    extract_board_aura_state_for_effect(
+        doc,
+        gist,
+        visual_steps,
+        card_type,
+        active_range,
+        link_markers,
+        None,
+    )
+}
+
+/// Extracts board auras scoped strictly to a selected effect block (`active_effect_span` and/or
+/// `active_range`) while always computing whole-card `state.aura_scope_zones` unconditionally for
+/// Lua 5.4 oracle parity.
+///
+/// When both `active_effect_span` is `None` and `active_range.1 == 0`, emits card-wide visual auras
+/// (used for whole-card inspection and single-block 0-step cards). When a specific effect is
+/// selected, visual auras (`shields`, `locks`, `redirects`, `rule_modifiers`, `origin_beacons`)
+/// emit ONLY for the active block, preventing passive/lingering effects from leaking onto unrelated
+/// effect tabs.
+pub fn extract_board_aura_state_for_effect(
+    doc: Option<&CardDocument>,
+    gist: Option<&CardGist>,
+    visual_steps: &[VisualStep],
+    card_type: Option<CardType>,
+    active_range: (usize, usize),
+    link_markers: Option<LinkMarkers>,
+    active_effect_span: Option<Span>,
+) -> BoardAuraState {
+    extract_board_aura_state_for_effect_with_bullet(
+        doc,
+        gist,
+        visual_steps,
+        card_type,
+        active_range,
+        link_markers,
+        active_effect_span,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn extract_board_aura_state_for_effect_with_bullet(
+    doc: Option<&CardDocument>,
+    gist: Option<&CardGist>,
+    visual_steps: &[VisualStep],
+    card_type: Option<CardType>,
+    active_range: (usize, usize),
+    link_markers: Option<LinkMarkers>,
+    active_effect_span: Option<Span>,
+    active_bullet_idx: Option<usize>,
+) -> BoardAuraState {
     let mut state = BoardAuraState::default();
+    let has_active_selection = active_effect_span.is_some() || active_range.1 > 0;
 
     let is_link_card = card_type.is_some_and(|ct| ct.contains(CardType::LINK));
     let active_end = if active_range.1 > 0 && active_range.0 < visual_steps.len() {
@@ -2068,7 +3075,9 @@ pub fn extract_board_aura_state_with_link_markers(
                     && s.move_reason == Some(MoveReason::SpecialSummon)))
     });
     let active_summons_any_to_emz = active_slice.iter().any(|s| {
-        s.to_zone == Some(DuelZone::MonsterZone)
+        s.timing == StepTiming::Resolution
+            && s.action == ActionKind::Move
+            && s.to_zone == Some(DuelZone::MonsterZone)
             && (s.summon_mechanic.is_extra_deck_summon()
                 || (s.from_zones.contains(&DuelZone::ExtraDeck)
                     && s.move_reason == Some(MoveReason::SpecialSummon)))
@@ -2091,9 +3100,13 @@ pub fn extract_board_aura_state_with_link_markers(
         let mut prior_empty_selection_ctrl: Option<TargetController> = None;
         let mut prior_empty_selection_count: u8 = 0;
         let mut saw_prior_empty_selection = false;
+        let mut card_prior_target_ctrl: Option<TargetController> = None;
+        let mut card_zone_sel_ctrl: Option<TargetController> = None;
+        let mut card_zone_sel_zones: Vec<DuelZone> = Vec::with_capacity(2);
         let mut prev_sent_established_equip_subject = false;
         let mut card_equips_self = card_type.is_some_and(|ct| ct.contains(CardType::EQUIP));
         let mut card_equips_other = false;
+        let mut card_equips_opponent = false;
         let mut monster_card_equips_self = false;
         let mut card_has_any_equip = card_equips_self;
         let mut card_summons_self_as_trap_monster = false;
@@ -2105,6 +3118,7 @@ pub fn extract_board_aura_state_with_link_markers(
         {
             match block {
                 Block::SummonCondition {
+                    span,
                     summons_from_gy_or_banished,
                     has_self_lock,
                     self_lock_zones_mask,
@@ -2115,9 +3129,16 @@ pub fn extract_board_aura_state_with_link_markers(
                     let blk_end = blk_start + blk_steps.len();
                     step_cursor = blk_end;
 
-                    let is_active_block = active_range.1 > 0
+                    let matches_span = active_effect_span.is_some_and(|sp| sp == *span);
+                    let matches_range = active_range.1 > 0
+                        && !blk_steps.is_empty()
                         && active_range.0 >= blk_start
                         && active_range.0 < blk_end;
+                    let is_active_block = if active_effect_span.is_some() && active_range.1 == 0 {
+                        matches_span
+                    } else {
+                        matches_span || matches_range
+                    };
 
                     if *summons_from_gy_or_banished {
                         push_unique_origin(&mut card_wide_origins, SelfOriginKind::Gy);
@@ -2186,16 +3207,40 @@ pub fn extract_board_aura_state_with_link_markers(
                             }
                         }
                     }
+                    let emit_visual_aura = !has_active_selection || is_active_block;
                     if *has_self_lock {
-                        upsert_lock(
-                            &mut state.locks,
-                            AuraFloodgateKind::SummonLock,
-                            BoardSide::Player,
-                            DuelZone::MonsterZone,
-                            true,
-                            0,
-                            AuraScope::EntireZone,
-                        );
+                        if emit_visual_aura {
+                            let sc_locks_before = state.locks.len();
+                            let sc_temp_expiry =
+                                extract_block_self_lock_temp_expiry(span.slice(&doc.raw_text));
+                            let mut lock_zones = Vec::with_capacity(2);
+                            push_unique_zones_from_mask(
+                                *self_lock_zones_mask,
+                                true,
+                                &mut lock_zones,
+                            );
+                            if lock_zones.is_empty() {
+                                lock_zones.push(DuelZone::MonsterZone);
+                            }
+                            for z in lock_zones {
+                                upsert_lock(
+                                    &mut state.locks,
+                                    AuraFloodgateKind::SummonLock,
+                                    BoardSide::Player,
+                                    z,
+                                    true,
+                                    0,
+                                    AuraScope::EntireZone,
+                                );
+                            }
+                            if let Some(exp) = sc_temp_expiry {
+                                for lk in &mut state.locks[sc_locks_before..] {
+                                    if lk.duration_expiry.is_none() {
+                                        lk.duration_expiry = Some(exp);
+                                    }
+                                }
+                            }
+                        }
                         if (*self_lock_zones_mask & duel_zone_mask_bit(DuelZone::ExtraDeck)) != 0 {
                             push_unique_zone(&mut state.aura_scope_zones, DuelZone::ExtraDeck);
                         }
@@ -2205,6 +3250,7 @@ pub fn extract_board_aura_state_with_link_markers(
                     }
                 }
                 Block::InherentSummon {
+                    span,
                     summons_from_gy_or_banished,
                     has_self_lock,
                     self_lock_zones_mask,
@@ -2215,9 +3261,17 @@ pub fn extract_board_aura_state_with_link_markers(
                     let blk_end = blk_start + blk_steps.len();
                     step_cursor = blk_end;
 
-                    let is_active_block = active_range.1 > 0
+                    let matches_span = active_effect_span.is_some_and(|sp| sp == *span);
+                    let matches_range = active_range.1 > 0
+                        && !blk_steps.is_empty()
                         && active_range.0 >= blk_start
                         && active_range.0 < blk_end;
+                    let is_active_block = if active_effect_span.is_some() && active_range.1 == 0 {
+                        matches_span
+                    } else {
+                        matches_span || matches_range
+                    };
+                    let emit_visual_aura = !has_active_selection || is_active_block;
 
                     if *summons_from_gy_or_banished {
                         push_unique_origin(&mut card_wide_origins, SelfOriginKind::Gy);
@@ -2287,15 +3341,38 @@ pub fn extract_board_aura_state_with_link_markers(
                         }
                     }
                     if *has_self_lock {
-                        upsert_lock(
-                            &mut state.locks,
-                            AuraFloodgateKind::SummonLock,
-                            BoardSide::Player,
-                            DuelZone::MonsterZone,
-                            true,
-                            0,
-                            AuraScope::EntireZone,
-                        );
+                        if emit_visual_aura {
+                            let inh_locks_before = state.locks.len();
+                            let inh_temp_expiry =
+                                extract_block_self_lock_temp_expiry(span.slice(&doc.raw_text));
+                            let mut lock_zones = Vec::with_capacity(2);
+                            push_unique_zones_from_mask(
+                                *self_lock_zones_mask,
+                                true,
+                                &mut lock_zones,
+                            );
+                            if lock_zones.is_empty() {
+                                lock_zones.push(DuelZone::MonsterZone);
+                            }
+                            for z in lock_zones {
+                                upsert_lock(
+                                    &mut state.locks,
+                                    AuraFloodgateKind::SummonLock,
+                                    BoardSide::Player,
+                                    z,
+                                    true,
+                                    0,
+                                    AuraScope::EntireZone,
+                                );
+                            }
+                            if let Some(exp) = inh_temp_expiry {
+                                for lk in &mut state.locks[inh_locks_before..] {
+                                    if lk.duration_expiry.is_none() {
+                                        lk.duration_expiry = Some(exp);
+                                    }
+                                }
+                            }
+                        }
                         if (*self_lock_zones_mask & duel_zone_mask_bit(DuelZone::ExtraDeck)) != 0 {
                             push_unique_zone(&mut state.aura_scope_zones, DuelZone::ExtraDeck);
                         }
@@ -2305,6 +3382,7 @@ pub fn extract_board_aura_state_with_link_markers(
                     }
                 }
                 Block::RestrictionBlock {
+                    span,
                     visual_steps: blk_steps,
                     is_self_lock,
                     self_lock_zones_mask,
@@ -2315,89 +3393,120 @@ pub fn extract_board_aura_state_with_link_markers(
                     secondary_self_lock_kind,
                     ..
                 } => {
-                    step_cursor += blk_steps.len();
+                    let blk_start = step_cursor;
+                    let blk_end = blk_start + blk_steps.len();
+                    step_cursor = blk_end;
+                    let matches_span = active_effect_span.is_some_and(|sp| sp == *span);
+                    let matches_range = active_range.1 > 0
+                        && !blk_steps.is_empty()
+                        && active_range.0 >= blk_start
+                        && active_range.0 < blk_end;
+                    let is_active_block = if active_effect_span.is_some() && active_range.1 == 0 {
+                        matches_span
+                    } else {
+                        matches_span || matches_range
+                    };
+                    let emit_visual_aura = !has_active_selection || is_active_block;
                     if *is_self_lock {
-                        let mut lock_zones = Vec::with_capacity(2);
-                        push_unique_zones_from_mask(*self_lock_zones_mask, true, &mut lock_zones);
-                        if lock_zones.is_empty() {
-                            lock_zones.push(DuelZone::MonsterZone);
-                        }
-                        let map_lock_kind = |k: crate::types::SelfLockKind| match k {
-                            crate::types::SelfLockKind::AttackOrBattlePhaseLock => {
-                                AuraFloodgateKind::AttackLock
+                        if emit_visual_aura {
+                            let mut lock_zones = Vec::with_capacity(2);
+                            push_unique_zones_from_mask(
+                                *self_lock_zones_mask,
+                                true,
+                                &mut lock_zones,
+                            );
+                            if lock_zones.is_empty() {
+                                lock_zones.push(DuelZone::MonsterZone);
                             }
-                            crate::types::SelfLockKind::MaterialLock => {
-                                AuraFloodgateKind::MaterialLock
-                            }
-                            crate::types::SelfLockKind::ActivationLock => {
-                                AuraFloodgateKind::ActivationLock
-                            }
-                            crate::types::SelfLockKind::SummonLock => AuraFloodgateKind::SummonLock,
-                            crate::types::SelfLockKind::DrawLock
-                            | crate::types::SelfLockKind::SetLock
-                            | crate::types::SelfLockKind::GenericLock => {
-                                AuraFloodgateKind::GenericFloodgate
-                            }
-                            crate::types::SelfLockKind::None => {
-                                if *is_attack_restriction {
+                            let map_lock_kind = |k: crate::types::SelfLockKind| match k {
+                                crate::types::SelfLockKind::AttackOrBattlePhaseLock => {
                                     AuraFloodgateKind::AttackLock
-                                } else if *is_material_restriction {
+                                }
+                                crate::types::SelfLockKind::MaterialLock => {
                                     AuraFloodgateKind::MaterialLock
-                                } else {
+                                }
+                                crate::types::SelfLockKind::ActivationLock => {
+                                    AuraFloodgateKind::ActivationLock
+                                }
+                                crate::types::SelfLockKind::SummonLock => {
                                     AuraFloodgateKind::SummonLock
                                 }
-                            }
-                        };
-                        let kind = map_lock_kind(*self_lock_kind);
-                        let scope = if *is_single_card_self_lock {
-                            AuraScope::SingleCard
-                        } else {
-                            AuraScope::EntireZone
-                        };
-                        for &z in &lock_zones {
-                            let on_emz = self_aura_anchors_to_emz
-                                && scope == AuraScope::SingleCard
-                                && z == DuelZone::MonsterZone;
-                            upsert_lock_anchored(
-                                &mut state.locks,
-                                kind,
-                                BoardSide::Player,
-                                z,
-                                true,
-                                0,
-                                scope,
-                                on_emz,
-                            );
-                        }
-                        if *secondary_self_lock_kind != crate::types::SelfLockKind::None {
-                            let sec_kind = map_lock_kind(*secondary_self_lock_kind);
-                            if sec_kind != kind {
-                                let sec_zone = match sec_kind {
-                                    AuraFloodgateKind::AttackLock
-                                    | AuraFloodgateKind::MaterialLock => DuelZone::MonsterZone,
-                                    _ => lock_zones[0],
-                                };
+                                crate::types::SelfLockKind::DrawLock
+                                | crate::types::SelfLockKind::SetLock
+                                | crate::types::SelfLockKind::GenericLock => {
+                                    AuraFloodgateKind::GenericFloodgate
+                                }
+                                crate::types::SelfLockKind::None => {
+                                    if *is_attack_restriction {
+                                        AuraFloodgateKind::AttackLock
+                                    } else if *is_material_restriction {
+                                        AuraFloodgateKind::MaterialLock
+                                    } else {
+                                        AuraFloodgateKind::SummonLock
+                                    }
+                                }
+                            };
+                            let restr_locks_before = state.locks.len();
+                            let restr_temp_expiry =
+                                extract_block_self_lock_temp_expiry(span.slice(&doc.raw_text));
+                            let kind = map_lock_kind(*self_lock_kind);
+                            let scope = if *is_single_card_self_lock {
+                                AuraScope::SingleCard
+                            } else {
+                                AuraScope::EntireZone
+                            };
+                            for &z in &lock_zones {
                                 let on_emz = self_aura_anchors_to_emz
                                     && scope == AuraScope::SingleCard
-                                    && sec_zone == DuelZone::MonsterZone;
-                                if !state.locks.iter().any(|l| {
-                                    l.kind == sec_kind
-                                        && l.side == BoardSide::Player
-                                        && l.zone == sec_zone
-                                        && l.is_self_lock
-                                        && l.scope == scope
-                                        && l.on_emz == on_emz
-                                }) {
-                                    state.locks.push(AuraLockSpec {
-                                        kind: sec_kind,
-                                        side: BoardSide::Player,
-                                        zone: sec_zone,
-                                        is_self_lock: true,
-                                        locked_slot_count: 0,
-                                        scope,
-                                        on_emz,
-                                        duration_expiry: None,
-                                    });
+                                    && z == DuelZone::MonsterZone;
+                                upsert_lock_anchored(
+                                    &mut state.locks,
+                                    kind,
+                                    BoardSide::Player,
+                                    z,
+                                    true,
+                                    0,
+                                    scope,
+                                    on_emz,
+                                );
+                            }
+                            if *secondary_self_lock_kind != crate::types::SelfLockKind::None {
+                                let sec_kind = map_lock_kind(*secondary_self_lock_kind);
+                                if sec_kind != kind {
+                                    let sec_zone = match sec_kind {
+                                        AuraFloodgateKind::AttackLock
+                                        | AuraFloodgateKind::MaterialLock => DuelZone::MonsterZone,
+                                        _ => lock_zones[0],
+                                    };
+                                    let on_emz = self_aura_anchors_to_emz
+                                        && scope == AuraScope::SingleCard
+                                        && sec_zone == DuelZone::MonsterZone;
+                                    if !state.locks.iter().any(|l| {
+                                        l.kind == sec_kind
+                                            && l.side == BoardSide::Player
+                                            && l.zone == sec_zone
+                                            && l.is_self_lock
+                                            && l.scope == scope
+                                            && l.on_emz == on_emz
+                                    }) {
+                                        state.locks.push(AuraLockSpec {
+                                            kind: sec_kind,
+                                            side: BoardSide::Player,
+                                            zone: sec_zone,
+                                            is_self_lock: true,
+                                            locked_slot_count: 0,
+                                            scope,
+                                            on_emz,
+                                            duration_expiry: None,
+                                        });
+                                    }
+                                }
+                            }
+                            if let Some(exp) = restr_temp_expiry {
+                                for lk in &mut state.locks[restr_locks_before..] {
+                                    if lk.duration_expiry.is_none() {
+                                        lk.duration_expiry = Some(exp);
+                                    }
                                 }
                             }
                         }
@@ -2414,6 +3523,7 @@ pub fn extract_board_aura_state_with_link_markers(
                     }
                 }
                 Block::NumberedEffect {
+                    span,
                     sentences,
                     bullets,
                     trailing_sentences,
@@ -2441,9 +3551,16 @@ pub fn extract_board_aura_state_with_link_markers(
                     let blk_end = blk_start + blk_steps;
                     step_cursor = blk_end;
 
-                    let is_active_block = active_range.1 > 0
+                    let matches_span = active_effect_span.is_some_and(|sp| sp == *span);
+                    let matches_range = active_range.1 > 0
+                        && blk_steps > 0
                         && active_range.0 >= blk_start
                         && active_range.0 < blk_end;
+                    let is_active_block = if active_effect_span.is_some() && active_range.1 == 0 {
+                        matches_span
+                    } else {
+                        matches_span || matches_range
+                    };
 
                     // Track explicit zones mentioned in the block (e.g. Anti-Spell Fragrance's Set Spell step),
                     // keeping a stricter protection-zone view that excludes `AnyCard` self-moves/battle-modifiers
@@ -2538,17 +3655,52 @@ pub fn extract_board_aura_state_with_link_markers(
                         }
                     }
 
+                    let preamble_steps: usize = sentences
+                        .iter()
+                        .map(count_sentence_visual_steps_local)
+                        .sum();
+                    let bullets_start = blk_start + preamble_steps;
+                    let mut bullet_bounds: Vec<(usize, usize)> = if is_umbrella_negator {
+                        Vec::new()
+                    } else {
+                        Vec::with_capacity(bullets.len())
+                    };
+                    let mut bullet_cursor = bullets_start;
+                    if !is_umbrella_negator {
+                        for b in bullets {
+                            let b_start = bullet_cursor;
+                            let b_steps: usize = b
+                                .all_sentences()
+                                .map(count_sentence_visual_steps_local)
+                                .sum();
+                            let b_end = b_start + b_steps;
+                            bullet_bounds.push((b_start, b_end));
+                            bullet_cursor = b_end;
+                        }
+                    }
+                    let bullets_end = bullet_cursor;
+                    let active_in_specific_bullet = is_active_block
+                        && active_range.1 > 0
+                        && active_range.0 >= bullets_start
+                        && active_range.0 < bullets_end;
+
                     let all_block_sentences = sentences
                         .iter()
-                        .map(|s| (s, false))
+                        .map(|s| (s, false, None::<(usize, usize, usize)>))
                         .chain(
                             bullets
                                 .iter()
+                                .enumerate()
                                 .filter(|_| !is_umbrella_negator)
-                                .flat_map(|b| b.all_sentences())
-                                .map(|s| (s, true)),
+                                .flat_map(|(b_idx, b)| {
+                                    let bounds = bullet_bounds
+                                        .get(b_idx)
+                                        .copied()
+                                        .map(|(bs, be)| (b_idx, bs, be));
+                                    b.all_sentences().map(move |s| (s, true, bounds))
+                                }),
                         )
-                        .chain(trailing_sentences.iter().map(|s| (s, false)));
+                        .chain(trailing_sentences.iter().map(|s| (s, false, None)));
 
                     let card_is_equip = card_type.is_some_and(|ct| ct.contains(CardType::EQUIP));
                     let card_is_continuous_st =
@@ -2564,6 +3716,80 @@ pub fn extract_board_aura_state_with_link_markers(
                     let preamble_is_activated = sentences.iter().any(|s| s.is_activated());
                     let block_grants_continuous_bullets =
                         sentences.iter().any(|s| s.grants_continuous_effect_bullets);
+                    let block_grants_monster_effect_bullets = !bullets.is_empty()
+                        && !block_grants_continuous_bullets
+                        && card_type
+                            .is_some_and(|ct| (ct.is_spell() || ct.is_trap()) && !ct.is_monster())
+                        && sentences.iter().any(|s| {
+                            if s.grants_field_monster_effect_bullets {
+                                return true;
+                            }
+                            let cost_targets_monster = s.cost_or_target.as_ref().is_some_and(|c| {
+                                c.targets
+                                    && c.target_controller != TargetController::SelfCard
+                                    && matches!(
+                                        c.target_item_class,
+                                        AffectedItemClass::Monster
+                                            | AffectedItemClass::MainDeckMonster
+                                            | AffectedItemClass::ExtraDeckMonster
+                                            | AffectedItemClass::Token
+                                    )
+                            });
+                            if cost_targets_monster {
+                                return true;
+                            }
+                            let s_toks = crate::lexer::tokenize_psct(s.span.slice(&doc.raw_text));
+                            let s_v = crate::lexer::ClauseTokenView::from_tokens(&s_toks);
+                            let applies_effects_to_target = s_v.has_any_seq(&[
+                                &["apply", "these", "effects", "to"],
+                                &["apply", "this", "effect", "to"],
+                                &["apply", "the", "following", "effects", "to"],
+                                &["apply", "the", "following", "effect", "to"],
+                                &["gains", "the", "following", "effects"],
+                                &["gains", "the", "following", "effect"],
+                                &["gains", "these", "effects"],
+                                &["gains", "this", "effect"],
+                            ]);
+                            applies_effects_to_target
+                                && !s_v.has_any_seq(&[
+                                    &["this", "card", "gains"],
+                                    &["this", "card", "gets"],
+                                ])
+                                && (s_toks.iter().any(|t| {
+                                    !t.in_paren
+                                        && matches!(
+                                            t.tok,
+                                            crate::lexer::Token::HeadCategory(
+                                                crate::lexer::HeadCategory::Monster
+                                            )
+                                        )
+                                }) || s.resolution.sub_clauses.iter().any(|sc| {
+                                    if sc.location_semantics.explicit_from_controller
+                                        == TargetController::SelfCard
+                                    {
+                                        return false;
+                                    }
+                                    let mut z = Vec::with_capacity(2);
+                                    for q in &sc.queries {
+                                        collect_zones_from_query(q, &mut z);
+                                    }
+                                    collect_zones_from_leaves(&sc.leaves, &mut z);
+                                    let has_monster = z.contains(&DuelZone::MonsterZone)
+                                        || sc.visual_steps.iter().any(|st| {
+                                            !st.targets_self
+                                                && matches!(
+                                                    st.item_class,
+                                                    AffectedItemClass::Monster
+                                                        | AffectedItemClass::MainDeckMonster
+                                                        | AffectedItemClass::ExtraDeckMonster
+                                                        | AffectedItemClass::Token
+                                                )
+                                        });
+                                    has_monster
+                                        && !z.contains(&DuelZone::SpellTrapZone)
+                                        && !z.contains(&DuelZone::Field)
+                                }))
+                        });
                     let preamble_activates_modal_bullets = !block_grants_continuous_bullets
                         && sentences.iter().any(|s| {
                             s.is_activated()
@@ -2571,6 +3797,43 @@ pub fn extract_board_aura_state_with_link_markers(
                                     || s.cost_or_target
                                         .as_ref()
                                         .is_some_and(|c| c.is_modal_preamble))
+                        });
+                    let (is_exclusive_modal_bullets, is_sequential_bullets) =
+                        classify_bullet_preamble_mode(doc, sentences);
+                    let preamble_temp_expiry: Option<DurationExpirySpec> =
+                        sentences.iter().find_map(|s| {
+                            if s.resolution
+                                .sub_clauses
+                                .iter()
+                                .any(|sc| sc.location_semantics.has_rest_of_duel_duration)
+                            {
+                                return None;
+                            }
+                            extract_sentence_rule_temp_expiry(doc, s).or_else(|| {
+                                s.resolution.sub_clauses.iter().find_map(|sc| {
+                                    let toks = crate::lexer::tokenize_psct(
+                                        sc.body_span().slice(&doc.raw_text),
+                                    );
+                                    let v = crate::lexer::ClauseTokenView::from_tokens_with_parens(
+                                        &toks,
+                                    );
+                                    crate::visualizer::parse_duration_expiry_in_view(
+                                        &v,
+                                        ActionKind::ChangeStat,
+                                        SubActionDetail::None,
+                                    )
+                                    .filter(|d| d.is_temporary())
+                                    .or_else(|| {
+                                        sc.location_semantics.has_temporary_duration.then_some(
+                                            if sc.location_semantics.has_single_battle_duration {
+                                                DurationExpirySpec::SingleBattle
+                                            } else {
+                                                DurationExpirySpec::EndOfCurrentTurn
+                                            },
+                                        )
+                                    })
+                                })
+                            })
                         });
                     let preamble_targets = sentences
                         .iter()
@@ -2586,6 +3849,14 @@ pub fn extract_board_aura_state_with_link_markers(
                         sentences.iter().any(|s| s.grants_xmaterial_effect_bullets);
                     let block_grants_material_check_bullets =
                         sentences.iter().any(|s| s.grants_material_check_bullets);
+                    let block_has_symmetric_bullet_activator = !bullets.is_empty()
+                        && sentences.iter().any(|s| {
+                            if s.span.end > doc.raw_text.len() {
+                                return false;
+                            }
+                            let toks = crate::lexer::tokenize_psct(s.span.slice(&doc.raw_text));
+                            crate::visualizer::has_symmetric_bullet_activator(&toks)
+                        });
                     let mut block_saw_activated_sentence = false;
                     let mut block_saw_roll_or_coin = false;
                     let mut block_saw_counter_placement = false;
@@ -2599,26 +3870,77 @@ pub fn extract_board_aura_state_with_link_markers(
                             .any(|s| s.resolution.sub_clauses.iter().any(|sc| sc.equips_self))
                     });
 
-                    for (sent, is_bullet_sent) in all_block_sentences {
-                        if is_bullet_sent
-                            && (block_grants_material_bullets
-                                || block_grants_material_check_bullets)
-                        {
-                            let is_self_only_mat_bullet =
-                                sent.resolution.sub_clauses.iter().all(|sc| {
-                                    sc.visual_steps.iter().all(|st| st.targets_self)
-                                        || sc.location_semantics.explicit_from_controller
-                                            == TargetController::SelfCard
-                                        || (!sc.location_semantics.is_plural_field_group
-                                            && sc.location_semantics.explicit_from_controller
-                                                == TargetController::Any
-                                            && !sc.is_floodgate
-                                            && !sc.is_self_lock)
-                                });
-                            if is_self_only_mat_bullet {
-                                continue;
+                    let mut prev_sent_target_ctrl: Option<TargetController> = None;
+                    let mut prev_bullet_idx: Option<usize> = None;
+                    let mut block_zone_sel_zones: Vec<DuelZone> = Vec::with_capacity(2);
+                    let mut block_zone_sel_ctrl: Option<TargetController> = None;
+                    let mut block_zone_sel_count: u8 = 0;
+                    for (sent, is_bullet_sent, bullet_step_bounds) in all_block_sentences {
+                        let cur_bullet_idx = bullet_step_bounds.map(|(idx, _, _)| idx);
+                        if cur_bullet_idx != prev_bullet_idx {
+                            prev_sent_target_ctrl = None;
+                            prev_bullet_idx = cur_bullet_idx;
+                        }
+                        if let Some(cost) = &sent.cost_or_target {
+                            if cost.targets && cost.target_controller.is_specified() {
+                                card_prior_target_ctrl = Some(cost.target_controller);
+                            }
+                            if cost.selected_zone_count > 0 {
+                                block_zone_sel_count =
+                                    block_zone_sel_count.max(cost.selected_zone_count);
+                            }
+                            let c_toks =
+                                crate::lexer::tokenize_psct(cost.span.slice(&doc.raw_text));
+                            let mut c_zones: Vec<DuelZone> = Vec::with_capacity(2);
+                            for t in &c_toks {
+                                if t.in_paren {
+                                    continue;
+                                }
+                                if let crate::lexer::Token::Zone(
+                                    z @ (DuelZone::MonsterZone | DuelZone::SpellTrapZone),
+                                ) = t.tok
+                                {
+                                    push_unique_zone(&mut c_zones, z);
+                                }
+                            }
+                            if !c_zones.is_empty() {
+                                block_zone_sel_zones = c_zones;
+                                let c_v = crate::lexer::ClauseTokenView::from_tokens(&c_toks);
+                                if c_v.has_any_word(&["opponent", "opponent's"]) {
+                                    block_zone_sel_ctrl = Some(TargetController::OpponentControl);
+                                } else if c_v.has_any_seq(&[
+                                    &["your", "main", "monster"],
+                                    &["your", "monster"],
+                                    &["your", "spell"],
+                                    &["your", "unused"],
+                                    &["your", "pendulum"],
+                                ]) {
+                                    block_zone_sel_ctrl = Some(TargetController::SelfControl);
+                                } else {
+                                    // Unqualified zone selection (`choose 1 unused Main Monster Zone
+                                    // or Spell & Trap Zone` on `Number 57`, `Zany Zebra`) can pick
+                                    // either player's field — never inherit `SelfCard`/`SelfControl`
+                                    // from an earlier `detach 1 material from this card` cost.
+                                    block_zone_sel_ctrl = Some(TargetController::AllOnField);
+                                }
+                                card_zone_sel_ctrl = block_zone_sel_ctrl;
+                                card_zone_sel_zones = block_zone_sel_zones.clone();
                             }
                         }
+                        let aura_scope_len_before = state.aura_scope_zones.len();
+                        let suppress_aura_scope_zones = is_bullet_sent
+                            && (block_grants_material_bullets
+                                || block_grants_material_check_bullets)
+                            && sent.resolution.sub_clauses.iter().all(|sc| {
+                                sc.visual_steps.iter().all(|st| st.targets_self)
+                                    || sc.location_semantics.explicit_from_controller
+                                        == TargetController::SelfCard
+                                    || (!sc.location_semantics.is_plural_field_group
+                                        && sc.location_semantics.explicit_from_controller
+                                            == TargetController::Any
+                                        && !sc.is_floodgate
+                                        && !sc.is_self_lock)
+                            });
                         if sent.grants_field_monster_effect_bullets && card_can_have_continuous_aura
                         {
                             push_unique_zone(&mut state.aura_scope_zones, DuelZone::MonsterZone);
@@ -2807,6 +4129,63 @@ pub fn extract_board_aura_state_with_link_markers(
                             block_summons_self_as_trap_monster = true;
                             card_summons_self_as_trap_monster = true;
                         }
+                        let sent_is_equip_only_restriction = card_is_equip
+                            && sent.cost_or_target.is_none()
+                            && sent.resolution.sub_clauses.iter().any(|sc| {
+                                let sc_toks = crate::lexer::tokenize_psct(
+                                    sc.body_span().slice(&doc.raw_text),
+                                );
+                                let sc_v = crate::lexer::ClauseTokenView::from_tokens(&sc_toks);
+                                sc_v.has_seq(&["equip", "only", "to"])
+                            });
+                        if sent_is_equip_only_restriction {
+                            let equips_opp = sent.resolution.sub_clauses.iter().any(|sc| {
+                                sc.location_semantics.explicit_to_controller
+                                    == TargetController::OpponentControl
+                                    || sc.location_semantics.explicit_from_controller
+                                        == TargetController::OpponentControl
+                            });
+                            if equips_opp {
+                                card_equips_opponent = true;
+                            }
+                        } else if sent_equips_self {
+                            if let Some(equip_idx) = sent
+                                .resolution
+                                .sub_clauses
+                                .iter()
+                                .position(|sc| sc.equips_self)
+                            {
+                                let equip_sc = &sent.resolution.sub_clauses[equip_idx];
+                                let cost_targets_opp =
+                                    sent.cost_or_target.as_ref().is_some_and(|c| {
+                                        c.targets
+                                            && c.target_controller
+                                                == TargetController::OpponentControl
+                                    });
+                                let equip_sc_opp =
+                                    equip_sc.location_semantics.explicit_to_controller
+                                        == TargetController::OpponentControl
+                                        || equip_sc.location_semantics.explicit_from_controller
+                                            == TargetController::OpponentControl;
+                                // Only inspect the immediately preceding sub-clause when `equip_sc`
+                                // equips anaphorically (`"equip it with this card"`), never later
+                                // `"then ..."` sub-clauses (`Mikanko Fire Dance`).
+                                let prev_sc_opp = equip_idx > 0
+                                    && equip_sc.location_semantics.is_anaphoric_object
+                                    && {
+                                        let prev = &sent.resolution.sub_clauses[equip_idx - 1];
+                                        prev.location_semantics.explicit_to_controller
+                                            == TargetController::OpponentControl
+                                            || (prev.location_semantics.explicit_from_controller
+                                                == TargetController::OpponentControl
+                                                && prev.location_semantics.explicit_to_controller
+                                                    != TargetController::SelfControl)
+                                    };
+                                if cost_targets_opp || equip_sc_opp || prev_sc_opp {
+                                    card_equips_opponent = true;
+                                }
+                            }
+                        }
                         if sent_equips_self {
                             block_equips_self = true;
                             card_has_any_equip = true;
@@ -2822,11 +4201,7 @@ pub fn extract_board_aura_state_with_link_markers(
                                 card_equips_other = true;
                             }
                         }
-                        if !is_bullet_sent
-                            && !bullets.is_empty()
-                            && sent_equips_any
-                            && block_grants_continuous_bullets
-                        {
+                        if !is_bullet_sent && !bullets.is_empty() && sent_equips_any {
                             block_grants_equip_bullets = true;
                         }
                         collect_sentence_origins(sent, card_type, &mut card_wide_origins);
@@ -2834,21 +4209,153 @@ pub fn extract_board_aura_state_with_link_markers(
                             collect_sentence_origins(sent, card_type, &mut active_effect_origins);
                         }
 
-                        let emit_visual_aura = !sent_in_activated_context
-                            || blk_steps == 0
-                            || active_range.1 == 0
-                            || is_active_block;
+                        let active_on_shared_preamble = is_active_block
+                            && !block_grants_continuous_bullets
+                            && !is_sequential_bullets
+                            && active_range.1 > 0
+                            && active_range.0 < bullets_start
+                            && bullets_end > bullets_start;
+                        let bullet_visual_allowed = match bullet_step_bounds {
+                            Some((b_idx, b_start, b_end)) if is_active_block => {
+                                if let Some(sel_b_idx) = active_bullet_idx {
+                                    if b_idx != sel_b_idx {
+                                        false
+                                    } else if active_on_shared_preamble {
+                                        // Allow a selected 0-step passive modal bullet (e.g. Dragonroid Option 2)
+                                        // to render alongside its shared preamble cost step, while suppressing
+                                        // step-bearing bullets while still on the preamble step.
+                                        b_start == b_end
+                                    } else {
+                                        true
+                                    }
+                                } else if active_on_shared_preamble {
+                                    false
+                                } else if active_in_specific_bullet && is_exclusive_modal_bullets {
+                                    if b_start == b_end {
+                                        false
+                                    } else {
+                                        active_range.0 >= b_start && active_range.0 < b_end
+                                    }
+                                } else {
+                                    true
+                                }
+                            }
+                            _ => true,
+                        };
+                        let emit_visual_aura =
+                            (!has_active_selection || is_active_block) && bullet_visual_allowed;
                         let emit_tab_scoped_rule =
-                            active_range.1 == 0 || is_active_block || blk_steps == 0;
+                            (!has_active_selection || is_active_block) && bullet_visual_allowed;
 
+                        if emit_visual_aura {
+                            if let Some(cost) = &sent.cost_or_target {
+                                if cost.paren_self_lock_zones_mask != 0 || cost.has_field_lock {
+                                    let cost_toks =
+                                        crate::lexer::tokenize_psct(cost.span.slice(&doc.raw_text));
+                                    let cost_v =
+                                        crate::lexer::ClauseTokenView::from_tokens_with_parens(
+                                            &cost_toks,
+                                        );
+                                    let cost_lock_kind = if cost_v.has_any_seq(&[
+                                        &["special", "summon"],
+                                        &["normal", "summon"],
+                                    ]) || cost_v.has_word("summon")
+                                    {
+                                        AuraFloodgateKind::SummonLock
+                                    } else if cost_v.has_any_seq(&[
+                                        &["declare", "attacks"],
+                                        &["declare", "an", "attack"],
+                                        &["cannot", "attack"],
+                                    ]) {
+                                        AuraFloodgateKind::AttackLock
+                                    } else if cost_v.has_word("activate") {
+                                        AuraFloodgateKind::ActivationLock
+                                    } else {
+                                        AuraFloodgateKind::GenericFloodgate
+                                    };
+                                    let cost_temp_expiry = if cost_v.has_any_seq(&[
+                                        &["for", "the", "rest", "of", "this", "duel"],
+                                        &["for", "the", "rest", "of", "the", "duel"],
+                                    ]) {
+                                        None
+                                    } else {
+                                        crate::visualizer::parse_duration_expiry_in_view(
+                                            &cost_v,
+                                            ActionKind::ChangeStat,
+                                            SubActionDetail::None,
+                                        )
+                                        .filter(|d| d.is_temporary())
+                                        .or_else(|| {
+                                            cost_v
+                                                .has_any_seq(&[
+                                                    &["this", "turn"],
+                                                    &["for", "the", "rest", "of", "this", "turn"],
+                                                    &["for", "the", "rest", "of", "the", "turn"],
+                                                    &["the", "turn", "you", "activate"],
+                                                ])
+                                                .then_some(DurationExpirySpec::EndOfCurrentTurn)
+                                        })
+                                    };
+                                    let mut cost_lock_zones: Vec<DuelZone> = Vec::with_capacity(2);
+                                    if cost.paren_self_lock_zones_mask != 0 {
+                                        push_unique_zones_from_mask(
+                                            cost.paren_self_lock_zones_mask,
+                                            true,
+                                            &mut cost_lock_zones,
+                                        );
+                                    }
+                                    if cost.has_field_lock || cost_lock_zones.is_empty() {
+                                        push_unique_zone(
+                                            &mut cost_lock_zones,
+                                            DuelZone::MonsterZone,
+                                        );
+                                    }
+                                    let locks_before = state.locks.len();
+                                    for z in cost_lock_zones {
+                                        upsert_lock_anchored(
+                                            &mut state.locks,
+                                            cost_lock_kind,
+                                            BoardSide::Player,
+                                            z,
+                                            true,
+                                            0,
+                                            AuraScope::EntireZone,
+                                            false,
+                                        );
+                                    }
+                                    if let Some(exp) = cost_temp_expiry {
+                                        for lk in &mut state.locks[locks_before..] {
+                                            if lk.duration_expiry.is_none() {
+                                                lk.duration_expiry = Some(exp);
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        let sent_rule_temp_expiry = extract_sentence_rule_temp_expiry(doc, sent)
+                            .or(if is_bullet_sent {
+                                preamble_temp_expiry
+                            } else {
+                                None
+                            });
                         if sent.is_trap_hand_activation {
                             if emit_tab_scoped_rule {
-                                let hand_rule = if is_spell_from_hand_sentence(sent, card_type) {
-                                    AuraRuleModifierKind::SpellFromHand
-                                } else {
-                                    AuraRuleModifierKind::TrapFromHand
-                                };
-                                push_unique_rule(&mut state.rule_modifiers, hand_rule);
+                                let (emit_spell, emit_trap) =
+                                    classify_hand_activation_rules(doc, sent, card_type);
+                                if emit_spell {
+                                    state.push_rule_modifier_with_expiry(
+                                        AuraRuleModifierKind::SpellFromHand,
+                                        sent_rule_temp_expiry,
+                                    );
+                                }
+                                if emit_trap {
+                                    state.push_rule_modifier_with_expiry(
+                                        AuraRuleModifierKind::TrapFromHand,
+                                        sent_rule_temp_expiry,
+                                    );
+                                }
                             }
                             if !sent.is_activated()
                                 && card_type.is_some_and(|ct| {
@@ -2863,9 +4370,9 @@ pub fn extract_board_aura_state_with_link_markers(
                         if sent.is_trap_set_turn_activation || sent.grants_set_turn_trap_activation
                         {
                             if emit_tab_scoped_rule {
-                                push_unique_rule(
-                                    &mut state.rule_modifiers,
+                                state.push_rule_modifier_with_expiry(
                                     AuraRuleModifierKind::TrapSetTurn,
+                                    sent_rule_temp_expiry,
                                 );
                             }
                             if sent.grants_set_turn_trap_activation
@@ -2879,19 +4386,232 @@ pub fn extract_board_aura_state_with_link_markers(
                         }
 
                         if sent.is_destruction_replacement {
-                            let is_field_group_rep = sent.resolution.sub_clauses.iter().any(|sc| {
-                                sc.is_field_group_destruction_replacement
-                                    || sc.location_semantics.is_plural_field_group
-                            });
+                            let mut rep_zones: Vec<DuelZone> = Vec::with_capacity(2);
+                            // Extract protected zones, scope, and controller sides strictly from the
+                            // `"If/When ... would be destroyed"` protasis BEFORE `"would be destroyed"`,
+                            // so leading `"While ... in your Pendulum Zone,"` conditions and trailing
+                            // replacement actions never hijack the protected zone set.
+                            let mut found_would_protasis = false;
+                            let mut protasis_is_field_group = false;
+                            let mut protasis_is_self_or_equip = false;
+                            let mut protasis_is_symmetric_field = false;
+                            let mut scan_rep_protasis =
+                                |toks: &[crate::lexer::SpannedToken<'_>],
+                                 leaves: &[AnnotatedSpan],
+                                 base_offset: usize| {
+                                    let Some((protasis_start, would_idx)) =
+                                        crate::parser::slice_destruction_replacement_protasis(toks)
+                                    else {
+                                        return;
+                                    };
+                                    found_would_protasis = true;
+                                    let protasis = &toks[protasis_start..would_idx];
+                                    let protasis_start_abs =
+                                        base_offset + toks[protasis_start].span.start;
+                                    let protasis_end_abs = base_offset + toks[would_idx].span.start;
+                                    if crate::parser::destruction_replacement_protasis_is_self_or_equip(
+                                        protasis,
+                                    ) {
+                                        protasis_is_self_or_equip = true;
+                                    } else if crate::parser::destruction_replacement_protasis_is_field_group(
+                                        protasis,
+                                    ) {
+                                        protasis_is_field_group = true;
+                                    }
+                                    // 1. Explicit on-field zone tokens in the protasis (`in your Spell & Trap Zone`, etc.)
+                                    let mut had_explicit_zone = false;
+                                    for t in protasis {
+                                        if t.in_paren {
+                                            continue;
+                                        }
+                                        if let crate::lexer::Token::Zone(
+                                            z @ (DuelZone::MonsterZone
+                                            | DuelZone::SpellTrapZone
+                                            | DuelZone::Field),
+                                        ) = t.tok
+                                        {
+                                            push_unique_zone(&mut rep_zones, z);
+                                            had_explicit_zone = true;
+                                        }
+                                    }
+                                    let pv = crate::lexer::ClauseTokenView::from_tokens(protasis);
+                                    let has_player_ctrl = pv.has_seq(&["you", "control"])
+                                        || (pv.has_word("your")
+                                            && !pv.has_any_word(&["opponent", "opponent's"]));
+                                    let has_opp_ctrl = pv.has_any_word(&["opponent", "opponent's"]);
+                                    if (pv.has_seq(&["on", "the", "field"]) || had_explicit_zone)
+                                        && !has_player_ctrl
+                                        && !has_opp_ctrl
+                                    {
+                                        protasis_is_symmetric_field = true;
+                                    }
+                                    if !had_explicit_zone {
+                                        // 2. Leaves strictly within the sliced protasis span
+                                        for leaf in leaves {
+                                            if leaf.span.start >= protasis_start_abs
+                                                && leaf.span.end <= protasis_end_abs
+                                            {
+                                                collect_zones_from_leaves(
+                                                    std::slice::from_ref(leaf),
+                                                    &mut rep_zones,
+                                                );
+                                            }
+                                        }
+                                        // Distinguish `Pendulum Monster Card(s)` (Monster Zone +
+                                        // Pendulum Zone) from `Pendulum Monster` (Monster Zone only).
+                                        let mut saw_pendulum = false;
+                                        let mut saw_pendulum_monster = false;
+                                        for t in protasis {
+                                            if t.in_paren {
+                                                continue;
+                                            }
+                                            if matches!(
+                                                t.tok,
+                                                crate::lexer::Token::SubType(
+                                                    crate::lexer::SubTypeToken::Pendulum
+                                                )
+                                            ) {
+                                                saw_pendulum = true;
+                                                saw_pendulum_monster = false;
+                                                continue;
+                                            }
+                                            if saw_pendulum
+                                                && matches!(
+                                                    t.tok,
+                                                    crate::lexer::Token::HeadCategory(
+                                                        crate::lexer::HeadCategory::Monster
+                                                    )
+                                                )
+                                            {
+                                                let has_card_tail = t
+                                                    .slice
+                                                    .split_ascii_whitespace()
+                                                    .nth(1)
+                                                    .is_some_and(|w| {
+                                                        crate::lexer::word_matches(w, "card")
+                                                            || crate::lexer::word_matches(
+                                                                w, "cards",
+                                                            )
+                                                    });
+                                                if has_card_tail {
+                                                    push_unique_zone(
+                                                        &mut rep_zones,
+                                                        DuelZone::MonsterZone,
+                                                    );
+                                                    push_unique_zone(
+                                                        &mut rep_zones,
+                                                        DuelZone::SpellTrapZone,
+                                                    );
+                                                    saw_pendulum = false;
+                                                    saw_pendulum_monster = false;
+                                                    continue;
+                                                }
+                                                saw_pendulum_monster = true;
+                                                saw_pendulum = false;
+                                                continue;
+                                            }
+                                            if saw_pendulum_monster
+                                                && matches!(
+                                                    t.tok,
+                                                    crate::lexer::Token::HeadCategory(
+                                                        crate::lexer::HeadCategory::Card
+                                                    )
+                                                )
+                                            {
+                                                push_unique_zone(
+                                                    &mut rep_zones,
+                                                    DuelZone::MonsterZone,
+                                                );
+                                                push_unique_zone(
+                                                    &mut rep_zones,
+                                                    DuelZone::SpellTrapZone,
+                                                );
+                                            }
+                                            saw_pendulum = false;
+                                            saw_pendulum_monster = false;
+                                        }
+                                    }
+                                    if rep_zones.is_empty() {
+                                        // 3. Explicit card-category head tokens in the protasis
+                                        //    (generic `"card(s)"` leaves `rep_zones` empty for 3-zone expansion).
+                                        let mut saw_field_subtype = false;
+                                        for t in protasis {
+                                            if t.in_paren {
+                                                continue;
+                                            }
+                                            if matches!(
+                                                t.tok,
+                                                crate::lexer::Token::SubType(
+                                                    crate::lexer::SubTypeToken::Field
+                                                )
+                                            ) {
+                                                saw_field_subtype = true;
+                                                continue;
+                                            }
+                                            match t.tok {
+                                                crate::lexer::Token::HeadCategory(
+                                                    crate::lexer::HeadCategory::Monster
+                                                    | crate::lexer::HeadCategory::Tuner
+                                                    | crate::lexer::HeadCategory::NonTuner,
+                                                ) => push_unique_zone(
+                                                    &mut rep_zones,
+                                                    DuelZone::MonsterZone,
+                                                ),
+                                                crate::lexer::Token::HeadCategory(
+                                                    crate::lexer::HeadCategory::Spell,
+                                                ) => {
+                                                    push_unique_zone(
+                                                        &mut rep_zones,
+                                                        if saw_field_subtype {
+                                                            DuelZone::Field
+                                                        } else {
+                                                            DuelZone::SpellTrapZone
+                                                        },
+                                                    );
+                                                }
+                                                crate::lexer::Token::HeadCategory(
+                                                    crate::lexer::HeadCategory::Trap
+                                                    | crate::lexer::HeadCategory::SpellOrTrap,
+                                                ) => {
+                                                    push_unique_zone(
+                                                        &mut rep_zones,
+                                                        DuelZone::SpellTrapZone,
+                                                    );
+                                                }
+                                                _ => {}
+                                            }
+                                            saw_field_subtype = false;
+                                        }
+                                    }
+                                };
+                            if let Some(cond) = &sent.condition {
+                                let cond_toks =
+                                    crate::lexer::tokenize_psct(cond.span.slice(&doc.raw_text));
+                                scan_rep_protasis(&cond_toks, &cond.leaves, cond.span.start);
+                            }
+                            for sub in &sent.resolution.sub_clauses {
+                                let span = sub.body_span();
+                                let sc_toks =
+                                    crate::lexer::tokenize_psct(span.slice(&doc.raw_text));
+                                scan_rep_protasis(&sc_toks, &sub.leaves, span.start);
+                            }
+                            let is_field_group_rep = protasis_is_field_group
+                                || (!protasis_is_self_or_equip
+                                    && sent.resolution.sub_clauses.iter().any(|sc| {
+                                        sc.is_field_group_destruction_replacement
+                                            || sc.location_semantics.is_plural_field_group
+                                    }));
                             let is_self_or_equip_rep = !is_field_group_rep
-                                && (effective_equip_ctx
+                                && (protasis_is_self_or_equip
+                                    || effective_equip_ctx
                                     || sent
                                         .condition
                                         .as_ref()
                                         .is_some_and(|c| c.self_on_field || c.self_destroyed)
                                     || sent.resolution.sub_clauses.iter().any(|sc| {
-                                        sc.location_semantics.explicit_from_controller
-                                            == TargetController::SelfCard
+                                        sc.is_self_card_protection
+                                            || sc.location_semantics.explicit_from_controller
+                                                == TargetController::SelfCard
                                             || sc.visual_steps.iter().any(|st| st.targets_self)
                                     }));
                             let rep_scope = if is_field_group_rep {
@@ -2899,25 +4619,32 @@ pub fn extract_board_aura_state_with_link_markers(
                             } else {
                                 AuraScope::SingleCard
                             };
-                            let mut rep_zones: Vec<DuelZone> = Vec::with_capacity(2);
-                            for sub in &sent.resolution.sub_clauses {
-                                for q in &sub.queries {
-                                    collect_zones_from_query(q, &mut rep_zones);
+                            let rep_sides: &[BoardSide] =
+                                if !is_self_or_equip_rep && protasis_is_symmetric_field {
+                                    &[BoardSide::Player, BoardSide::Opponent]
+                                } else {
+                                    &[BoardSide::Player]
+                                };
+                            if !found_would_protasis {
+                                for sub in &sent.resolution.sub_clauses {
+                                    for q in &sub.queries {
+                                        collect_zones_from_query(q, &mut rep_zones);
+                                    }
+                                    collect_zones_from_leaves(&sub.leaves, &mut rep_zones);
                                 }
-                                collect_zones_from_leaves(&sub.leaves, &mut rep_zones);
-                            }
-                            if let Some(cond) = &sent.condition {
-                                for q in &cond.queries {
-                                    collect_zones_from_query(q, &mut rep_zones);
-                                }
-                                collect_zones_from_leaves(&cond.leaves, &mut rep_zones);
-                                if rep_zones.is_empty() {
-                                    infer_protection_item_class_zones(
-                                        cond.context_item_class,
-                                        card_type,
-                                        is_self_or_equip_rep,
-                                        &mut rep_zones,
-                                    );
+                                if let Some(cond) = &sent.condition {
+                                    for q in &cond.queries {
+                                        collect_zones_from_query(q, &mut rep_zones);
+                                    }
+                                    collect_zones_from_leaves(&cond.leaves, &mut rep_zones);
+                                    if rep_zones.is_empty() {
+                                        infer_protection_item_class_zones(
+                                            cond.context_item_class,
+                                            card_type,
+                                            is_self_or_equip_rep,
+                                            &mut rep_zones,
+                                        );
+                                    }
                                 }
                             }
                             // Multi-card destruction replacements protecting `"card(s) you control"`
@@ -2954,20 +4681,45 @@ pub fn extract_board_aura_state_with_link_markers(
                                 );
                             }
                             if emit_visual_aura {
-                                for z in rep_zones {
-                                    let on_emz = self_aura_anchors_to_emz
-                                        && rep_scope == AuraScope::SingleCard
-                                        && is_self_or_equip_rep
-                                        && !effective_equip_ctx
-                                        && z == DuelZone::MonsterZone;
-                                    upsert_shield_anchored(
-                                        &mut state.shields,
-                                        AuraProtectionKind::DestructionReplacement,
-                                        BoardSide::Player,
-                                        AuraShieldTarget::Zone(z),
-                                        rep_scope,
-                                        on_emz,
-                                    );
+                                let rep_shields_before = state.shields.len();
+                                let rep_temp_expiry = sent_rule_temp_expiry.or_else(|| {
+                                    sent.resolution.sub_clauses.iter().find_map(|sub| {
+                                        if sub.location_semantics.has_rest_of_duel_duration {
+                                            return None;
+                                        }
+                                        sub.location_semantics.has_temporary_duration.then_some(
+                                            if sub.location_semantics.has_single_battle_duration {
+                                                DurationExpirySpec::SingleBattle
+                                            } else {
+                                                DurationExpirySpec::EndOfCurrentTurn
+                                            },
+                                        )
+                                    })
+                                });
+                                for &side in rep_sides {
+                                    for &z in &rep_zones {
+                                        let on_emz = side == BoardSide::Player
+                                            && self_aura_anchors_to_emz
+                                            && rep_scope == AuraScope::SingleCard
+                                            && is_self_or_equip_rep
+                                            && !effective_equip_ctx
+                                            && z == DuelZone::MonsterZone;
+                                        upsert_shield_anchored(
+                                            &mut state.shields,
+                                            AuraProtectionKind::DestructionReplacement,
+                                            side,
+                                            AuraShieldTarget::Zone(z),
+                                            rep_scope,
+                                            on_emz,
+                                        );
+                                    }
+                                }
+                                if let Some(exp) = rep_temp_expiry {
+                                    for sh in &mut state.shields[rep_shields_before..] {
+                                        if sh.duration_expiry.is_none() {
+                                            sh.duration_expiry = Some(exp);
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -2979,15 +4731,20 @@ pub fn extract_board_aura_state_with_link_markers(
                         let mut sent_selection_count: u8 = 0;
                         let mut prior_sub_ctrl: Option<TargetController> = None;
                         let mut prior_sub_prot_scope: Option<AuraScope> = None;
+                        let mut prior_sub_prot_zones: Vec<DuelZone> = Vec::new();
+                        let mut prior_sub_prot_sides: Option<&'static [BoardSide]> = None;
                         let mut prior_sub_self_card_prot = false;
                         let mut prior_sub_linked_subject = false;
                         let mut prior_sub_plural_group = false;
+                        let mut prior_sub_took_control_to_player = false;
                         let sent_has_protection_sub = sent.resolution.sub_clauses.iter().any(|s| {
                             s.is_unaffected
                                 || s.is_target_immune
                                 || (s.is_destruction_immune && !sent.is_destruction_replacement)
                                 || s.is_battle_indestructible
                                 || s.is_attack_target_immune
+                                || (s.is_banish_immune && !s.is_floodgate)
+                                || s.is_unreleasable
                                 || (s.is_damage_prevention && !active_has_prevent_damage_step)
                         });
 
@@ -3001,54 +4758,76 @@ pub fn extract_board_aura_state_with_link_markers(
                                 crate::lexer::tokenize_psct(sub.body_span().slice(&doc.raw_text));
                             let sub_v =
                                 crate::lexer::ClauseTokenView::from_tokens_with_parens(&sub_toks);
+                            if sub.visual_steps.iter().any(|st| {
+                                st.action == ActionKind::ChangeControl
+                                    && st.to_controller == TargetController::SelfControl
+                            }) || crate::parser::sub_view_takes_control_to_player(&sub_v)
+                            {
+                                prior_sub_took_control_to_player = true;
+                            }
                             let is_but_sub = sub_v.starts_with_seq(&[",", "but"])
                                 || sub_v.starts_with_seq(&["but"]);
-                            let parsed_sub_aura_expiry: Option<DurationExpirySpec> =
-                                if sub.location_semantics.has_temporary_duration
+                            let parsed_sub_aura_expiry: Option<DurationExpirySpec> = if sub
+                                .location_semantics
+                                .has_temporary_duration
+                                && !sub.location_semantics.has_rest_of_duel_duration
+                            {
+                                let parsed = crate::visualizer::parse_duration_expiry_in_view(
+                                    &sub_v,
+                                    ActionKind::ChangeStat,
+                                    SubActionDetail::None,
+                                )
+                                .filter(|d| d.is_temporary());
+                                if sub_v.starts_with_seq(&["until"])
+                                    || sub_v.starts_with_seq(&[
+                                        "for", "the", "rest", "of", "this", "turn",
+                                    ])
+                                    || sub_v.starts_with_seq(&[
+                                        "for", "the", "rest", "of", "the", "turn",
+                                    ])
+                                    || sub_v.starts_with_seq(&["for", "that", "battle"])
+                                    || sub_v.starts_with_seq(&["during", "that", "battle"])
+                                    || sub_v.starts_with_seq(&["during", "this", "main", "phase"])
+                                    || sub_v.starts_with_seq(&["during", "that", "main", "phase"])
+                                    || sub_v.starts_with_seq(&["during", "this", "battle", "phase"])
+                                    || sub_v.starts_with_seq(&["during", "that", "battle", "phase"])
+                                    || sub_v.starts_with_seq(&["during", "this", "turn"])
+                                    || sub_v.starts_with_seq(&["during", "that", "turn"])
+                                    || sub_v.starts_with_seq(&["during", "the", "turn", "you"])
+                                    || sub_v
+                                        .starts_with_seq(&["during", "the", "turn", "this", "card"])
+                                    || sub_v.starts_with_seq(&[
+                                        "during", "the", "turn", "this", "effect",
+                                    ])
+                                    || sub_v.starts_with_seq(&["the", "turn", "you", "activate"])
+                                    || sub_v.starts_with_seq(&["the", "turn", "you", "activated"])
+                                    || sub_v.starts_with_seq(&["this", "turn"])
+                                {
+                                    active_leading_aura_expiry = parsed;
+                                }
+                                parsed
+                            } else {
+                                let is_coupled_sibling =
+                                    sub.leading_conjunction.as_ref().is_some_and(|c| {
+                                        matches!(
+                                            c.kind,
+                                            crate::types::ConjunctionKind::Also
+                                                | crate::types::ConjunctionKind::And
+                                                | crate::types::ConjunctionKind::AndIfYouDo
+                                        )
+                                    }) || is_but_sub;
+                                if !is_coupled_sibling {
+                                    active_leading_aura_expiry = None;
+                                } else if is_but_sub
+                                    && active_leading_aura_expiry.is_none()
                                     && !sub.location_semantics.has_rest_of_duel_duration
                                 {
-                                    let parsed = crate::visualizer::parse_duration_expiry_in_view(
-                                        &sub_v,
-                                        ActionKind::ChangeStat,
-                                        SubActionDetail::None,
-                                    )
-                                    .filter(|d| d.is_temporary());
-                                    if sub_v.starts_with_seq(&["until"])
-                                        || sub_v.starts_with_seq(&[
-                                            "for", "the", "rest", "of", "this", "turn",
-                                        ])
-                                        || sub_v.starts_with_seq(&[
-                                            "for", "the", "rest", "of", "the", "turn",
-                                        ])
-                                        || sub_v.starts_with_seq(&["for", "that", "battle"])
-                                        || sub_v.starts_with_seq(&["during", "that", "battle"])
-                                        || sub_v.starts_with_seq(&["this", "turn"])
-                                    {
-                                        active_leading_aura_expiry = parsed;
+                                    if let Some(exp) = prev_sub_aura_expiry {
+                                        active_leading_aura_expiry = Some(exp);
                                     }
-                                    parsed
-                                } else {
-                                    let is_coupled_sibling =
-                                        sub.leading_conjunction.as_ref().is_some_and(|c| {
-                                            matches!(
-                                                c.kind,
-                                                crate::types::ConjunctionKind::Also
-                                                    | crate::types::ConjunctionKind::And
-                                                    | crate::types::ConjunctionKind::AndIfYouDo
-                                            )
-                                        }) || is_but_sub;
-                                    if !is_coupled_sibling {
-                                        active_leading_aura_expiry = None;
-                                    } else if is_but_sub
-                                        && active_leading_aura_expiry.is_none()
-                                        && !sub.location_semantics.has_rest_of_duel_duration
-                                    {
-                                        if let Some(exp) = prev_sub_aura_expiry {
-                                            active_leading_aura_expiry = Some(exp);
-                                        }
-                                    }
-                                    None
-                                };
+                                }
+                                None
+                            };
                             let sub_temp_expiry: Option<DurationExpirySpec> =
                                 if sub.location_semantics.has_rest_of_duel_duration {
                                     None
@@ -3069,6 +4848,11 @@ pub fn extract_board_aura_state_with_link_markers(
                                                 },
                                             )
                                         })
+                                        .or(if is_bullet_sent {
+                                            preamble_temp_expiry
+                                        } else {
+                                            None
+                                        })
                                 };
                             prev_sub_aura_expiry = sub_temp_expiry;
                             let is_xmat_grant_header_sub = sent.grants_xmaterial_effect_bullets
@@ -3085,12 +4869,17 @@ pub fn extract_board_aura_state_with_link_markers(
                                 // (e.g. `I:P Masquerena` granting destruction immunity to the Link Monster
                                 // Summoned into EMZ using it as material).
                                 if emit_visual_aura {
+                                    let has_mat_banish_prot =
+                                        sub.is_banish_immune && !sub.is_floodgate;
                                     let has_mat_prot = sub.is_unaffected
                                         || sub.is_target_immune
                                         || (sub.is_destruction_immune
                                             && !sent.is_destruction_replacement)
                                         || sub.is_battle_indestructible
-                                        || sub.is_attack_target_immune;
+                                        || sub.is_attack_target_immune
+                                        || has_mat_banish_prot
+                                        || sub.is_unreleasable
+                                        || sub.is_control_switch_immune;
                                     if has_mat_prot {
                                         let recipient_on_emz = is_link_card
                                             || sub.queries.iter().any(|q| {
@@ -3104,7 +4893,20 @@ pub fn extract_board_aura_state_with_link_markers(
                                                             | CardCategoryFilter::XyzMonster
                                                     )
                                                 })
-                                            });
+                                            })
+                                            || sub_toks.iter().any(|t| {
+                                                !t.in_paren
+                                                    && t.tok
+                                                        == crate::lexer::Token::ActionVerb(
+                                                            crate::lexer::ActionVerbToken::ExtraSummon,
+                                                        )
+                                            })
+                                            || sub_v.has_any_seq(&[
+                                                &["link", "summoned"],
+                                                &["fusion", "summoned"],
+                                                &["synchro", "summoned"],
+                                                &["xyz", "summoned"],
+                                            ]);
                                         let target = AuraShieldTarget::Zone(DuelZone::MonsterZone);
                                         let scope = AuraScope::SingleCard;
                                         if sub.is_unaffected {
@@ -3159,6 +4961,43 @@ pub fn extract_board_aura_state_with_link_markers(
                                                 recipient_on_emz,
                                             );
                                         }
+                                        if has_mat_banish_prot {
+                                            upsert_shield_anchored(
+                                                &mut state.shields,
+                                                AuraProtectionKind::BanishImmune,
+                                                BoardSide::Player,
+                                                target,
+                                                scope,
+                                                recipient_on_emz,
+                                            );
+                                        }
+                                        if sub.is_unreleasable {
+                                            upsert_shield_anchored(
+                                                &mut state.shields,
+                                                AuraProtectionKind::TributeImmune,
+                                                BoardSide::Player,
+                                                target,
+                                                scope,
+                                                recipient_on_emz,
+                                            );
+                                        }
+                                        if sub.is_control_switch_immune {
+                                            upsert_shield_anchored(
+                                                &mut state.shields,
+                                                AuraProtectionKind::ControlSwitchImmune,
+                                                BoardSide::Player,
+                                                target,
+                                                scope,
+                                                recipient_on_emz,
+                                            );
+                                        }
+                                        if let Some(exp) = sub_temp_expiry {
+                                            for sh in &mut state.shields[sub_shields_before..] {
+                                                if sh.duration_expiry.is_none() {
+                                                    sh.duration_expiry = Some(exp);
+                                                }
+                                            }
+                                        }
                                     }
                                 }
                                 continue;
@@ -3209,23 +5048,31 @@ pub fn extract_board_aura_state_with_link_markers(
                             }
 
                             // 1. Rule Modifiers
-                            if sub.is_unrespondable || sub.polarity == ClausePolarity::Unrespondable
+                            let rule_expiry = sub_temp_expiry.or(sent_rule_temp_expiry);
+                            if (sub.is_unrespondable
+                                || sub.polarity == ClausePolarity::Unrespondable)
+                                && emit_visual_aura
                             {
-                                let unrespondable_in_activated =
-                                    sent_in_activated_context || block_saw_activated_sentence;
-                                if !unrespondable_in_activated
-                                    || blk_steps == 0
-                                    || active_range.1 == 0
-                                    || is_active_block
-                                {
-                                    push_unique_rule(
-                                        &mut state.rule_modifiers,
-                                        AuraRuleModifierKind::Unrespondable,
+                                state.push_rule_modifier_with_expiry(
+                                    AuraRuleModifierKind::Unrespondable,
+                                    rule_expiry,
+                                );
+                            }
+                            if sub.is_cost_exemption_rule && emit_visual_aura {
+                                state.push_rule_modifier_with_expiry(
+                                    AuraRuleModifierKind::CostExemption,
+                                    rule_expiry,
+                                );
+                            }
+                            if sub.is_negation_immune {
+                                if emit_visual_aura {
+                                    state.push_rule_modifier_with_expiry(
+                                        AuraRuleModifierKind::NegationImmune,
+                                        rule_expiry,
                                     );
                                 }
-                                if sub.is_negation_immune
-                                    && (!sent_in_activated_context
-                                        || sent.cost_or_target.as_ref().is_some_and(|c| c.targets))
+                                if (!sent_in_activated_context
+                                    || sent.cost_or_target.as_ref().is_some_and(|c| c.targets))
                                     && (sub.location_semantics.explicit_source_zones_mask
                                         & duel_zone_mask_bit(DuelZone::MonsterZone))
                                         != 0
@@ -3237,20 +5084,29 @@ pub fn extract_board_aura_state_with_link_markers(
                                 }
                             }
                             if sub.is_extra_normal_summon && emit_visual_aura {
-                                push_unique_rule(
-                                    &mut state.rule_modifiers,
+                                state.push_rule_modifier_with_expiry(
                                     AuraRuleModifierKind::ExtraNormalSummon,
+                                    rule_expiry,
                                 );
                             }
                             for st in &sub.visual_steps {
                                 if st.sub_detail == SubActionDetail::ActivateFromHandRule {
-                                    let hand_rule = if is_spell_from_hand_sentence(sent, card_type)
-                                    {
-                                        AuraRuleModifierKind::SpellFromHand
-                                    } else {
-                                        AuraRuleModifierKind::TrapFromHand
-                                    };
-                                    push_unique_rule(&mut state.rule_modifiers, hand_rule);
+                                    if emit_tab_scoped_rule {
+                                        let (emit_spell, emit_trap) =
+                                            classify_hand_activation_rules(doc, sent, card_type);
+                                        if emit_spell {
+                                            state.push_rule_modifier_with_expiry(
+                                                AuraRuleModifierKind::SpellFromHand,
+                                                rule_expiry,
+                                            );
+                                        }
+                                        if emit_trap {
+                                            state.push_rule_modifier_with_expiry(
+                                                AuraRuleModifierKind::TrapFromHand,
+                                                rule_expiry,
+                                            );
+                                        }
+                                    }
                                     if !st.targets_self
                                         && (!sent_in_activated_context
                                             || (sub.location_semantics.has_temporary_duration
@@ -3266,9 +5122,12 @@ pub fn extract_board_aura_state_with_link_markers(
 
                             // 2. GY-Replacement Detour Streams (Macro Cosmos, Dimensional Fissure,
                             //    Dimension Shifter, Amazoness Trainee)
-                            if let Some((dest, sides)) =
-                                detect_gy_redirect_dest(sub, sent_in_activated_context)
-                            {
+                            if let Some((dest, sides)) = detect_gy_redirect_dest(
+                                sub,
+                                sent_in_activated_context,
+                                sent.is_destruction_replacement,
+                                Some(&sub_v),
+                            ) {
                                 if emit_visual_aura {
                                     for &side in sides {
                                         push_unique_redirect(&mut state.redirects, side, dest);
@@ -3290,6 +5149,7 @@ pub fn extract_board_aura_state_with_link_markers(
                                         & !duel_zone_mask_bit(DuelZone::GY);
                                 let is_material_or_anaphoric_redirect =
                                     sub.location_semantics.is_anaphoric_object
+                                        || sub_v.has_any_word(&["material", "materials"])
                                         || sent
                                             .condition
                                             .as_ref()
@@ -3529,9 +5389,12 @@ pub fn extract_board_aura_state_with_link_markers(
                                                 sub.location_semantics.explicit_from_controller,
                                                 TargetController::SelfCard | TargetController::Any
                                             ));
-                                    let is_optional_tuner_proc = st.sub_detail
-                                        == SubActionDetail::TreatAsTuner
-                                        && (sent.resolution.starts_with_you_can
+                                    let is_optional_tuner_proc =
+                                        matches!(
+                                            st.sub_detail,
+                                            SubActionDetail::TreatAsTuner
+                                                | SubActionDetail::TreatAsNonTuner
+                                        ) && (sent.resolution.starts_with_you_can
                                             || sub.is_optional_you_can_treat
                                             || sub.location_semantics.actor == ClauseActor::You);
                                     let is_passive_prop_aura = st.action
@@ -3540,6 +5403,7 @@ pub fn extract_board_aura_state_with_link_markers(
                                             st.sub_detail,
                                             SubActionDetail::BecomeName
                                                 | SubActionDetail::TreatAsTuner
+                                                | SubActionDetail::TreatAsNonTuner
                                                 | SubActionDetail::ChangeAttributeOrRace
                                         )
                                         && !is_optional_tuner_proc
@@ -3924,6 +5788,7 @@ pub fn extract_board_aura_state_with_link_markers(
                                                     SubActionDetail::ChangeAttributeOrRace
                                                         | SubActionDetail::BecomeName
                                                         | SubActionDetail::TreatAsTuner
+                                                        | SubActionDetail::TreatAsNonTuner
                                                 )
                                                 && sub.location_semantics.has_temporary_duration
                                                 && !sub
@@ -4124,7 +5989,16 @@ pub fn extract_board_aura_state_with_link_markers(
                             // 3. Protections & Immunities
                             if sub.is_hand_reveal_aura {
                                 push_unique_zone(&mut state.aura_scope_zones, DuelZone::Hand);
+                                if emit_visual_aura {
+                                    for &side in resolve_hand_reveal_sides(sub) {
+                                        state.push_rule_modifier_with_expiry(
+                                            AuraRuleModifierKind::HandReveal(side),
+                                            sub_temp_expiry,
+                                        );
+                                    }
+                                }
                             }
+                            let has_banish_protection = sub.is_banish_immune && !sub.is_floodgate;
                             if sub.is_banish_immune
                                 && ((!sent_in_activated_context
                                     && !sub.location_semantics.has_temporary_duration)
@@ -4137,13 +6011,39 @@ pub fn extract_board_aura_state_with_link_markers(
                                         && !sub.location_semantics.has_until_end_snapshot_duration))
                             {
                                 push_unique_zone(&mut state.aura_scope_zones, DuelZone::Banished);
+                                if has_banish_protection
+                                    && !sent_has_currently_controlled_snapshot
+                                    && !sub.location_semantics.is_anaphoric_object
+                                    && (sub.location_semantics.explicit_prohibition_zones_mask
+                                        & (duel_zone_mask_bit(DuelZone::MonsterZone)
+                                            | duel_zone_mask_bit(DuelZone::Field)
+                                            | duel_zone_mask_bit(DuelZone::SpellTrapZone)))
+                                        != 0
+                                {
+                                    push_unique_zone(
+                                        &mut state.aura_scope_zones,
+                                        DuelZone::MonsterZone,
+                                    );
+                                }
                             }
-                            let has_card_protection = sub.is_unaffected
+                            let has_oracle_card_protection = sub.is_unaffected
                                 || sub.is_target_immune
                                 || (sub.is_destruction_immune && !sent.is_destruction_replacement)
                                 || sub.is_battle_indestructible
                                 || sub.is_attack_target_immune
                                 || sub.is_each_monster_count_prot;
+                            let has_tribute_protection = sub.is_unreleasable;
+                            let has_control_switch_protection = sub.is_control_switch_immune;
+                            if has_control_switch_protection && !sent_in_activated_context {
+                                push_unique_zone(
+                                    &mut state.aura_scope_zones,
+                                    DuelZone::MonsterZone,
+                                );
+                            }
+                            let has_card_protection = has_oracle_card_protection
+                                || has_banish_protection
+                                || has_tribute_protection
+                                || has_control_switch_protection;
                             let has_damage_prevention =
                                 sub.is_damage_prevention && !active_has_prevent_damage_step;
                             let has_protection = has_card_protection || has_damage_prevention;
@@ -4155,201 +6055,223 @@ pub fn extract_board_aura_state_with_link_markers(
                                 // EDOPro Lua, so it does not project an AuraScope zone unless
                                 // it applies to other controlled monsters, is mutual/count-limited,
                                 // or combines with target/effect/unaffected immunity.
-                                let is_pure_battle_indestructible = sub.is_battle_indestructible
-                                    && !sub.is_mutual_or_count_battle_prot
-                                    && !sub.is_each_monster_count_prot
-                                    && !sub.is_unaffected
-                                    && !sub.is_target_immune
-                                    && !(sub.is_destruction_immune
-                                        && !sent.is_destruction_replacement)
-                                    && !sub.is_attack_target_immune;
-                                let is_continuous_other_monster_battle_prot = sub
-                                    .is_battle_indestructible
-                                    && !in_pendulum_block
-                                    && !sent_in_activated_context
-                                    && !sub.visual_steps.iter().any(|st| st.targets_self)
-                                    && sub.location_semantics.has_event_trigger_if_prefix
-                                    && !sub.queries.is_empty()
-                                    && sub.location_semantics.explicit_from_controller
-                                        != TargetController::SelfCard;
-                                let is_self_only_battle_prot = is_pure_battle_indestructible
-                                    && !is_continuous_other_monster_battle_prot
-                                    && !sub.location_semantics.is_plural_field_group
-                                    && (card_type.is_some_and(|ct| ct.is_monster())
-                                        || block_summons_self_as_trap_monster)
-                                    && (matches!(
-                                        sub.location_semantics.explicit_from_controller,
-                                        TargetController::SelfCard | TargetController::Any
-                                    ) || (sub.location_semantics.explicit_from_controller
-                                        == TargetController::Either
-                                        && sub.location_semantics.while_presence_zones_mask != 0));
-                                let is_temp_single_cond_prot =
-                                    sub.location_semantics.has_temporary_duration
+                                if has_oracle_card_protection {
+                                    let is_pure_battle_indestructible = sub
+                                        .is_battle_indestructible
+                                        && !sub.is_mutual_or_count_battle_prot
+                                        && !sub.is_each_monster_count_prot
+                                        && !sub.is_unaffected
+                                        && !sub.is_target_immune
+                                        && !(sub.is_destruction_immune
+                                            && !sent.is_destruction_replacement)
+                                        && !sub.is_attack_target_immune;
+                                    let is_continuous_other_monster_battle_prot = sub
+                                        .is_battle_indestructible
+                                        && !in_pendulum_block
+                                        && !sent_in_activated_context
+                                        && !sub.visual_steps.iter().any(|st| st.targets_self)
+                                        && sub.location_semantics.has_event_trigger_if_prefix
+                                        && !sub.queries.is_empty()
+                                        && sub.location_semantics.explicit_from_controller
+                                            != TargetController::SelfCard;
+                                    let is_self_only_battle_prot = is_pure_battle_indestructible
+                                        && !is_continuous_other_monster_battle_prot
+                                        && !sub.location_semantics.is_plural_field_group
+                                        && (card_type.is_some_and(|ct| ct.is_monster())
+                                            || block_summons_self_as_trap_monster)
+                                        && (matches!(
+                                            sub.location_semantics.explicit_from_controller,
+                                            TargetController::SelfCard | TargetController::Any
+                                        ) || (sub.location_semantics.explicit_from_controller
+                                            == TargetController::Either
+                                            && sub.location_semantics.while_presence_zones_mask
+                                                != 0));
+                                    let is_temp_single_cond_prot = sub
+                                        .location_semantics
+                                        .has_temporary_duration
                                         && !sub.is_attack_target_immune
                                         && !is_continuous_other_monster_battle_prot
                                         && !sub.location_semantics.is_plural_field_group
+                                        && sub.location_semantics.while_presence_zones_mask == 0
+                                        && !(!sent_in_activated_context
+                                            && sub_v.has_seq(&["the", "turn", "it", "is"]));
+                                    let is_event_if_self_prot = sub_has_event_if_prefix
+                                        && !sub.is_unaffected
+                                        && !is_continuous_other_monster_battle_prot
+                                        && sub.location_semantics.explicit_from_controller
+                                            != TargetController::SelfControl
+                                        && !sub.is_mutual_or_count_battle_prot
+                                        && !sub.location_semantics.is_plural_field_group
                                         && sub.location_semantics.while_presence_zones_mask == 0;
-                                let is_event_if_self_prot = sub_has_event_if_prefix
-                                    && !sub.is_unaffected
-                                    && !is_continuous_other_monster_battle_prot
-                                    && sub.location_semantics.explicit_from_controller
-                                        != TargetController::SelfControl
-                                    && !sub.is_mutual_or_count_battle_prot
-                                    && !sub.location_semantics.is_plural_field_group
-                                    && sub.location_semantics.while_presence_zones_mask == 0;
-                                let is_activated_until_end_target_snapshot = sub.is_target_immune
-                                    && !sub.is_unaffected
-                                    && !sub.is_destruction_immune
-                                    && !sub.is_battle_indestructible
-                                    && !sub.is_attack_target_immune
-                                    && sub.location_semantics.has_until_end_snapshot_duration
-                                    && !is_bullet_sent
-                                    && sub.location_semantics.while_presence_zones_mask == 0;
-                                let is_preamble_targeted_anaphoric_bullet = is_bullet_sent
-                                    && preamble_targets
-                                    && sub.location_semantics.is_anaphoric_object
-                                    && !sub.location_semantics.is_plural_field_group
-                                    && !sub_effective_equip_ctx
-                                    && sub.location_semantics.while_presence_zones_mask == 0;
-                                let is_activated_battle_only_plural_prot = sent_in_activated_context
-                                    && card_is_continuous_st
-                                    && sub.is_battle_indestructible
-                                    && !sub.is_destruction_immune
-                                    && !sub.is_unaffected
-                                    && !sub.is_target_immune
-                                    && !sub.is_piercing
-                                    && !sub.is_single_target_protection
-                                    && !effective_cost_targets
-                                    && sub.location_semantics.is_plural_field_group
-                                    && sub.location_semantics.has_temporary_duration
-                                    && !sub.location_semantics.has_until_end_snapshot_duration;
-                                let is_field_wide_activated_prot = sent_in_activated_context
-                                    && (!sent_has_currently_controlled_snapshot
-                                        || is_activated_battle_only_plural_prot)
-                                    && !sub.is_resolve_negate_trigger
-                                    && !sub.is_single_target_protection
-                                    && !is_activated_until_end_target_snapshot
-                                    && !(sub.is_attack_target_immune
-                                        && !sub.is_field_wide_attack_lock)
-                                    && (sub.is_each_monster_count_prot
-                                        || is_activated_battle_only_plural_prot
-                                        || (sub.location_semantics.while_presence_zones_mask != 0
-                                            && (is_bullet_sent
-                                                || (card_type.is_some_and(|ct| ct.is_monster())
-                                                    && sub.is_battle_indestructible
-                                                    && !sub
-                                                        .location_semantics
-                                                        .has_temporary_duration)))
-                                        || (sub.location_semantics.is_plural_field_group
-                                            && (!sub.location_semantics.is_anaphoric_object
-                                                || sub
-                                                    .location_semantics
-                                                    .explicit_from_controller
-                                                    == TargetController::SelfControl))
-                                        || (!effective_cost_targets
-                                            && ((sub.is_attack_target_immune
-                                                && sub.is_field_wide_attack_lock)
-                                                || (sub.is_battle_indestructible
-                                                    && sub
-                                                        .location_semantics
-                                                        .has_temporary_duration
-                                                    && !sub
-                                                        .location_semantics
-                                                        .has_single_battle_duration
-                                                    && sub
-                                                        .location_semantics
-                                                        .explicit_from_controller
-                                                        == TargetController::OpponentControl
-                                                    && !sub
-                                                        .visual_steps
-                                                        .iter()
-                                                        .any(|st| st.targets_self))
-                                                || (!sub.location_semantics.is_anaphoric_object
-                                                    && !sub
-                                                        .location_semantics
-                                                        .has_single_battle_duration
-                                                    && sub
-                                                        .location_semantics
-                                                        .explicit_from_controller
-                                                        == TargetController::SelfControl
-                                                    && !sub
-                                                        .visual_steps
-                                                        .iter()
-                                                        .any(|st| st.targets_self)))))
-                                    && !is_self_only_battle_prot;
-                                let is_single_summoned_anaphoric_prot = !sent_in_activated_context
-                                    && sent_has_active_move
-                                    && sub.location_semantics.is_anaphoric_object
-                                    && !sub.location_semantics.is_plural_field_group;
-                                let is_off_field_only_unaffected = sub.is_unaffected
-                                    && !sub.is_target_immune
-                                    && !sub.is_destruction_immune
-                                    && !sub.is_battle_indestructible
-                                    && !sub.is_attack_target_immune
-                                    && non_field_src_only;
-                                if ((!sent_in_activated_context
-                                    && !is_self_only_battle_prot
-                                    && !is_temp_single_cond_prot
-                                    && !is_event_if_self_prot
-                                    && !is_preamble_targeted_anaphoric_bullet
-                                    && !is_single_summoned_anaphoric_prot)
-                                    || is_field_wide_activated_prot)
-                                    && !is_off_field_only_unaffected
-                                {
-                                    let off_field_target_shield = if sub.is_target_immune
+                                    let is_activated_until_end_target_snapshot = sub
+                                        .is_target_immune
                                         && !sub.is_unaffected
                                         && !sub.is_destruction_immune
                                         && !sub.is_battle_indestructible
+                                        && !sub.is_attack_target_immune
+                                        && sub.location_semantics.has_until_end_snapshot_duration
+                                        && !is_bullet_sent
+                                        && sub.location_semantics.while_presence_zones_mask == 0;
+                                    let is_preamble_targeted_anaphoric_bullet = is_bullet_sent
+                                        && preamble_targets
+                                        && sub.location_semantics.is_anaphoric_object
+                                        && !sub.location_semantics.is_plural_field_group
+                                        && !sub_effective_equip_ctx
+                                        && sub.location_semantics.while_presence_zones_mask == 0;
+                                    let is_activated_battle_only_plural_prot =
+                                        sent_in_activated_context
+                                            && card_is_continuous_st
+                                            && sub.is_battle_indestructible
+                                            && !sub.is_destruction_immune
+                                            && !sub.is_unaffected
+                                            && !sub.is_target_immune
+                                            && !sub.is_piercing
+                                            && !sub.is_single_target_protection
+                                            && !effective_cost_targets
+                                            && sub.location_semantics.is_plural_field_group
+                                            && sub.location_semantics.has_temporary_duration
+                                            && !sub
+                                                .location_semantics
+                                                .has_until_end_snapshot_duration;
+                                    let is_field_wide_activated_prot = sent_in_activated_context
+                                        && (!sent_has_currently_controlled_snapshot
+                                            || is_activated_battle_only_plural_prot)
+                                        && !sub.is_resolve_negate_trigger
+                                        && !sub.is_single_target_protection
+                                        && !is_activated_until_end_target_snapshot
+                                        && !(sub.is_attack_target_immune
+                                            && !sub.is_field_wide_attack_lock)
+                                        && (sub.is_each_monster_count_prot
+                                            || is_activated_battle_only_plural_prot
+                                            || (sub.location_semantics.while_presence_zones_mask
+                                                != 0
+                                                && (is_bullet_sent
+                                                    || (card_type
+                                                        .is_some_and(|ct| ct.is_monster())
+                                                        && sub.is_battle_indestructible
+                                                        && !sub
+                                                            .location_semantics
+                                                            .has_temporary_duration)))
+                                            || (sub.location_semantics.is_plural_field_group
+                                                && (!sub.location_semantics.is_anaphoric_object
+                                                    || sub
+                                                        .location_semantics
+                                                        .explicit_from_controller
+                                                        == TargetController::SelfControl))
+                                            || (!effective_cost_targets
+                                                && ((sub.is_attack_target_immune
+                                                    && sub.is_field_wide_attack_lock)
+                                                    || (sub.is_battle_indestructible
+                                                        && sub
+                                                            .location_semantics
+                                                            .has_temporary_duration
+                                                        && !sub
+                                                            .location_semantics
+                                                            .has_single_battle_duration
+                                                        && sub
+                                                            .location_semantics
+                                                            .explicit_from_controller
+                                                            == TargetController::OpponentControl
+                                                        && !sub
+                                                            .visual_steps
+                                                            .iter()
+                                                            .any(|st| st.targets_self))
+                                                    || (!sub
+                                                        .location_semantics
+                                                        .is_anaphoric_object
+                                                        && !sub
+                                                            .location_semantics
+                                                            .has_single_battle_duration
+                                                        && sub
+                                                            .location_semantics
+                                                            .explicit_from_controller
+                                                            == TargetController::SelfControl
+                                                        && !sub
+                                                            .visual_steps
+                                                            .iter()
+                                                            .any(|st| st.targets_self)))))
+                                        && !is_self_only_battle_prot;
+                                    let is_single_summoned_anaphoric_prot =
+                                        !sent_in_activated_context
+                                            && sent_has_active_move
+                                            && sub.location_semantics.is_anaphoric_object
+                                            && !sub.location_semantics.is_plural_field_group;
+                                    let is_off_field_only_unaffected = sub.is_unaffected
+                                        && !sub.is_target_immune
+                                        && !sub.is_destruction_immune
+                                        && !sub.is_battle_indestructible
+                                        && !sub.is_attack_target_immune
+                                        && non_field_src_only;
+                                    if ((!sent_in_activated_context
+                                        && !is_self_only_battle_prot
+                                        && !is_temp_single_cond_prot
+                                        && !is_event_if_self_prot
+                                        && !is_preamble_targeted_anaphoric_bullet
+                                        && !is_single_summoned_anaphoric_prot)
+                                        || is_field_wide_activated_prot)
+                                        && !is_off_field_only_unaffected
                                     {
-                                        sub.location_semantics.explicit_prohibition_zones_mask
-                                            & (duel_zone_mask_bit(DuelZone::GY)
-                                                | duel_zone_mask_bit(DuelZone::Banished))
-                                    } else {
-                                        0
-                                    };
-                                    if off_field_target_shield != 0 {
-                                        push_unique_zones_from_mask(
-                                            off_field_target_shield,
-                                            false,
-                                            &mut state.aura_scope_zones,
-                                        );
-                                        let field_bits = duel_zone_mask_bit(DuelZone::Field)
-                                            | duel_zone_mask_bit(DuelZone::MonsterZone)
-                                            | duel_zone_mask_bit(DuelZone::SpellTrapZone);
-                                        if (sub.location_semantics.explicit_prohibition_zones_mask
-                                            & field_bits)
-                                            != 0
+                                        let off_field_target_shield = if sub.is_target_immune
+                                            && !sub.is_unaffected
+                                            && !sub.is_destruction_immune
+                                            && !sub.is_battle_indestructible
                                         {
+                                            sub.location_semantics.explicit_prohibition_zones_mask
+                                                & (duel_zone_mask_bit(DuelZone::GY)
+                                                    | duel_zone_mask_bit(DuelZone::Banished))
+                                        } else {
+                                            0
+                                        };
+                                        if off_field_target_shield != 0 {
+                                            push_unique_zones_from_mask(
+                                                off_field_target_shield,
+                                                false,
+                                                &mut state.aura_scope_zones,
+                                            );
+                                            let field_bits = duel_zone_mask_bit(DuelZone::Field)
+                                                | duel_zone_mask_bit(DuelZone::MonsterZone)
+                                                | duel_zone_mask_bit(DuelZone::SpellTrapZone);
+                                            if (sub
+                                                .location_semantics
+                                                .explicit_prohibition_zones_mask
+                                                & field_bits)
+                                                != 0
+                                            {
+                                                push_unique_zone(
+                                                    &mut state.aura_scope_zones,
+                                                    DuelZone::MonsterZone,
+                                                );
+                                            }
+                                        } else {
                                             push_unique_zone(
                                                 &mut state.aura_scope_zones,
                                                 DuelZone::MonsterZone,
                                             );
-                                        }
-                                    } else {
-                                        push_unique_zone(
-                                            &mut state.aura_scope_zones,
-                                            DuelZone::MonsterZone,
-                                        );
-                                        if !sent_in_activated_context
-                                            && matches!(
-                                                sub.polarity,
-                                                ClausePolarity::Prohibition
-                                                    | ClausePolarity::Protection
-                                            )
-                                            && (sub
-                                                .location_semantics
-                                                .explicit_prohibition_zones_mask
-                                                & duel_zone_mask_bit(DuelZone::Deck))
-                                                != 0
-                                        {
-                                            push_unique_zone(
-                                                &mut state.aura_scope_zones,
-                                                DuelZone::Deck,
-                                            );
+                                            if !sent_in_activated_context
+                                                && matches!(
+                                                    sub.polarity,
+                                                    ClausePolarity::Prohibition
+                                                        | ClausePolarity::Protection
+                                                )
+                                                && (sub
+                                                    .location_semantics
+                                                    .explicit_prohibition_zones_mask
+                                                    & duel_zone_mask_bit(DuelZone::Deck))
+                                                    != 0
+                                            {
+                                                push_unique_zone(
+                                                    &mut state.aura_scope_zones,
+                                                    DuelZone::Deck,
+                                                );
+                                            }
                                         }
                                     }
                                 }
-                                let sides = resolve_protection_sides(sent, sub, prev_sub_ctrl);
+                                let is_single_equip_prot_sub = (sub_effective_equip_ctx
+                                    || sub.is_continuous_equip_subject_rule)
+                                    && (sub.is_continuous_equip_subject_rule
+                                        || sub.location_semantics.is_anaphoric_object
+                                        || !sub.location_semantics.is_plural_field_group);
                                 let raw_scope = resolve_protection_scope(
                                     sent,
                                     sub,
@@ -4402,7 +6324,11 @@ pub fn extract_board_aura_state_with_link_markers(
                                             .cost_or_target
                                             .as_ref()
                                             .is_some_and(|c| c.targets));
-                                let fallback_zones: &[DuelZone] = if is_bullet_sent
+                                let fallback_zones: &[DuelZone] = if is_anaphoric_prot_inherit
+                                    && !prior_sub_prot_zones.is_empty()
+                                {
+                                    &prior_sub_prot_zones
+                                } else if is_bullet_sent
                                     && sent.cost_or_target.is_none()
                                     && !preamble_target_zones.is_empty()
                                 {
@@ -4410,28 +6336,60 @@ pub fn extract_board_aura_state_with_link_markers(
                                 } else {
                                     &block_protection_zones
                                 };
+                                let has_explicit_field_zone_token = sub_toks.iter().any(|t| {
+                                    !t.in_paren
+                                        && t.tok == crate::lexer::Token::Zone(DuelZone::Field)
+                                });
                                 let raw_zones = infer_protection_zones(
                                     sent,
                                     sub,
+                                    &sub_toks,
                                     fallback_zones,
                                     card_type,
+                                    in_pendulum_block,
                                     is_self_or_equip_prot,
                                     sub_effective_equip_ctx,
                                     inherited_self_card_prot,
+                                    is_bullet_sent && block_grants_monster_effect_bullets,
+                                    has_explicit_field_zone_token,
                                 );
                                 let monster_only_protection =
                                     matches!(scope, AuraScope::LinkedSlots(_))
                                         || ((sub.is_battle_indestructible
-                                            || sub.is_attack_target_immune)
+                                            || sub.is_attack_target_immune
+                                            || has_tribute_protection
+                                            || has_control_switch_protection)
                                             && !sub.is_unaffected
                                             && !sub.is_target_immune
                                             && !(sub.is_destruction_immune
-                                                && !sent.is_destruction_replacement));
+                                                && !sent.is_destruction_replacement)
+                                            && !has_banish_protection);
                                 let zones = normalize_protection_zones(
                                     raw_zones,
                                     card_type,
                                     monster_only_protection,
                                 );
+                                let is_field_zone_prot = zones.len() == 1
+                                    && zones[0] == DuelZone::Field
+                                    && (has_explicit_field_zone_token
+                                        || has_subject_field_spell_tokens(&sub_toks)
+                                        || sub.queries.iter().any(query_contains_field_spell));
+                                let sides: &'static [BoardSide] =
+                                    if is_single_equip_prot_sub && card_equips_opponent {
+                                        &[BoardSide::Opponent]
+                                    } else {
+                                        resolve_protection_sides(
+                                            sent,
+                                            sub,
+                                            &sub_toks,
+                                            prev_sub_ctrl,
+                                            is_field_zone_prot,
+                                            prior_sub_prot_sides,
+                                            prior_sub_took_control_to_player,
+                                        )
+                                    };
+                                prior_sub_prot_zones = zones.clone();
+                                prior_sub_prot_sides = Some(sides);
                                 if emit_visual_aura {
                                     let emit_prot_flags =
                                         |shields: &mut Vec<AuraShieldSpec>,
@@ -4491,12 +6449,54 @@ pub fn extract_board_aura_state_with_link_markers(
                                                     on_emz,
                                                 );
                                             }
+                                            if has_banish_protection {
+                                                upsert_shield_anchored(
+                                                    shields,
+                                                    AuraProtectionKind::BanishImmune,
+                                                    side,
+                                                    target,
+                                                    shield_scope,
+                                                    on_emz,
+                                                );
+                                            }
+                                            if has_tribute_protection {
+                                                upsert_shield_anchored(
+                                                    shields,
+                                                    AuraProtectionKind::TributeImmune,
+                                                    side,
+                                                    target,
+                                                    shield_scope,
+                                                    on_emz,
+                                                );
+                                            }
+                                            if has_control_switch_protection {
+                                                upsert_shield_anchored(
+                                                    shields,
+                                                    AuraProtectionKind::ControlSwitchImmune,
+                                                    side,
+                                                    target,
+                                                    shield_scope,
+                                                    on_emz,
+                                                );
+                                            }
                                         };
                                     for &side in sides {
                                         for &z in &zones {
                                             let target = AuraShieldTarget::Zone(z);
+                                            let zone_scope = if scope == AuraScope::SingleCard
+                                                && is_self_or_equip_prot
+                                                && !in_pendulum_block
+                                                && !sub_effective_equip_ctx
+                                                && !sub.is_continuous_equip_subject_rule
+                                                && card_type.is_some_and(|ct| ct.is_monster())
+                                                && z != DuelZone::MonsterZone
+                                            {
+                                                AuraScope::EntireZone
+                                            } else {
+                                                scope
+                                            };
                                             let on_emz = self_aura_anchors_to_emz
-                                                && scope == AuraScope::SingleCard
+                                                && zone_scope == AuraScope::SingleCard
                                                 && is_self_or_equip_prot
                                                 && !sub_effective_equip_ctx
                                                 && !sub.is_continuous_equip_subject_rule
@@ -4506,7 +6506,7 @@ pub fn extract_board_aura_state_with_link_markers(
                                                 &mut state.shields,
                                                 side,
                                                 target,
-                                                scope,
+                                                zone_scope,
                                                 on_emz,
                                             );
                                         }
@@ -4570,13 +6570,61 @@ pub fn extract_board_aura_state_with_link_markers(
                                 }
                             }
 
-                            // 4. Physical Zone Locks (Kashtira Shangri-Ira, Ojama King, Ground Collapse)
+                            // 4. Physical Zone Locks (Kashtira Shangri-Ira, Ojama King, Ground Collapse,
+                            //    Ninjitsu Art of Shadow Sealing, Vorticular Drumgon, Number 57, Ghostrick
+                            //    Socuteboss, Spring, Seismic Shockwave, Crooked Crown, Phantom Dragon)
+                            if !sub.is_visual_zone_lock {
+                                let mut sub_sel_zones: Vec<DuelZone> = Vec::with_capacity(2);
+                                for t in &sub_toks {
+                                    if t.in_paren {
+                                        continue;
+                                    }
+                                    if let crate::lexer::Token::Zone(
+                                        z @ (DuelZone::MonsterZone | DuelZone::SpellTrapZone),
+                                    ) = t.tok
+                                    {
+                                        push_unique_zone(&mut sub_sel_zones, z);
+                                    }
+                                }
+                                if !sub_sel_zones.is_empty()
+                                    && (sub.selected_zone_count > 0
+                                        || sub_v.has_any_word(&["unused", "choose", "select"]))
+                                {
+                                    block_zone_sel_zones = sub_sel_zones;
+                                    if sub.selected_zone_count > 0 {
+                                        block_zone_sel_count =
+                                            block_zone_sel_count.max(sub.selected_zone_count);
+                                    }
+                                    if sub_v.has_any_word(&["opponent", "opponent's"]) {
+                                        block_zone_sel_ctrl =
+                                            Some(TargetController::OpponentControl);
+                                    } else if sub_v.has_any_seq(&[
+                                        &["your", "main", "monster"],
+                                        &["your", "monster"],
+                                        &["your", "spell"],
+                                        &["your", "unused"],
+                                        &["your", "pendulum"],
+                                    ]) {
+                                        block_zone_sel_ctrl = Some(TargetController::SelfControl);
+                                    } else {
+                                        block_zone_sel_ctrl = Some(TargetController::AllOnField);
+                                    }
+                                    card_zone_sel_ctrl = block_zone_sel_ctrl;
+                                    card_zone_sel_zones = block_zone_sel_zones.clone();
+                                }
+                            }
                             let cost_zone_lock = sent.cost_or_target.as_ref().is_some_and(|c| {
                                 !c.targets
                                     && c.visual_steps.is_empty()
                                     && c.target_item_class != AffectedItemClass::Unspecified
                             }) && sub.polarity == ClausePolarity::Prohibition
                                 && !sub.is_self_lock
+                                && !sub.is_attack_lock
+                                && !sub.is_activation_prohibition
+                                && !sub.is_direct_summon_prohibition
+                                && !sub.is_summon_lock
+                                && !sub.is_banish_prohibition
+                                && !sub.is_material_lock
                                 && sub.visual_steps.is_empty()
                                 && sub.passive_negate_scope == NegateScope::None
                                 && !has_protection
@@ -4602,33 +6650,179 @@ pub fn extract_board_aura_state_with_link_markers(
                                 && !has_protection
                                 && !sub.is_unrespondable;
 
-                            if cost_zone_lock || prior_selection_zone_lock {
-                                let zones = infer_sub_clause_zones(
-                                    sent,
-                                    sub,
-                                    &block_inferred_zones,
-                                    card_type,
-                                    false,
-                                );
-                                let sides = resolve_floodgate_sides(
-                                    sent,
-                                    sub,
-                                    if prior_selection_zone_lock {
+                            let visual_zone_lock =
+                                sub.is_visual_zone_lock && !has_protection && !sub.is_unrespondable;
+
+                            let mut emitted_visual_zone_lock = false;
+                            if cost_zone_lock || prior_selection_zone_lock || visual_zone_lock {
+                                let mut zones: Vec<DuelZone> = Vec::with_capacity(2);
+                                if visual_zone_lock {
+                                    let effective_sel_zones = if !block_zone_sel_zones.is_empty() {
+                                        &block_zone_sel_zones
+                                    } else {
+                                        &card_zone_sel_zones
+                                    };
+                                    let references_chosen_zone = !effective_sel_zones.is_empty()
+                                        && (sub_v.has_any_seq(&[
+                                            &["that", "zone"],
+                                            &["that", "chosen", "zone"],
+                                            &["that", "unused", "zone"],
+                                            &["those", "zones"],
+                                            &["those", "unused", "zones"],
+                                        ]) || (sub
+                                            .location_semantics
+                                            .while_presence_zones_mask
+                                            != 0
+                                            && sub.location_semantics.is_anaphoric_object));
+                                    if references_chosen_zone {
+                                        zones.extend_from_slice(effective_sel_zones);
+                                    } else {
+                                        for t in &sub_toks {
+                                            if t.in_paren {
+                                                continue;
+                                            }
+                                            if let crate::lexer::Token::Zone(
+                                                z @ (DuelZone::MonsterZone
+                                                | DuelZone::SpellTrapZone),
+                                            ) = t.tok
+                                            {
+                                                if (sub
+                                                    .location_semantics
+                                                    .while_presence_zones_mask
+                                                    & duel_zone_mask_bit(z))
+                                                    == 0
+                                                {
+                                                    push_unique_zone(&mut zones, z);
+                                                }
+                                            }
+                                        }
+                                        if zones.is_empty() && !effective_sel_zones.is_empty() {
+                                            zones.extend_from_slice(effective_sel_zones);
+                                        }
+                                    }
+                                }
+                                if zones.is_empty() {
+                                    zones = infer_sub_clause_zones(
+                                        sent,
+                                        sub,
+                                        &block_inferred_zones,
+                                        card_type,
+                                        false,
+                                    );
+                                }
+                                zones.retain(|z| {
+                                    matches!(z, DuelZone::MonsterZone | DuelZone::SpellTrapZone)
+                                });
+                                if zones.is_empty() {
+                                    zones.push(DuelZone::MonsterZone);
+                                }
+
+                                let is_linked_zone_lock = sub_v.has_any_seq(&[
+                                    &["this", "card", "points", "to"],
+                                    &["zones", "this", "card", "points", "to"],
+                                ]);
+                                let sub_mentions_opp =
+                                    sub_v.has_any_word(&["opponent", "opponent's"]);
+                                let sub_mentions_your_zone = !sub_mentions_opp
+                                    && sub_v.has_any_seq(&[
+                                        &["your", "monster"],
+                                        &["your", "main", "monster"],
+                                        &["your", "unused"],
+                                        &["your", "spell"],
+                                    ]);
+                                let sides: &'static [BoardSide] = if sub_mentions_opp {
+                                    &[BoardSide::Opponent]
+                                } else if sub_mentions_your_zone {
+                                    &[BoardSide::Player]
+                                } else if is_linked_zone_lock {
+                                    if let Some(m) = link_markers {
+                                        let points_opp = m.intersects(
+                                            LinkMarkers::TOP_LEFT
+                                                | LinkMarkers::TOP
+                                                | LinkMarkers::TOP_RIGHT,
+                                        );
+                                        let points_player = m.intersects(
+                                            LinkMarkers::BOTTOM_LEFT
+                                                | LinkMarkers::BOTTOM
+                                                | LinkMarkers::BOTTOM_RIGHT
+                                                | LinkMarkers::LEFT
+                                                | LinkMarkers::RIGHT,
+                                        );
+                                        match (points_player, points_opp) {
+                                            (true, true) => {
+                                                &[BoardSide::Player, BoardSide::Opponent]
+                                            }
+                                            (false, true) => &[BoardSide::Opponent],
+                                            _ => &[BoardSide::Player],
+                                        }
+                                    } else {
+                                        &[BoardSide::Player]
+                                    }
+                                } else {
+                                    let cond_opp_zone_ctrl =
+                                        sent.condition.as_ref().and_then(|c| {
+                                            let cond_toks = crate::lexer::tokenize_psct(
+                                                c.span.slice(&doc.raw_text),
+                                            );
+                                            let cond_v = crate::lexer::ClauseTokenView::from_tokens(
+                                                &cond_toks,
+                                            );
+                                            if cond_v.has_any_seq(&[
+                                                &["opponent's", "main", "monster"],
+                                                &["opponent's", "monster"],
+                                                &["opponent's", "spell"],
+                                                &["opponent", "controls"],
+                                            ]) {
+                                                Some(TargetController::OpponentControl)
+                                            } else {
+                                                None
+                                            }
+                                        });
+                                    let inherited_ctrl = if prior_selection_zone_lock {
                                         prior_empty_selection_ctrl
+                                    } else if block_zone_sel_ctrl.is_some() {
+                                        block_zone_sel_ctrl
+                                    } else if cond_opp_zone_ctrl.is_some() {
+                                        cond_opp_zone_ctrl
+                                    } else if prev_sent_target_ctrl.is_some() {
+                                        prev_sent_target_ctrl
+                                    } else if visual_zone_lock {
+                                        card_zone_sel_ctrl.or(card_prior_target_ctrl)
                                     } else {
                                         None
-                                    },
-                                );
-                                let total_slot_count: u8 = if cost_zone_lock {
+                                    };
+                                    match inherited_ctrl {
+                                        Some(TargetController::OpponentControl) => {
+                                            &[BoardSide::Opponent]
+                                        }
+                                        Some(
+                                            TargetController::SelfControl
+                                            | TargetController::SelfCard,
+                                        ) => &[BoardSide::Player],
+                                        Some(
+                                            TargetController::AllOnField | TargetController::Either,
+                                        ) => &[BoardSide::Player, BoardSide::Opponent],
+                                        _ => resolve_floodgate_sides(sent, sub, inherited_ctrl),
+                                    }
+                                };
+                                let total_slot_count: u8 = if sub.selected_zone_count > 0 {
+                                    sub.selected_zone_count
+                                } else if cost_zone_lock {
                                     sent.cost_or_target
                                         .as_ref()
                                         .map(|c| c.selected_zone_count)
                                         .unwrap_or(0)
                                         .max(1)
+                                } else if block_zone_sel_count > 0 {
+                                    block_zone_sel_count
                                 } else if prior_empty_selection_count > 0 {
                                     prior_empty_selection_count
+                                } else if is_linked_zone_lock {
+                                    link_markers
+                                        .map(|m| (m.bits().count_ones() as u8).clamp(1, 5))
+                                        .unwrap_or(1)
                                 } else {
-                                    sub.selected_zone_count.max(1)
+                                    1
                                 };
                                 // When a total-count ZoneLock targets either field (`AllOnField`,
                                 // e.g. Ground Collapse `"Select 2 Main Monster Zones on the field"`),
@@ -4656,14 +6850,28 @@ pub fn extract_board_aura_state_with_link_markers(
                                                     per_side_slots,
                                                     AuraScope::EntireZone,
                                                 );
+                                                emitted_visual_zone_lock = true;
                                             }
-                                            if !sent_in_activated_context {
+                                            if (cost_zone_lock || prior_selection_zone_lock)
+                                                && !sent_in_activated_context
+                                            {
                                                 push_unique_zone(&mut state.aura_scope_zones, z);
                                             }
                                         }
                                     }
                                 }
-                                continue;
+                                if emit_visual_aura {
+                                    if let Some(exp) = sub_temp_expiry {
+                                        for lk in &mut state.locks[sub_locks_before..] {
+                                            if lk.duration_expiry.is_none() {
+                                                lk.duration_expiry = Some(exp);
+                                            }
+                                        }
+                                    }
+                                }
+                                if cost_zone_lock || prior_selection_zone_lock {
+                                    continue;
+                                }
                             }
 
                             // 5. Floodgates & Self-Locks
@@ -4736,31 +6944,178 @@ pub fn extract_board_aura_state_with_link_markers(
                             {
                                 push_unique_zone(&mut state.aura_scope_zones, DuelZone::ExtraDeck);
                             }
-                            let mut emitted_lock_for_sub = false;
-                            if sub.is_self_lock
+                            let mut emitted_lock_for_sub = emitted_visual_zone_lock;
+                            let is_anaphoric_opp_attack_lock = sub.is_attack_lock
+                                && !sub.is_field_wide_attack_lock
+                                && !prior_sub_took_control_to_player
+                                && !matches!(
+                                    sub.location_semantics.explicit_from_controller,
+                                    TargetController::SelfCard | TargetController::SelfControl
+                                )
+                                && (sub.location_semantics.is_anaphoric_object
+                                    || sub_v.has_seq(&["it", "cannot", "attack"])
+                                    || sub_v.starts_with_seq(&["they", "cannot", "attack"])
+                                    || sub_v.has_seq(&["it", "cannot", "declare", "an", "attack"])
+                                    || sub_v.starts_with_seq(&[
+                                        "they", "cannot", "declare", "an", "attack",
+                                    ]))
+                                && (sent.cost_or_target.as_ref().is_some_and(|c| {
+                                    c.target_controller == TargetController::OpponentControl
+                                }) || block_zone_sel_ctrl
+                                    == Some(TargetController::OpponentControl)
+                                    || prev_sent_target_ctrl
+                                        == Some(TargetController::OpponentControl));
+                            if is_anaphoric_opp_attack_lock {
+                                if emit_visual_aura && !sub.is_zone_select_eligibility_rule {
+                                    let opp_scope = if sub.location_semantics.is_plural_field_group
+                                        || sub_v.starts_with_seq(&["they", "cannot"])
+                                    {
+                                        AuraScope::MultiCardGroup
+                                    } else {
+                                        AuraScope::SingleCard
+                                    };
+                                    upsert_lock_anchored(
+                                        &mut state.locks,
+                                        AuraFloodgateKind::AttackLock,
+                                        BoardSide::Opponent,
+                                        DuelZone::MonsterZone,
+                                        false,
+                                        0,
+                                        opp_scope,
+                                        false,
+                                    );
+                                    emitted_lock_for_sub = true;
+                                }
+                            } else if sub.is_self_lock
                                 && sub.location_semantics.explicit_from_controller
                                     != TargetController::OpponentControl
                             {
                                 let zones = infer_self_lock_zones(sub);
                                 let kind = classify_floodgate_kind(sub, &zones);
                                 let scope = resolve_self_lock_scope(sub);
+                                let has_ed_summon_lock =
+                                    sub.is_direct_summon_prohibition || sub.is_summon_lock;
+                                let has_stolen_activation_lock = prior_sub_took_control_to_player
+                                    && sub.is_activation_prohibition
+                                    && (sub.location_semantics.is_anaphoric_object
+                                        || sub_v.has_any_seq(&[
+                                            &["it", "cannot"],
+                                            &["it", "can't"],
+                                            &["they", "cannot"],
+                                            &["they", "can't"],
+                                        ]));
                                 if emit_visual_aura && !sub.is_zone_select_eligibility_rule {
                                     for &z in &zones {
-                                        let on_emz = (self_aura_anchors_to_emz
-                                            || (active_summons_any_to_emz
-                                                && sub.location_semantics.is_anaphoric_object))
-                                            && scope == AuraScope::SingleCard
+                                        let (zone_kind, zone_scope) = if z == DuelZone::ExtraDeck
+                                            && has_ed_summon_lock
+                                        {
+                                            (AuraFloodgateKind::SummonLock, AuraScope::EntireZone)
+                                        } else if z == DuelZone::MonsterZone
+                                            && has_stolen_activation_lock
+                                        {
+                                            (
+                                                AuraFloodgateKind::ActivationLock,
+                                                AuraScope::SingleCard,
+                                            )
+                                        } else {
+                                            (kind, scope)
+                                        };
+                                        let is_anaphoric_lock_sub = (sub
+                                            .location_semantics
+                                            .is_anaphoric_object
+                                            || sub.polarity == ClausePolarity::SelfSummonDrawback
+                                            || sub_v.has_any_seq(&[
+                                                &["it", "cannot"],
+                                                &["it", "can't"],
+                                                &["they", "cannot"],
+                                                &["they", "can't"],
+                                                &["that", "monster", "cannot"],
+                                                &["those", "monsters", "cannot"],
+                                            ]))
+                                            && sub.location_semantics.explicit_from_controller
+                                                != TargetController::SelfCard;
+                                        let anchor_to_emz = if is_anaphoric_lock_sub {
+                                            active_summons_any_to_emz
+                                        } else {
+                                            self_aura_anchors_to_emz
+                                        };
+                                        let on_emz = !prior_sub_took_control_to_player
+                                            && anchor_to_emz
+                                            && zone_scope == AuraScope::SingleCard
                                             && z == DuelZone::MonsterZone;
                                         upsert_lock_anchored(
                                             &mut state.locks,
-                                            kind,
+                                            zone_kind,
                                             BoardSide::Player,
                                             z,
                                             true,
                                             0,
-                                            scope,
+                                            zone_scope,
                                             on_emz,
                                         );
+                                        if z == DuelZone::MonsterZone
+                                            && sub.is_attack_lock
+                                            && sub.is_activation_prohibition
+                                        {
+                                            let peer_kind = match zone_kind {
+                                                AuraFloodgateKind::ActivationLock => {
+                                                    Some(AuraFloodgateKind::AttackLock)
+                                                }
+                                                AuraFloodgateKind::AttackLock => {
+                                                    Some(AuraFloodgateKind::ActivationLock)
+                                                }
+                                                _ => None,
+                                            };
+                                            if let Some(pk) = peer_kind {
+                                                upsert_lock_anchored(
+                                                    &mut state.locks,
+                                                    pk,
+                                                    BoardSide::Player,
+                                                    DuelZone::MonsterZone,
+                                                    true,
+                                                    0,
+                                                    zone_scope,
+                                                    on_emz,
+                                                );
+                                            }
+                                        }
+                                    }
+                                    if !zones.contains(&DuelZone::MonsterZone) {
+                                        if has_stolen_activation_lock {
+                                            upsert_lock_anchored(
+                                                &mut state.locks,
+                                                AuraFloodgateKind::ActivationLock,
+                                                BoardSide::Player,
+                                                DuelZone::MonsterZone,
+                                                true,
+                                                0,
+                                                AuraScope::SingleCard,
+                                                false,
+                                            );
+                                            if sub.is_attack_lock {
+                                                upsert_lock_anchored(
+                                                    &mut state.locks,
+                                                    AuraFloodgateKind::AttackLock,
+                                                    BoardSide::Player,
+                                                    DuelZone::MonsterZone,
+                                                    true,
+                                                    0,
+                                                    AuraScope::SingleCard,
+                                                    false,
+                                                );
+                                            }
+                                        } else if has_ed_summon_lock && sub.is_attack_lock {
+                                            upsert_lock_anchored(
+                                                &mut state.locks,
+                                                AuraFloodgateKind::AttackLock,
+                                                BoardSide::Player,
+                                                DuelZone::MonsterZone,
+                                                true,
+                                                0,
+                                                scope,
+                                                false,
+                                            );
+                                        }
                                     }
                                     emitted_lock_for_sub = true;
                                 }
@@ -4850,8 +7205,32 @@ pub fn extract_board_aura_state_with_link_markers(
                                     true,
                                 );
                                 let kind = classify_floodgate_kind(sub, &zones);
-                                let sides = resolve_floodgate_sides(sent, sub, None);
-                                if emit_visual_aura {
+                                let is_anaphoric_floodgate_target =
+                                    sub.location_semantics.is_anaphoric_object
+                                        || (prev_sub_plural_group
+                                            && sub_v.has_any_seq(&[
+                                                &["activate", "their", "effects"],
+                                                &["activate", "its", "effects"],
+                                                &["activate", "its", "effect"],
+                                            ]));
+                                let sides = resolve_floodgate_sides(
+                                    sent,
+                                    sub,
+                                    if is_anaphoric_floodgate_target {
+                                        prev_sub_ctrl
+                                    } else {
+                                        None
+                                    },
+                                );
+                                let emit_coordinated_summon_lock = kind
+                                    == AuraFloodgateKind::AttackLock
+                                    && (sub.is_direct_summon_prohibition || sub.is_summon_lock)
+                                    && !sub.is_attack_target_immune;
+                                let emit_coordinated_attack_lock = kind
+                                    == AuraFloodgateKind::ActivationLock
+                                    && sub.is_attack_lock
+                                    && !sub.is_attack_target_immune;
+                                if emit_visual_aura && !emitted_visual_zone_lock {
                                     for &side in sides {
                                         for &z in &zones {
                                             upsert_lock(
@@ -4859,6 +7238,36 @@ pub fn extract_board_aura_state_with_link_markers(
                                                 kind,
                                                 side,
                                                 z,
+                                                false,
+                                                0,
+                                                AuraScope::EntireZone,
+                                            );
+                                            if emit_coordinated_summon_lock
+                                                && !state.locks.iter().any(|l| {
+                                                    l.kind == AuraFloodgateKind::SummonLock
+                                                        && l.side == side
+                                                        && l.zone == z
+                                                        && !l.is_self_lock
+                                                })
+                                            {
+                                                state.locks.push(AuraLockSpec {
+                                                    kind: AuraFloodgateKind::SummonLock,
+                                                    side,
+                                                    zone: z,
+                                                    is_self_lock: false,
+                                                    locked_slot_count: 0,
+                                                    scope: AuraScope::EntireZone,
+                                                    on_emz: false,
+                                                    duration_expiry: None,
+                                                });
+                                            }
+                                        }
+                                        if emit_coordinated_attack_lock {
+                                            upsert_lock(
+                                                &mut state.locks,
+                                                AuraFloodgateKind::AttackLock,
+                                                side,
+                                                DuelZone::MonsterZone,
                                                 false,
                                                 0,
                                                 AuraScope::EntireZone,
@@ -5043,15 +7452,158 @@ pub fn extract_board_aura_state_with_link_markers(
                             }
                             // Field-wide / continuous AttackLock barriers (`Swords of Revealing Light`,
                             // `Messenger of Peace`) that did not enter the `sub.is_floodgate` branch.
+                            // Positive forced-attack rules (`must attack` without a prohibition verb)
+                            // are modeled as `BattleModifier::RedirectOrForceAttack`, not `NO ATTACK`.
+                            let is_positive_must_attack_only = sub_v.has_seq(&["must", "attack"])
+                                && !sub_v.has_any_word(&["cannot", "can't"])
+                                && !sub_v.has_seq(&["only", "target"])
+                                && !sub_v.has_seq(&["only", "attack"]);
+                            let is_equip_single_attack_lock = (sub_effective_equip_ctx
+                                || sub.is_continuous_equip_subject_rule)
+                                && !sub.is_field_wide_attack_lock
+                                && !sub.location_semantics.is_plural_field_group
+                                && !is_positive_must_attack_only
+                                && sub_v.has_any_seq(&[
+                                    &["cannot", "attack"],
+                                    &["can't", "attack"],
+                                    &["cannot", "declare", "an", "attack"],
+                                    &["cannot", "declare", "attacks"],
+                                ]);
+                            if !emitted_lock_for_sub && sub.is_material_lock && emit_visual_aura {
+                                let prior_target_ctrl = sent
+                                    .cost_or_target
+                                    .as_ref()
+                                    .filter(|c| c.targets && c.target_controller.is_specified())
+                                    .map(|c| c.target_controller)
+                                    .or(prev_sub_ctrl)
+                                    .or(prev_sent_target_ctrl)
+                                    .or(card_prior_target_ctrl);
+                                let mat_ctrl = if sub.location_semantics.is_anaphoric_object
+                                    && prior_sub_took_control_to_player
+                                {
+                                    TargetController::SelfControl
+                                } else if sub.location_semantics.is_anaphoric_object
+                                    && prior_target_ctrl == Some(TargetController::OpponentControl)
+                                {
+                                    TargetController::OpponentControl
+                                } else if sub
+                                    .location_semantics
+                                    .explicit_from_controller
+                                    .is_specified()
+                                {
+                                    sub.location_semantics.explicit_from_controller
+                                } else if sub.location_semantics.is_plural_field_group
+                                    && !sub.location_semantics.is_anaphoric_object
+                                    && !has_player_possessive_protection_subject(&sub_toks)
+                                {
+                                    TargetController::AllOnField
+                                } else if let Some(cost) = &sent.cost_or_target {
+                                    if cost.target_controller.is_specified() {
+                                        cost.target_controller
+                                    } else {
+                                        prior_target_ctrl.unwrap_or(TargetController::SelfControl)
+                                    }
+                                } else {
+                                    prior_target_ctrl.unwrap_or(TargetController::SelfControl)
+                                };
+                                let is_self_mat = matches!(
+                                    mat_ctrl,
+                                    TargetController::SelfCard | TargetController::SelfControl
+                                );
+                                let mat_sides: &[BoardSide] = match mat_ctrl {
+                                    TargetController::OpponentControl => &[BoardSide::Opponent],
+                                    TargetController::AllOnField | TargetController::Either => {
+                                        &[BoardSide::Player, BoardSide::Opponent]
+                                    }
+                                    _ => &[BoardSide::Player],
+                                };
+                                let mat_scope = if sub.location_semantics.is_plural_field_group {
+                                    AuraScope::MultiCardGroup
+                                } else {
+                                    AuraScope::SingleCard
+                                };
+                                for &side in mat_sides {
+                                    let is_anaphoric_lock_sub =
+                                        (sub.location_semantics.is_anaphoric_object
+                                            || sub.polarity == ClausePolarity::SelfSummonDrawback
+                                            || sub_v.has_any_seq(&[
+                                                &["it", "cannot"],
+                                                &["it", "can't"],
+                                                &["they", "cannot"],
+                                                &["they", "can't"],
+                                                &["that", "monster", "cannot"],
+                                                &["those", "monsters", "cannot"],
+                                            ]))
+                                            && sub.location_semantics.explicit_from_controller
+                                                != TargetController::SelfCard;
+                                    let anchor_to_emz = if is_anaphoric_lock_sub {
+                                        active_summons_any_to_emz
+                                    } else {
+                                        self_aura_anchors_to_emz
+                                    };
+                                    let on_emz = !prior_sub_took_control_to_player
+                                        && anchor_to_emz
+                                        && is_self_mat
+                                        && side == BoardSide::Player
+                                        && mat_scope == AuraScope::SingleCard;
+                                    upsert_lock_anchored(
+                                        &mut state.locks,
+                                        AuraFloodgateKind::MaterialLock,
+                                        side,
+                                        DuelZone::MonsterZone,
+                                        is_self_mat,
+                                        0,
+                                        mat_scope,
+                                        on_emz,
+                                    );
+                                }
+                                emitted_lock_for_sub = true;
+                            }
                             if !emitted_lock_for_sub
+                                && emit_visual_aura
+                                && !sub.is_self_lock
+                                && is_equip_single_attack_lock
+                            {
+                                let equip_side = if card_equips_opponent
+                                    || sub.location_semantics.explicit_from_controller
+                                        == TargetController::OpponentControl
+                                {
+                                    BoardSide::Opponent
+                                } else {
+                                    BoardSide::Player
+                                };
+                                upsert_lock(
+                                    &mut state.locks,
+                                    AuraFloodgateKind::AttackLock,
+                                    equip_side,
+                                    DuelZone::MonsterZone,
+                                    false,
+                                    0,
+                                    AuraScope::SingleCard,
+                                );
+                            } else if !emitted_lock_for_sub
                                 && emit_visual_aura
                                 && !has_card_protection
                                 && !sub.is_attack_target_immune
                                 && !sub.is_self_lock
+                                && !is_positive_must_attack_only
                                 && (sub.is_field_wide_attack_lock
                                     || (!sent_in_activated_context && sub.is_attack_lock))
                             {
-                                let sides = resolve_floodgate_sides(sent, sub, None);
+                                let is_symmetric_epicene_bullet = is_bullet_sent
+                                    && block_has_symmetric_bullet_activator
+                                    && !sub_v.has_any_word(&[
+                                        "opponent",
+                                        "opponent's",
+                                        "you",
+                                        "your",
+                                    ])
+                                    && sub_v.has_any_word(&["they", "their", "them"]);
+                                let sides = if is_symmetric_epicene_bullet {
+                                    &[BoardSide::Player, BoardSide::Opponent][..]
+                                } else {
+                                    resolve_floodgate_sides(sent, sub, None)
+                                };
                                 for &side in sides {
                                     upsert_lock(
                                         &mut state.locks,
@@ -5062,6 +7614,17 @@ pub fn extract_board_aura_state_with_link_markers(
                                         0,
                                         AuraScope::EntireZone,
                                     );
+                                    if sub.is_activation_prohibition {
+                                        upsert_lock(
+                                            &mut state.locks,
+                                            AuraFloodgateKind::ActivationLock,
+                                            side,
+                                            DuelZone::MonsterZone,
+                                            false,
+                                            0,
+                                            AuraScope::EntireZone,
+                                        );
+                                    }
                                 }
                             }
                             if let Some(exp) = sub_temp_expiry {
@@ -5075,6 +7638,11 @@ pub fn extract_board_aura_state_with_link_markers(
                                         lk.duration_expiry = Some(exp);
                                     }
                                 }
+                            }
+                        }
+                        if let Some(cost) = &sent.cost_or_target {
+                            if cost.targets && cost.target_controller.is_specified() {
+                                prev_sent_target_ctrl = Some(cost.target_controller);
                             }
                         }
 
@@ -5092,6 +7660,9 @@ pub fn extract_board_aura_state_with_link_markers(
                             prior_empty_selection_ctrl = None;
                             prior_empty_selection_count = 0;
                         }
+                        if suppress_aura_scope_zones {
+                            state.aura_scope_zones.truncate(aura_scope_len_before);
+                        }
                         prev_sent_established_equip_subject = sent.establishes_equip_subject;
                     }
                 }
@@ -5108,10 +7679,16 @@ pub fn extract_board_aura_state_with_link_markers(
     // Supplement from `CardGist` structured role tags and `RecipeLocation` when available.
     if let Some(gist) = gist {
         for recipe in &gist.recipes {
-            let is_active_recipe = recipe.step_count > 0
+            let matches_span = active_effect_span.is_some_and(|sp| sp == recipe.block_span);
+            let matches_range = recipe.step_count > 0
                 && active_range.1 > 0
                 && active_range.0 >= recipe.step_start
                 && active_range.0 < recipe.step_start + recipe.step_count;
+            let is_active_recipe = if active_effect_span.is_some() && active_range.1 == 0 {
+                matches_span
+            } else {
+                matches_span || matches_range
+            };
             collect_recipe_location_origins(recipe.location, card_type, &mut card_wide_origins);
             if is_active_recipe {
                 collect_recipe_location_origins(
@@ -5123,12 +7700,15 @@ pub fn extract_board_aura_state_with_link_markers(
         }
 
         // Only fall back to card-wide `gist.role_mask` when no structured `CardDocument` was
-        // provided or when inspecting the whole card (`active_range.1 == 0`) so activated-effect
-        // modifiers (e.g. Borrelend Eff ③ Unrespondable, Eldlich Eff ② Shield) do not leak onto
-        // unrelated effect tabs.
-        let allow_card_wide_gist_fallback = doc.is_none() || active_range.1 == 0;
+        // provided or when inspecting the whole card (`!has_active_selection`) so neither
+        // activated-effect nor passive-effect modifiers leak onto unrelated effect tabs.
+        let allow_card_wide_gist_fallback = doc.is_none() || !has_active_selection;
         if allow_card_wide_gist_fallback {
-            if gist.role_mask.contains(TacticalRoleTag::Unrespondable) {
+            if gist.role_mask.contains(TacticalRoleTag::Unrespondable)
+                && !state
+                    .rule_modifiers
+                    .contains(&AuraRuleModifierKind::NegationImmune)
+            {
                 push_unique_rule(
                     &mut state.rule_modifiers,
                     AuraRuleModifierKind::Unrespondable,
@@ -5226,9 +7806,9 @@ pub fn extract_board_aura_state_with_link_markers(
         }
     }
 
-    // Scope origin beacons strictly to the active effect when viewing a specific step;
-    // only fall back to card-wide origins for 0-step cards or when no specific step is active.
-    state.origin_beacons = if active_range.1 > 0 {
+    // Scope origin beacons strictly to the active effect when viewing a specific effect/step;
+    // only fall back to card-wide origins for whole-card inspection.
+    state.origin_beacons = if has_active_selection {
         active_effect_origins
     } else {
         card_wide_origins
@@ -5246,6 +7826,151 @@ pub fn extract_board_aura_state_with_link_markers(
     state
 }
 
+/// Classifies a bulleted `NumberedEffect`'s preamble sentences into
+/// `(is_exclusive_modal, is_apply_all_or_sequential)` using structured AST flags and token sequences.
+fn classify_bullet_preamble_mode(doc: &CardDocument, sentences: &[ParsedSentence]) -> (bool, bool) {
+    let raw_len = doc.raw_text.len();
+    let has_explicit_exclusive_choice = sentences.iter().any(|s| {
+        if s.span.end > raw_len {
+            return false;
+        }
+        let toks = crate::lexer::tokenize_psct(s.span.slice(&doc.raw_text));
+        let v = crate::lexer::ClauseTokenView::from_tokens(&toks);
+        v.has_any_seq(&[
+            &["1", "of", "these", "effects"],
+            &["1", "of", "the", "following", "effects"],
+            &["1", "of", "these"],
+            &["activate", "1", "of"],
+            &["apply", "1", "of"],
+            &["choose", "1", "of"],
+            &["appropriate", "effect"],
+            &["from", "this", "list"],
+        ])
+    });
+    let has_apply_all_or_sequential = sentences.iter().any(|s| {
+        s.resolution.is_sequential_bullet_preamble
+            || s.cost_or_target
+                .as_ref()
+                .is_some_and(|c| c.is_sequential_bullet_preamble)
+            || s.grants_continuous_effect_bullets
+            || s.grants_material_effect_bullets
+            || s.grants_xmaterial_effect_bullets
+            || s.grants_material_check_bullets
+            || s.grants_field_monster_effect_bullets
+    }) || sentences.iter().any(|s| {
+        if s.span.end > raw_len {
+            return false;
+        }
+        let toks = crate::lexer::tokenize_psct(s.span.slice(&doc.raw_text));
+        let v = crate::lexer::ClauseTokenView::from_tokens(&toks);
+        let vp = crate::lexer::ClauseTokenView::from_tokens_with_parens(&toks);
+        v.has_any_seq(&[
+            &["apply", "the", "following", "effects"],
+            &["apply", "these", "effects"],
+            &["gains", "the", "following", "effects"],
+            &["gain", "the", "following", "effects"],
+            &["gains", "these", "effects"],
+            &["gain", "these", "effects"],
+            &["gains", "effects", "based", "on"],
+            &["gain", "effects", "based", "on"],
+            &["gets", "the", "following", "effects"],
+            &["gets", "these", "effects"],
+            &["each", "player", "receives", "effects"],
+        ]) || vp.has_any_seq(&[
+            &["apply", "the", "following", "effect", "s"],
+            &["apply", "these", "effect", "s"],
+            &["gains", "the", "following", "effect", "s"],
+            &["gain", "the", "following", "effect", "s"],
+            &["gains", "these", "effect", "s"],
+            &["gain", "these", "effect", "s"],
+            &["gets", "the", "following", "effect", "s"],
+            &["get", "the", "following", "effect", "s"],
+            &["gets", "these", "effect", "s"],
+            &["activate", "these", "effect", "s"],
+            &["activate", "the", "following", "effect", "s"],
+        ])
+    });
+    let is_sequential = !has_explicit_exclusive_choice && has_apply_all_or_sequential;
+    let is_exclusive_modal = has_explicit_exclusive_choice
+        || (!is_sequential
+            && sentences.iter().any(|s| {
+                s.resolution.is_modal_preamble
+                    || s.cost_or_target
+                        .as_ref()
+                        .is_some_and(|c| c.is_modal_preamble)
+            }));
+    (is_exclusive_modal, is_sequential)
+}
+
+/// Classifies a 0-step passive/aura/rule modal bullet purely from structured AST flags.
+fn classify_passive_bullet_label(bullet: &crate::types::ModalBullet) -> Option<&'static str> {
+    let mut has_chain_rule = false;
+    let mut has_protection = false;
+    let mut has_lock = false;
+    let mut has_rule = false;
+    let mut has_redirect = false;
+    for sent in bullet.all_sentences() {
+        if sent.is_destruction_replacement {
+            has_protection = true;
+        }
+        if sent.is_trap_hand_activation
+            || sent.is_trap_set_turn_activation
+            || sent.grants_set_turn_trap_activation
+        {
+            has_rule = true;
+        }
+        for sub in &sent.resolution.sub_clauses {
+            if sub.is_unrespondable
+                || sub.polarity == ClausePolarity::Unrespondable
+                || sub.is_negation_immune
+            {
+                has_chain_rule = true;
+            }
+            if sub.is_unaffected
+                || sub.is_target_immune
+                || sub.is_destruction_immune
+                || sub.is_battle_indestructible
+                || sub.is_attack_target_immune
+                || sub.is_banish_immune
+                || sub.is_unreleasable
+                || sub.is_control_switch_immune
+                || sub.is_damage_prevention
+            {
+                has_protection = true;
+            }
+            if sub.is_floodgate
+                || sub.is_self_lock
+                || sub.is_field_activation_lock
+                || sub.is_attack_lock
+                || sub.is_summon_lock
+                || sub.is_visual_zone_lock
+            {
+                has_lock = true;
+            }
+            if sub.is_extra_normal_summon || sub.is_hand_reveal_aura || sub.is_cost_exemption_rule {
+                has_rule = true;
+            }
+            if detect_gy_redirect_dest(sub, false, sent.is_destruction_replacement, None).is_some()
+            {
+                has_redirect = true;
+            }
+        }
+    }
+    if has_chain_rule {
+        Some("Chain Protection")
+    } else if has_protection {
+        Some("Protection")
+    } else if has_lock {
+        Some("Lock / Floodgate")
+    } else if has_redirect {
+        Some("GY Redirect")
+    } else if has_rule {
+        Some("Rule Modifier")
+    } else {
+        None
+    }
+}
+
 /// Extracts interactive modal bullet branches (`●`) or Coin/Die RNG outcome branches strictly
 /// from the structured `CardDocument` AST (`Block::NumberedEffect.bullets` / `RollOrCoin` sentences).
 pub fn extract_modal_branch_group(
@@ -5253,9 +7978,6 @@ pub fn extract_modal_branch_group(
     visual_steps: &[VisualStep],
 ) -> Option<ModalBranchGroup> {
     let doc = doc?;
-    if visual_steps.len() < 2 {
-        return None;
-    }
 
     let mut step_cursor = 0usize;
     let total = visual_steps.len();
@@ -5273,6 +7995,7 @@ pub fn extract_modal_branch_group(
                 step_cursor += blk_steps.len();
             }
             Block::NumberedEffect {
+                span: eff_span,
                 sentences,
                 bullets,
                 trailing_sentences,
@@ -5292,14 +8015,10 @@ pub fn extract_modal_branch_group(
                     step_cursor += n;
                 }
 
-                // Case A: Structured Modal Bullets (`●`) with >= 2 step-bearing branches (excluding umbrella negators like Ash Blossom).
+                // Case A: Structured Modal Bullets (`●`) with >= 2 playable branches (step-bearing
+                // or 0-step passive aura/lock/rule bullets; excluding umbrella negators like Ash Blossom).
                 if !is_umbrella_negator && bullets.len() >= 2 {
-                    let is_sequential = sentences.iter().any(|s| {
-                        s.resolution.is_sequential_bullet_preamble
-                            || s.cost_or_target
-                                .as_ref()
-                                .is_some_and(|c| c.is_sequential_bullet_preamble)
-                    });
+                    let (_, is_sequential) = classify_bullet_preamble_mode(doc, sentences);
 
                     let mut branches = Vec::with_capacity(bullets.len());
                     for (b_idx, bullet) in bullets.iter().enumerate() {
@@ -5311,13 +8030,20 @@ pub fn extract_modal_branch_group(
                             }
                             step_cursor += n;
                         }
+                        let prefix = if is_sequential { "Effect" } else { "Option" };
                         if !b_indices.is_empty() {
                             let first_step = &visual_steps[b_indices[0]];
                             let short_action = visual_step_action_verb(first_step);
-                            let prefix = if is_sequential { "Effect" } else { "Option" };
                             branches.push(ModalBranchOption {
                                 label: format!("● {prefix} {}: {short_action}", b_idx + 1),
                                 step_indices: b_indices,
+                                bullet_index: Some(b_idx),
+                            });
+                        } else if let Some(passive_label) = classify_passive_bullet_label(bullet) {
+                            branches.push(ModalBranchOption {
+                                label: format!("● {prefix} {}: {passive_label}", b_idx + 1),
+                                step_indices: Vec::new(),
+                                bullet_index: Some(b_idx),
                             });
                         }
                     }
@@ -5341,29 +8067,30 @@ pub fn extract_modal_branch_group(
                                 ModalBranchMode::ExclusiveChoice
                             },
                             header_label: if is_sequential {
-                                "Sequential Bullets:"
+                                "Bullet Sequence:"
                             } else {
-                                "Modal Branch:"
+                                "Modal Choice:"
                             },
+                            block_span: Some(*eff_span),
                             shared_prefix_indices: preamble_indices,
                             leading_outer_indices,
                             trailing_outer_indices,
                             branches,
                         });
                     }
-                    continue;
-                }
-
-                // Advance cursor past any non-branching bullets & trailing sentences.
-                if !is_umbrella_negator {
-                    for b in bullets {
-                        for s in b.all_sentences() {
-                            step_cursor += count_sentence_visual_steps_local(s);
+                } else {
+                    // Advance cursor past any non-branching bullets (e.g. 1-bullet blocks)
+                    // and trailing sentences exactly once.
+                    if !is_umbrella_negator {
+                        for b in bullets {
+                            for s in b.all_sentences() {
+                                step_cursor += count_sentence_visual_steps_local(s);
+                            }
                         }
                     }
-                }
-                for s in trailing_sentences {
-                    step_cursor += count_sentence_visual_steps_local(s);
+                    for s in trailing_sentences {
+                        step_cursor += count_sentence_visual_steps_local(s);
+                    }
                 }
             }
             Block::RestrictionBlock { visual_steps, .. } => {
@@ -5471,6 +8198,7 @@ pub fn extract_modal_branch_group(
                 branches.push(ModalBranchOption {
                     label,
                     step_indices: (s..e).collect(),
+                    bullet_index: None,
                 });
             }
             return Some(ModalBranchGroup {
@@ -5480,6 +8208,7 @@ pub fn extract_modal_branch_group(
                 } else {
                     "RNG Outcome:"
                 },
+                block_span: None,
                 shared_prefix_indices: (rng_start..rng_end).collect(),
                 leading_outer_indices: (0..rng_start).collect(),
                 trailing_outer_indices: (group_end..total).collect(),
@@ -5568,7 +8297,7 @@ mod tests {
                 "If your opponent controls more monsters than you do, your opponent cannot activate monster effects or declare an attack. If you control more monsters than your opponent does, you cannot activate monster effects or declare an attack. Once per turn, during the End Phase, if both players control the same number of monsters: Destroy this card.",
                 ct,
             );
-            let aura = extract_board_aura_state(Some(&doc), Some(&gist), &steps, Some(ct), (0, 1));
+            let aura = extract_board_aura_state(Some(&doc), Some(&gist), &steps, Some(ct), (0, 0));
             assert!(
                 aura.locks
                     .iter()
@@ -5632,7 +8361,7 @@ mod tests {
                 "\"Dark Magician\" + \"Red-Eyes Black Dragon\" or 1 Dragon Effect Monster\nCannot be destroyed by card effects. Neither player can target this card with card effects. During your Main Phase: You can destroy 1 monster your opponent controls, and if you do, inflict damage to your opponent equal to that monster's original ATK.",
                 ct,
             );
-            let aura = extract_board_aura_state(Some(&doc), Some(&gist), &steps, Some(ct), (0, 1));
+            let aura = extract_board_aura_state(Some(&doc), Some(&gist), &steps, Some(ct), (0, 0));
             let expected_mask = protection_bit(AuraProtectionKind::TargetImmune)
                 | protection_bit(AuraProtectionKind::DestructionImmune);
             assert!(
@@ -5790,7 +8519,7 @@ mod tests {
             ),
         ] {
             let (doc, gist, steps) = compile_with_gist(name, desc, ct);
-            let aura = extract_board_aura_state(Some(&doc), Some(&gist), &steps, Some(ct), (0, 1));
+            let aura = extract_board_aura_state(Some(&doc), Some(&gist), &steps, Some(ct), (0, 0));
             assert!(
                 aura.redirects
                     .iter()
@@ -5831,7 +8560,7 @@ mod tests {
                 "Level 10 or higher monsters on the field cannot be targeted or destroyed by card effects. If a Level 10 or higher monster destroys a monster by battle and sends it to the GY: The player who controlled the destroyed monster takes 1000 damage. When this card on the field is destroyed by card effect and sent to the GY: You can add 1 DIVINE monster from your Deck to your hand.",
                 ct,
             );
-            let aura = extract_board_aura_state(Some(&doc), Some(&gist), &steps, Some(ct), (0, 1));
+            let aura = extract_board_aura_state(Some(&doc), Some(&gist), &steps, Some(ct), (0, 0));
             for side in BoardSide::ALL {
                 assert!(
                     aura.shields.iter().any(|s| {
@@ -5853,7 +8582,7 @@ mod tests {
                 "3+ monsters with different Attributes\nYou can only control 1 \"The Arrival Cyberse @Ignister\". The original ATK of this card becomes 1000 x the number of Link Materials used for its Link Summon. Unaffected by other cards' effects. Once per turn: You can target 1 other monster on the field; destroy it, and if you do, Special Summon 1 \"@Ignister Token\" (Cyberse/DARK/Level 1/ATK 0/DEF 0) to your zone this card points to.",
                 ct,
             );
-            let aura = extract_board_aura_state(Some(&doc), Some(&gist), &steps, Some(ct), (0, 1));
+            let aura = extract_board_aura_state(Some(&doc), Some(&gist), &steps, Some(ct), (0, 0));
             assert!(
                 aura.shields
                     .iter()
@@ -5877,7 +8606,7 @@ mod tests {
             ),
         ] {
             let (doc, gist, steps) = compile_with_gist(name, desc, ct);
-            let aura = extract_board_aura_state(Some(&doc), Some(&gist), &steps, Some(ct), (0, 1));
+            let aura = extract_board_aura_state(Some(&doc), Some(&gist), &steps, Some(ct), (0, 0));
             assert!(
                 aura.rule_modifiers
                     .contains(&AuraRuleModifierKind::Unrespondable),
@@ -5894,7 +8623,7 @@ mod tests {
                 "Target 1 face-up monster your opponent controls; negate its effects (until the end of this turn), then, if this card was Set before activation and is on the field at resolution, for the rest of this turn all other Spell/Trap effects in this column are negated. If you control no cards, you can activate this card from your hand.",
                 ct,
             );
-            let aura = extract_board_aura_state(Some(&doc), Some(&gist), &steps, Some(ct), (0, 1));
+            let aura = extract_board_aura_state(Some(&doc), Some(&gist), &steps, Some(ct), (0, 0));
             assert!(aura
                 .rule_modifiers
                 .contains(&AuraRuleModifierKind::TrapFromHand));
@@ -6079,8 +8808,7 @@ mod tests {
             ),
         ] {
             let (doc, gist, steps) = compile_with_gist(name, desc, ct);
-            let range = if steps.is_empty() { (0, 0) } else { (0, 1) };
-            let aura = extract_board_aura_state(Some(&doc), Some(&gist), &steps, Some(ct), range);
+            let aura = extract_board_aura_state(Some(&doc), Some(&gist), &steps, Some(ct), (0, 0));
             assert!(
                 aura.shields
                     .iter()
@@ -6370,7 +9098,7 @@ mod tests {
         let target_atk_target = protection_bit(AuraProtectionKind::TargetImmune)
             | protection_bit(AuraProtectionKind::AttackTargetImmune);
 
-        let cases: [(&str, &str, CardType, u8); 4] = [
+        let cases: [(&str, &str, CardType, u16); 4] = [
             (
                 "Time Thief Hack",
                 "During the turn they are Special Summoned, Xyz Monsters you control cannot be destroyed by your opponent's card effects, also your opponent cannot target them with card effects. You can target 1 face-up Xyz Monster you control; it gains 300 ATK for each material currently attached to it, until the end of this turn, and if it does, and also has a material that is owned by your opponent, it can attack directly this turn (even if this card leaves the field). You can only use this effect of \"Time Thief Hack\" once per turn.",
@@ -6399,8 +9127,7 @@ mod tests {
 
         for (name, desc, ct, expected_mask) in cases {
             let (doc, gist, steps) = compile_with_gist(name, desc, ct);
-            let range = if steps.is_empty() { (0, 0) } else { (0, 1) };
-            let aura = extract_board_aura_state(Some(&doc), Some(&gist), &steps, Some(ct), range);
+            let aura = extract_board_aura_state(Some(&doc), Some(&gist), &steps, Some(ct), (0, 0));
             assert!(
                 aura.shields.iter().all(|s| s.side != BoardSide::Opponent),
                 "{name} must emit ZERO Opponent shields, got {:?}",
@@ -6410,7 +9137,7 @@ mod tests {
                 .shields
                 .iter()
                 .filter(|s| s.side == BoardSide::Player && s.zone() == Some(DuelZone::MonsterZone))
-                .fold(0u8, |acc, s| acc | s.flags_mask);
+                .fold(0u16, |acc, s| acc | s.flags_mask);
             assert_eq!(
                 combined_player_mz_mask & expected_mask,
                 expected_mask,
@@ -6447,8 +9174,7 @@ mod tests {
 
         for (name, desc, ct) in cases {
             let (doc, gist, steps) = compile_with_gist(name, desc, ct);
-            let range = if steps.is_empty() { (0, 0) } else { (0, 1) };
-            let aura = extract_board_aura_state(Some(&doc), Some(&gist), &steps, Some(ct), range);
+            let aura = extract_board_aura_state(Some(&doc), Some(&gist), &steps, Some(ct), (0, 0));
             assert!(
                 aura.shields.iter().all(|s| s.side != BoardSide::Opponent),
                 "{name} must emit ZERO Opponent shields, got {:?}",
@@ -6583,35 +9309,27 @@ mod tests {
 
         for (name, desc, ct, expected_sides) in cases {
             let (doc, gist, steps) = compile_with_gist(name, desc, ct);
-            let mut ranges = vec![(0usize, 0usize)];
-            if !steps.is_empty() {
-                ranges.push((0, 1));
-            }
-            for range in ranges {
-                let aura =
-                    extract_board_aura_state(Some(&doc), Some(&gist), &steps, Some(ct), range);
+            let aura = extract_board_aura_state(Some(&doc), Some(&gist), &steps, Some(ct), (0, 0));
+            assert!(
+                aura.shields.iter().all(|s| {
+                    s.zone() != Some(DuelZone::SpellTrapZone) && s.zone() != Some(DuelZone::Field)
+                }),
+                "{name} must emit ZERO SpellTrapZone/Field protection shields, got {:?}",
+                aura.shields
+            );
+            for &side in expected_sides {
                 assert!(
-                    aura.shields.iter().all(|s| {
-                        s.zone() != Some(DuelZone::SpellTrapZone)
-                            && s.zone() != Some(DuelZone::Field)
+                    aura.shields.iter().any(|s| {
+                        s.side == side
+                            && matches!(
+                                s.target,
+                                AuraShieldTarget::Zone(DuelZone::MonsterZone)
+                                    | AuraShieldTarget::PlayerLp
+                            )
                     }),
-                    "{name} (range={range:?}) must emit ZERO SpellTrapZone/Field protection shields, got {:?}",
+                    "{name} must emit a MonsterZone or PlayerLp shield on {side:?}, got {:?}",
                     aura.shields
                 );
-                for &side in expected_sides {
-                    assert!(
-                        aura.shields.iter().any(|s| {
-                            s.side == side
-                                && matches!(
-                                    s.target,
-                                    AuraShieldTarget::Zone(DuelZone::MonsterZone)
-                                        | AuraShieldTarget::PlayerLp
-                                )
-                        }),
-                        "{name} (range={range:?}) must emit a MonsterZone or PlayerLp shield on {side:?}, got {:?}",
-                        aura.shields
-                    );
-                }
             }
         }
     }
@@ -6648,8 +9366,7 @@ mod tests {
 
         for (name, desc, ct) in player_only_cases {
             let (doc, gist, steps) = compile_with_gist(name, desc, ct);
-            let range = if steps.is_empty() { (0, 0) } else { (0, 1) };
-            let aura = extract_board_aura_state(Some(&doc), Some(&gist), &steps, Some(ct), range);
+            let aura = extract_board_aura_state(Some(&doc), Some(&gist), &steps, Some(ct), (0, 0));
             assert!(
                 aura.shields.iter().all(|s| s.side != BoardSide::Opponent),
                 "{name} must emit ZERO Opponent UNAFFECTED shields, got {:?}",
@@ -6822,7 +9539,7 @@ mod tests {
 
     #[test]
     fn protection_sides_prohibited_opponent_actor_and_both_actor_invariants() {
-        let player_only_cases: [(&str, CardType, &str, u8); 9] = [
+        let player_only_cases: [(&str, CardType, &str, u16); 9] = [
             (
                 "El Shaddoll Wendigo",
                 CardType::MONSTER | CardType::EFFECT | CardType::FUSION,
@@ -6944,8 +9661,19 @@ mod tests {
         let btl_bit = protection_bit(AuraProtectionKind::BattleIndestructible);
         let dmg_bit = protection_bit(AuraProtectionKind::DamagePrevention);
 
-        for range in [(0usize, 0usize), (1, 1), (2, 1)] {
-            let aura = extract_board_aura_state(Some(&doc), Some(&gist), &steps, Some(ct), range);
+        // Whole-card inspection `(0, 0)` and the passive protection effect span both emit the
+        // battle/damage shields, while unrelated activated Effect 2 `(1, 1)` does NOT leak them.
+        let passive_span = gist.recipes[0].block_span;
+        for span_opt in [None, Some(passive_span)] {
+            let aura = extract_board_aura_state_for_effect(
+                Some(&doc),
+                Some(&gist),
+                &steps,
+                Some(ct),
+                (0, 0),
+                None,
+                span_opt,
+            );
             assert!(aura.shields.iter().any(|s| {
                 s.side == BoardSide::Player
                     && s.zone() == Some(DuelZone::MonsterZone)
@@ -7085,14 +9813,13 @@ mod tests {
                 "Madolche Fresh Sistart",
                 CardType::MONSTER | CardType::EFFECT | CardType::LINK,
                 "2 \"Madolche\" monsters\nWhile this card points to a \"Madolche\" monster, \"Madolche\" Spells/Traps you control cannot be destroyed by card effects, also neither player can target them with card effects. If this card on the field would be destroyed by battle or card effect, you can shuffle 1 \"Madolche\" monster from your GY into the Deck instead.",
-                None,
+                Some(DuelZone::SpellTrapZone),
             ),
         ];
 
         for (name, ct, desc, expected_zone) in player_only_cases {
             let (doc, gist, steps) = compile_with_gist(name, desc, ct);
-            let range = if steps.is_empty() { (0, 0) } else { (0, 1) };
-            let aura = extract_board_aura_state(Some(&doc), Some(&gist), &steps, Some(ct), range);
+            let aura = extract_board_aura_state(Some(&doc), Some(&gist), &steps, Some(ct), (0, 0));
             assert!(
                 aura.shields.iter().all(|s| s.side == BoardSide::Player),
                 "{name} must emit ZERO Opponent shields, got {:?}",
@@ -7492,8 +10219,7 @@ mod tests {
             ),
         ] {
             let (doc, gist, steps) = compile_with_gist(name, desc, ct);
-            let range = if steps.is_empty() { (0, 0) } else { (0, 1) };
-            let aura = extract_board_aura_state(Some(&doc), Some(&gist), &steps, Some(ct), range);
+            let aura = extract_board_aura_state(Some(&doc), Some(&gist), &steps, Some(ct), (0, 0));
             let self_locks: Vec<&AuraLockSpec> =
                 aura.locks.iter().filter(|l| l.is_self_lock).collect();
             assert!(
@@ -8138,7 +10864,7 @@ mod tests {
                 "4+ Effect Monsters\nYou can also use 1 monster your opponent controls as material to Link Summon this card. If this card is Link Summoned: You can negate the effects of all face-up monsters your opponent currently controls. This Link Summoned card is unaffected by your opponent's activated effects, unless they target this card. Once per turn, when your opponent activates a card or effect that includes Special Summoning a monster(s) from the GY (Quick Effect): You can negate the activation.",
                 ct,
             );
-            let aura = extract_board_aura_state(Some(&doc), Some(&gist), &steps, Some(ct), (0, 1));
+            let aura = extract_board_aura_state(Some(&doc), Some(&gist), &steps, Some(ct), (0, 0));
             assert!(
                 aura.shields.iter().any(|s| {
                     s.scope == AuraScope::SingleCard
@@ -8158,15 +10884,24 @@ mod tests {
                 "2 Level 7 monsters\nYou can also Xyz Summon this card by using a Rank 2 monster you control with 5 or more materials. (Transfer its materials to this card.) This card is unaffected by your opponent's activated effects while it has 5 or more materials. You can detach 2 materials from this card, then target 1 card your opponent controls or in their GY; place it on the bottom of the Deck. This is a Quick Effect if this card has a Level 1 \"Purrely\" monster as material.",
                 ct,
             );
-            let aura = extract_board_aura_state(Some(&doc), Some(&gist), &steps, Some(ct), (0, 1));
+            let aura = extract_board_aura_state(Some(&doc), Some(&gist), &steps, Some(ct), (0, 0));
             assert!(
                 aura.shields.iter().any(|s| {
                     s.scope == AuraScope::SingleCard
-                        && s.on_emz
+                        && s.side == BoardSide::Player
                         && s.zone() == Some(DuelZone::MonsterZone)
+                        && s.primary_kind == AuraProtectionKind::Unaffected
                 }),
-                "Expurrely Noir active EMZ Xyz Summon must anchor SingleCard shield to EMZ, got {:?}",
+                "Expurrely Noir must emit SingleCard Unaffected shield on Player MonsterZone, got {:?}",
                 aura.shields
+            );
+            // Active Xyz Summon step `(0, 1)` must NOT leak the separate passive Unaffected shield
+            let summon_aura =
+                extract_board_aura_state(Some(&doc), Some(&gist), &steps, Some(ct), (0, 1));
+            assert!(
+                summon_aura.shields.is_empty(),
+                "Expurrely Noir InherentSummon step must NOT leak passive Unaffected shield, got {:?}",
+                summon_aura.shields
             );
         }
 
@@ -8184,7 +10919,7 @@ mod tests {
                 Some(&gist),
                 &steps,
                 Some(ct),
-                (0, 1),
+                (0, 0),
                 Some(markers),
             );
             assert!(
@@ -8274,8 +11009,7 @@ mod tests {
             ),
         ] {
             let (doc, gist, steps) = compile_with_gist(name, desc, ct);
-            let range = if steps.is_empty() { (0, 0) } else { (0, 1) };
-            let aura = extract_board_aura_state(Some(&doc), Some(&gist), &steps, Some(ct), range);
+            let aura = extract_board_aura_state(Some(&doc), Some(&gist), &steps, Some(ct), (0, 0));
             assert!(
                 aura.shields.iter().any(|s| {
                     s.scope == AuraScope::SingleCard
@@ -8326,8 +11060,7 @@ mod tests {
             ),
         ] {
             let (doc, gist, steps) = compile_with_gist(name, desc, ct);
-            let range = if steps.is_empty() { (0, 0) } else { (0, 1) };
-            let aura = extract_board_aura_state(Some(&doc), Some(&gist), &steps, Some(ct), range);
+            let aura = extract_board_aura_state(Some(&doc), Some(&gist), &steps, Some(ct), (0, 0));
             assert!(
                 aura.shields.iter().all(|s| s.scope == AuraScope::SingleCard),
                 "{name} self attack-target immunity must ONLY emit SingleCard shields (no 5-slot umbrella), got {:?}",
@@ -8372,8 +11105,7 @@ mod tests {
             ),
         ] {
             let (doc, gist, steps) = compile_with_gist(name, desc, ct);
-            let range = if steps.is_empty() { (0, 0) } else { (0, 1) };
-            let aura = extract_board_aura_state(Some(&doc), Some(&gist), &steps, Some(ct), range);
+            let aura = extract_board_aura_state(Some(&doc), Some(&gist), &steps, Some(ct), (0, 0));
             for &side in expected_sides {
                 assert!(
                     aura.locks.iter().any(|l| {
@@ -8419,7 +11151,7 @@ mod tests {
                 "You can activate \"Runick\" Quick-Play Spell Cards from your hand during your opponent's turn. Once per turn, if you activate a \"Runick\" Quick-Play Spell Card: You can target up to 3 \"Runick\" Quick-Play Spells in your GY; place them on the bottom of your Deck in any order, then draw the same number of cards.",
                 ct,
             );
-            let aura = extract_board_aura_state(Some(&doc), Some(&gist), &steps, Some(ct), (0, 1));
+            let aura = extract_board_aura_state(Some(&doc), Some(&gist), &steps, Some(ct), (0, 0));
             assert!(
                 aura.rule_modifiers
                     .contains(&AuraRuleModifierKind::SpellFromHand),
@@ -8443,7 +11175,7 @@ mod tests {
                 "2 non-Link Monsters\nDuring your opponent's Main Phase, you can (Quick Effect): Immediately after this effect resolves, Link Summon 1 Link Monster using materials you control, including this card. You can only use this effect of \"I:P Masquerena\" once per turn. A Link Monster that used this card as material cannot be destroyed by your opponent's card effects.",
                 ct,
             );
-            let aura = extract_board_aura_state(Some(&doc), Some(&gist), &steps, Some(ct), (0, 1));
+            let aura = extract_board_aura_state(Some(&doc), Some(&gist), &steps, Some(ct), (0, 0));
             assert!(
                 aura.shields.iter().any(|s| {
                     s.primary_kind == AuraProtectionKind::DestructionImmune
@@ -8475,8 +11207,7 @@ mod tests {
             ),
         ] {
             let (doc, gist, steps) = compile_with_gist(name, desc, ct);
-            let range = if steps.is_empty() { (0, 0) } else { (0, 1) };
-            let aura = extract_board_aura_state(Some(&doc), Some(&gist), &steps, Some(ct), range);
+            let aura = extract_board_aura_state(Some(&doc), Some(&gist), &steps, Some(ct), (0, 0));
             for expected_zone in [
                 DuelZone::MonsterZone,
                 DuelZone::SpellTrapZone,
@@ -8582,13 +11313,8 @@ mod tests {
                 "While any Level 10 monsters are on the field, neither player can target this card with card effects, also it cannot be destroyed by card effects. You can treat 1 Synchro Monster as 2 Tributes for the Tribute Summon of an \"Earthbound Immortal\" monster. If a Synchro Monster(s) is Special Summoned (except during the Damage Step): You can add 1 \"Earthbound Immortal\" Spell/Trap from your Deck to your hand. You can only use this effect of \"Earthbound Geoglyph\" once per turn.",
                 field_ct,
             );
-            let aura = extract_board_aura_state(
-                Some(&doc),
-                Some(&gist),
-                &steps,
-                Some(field_ct),
-                (0, steps.len()),
-            );
+            let aura =
+                extract_board_aura_state(Some(&doc), Some(&gist), &steps, Some(field_ct), (0, 0));
             let expected_flags = protection_bit(AuraProtectionKind::TargetImmune)
                 | protection_bit(AuraProtectionKind::DestructionImmune);
             assert_eq!(
@@ -8874,6 +11600,6224 @@ mod tests {
             sides.contains(&BoardSide::Player) && sides.contains(&BoardSide::Opponent),
             "Necroworld Banshee must keep symmetric shields on both sides, got {:?}",
             aura.shields
+        );
+    }
+
+    #[test]
+    fn epic_5ao_passive_effect_scoping_and_new_variants_invariants() {
+        use crate::gist::RecipeWindow;
+        use crate::visualizer::{DurationExpirySpec, SubActionDetail};
+
+        // ---- Ticket 1 (5ao.1): Effect-scoped protections, BanishImmune, TributeImmune, NegationImmune ----
+
+        // 1A. Red-Eyes Dark Dragoon: passive protections stay strictly in their own tabs, zero leak to Effects 3 & 4
+        {
+            let ct = CardType::MONSTER | CardType::FUSION | CardType::EFFECT;
+            let (doc, gist, steps) = compile_with_gist(
+                "Red-Eyes Dark Dragoon",
+                "\"Dark Magician\" + \"Red-Eyes Black Dragon\" or 1 Dragon Effect Monster\nCannot be destroyed by card effects. Neither player can target this card with card effects. During your Main Phase: You can destroy 1 monster your opponent controls, and if you do, inflict damage to your opponent equal to that monster's original ATK. You can use this effect a number of times per turn up to the number of Normal Monsters used as Fusion Material for this card. Once per turn, when a card or effect is activated (Quick Effect): You can discard 1 card; negate the activation, and if you do, destroy that card, and if you do, this card gains 1000 ATK.",
+                ct,
+            );
+            assert_eq!(gist.recipes.len(), 4);
+            let eff1 = extract_board_aura_state_for_effect(
+                Some(&doc),
+                Some(&gist),
+                &steps,
+                Some(ct),
+                (0, 0),
+                None,
+                Some(gist.recipes[0].block_span),
+            );
+            assert_eq!(eff1.shields.len(), 1);
+            assert_eq!(
+                eff1.shields[0].flags_mask,
+                protection_bit(AuraProtectionKind::DestructionImmune)
+            );
+            let eff2 = extract_board_aura_state_for_effect(
+                Some(&doc),
+                Some(&gist),
+                &steps,
+                Some(ct),
+                (0, 0),
+                None,
+                Some(gist.recipes[1].block_span),
+            );
+            assert_eq!(eff2.shields.len(), 1);
+            assert_eq!(
+                eff2.shields[0].flags_mask,
+                protection_bit(AuraProtectionKind::TargetImmune)
+            );
+            for active_recipe in &gist.recipes[2..] {
+                let active_aura = extract_board_aura_state_for_effect(
+                    Some(&doc),
+                    Some(&gist),
+                    &steps,
+                    Some(ct),
+                    (active_recipe.step_start, 1),
+                    None,
+                    Some(active_recipe.block_span),
+                );
+                assert!(
+                    active_aura.shields.is_empty(),
+                    "Dragoon active effect {:?} must NOT leak passive shields, got {:?}",
+                    active_recipe.summary,
+                    active_aura.shields
+                );
+            }
+        }
+
+        // 1B. Minerva, the Athenian Lightsworn: BanishImmune + whole-card aura_scope_zones parity
+        {
+            let ct = CardType::MONSTER | CardType::SYNCHRO | CardType::EFFECT;
+            let (doc, gist, steps) = compile_with_gist(
+                "Minerva, the Athenian Lightsworn",
+                "1 Tuner + 1+ non-Tuner monsters\n\"Lightsworn\" monsters you control cannot be banished by card effects. You can only use each of the following effects of \"Minerva, the Athenian Lightsworn\" once per turn. If this card is Synchro Summoned: You can send \"Lightsworn\" monsters with different Types from your Deck to the GY, up to the number of \"Lightsworn\" monsters used as material for this card. You can banish up to 4 \"Lightsworn\" monsters from your GY; send that many cards from the top of your Deck to the GY.",
+                ct,
+            );
+            let whole = extract_board_aura_state(Some(&doc), Some(&gist), &steps, Some(ct), (0, 0));
+            assert!(
+                whole.shields.iter().any(|s| {
+                    s.side == BoardSide::Player
+                        && s.zone() == Some(DuelZone::MonsterZone)
+                        && (s.flags_mask & protection_bit(AuraProtectionKind::BanishImmune)) != 0
+                }),
+                "Minerva must emit Player MonsterZone BanishImmune shield, got {:?}",
+                whole.shields
+            );
+            assert!(
+                whole.aura_scope_zones.contains(&DuelZone::Banished)
+                    && whole.aura_scope_zones.contains(&DuelZone::MonsterZone),
+                "Minerva whole-card aura_scope_zones must retain Banished + MonsterZone, got {:?}",
+                whole.aura_scope_zones
+            );
+            let eff2_aura = extract_board_aura_state_for_effect(
+                Some(&doc),
+                Some(&gist),
+                &steps,
+                Some(ct),
+                (gist.recipes[1].step_start, 1),
+                None,
+                Some(gist.recipes[1].block_span),
+            );
+            assert!(
+                eff2_aura.shields.is_empty(),
+                "Minerva Synchro Summon effect must NOT leak BanishImmune shield, got {:?}",
+                eff2_aura.shields
+            );
+        }
+
+        // 1C. Darkest Diabolos, Lord of the Lair: TributeImmune + TargetImmune on Player MZ only, zero leak
+        {
+            let ct = CardType::MONSTER | CardType::EFFECT;
+            let (doc, gist, steps) = compile_with_gist(
+                "Darkest Diabolos, Lord of the Lair",
+                "Your opponent cannot Tribute this face-up card on the field, and cannot target it with card effects. You can only use each of the following effects of \"Darkest Diabolos, Lord of the Lair\" once per turn.\n● If a DARK monster you control is Tributed (except during the Damage Step): You can Special Summon this card from your GY (if it was there when the monster was Tributed) or hand (even if not).\n● You can Tribute 1 DARK monster; your opponent places 1 card from their hand on either the top or bottom of the Deck.",
+                ct,
+            );
+            let expected = protection_bit(AuraProtectionKind::TributeImmune)
+                | protection_bit(AuraProtectionKind::TargetImmune);
+            let eff1 = extract_board_aura_state_for_effect(
+                Some(&doc),
+                Some(&gist),
+                &steps,
+                Some(ct),
+                (0, 0),
+                None,
+                Some(gist.recipes[0].block_span),
+            );
+            assert!(
+                eff1.shields.iter().all(|s| s.side == BoardSide::Player),
+                "Darkest Diabolos must emit ZERO Opponent shields, got {:?}",
+                eff1.shields
+            );
+            assert!(
+                eff1.shields.iter().any(|s| {
+                    s.side == BoardSide::Player
+                        && s.zone() == Some(DuelZone::MonsterZone)
+                        && s.scope == AuraScope::SingleCard
+                        && (s.flags_mask & expected) == expected
+                }),
+                "Darkest Diabolos Effect 1 must emit SingleCard TributeImmune+TargetImmune, got {:?}",
+                eff1.shields
+            );
+            let eff2 = extract_board_aura_state_for_effect(
+                Some(&doc),
+                Some(&gist),
+                &steps,
+                Some(ct),
+                (gist.recipes[1].step_start, 1),
+                None,
+                Some(gist.recipes[1].block_span),
+            );
+            assert!(
+                eff2.shields.is_empty(),
+                "Darkest Diabolos active effect must NOT leak TributeImmune/TargetImmune, got {:?}",
+                eff2.shields
+            );
+        }
+
+        // 1D. Avida, Rebuilder of Worlds: NegationImmune distinct from Unrespondable
+        {
+            let ct = CardType::MONSTER | CardType::EFFECT;
+            let (doc, gist, steps) = compile_with_gist(
+                "Avida, Rebuilder of Worlds",
+                "This card's Special Summon cannot be negated. If this card is Special Summoned: Shuffle all other monsters that are banished, on the field, and in the GYs into the Decks.",
+                ct,
+            );
+            let eff1 = extract_board_aura_state_for_effect(
+                Some(&doc),
+                Some(&gist),
+                &steps,
+                Some(ct),
+                (0, 0),
+                None,
+                Some(gist.recipes[0].block_span),
+            );
+            assert!(
+                eff1.rule_modifiers
+                    .contains(&AuraRuleModifierKind::NegationImmune),
+                "Avida Effect 1 must emit NegationImmune, got {:?}",
+                eff1.rule_modifiers
+            );
+            assert!(
+                !eff1
+                    .rule_modifiers
+                    .contains(&AuraRuleModifierKind::Unrespondable),
+                "Avida pure negation immunity must NOT conflate with Unrespondable, got {:?}",
+                eff1.rule_modifiers
+            );
+            let eff2 = extract_board_aura_state_for_effect(
+                Some(&doc),
+                Some(&gist),
+                &steps,
+                Some(ct),
+                (gist.recipes[1].step_start, 1),
+                None,
+                Some(gist.recipes[1].block_span),
+            );
+            assert!(
+                eff2.rule_modifiers.is_empty(),
+                "Avida Effect 2 must NOT leak Effect 1's NegationImmune, got {:?}",
+                eff2.rule_modifiers
+            );
+        }
+
+        // ---- Ticket 2 (5ao.2): Floodgates, Zone Locks, Restrictions & Modal Bullet Self-Lock Scoping ----
+
+        // 2A. Kashtira Shangri-Ira: Standby SS (clean) vs ZoneLock (lock only) vs DestructionReplacement (shield only)
+        {
+            let ct = CardType::MONSTER | CardType::EFFECT | CardType::XYZ;
+            let (doc, gist, steps) = compile_with_gist(
+                "Kashtira Shangri-Ira",
+                "2+ Level 7 monsters\nDuring each Standby Phase: You can Special Summon 1 \"Kashtira\" monster from your Deck. You can only use the previous effect of \"Kashtira Shangri-Ira\" once per turn. Each time a card(s) your opponent owns and possesses is banished face-down (except during the Damage Step): You can choose 1 unused Main Monster Zone or Spell & Trap Zone; it cannot be used while this monster is face-up on the field. If this card on the field would be destroyed by battle or card effect, you can detach 1 material from this card instead.",
+                ct,
+            );
+            assert_eq!(gist.recipes.len(), 3);
+            let eff1 = extract_board_aura_state_for_effect(
+                Some(&doc),
+                Some(&gist),
+                &steps,
+                Some(ct),
+                (gist.recipes[0].step_start, 1),
+                None,
+                Some(gist.recipes[0].block_span),
+            );
+            assert!(
+                eff1.locks.is_empty() && eff1.shields.is_empty(),
+                "Shangri-Ira Eff 1 must NOT leak ZoneLock or DestructionReplacement: locks={:?} shields={:?}",
+                eff1.locks,
+                eff1.shields
+            );
+            let eff2 = extract_board_aura_state_for_effect(
+                Some(&doc),
+                Some(&gist),
+                &steps,
+                Some(ct),
+                (0, 0),
+                None,
+                Some(gist.recipes[1].block_span),
+            );
+            assert!(
+                eff2.locks
+                    .iter()
+                    .any(|l| l.kind == AuraFloodgateKind::ZoneLock)
+                    && eff2.shields.is_empty(),
+                "Shangri-Ira Eff 2 must emit ZoneLock ONLY: locks={:?} shields={:?}",
+                eff2.locks,
+                eff2.shields
+            );
+            let eff3 = extract_board_aura_state_for_effect(
+                Some(&doc),
+                Some(&gist),
+                &steps,
+                Some(ct),
+                (gist.recipes[2].step_start, 1),
+                None,
+                Some(gist.recipes[2].block_span),
+            );
+            assert!(
+                eff3.locks.is_empty()
+                    && eff3
+                        .shields
+                        .iter()
+                        .any(|s| s.primary_kind == AuraProtectionKind::DestructionReplacement),
+                "Shangri-Ira Eff 3 must emit DestructionReplacement ONLY: locks={:?} shields={:?}",
+                eff3.locks,
+                eff3.shields
+            );
+        }
+
+        // 2B. Branded Fusion: Restriction recipe owns the Extra Deck self-lock; Activate effect does NOT leak it
+        {
+            let ct = CardType::SPELL;
+            let (doc, gist, steps) = compile_with_gist(
+                "Branded Fusion",
+                "Fusion Summon 1 Fusion Monster that mentions \"Fallen of Albaz\" as material from your Extra Deck, using 2 monsters from your hand, Deck, or field as Fusion Material. You cannot Special Summon monsters from the Extra Deck, except Fusion Monsters, the turn you activate this card. You can only activate 1 \"Branded Fusion\" per turn.",
+                ct,
+            );
+            assert_eq!(gist.recipes.len(), 2);
+            assert_eq!(gist.recipes[1].window, RecipeWindow::Restriction);
+            let eff1 = extract_board_aura_state_for_effect(
+                Some(&doc),
+                Some(&gist),
+                &steps,
+                Some(ct),
+                (0, 1),
+                None,
+                Some(gist.recipes[0].block_span),
+            );
+            assert!(
+                eff1.locks.is_empty(),
+                "Branded Fusion Activate effect must NOT leak separate RestrictionBlock self-lock, got {:?}",
+                eff1.locks
+            );
+            let restr = extract_board_aura_state_for_effect(
+                Some(&doc),
+                Some(&gist),
+                &steps,
+                Some(ct),
+                (0, 0),
+                None,
+                Some(gist.recipes[1].block_span),
+            );
+            assert!(
+                restr.locks.iter().any(|l| {
+                    l.is_self_lock && l.side == BoardSide::Player && l.zone == DuelZone::ExtraDeck
+                }),
+                "Branded Fusion Restriction tab must emit Player ExtraDeck self-lock, got {:?}",
+                restr.locks
+            );
+        }
+
+        // 2C. Black Luster Soldier - Envoy of the Beginning: Bullet 1 AttackLock does NOT leak to Bullet 2
+        {
+            let ct = CardType::MONSTER | CardType::EFFECT | CardType::SPSUMMON;
+            let (doc, gist, steps) = compile_with_gist(
+                "Black Luster Soldier - Envoy of the Beginning",
+                "Cannot be Normal Summoned/Set. Must first be Special Summoned (from your hand) by banishing 1 LIGHT and 1 DARK monster from your GY. Once per turn, you can activate 1 of these effects.\n● Target 1 monster on the field; banish it. This card cannot attack the turn this effect is activated.\n● If this attacking card destroys an opponent's monster by battle: It can make a second attack in a row.",
+                ct,
+            );
+            let modal = extract_modal_branch_group(Some(&doc), &steps)
+                .expect("BLS must emit ModalBranchGroup");
+            assert_eq!(modal.branches.len(), 2);
+            let b1_step = modal.branches[0].step_indices[0];
+            let b2_step = modal.branches[1].step_indices[0];
+            let modal_span = gist
+                .recipes
+                .iter()
+                .find(|r| r.step_start <= b1_step && b1_step < r.step_start + r.step_count)
+                .map(|r| r.block_span);
+            let b1_aura = extract_board_aura_state_for_effect(
+                Some(&doc),
+                Some(&gist),
+                &steps,
+                Some(ct),
+                (b1_step, 1),
+                None,
+                modal_span,
+            );
+            assert!(
+                b1_aura
+                    .locks
+                    .iter()
+                    .any(|l| l.is_self_lock && l.kind == AuraFloodgateKind::AttackLock),
+                "BLS Bullet 1 must emit AttackLock self-lock, got {:?}",
+                b1_aura.locks
+            );
+            let b2_aura = extract_board_aura_state_for_effect(
+                Some(&doc),
+                Some(&gist),
+                &steps,
+                Some(ct),
+                (b2_step, 1),
+                None,
+                modal_span,
+            );
+            assert!(
+                b2_aura.locks.is_empty(),
+                "BLS Bullet 2 must NOT leak Bullet 1's AttackLock, got {:?}",
+                b2_aura.locks
+            );
+        }
+
+        // ---- Ticket 3 (5ao.4): GY Redirects, Rule Modifiers, HandReveal & Temporary Durations ----
+
+        // 3A. Macro Cosmos: Effect 1 (SS Helios) has ZERO redirects; Effect 2 has symmetric continuous redirects
+        {
+            let ct = CardType::TRAP | CardType::CONTINUOUS;
+            let (doc, gist, steps) = compile_with_gist(
+                "Macro Cosmos",
+                "When this card is activated: You can Special Summon 1 \"Helios - The Primordial Sun\" from your hand or Deck. While this card is face-up on the field, any card sent to the GY is banished instead.",
+                ct,
+            );
+            let eff1 = extract_board_aura_state_for_effect(
+                Some(&doc),
+                Some(&gist),
+                &steps,
+                Some(ct),
+                (0, 1),
+                None,
+                Some(gist.recipes[0].block_span),
+            );
+            assert!(
+                eff1.redirects.is_empty(),
+                "Macro Cosmos Effect 1 must NOT leak GY->Banished redirect, got {:?}",
+                eff1.redirects
+            );
+            let eff2 = extract_board_aura_state_for_effect(
+                Some(&doc),
+                Some(&gist),
+                &steps,
+                Some(ct),
+                (0, 0),
+                None,
+                Some(gist.recipes[1].block_span),
+            );
+            assert_eq!(eff2.redirects.len(), 2);
+            assert!(eff2.redirects.iter().all(|r| !r.is_temporary()));
+        }
+
+        // 3B. The Eye of Truth: HandReveal(Opponent) scoped to Effect 1 only
+        {
+            let ct = CardType::TRAP | CardType::CONTINUOUS;
+            let (doc, gist, steps) = compile_with_gist(
+                "The Eye of Truth",
+                "Your opponent must keep their hand revealed. Once per turn, during your opponent's Standby Phase, if they have a Spell in their hand: They gain 1000 LP.",
+                ct,
+            );
+            let eff1 = extract_board_aura_state_for_effect(
+                Some(&doc),
+                Some(&gist),
+                &steps,
+                Some(ct),
+                (0, 0),
+                None,
+                Some(gist.recipes[0].block_span),
+            );
+            assert!(
+                eff1.rule_modifiers
+                    .contains(&AuraRuleModifierKind::HandReveal(BoardSide::Opponent)),
+                "The Eye of Truth Effect 1 must emit HandReveal(Opponent), got {:?}",
+                eff1.rule_modifiers
+            );
+            let eff2 = extract_board_aura_state_for_effect(
+                Some(&doc),
+                Some(&gist),
+                &steps,
+                Some(ct),
+                (gist.recipes[1].step_start, 1),
+                None,
+                Some(gist.recipes[1].block_span),
+            );
+            assert!(
+                eff2.rule_modifiers.is_empty(),
+                "The Eye of Truth Effect 2 must NOT leak HandReveal, got {:?}",
+                eff2.rule_modifiers
+            );
+        }
+
+        // 3C. Temporary rule modifier expiry (`Double Summon` -> EndOfCurrentTurn vs `Runick Fountain` -> None)
+        {
+            let ct = CardType::SPELL;
+            let (doc, gist, steps) = compile_with_gist(
+                "Double Summon",
+                "You can conduct 2 Normal Summons/Sets this turn, not just 1.",
+                ct,
+            );
+            let aura = extract_board_aura_state(Some(&doc), Some(&gist), &steps, Some(ct), (0, 0));
+            assert_eq!(
+                aura.rule_modifier_expiry(AuraRuleModifierKind::ExtraNormalSummon),
+                Some(DurationExpirySpec::EndOfCurrentTurn),
+                "Double Summon ExtraNormalSummon must carry EndOfCurrentTurn expiry"
+            );
+        }
+        {
+            let ct = CardType::SPELL | CardType::FIELD;
+            let (doc, gist, steps) = compile_with_gist(
+                "Runick Fountain",
+                "You can activate \"Runick\" Quick-Play Spell Cards from your hand during your opponent's turn. Once per turn, if you activate a \"Runick\" Quick-Play Spell Card: You can target up to 3 \"Runick\" Quick-Play Spells in your GY; place them on the bottom of your Deck in any order, then draw the same number of cards.",
+                ct,
+            );
+            let eff1 = extract_board_aura_state_for_effect(
+                Some(&doc),
+                Some(&gist),
+                &steps,
+                Some(ct),
+                (0, 0),
+                None,
+                Some(gist.recipes[0].block_span),
+            );
+            assert!(eff1
+                .rule_modifiers
+                .contains(&AuraRuleModifierKind::SpellFromHand));
+            assert_eq!(
+                eff1.rule_modifier_expiry(AuraRuleModifierKind::SpellFromHand),
+                None
+            );
+            let eff2 = extract_board_aura_state_for_effect(
+                Some(&doc),
+                Some(&gist),
+                &steps,
+                Some(ct),
+                (gist.recipes[1].step_start, 1),
+                None,
+                Some(gist.recipes[1].block_span),
+            );
+            assert!(
+                eff2.rule_modifiers.is_empty(),
+                "Runick Fountain Effect 2 must NOT leak SpellFromHand, got {:?}",
+                eff2.rule_modifiers
+            );
+        }
+
+        // ---- Ticket 4 (5ao.3): Non-Tuner vs Tuner, S/T Protection, Material-Granted Bullets ----
+
+        // 4A. Visas Samsara: "treated as a non-Tuner" -> TreatAsNonTuner (NEVER TreatAsTuner)
+        {
+            let ct = CardType::MONSTER | CardType::EFFECT;
+            let (_doc, _gist, steps) = compile_with_gist(
+                "Visas Samsara",
+                "This card's name becomes \"Visas Starfrost\" while on the field or in the GY. You can target any number of your \"Visas\" monsters that are banished, in your GY, and/or on your field; shuffle those \"Visas\" monsters into the Deck, and if you do, Special Summon this card from your hand, and if you do that, this card gains 400 ATK for each monster with a different original Type shuffled into the Deck this way. You can only use this effect of \"Visas Samsara\" once per turn. If this card you control would be used as Synchro Material, you can treat it as a Tuner.",
+                ct,
+            );
+            assert!(
+                steps
+                    .iter()
+                    .any(|s| s.sub_detail == SubActionDetail::TreatAsTuner),
+                "Visas Samsara (positive Tuner) must still emit TreatAsTuner"
+            );
+
+            let (_doc_nt, _gist_nt, steps_nt) = compile_with_gist(
+                "Virtual World Gate - Xuanwu Synthetic",
+                "If this card you control is used as Synchro Material, you can treat it as a non-Tuner.",
+                CardType::MONSTER | CardType::EFFECT | CardType::TUNER,
+            );
+            assert!(
+                steps_nt
+                    .iter()
+                    .any(|s| s.sub_detail == SubActionDetail::TreatAsNonTuner),
+                "non-Tuner rule must emit SubActionDetail::TreatAsNonTuner, got {:?}",
+                steps_nt
+                    .iter()
+                    .map(|s| (s.action, s.sub_detail))
+                    .collect::<Vec<_>>()
+            );
+            assert!(
+                !steps_nt
+                    .iter()
+                    .any(|s| s.sub_detail == SubActionDetail::TreatAsTuner),
+                "non-Tuner rule must NEVER misclassify as TreatAsTuner"
+            );
+        }
+
+        // 4B. Dark Magician the Dragon Knight: Spells/Traps you control -> Player SpellTrapZone (NOT MonsterZone)
+        {
+            let ct = CardType::MONSTER | CardType::FUSION | CardType::EFFECT;
+            let (doc, gist, steps) = compile_with_gist(
+                "Dark Magician the Dragon Knight",
+                "\"Dark Magician\" + 1 Dragon monster\nThis card's name becomes \"Dark Magician\" while on the field or in the GY. Your opponent cannot target Spells/Traps you control with card effects, also they cannot be destroyed by your opponent's card effects.",
+                ct,
+            );
+            let expected = protection_bit(AuraProtectionKind::TargetImmune)
+                | protection_bit(AuraProtectionKind::DestructionImmune);
+            let eff2 = extract_board_aura_state_for_effect(
+                Some(&doc),
+                Some(&gist),
+                &steps,
+                Some(ct),
+                (0, 0),
+                None,
+                Some(gist.recipes[1].block_span),
+            );
+            assert!(
+                eff2.shields.iter().all(|s| {
+                    s.side == BoardSide::Player && s.zone() == Some(DuelZone::SpellTrapZone)
+                }),
+                "Dark Magician the Dragon Knight must shield Player SpellTrapZone ONLY, got {:?}",
+                eff2.shields
+            );
+            assert!(
+                eff2.shields
+                    .iter()
+                    .any(|s| (s.flags_mask & expected) == expected),
+                "Dark Magician the Dragon Knight must merge TargetImmune + DestructionImmune on S/T, got {:?}",
+                eff2.shields
+            );
+            let eff1 = extract_board_aura_state_for_effect(
+                Some(&doc),
+                Some(&gist),
+                &steps,
+                Some(ct),
+                (gist.recipes[0].step_start, 1),
+                None,
+                Some(gist.recipes[0].block_span),
+            );
+            assert!(
+                eff1.shields.is_empty(),
+                "Dark Magician the Dragon Knight Effect 1 (name change) must NOT leak S/T shields, got {:?}",
+                eff1.shields
+            );
+        }
+
+        // 4C. Lyrilusc - Cobalt Sparrow: material-granted bullet emits TargetImmune without CopyEffect or aura_scope_zones FP
+        {
+            let ct = CardType::MONSTER | CardType::EFFECT;
+            let (doc, gist, steps) = compile_with_gist(
+                "Lyrilusc - Cobalt Sparrow",
+                "If this card is Special Summoned: You can add 1 Level 1 Winged Beast monster from your Deck to your hand. You can only use this effect of \"Lyrilusc - Cobalt Sparrow\" once per turn. A WIND Xyz Monster that was Summoned using this card on the field as material gains this effect.\n● Your opponent cannot target this card with card effects.",
+                ct,
+            );
+            assert!(
+                !steps
+                    .iter()
+                    .any(|s| s.sub_detail == SubActionDetail::CopyEffect),
+                "Material-granted bullet preamble must NOT emit a bogus CopyEffect step"
+            );
+            let whole = extract_board_aura_state(Some(&doc), Some(&gist), &steps, Some(ct), (0, 0));
+            assert!(
+                whole.shields.iter().any(|s| {
+                    s.side == BoardSide::Player
+                        && s.zone() == Some(DuelZone::MonsterZone)
+                        && (s.flags_mask & protection_bit(AuraProtectionKind::TargetImmune)) != 0
+                }),
+                "Cobalt Sparrow material-granted bullet must emit visual TargetImmune shield, got {:?}",
+                whole.shields
+            );
+            assert!(
+                !whole.aura_scope_zones.contains(&DuelZone::MonsterZone),
+                "Cobalt Sparrow material-granted bullet must NOT pollute whole-card aura_scope_zones (Lua oracle parity), got {:?}",
+                whole.aura_scope_zones
+            );
+            let eff1 = extract_board_aura_state_for_effect(
+                Some(&doc),
+                Some(&gist),
+                &steps,
+                Some(ct),
+                (gist.recipes[0].step_start, 1),
+                None,
+                Some(gist.recipes[0].block_span),
+            );
+            assert!(
+                eff1.shields.is_empty(),
+                "Cobalt Sparrow Search effect must NOT leak material-granted TargetImmune shield, got {:?}",
+                eff1.shields
+            );
+        }
+    }
+
+    #[test]
+    fn epic_5ao_iter2_all_four_tickets_compiler_invariants() {
+        use crate::gist::{RecipeWindow, TacticalRoleTag};
+
+        // ---- Ticket 1 (5ao.8) ----
+
+        // 1A. Magical Meltdown & Obelisk: passive/intransitive Unrespondable without floodgate fallback
+        {
+            let ct = CardType::SPELL | CardType::FIELD;
+            let (doc, gist, steps) = compile_with_gist(
+                "Magical Meltdown",
+                "When this card is activated: You can add 1 \"Aleister the Invoker\" from your Deck to your hand. The activation of your cards and effects that include an effect that Fusion Summons a Fusion Monster cannot be negated, also your opponent's cards and effects cannot activate when a monster is Fusion Summoned this way. You can only activate 1 \"Magical Meltdown\" per turn.",
+                ct,
+            );
+            let eff2 = extract_board_aura_state_for_effect(
+                Some(&doc),
+                Some(&gist),
+                &steps,
+                Some(ct),
+                (0, 0),
+                None,
+                Some(gist.recipes[1].block_span),
+            );
+            assert!(
+                eff2.rule_modifiers
+                    .contains(&AuraRuleModifierKind::NegationImmune)
+                    && eff2
+                        .rule_modifiers
+                        .contains(&AuraRuleModifierKind::Unrespondable),
+                "Magical Meltdown Effect 2 must emit BOTH NegationImmune and Unrespondable, got {:?}",
+                eff2.rule_modifiers
+            );
+            assert!(
+                eff2.locks.is_empty(),
+                "Magical Meltdown Effect 2 must NOT fall through to floodgate locks, got {:?}",
+                eff2.locks
+            );
+        }
+        {
+            let ct = CardType::MONSTER | CardType::EFFECT;
+            let (doc, gist, steps) = compile_with_gist(
+                "Obelisk the Tormentor",
+                "Requires 3 Tributes to Normal Summon (cannot be Normal Set). This card's Normal Summon cannot be negated. When Normal Summoned, cards and effects cannot be activated. Neither player can target this card with card effects. Once per turn, during the End Phase, if this card was Special Summoned: Send it to the GY. You can Tribute 2 monsters; destroy all monsters your opponent controls. This card cannot declare an attack the turn this effect is activated.",
+                ct,
+            );
+            let obelisk_unresp_recipe = gist
+                .recipes
+                .iter()
+                .find(|r| {
+                    let s = r.block_span.slice(&doc.raw_text);
+                    s.contains("When Normal Summoned")
+                })
+                .expect("Obelisk must have a recipe for 'When Normal Summoned, cards and effects cannot be activated.'");
+            let aura = extract_board_aura_state_for_effect(
+                Some(&doc),
+                Some(&gist),
+                &steps,
+                Some(ct),
+                (0, 0),
+                None,
+                Some(obelisk_unresp_recipe.block_span),
+            );
+            assert!(
+                aura.rule_modifiers
+                    .contains(&AuraRuleModifierKind::Unrespondable),
+                "Obelisk Normal Summon timing lock must emit Unrespondable, got {:?}",
+                aura.rule_modifiers
+            );
+            assert!(
+                aura.locks.is_empty(),
+                "Obelisk Normal Summon timing lock must NOT fall through to permanent NO ACTIVATE floodgates, got {:?}",
+                aura.locks
+            );
+        }
+
+        // 1B. Mantman the Ultrahuman (coordinated Battle + Tribute) & Appliancer Breakerbuncle (for that battle -> BattleIndestructible only)
+        {
+            let ct = CardType::MONSTER | CardType::EFFECT;
+            let (doc, gist, steps) = compile_with_gist(
+                "Mantman the Ultrahuman",
+                "Cannot be Tributed, or be destroyed by battle, while face-up on the field. You can only use each of the following effects of \"Mantman the Ultrahuman\" once per turn. If your opponent controls a face-up card you own: You can Special Summon this card from your hand.",
+                ct,
+            );
+            let eff1 = extract_board_aura_state_for_effect(
+                Some(&doc),
+                Some(&gist),
+                &steps,
+                Some(ct),
+                (0, 0),
+                None,
+                Some(gist.recipes[0].block_span),
+            );
+            let expected = protection_bit(AuraProtectionKind::TributeImmune)
+                | protection_bit(AuraProtectionKind::BattleIndestructible);
+            assert!(
+                eff1.shields
+                    .iter()
+                    .any(|s| (s.flags_mask & expected) == expected),
+                "Mantman must emit TributeImmune + BattleIndestructible, got {:?}",
+                eff1.shields
+            );
+        }
+        {
+            let ct = CardType::MONSTER | CardType::EFFECT;
+            let (doc, gist, steps) = compile_with_gist(
+                "Appliancer Breakerbuncle",
+                "During damage calculation, if an \"Appliancer\" monster you control battles an opponent's monster (Quick Effect): You can discard this card; for that battle, that monster you control cannot be destroyed, also you take no battle damage.",
+                ct,
+            );
+            let eff1 = extract_board_aura_state_for_effect(
+                Some(&doc),
+                Some(&gist),
+                &steps,
+                Some(ct),
+                (0, 1),
+                None,
+                Some(gist.recipes[0].block_span),
+            );
+            assert!(
+                eff1.shields.iter().any(|s| {
+                    (s.flags_mask & protection_bit(AuraProtectionKind::BattleIndestructible)) != 0
+                        && (s.flags_mask & protection_bit(AuraProtectionKind::DestructionImmune))
+                            == 0
+                }),
+                "Appliancer Breakerbuncle 'for that battle ... cannot be destroyed' must emit BattleIndestructible ONLY, got {:?}",
+                eff1.shields
+            );
+        }
+
+        // 1C. Supreme King Gate Magician P① named-card protection -> MultiCardGroup (with NamedCard query)
+        {
+            let ct = CardType::MONSTER | CardType::PENDULUM | CardType::EFFECT;
+            let (mut doc, gist, steps) = compile_with_gist(
+                "Supreme King Gate Magician",
+                "[ Pendulum Effect ]\n\"Supreme King Z-ARC\" you control cannot be banished by your opponent's card effects. During your Main Phase: You can destroy this card, and if you do, place 1 \"Supreme King Gate\" Pendulum Monster from your hand or Deck in your Pendulum Zone, except \"Supreme King Gate Magician\".\n----------------------------------------\n[ Monster Effect ]\nIf this card is Special Summoned: You can add 1 card that mentions \"Supreme King Z-ARC\" from your Deck to your hand, except a Spellcaster monster.",
+                ct,
+            );
+            // Simulate NER resolution placing NamedCard inside CardQuery::And on Pendulum Effect 1
+            if let Some(Block::NumberedEffect { sentences, .. }) = doc.pendulum_blocks.first_mut() {
+                if let Some(sub) = sentences
+                    .first_mut()
+                    .and_then(|s| s.resolution.sub_clauses.first_mut())
+                {
+                    sub.queries.push(CardQuery::And(vec![
+                        CardQuery::NamedCard(13331639),
+                        CardQuery::Category(CardCategoryFilter::Monster),
+                    ]));
+                }
+            }
+            let p1 = extract_board_aura_state_for_effect(
+                Some(&doc),
+                Some(&gist),
+                &steps,
+                Some(ct),
+                (0, 0),
+                None,
+                Some(gist.recipes[0].block_span),
+            );
+            assert!(
+                p1.shields.iter().any(|s| {
+                    s.scope == AuraScope::MultiCardGroup
+                        && (s.flags_mask & protection_bit(AuraProtectionKind::BanishImmune)) != 0
+                }),
+                "Supreme King Gate Magician P① must emit MultiCardGroup BanishImmune, got {:?}",
+                p1.shields
+            );
+        }
+
+        // 1D. Miscellaneousaurus: 'during this Main Phase' temporary duration expiry
+        {
+            let ct = CardType::MONSTER | CardType::EFFECT;
+            let (doc, gist, steps) = compile_with_gist(
+                "Miscellaneousaurus",
+                "During the Main Phase (Quick Effect): You can send this card from your hand to the GY; during this Main Phase, Dinosaur monsters you control are unaffected by your opponent's activated effects.",
+                ct,
+            );
+            let eff1 = extract_board_aura_state_for_effect(
+                Some(&doc),
+                Some(&gist),
+                &steps,
+                Some(ct),
+                (0, 1),
+                None,
+                Some(gist.recipes[0].block_span),
+            );
+            assert!(
+                eff1.shields
+                    .iter()
+                    .any(|s| s.duration_expiry.is_some_and(|d| d.is_temporary())),
+                "Miscellaneousaurus 'during this Main Phase' shield must carry temporary duration_expiry, got {:?}",
+                eff1.shields
+            );
+        }
+
+        // 1E. Blaze Cannon: 0-step Unaffected bullet visible alongside step-bearing bullets + temporary
+        {
+            let ct = CardType::SPELL | CardType::QUICKPLAY;
+            let (doc, gist, steps) = compile_with_gist(
+                "Blaze Cannon",
+                "(This card is also always treated as a \"Blaze Accelerator\" card.)\nOne \"The Winged Dragon of Ra\" you control gains the following effects until the end of this turn. This card's activation and effect cannot be negated.\n● This card is unaffected by your opponent's card effects.\n● When an attack is declared involving this card: You can Tribute any number of other monsters that did not declare an attack this turn; this card gains ATK equal to the Tributed monsters' combined original ATK, until the end of this turn.\n● After damage calculation, if this card attacked: You can send all monsters your opponent controls to the GY.",
+                ct,
+            );
+            let main_recipe = gist
+                .recipes
+                .iter()
+                .find(|r| r.step_count > 0)
+                .expect("Blaze Cannon main recipe");
+            let aura = extract_board_aura_state_for_effect(
+                Some(&doc),
+                Some(&gist),
+                &steps,
+                Some(ct),
+                (main_recipe.step_start, 1),
+                None,
+                Some(main_recipe.block_span),
+            );
+            assert!(
+                aura.shields.iter().any(|s| {
+                    (s.flags_mask & protection_bit(AuraProtectionKind::Unaffected)) != 0
+                        && s.duration_expiry.is_some_and(|d| d.is_temporary())
+                }),
+                "Blaze Cannon must keep 0-step Unaffected shield visible with temporary expiry, got {:?}",
+                aura.shields
+            );
+        }
+
+        // ---- Ticket 2 (5ao.6) ----
+
+        // 2A. Floowandereeze & Robina: combined HOPT + coordinated subject-elided self-lock
+        {
+            let ct = CardType::MONSTER | CardType::EFFECT;
+            let (doc, gist, steps) = compile_with_gist(
+                "Floowandereeze & Robina",
+                "If this face-up card would leave the field, banish it instead. You can only use each of the following effects of \"Floowandereeze & Robina\" once per turn, and cannot Special Summon during the turn you activate either effect. If this card is Normal Summoned: You can add 1 Level 4 or lower Winged Beast monster from your Deck to your hand, then immediately after this effect resolves, you can Normal Summon 1 Winged Beast monster.",
+                ct,
+            );
+            assert!(
+                gist.role_mask.contains(TacticalRoleTag::SelfLock),
+                "Floowandereeze & Robina must emit TacticalRoleTag::SelfLock"
+            );
+            let restr_recipe = gist
+                .recipes
+                .iter()
+                .find(|r| r.window == RecipeWindow::Restriction)
+                .expect("Floowandereeze & Robina must emit a Restriction recipe");
+            let aura = extract_board_aura_state_for_effect(
+                Some(&doc),
+                Some(&gist),
+                &steps,
+                Some(ct),
+                (0, 0),
+                None,
+                Some(restr_recipe.block_span),
+            );
+            assert!(
+                aura.locks.iter().any(|l| {
+                    l.is_self_lock
+                        && l.side == BoardSide::Player
+                        && l.kind == AuraFloodgateKind::SummonLock
+                        && l.scope == AuraScope::EntireZone
+                        && l.duration_expiry == Some(DurationExpirySpec::EndOfCurrentTurn)
+                }),
+                "Floowandereeze & Robina Restriction tab must emit Player EntireZone temporary SummonLock, got {:?}",
+                aura.locks
+            );
+        }
+
+        // 2B. Swordsoul of Mo Ye: 'player who Summoned it cannot' -> Player Extra Deck self-lock
+        {
+            let ct = CardType::MONSTER | CardType::EFFECT;
+            let (doc, gist, steps) = compile_with_gist(
+                "Swordsoul of Mo Ye",
+                "If this card is Normal or Special Summoned: You can reveal 1 \"Swordsoul\" card or 1 Wyrm monster in your hand; Special Summon 1 \"Swordsoul Token\" (Wyrm/Tuner/WATER/Level 4/ATK 0/DEF 0). While that Token is in the Monster Zone, the player who Summoned it cannot Special Summon monsters from the Extra Deck, except Synchro Monsters.",
+                ct,
+            );
+            let eff1 = extract_board_aura_state_for_effect(
+                Some(&doc),
+                Some(&gist),
+                &steps,
+                Some(ct),
+                (0, 1),
+                None,
+                Some(gist.recipes[0].block_span),
+            );
+            assert!(
+                eff1.locks.iter().any(|l| {
+                    l.is_self_lock
+                        && l.side == BoardSide::Player
+                        && l.zone == DuelZone::ExtraDeck
+                        && l.kind == AuraFloodgateKind::SummonLock
+                        && l.scope == AuraScope::EntireZone
+                }),
+                "Swordsoul of Mo Ye must emit Player ExtraDeck self SummonLock (NOT Opponent floodgate), got {:?}",
+                eff1.locks
+            );
+            assert!(
+                eff1.locks.iter().all(|l| l.side == BoardSide::Player),
+                "Swordsoul of Mo Ye must NOT emit Opponent locks, got {:?}",
+                eff1.locks
+            );
+        }
+
+        // 2C. Bagooska: 'If you cannot, destroy it.' must NOT trigger false self-lock
+        {
+            let ct = CardType::MONSTER | CardType::XYZ | CardType::EFFECT;
+            let (doc, gist, steps) = compile_with_gist(
+                "Number 41: Bagooska the Terribly Tired Tapir",
+                "2 Level 4 monsters\nOnce per turn, during your Standby Phase, detach 1 material from this card. If you cannot, destroy it. This Attack Position card cannot be destroyed by your opponent's card effects.",
+                ct,
+            );
+            let eff1 = extract_board_aura_state_for_effect(
+                Some(&doc),
+                Some(&gist),
+                &steps,
+                Some(ct),
+                (0, 1),
+                None,
+                Some(gist.recipes[0].block_span),
+            );
+            assert!(
+                eff1.locks.is_empty(),
+                "Bagooska maintenance 'If you cannot, destroy it.' must emit ZERO locks, got {:?}",
+                eff1.locks
+            );
+            assert!(
+                !gist.role_mask.contains(TacticalRoleTag::SelfLock),
+                "Bagooska must NOT emit false TacticalRoleTag::SelfLock"
+            );
+        }
+
+        // 2D. Junk Signal: parenthesized Extra Deck self-lock emitted visually with temporary expiry
+        {
+            let ct = CardType::TRAP;
+            let (doc, gist, steps) = compile_with_gist(
+                "Junk Signal",
+                "Activate 1 of these effects (also you cannot Special Summon from the Extra Deck for the rest of this turn, except Synchro Monsters);\n● Tribute 1 monster; Special Summon 1 monster, except the Tributed monster, from your hand, Deck, or GY, that is \"Junk Warrior\" or \"Stardust Dragon\", or that mentions either of them.\n● When your opponent activates a card or effect in response to your Synchro Monster's effect activation: Negate that effect.\nYou can only activate 1 \"Junk Signal\" per turn.",
+                ct,
+            );
+            let aura = extract_board_aura_state_for_effect(
+                Some(&doc),
+                Some(&gist),
+                &steps,
+                Some(ct),
+                (0, 1),
+                None,
+                Some(gist.recipes[0].block_span),
+            );
+            assert!(
+                aura.locks.iter().any(|l| {
+                    l.is_self_lock
+                        && l.side == BoardSide::Player
+                        && l.zone == DuelZone::ExtraDeck
+                        && l.kind == AuraFloodgateKind::SummonLock
+                        && l.duration_expiry == Some(DurationExpirySpec::EndOfCurrentTurn)
+                }),
+                "Junk Signal parenthesized Extra Deck lock must emit temporary Player SummonLock, got {:?}",
+                aura.locks
+            );
+        }
+
+        // 2E. Dragonroid & Crusadia Testament: 0-step passive modal bullets exposed + zero preamble leak
+        {
+            let ct = CardType::MONSTER | CardType::EFFECT;
+            let (doc, gist, steps) = compile_with_gist(
+                "Dragonroid",
+                "Once per turn, if this card is in your GY: You can make this card become a Dragon monster while in the GY, until the end of this turn. You can discard this card, then activate 1 of these effects;\n● Add 1 non-WIND \"roid\" monster from your Deck to your hand.\n● This turn, the activation of your cards and effects that include an effect that Fusion Summons a Fusion Monster cannot be negated, also your opponent cannot activate cards or effects when a monster is Fusion Summoned this way.\nYou can only use this effect of \"Dragonroid\" once per turn.",
+                ct,
+            );
+            let modal = extract_modal_branch_group(Some(&doc), &steps)
+                .expect("Dragonroid must emit a 2-branch ExclusiveChoice ModalBranchGroup");
+            assert_eq!(modal.mode, ModalBranchMode::ExclusiveChoice);
+            assert_eq!(modal.branches.len(), 2);
+            assert!(modal.branches[1].step_indices.is_empty());
+            let eff2 = &gist.recipes[1];
+            // On Option 1 preamble step (Discard), Option 2 medallions must NOT leak
+            let opt1_preamble = extract_board_aura_state_for_effect_with_bullet(
+                Some(&doc),
+                Some(&gist),
+                &steps,
+                Some(ct),
+                (eff2.step_start, 1),
+                None,
+                Some(eff2.block_span),
+                Some(0),
+            );
+            assert!(
+                opt1_preamble.rule_modifiers.is_empty(),
+                "Dragonroid Option 1 preamble must NOT leak Option 2 medallions, got {:?}",
+                opt1_preamble.rule_modifiers
+            );
+            // On Option 2 (passive bullet 1), BOTH NegationImmune & Unrespondable render
+            let opt2 = extract_board_aura_state_for_effect_with_bullet(
+                Some(&doc),
+                Some(&gist),
+                &steps,
+                Some(ct),
+                (eff2.step_start, 1),
+                None,
+                Some(eff2.block_span),
+                Some(1),
+            );
+            assert!(
+                opt2.rule_modifiers
+                    .contains(&AuraRuleModifierKind::NegationImmune)
+                    && opt2
+                        .rule_modifiers
+                        .contains(&AuraRuleModifierKind::Unrespondable),
+                "Dragonroid Option 2 must emit NegationImmune + Unrespondable, got {:?}",
+                opt2.rule_modifiers
+            );
+        }
+        {
+            let ct = CardType::SPELL | CardType::QUICKPLAY;
+            let (doc, gist, steps) = compile_with_gist(
+                "Crusadia Testament",
+                "Activate 1 of these effects.\n● Your opponent cannot activate cards or effects in response to the activation of your \"Crusadia\" monster effects this turn.\n● After damage calculation, if your \"Crusadia\" Link Monster destroys an opponent's monster by battle: Draw cards equal to your monster's Link Rating.\nYou can only activate 1 \"Crusadia Testament\" per turn.",
+                ct,
+            );
+            let modal = extract_modal_branch_group(Some(&doc), &steps)
+                .expect("Crusadia Testament must emit a 2-branch ExclusiveChoice ModalBranchGroup");
+            assert_eq!(modal.mode, ModalBranchMode::ExclusiveChoice);
+            assert_eq!(modal.branches.len(), 2);
+            assert!(modal.branches[0].step_indices.is_empty());
+            assert!(modal.scoped_visible_step_indices(Some(0), 0, 1).is_empty());
+            let opt1 = extract_board_aura_state_for_effect_with_bullet(
+                Some(&doc),
+                Some(&gist),
+                &steps,
+                Some(ct),
+                (0, 0),
+                None,
+                Some(gist.recipes[0].block_span),
+                Some(0),
+            );
+            assert!(
+                opt1.rule_modifiers
+                    .contains(&AuraRuleModifierKind::Unrespondable),
+                "Crusadia Testament Option 1 must emit Unrespondable, got {:?}",
+                opt1.rule_modifiers
+            );
+            let opt2 = extract_board_aura_state_for_effect_with_bullet(
+                Some(&doc),
+                Some(&gist),
+                &steps,
+                Some(ct),
+                (0, 1),
+                None,
+                Some(gist.recipes[0].block_span),
+                Some(1),
+            );
+            assert!(
+                opt2.rule_modifiers.is_empty(),
+                "Crusadia Testament Option 2 must NOT leak Option 1 Unrespondable, got {:?}",
+                opt2.rule_modifiers
+            );
+        }
+
+        // 2F. Rainbow Kuriboh: anaphoric equip attack lock on opponent monster -> BoardSide::Opponent
+        {
+            let ct = CardType::MONSTER | CardType::EFFECT;
+            let (doc, gist, steps) = compile_with_gist(
+                "Rainbow Kuriboh",
+                "You can only use each effect of \"Rainbow Kuriboh\" once per turn.\n● When an opponent's monster declares an attack: You can target that attacking monster; equip this card from your hand to that monster. It cannot attack.\n● When an opponent's monster declares a direct attack while this card is in your GY: You can Special Summon this card, but banish it when it leaves the field.",
+                ct,
+            );
+            let aura = extract_board_aura_state_for_effect_with_bullet(
+                Some(&doc),
+                Some(&gist),
+                &steps,
+                Some(ct),
+                (0, 1),
+                None,
+                Some(gist.recipes[0].block_span),
+                Some(0),
+            );
+            assert!(
+                aura.locks.iter().any(|l| {
+                    l.side == BoardSide::Opponent
+                        && !l.is_self_lock
+                        && l.kind == AuraFloodgateKind::AttackLock
+                        && l.scope == AuraScope::SingleCard
+                }),
+                "Rainbow Kuriboh Bullet 1 must emit Opponent SingleCard AttackLock, got {:?}",
+                aura.locks
+            );
+        }
+
+        // 2G. Inspector Boarder: 'previously activated that turn' must stay permanent (NOT temporary)
+        {
+            let ct = CardType::MONSTER | CardType::EFFECT;
+            let (doc, gist, steps) = compile_with_gist(
+                "Inspector Boarder",
+                "Cannot be Normal or Special Summoned if you control a monster. Neither player can activate monster effects unless the number of monster effects that player has previously activated that turn is less than the number of monster card types currently on the field (Ritual, Fusion, Synchro, Xyz, Pendulum, and Link).",
+                ct,
+            );
+            let aura = extract_board_aura_state(Some(&doc), Some(&gist), &steps, Some(ct), (0, 0));
+            assert!(
+                !aura.locks.is_empty() && aura.locks.iter().all(|l| l.duration_expiry.is_none()),
+                "Inspector Boarder permanent floodgate must NOT have temporary duration_expiry, got {:?}",
+                aura.locks
+            );
+        }
+
+        // ---- Ticket 3 (5ao.7) & Ticket 4 (5ao.5) ----
+
+        // 3A. Non-modal / cumulative bullets: Time-Tearing Morganite, Great Magnus, Rhongomyniad
+        {
+            let ct = CardType::SPELL;
+            let (doc, gist, steps) = compile_with_gist(
+                "Time-Tearing Morganite",
+                "For the rest of this Duel, apply the following effects.\n● You cannot activate monster effects in the hand.\n● Draw 2 cards instead of 1 for your normal draw during your Draw Phase.\n● You can conduct 2 Normal Summons/Sets per turn, not just 1.\nYou can banish this card from your GY, then discard 1 \"Time-Tearing Morganite\"; your opponent cannot activate monster effects when you Normal Summon this turn.",
+                ct,
+            );
+            let eff1 = extract_board_aura_state_for_effect(
+                Some(&doc),
+                Some(&gist),
+                &steps,
+                Some(ct),
+                (gist.recipes[0].step_start, 1),
+                None,
+                Some(gist.recipes[0].block_span),
+            );
+            assert!(
+                eff1.locks
+                    .iter()
+                    .any(|l| l.is_self_lock && l.zone == DuelZone::Hand),
+                "Time-Tearing Morganite Effect 1 must preserve Bullet 1 Hand self-lock, got {:?}",
+                eff1.locks
+            );
+            assert!(
+                eff1.rule_modifiers
+                    .contains(&AuraRuleModifierKind::ExtraNormalSummon),
+                "Time-Tearing Morganite Effect 1 must preserve Bullet 3 ExtraNormalSummon, got {:?}",
+                eff1.rule_modifiers
+            );
+        }
+        {
+            let ct = CardType::MONSTER | CardType::XYZ | CardType::EFFECT;
+            let (doc, gist, steps) = compile_with_gist(
+                "Super Quantal Mech King Great Magnus",
+                "3 Level 12 monsters\nIf this card is sent to the GY: You can Special Summon 3 \"Super Quantal Mech Beast\" Xyz Monsters with different names from your GY. This card gains these effects, based on the number of materials with different names attached to it.\n● 2+: Once per turn, during the Main Phase (Quick Effect): You can detach 1 material from this card; shuffle 1 card on the field into the Deck.\n● 4+: It is unaffected by card effects, except \"Super Quant\" cards.\n● 6+: Your opponent cannot add cards from the Deck to the hand by card effects.",
+                ct,
+            );
+            let eff2 = &gist.recipes[1];
+            let aura = extract_board_aura_state_for_effect(
+                Some(&doc),
+                Some(&gist),
+                &steps,
+                Some(ct),
+                (eff2.step_start, 1),
+                None,
+                Some(eff2.block_span),
+            );
+            assert!(
+                aura.shields
+                    .iter()
+                    .any(|s| (s.flags_mask & protection_bit(AuraProtectionKind::Unaffected)) != 0),
+                "Great Magnus Tab 2 must preserve 4+ Unaffected shield, got {:?}",
+                aura.shields
+            );
+            assert!(
+                aura.locks
+                    .iter()
+                    .any(|l| l.side == BoardSide::Opponent && l.zone == DuelZone::Deck),
+                "Great Magnus Tab 2 must preserve 6+ Opp Deck search lock, got {:?}",
+                aura.locks
+            );
+        }
+        {
+            let ct = CardType::MONSTER | CardType::XYZ | CardType::EFFECT;
+            let (doc, gist, steps) = compile_with_gist(
+                "Number 86: Heroic Champion - Rhongomyniad",
+                "2 or more (max. 5) Level 4 Warrior monsters\nOnce per turn, during your opponent's End Phase: Detach 1 material from this card. This card gains effects based on the number of materials attached to it.\n● 1+: Cannot be destroyed by battle.\n● 2+: Gains 1500 ATK/DEF.\n● 3+: Unaffected by other cards' effects.\n● 4+: Your opponent cannot Normal or Special Summon monsters.\n● 5+: Once per turn: You can destroy all cards your opponent controls.",
+                ct,
+            );
+            if let Some(modal) = extract_modal_branch_group(Some(&doc), &steps) {
+                assert_eq!(
+                    modal.mode,
+                    ModalBranchMode::SequentialBullets,
+                    "Rhongomyniad must NOT be ExclusiveChoice"
+                );
+            }
+            let eff2 = &gist.recipes[1];
+            let aura = extract_board_aura_state_for_effect(
+                Some(&doc),
+                Some(&gist),
+                &steps,
+                Some(ct),
+                (eff2.step_start, 1),
+                None,
+                Some(eff2.block_span),
+            );
+            let mask = protection_bit(AuraProtectionKind::BattleIndestructible)
+                | protection_bit(AuraProtectionKind::Unaffected);
+            assert!(
+                aura.shields.iter().any(|s| (s.flags_mask & mask) == mask),
+                "Rhongomyniad Tab 2 must preserve 1+ Battle + 3+ Unaffected shields, got {:?}",
+                aura.shields
+            );
+            assert!(
+                aura.locks
+                    .iter()
+                    .any(|l| l.side == BoardSide::Opponent
+                        && l.kind == AuraFloodgateKind::SummonLock),
+                "Rhongomyniad Tab 2 must preserve 4+ Opp SummonLock, got {:?}",
+                aura.locks
+            );
+        }
+
+        // 3B. Contract with Don Thousand: impersonal hand reveal -> BOTH Player & Opponent
+        {
+            let ct = CardType::SPELL | CardType::CONTINUOUS;
+            let (doc, gist, steps) = compile_with_gist(
+                "Contract with Don Thousand",
+                "When this card is activated: Both players lose 1000 LP, and if they do, each draws 1 card. All cards that are drawn while this card's effect is applied must remain revealed. While a player's Spell Card in their hand is revealed by this effect, that player cannot Normal Summon/Set monsters. You can only activate 1 \"Contract with Don Thousand\" per turn.",
+                ct,
+            );
+            let eff2 = extract_board_aura_state_for_effect(
+                Some(&doc),
+                Some(&gist),
+                &steps,
+                Some(ct),
+                (0, 0),
+                None,
+                Some(gist.recipes[1].block_span),
+            );
+            assert!(
+                eff2.rule_modifiers
+                    .contains(&AuraRuleModifierKind::HandReveal(BoardSide::Player))
+                    && eff2
+                        .rule_modifiers
+                        .contains(&AuraRuleModifierKind::HandReveal(BoardSide::Opponent)),
+                "Contract with Don Thousand Effect 2 must reveal BOTH hands, got {:?}",
+                eff2.rule_modifiers
+            );
+        }
+
+        // 3C. Gravekeeper's Inscription: preamble EndOfNextTurn propagates to all child bullets
+        {
+            let ct = CardType::SPELL;
+            let (doc, gist, steps) = compile_with_gist(
+                "Gravekeeper's Inscription",
+                "At the start of your Main Phase 1: Apply 1 of the following effects until the end of your opponent's turn.\n● Neither player can activate card effects in the GY.\n● Neither player can banish cards from the GY.\n● Neither player can Special Summon monsters from the GYs.",
+                ct,
+            );
+            for b_idx in 0..3 {
+                let aura = extract_board_aura_state_for_effect_with_bullet(
+                    Some(&doc),
+                    Some(&gist),
+                    &steps,
+                    Some(ct),
+                    (0, 0),
+                    None,
+                    Some(gist.recipes[0].block_span),
+                    Some(b_idx),
+                );
+                assert!(
+                    !aura.locks.is_empty()
+                        && aura
+                            .locks
+                            .iter()
+                            .all(|l| l.duration_expiry == Some(DurationExpirySpec::EndOfNextTurn)),
+                    "Gravekeeper's Inscription bullet {b_idx} locks must inherit EndOfNextTurn, got {:?}",
+                    aura.locks
+                );
+            }
+        }
+
+        // 3D. Branded Fusion RestrictionBlock: temporary EndOfCurrentTurn expiry
+        {
+            let ct = CardType::SPELL;
+            let (doc, gist, steps) = compile_with_gist(
+                "Branded Fusion",
+                "Fusion Summon 1 Fusion Monster that mentions \"Fallen of Albaz\" as material from your Extra Deck, using 2 monsters from your hand, Deck, or field as Fusion Material. You cannot Special Summon monsters from the Extra Deck, except Fusion Monsters, the turn you activate this card. You can only activate 1 \"Branded Fusion\" per turn.",
+                ct,
+            );
+            let restr = gist
+                .recipes
+                .iter()
+                .find(|r| r.window == RecipeWindow::Restriction)
+                .expect("Branded Fusion Restriction recipe");
+            let aura = extract_board_aura_state_for_effect(
+                Some(&doc),
+                Some(&gist),
+                &steps,
+                Some(ct),
+                (0, 0),
+                None,
+                Some(restr.block_span),
+            );
+            assert!(
+                aura.locks
+                    .iter()
+                    .any(|l| l.duration_expiry == Some(DurationExpirySpec::EndOfCurrentTurn)),
+                "Branded Fusion RestrictionBlock must carry EndOfCurrentTurn, got {:?}",
+                aura.locks
+            );
+        }
+
+        // 3E. Magical Musketeer Caspar: dual SpellFromHand + TrapFromHand
+        {
+            let ct = CardType::MONSTER | CardType::EFFECT;
+            let (doc, gist, steps) = compile_with_gist(
+                "Magical Musketeer Caspar",
+                "During either player's turn, you can activate \"Magical Musket\" Spell/Trap Cards from your hand. If a Spell/Trap Card is activated in this card's column (except during the Damage Step): You can add 1 \"Magical Musket\" card from your Deck to your hand, but not a card with the same name as that activated card.",
+                ct,
+            );
+            let eff1 = extract_board_aura_state_for_effect(
+                Some(&doc),
+                Some(&gist),
+                &steps,
+                Some(ct),
+                (0, 0),
+                None,
+                Some(gist.recipes[0].block_span),
+            );
+            assert!(
+                eff1.rule_modifiers
+                    .contains(&AuraRuleModifierKind::SpellFromHand)
+                    && eff1
+                        .rule_modifiers
+                        .contains(&AuraRuleModifierKind::TrapFromHand),
+                "Magical Musketeer Caspar Effect 1 must emit BOTH SpellFromHand and TrapFromHand, got {:?}",
+                eff1.rule_modifiers
+            );
+        }
+
+        // 3F. Kozmourning: battle-partner GY redirect -> BOTH Player & Opponent Deck
+        {
+            let ct = CardType::TRAP | CardType::CONTINUOUS;
+            let (doc, gist, steps) = compile_with_gist(
+                "Kozmourning",
+                "Monsters destroyed by battle with \"Kozmo\" monsters you control are shuffled into the Deck instead of going to the Graveyard.",
+                ct,
+            );
+            let aura = extract_board_aura_state(Some(&doc), Some(&gist), &steps, Some(ct), (0, 0));
+            assert!(
+                aura.redirects
+                    .iter()
+                    .any(|r| r.side == BoardSide::Player && r.dest == AuraRedirectDest::Deck)
+                    && aura
+                        .redirects
+                        .iter()
+                        .any(|r| r.side == BoardSide::Opponent && r.dest == AuraRedirectDest::Deck),
+                "Kozmourning must redirect BOTH Player and Opponent GY to Deck, got {:?}",
+                aura.redirects
+            );
+        }
+
+        // 4A. A.I. Shadow: positive 'must attack' must NOT emit NO ATTACK lock
+        {
+            let ct = CardType::TRAP | CardType::CONTINUOUS;
+            let (doc, gist, steps) = compile_with_gist(
+                "A.I. Shadow",
+                "Activate this card by targeting 1 \"@Ignister\" monster you control. That monster gains 800 ATK, also all monsters your opponent controls must attack that monster you control, if able.",
+                ct,
+            );
+            let aura = extract_board_aura_state(Some(&doc), Some(&gist), &steps, Some(ct), (0, 1));
+            assert!(
+                !aura
+                    .locks
+                    .iter()
+                    .any(|l| l.kind == AuraFloodgateKind::AttackLock),
+                "A.I. Shadow positive 'must attack' must NOT emit AttackLock, got {:?}",
+                aura.locks
+            );
+        }
+
+        // 4B. Noble Knight Eachtar: split Effect ② material-granted rule cleanly across HOPT
+        {
+            let ct = CardType::MONSTER | CardType::EFFECT;
+            let (doc, gist, steps) = compile_with_gist(
+                "Noble Knight Eachtar",
+                "You can banish 2 \"Noble Knight\" monsters from your GY; Special Summon this card from your hand or GY. You can only use this effect of \"Noble Knight Eachtar\" once per turn. A Synchro or Xyz Summon of a \"Noble Knight\" monster using this card as material cannot be negated, also your opponent cannot activate cards or effects when that monster is Special Summoned.",
+                ct,
+            );
+            assert_eq!(
+                gist.recipes.len(),
+                2,
+                "Noble Knight Eachtar must split into 2 distinct recipes, got {:?}",
+                gist.recipes
+            );
+            let eff1 = extract_board_aura_state_for_effect(
+                Some(&doc),
+                Some(&gist),
+                &steps,
+                Some(ct),
+                (gist.recipes[0].step_start, 1),
+                None,
+                Some(gist.recipes[0].block_span),
+            );
+            assert!(
+                eff1.rule_modifiers.is_empty(),
+                "Noble Knight Eachtar Effect 1 must NOT leak Effect 2 medallions, got {:?}",
+                eff1.rule_modifiers
+            );
+            let eff2 = extract_board_aura_state_for_effect(
+                Some(&doc),
+                Some(&gist),
+                &steps,
+                Some(ct),
+                (0, 0),
+                None,
+                Some(gist.recipes[1].block_span),
+            );
+            assert!(
+                eff2.rule_modifiers
+                    .contains(&AuraRuleModifierKind::NegationImmune)
+                    && eff2
+                        .rule_modifiers
+                        .contains(&AuraRuleModifierKind::Unrespondable),
+                "Noble Knight Eachtar Effect 2 must emit NegationImmune + Unrespondable, got {:?}",
+                eff2.rule_modifiers
+            );
+        }
+
+        // 4C. The Tyrant Neptune & Elemental HERO Divine Neos: genuine CopyEffect
+        for (name, ct, desc) in [
+            (
+                "The Tyrant Neptune",
+                CardType::MONSTER | CardType::EFFECT,
+                "When this card is Tribute Summoned: Target 1 Effect Monster in the Graveyard that was Tributed for the Tribute Summon; this card's name becomes that target's name, and this card gains that target's effects.",
+            ),
+            (
+                "Elemental HERO Divine Neos",
+                CardType::MONSTER | CardType::FUSION | CardType::EFFECT,
+                "Once per turn: You can banish 1 \"Neos\", \"Neo Space\", \"Neo-Spacian\", or \"HERO\" monster from your Graveyard; this card gains 500 ATK, and until the End Phase it also gains the banished monster's effects.",
+            ),
+        ] {
+            let (_doc, _gist, steps) = compile_with_gist(name, desc, ct);
+            assert!(
+                steps
+                    .iter()
+                    .any(|s| s.sub_detail == SubActionDetail::CopyEffect),
+                "{name} must emit SubActionDetail::CopyEffect, got {:?}",
+                steps
+                    .iter()
+                    .map(|s| (s.action, s.sub_detail))
+                    .collect::<Vec<_>>()
+            );
+        }
+
+        // 4D. Purrely Delicious Memory: Xyz-material passive effect -> RecipeWindow::Continuous
+        {
+            let ct = CardType::SPELL | CardType::QUICKPLAY;
+            let (_doc, gist, _steps) = compile_with_gist(
+                "Purrely Delicious Memory",
+                "Choose 1 monster on the field, and until the end of the next turn, it cannot be destroyed by battle. After choosing a card, then you can apply the following effect.\n● Discard 1 card, and if you do, Special Summon 1 Level 1 \"Purrely\" monster from your Deck.\nA \"Purrely\" Xyz Monster that has this card as material gains the following effect.\n● Gains 300 ATK/DEF for each material attached to it.",
+                ct,
+            );
+            assert_eq!(gist.recipes.len(), 3);
+            assert_eq!(gist.recipes[0].window, RecipeWindow::QuickEffect);
+            assert_eq!(gist.recipes[2].window, RecipeWindow::Continuous);
+        }
+    }
+
+    #[test]
+    fn epic_5ao_iter3_ticket12_invariants() {
+        use crate::visualizer::DurationExpirySpec;
+
+        // 12.1 Attack-target-only immunities must NOT set TargetImmune
+        {
+            let ct = CardType::MONSTER | CardType::LINK | CardType::EFFECT;
+            let (doc, gist, steps) = compile_with_gist(
+                "Sunavalon Melias",
+                "2+ Plant monsters, including a Link Monster\nIf this card is Link Summoned: You can Special Summon 1 \"Sunseed Genius Loci\" from your GY. This card cannot be targeted for attacks, but does not prevent your opponent from attacking you directly. Once per turn: You can target 1 \"Sunvine\" Link Monster you control that this card points to; this turn, it can attack a number of times each Battle Phase, up to the number of \"Sunavalon\" Link Monsters you currently control.",
+                ct,
+            );
+            let eff2 = extract_board_aura_state_for_effect(
+                Some(&doc),
+                Some(&gist),
+                &steps,
+                Some(ct),
+                (0, 0),
+                None,
+                Some(gist.recipes[1].block_span),
+            );
+            assert!(
+                eff2.shields.iter().any(|s| {
+                    (s.flags_mask & protection_bit(AuraProtectionKind::AttackTargetImmune)) != 0
+                        && (s.flags_mask & protection_bit(AuraProtectionKind::TargetImmune)) == 0
+                }),
+                "Sunavalon Melias must emit AttackTargetImmune WITHOUT TargetImmune, got {:?}",
+                eff2.shields
+            );
+        }
+        {
+            let ct = CardType::MONSTER | CardType::LINK | CardType::EFFECT;
+            let (doc, gist, steps) = compile_with_gist(
+                "Sunavalon Dryatrentiay",
+                "2+ Link Monsters\nIf this card is Link Summoned: You can add 1 \"Sunavalon\" Spell/Trap from your Deck to your hand. This card cannot be destroyed by your opponent's card effects, and cannot be targeted for attacks, but does not prevent your opponent from attacking you directly. Once per turn: You can Tribute 1 Link Monster this card points to; destroy cards your opponent controls, up to that monster's Link Rating.",
+                ct,
+            );
+            let eff2 = extract_board_aura_state_for_effect(
+                Some(&doc),
+                Some(&gist),
+                &steps,
+                Some(ct),
+                (0, 0),
+                None,
+                Some(gist.recipes[1].block_span),
+            );
+            let expected = protection_bit(AuraProtectionKind::DestructionImmune)
+                | protection_bit(AuraProtectionKind::AttackTargetImmune);
+            assert!(
+                eff2.shields.iter().any(|s| {
+                    (s.flags_mask & expected) == expected
+                        && (s.flags_mask & protection_bit(AuraProtectionKind::TargetImmune)) == 0
+                }),
+                "Sunavalon Dryatrentiay must emit Destruction + AttackTargetImmune WITHOUT TargetImmune, got {:?}",
+                eff2.shields
+            );
+        }
+        {
+            let ct = CardType::TRAP | CardType::COUNTER;
+            let (doc, gist, steps) = compile_with_gist(
+                "Dinomorphia Shell",
+                "At the start of your opponent's Battle Phase: Pay half your LP; Special Summon 1 \"Dinomorphia Token\" (Dinosaur/DARK/Level 10/ATK 0/DEF 3000), and if you do, for the rest of this turn, while you control that Token in your Monster Zone, your opponent cannot target other monsters for attacks, except that Token.",
+                ct,
+            );
+            let eff1 = extract_board_aura_state_for_effect(
+                Some(&doc),
+                Some(&gist),
+                &steps,
+                Some(ct),
+                (gist.recipes[0].step_start, 1),
+                None,
+                Some(gist.recipes[0].block_span),
+            );
+            assert!(
+                eff1.shields.iter().any(|s| {
+                    (s.flags_mask & protection_bit(AuraProtectionKind::AttackTargetImmune)) != 0
+                        && (s.flags_mask & protection_bit(AuraProtectionKind::TargetImmune)) == 0
+                }),
+                "Dinomorphia Shell must emit AttackTargetImmune WITHOUT TargetImmune, got {:?}",
+                eff1.shields
+            );
+        }
+        // Control: dual attack + effect targeting still emits BOTH
+        {
+            let ct = CardType::MONSTER | CardType::EFFECT;
+            let (doc, gist, steps) = compile_with_gist(
+                "Dual Target Control",
+                "This card cannot be targeted for attacks or by card effects.",
+                ct,
+            );
+            let aura = extract_board_aura_state(Some(&doc), Some(&gist), &steps, Some(ct), (0, 0));
+            let both = protection_bit(AuraProtectionKind::TargetImmune)
+                | protection_bit(AuraProtectionKind::AttackTargetImmune);
+            assert!(
+                aura.shields.iter().any(|s| (s.flags_mask & both) == both),
+                "Dual attack+effect targeting clause must preserve BOTH flags, got {:?}",
+                aura.shields
+            );
+        }
+
+        // 12.2 Monster-granted Spell/Trap bullet protections anchor on MonsterZone (not S/T Zone),
+        // while self-preamble Field Spells (`Ancient City - Rainbow Ruins`) stay on Field.
+        {
+            let ct = CardType::SPELL | CardType::QUICKPLAY;
+            let (doc, gist, steps) = compile_with_gist(
+                "Blaze Cannon",
+                "(This card is also always treated as a \"Blaze Accelerator\" card.)\nOne \"The Winged Dragon of Ra\" you control gains the following effects until the end of this turn. This card's activation and effect cannot be negated.\n● This card is unaffected by your opponent's card effects.\n● When an attack is declared involving this card: You can send any number of other monsters you control to the GY; this card gains ATK equal to the combined original ATK of the sent monsters, until the end of this turn.",
+                ct,
+            );
+            let aura = extract_board_aura_state_for_effect(
+                Some(&doc),
+                Some(&gist),
+                &steps,
+                Some(ct),
+                (0, 0),
+                None,
+                Some(gist.recipes[0].block_span),
+            );
+            assert!(
+                !aura.shields.is_empty()
+                    && aura
+                        .shields
+                        .iter()
+                        .all(|s| s.zone() == Some(DuelZone::MonsterZone)),
+                "Blaze Cannon must anchor monster-granted Unaffected shield on MonsterZone, got {:?}",
+                aura.shields
+            );
+        }
+        {
+            let ct = CardType::SPELL | CardType::QUICKPLAY;
+            let (doc, gist, steps) = compile_with_gist(
+                "Forbidden Crown",
+                "Apply these effects to 1 face-up monster on the field, until the end of this turn.\n● Negate its effects.\n● Cannot attack.\n● Cannot be destroyed by battle or card effects.\n● Unaffected by activated card effects, except its own.\n● Cannot be Tributed.\n● Cannot be used as material for a Fusion, Synchro, Xyz, or Link Summon.",
+                ct,
+            );
+            let aura = extract_board_aura_state_for_effect(
+                Some(&doc),
+                Some(&gist),
+                &steps,
+                Some(ct),
+                (0, 0),
+                None,
+                Some(gist.recipes[0].block_span),
+            );
+            let expected = protection_bit(AuraProtectionKind::Unaffected)
+                | protection_bit(AuraProtectionKind::TributeImmune)
+                | protection_bit(AuraProtectionKind::DestructionImmune)
+                | protection_bit(AuraProtectionKind::BattleIndestructible);
+            assert!(
+                !aura.shields.is_empty()
+                    && aura
+                        .shields
+                        .iter()
+                        .all(|s| s.zone() == Some(DuelZone::MonsterZone))
+                    && aura
+                        .shields
+                        .iter()
+                        .any(|s| (s.flags_mask & expected) == expected),
+                "Forbidden Crown must merge all monster protections onto MonsterZone, got {:?}",
+                aura.shields
+            );
+        }
+        {
+            let ct = CardType::SPELL | CardType::FIELD;
+            let (doc, gist, steps) = compile_with_gist(
+                "Ancient City - Rainbow Ruins",
+                "You must have this many \"Crystal Beast\" cards in your Spell & Trap Zone to activate and to resolve these effects.\n● 1+: This card cannot be destroyed by card effects.",
+                ct,
+            );
+            let aura = extract_board_aura_state(Some(&doc), Some(&gist), &steps, Some(ct), (0, 0));
+            assert!(
+                aura.shields
+                    .iter()
+                    .any(|s| s.zone() == Some(DuelZone::Field))
+                    && aura
+                        .shields
+                        .iter()
+                        .all(|s| s.zone() == Some(DuelZone::Field)),
+                "Ancient City - Rainbow Ruins must keep its self-protection on Field, got {:?}",
+                aura.shields
+            );
+        }
+
+        // 12.3 Explicit S/T, Pendulum, and Field Zone protections and destruction replacements
+        {
+            let ct = CardType::MONSTER | CardType::EFFECT;
+            let (doc, gist, steps) = compile_with_gist(
+                "Traptrix Arachnocampa",
+                "Unaffected by the effects of \"Hole\" Normal Traps. The first time each Set card in your Spell & Trap Zone would be destroyed by card effect each turn, it is not destroyed.",
+                ct,
+            );
+            let eff2 = extract_board_aura_state_for_effect(
+                Some(&doc),
+                Some(&gist),
+                &steps,
+                Some(ct),
+                (0, 0),
+                None,
+                Some(gist.recipes[1].block_span),
+            );
+            assert!(
+                !eff2.shields.is_empty()
+                    && eff2
+                        .shields
+                        .iter()
+                        .all(|s| s.zone() == Some(DuelZone::SpellTrapZone)),
+                "Traptrix Arachnocampa Tab 2 must shield SpellTrapZone ONLY, got {:?}",
+                eff2.shields
+            );
+        }
+        {
+            let ct = CardType::MONSTER | CardType::EFFECT;
+            let (doc, gist, steps) = compile_with_gist(
+                "Necroworld Banshee",
+                "\"Zombie World\" in the Field Zone cannot be destroyed by card effects, also neither player can target it with card effects.",
+                ct,
+            );
+            let aura = extract_board_aura_state(Some(&doc), Some(&gist), &steps, Some(ct), (0, 0));
+            assert!(
+                !aura.shields.is_empty()
+                    && aura
+                        .shields
+                        .iter()
+                        .all(|s| s.zone() == Some(DuelZone::Field)),
+                "Necroworld Banshee must anchor Zombie World protections strictly in Field Zone, got {:?}",
+                aura.shields
+            );
+        }
+        for (name, ct, desc) in [
+            (
+                "Centur-Ion Auxila",
+                CardType::MONSTER | CardType::SYNCHRO | CardType::EFFECT,
+                "1 Tuner + 1+ non-Tuner monsters\nFace-up cards in your Spell & Trap Zone cannot be destroyed by card effects.",
+            ),
+            (
+                "Dominusteer Rosepamela",
+                CardType::MONSTER | CardType::EFFECT,
+                "Face-down cards in your Spell & Trap Zone cannot be destroyed by card effects.",
+            ),
+            (
+                "Magistus Vritra",
+                CardType::SPELL,
+                "Target 1 Level 4 or lower \"Magistus\" monster in your GY; Special Summon it. If a \"Magistus\" card(s) in your Spell & Trap Zone would be destroyed by your opponent's card effect, you can banish this card from your GY instead.",
+            ),
+        ] {
+            let (doc, gist, steps) = compile_with_gist(name, desc, ct);
+            let target_recipe = gist.recipes.last().unwrap();
+            let aura = extract_board_aura_state_for_effect(
+                Some(&doc),
+                Some(&gist),
+                &steps,
+                Some(ct),
+                (0, 0),
+                None,
+                Some(target_recipe.block_span),
+            );
+            assert!(
+                !aura.shields.is_empty()
+                    && aura
+                        .shields
+                        .iter()
+                        .all(|s| s.zone() == Some(DuelZone::SpellTrapZone)),
+                "{name} must shield SpellTrapZone ONLY without leaking to MonsterZone/Field, got {:?}",
+                aura.shields
+            );
+        }
+        {
+            let ct = CardType::TRAP | CardType::COUNTER;
+            let (doc, gist, steps) = compile_with_gist(
+                "Solfachord Formal",
+                "While you have a \"Solfachord\" card(s) in your Pendulum Zone, when your opponent activates a Spell/Trap Card, or monster effect: Shuffle 1 face-up Pendulum Monster from your Extra Deck into the Deck, then apply these effects.\n● Pendulum Monsters you control are unaffected by that effect.\n● Cards in your Pendulum Zones cannot be destroyed by your opponent's card effects.\n● Cards in your Pendulum Zones cannot be banished by your opponent's card effects.",
+                ct,
+            );
+            let aura = extract_board_aura_state_for_effect(
+                Some(&doc),
+                Some(&gist),
+                &steps,
+                Some(ct),
+                (0, 0),
+                None,
+                Some(gist.recipes[0].block_span),
+            );
+            let st_shields: Vec<_> = aura
+                .shields
+                .iter()
+                .filter(|s| s.zone() == Some(DuelZone::SpellTrapZone))
+                .collect();
+            let field_shields: Vec<_> = aura
+                .shields
+                .iter()
+                .filter(|s| s.zone() == Some(DuelZone::Field))
+                .collect();
+            assert!(
+                !st_shields.is_empty() && field_shields.is_empty(),
+                "Solfachord Formal Pendulum Zone shields must stay in SpellTrapZone and never leak to Field, got {:?}",
+                aura.shields
+            );
+        }
+
+        // 12.4 Active-voice & modified-noun summon/attack-declaration Unrespondable
+        for (name, ct, desc, expect_temp) in [
+            (
+                "Tri-Brigade Arms Bucephalus II",
+                CardType::MONSTER | CardType::LINK | CardType::EFFECT,
+                "3+ Beast, Beast-Warrior, and/or Winged Beast monsters\nYour opponent cannot activate cards or effects when you Special Summon a monster(s).",
+                false,
+            ),
+            (
+                "Flame Swordsrealm",
+                CardType::SPELL | CardType::CONTINUOUS,
+                "Your opponent cannot activate cards or effects when you Normal Summon a FIRE Warrior monster.",
+                false,
+            ),
+            (
+                "Arcana Force V - The Hierophant",
+                CardType::MONSTER | CardType::EFFECT,
+                "You can discard this card; this turn, your opponent cannot activate cards or effects when an \"Arcana Force\" monster(s) is Summoned to your field.",
+                true,
+            ),
+            (
+                "Dust Storm of Gusto",
+                CardType::SPELL,
+                "Your opponent cannot activate cards or effects when \"Gusto\" monsters you control declare their attacks this turn.",
+                true,
+            ),
+        ] {
+            let (doc, gist, steps) = compile_with_gist(name, desc, ct);
+            let aura = extract_board_aura_state(Some(&doc), Some(&gist), &steps, Some(ct), (0, 0));
+            assert!(
+                aura.rule_modifiers
+                    .contains(&AuraRuleModifierKind::Unrespondable),
+                "{name} must emit Unrespondable, got modifiers={:?}, locks={:?}",
+                aura.rule_modifiers,
+                aura.locks
+            );
+            assert!(
+                aura.locks.is_empty(),
+                "{name} must NOT emit NO ACTIVATE floodgate barriers, got locks={:?}",
+                aura.locks
+            );
+            if expect_temp {
+                assert!(
+                    aura.rule_modifier_expiries.iter().any(|(k, e)| {
+                        *k == AuraRuleModifierKind::Unrespondable && e.is_temporary()
+                    }),
+                    "{name} must carry temporary expiry on Unrespondable, got {:?}",
+                    aura.rule_modifier_expiries
+                );
+            }
+        }
+
+        // 12.5 Salamangreat Wolvie: material-granted temporary protection + EMZ anchoring
+        {
+            let ct = CardType::MONSTER | CardType::EFFECT;
+            let (doc, gist, steps) = compile_with_gist(
+                "Salamangreat Wolvie",
+                "A monster that was Link Summoned using this card as material cannot be destroyed by battle or card effect for the rest of that turn.",
+                ct,
+            );
+            let aura = extract_board_aura_state(Some(&doc), Some(&gist), &steps, Some(ct), (0, 0));
+            assert!(
+                aura.shields.iter().any(|s| {
+                    s.on_emz
+                        && s.duration_expiry == Some(DurationExpirySpec::EndOfCurrentTurn)
+                        && (s.flags_mask & protection_bit(AuraProtectionKind::BattleIndestructible))
+                            != 0
+                        && (s.flags_mask & protection_bit(AuraProtectionKind::DestructionImmune))
+                            != 0
+                }),
+                "Salamangreat Wolvie must emit on_emz=true + EndOfCurrentTurn shield, got {:?}",
+                aura.shields
+            );
+        }
+
+        // 12.6 Cherubini: colon-less Link Monster self destruction-replacement -> on_emz=true
+        {
+            let ct = CardType::MONSTER | CardType::LINK | CardType::EFFECT;
+            let (doc, gist, steps) = compile_with_gist(
+                "Cherubini, Ebon Angel of the Burning Abyss",
+                "2 Level 3 monsters\nMonsters this card points to cannot be destroyed by card effects. If this card would be destroyed by battle or an opponent's card effect, you can send 1 other card you control to the GY instead.",
+                ct,
+            );
+            let eff2 = extract_board_aura_state_for_effect(
+                Some(&doc),
+                Some(&gist),
+                &steps,
+                Some(ct),
+                (0, 0),
+                None,
+                Some(gist.recipes[1].block_span),
+            );
+            assert!(
+                eff2.shields.iter().any(|s| {
+                    s.on_emz
+                        && (s.flags_mask
+                            & protection_bit(AuraProtectionKind::DestructionReplacement))
+                            != 0
+                }),
+                "Cherubini Tab 2 must anchor DestructionReplacement on EMZ (on_emz=true), got {:?}",
+                eff2.shields
+            );
+        }
+
+        // 12.7 Full-Force Strike: bare plural "players take no battle damage" -> BOTH Player & Opponent LP
+        {
+            let ct = CardType::SPELL;
+            let (doc, gist, steps) = compile_with_gist(
+                "Full-Force Strike",
+                "Target 1 face-up monster you control; this turn, it cannot be destroyed by battle, players take no battle damage from its attacks, and if it attacks an opponent's monster, destroy that opponent's monster at the end of the Battle Phase.",
+                ct,
+            );
+            let aura = extract_board_aura_state(Some(&doc), Some(&gist), &steps, Some(ct), (0, 0));
+            let has_player_lp = aura
+                .shields
+                .iter()
+                .any(|s| s.side == BoardSide::Player && s.target == AuraShieldTarget::PlayerLp);
+            let has_opp_lp = aura
+                .shields
+                .iter()
+                .any(|s| s.side == BoardSide::Opponent && s.target == AuraShieldTarget::PlayerLp);
+            assert!(
+                has_player_lp && has_opp_lp,
+                "Full-Force Strike must emit LP shields on BOTH Player and Opponent, got {:?}",
+                aura.shields
+            );
+        }
+
+        // 12.8 Parenthesized Modern PSCT negation immunity: Couplet + Maliss <Q> Hearts Crypter
+        {
+            let ct = CardType::MONSTER | CardType::PENDULUM | CardType::EFFECT;
+            let (doc, gist, steps) = compile_with_gist(
+                "Couplet the Melodious Songstress",
+                "[ Pendulum Effect ]\nYou cannot Pendulum Summon, except LIGHT monsters (this effect cannot be negated).",
+                ct,
+            );
+            let aura = extract_board_aura_state(Some(&doc), Some(&gist), &steps, Some(ct), (0, 0));
+            assert!(
+                aura.rule_modifiers
+                    .contains(&AuraRuleModifierKind::NegationImmune),
+                "Couplet the Melodious Songstress must emit NegationImmune for parenthesized clause, got {:?}",
+                aura.rule_modifiers
+            );
+        }
+        {
+            let ct = CardType::MONSTER | CardType::LINK | CardType::EFFECT;
+            let (doc, gist, steps) = compile_with_gist(
+                "Maliss <Q> Hearts Crypter",
+                "3 monsters, including a \"Maliss\" monster\n(Quick Effect): You can target 1 of your banished \"Maliss\" cards; shuffle it into the Deck, and if you do, banish 1 card on the field (while this card points to a monster, this effect and its activation cannot be negated).",
+                ct,
+            );
+            let aura = extract_board_aura_state(Some(&doc), Some(&gist), &steps, Some(ct), (0, 0));
+            assert!(
+                aura.rule_modifiers
+                    .contains(&AuraRuleModifierKind::NegationImmune),
+                "Maliss <Q> Hearts Crypter must emit NegationImmune for parenthesized clause, got {:?}",
+                aura.rule_modifiers
+            );
+        }
+    }
+
+    #[test]
+    fn epic_5ao_iter3_ticket11_invariants() {
+        use crate::gist::RecipeWindow;
+        use crate::visualizer::DurationExpirySpec;
+
+        // 11.1 Per-effect OPT repetition clauses must NOT fabricate Self-Locks or Restriction tabs
+        {
+            let ct = CardType::TRAP | CardType::CONTINUOUS;
+            let (doc, gist, steps) = compile_with_gist(
+                "Pendulum Dimension",
+                "If you Special Summon any of these monsters using a Pendulum Monster(s) as material, while this card is already face-up in your Spell & Trap Zone: You can activate the appropriate effect. You cannot apply that same effect of \"Pendulum Dimension\" for the rest of this turn (even if this card leaves the field).\n● Fusion: Special Summon 1 monster from your Deck with the same original Level as that Fusion Monster, in Defense Position, but negate its effects.\n● Synchro: Add 1 \"Polymerization\" from your Deck to your hand.\n● Xyz: Take 1 Tuner from your Deck with an equal or lower Level than that Xyz Monster's Rank, and either add it to your hand or Special Summon it.",
+                ct,
+            );
+            assert!(
+                !gist
+                    .recipes
+                    .iter()
+                    .any(|r| r.window == RecipeWindow::Restriction),
+                "Pendulum Dimension must NOT create a junk Restriction tab, got {:?}",
+                gist.recipes
+            );
+            let aura = extract_board_aura_state(Some(&doc), Some(&gist), &steps, Some(ct), (0, 0));
+            assert!(
+                !aura.locks.iter().any(|l| l.is_self_lock),
+                "Pendulum Dimension must NOT emit bogus Self-Lock barriers, got {:?}",
+                aura.locks
+            );
+        }
+        for (name, ct, desc) in [
+            (
+                "Mayakashi Mayhem",
+                CardType::TRAP | CardType::CONTINUOUS,
+                "If a Zombie Synchro Monster(s) is Special Summoned, except from the Extra Deck, even during the Damage Step: You can apply 1 of the following effects. You cannot apply that same effect of \"Mayakashi Mayhem\" for the rest of this turn.\n● Draw 1 card.\n● Set 1 \"Mayakashi\" Spell/Trap directly from your Deck.\n● Send the monster with the lowest ATK your opponent controls to the GY (your choice, if tied).\n● Inflict 800 damage to your opponent.",
+            ),
+            (
+                "Majestic Mirage",
+                CardType::TRAP | CardType::CONTINUOUS,
+                "If a face-up card you control leaves the field by your card effect, or to activate the effect of your card, and the card that left the field was \"Stardust Dragon\" or a Synchro Monster that mentioned it: You can apply 1 of the following effects, but you cannot apply that same effect of \"Majestic Mirage\" for the rest of this turn.\n● Special Summon 1 of those monsters.\n● Banish 1 monster from your opponent's field or GY.",
+            ),
+        ] {
+            let (doc, gist, steps) = compile_with_gist(name, desc, ct);
+            let aura = extract_board_aura_state(Some(&doc), Some(&gist), &steps, Some(ct), (0, 0));
+            assert!(
+                !aura.locks.iter().any(|l| l.is_self_lock),
+                "{name} must NOT inject bogus Self-Lock onto modal bullets, got {:?}",
+                aura.locks
+            );
+        }
+
+        // 11.2 Physical Zone Locks across Modern PSCT patterns
+        {
+            let ct = CardType::TRAP | CardType::CONTINUOUS;
+            let (doc, gist, steps) = compile_with_gist(
+                "Ninjitsu Art of Shadow Sealing",
+                "Tribute 1 \"Ninja\" monster to target 1 monster your opponent controls; banish that target. While that card is banished, its Monster Card Zone cannot be used. When this face-up card leaves the field: Return the card banished by this effect to the same Monster Card Zone, in the same battle position.",
+                ct,
+            );
+            let eff2 = extract_board_aura_state_for_effect(
+                Some(&doc),
+                Some(&gist),
+                &steps,
+                Some(ct),
+                (0, 0),
+                None,
+                Some(gist.recipes[1].block_span),
+            );
+            assert!(
+                eff2.locks.iter().any(|l| {
+                    l.kind == AuraFloodgateKind::ZoneLock
+                        && l.zone == DuelZone::MonsterZone
+                        && l.side == BoardSide::Opponent
+                }),
+                "Ninjitsu Art of Shadow Sealing Effect 2 must emit Opponent MonsterZone ZoneLock, got {:?}",
+                eff2.locks
+            );
+        }
+        {
+            let ct = CardType::MONSTER | CardType::LINK | CardType::EFFECT;
+            let (doc, gist, steps) = compile_with_gist(
+                "Vorticular Drumgon",
+                "3 DARK Dragon monsters\nIf this card is Special Summoned: You can draw 1 card. You can only use this effect of \"Vorticular Drumgon\" once per turn. If this effect resolves, the unused Monster Zones this card points to cannot be used for the rest of this turn.",
+                ct,
+            );
+            let eff2 = extract_board_aura_state_for_effect(
+                Some(&doc),
+                Some(&gist),
+                &steps,
+                Some(ct),
+                (0, 0),
+                Some(LinkMarkers::from_bits_truncate(42)),
+                Some(gist.recipes[1].block_span),
+            );
+            assert!(
+                eff2.locks.iter().any(|l| {
+                    l.kind == AuraFloodgateKind::ZoneLock
+                        && l.zone == DuelZone::MonsterZone
+                        && l.duration_expiry == Some(DurationExpirySpec::EndOfCurrentTurn)
+                }),
+                "Vorticular Drumgon Effect 2 must emit temporary EndOfCurrentTurn MonsterZone ZoneLock, got {:?}",
+                eff2.locks
+            );
+        }
+        {
+            let ct = CardType::MONSTER | CardType::XYZ | CardType::EFFECT;
+            let (doc, gist, steps) = compile_with_gist(
+                "Number 57: Tri-Head Dust Dragon",
+                "3 Level 4 monsters\nWhen this card is Special Summoned: You can target 1 monster your opponent controls; this card gains ATK equal to that monster's current ATK. If your opponent controls more cards than you do: You can detach 1 material from this card, then choose 1 unused Main Monster Zone or Spell & Trap Zone; this card gains this effect.\n● That unused zone cannot be used.",
+                ct,
+            );
+            let eff2 = extract_board_aura_state_for_effect(
+                Some(&doc),
+                Some(&gist),
+                &steps,
+                Some(ct),
+                (gist.recipes[1].step_start, 1),
+                None,
+                Some(gist.recipes[1].block_span),
+            );
+            assert!(
+                eff2.locks
+                    .iter()
+                    .any(|l| l.kind == AuraFloodgateKind::ZoneLock),
+                "Number 57: Tri-Head Dust Dragon Effect 2 must emit ZoneLock, got {:?}",
+                eff2.locks
+            );
+        }
+        {
+            let ct = CardType::MONSTER | CardType::XYZ | CardType::EFFECT;
+            let (doc, gist, steps) = compile_with_gist(
+                "Ghostrick Socuteboss",
+                "2 Level 2 monsters\nWhile you control another \"Ghostrick\" monster, your opponent's monsters cannot target this card for attacks. Once per turn: You can detach 1 material from this card, then target 1 monster on the field, with ATK less than or equal to the combined ATK of all \"Ghostrick\" monsters on the field; destroy it, and if you do, that Monster Card Zone cannot be used as long as you control a \"Ghostrick\" monster.",
+                ct,
+            );
+            let eff2 = extract_board_aura_state_for_effect(
+                Some(&doc),
+                Some(&gist),
+                &steps,
+                Some(ct),
+                (gist.recipes[1].step_start, 1),
+                None,
+                Some(gist.recipes[1].block_span),
+            );
+            assert!(
+                eff2.locks.iter().any(|l| {
+                    l.kind == AuraFloodgateKind::ZoneLock && l.zone == DuelZone::MonsterZone
+                }),
+                "Ghostrick Socuteboss Effect 2 must emit MonsterZone ZoneLock, got {:?}",
+                eff2.locks
+            );
+        }
+        {
+            let ct = CardType::SPELL | CardType::FIELD;
+            let (doc, gist, steps) = compile_with_gist(
+                "Spring",
+                "Once per turn: You can choose any number of your unused Main Monster Zones, and if you do, place that number of Season Counters on this card, also those zones cannot be used while this card is on the field.",
+                ct,
+            );
+            let aura = extract_board_aura_state(Some(&doc), Some(&gist), &steps, Some(ct), (0, 0));
+            assert!(
+                aura.locks.iter().any(|l| {
+                    l.kind == AuraFloodgateKind::ZoneLock
+                        && l.side == BoardSide::Player
+                        && l.zone == DuelZone::MonsterZone
+                }),
+                "Spring must emit Player MonsterZone ZoneLock, got {:?}",
+                aura.locks
+            );
+        }
+        {
+            let ct = CardType::TRAP | CardType::CONTINUOUS;
+            let (doc, gist, steps) = compile_with_gist(
+                "Seismic Shockwave",
+                "Destroy this card during your 3rd Standby Phase after activation. Activate this card when a face-up Dinosaur-Type monster you control is destroyed and sent to the Graveyard (except during the Damage Step): Choose 3 of your opponent's unused Spell & Trap Zones. Those Zones cannot be used. If this card destroys itself: You can target 1 Dinosaur-Type monster in your Graveyard; add that target to your hand.",
+                ct,
+            );
+            let eff2 = extract_board_aura_state_for_effect(
+                Some(&doc),
+                Some(&gist),
+                &steps,
+                Some(ct),
+                (0, 0),
+                None,
+                Some(gist.recipes[1].block_span),
+            );
+            assert!(
+                eff2.locks.iter().any(|l| {
+                    l.kind == AuraFloodgateKind::ZoneLock
+                        && l.side == BoardSide::Opponent
+                        && l.zone == DuelZone::SpellTrapZone
+                        && l.locked_slot_count == 3
+                }),
+                "Seismic Shockwave Effect 2 must emit Opponent SpellTrapZone ZoneLock (3 slots), got {:?}",
+                eff2.locks
+            );
+        }
+        {
+            let ct = CardType::TRAP | CardType::CONTINUOUS;
+            let (doc, gist, steps) = compile_with_gist(
+                "Magical Musket - Crooked Crown",
+                "You can only control 1 \"Magical Musket - Crooked Crown\". During the Main Phase: You can Special Summon 1 \"Magical Musket\" monster from your hand, and if you do, if your opponent's Main Monster Zone in that monster's current column is unused, that zone cannot be used until the end of this turn (even if this card leaves the field).",
+                ct,
+            );
+            let aura = extract_board_aura_state(Some(&doc), Some(&gist), &steps, Some(ct), (0, 0));
+            assert!(
+                aura.locks.iter().any(|l| {
+                    l.kind == AuraFloodgateKind::ZoneLock
+                        && l.side == BoardSide::Opponent
+                        && l.zone == DuelZone::MonsterZone
+                        && l.duration_expiry == Some(DurationExpirySpec::EndOfCurrentTurn)
+                }),
+                "Magical Musket - Crooked Crown must emit temporary Opponent MonsterZone ZoneLock, got {:?}",
+                aura.locks
+            );
+        }
+        {
+            let ct = CardType::MONSTER | CardType::EFFECT;
+            let (doc, gist, steps) = compile_with_gist(
+                "Phantom Dragon",
+                "When your opponent Special Summons a monster (except during the Damage Step): You can Special Summon this card from your hand. 2 of your Monster Card Zones cannot be used.",
+                ct,
+            );
+            let eff2 = extract_board_aura_state_for_effect(
+                Some(&doc),
+                Some(&gist),
+                &steps,
+                Some(ct),
+                (0, 0),
+                None,
+                Some(gist.recipes[1].block_span),
+            );
+            assert!(
+                eff2.locks.iter().any(|l| {
+                    l.kind == AuraFloodgateKind::ZoneLock
+                        && l.side == BoardSide::Player
+                        && l.zone == DuelZone::MonsterZone
+                        && l.locked_slot_count == 2
+                }),
+                "Phantom Dragon Effect 2 must emit Player MonsterZone ZoneLock (2 slots), got {:?}",
+                eff2.locks
+            );
+        }
+
+        // 11.3 extract_modal_branch_group step_cursor advances cleanly across preceding 1-bullet blocks
+        {
+            let ct = CardType::MONSTER | CardType::EFFECT;
+            let (doc, _gist, steps) = compile_with_gist(
+                "One-Bullet Preceding Modal Test",
+                "If this card is Summoned: Apply this effect.\n● Draw 1 card.\nOnce per turn: You can activate 1 of these effects.\n● Destroy 1 monster your opponent controls.\n● Gain 1000 LP.",
+                ct,
+            );
+            let modal = extract_modal_branch_group(Some(&doc), &steps)
+                .expect("Modal group after 1-bullet block must be found");
+            assert_eq!(modal.branches.len(), 2);
+            // Step 0 is "Draw 1 card" from the preceding 1-bullet block; modal branch 0 MUST NOT point to step 0!
+            assert!(
+                !modal.branches[0].step_indices.contains(&0),
+                "Modal branch 0 step_indices must skip preceding 1-bullet block step 0, got {:?}",
+                modal.branches
+            );
+        }
+
+        // 11.4 Floodgate zone & kind inference: True King of All Calamities, Go! D/D/D Rage, Arrive in Light
+        {
+            let ct = CardType::MONSTER | CardType::XYZ | CardType::EFFECT;
+            let (doc, gist, steps) = compile_with_gist(
+                "True King of All Calamities",
+                "2+ Level 9 monsters\nOnce per turn (Quick Effect): You can detach 1 material from this card and declare 1 Attribute; this turn, all face-up monsters on the field become that Attribute, also all monsters in your opponent's possession with that Attribute cannot activate their effects or attack.",
+                ct,
+            );
+            let aura = extract_board_aura_state(Some(&doc), Some(&gist), &steps, Some(ct), (0, 0));
+            assert!(
+                aura.locks.iter().any(|l| {
+                    l.kind == AuraFloodgateKind::ActivationLock
+                        && l.side == BoardSide::Opponent
+                        && l.zone == DuelZone::MonsterZone
+                }),
+                "True King of All Calamities must lock Opp MonsterZone, got {:?}",
+                aura.locks
+            );
+            assert!(
+                !aura.locks.iter().any(|l| l.zone == DuelZone::SpellTrapZone),
+                "True King of All Calamities must NOT leak NO ACTIVATE onto SpellTrapZone, got {:?}",
+                aura.locks
+            );
+        }
+        {
+            let ct = CardType::MONSTER | CardType::PENDULUM | CardType::EFFECT;
+            let (doc, gist, steps) = compile_with_gist(
+                "Go! - D/D/D Divine Zero King Rage",
+                "You can Tribute 1 other monster; apply 1 of these effects until the end of this turn.\n● This card can attack directly.\n● Your opponent cannot activate the effects of cards that are in a Spell & Trap Zone.\n● Your opponent cannot activate card effects in their hand or GY.",
+                ct,
+            );
+            let b1 = extract_board_aura_state_for_effect_with_bullet(
+                Some(&doc),
+                Some(&gist),
+                &steps,
+                Some(ct),
+                (0, 0),
+                None,
+                Some(gist.recipes[0].block_span),
+                Some(1),
+            );
+            assert!(
+                b1.locks
+                    .iter()
+                    .all(|l| l.zone == DuelZone::SpellTrapZone && l.side == BoardSide::Opponent)
+                    && !b1.locks.is_empty(),
+                "Go! D/D/D Rage Option 2 must lock Opp SpellTrapZone ONLY, got {:?}",
+                b1.locks
+            );
+        }
+        {
+            let ct = CardType::SPELL | CardType::CONTINUOUS;
+            let (doc, gist, steps) = compile_with_gist(
+                "Arrive in Light",
+                "When this card is activated: Place 1 Level 1 Dragon monster from your hand or Deck on top of the Deck. Neither player can return \"Stardust Dragon\", or a Synchro Monster that lists \"Stardust Dragon\" in its text, from the field to the Extra Deck.",
+                ct,
+            );
+            let eff2 = extract_board_aura_state_for_effect(
+                Some(&doc),
+                Some(&gist),
+                &steps,
+                Some(ct),
+                (0, 0),
+                None,
+                Some(gist.recipes[1].block_span),
+            );
+            assert!(
+                eff2.locks
+                    .iter()
+                    .all(|l| l.kind != AuraFloodgateKind::SummonLock)
+                    && !eff2.locks.is_empty(),
+                "Arrive in Light return-to-ED lock must NOT classify as SummonLock, got {:?}",
+                eff2.locks
+            );
+        }
+
+        // 11.5 Continuous floodgates: Cosmic Slicer Zer'oll + Mimighoul Dungeon
+        {
+            let ct = CardType::MONSTER | CardType::LINK | CardType::EFFECT;
+            let (doc, gist, steps) = compile_with_gist(
+                "Cosmic Slicer Zer'oll",
+                "2+ Reptile monsters\nMonsters your opponent controls with A-Counters are changed to Defense Position, also neither player can activate their effects.",
+                ct,
+            );
+            let aura = extract_board_aura_state(Some(&doc), Some(&gist), &steps, Some(ct), (0, 0));
+            assert!(
+                aura.locks.iter().any(|l| {
+                    l.kind == AuraFloodgateKind::ActivationLock
+                        && l.side == BoardSide::Opponent
+                        && l.zone == DuelZone::MonsterZone
+                }),
+                "Cosmic Slicer Zer'oll must emit Opponent MonsterZone ActivationLock, got {:?}",
+                aura.locks
+            );
+        }
+        {
+            let ct = CardType::SPELL | CardType::FIELD;
+            let (doc, gist, steps) = compile_with_gist(
+                "Mimighoul Dungeon",
+                "\"Mimighoul\" monsters you control that were not Normal or Special Summoned this turn gain ATK equal to their original DEF. Any player who controls a face-down monster cannot Normal Summon monsters, nor declare an attack with monsters that were Special Summoned this turn.",
+                ct,
+            );
+            let eff2 = extract_board_aura_state_for_effect(
+                Some(&doc),
+                Some(&gist),
+                &steps,
+                Some(ct),
+                (0, 0),
+                None,
+                Some(gist.recipes[1].block_span),
+            );
+            assert!(
+                eff2.locks
+                    .iter()
+                    .any(|l| l.kind == AuraFloodgateKind::SummonLock)
+                    && eff2
+                        .locks
+                        .iter()
+                        .any(|l| l.kind == AuraFloodgateKind::AttackLock),
+                "Mimighoul Dungeon Effect 2 must emit BOTH SummonLock and AttackLock, got {:?}",
+                eff2.locks
+            );
+        }
+
+        // 11.6 Temporary 1-turn self-locks: Appliancer Dryer Drake, Gravity Controller, BLS Envoy
+        for (name, ct, desc) in [
+            (
+                "Appliancer Dryer Drake",
+                CardType::MONSTER | CardType::LINK | CardType::EFFECT,
+                "1 \"Appliancer\" monster\nCannot be used as Link Material the turn it is Link Summoned.",
+            ),
+            (
+                "Gravity Controller",
+                CardType::MONSTER | CardType::LINK | CardType::EFFECT,
+                "1 non-Link Monster in an Extra Monster Zone\nCannot be used as Link Material the turn it is Link Summoned.",
+            ),
+        ] {
+            let (doc, gist, steps) = compile_with_gist(name, desc, ct);
+            let aura = extract_board_aura_state(Some(&doc), Some(&gist), &steps, Some(ct), (0, 0));
+            assert!(
+                aura.locks.iter().any(|l| {
+                    l.kind == AuraFloodgateKind::MaterialLock
+                        && l.duration_expiry == Some(DurationExpirySpec::EndOfCurrentTurn)
+                }),
+                "{name} 1-turn Link Material lock must carry EndOfCurrentTurn, got {:?}",
+                aura.locks
+            );
+        }
+        {
+            let ct = CardType::MONSTER | CardType::EFFECT;
+            let (doc, gist, steps) = compile_with_gist(
+                "Black Luster Soldier - Envoy of the Beginning",
+                "Cannot be Normal Summoned/Set. Must first be Special Summoned (from your hand) by banishing 1 LIGHT and 1 DARK monster from your GY. Once per turn, you can activate 1 of these effects.\n● Target 1 monster on the field; banish it. This card cannot attack the turn this effect is activated.\n● If this attacking card destroys an opponent's monster by battle: It can make a second attack in a row.",
+                ct,
+            );
+            let eff_modal = gist.recipes.last().expect("BLS modal recipe");
+            let b0 = extract_board_aura_state_for_effect_with_bullet(
+                Some(&doc),
+                Some(&gist),
+                &steps,
+                Some(ct),
+                (0, 0),
+                None,
+                Some(eff_modal.block_span),
+                Some(0),
+            );
+            assert!(
+                b0.locks.iter().any(|l| {
+                    l.kind == AuraFloodgateKind::AttackLock
+                        && l.duration_expiry == Some(DurationExpirySpec::EndOfCurrentTurn)
+                }),
+                "BLS Envoy Option 1 attack lock must carry EndOfCurrentTurn, got {:?}",
+                b0.locks
+            );
+        }
+    }
+
+    #[test]
+    fn epic_5ao_iter3_ticket10_invariants() {
+        use crate::visualizer::DurationExpirySpec;
+
+        // 10.1 Contract with Don Thousand Effect 3: symmetric Normal Summon/Set floodgate
+        {
+            let ct = CardType::SPELL | CardType::CONTINUOUS;
+            let (doc, gist, steps) = compile_with_gist(
+                "Contract with Don Thousand",
+                "When this card is activated: Both players lose 1000 LP, and if they do, each draws 1 card. All cards that are drawn while this card's effect is applied must remain revealed. While a player's Spell Card in their hand is revealed by this effect, that player cannot Normal Summon/Set monsters. You can only activate 1 \"Contract with Don Thousand\" per turn.",
+                ct,
+            );
+            assert_eq!(gist.recipes.len(), 3);
+            let eff3 = extract_board_aura_state_for_effect(
+                Some(&doc),
+                Some(&gist),
+                &steps,
+                Some(ct),
+                (0, 0),
+                None,
+                Some(gist.recipes[2].block_span),
+            );
+            assert!(
+                eff3.locks.iter().any(|l| {
+                    l.kind == AuraFloodgateKind::SummonLock
+                        && l.side == BoardSide::Player
+                        && l.zone == DuelZone::MonsterZone
+                }) && eff3.locks.iter().any(|l| {
+                    l.kind == AuraFloodgateKind::SummonLock
+                        && l.side == BoardSide::Opponent
+                        && l.zone == DuelZone::MonsterZone
+                }),
+                "Contract with Don Thousand Effect 3 must emit symmetric SummonLock on both MonsterZones, got {:?}",
+                eff3.locks
+            );
+        }
+
+        // 10.2 Respect Play: symmetric HandReveal on BOTH Player and Opponent
+        {
+            let ct = CardType::TRAP | CardType::CONTINUOUS;
+            let (doc, gist, steps) = compile_with_gist(
+                "Respect Play",
+                "During their respective turns, each player must show their opponent their hand.",
+                ct,
+            );
+            let aura = extract_board_aura_state(Some(&doc), Some(&gist), &steps, Some(ct), (0, 0));
+            assert!(
+                aura.rule_modifiers
+                    .contains(&AuraRuleModifierKind::HandReveal(BoardSide::Player))
+                    && aura
+                        .rule_modifiers
+                        .contains(&AuraRuleModifierKind::HandReveal(BoardSide::Opponent)),
+                "Respect Play must emit symmetric HandReveal(Player + Opponent), got {:?}",
+                aura.rule_modifiers
+            );
+        }
+
+        // 10.3 Summon-window Unrespondable across active-voice & filtered-noun Modern PSCT cards
+        for (name, ct, desc, expect_temp) in [
+            (
+                "Time-Tearing Morganite Eff 2",
+                CardType::SPELL,
+                "You can banish this card from your GY, then discard 1 \"Time-Tearing Morganite\"; your opponent cannot activate monster effects when you Normal Summon this turn.",
+                true,
+            ),
+            (
+                "Yosenju Izna",
+                CardType::MONSTER | CardType::EFFECT,
+                "You can discard this card; this turn, your opponent cannot activate cards or effects when a \"Yosenju\" monster(s) is Normal or Special Summoned.",
+                true,
+            ),
+            (
+                "Fabled Realm's Revival",
+                CardType::SPELL | CardType::CONTINUOUS,
+                "Your opponent cannot activate cards or effects when you Synchro Summon a \"Fabled\" Synchro Monster.",
+                false,
+            ),
+            (
+                "Echelon of the Fire Kings",
+                CardType::TRAP,
+                "You can banish this card from your GY; this turn, your opponent cannot activate cards or effects when you Normal or Special Summon a FIRE monster(s).",
+                true,
+            ),
+            (
+                "GMX Lab #5",
+                CardType::SPELL | CardType::FIELD,
+                "Your opponent cannot activate cards or effects when you Normal or Special Summon a \"GMX\" monster(s).",
+                false,
+            ),
+            (
+                "Clown Crew Meteor",
+                CardType::MONSTER | CardType::SYNCHRO | CardType::EFFECT,
+                "1 Tuner + 1+ non-Tuners\nYour opponent cannot activate cards or effects when you Tribute Summon a monster.",
+                false,
+            ),
+        ] {
+            let (doc, gist, steps) = compile_with_gist(name, desc, ct);
+            let aura = extract_board_aura_state(Some(&doc), Some(&gist), &steps, Some(ct), (0, 0));
+            assert!(
+                aura.rule_modifiers
+                    .contains(&AuraRuleModifierKind::Unrespondable),
+                "{name} must emit Unrespondable, got modifiers={:?}, locks={:?}",
+                aura.rule_modifiers,
+                aura.locks
+            );
+            assert!(
+                aura.locks.is_empty(),
+                "{name} must NOT emit NO ACTIVATE floodgate barriers, got {:?}",
+                aura.locks
+            );
+            if expect_temp {
+                assert!(
+                    aura.rule_modifier_expiries.iter().any(|(k, e)| {
+                        *k == AuraRuleModifierKind::Unrespondable && e.is_temporary()
+                    }),
+                    "{name} must carry temporary expiry on Unrespondable, got {:?}",
+                    aura.rule_modifier_expiries
+                );
+            }
+        }
+
+        // 10.4 Fronted 'During the turn you activate...' / 'During the turn this card was...' temporary expiry
+        {
+            let ct = CardType::SPELL | CardType::QUICKPLAY;
+            let (doc, gist, steps) = compile_with_gist(
+                "The Monarchs Stormforth",
+                "Once during this turn, if you would Tribute a monster for a Tribute Summon, you can Tribute 1 monster your opponent controls even though you do not control it. You can only activate 1 \"The Monarchs Stormforth\" per turn. During the turn you activate this card, you cannot Special Summon monsters from the Extra Deck.",
+                ct,
+            );
+            let eff_restr = gist.recipes.last().expect("Stormforth restriction recipe");
+            let aura = extract_board_aura_state_for_effect(
+                Some(&doc),
+                Some(&gist),
+                &steps,
+                Some(ct),
+                (0, 0),
+                None,
+                Some(eff_restr.block_span),
+            );
+            assert!(
+                aura.locks.iter().any(|l| {
+                    l.is_self_lock
+                        && l.zone == DuelZone::ExtraDeck
+                        && l.duration_expiry == Some(DurationExpirySpec::EndOfCurrentTurn)
+                }),
+                "The Monarchs Stormforth Extra Deck self-lock must carry EndOfCurrentTurn, got {:?}",
+                aura.locks
+            );
+        }
+        {
+            let ct = CardType::MONSTER | CardType::EFFECT;
+            let (doc, gist, steps) = compile_with_gist(
+                "Photon Cerberus",
+                "During the turn this card was Normal Summoned, neither player can activate Trap Cards while this card is face-up on the field.",
+                ct,
+            );
+            let aura = extract_board_aura_state(Some(&doc), Some(&gist), &steps, Some(ct), (0, 0));
+            assert!(
+                !aura.locks.is_empty()
+                    && aura
+                        .locks
+                        .iter()
+                        .all(|l| l.duration_expiry == Some(DurationExpirySpec::EndOfCurrentTurn)),
+                "Photon Cerberus Normal-Summoned-turn Trap lock must carry EndOfCurrentTurn, got {:?}",
+                aura.locks
+            );
+        }
+    }
+
+    #[test]
+    fn epic_5ao_iter3_ticket9_invariants() {
+        // 9.1 Equip-target continuous attack restrictions -> AuraScope::SingleCard (NOT EntireZone)
+        for (name, desc) in [
+            (
+                "Sky Striker Mecharmory - Hercules Base",
+                "Activate this card only if you control no monsters in your Main Monster Zone. The equipped monster cannot attack directly. It can make a second attack on monsters during each Battle Phase.",
+            ),
+            (
+                "Darkworld Shackles",
+                "The equipped monster cannot attack, also its ATK and DEF become 100. During each of your Standby Phases: Inflict 500 damage to the controller of the equipped monster.",
+            ),
+            (
+                "Mask of the Accursed",
+                "The equipped monster cannot attack. Once per turn, during your Standby Phase: Inflict 500 damage to the controller of the equipped monster.",
+            ),
+            (
+                "Grief Tablet",
+                "(This card is always treated as a \"Wedju\" card.)\nThe equipped monster cannot attack or be Tributed, also its effects are negated.",
+            ),
+        ] {
+            let ct = CardType::SPELL | CardType::EQUIP;
+            let (doc, gist, steps) = compile_with_gist(name, desc, ct);
+            let aura = extract_board_aura_state(Some(&doc), Some(&gist), &steps, Some(ct), (0, 0));
+            let atk_locks: Vec<_> = aura
+                .locks
+                .iter()
+                .filter(|l| l.kind == AuraFloodgateKind::AttackLock)
+                .collect();
+            assert!(
+                !atk_locks.is_empty()
+                    && atk_locks.iter().all(|l| l.scope == AuraScope::SingleCard),
+                "{name} equipped monster attack restriction must be SingleCard (not EntireZone), got {:?}",
+                aura.locks
+            );
+        }
+        // Two Toads with One Sting: equips to opponent's monster -> BOTH SingleCard AttackLock & SingleCard AttackTargetImmune on Opponent
+        {
+            let ct = CardType::SPELL | CardType::EQUIP;
+            let (doc, gist, steps) = compile_with_gist(
+                "Two Toads with One Sting",
+                "Activate this card by targeting 1 monster in your opponent's GY; Special Summon it to your opponent's field, but negate its effects, also equip it with this card. When this card leaves the field, destroy that monster. The equipped monster cannot attack or be targeted for an attack.",
+                ct,
+            );
+            let eff_equip_rule = gist.recipes.last().expect("Two Toads equip rule recipe");
+            let aura = extract_board_aura_state_for_effect(
+                Some(&doc),
+                Some(&gist),
+                &steps,
+                Some(ct),
+                (0, 0),
+                None,
+                Some(eff_equip_rule.block_span),
+            );
+            assert!(
+                aura.locks.iter().any(|l| {
+                    l.kind == AuraFloodgateKind::AttackLock
+                        && l.side == BoardSide::Opponent
+                        && l.scope == AuraScope::SingleCard
+                }),
+                "Two Toads with One Sting must emit Opponent SingleCard AttackLock, got {:?}",
+                aura.locks
+            );
+            assert!(
+                aura.shields.iter().any(|s| {
+                    s.side == BoardSide::Opponent
+                        && s.scope == AuraScope::SingleCard
+                        && (s.flags_mask & protection_bit(AuraProtectionKind::AttackTargetImmune))
+                            != 0
+                }),
+                "Two Toads with One Sting must emit Opponent SingleCard AttackTargetImmune, got {:?}",
+                aura.shields
+            );
+        }
+
+        // 9.2 Max Metalmorph: equip bullet protections stay SingleCard on MonsterZone ONLY (no S/T leak, no EntireZone)
+        {
+            let ct = CardType::TRAP;
+            let (doc, gist, steps) = compile_with_gist(
+                "Max Metalmorph",
+                "Tribute 1 face-up monster; Special Summon 1 monster that cannot be Normal Summoned/Set and mentions \"Max Metalmorph\" from your hand, Deck, or GY, then you can equip this card to it with the following effect.\n● The equipped monster gains 400 ATK/DEF, it cannot be destroyed by Spell or monster effects, also your opponent cannot target it with monster effects or Spell Cards or effects.",
+                ct,
+            );
+            let aura = extract_board_aura_state(Some(&doc), Some(&gist), &steps, Some(ct), (0, 0));
+            let expected = protection_bit(AuraProtectionKind::DestructionImmune)
+                | protection_bit(AuraProtectionKind::TargetImmune);
+            assert!(
+                !aura.shields.is_empty()
+                    && aura.shields.iter().all(|s| {
+                        s.zone() == Some(DuelZone::MonsterZone) && s.scope == AuraScope::SingleCard
+                    })
+                    && aura
+                        .shields
+                        .iter()
+                        .any(|s| (s.flags_mask & expected) == expected),
+                "Max Metalmorph must merge SingleCard Destruction + TargetImmune on MonsterZone ONLY, got {:?}",
+                aura.shields
+            );
+        }
+
+        // 9.3 Time Thief Redoer: parenthesized plural "effect(s)" -> ModalBranchMode::SequentialBullets
+        {
+            let ct = CardType::MONSTER | CardType::XYZ | CardType::EFFECT;
+            let (doc, _gist, steps) = compile_with_gist(
+                "Time Thief Redoer",
+                "2 Level 4 monsters\nOnce per turn, during the Standby Phase: You can attach the top card of your opponent's Deck to this card as material. (Quick Effect): You can detach up to 3 different types of materials from this card, then apply the following effect(s) depending on what was detached.\n● Monster: Banish this card until the End Phase.\n● Spell: Draw 1 card.\n● Trap: Place 1 face-up card your opponent controls on the top of the Deck.",
+                ct,
+            );
+            let modal = extract_modal_branch_group(Some(&doc), &steps)
+                .expect("Time Thief Redoer modal group");
+            assert_eq!(
+                modal.mode,
+                ModalBranchMode::SequentialBullets,
+                "Time Thief Redoer 'effect(s)' preamble must classify as SequentialBullets, got {:?}",
+                modal
+            );
+        }
+
+        // 9.4 Armed Dragon Thunder LV10: no bogus preamble Gain ATK step + All (In Sequence) renders Bullet 2 & 3 auras
+        {
+            let ct = CardType::MONSTER | CardType::EFFECT;
+            let (doc, gist, steps) = compile_with_gist(
+                "Armed Dragon Thunder LV10",
+                "If this card was Special Summoned by the effect of an \"Armed Dragon\" monster, it gains the following effects based on its ATK.\n● 1+: Its name becomes \"Armed Dragon LV10\".\n● 10+: Control of it cannot switch.\n● 100+: Cannot be destroyed by battle.\n● 1000+: Once per opponent's turn (Quick Effect): You can send 1 card from your hand to the GY, then target 1 other card on the field; destroy it, and if you do, this card gains 1000 ATK.",
+                ct,
+            );
+            assert!(
+                !steps
+                    .first()
+                    .is_some_and(|s| s.action == ActionKind::ChangeStat),
+                "Armed Dragon Thunder LV10 preamble must NOT emit a bogus Gain ATK/DEF step, got {:?}",
+                steps.first()
+            );
+            let modal = extract_modal_branch_group(Some(&doc), &steps)
+                .expect("Armed Dragon Thunder LV10 modal group");
+            assert_eq!(
+                modal.branches.len(),
+                4,
+                "Armed Dragon Thunder LV10 must keep all 4 bullets including 10+ ControlSwitchImmune, got {:?}",
+                modal.branches
+            );
+            let eff_all = extract_board_aura_state_for_effect_with_bullet(
+                Some(&doc),
+                Some(&gist),
+                &steps,
+                Some(ct),
+                (0, 1),
+                None,
+                Some(gist.recipes[0].block_span),
+                None,
+            );
+            let expected = protection_bit(AuraProtectionKind::ControlSwitchImmune)
+                | protection_bit(AuraProtectionKind::BattleIndestructible);
+            assert!(
+                eff_all
+                    .shields
+                    .iter()
+                    .any(|s| (s.flags_mask & expected) == expected),
+                "Armed Dragon Thunder LV10 All (In Sequence) must preserve ControlSwitchImmune + BattleIndestructible, got {:?}",
+                eff_all.shields
+            );
+        }
+
+        // 9.5 Control-switch immunity & Cost exemption rules: Heart of the Blue-Eyes, Element Valkyrie, Guiding Ariadne
+        {
+            let ct = CardType::MONSTER | CardType::EFFECT;
+            let (doc, gist, steps) = compile_with_gist(
+                "Heart of the Blue-Eyes",
+                "(This card is always treated as a \"Millennium\" card.)\nControl of this card cannot switch. You can discard this card; add 1 \"Millennium Ankh\" from your Deck to your hand.",
+                ct,
+            );
+            let eff1 = extract_board_aura_state_for_effect(
+                Some(&doc),
+                Some(&gist),
+                &steps,
+                Some(ct),
+                (0, 0),
+                None,
+                Some(gist.recipes[0].block_span),
+            );
+            assert!(
+                eff1.shields.iter().any(|s| {
+                    s.scope == AuraScope::SingleCard
+                        && s.zone() == Some(DuelZone::MonsterZone)
+                        && (s.flags_mask & protection_bit(AuraProtectionKind::ControlSwitchImmune))
+                            != 0
+                }),
+                "Heart of the Blue-Eyes Effect 1 must emit SingleCard ControlSwitchImmune, got {:?}",
+                eff1.shields
+            );
+            let eff2 = extract_board_aura_state_for_effect(
+                Some(&doc),
+                Some(&gist),
+                &steps,
+                Some(ct),
+                (gist.recipes[1].step_start, 1),
+                None,
+                Some(gist.recipes[1].block_span),
+            );
+            assert!(
+                eff2.shields.is_empty(),
+                "Heart of the Blue-Eyes Effect 2 must NOT leak ControlSwitchImmune, got {:?}",
+                eff2.shields
+            );
+        }
+        {
+            let ct = CardType::MONSTER | CardType::EFFECT;
+            let (doc, _gist, steps) = compile_with_gist(
+                "Element Valkyrie",
+                "(This card is not treated as a \"Valkyrie\" card.)\nThis monster gets the following effect(s) while there is a monster(s) with the following Attribute(s) on the field:\n● FIRE: This card gains 500 ATK.\n● WATER: Control of this card cannot switch.",
+                ct,
+            );
+            let modal = extract_modal_branch_group(Some(&doc), &steps)
+                .expect("Element Valkyrie must retain 2-branch modal group including WATER bullet");
+            assert_eq!(modal.branches.len(), 2);
+            assert_eq!(modal.mode, ModalBranchMode::SequentialBullets);
+        }
+        {
+            let ct = CardType::MONSTER | CardType::PENDULUM | CardType::EFFECT;
+            let (doc, gist, steps) = compile_with_gist(
+                "Guiding Ariadne",
+                "[ Pendulum Effect ]\nApply these effects.\n● You do not pay LP to activate Counter Trap Cards.\n● You do not discard to activate Counter Trap Cards.\n----------------------------------------\n[ Monster Effect ]\nIf this card is destroyed by battle or card effect: You can reveal 3 Counter Traps from your Deck, your opponent chooses 1 for you to add to your hand, and you shuffle the rest back into your Deck.",
+                ct,
+            );
+            let p1 = extract_board_aura_state_for_effect(
+                Some(&doc),
+                Some(&gist),
+                &steps,
+                Some(ct),
+                (0, 0),
+                None,
+                Some(gist.recipes[0].block_span),
+            );
+            assert!(
+                p1.rule_modifiers
+                    .contains(&AuraRuleModifierKind::CostExemption),
+                "Guiding Ariadne Pendulum Effect must emit AuraRuleModifierKind::CostExemption, got {:?}",
+                p1.rule_modifiers
+            );
+            let m1 = extract_board_aura_state_for_effect(
+                Some(&doc),
+                Some(&gist),
+                &steps,
+                Some(ct),
+                (gist.recipes[1].step_start, 1),
+                None,
+                Some(gist.recipes[1].block_span),
+            );
+            assert!(
+                m1.rule_modifiers.is_empty(),
+                "Guiding Ariadne Monster Effect must NOT leak CostExemption, got {:?}",
+                m1.rule_modifiers
+            );
+        }
+    }
+
+    #[test]
+    fn epic_5ao_iter4_all_four_tickets_compiler_invariants() {
+        // === Ticket 5ao.16 (Critic A) ===
+        // 16.1 Monster self-card protection stays strictly on Player MonsterZone (Traptrix & Meowseclick)
+        for (name, desc) in [
+            (
+                "Traptrix Arachnocampa",
+                "Unaffected by the effects of \"Hole\" Normal Traps. The first time each Set card in your Spell & Trap Zone would be destroyed by card effect each turn, it is not destroyed. During the Main Phase, if you control a \"Traptrix\" monster (Quick Effect): You can Special Summon this card from your hand, also you cannot Special Summon monsters from the Extra Deck for the rest of this turn, except Insect or Plant monsters. You can only use this effect of \"Traptrix Arachnocampa\" once per turn.",
+            ),
+            (
+                "Traptrix Nepenthes",
+                "Unaffected by the effects of \"Hole\" Normal Traps. If you activate a \"Hole\" Normal Trap Card (except during the Damage Step): You can add to your hand, or Special Summon, 1 \"Traptrix\" monster from your Deck, except \"Traptrix Nepenthes\". You can only use this effect of \"Traptrix Nepenthes\" once per turn.",
+            ),
+            (
+                "Traptrix Vesiculo",
+                "Unaffected by the effects of \"Hole\" Normal Traps. You can only use 1 of the following effects of \"Traptrix Vesiculo\" once per turn, and only once that turn. You can send 1 Set Trap you control to the GY; Special Summon this card from your hand. If you control no cards in your Spell & Trap Zone: You can banish this card from your GY, then target 1 \"Hole\" Normal Trap in your GY; Set it to your field.",
+            ),
+        ] {
+            let ct = CardType::MONSTER | CardType::EFFECT;
+            let (doc, gist, steps) = compile_with_gist(name, desc, ct);
+            let eff1 = extract_board_aura_state_for_effect(
+                Some(&doc),
+                Some(&gist),
+                &steps,
+                Some(ct),
+                (0, 0),
+                None,
+                Some(gist.recipes[0].block_span),
+            );
+            assert!(
+                eff1.shields.len() == 1
+                    && eff1.shields[0].side == BoardSide::Player
+                    && eff1.shields[0].zone() == Some(DuelZone::MonsterZone)
+                    && eff1.shields[0].scope == AuraScope::SingleCard
+                    && (eff1.shields[0].flags_mask
+                        & protection_bit(AuraProtectionKind::Unaffected))
+                        != 0,
+                "{name} Effect 1 must emit SingleCard Unaffected on Player MonsterZone ONLY, got {:?}",
+                eff1.shields
+            );
+        }
+        {
+            let ct = CardType::MONSTER | CardType::EFFECT;
+            let (doc, gist, steps) = compile_with_gist(
+                "Meowseclick",
+                "If a Field Spell Card is activated: You can Special Summon this card from your hand, then, if face-up cards are in both Field Zones, this card cannot be destroyed by battle or card effects this turn. You can only use this effect of \"Meowseclick\" once per turn. During your turn, the effects of the face-up card in your opponent's Field Zone are negated. During your opponent's turn, the effects of the face-up card in your Field Zone are negated.",
+                ct,
+            );
+            let eff1 = extract_board_aura_state_for_effect(
+                Some(&doc),
+                Some(&gist),
+                &steps,
+                Some(ct),
+                (0, 1),
+                None,
+                Some(gist.recipes[0].block_span),
+            );
+            assert!(
+                eff1.shields.len() == 1
+                    && eff1.shields[0].side == BoardSide::Player
+                    && eff1.shields[0].zone() == Some(DuelZone::MonsterZone)
+                    && eff1.shields[0].scope == AuraScope::SingleCard,
+                "Meowseclick Effect 1 must shield Player MonsterZone ONLY (no Field/S&T leak), got {:?}",
+                eff1.shields
+            );
+        }
+
+        // 16.2 Explicit on-field target zones: Pendulum Call, Dinoster Power, Gravekeeper's Supernaturalist
+        {
+            let ct = CardType::SPELL;
+            let (doc, gist, steps) = compile_with_gist(
+                "Pendulum Call",
+                "Discard 1 card; add 2 \"Magician\" Pendulum Monsters with different names from your Deck to your hand, also, until the end of your opponent's next turn after this card resolves, \"Magician\" cards in your Pendulum Zones cannot be destroyed by card effects. You can only activate 1 \"Pendulum Call\" per turn. You cannot activate this card if you activated a \"Magician\" monster's Pendulum Effect this turn.",
+                ct,
+            );
+            let eff1 = extract_board_aura_state_for_effect(
+                Some(&doc),
+                Some(&gist),
+                &steps,
+                Some(ct),
+                (0, 1),
+                None,
+                Some(gist.recipes[0].block_span),
+            );
+            assert!(
+                eff1.shields.len() == 1
+                    && eff1.shields[0].side == BoardSide::Player
+                    && eff1.shields[0].zone() == Some(DuelZone::SpellTrapZone),
+                "Pendulum Call must shield Player SpellTrapZone ONLY, got {:?}",
+                eff1.shields
+            );
+        }
+        {
+            let ct = CardType::MONSTER | CardType::FUSION | CardType::EFFECT;
+            let (doc, gist, steps) = compile_with_gist(
+                "Dinoster Power, the Mighty Dracoslayer",
+                "1 \"Dracoslayer\" Pendulum Monster + 1 Pendulum Monster\nMust first be Special Summoned (from your Extra Deck) by Tributing the above cards you control. Pendulum Monster Cards in your Monster Zones and Pendulum Zones cannot be destroyed by battle or your opponent's card effects. Once per turn: You can Special Summon 1 \"Dracoslayer\" Pendulum Monster from your hand or GY, but it cannot be used as a Fusion Material.",
+                ct,
+            );
+            let prot_recipe = gist
+                .recipes
+                .iter()
+                .find(|r| r.summary.contains("Cannot be destroyed"))
+                .expect("Dinoster Power protection recipe");
+            let aura = extract_board_aura_state_for_effect(
+                Some(&doc),
+                Some(&gist),
+                &steps,
+                Some(ct),
+                (0, 0),
+                None,
+                Some(prot_recipe.block_span),
+            );
+            assert!(
+                aura.shields
+                    .iter()
+                    .any(|s| s.side == BoardSide::Player && s.zone() == Some(DuelZone::MonsterZone))
+                    && aura.shields.iter().any(|s| {
+                        s.side == BoardSide::Player && s.zone() == Some(DuelZone::SpellTrapZone)
+                    }),
+                "Dinoster Power must shield BOTH Player MonsterZone and SpellTrapZone, got {:?}",
+                aura.shields
+            );
+        }
+        {
+            let ct = CardType::MONSTER | CardType::FUSION | CardType::EFFECT;
+            let (doc, gist, steps) = compile_with_gist(
+                "Gravekeeper's Supernaturalist",
+                "2 \"Gravekeeper's\" monsters\nGains ATK/DEF equal to the combined original Levels of the materials used for its Fusion Summon x 100. While \"Necrovalley\" is on the field, this card, and any card in your Field Zone, cannot be destroyed by card effects. During your Main Phase: You can activate this effect; during the End Phase of this turn, add 1 \"Gravekeeper's\" monster or 1 \"Necrovalley\" card from your Deck to your hand. You can only use this effect of \"Gravekeeper's Supernaturalist\" once per turn.",
+                ct,
+            );
+            let prot_recipe = gist
+                .recipes
+                .iter()
+                .find(|r| r.summary.contains("Cannot be destroyed"))
+                .expect("Gravekeeper's Supernaturalist protection recipe");
+            let aura = extract_board_aura_state_for_effect(
+                Some(&doc),
+                Some(&gist),
+                &steps,
+                Some(ct),
+                (0, 0),
+                None,
+                Some(prot_recipe.block_span),
+            );
+            assert!(
+                aura.shields.iter().any(|s| {
+                    s.side == BoardSide::Player
+                        && s.zone() == Some(DuelZone::MonsterZone)
+                        && s.scope == AuraScope::SingleCard
+                }) && aura.shields.iter().any(|s| {
+                    s.side == BoardSide::Player
+                        && s.zone() == Some(DuelZone::Field)
+                        && s.scope == AuraScope::EntireZone
+                }),
+                "Gravekeeper's Supernaturalist must shield BOTH Player MonsterZone (SingleCard) and Field (EntireZone), got {:?}",
+                aura.shields
+            );
+        }
+
+        // 16.3 Symmetric Field Zone / Field Spell protections: Necroworld Banshee & Malefic Stardust Dragon
+        {
+            let ct = CardType::MONSTER | CardType::EFFECT;
+            let (doc, gist, steps) = compile_with_gist(
+                "Necroworld Banshee",
+                "\"Zombie World\" in the Field Zone cannot be destroyed by card effects, also neither player can target it with card effects. (Quick Effect): You can banish this card from your field or GY; activate 1 \"Zombie World\" directly from your hand or Deck. You can only use this effect of \"Necroworld Banshee\" once per turn.",
+                ct,
+            );
+            let eff1 = extract_board_aura_state_for_effect(
+                Some(&doc),
+                Some(&gist),
+                &steps,
+                Some(ct),
+                (0, 0),
+                None,
+                Some(gist.recipes[0].block_span),
+            );
+            let expected = protection_bit(AuraProtectionKind::DestructionImmune)
+                | protection_bit(AuraProtectionKind::TargetImmune);
+            for side in [BoardSide::Player, BoardSide::Opponent] {
+                assert!(
+                    eff1.shields.iter().any(|s| {
+                        s.side == side
+                            && s.zone() == Some(DuelZone::Field)
+                            && (s.flags_mask & expected) == expected
+                    }),
+                    "Necroworld Banshee must emit DestructionImmune | TargetImmune on {side:?} Field, got {:?}",
+                    eff1.shields
+                );
+            }
+        }
+        {
+            let ct = CardType::MONSTER | CardType::EFFECT;
+            let (doc, gist, steps) = compile_with_gist(
+                "Malefic Stardust Dragon",
+                "Cannot be Normal Summoned or Set. Must be Special Summoned (from your hand) by banishing 1 \"Stardust Dragon\" from your Extra Deck. There can only be 1 \"Malefic\" monster on the field. Face-up Field Spells cannot be destroyed by card effects. Other monsters you control cannot declare an attack. If there is no face-up Field Spell on the field, destroy this card.",
+                ct,
+            );
+            let prot_recipe = gist
+                .recipes
+                .iter()
+                .find(|r| r.summary.contains("Cannot be destroyed"))
+                .expect("Malefic Stardust Dragon protection recipe");
+            let aura = extract_board_aura_state_for_effect(
+                Some(&doc),
+                Some(&gist),
+                &steps,
+                Some(ct),
+                (0, 0),
+                None,
+                Some(prot_recipe.block_span),
+            );
+            assert!(
+                aura.shields.len() == 2
+                    && aura
+                        .shields
+                        .iter()
+                        .all(|s| s.zone() == Some(DuelZone::Field))
+                    && aura.shields.iter().any(|s| s.side == BoardSide::Player)
+                    && aura.shields.iter().any(|s| s.side == BoardSide::Opponent),
+                "Malefic Stardust Dragon must shield BOTH Field Zones ONLY (no S/T leak), got {:?}",
+                aura.shields
+            );
+        }
+
+        // 16.4 Zebufera protasis-only destruction replacement expands to 3 on-field zones
+        {
+            let ct = CardType::MONSTER | CardType::LINK | CardType::EFFECT;
+            let (doc, gist, steps) = compile_with_gist(
+                "Zebufera, Vaalmonican Hallow Heathen",
+                "1 Effect Monster\nCannot be Link Summoned unless you have 3 or more Resonance Counters on Fiend Monster Card(s) in your Pendulum Zone. You can only Special Summon \"Zebufera, Vaalmonican Hallow Heathen\" once per turn. If a card(s) you control would be destroyed by battle or card effect, you can remove 3 Resonance Counters from your Pendulum Zone instead. Once per opponent's turn (Quick Effect): You can target 1 of your \"Vaalmonica\" Normal Spells/Traps that is banished or in your GY; apply that card's activation effect.",
+                ct,
+            );
+            let rep_recipe = gist
+                .recipes
+                .iter()
+                .find(|r| {
+                    r.summary.contains("Instead of destruction") || r.summary.contains("Remove")
+                })
+                .expect("Zebufera replacement recipe");
+            let aura = extract_board_aura_state_for_effect(
+                Some(&doc),
+                Some(&gist),
+                &steps,
+                Some(ct),
+                (0, 0),
+                None,
+                Some(rep_recipe.block_span),
+            );
+            for expected_zone in [
+                DuelZone::MonsterZone,
+                DuelZone::SpellTrapZone,
+                DuelZone::Field,
+            ] {
+                assert!(
+                    aura.shields.iter().any(|s| {
+                        s.side == BoardSide::Player
+                            && s.zone() == Some(expected_zone)
+                            && (s.flags_mask
+                                & protection_bit(AuraProtectionKind::DestructionReplacement))
+                                != 0
+                    }),
+                    "Zebufera must emit DestructionReplacement on Player {expected_zone:?}, got {:?}",
+                    aura.shields
+                );
+            }
+        }
+
+        // 16.5 Tenyi Spirit - Sahasrara merges EntireZone + MultiCardGroup into ONE shield
+        {
+            let ct = CardType::MONSTER | CardType::LINK | CardType::EFFECT;
+            let (doc, gist, steps) = compile_with_gist(
+                "Tenyi Spirit - Sahasrara",
+                "2+ Wyrm monsters\nWhile you control a face-up non-Effect Monster, monsters your opponent controls cannot target Effect Monsters for attacks, also your opponent cannot target Effect Monsters on the field with card effects. (Quick Effect): You can target 1 Effect Monster your opponent controls; Special Summon 1 \"Tenyi Spirit Token\" (Wyrm/LIGHT/Level 4/ATK ?/DEF 0). This Token's ATK becomes that targeted monster's original ATK. You can only use this effect of \"Tenyi Spirit - Sahasrara\" once per turn.",
+                ct,
+            );
+            let eff1 = extract_board_aura_state_for_effect(
+                Some(&doc),
+                Some(&gist),
+                &steps,
+                Some(ct),
+                (0, 0),
+                None,
+                Some(gist.recipes[0].block_span),
+            );
+            let expected = protection_bit(AuraProtectionKind::AttackTargetImmune)
+                | protection_bit(AuraProtectionKind::TargetImmune);
+            let player_shields: Vec<_> = eff1
+                .shields
+                .iter()
+                .filter(|s| s.side == BoardSide::Player && s.zone() == Some(DuelZone::MonsterZone))
+                .collect();
+            assert!(
+                player_shields.len() == 1 && (player_shields[0].flags_mask & expected) == expected,
+                "Tenyi Spirit - Sahasrara must merge Player MonsterZone into 1 unified shield (NO TARGET • ATK), got {:?}",
+                eff1.shields
+            );
+        }
+
+        // 16.6 Armed Dragon Thunder LV10 Bullet 2 has ClausePolarity::Protection
+        {
+            let ct = CardType::MONSTER | CardType::EFFECT;
+            let (doc, _gist, _steps) = compile_with_gist(
+                "Armed Dragon Thunder LV10",
+                "If this card was Special Summoned by the effect of an \"Armed Dragon\" monster, it gains the following effects based on its ATK.\n● 1+: Its name becomes \"Armed Dragon LV10\".\n● 10+: Control of it cannot switch.\n● 100+: Cannot be destroyed by battle.",
+                ct,
+            );
+            let ctrl_sub = doc
+                .monster_blocks
+                .iter()
+                .flat_map(|b| match b {
+                    Block::NumberedEffect { bullets, .. } => bullets.as_slice(),
+                    _ => &[],
+                })
+                .flat_map(|bul| bul.all_sentences())
+                .flat_map(|s| s.resolution.sub_clauses.iter())
+                .find(|sc| sc.is_control_switch_immune)
+                .expect("Armed Dragon Thunder LV10 ControlSwitchImmune sub-clause");
+            assert_eq!(ctrl_sub.polarity, ClausePolarity::Protection);
+        }
+
+        // 16.7 & 15.1 Spell/Trap summon/attack-window Unrespondable (no false ActivationLock)
+        for (name, ct, desc, expect_temp) in [
+            (
+                "LaSolfachord Angelia",
+                CardType::MONSTER | CardType::PENDULUM | CardType::EFFECT,
+                "[ Pendulum Effect ]\nYour opponent cannot activate a Spell/Trap Card, or monster effect, when your \"Solfachord\" Pendulum Monster(s) is Pendulum Summoned.\n----------------------------------------\n[ Monster Effect ]\nWhile you have an odd Pendulum Scale in your Pendulum Zone, if your \"Solfachord\" Pendulum Monster attacks, your opponent cannot activate Spell/Trap Cards or effects until the end of the Damage Step.",
+                false,
+            ),
+            (
+                "Inzektor Axe - Zektahawk",
+                CardType::SPELL | CardType::EQUIP,
+                "Equip only to an \"Inzektor\" monster. It gains 1000 ATK. When the equipped monster declares an attack, your opponent cannot activate Spell/Trap Cards.",
+                false,
+            ),
+            (
+                "Gishki Vanity",
+                CardType::MONSTER | CardType::EFFECT,
+                "During your Main Phase: You can discard this card; this turn, your opponent cannot activate Spells, Traps, Spell/Trap effects, or Monster Card effects when a \"Gishki\" monster is Ritual Summoned, or when a \"Gishki\" Ritual Spell Card is activated.",
+                true,
+            ),
+        ] {
+            let (doc, gist, steps) = compile_with_gist(name, desc, ct);
+            let target_span = if name == "Inzektor Axe - Zektahawk" {
+                gist.recipes.last().unwrap().block_span
+            } else {
+                gist.recipes[0].block_span
+            };
+            let aura = extract_board_aura_state_for_effect(
+                Some(&doc),
+                Some(&gist),
+                &steps,
+                Some(ct),
+                (0, 0),
+                None,
+                Some(target_span),
+            );
+            assert!(
+                aura.rule_modifiers
+                    .contains(&AuraRuleModifierKind::Unrespondable),
+                "{name} must emit AuraRuleModifierKind::Unrespondable, got {:?}",
+                aura.rule_modifiers
+            );
+            assert!(
+                !aura
+                    .locks
+                    .iter()
+                    .any(|l| l.kind == AuraFloodgateKind::ActivationLock),
+                "{name} must emit ZERO ActivationLock floodgates, got {:?}",
+                aura.locks
+            );
+            if expect_temp {
+                assert_eq!(
+                    aura.rule_modifier_expiry(AuraRuleModifierKind::Unrespondable),
+                    Some(DurationExpirySpec::EndOfCurrentTurn),
+                    "{name} Unrespondable must carry EndOfCurrentTurn expiry"
+                );
+            }
+        }
+
+        // === Ticket 5ao.13 (Critic B) ===
+        // 13.2 Cosmic Slicer Zer'oll Effect 1 locks Opponent MonsterZone ONLY
+        {
+            let ct = CardType::MONSTER | CardType::LINK | CardType::EFFECT;
+            let (doc, gist, steps) = compile_with_gist(
+                "Cosmic Slicer Zer'oll",
+                "2+ Reptile monsters\nMonsters your opponent controls with A-Counters are changed to Defense Position, also neither player can activate their effects. You can only use each of the following effects of \"Cosmic Slicer Zer'oll\" once per turn. If this card is Link Summoned: You can add 1 card from your Deck to your hand that has an effect that places A-Counter(s).",
+                ct,
+            );
+            let eff1 = extract_board_aura_state_for_effect(
+                Some(&doc),
+                Some(&gist),
+                &steps,
+                Some(ct),
+                (0, 0),
+                None,
+                Some(gist.recipes[0].block_span),
+            );
+            assert!(
+                eff1.locks.len() == 1
+                    && eff1.locks[0].kind == AuraFloodgateKind::ActivationLock
+                    && eff1.locks[0].side == BoardSide::Opponent
+                    && eff1.locks[0].zone == DuelZone::MonsterZone,
+                "Cosmic Slicer Zer'oll Effect 1 must lock Opp MonsterZone ONLY, got {:?}",
+                eff1.locks
+            );
+        }
+
+        // 13.3 Physical Zone Locks: Number 57, Springans Blast!, Zany Zebra, Prometeor
+        {
+            let ct = CardType::MONSTER | CardType::XYZ | CardType::EFFECT;
+            let (doc, gist, steps) = compile_with_gist(
+                "Number 57: Tri-Head Dust Dragon",
+                "3 Level 4 monsters\nWhen this card is Special Summoned: You can target 1 monster your opponent controls; this card gains ATK equal to that monster's current ATK. If your opponent controls more cards than you do: You can detach 1 material from this card, then choose 1 unused Main Monster Zone or Spell & Trap Zone; this card gains this effect.\n● That unused zone cannot be used.",
+                ct,
+            );
+            let eff2 = extract_board_aura_state_for_effect(
+                Some(&doc),
+                Some(&gist),
+                &steps,
+                Some(ct),
+                (gist.recipes[1].step_start, 1),
+                None,
+                Some(gist.recipes[1].block_span),
+            );
+            for side in [BoardSide::Player, BoardSide::Opponent] {
+                for zone in [DuelZone::MonsterZone, DuelZone::SpellTrapZone] {
+                    assert!(
+                        eff2.locks.iter().any(|l| {
+                            l.kind == AuraFloodgateKind::ZoneLock
+                                && l.side == side
+                                && l.zone == zone
+                        }),
+                        "Number 57 Effect 2 must emit ZoneLock on {side:?} {zone:?}, got {:?}",
+                        eff2.locks
+                    );
+                }
+            }
+        }
+        {
+            let ct = CardType::TRAP;
+            let (doc, gist, steps) = compile_with_gist(
+                "Springans Blast!",
+                "If you control a \"Springans\" monster: Choose 1 opponent's Main Monster Zone; if a monster is face-up in that zone, during this turn, it cannot attack directly, also its effects are negated. If no monster is in that zone, it cannot be used this turn. If you control a Fusion Monster that lists \"Fallen of Albaz\" as material, you can choose 2 zones instead. You can only activate 1 \"Springans Blast!\" per turn.",
+                ct,
+            );
+            let eff1 = extract_board_aura_state_for_effect(
+                Some(&doc),
+                Some(&gist),
+                &steps,
+                Some(ct),
+                (0, 0),
+                None,
+                Some(gist.recipes[0].block_span),
+            );
+            assert!(
+                !eff1
+                    .locks
+                    .iter()
+                    .any(|l| l.kind == AuraFloodgateKind::ZoneLock),
+                "Springans Blast! Effect 1 must NOT emit ZoneLock, got {:?}",
+                eff1.locks
+            );
+            assert!(
+                eff1.locks.iter().any(|l| {
+                    l.kind == AuraFloodgateKind::AttackLock && l.side == BoardSide::Opponent
+                }),
+                "Springans Blast! Effect 1 must emit Opponent AttackLock, got {:?}",
+                eff1.locks
+            );
+            let eff2 = extract_board_aura_state_for_effect(
+                Some(&doc),
+                Some(&gist),
+                &steps,
+                Some(ct),
+                (0, 0),
+                None,
+                Some(gist.recipes[1].block_span),
+            );
+            assert!(
+                eff2.locks.len() == 1
+                    && eff2.locks[0].kind == AuraFloodgateKind::ZoneLock
+                    && eff2.locks[0].side == BoardSide::Opponent
+                    && eff2.locks[0].zone == DuelZone::MonsterZone,
+                "Springans Blast! Effect 2 must lock Opp MonsterZone ONLY, got {:?}",
+                eff2.locks
+            );
+        }
+        {
+            let ct = CardType::MONSTER | CardType::PENDULUM | CardType::EFFECT;
+            let (doc, gist, steps) = compile_with_gist(
+                "Zany Zebra",
+                "[ Pendulum Effect ]\nOnce per turn, during your Main Phase, if this card was activated this turn: You can choose 1 unused Main Monster Zone or Spell & Trap Zone; while this card is in the Pendulum Zone, that chosen Zone cannot be used.\n----------------------------------------\n[ Monster Effect ]\nIf this card is Normal or Special Summoned: You can choose 1 unused Main Monster Zone or Spell & Trap Zone; while this card is face-up in the Monster Zone, that Zone cannot be used.",
+                ct,
+            );
+            for (label, recipe) in [("P1", &gist.recipes[0]), ("M1", &gist.recipes[1])] {
+                let aura = extract_board_aura_state_for_effect(
+                    Some(&doc),
+                    Some(&gist),
+                    &steps,
+                    Some(ct),
+                    (0, 0),
+                    None,
+                    Some(recipe.block_span),
+                );
+                assert!(
+                    aura.locks.iter().any(|l| {
+                        l.kind == AuraFloodgateKind::ZoneLock && l.zone == DuelZone::MonsterZone
+                    }) && aura.locks.iter().any(|l| {
+                        l.kind == AuraFloodgateKind::ZoneLock && l.zone == DuelZone::SpellTrapZone
+                    }),
+                    "Zany Zebra {label} must lock BOTH MonsterZone and SpellTrapZone, got {:?}",
+                    aura.locks
+                );
+            }
+        }
+        {
+            let ct = CardType::MONSTER | CardType::EFFECT;
+            let (doc, gist, steps) = compile_with_gist(
+                "Prometeor, the Burning Star",
+                "When this attacking card destroys a monster in your opponent's Main Monster Zone: You can discard 1 card; this card can attack again in a row, also the zone that monster was in cannot be used until the end of the next turn.",
+                ct,
+            );
+            let aura = extract_board_aura_state(Some(&doc), Some(&gist), &steps, Some(ct), (0, 1));
+            assert!(
+                aura.locks.len() == 1
+                    && aura.locks[0].kind == AuraFloodgateKind::ZoneLock
+                    && aura.locks[0].side == BoardSide::Opponent
+                    && aura.locks[0].zone == DuelZone::MonsterZone
+                    && aura.locks[0].locked_slot_count == 1,
+                "Prometeor must lock Opp MonsterZone (x1) ONLY, got {:?}",
+                aura.locks
+            );
+        }
+
+        // 13.4 MaterialLock classification: Aiza, Gnomaterial, CONTAIN!
+        {
+            let ct = CardType::MONSTER | CardType::EFFECT;
+            let (doc, gist, steps) = compile_with_gist(
+                "Aiza the Dragoness of Deranged Devotion",
+                "If this card is Special Summoned: You can place 1 Deranged Counter on 1 face-up monster your opponent controls, and it cannot be used as material for a Fusion, Synchro, Xyz, or Link Summon while it has that counter.",
+                ct,
+            );
+            let aura = extract_board_aura_state(Some(&doc), Some(&gist), &steps, Some(ct), (0, 1));
+            assert!(
+                aura.locks.iter().any(|l| {
+                    l.kind == AuraFloodgateKind::MaterialLock
+                        && l.side == BoardSide::Opponent
+                        && l.zone == DuelZone::MonsterZone
+                }) && !aura
+                    .locks
+                    .iter()
+                    .any(|l| l.kind == AuraFloodgateKind::SummonLock),
+                "Aiza must emit Opponent MaterialLock and ZERO SummonLock, got {:?}",
+                aura.locks
+            );
+        }
+        for (name, ct, desc, use_last_recipe) in [
+            (
+                "Gnomaterial",
+                CardType::MONSTER | CardType::EFFECT,
+                "If your opponent Special Summons a monster(s) while you control no cards: You can discard this card, then target 1 face-up monster your opponent controls; this turn, that monster cannot be Tributed, or used as material for a Fusion, Synchro, Xyz, or Link Summon. You can only use this effect of \"Gnomaterial\" once per turn.",
+                false,
+            ),
+            (
+                "CONTAIN!",
+                CardType::TRAP,
+                "(This card is always treated as a \"Rescue-ACE\" card.)\nIf you control a \"Rescue-ACE\" monster: Target 1 Effect Monster your opponent controls; this turn, that Effect Monster cannot attack, also its effects are negated. If you control \"Rescue-ACE Hydrant\" at resolution of this effect, that monster also cannot be used as material for a Fusion, Synchro, Xyz, or Link Summon this turn.",
+                true,
+            ),
+        ] {
+            let (doc, gist, steps) = compile_with_gist(name, desc, ct);
+            let target_span = if use_last_recipe {
+                gist.recipes.last().map(|r| r.block_span)
+            } else {
+                gist.recipes.first().map(|r| r.block_span)
+            };
+            let aura = extract_board_aura_state_for_effect(
+                Some(&doc),
+                Some(&gist),
+                &steps,
+                Some(ct),
+                if use_last_recipe { (0, 0) } else { (0, 1) },
+                None,
+                target_span,
+            );
+            assert!(
+                aura.locks.iter().any(|l| {
+                    l.kind == AuraFloodgateKind::MaterialLock
+                        && l.side == BoardSide::Opponent
+                        && l.zone == DuelZone::MonsterZone
+                }),
+                "{name} must emit Opponent MaterialLock, got {:?}",
+                aura.locks
+            );
+        }
+
+        // === Ticket 5ao.15 (Critic C) ===
+        // 15.2 GY -> Banished replacement redirects: Bazoo, Winged Kuriboh LV9, Tatsunecro
+        for (name, ct, desc) in [
+            (
+                "Bazoo the Soul-Devourer",
+                CardType::MONSTER | CardType::XYZ | CardType::EFFECT,
+                "3 Level 4 monsters\nAny Xyz Material detached from a monster is banished instead of going to the GY. Once per Chain, if a Monster Card(s) is sent to the GY (except during the Damage Step): You can detach 1 material from this card.",
+            ),
+            (
+                "Winged Kuriboh LV9",
+                CardType::MONSTER | CardType::EFFECT,
+                "Activate only as Chain Link 3 or higher (Quick Effect): You can Special Summon this card from your hand. Spell Cards that have been activated are banished instead of being sent to the GY.",
+            ),
+            (
+                "Tatsunecro",
+                CardType::MONSTER | CardType::EFFECT | CardType::TUNER,
+                "If this Normal Summoned/Set monster would be used as Synchro Material, 1 monster in your hand can be used as 1 of the other materials. If you do this, all materials for that Summon are banished instead of being sent to the GY. You cannot Special Summon monsters, except Zombie monsters.",
+            ),
+        ] {
+            let (doc, gist, steps) = compile_with_gist(name, desc, ct);
+            let aura = extract_board_aura_state(Some(&doc), Some(&gist), &steps, Some(ct), (0, 0));
+            assert!(
+                aura.redirects
+                    .iter()
+                    .any(|r| r.dest == AuraRedirectDest::Banished),
+                "{name} must emit AuraRedirectDest::Banished redirect, got {:?}",
+                aura.redirects
+            );
+            assert!(
+                !aura
+                    .locks
+                    .iter()
+                    .any(|l| l.kind == AuraFloodgateKind::BanishLock),
+                "{name} must emit ZERO BanishLock floodgates, got {:?}",
+                aura.locks
+            );
+        }
+
+        // 15.4 Third-person ExtraNormalSummon: Brain Research Lab & Gouki Thunder Ogre
+        for (name, ct, desc) in [
+            (
+                "Brain Research Lab",
+                CardType::SPELL | CardType::FIELD,
+                "If you would pay an amount of LP not greater than your current LP to activate a Psychic monster's effect on your field, you can place 1 Psychic Counter on this card instead of paying LP. During their Main Phase, the turn player can Normal Summon 1 Psychic monster in addition to their Normal Summon/Set. (They can only gain this effect once per turn.)",
+            ),
+            (
+                "Gouki Thunder Ogre",
+                CardType::MONSTER | CardType::LINK | CardType::EFFECT,
+                "2+ \"Gouki\" monsters\nIf a monster(s) this card points to is destroyed by battle or card effect: You can make this card gain 400 ATK. The turn player applies the following effect while this monster is on the field.\n● During their Main Phase, they can Normal Summon 1 monster from their hand to their zone this card points to, in addition to their Normal Summon/Set. (They can only gain this effect once per turn.)",
+            ),
+        ] {
+            let (doc, gist, steps) = compile_with_gist(name, desc, ct);
+            let eff1 = extract_board_aura_state_for_effect(
+                Some(&doc),
+                Some(&gist),
+                &steps,
+                Some(ct),
+                (0, 1),
+                None,
+                Some(gist.recipes[0].block_span),
+            );
+            assert!(
+                !eff1
+                    .rule_modifiers
+                    .contains(&AuraRuleModifierKind::ExtraNormalSummon),
+                "{name} Effect 1 must NOT leak ExtraNormalSummon, got {:?}",
+                eff1.rule_modifiers
+            );
+            let eff2 = extract_board_aura_state_for_effect(
+                Some(&doc),
+                Some(&gist),
+                &steps,
+                Some(ct),
+                (0, 0),
+                None,
+                Some(gist.recipes[1].block_span),
+            );
+            assert!(
+                eff2.rule_modifiers
+                    .contains(&AuraRuleModifierKind::ExtraNormalSummon),
+                "{name} Effect 2 must emit ExtraNormalSummon, got {:?}",
+                eff2.rule_modifiers
+            );
+        }
+
+        // === Ticket 5ao.14 (Critic D) ===
+        // 14.1 Mikanko Fire Dance Effect 2 shields Player MonsterZone (not Opponent)
+        {
+            let ct = CardType::SPELL | CardType::EQUIP;
+            let (doc, gist, steps) = compile_with_gist(
+                "Mikanko Fire Dance",
+                "Special Summon 1 \"Mikanko\" monster from your hand or GY, and if you do, equip it with this card, then you can Special Summon 1 monster from your opponent's GY to their field, but negate its effects. The equipped monster cannot be destroyed by card effects. You can only activate 1 \"Mikanko Fire Dance\" per turn.",
+                ct,
+            );
+            let eff2 = extract_board_aura_state_for_effect(
+                Some(&doc),
+                Some(&gist),
+                &steps,
+                Some(ct),
+                (0, 0),
+                None,
+                Some(gist.recipes[1].block_span),
+            );
+            assert!(
+                eff2.shields.len() == 1
+                    && eff2.shields[0].side == BoardSide::Player
+                    && eff2.shields[0].zone() == Some(DuelZone::MonsterZone)
+                    && (eff2.shields[0].flags_mask
+                        & protection_bit(AuraProtectionKind::DestructionImmune))
+                        != 0,
+                "Mikanko Fire Dance Effect 2 must shield Player MonsterZone ONLY, got {:?}",
+                eff2.shields
+            );
+        }
+
+        // 14.4 Coordinated TributeImmune: Grief Tablet, Mind Control, Xyz Dimension Splash
+        {
+            let ct = CardType::SPELL | CardType::EQUIP;
+            let (doc, gist, steps) = compile_with_gist(
+                "Grief Tablet",
+                "(This card is always treated as a \"Wedju\" card.)\nThe equipped monster cannot attack or be Tributed, also its effects are negated.",
+                ct,
+            );
+            let aura = extract_board_aura_state(Some(&doc), Some(&gist), &steps, Some(ct), (0, 0));
+            assert!(
+                aura.locks.iter().any(|l| {
+                    l.kind == AuraFloodgateKind::AttackLock && l.scope == AuraScope::SingleCard
+                }),
+                "Grief Tablet must emit SingleCard AttackLock, got {:?}",
+                aura.locks
+            );
+            assert!(
+                aura.shields.iter().any(|s| {
+                    s.scope == AuraScope::SingleCard
+                        && (s.flags_mask & protection_bit(AuraProtectionKind::TributeImmune)) != 0
+                }),
+                "Grief Tablet must emit SingleCard TributeImmune, got {:?}",
+                aura.shields
+            );
+        }
+        for (name, ct, desc) in [
+            (
+                "Mind Control",
+                CardType::SPELL,
+                "Target 1 monster your opponent controls; until the End Phase, take control of that target, but it cannot declare an attack or be Tributed.",
+            ),
+            (
+                "Xyz Dimension Splash",
+                CardType::TRAP,
+                "If this Set card is banished: You can Special Summon 2 Level 8 WATER monsters from your Deck. Their effects are negated, also they cannot declare an attack or be Tributed.",
+            ),
+        ] {
+            let (doc, gist, steps) = compile_with_gist(name, desc, ct);
+            let aura = extract_board_aura_state(Some(&doc), Some(&gist), &steps, Some(ct), (0, 1));
+            assert!(
+                aura.shields.iter().any(|s| {
+                    s.side == BoardSide::Player
+                        && s.zone() == Some(DuelZone::MonsterZone)
+                        && (s.flags_mask & protection_bit(AuraProtectionKind::TributeImmune)) != 0
+                }),
+                "{name} must emit Player MonsterZone TributeImmune shield, got {:?}",
+                aura.shields
+            );
+            assert!(
+                !aura.shields.iter().any(|s| s.side == BoardSide::Opponent),
+                "{name} must NOT emit Opponent-side TributeImmune shield, got {:?}",
+                aura.shields
+            );
+            if name == "Mind Control" {
+                assert!(
+                    aura.locks.iter().any(|l| {
+                        l.kind == AuraFloodgateKind::AttackLock
+                            && l.side == BoardSide::Player
+                            && l.zone == DuelZone::MonsterZone
+                            && l.scope == AuraScope::SingleCard
+                            && l.is_self_lock
+                    }),
+                    "Mind Control must emit Player SingleCard self AttackLock, got {:?}",
+                    aura.locks
+                );
+                assert!(
+                    !aura.locks.iter().any(|l| l.side == BoardSide::Opponent),
+                    "Mind Control must NOT emit Opponent-side AttackLock, got {:?}",
+                    aura.locks
+                );
+            }
+        }
+
+        // 14.5 "Your other monsters cannot attack" -> Player Self-Lock (Topologic Bomber Dragon & Air Cracking Storm)
+        for (name, ct, desc, recipe_idx) in [
+            (
+                "Topologic Bomber Dragon",
+                CardType::MONSTER | CardType::LINK | CardType::EFFECT,
+                "2+ Effect Monsters\nIf another monster is Special Summoned to a zone a Link Monster points to, while this monster is on the field: Destroy all monsters in the Main Monster Zones, also your other monsters cannot attack for the rest of this turn. After damage calculation, if this card attacked an opponent's monster: Inflict damage to your opponent equal to that monster's original ATK.",
+                0usize,
+            ),
+            (
+                "Air Cracking Storm",
+                CardType::SPELL | CardType::EQUIP,
+                "Equip only to a Machine monster. When that attacking monster destroys your opponent's monster by battle: You can activate this effect; it can make a second attack during this Battle Phase. Your other monsters cannot attack the turn you activate this effect.",
+                0usize,
+            ),
+        ] {
+            let (doc, gist, steps) = compile_with_gist(name, desc, ct);
+            let aura = extract_board_aura_state_for_effect(
+                Some(&doc),
+                Some(&gist),
+                &steps,
+                Some(ct),
+                (0, 1),
+                None,
+                Some(gist.recipes[recipe_idx].block_span),
+            );
+            assert!(
+                aura.locks.iter().any(|l| {
+                    l.is_self_lock
+                        && l.side == BoardSide::Player
+                        && l.zone == DuelZone::MonsterZone
+                        && l.kind == AuraFloodgateKind::AttackLock
+                }) && !aura.locks.iter().any(|l| l.side == BoardSide::Opponent),
+                "{name} must emit Player-only self AttackLock (ZERO Opponent lock), got {:?}",
+                aura.locks
+            );
+        }
+    }
+
+    #[test]
+    fn epic_5ao_iter5_ticket17_critic_a_invariants() {
+        fn find_rep_recipe<'a>(
+            doc: &CardDocument,
+            gist: &'a CardGist,
+        ) -> &'a crate::gist::EffectRecipe {
+            let rep_span = doc
+                .pendulum_blocks
+                .iter()
+                .chain(doc.monster_blocks.iter())
+                .find_map(|b| match b {
+                    Block::NumberedEffect {
+                        span,
+                        sentences,
+                        bullets,
+                        ..
+                    } if sentences
+                        .iter()
+                        .chain(bullets.iter().flat_map(|bl| bl.all_sentences()))
+                        .any(|s| s.is_destruction_replacement) =>
+                    {
+                        Some(*span)
+                    }
+                    _ => None,
+                })
+                .expect("expected a block with is_destruction_replacement");
+            gist.recipes
+                .iter()
+                .find(|r| r.block_span == rep_span)
+                .expect("expected an EffectRecipe matching the destruction-replacement block")
+        }
+
+        // 17.1 FaSolfachord Fancia: leading "While ... in your Pendulum Zone" must NOT hijack
+        // protected zone set; "Pendulum Monster" -> Player MonsterZone ONLY, MultiCardGroup.
+        {
+            let ct = CardType::MONSTER | CardType::PENDULUM | CardType::EFFECT;
+            let (doc, gist, steps) = compile_with_gist(
+                "FaSolfachord Fancia",
+                "[ Pendulum Effect ]\nPendulum Summons of your \"Solfachord\" Pendulum Monsters cannot be negated.\n----------------------------------------\n[ Monster Effect ]\nWhile you have an odd Pendulum Scale in your Pendulum Zone, if your \"Solfachord\" Pendulum Monster would be destroyed by battle, you can destroy this card instead. During your Main Phase: You can add 1 \"Solfachord\" Pendulum Monster from your Deck to your Extra Deck face-up, except \"FaSolfachord Fancia\". You can only use this effect of \"FaSolfachord Fancia\" once per turn.",
+                ct,
+            );
+            let mon_rep = find_rep_recipe(&doc, &gist);
+            let aura = extract_board_aura_state_for_effect(
+                Some(&doc),
+                Some(&gist),
+                &steps,
+                Some(ct),
+                (0, 0),
+                None,
+                Some(mon_rep.block_span),
+            );
+            assert!(
+                aura.shields.len() == 1
+                    && aura.shields[0].side == BoardSide::Player
+                    && aura.shields[0].zone() == Some(DuelZone::MonsterZone)
+                    && aura.shields[0].scope == AuraScope::MultiCardGroup
+                    && (aura.shields[0].flags_mask
+                        & protection_bit(AuraProtectionKind::DestructionReplacement))
+                        != 0,
+                "FaSolfachord Fancia must shield ONLY Player MonsterZone as MultiCardGroup, got {:?}",
+                aura.shields
+            );
+        }
+
+        // 17.1b ReSolfachord Dreamia: leading "While ... in your Pendulum Zone" stripped;
+        // "Pendulum Monster Card(s)" -> Player MonsterZone AND SpellTrapZone, MultiCardGroup.
+        {
+            let ct = CardType::MONSTER | CardType::PENDULUM | CardType::EFFECT;
+            let (doc, gist, steps) = compile_with_gist(
+                "ReSolfachord Dreamia",
+                "[ Pendulum Effect ]\nPendulum Summons of your \"Solfachord\" Pendulum Monsters cannot be negated.\n----------------------------------------\n[ Monster Effect ]\nWhile you have an odd Pendulum Scale in your Pendulum Zone, if a \"Solfachord\" Pendulum Monster Card(s) you control would be destroyed by your opponent's card effect, you can destroy this card instead of 1 of those cards. If you control a \"Solfachord\" card in your Pendulum Zone: You can Special Summon this card from your hand. You can only use this effect of \"ReSolfachord Dreamia\" once per turn.",
+                ct,
+            );
+            let mon_rep = find_rep_recipe(&doc, &gist);
+            let aura = extract_board_aura_state_for_effect(
+                Some(&doc),
+                Some(&gist),
+                &steps,
+                Some(ct),
+                (0, 0),
+                None,
+                Some(mon_rep.block_span),
+            );
+            for expected_zone in [DuelZone::MonsterZone, DuelZone::SpellTrapZone] {
+                assert!(
+                    aura.shields.iter().any(|s| {
+                        s.side == BoardSide::Player
+                            && s.zone() == Some(expected_zone)
+                            && s.scope == AuraScope::MultiCardGroup
+                            && (s.flags_mask
+                                & protection_bit(AuraProtectionKind::DestructionReplacement))
+                                != 0
+                    }),
+                    "ReSolfachord Dreamia must emit MultiCardGroup DestructionReplacement on Player {expected_zone:?}, got {:?}",
+                    aura.shields
+                );
+            }
+            assert_eq!(
+                aura.shields.len(),
+                2,
+                "ReSolfachord Dreamia must emit exactly 2 shields (MMZ + S/T), got {:?}",
+                aura.shields
+            );
+        }
+
+        // 17.2 Timestar Magician & Fire King Sanctuary: non-self zone-qualified replacements
+        // must classify as MultiCardGroup (never SingleCard / THIS CARD).
+        {
+            let ct = CardType::MONSTER | CardType::XYZ | CardType::EFFECT;
+            let (doc, gist, steps) = compile_with_gist(
+                "Timestar Magician",
+                "2 Level 4 \"Magician\" Pendulum Monsters\nMust first be Xyz Summoned with the above Xyz Materials. Once per turn: You can detach 1 Xyz Material from this card; add to your hand, 1 DARK Spellcaster-Type monster from your Deck, Graveyard, or face-up from your Extra Deck. Once per turn, if a Pendulum Monster Card(s) in your Monster Zone or Pendulum Zone would be destroyed by battle or card effect, you can send 1 Spellcaster-Type monster from your Deck to the Graveyard instead.",
+                ct,
+            );
+            let rep_recipe = find_rep_recipe(&doc, &gist);
+            let aura = extract_board_aura_state_for_effect(
+                Some(&doc),
+                Some(&gist),
+                &steps,
+                Some(ct),
+                (0, 0),
+                None,
+                Some(rep_recipe.block_span),
+            );
+            for expected_zone in [DuelZone::MonsterZone, DuelZone::SpellTrapZone] {
+                assert!(
+                    aura.shields.iter().any(|s| {
+                        s.side == BoardSide::Player
+                            && s.zone() == Some(expected_zone)
+                            && s.scope == AuraScope::MultiCardGroup
+                            && (s.flags_mask
+                                & protection_bit(AuraProtectionKind::DestructionReplacement))
+                                != 0
+                    }),
+                    "Timestar Magician must emit MultiCardGroup DestructionReplacement on Player {expected_zone:?}, got {:?}",
+                    aura.shields
+                );
+            }
+            assert!(
+                aura.shields
+                    .iter()
+                    .all(|s| s.scope != AuraScope::SingleCard),
+                "Timestar Magician must NOT emit SingleCard shields, got {:?}",
+                aura.shields
+            );
+        }
+        {
+            let ct = CardType::SPELL | CardType::CONTINUOUS;
+            let (doc, gist, steps) = compile_with_gist(
+                "Fire King Sanctuary",
+                "When this card is activated: You can place 1 \"Fire King Island\" from your Deck face-up in your Field Zone. Once per turn, if a card in your Field Zone would be destroyed by card effect, you can destroy 1 FIRE monster in your hand or face-up field instead. Once per turn, if your opponent Special Summons a monster(s), you can: Immediately after this effect resolves, Xyz Summon 1 FIRE Xyz Monster using only \"Fire King\" monsters you control. You can only activate 1 \"Fire King Sanctuary\" per turn.",
+                ct,
+            );
+            let rep_recipe = find_rep_recipe(&doc, &gist);
+            let aura = extract_board_aura_state_for_effect(
+                Some(&doc),
+                Some(&gist),
+                &steps,
+                Some(ct),
+                (0, 0),
+                None,
+                Some(rep_recipe.block_span),
+            );
+            assert!(
+                aura.shields.len() == 1
+                    && aura.shields[0].side == BoardSide::Player
+                    && aura.shields[0].zone() == Some(DuelZone::Field)
+                    && aura.shields[0].scope == AuraScope::MultiCardGroup
+                    && (aura.shields[0].flags_mask
+                        & protection_bit(AuraProtectionKind::DestructionReplacement))
+                        != 0,
+                "Fire King Sanctuary must shield Player Field Zone as MultiCardGroup, got {:?}",
+                aura.shields
+            );
+        }
+
+        // 17.3 Symmetric "on the field would be destroyed" -> BOTH Player & Opponent MonsterZone
+        // (Lost World & Defender, the Magical Knight)
+        for (name, ct, desc) in [
+            (
+                "Lost World",
+                CardType::SPELL | CardType::FIELD,
+                "All monsters on the field lose 500 ATK/DEF, except Dinosaur monsters. Once per turn, if a Dinosaur monster is Normal or Special Summoned (except during the Damage Step): You can Special Summon 1 \"Jurraegg Token\" (Dinosaur/EARTH/Level 1/ATK 0/DEF 0) to your opponent's field in Defense Position. While your opponent controls a Token, they cannot target monsters on the field with card effects, except Tokens. Once per turn, if a Normal Monster(s) on the field would be destroyed by battle or card effect, you can destroy that many Dinosaur monsters in your hand and/or Deck instead.",
+            ),
+            (
+                "Defender, the Magical Knight",
+                CardType::MONSTER | CardType::EFFECT,
+                "If this card is Normal Summoned: Place 1 Spell Counter on it (max. 1). Once per turn, if a Spellcaster monster(s) on the field would be destroyed, you can remove 1 Spell Counter from your field for each of those monsters instead.",
+            ),
+        ] {
+            let (doc, gist, steps) = compile_with_gist(name, desc, ct);
+            let rep_recipe = find_rep_recipe(&doc, &gist);
+            let aura = extract_board_aura_state_for_effect(
+                Some(&doc),
+                Some(&gist),
+                &steps,
+                Some(ct),
+                (0, 0),
+                None,
+                Some(rep_recipe.block_span),
+            );
+            for expected_side in [BoardSide::Player, BoardSide::Opponent] {
+                assert!(
+                    aura.shields.iter().any(|s| {
+                        s.side == expected_side
+                            && s.zone() == Some(DuelZone::MonsterZone)
+                            && s.scope == AuraScope::MultiCardGroup
+                            && (s.flags_mask
+                                & protection_bit(AuraProtectionKind::DestructionReplacement))
+                                != 0
+                    }),
+                    "{name} must emit symmetric MultiCardGroup DestructionReplacement on {expected_side:?} MonsterZone, got {:?}",
+                    aura.shields
+                );
+            }
+        }
+
+        // 17.4 Taotie, Shadow of the Yang Zing: "Possession of ... cannot switch" -> isolated
+        // Passive tab emitting ControlSwitchImmune without leaking into Effects 1 or 2.
+        {
+            let ct = CardType::MONSTER | CardType::EFFECT;
+            let (doc, gist, steps) = compile_with_gist(
+                "Taotie, Shadow of the Yang Zing",
+                "When this card you control is destroyed by battle or card effect and sent to your Graveyard: You can Special Summon 1 \"Yang Zing\" monster from your Deck in Defense Position, except \"Taotie, Shadow of the Yang Zing\". You can only use this effect of \"Taotie, Shadow of the Yang Zing\" once per turn. Once per turn, during your opponent's Main Phase or Battle Phase, you can: Immediately after this effect resolves, Synchro Summon 1 Synchro Monster, using only \"Yang Zing\" monsters you control (this is a Quick Effect). Possession of a Synchro Monster on the field that used this card as a Synchro Material cannot switch.",
+                ct,
+            );
+            assert!(
+                gist.recipes.len() >= 3,
+                "Taotie must expose 3 effect recipes (GY trigger, Quick Synchro, Passive ControlSwitchImmune), got {:?}",
+                gist.recipes
+            );
+            for (idx, rec) in gist.recipes.iter().take(2).enumerate() {
+                let aura = extract_board_aura_state_for_effect(
+                    Some(&doc),
+                    Some(&gist),
+                    &steps,
+                    Some(ct),
+                    (0, 1),
+                    None,
+                    Some(rec.block_span),
+                );
+                assert!(
+                    !aura.shields.iter().any(|s| {
+                        (s.flags_mask & protection_bit(AuraProtectionKind::ControlSwitchImmune))
+                            != 0
+                    }),
+                    "Taotie Effect {} must NOT leak ControlSwitchImmune, got {:?}",
+                    idx + 1,
+                    aura.shields
+                );
+            }
+            let passive_aura = extract_board_aura_state_for_effect(
+                Some(&doc),
+                Some(&gist),
+                &steps,
+                Some(ct),
+                (0, 0),
+                None,
+                Some(gist.recipes[2].block_span),
+            );
+            assert!(
+                passive_aura.shields.iter().any(|s| {
+                    (s.flags_mask & protection_bit(AuraProtectionKind::ControlSwitchImmune)) != 0
+                        && s.zone() == Some(DuelZone::MonsterZone)
+                }),
+                "Taotie Effect 3 (Passive) must emit ControlSwitchImmune on MonsterZone, got {:?}",
+                passive_aura.shields
+            );
+        }
+
+        // Negative controls: Zebufera (3-zone Player MultiCardGroup) & Magistus Vritra (Player S/T MultiCardGroup)
+        {
+            let ct = CardType::SPELL;
+            let (doc, gist, steps) = compile_with_gist(
+                "Magistus Vritra",
+                "Target 1 Level 4 or lower \"Magistus\" monster in your GY; Special Summon it. If a \"Magistus\" card(s) in your Spell & Trap Zone would be destroyed by your opponent's card effect, you can banish this card from your GY instead. You can only use each effect of \"Magistus Vritra\" once per turn.",
+                ct,
+            );
+            let rep_recipe = find_rep_recipe(&doc, &gist);
+            let aura = extract_board_aura_state_for_effect(
+                Some(&doc),
+                Some(&gist),
+                &steps,
+                Some(ct),
+                (0, 0),
+                None,
+                Some(rep_recipe.block_span),
+            );
+            assert!(
+                aura.shields.len() == 1
+                    && aura.shields[0].side == BoardSide::Player
+                    && aura.shields[0].zone() == Some(DuelZone::SpellTrapZone)
+                    && aura.shields[0].scope == AuraScope::MultiCardGroup,
+                "Magistus Vritra must shield ONLY Player SpellTrapZone as MultiCardGroup, got {:?}",
+                aura.shields
+            );
+        }
+    }
+
+    #[test]
+    fn epic_5ao_iter5_ticket18_critic_c_invariants() {
+        // 18.1 Stellarknight Constellar Diamond: Tab 1 (Continuous) emits GY -> BANISH redirect
+        // on both sides while preserving aura_scope_zones == [Deck, GY] and zero leak onto Tabs 0/2.
+        {
+            let ct = CardType::MONSTER | CardType::XYZ | CardType::EFFECT;
+            let (doc, gist, steps) = compile_with_gist(
+                "Stellarknight Constellar Diamond",
+                "3+ Level 5 LIGHT monsters\nDuring your Main Phase 2, you can also Xyz Summon this card by using a \"tellarknight\" Xyz Monster you control as material, except \"Stellarknight Constellar Diamond\". (Transfer its materials to this card.) While this card has material, neither player can send cards from the Deck to the GY, and any card that returns from the GY to the hand is banished instead. When an opponent's DARK monster's effect is activated (Quick Effect): You can detach 1 material from this card; negate that activation, and if you do, destroy it.",
+                ct,
+            );
+            let full_aura =
+                extract_board_aura_state(Some(&doc), Some(&gist), &steps, Some(ct), (0, 0));
+            assert!(
+                full_aura.aura_scope_zones.contains(&DuelZone::Deck)
+                    && full_aura.aura_scope_zones.contains(&DuelZone::GY)
+                    && !full_aura.aura_scope_zones.contains(&DuelZone::Banished),
+                "Constellar Diamond must preserve aura_scope_zones == [Deck, GY] (no Banished), got {:?}",
+                full_aura.aura_scope_zones
+            );
+            assert!(
+                gist.recipes.len() >= 3,
+                "Constellar Diamond must expose 3 recipes, got {:?}",
+                gist.recipes
+            );
+            let r1 = &gist.recipes[1];
+            let cont_aura = extract_board_aura_state_for_effect(
+                Some(&doc),
+                Some(&gist),
+                &steps,
+                Some(ct),
+                (r1.step_start, r1.step_count),
+                None,
+                Some(r1.block_span),
+            );
+            for side in [BoardSide::Player, BoardSide::Opponent] {
+                assert!(
+                    cont_aura
+                        .redirects
+                        .iter()
+                        .any(|r| r.side == side && r.dest == AuraRedirectDest::Banished),
+                    "Constellar Diamond Tab 1 must emit Banished redirect on {side:?}, got {:?}",
+                    cont_aura.redirects
+                );
+            }
+            for leak_idx in [0usize, 2usize] {
+                let r = &gist.recipes[leak_idx];
+                let other = extract_board_aura_state_for_effect(
+                    Some(&doc),
+                    Some(&gist),
+                    &steps,
+                    Some(ct),
+                    (r.step_start, r.step_count),
+                    None,
+                    Some(r.block_span),
+                );
+                assert!(
+                    other.redirects.is_empty(),
+                    "Constellar Diamond Tab {leak_idx} must NOT leak redirects, got {:?}",
+                    other.redirects
+                );
+            }
+        }
+
+        // 18.2a Dream Mirror Recap: Player-side GY -> DECK on Tab 0, zero leak on Tab 1
+        {
+            let ct = CardType::TRAP | CardType::CONTINUOUS;
+            let (doc, gist, steps) = compile_with_gist(
+                "Dream Mirror Recap",
+                "If a \"Dream Mirror\" monster you control would be Tributed to activate its own effect, shuffle it into the Deck instead of sending it to the GY. During the Main Phase: You can send this face-up card to the GY; place 1 of your \"Dream Mirror of Joy\" or \"Dream Mirror of Terror\" that is banished or in your GY, face-up in your Field Zone, then you can Special Summon 1 monster from your hand that specifically lists that card you placed in its text.",
+                ct,
+            );
+            let r0 = &gist.recipes[0];
+            let tab0 = extract_board_aura_state_for_effect(
+                Some(&doc),
+                Some(&gist),
+                &steps,
+                Some(ct),
+                (r0.step_start, r0.step_count),
+                None,
+                Some(r0.block_span),
+            );
+            assert!(
+                tab0.redirects.len() == 1
+                    && tab0.redirects[0].side == BoardSide::Player
+                    && tab0.redirects[0].dest == AuraRedirectDest::Deck,
+                "Dream Mirror Recap Tab 0 must emit Player-only Deck redirect, got {:?}",
+                tab0.redirects
+            );
+            let r1 = &gist.recipes[1];
+            let tab1 = extract_board_aura_state_for_effect(
+                Some(&doc),
+                Some(&gist),
+                &steps,
+                Some(ct),
+                (r1.step_start, r1.step_count),
+                None,
+                Some(r1.block_span),
+            );
+            assert!(
+                tab1.redirects.is_empty(),
+                "Dream Mirror Recap Tab 1 must NOT leak redirects, got {:?}",
+                tab1.redirects
+            );
+        }
+
+        // 18.2b Mathmech Superfactorial: GY -> DECK on Synchro bullet (0), zero leak on Xyz bullet (1)
+        {
+            let ct = CardType::TRAP;
+            let (doc, gist, steps) = compile_with_gist(
+                "Mathmech Superfactorial",
+                "Target up to 3 \"Mathmech\" monsters in your GY with different names, then activate 1 of these effects;\n● Special Summon them, but their effects are negated, then, immediately after this effect resolves, Synchro Summon 1 \"Mathmech\" Synchro Monster using only those monsters, and shuffle the materials into the Deck instead of sending them to the GY.\n● Special Summon them, but their effects are negated, then, immediately after this effect resolves, Xyz Summon 1 \"Mathmech\" Xyz Monster using only those monsters.\nYou can only activate 1 \"Mathmech Superfactorial\" per turn.",
+                ct,
+            );
+            let r0 = &gist.recipes[0];
+            let modal = extract_modal_branch_group(Some(&doc), &steps)
+                .expect("Mathmech Superfactorial must have modal branches");
+            let b0_step = modal.branches[0].step_indices[0];
+            let b1_step = modal.branches[1].step_indices[0];
+            let bul0 = extract_board_aura_state_for_effect_with_bullet(
+                Some(&doc),
+                Some(&gist),
+                &steps,
+                Some(ct),
+                (b0_step, 1),
+                None,
+                Some(r0.block_span),
+                Some(0),
+            );
+            assert!(
+                bul0.redirects
+                    .iter()
+                    .any(|r| r.dest == AuraRedirectDest::Deck),
+                "Mathmech Superfactorial Bullet 0 must emit Deck redirect, got {:?}",
+                bul0.redirects
+            );
+            let bul1 = extract_board_aura_state_for_effect_with_bullet(
+                Some(&doc),
+                Some(&gist),
+                &steps,
+                Some(ct),
+                (b1_step, 1),
+                None,
+                Some(r0.block_span),
+                Some(1),
+            );
+            assert!(
+                bul1.redirects.is_empty(),
+                "Mathmech Superfactorial Bullet 1 must NOT leak Deck redirect, got {:?}",
+                bul1.redirects
+            );
+        }
+
+        // 18.2c Scareclaw Twinsaw: GY -> BANISH on Tab 0, zero leak on Tab 1
+        {
+            let ct = CardType::TRAP;
+            let (doc, gist, steps) = compile_with_gist(
+                "Scareclaw Twinsaw",
+                "Tribute 1 \"Scareclaw\" monster, then target 2 cards your opponent controls; destroy them, and if you do, if you control \"Visas Starfrost\", banish those destroyed cards instead of sending them to the GY. If a Link-3 or higher monster is on the field: You can banish this card from your GY; for the rest of this turn, neither player can activate the effects of Link Monsters on the field. You can only activate 1 \"Scareclaw Twinsaw\" per turn.",
+                ct,
+            );
+            let r0 = &gist.recipes[0];
+            let tab0 = extract_board_aura_state_for_effect(
+                Some(&doc),
+                Some(&gist),
+                &steps,
+                Some(ct),
+                (r0.step_start, r0.step_count),
+                None,
+                Some(r0.block_span),
+            );
+            assert!(
+                tab0.redirects
+                    .iter()
+                    .any(|r| r.dest == AuraRedirectDest::Banished),
+                "Scareclaw Twinsaw Tab 0 must emit Banished redirect, got {:?}",
+                tab0.redirects
+            );
+            let r1 = &gist.recipes[1];
+            let tab1 = extract_board_aura_state_for_effect(
+                Some(&doc),
+                Some(&gist),
+                &steps,
+                Some(ct),
+                (r1.step_start, r1.step_count),
+                None,
+                Some(r1.block_span),
+            );
+            assert!(
+                tab1.redirects.is_empty(),
+                "Scareclaw Twinsaw Tab 1 must NOT leak Banished redirect, got {:?}",
+                tab1.redirects
+            );
+        }
+
+        // 18.2d Evigishki Merrowgeist (GY -> DECK) & Destiny HERO - Departed (GY -> BANISH)
+        {
+            let ct = CardType::MONSTER | CardType::XYZ | CardType::EFFECT;
+            let (doc, gist, steps) = compile_with_gist(
+                "Evigishki Merrowgeist",
+                "2 Level 4 monsters\nAfter damage calculation, if this card destroys an opponent's monster by battle: You can detach 1 Xyz Material from this card; shuffle the destroyed monster into the Deck instead of sending it to the Graveyard.",
+                ct,
+            );
+            let aura = extract_board_aura_state(Some(&doc), Some(&gist), &steps, Some(ct), (0, 1));
+            assert!(
+                aura.redirects
+                    .iter()
+                    .any(|r| r.dest == AuraRedirectDest::Deck),
+                "Evigishki Merrowgeist must emit Deck redirect, got {:?}",
+                aura.redirects
+            );
+        }
+        {
+            let ct = CardType::MONSTER | CardType::EFFECT;
+            let (doc, gist, steps) = compile_with_gist(
+                "Destiny HERO - Departed",
+                "During your Standby Phase, if this card is in your Graveyard: Special Summon it in face-up Attack Position to your opponent's side of the field. If this card is destroyed by battle, banish it instead of sending it to the Graveyard. If a card effect would send this card to the Graveyard from the hand or Deck, banish it instead.",
+                ct,
+            );
+            let r1 = &gist.recipes[1];
+            let tab1 = extract_board_aura_state_for_effect(
+                Some(&doc),
+                Some(&gist),
+                &steps,
+                Some(ct),
+                (r1.step_start, r1.step_count),
+                None,
+                Some(r1.block_span),
+            );
+            assert!(
+                tab1.redirects
+                    .iter()
+                    .any(|r| r.dest == AuraRedirectDest::Banished),
+                "Destiny HERO - Departed Tab 1 must emit Banished redirect, got {:?}",
+                tab1.redirects
+            );
+        }
+
+        // Negative control: Millennium Ankh ("After activation, shuffle this card into the Deck
+        // instead of sending it to the GY.") must NOT emit a GY-replacement redirect.
+        {
+            let ct = CardType::SPELL;
+            let (doc, gist, steps) = compile_with_gist(
+                "Millennium Ankh",
+                "Show 5 \"Forbidden One\" Monster Cards from your hand, Deck, and/or face-up field, then Special Summon 1 \"The Unstoppable Exodia Incarnate\" from your Extra Deck, then shuffle the face-up Monster Cards you control into the Deck, except \"Exodia\" Monster Cards whose original Levels are 10 or higher, and \"Millennium\" Monster Cards, also you cannot Summon for the rest of this turn. After activation, shuffle this card into the Deck instead of sending it to the GY.",
+                ct,
+            );
+            let aura = extract_board_aura_state(Some(&doc), Some(&gist), &steps, Some(ct), (0, 1));
+            assert!(
+                aura.redirects.is_empty(),
+                "Millennium Ankh must emit ZERO GY-replacement redirects, got {:?}",
+                aura.redirects
+            );
+        }
+    }
+
+    #[test]
+    fn epic_5ao_iter5_ticket19_critic_d_invariants() {
+        // 19.1 Take-control stolen monster restrictions route to BoardSide::Player (SingleCard,
+        // is_self_lock = true) across Mind Control, Eldlich the Mad Golden Lord Effect 3,
+        // Penguin Torpedo Effect 2, Vaalmonica, the Agathokakological Voice Effect 2, and D/D/D Headhunt.
+        {
+            let ct = CardType::MONSTER | CardType::FUSION | CardType::EFFECT;
+            let (doc, gist, steps) = compile_with_gist(
+                "Eldlich the Mad Golden Lord",
+                "1 \"Eldlich\" monster + 1 Level 5 or higher Zombie monster\nThis card's name becomes \"Eldlich the Golden Lord\" while on the field. Cannot be destroyed by battle or card effects. You can Tribute 1 Zombie monster, then target 1 face-up monster your opponent controls; take control of it, but it cannot attack or activate its effects this turn. You can only use this effect of \"Eldlich the Mad Golden Lord\" once per turn.",
+                ct,
+            );
+            let eff3 = gist.recipes.last().expect("Eldlich Effect 3");
+            let aura = extract_board_aura_state_for_effect(
+                Some(&doc),
+                Some(&gist),
+                &steps,
+                Some(ct),
+                (eff3.step_start, eff3.step_count),
+                None,
+                Some(eff3.block_span),
+            );
+            assert!(
+                aura.locks.iter().any(|l| {
+                    l.kind == AuraFloodgateKind::AttackLock
+                        && l.side == BoardSide::Player
+                        && l.zone == DuelZone::MonsterZone
+                        && l.scope == AuraScope::SingleCard
+                        && l.is_self_lock
+                }) && !aura.locks.iter().any(|l| l.side == BoardSide::Opponent),
+                "Eldlich Effect 3 must emit Player SingleCard self AttackLock (ZERO Opponent lock), got {:?}",
+                aura.locks
+            );
+        }
+        {
+            let ct = CardType::MONSTER | CardType::EFFECT;
+            let (doc, gist, steps) = compile_with_gist(
+                "Penguin Torpedo",
+                "This card can attack directly. When this card inflicts battle damage to your opponent: You can target 1 Level 6 or lower monster your opponent controls; take control of it until the End Phase, but its effects are negated, also it cannot declare an attack, while you control it. You can only use this effect of \"Penguin Torpedo\" once per turn. At the end of the Damage Step, if this card attacked: Destroy this card.",
+                ct,
+            );
+            let eff2 = &gist.recipes[1];
+            let aura = extract_board_aura_state_for_effect(
+                Some(&doc),
+                Some(&gist),
+                &steps,
+                Some(ct),
+                (eff2.step_start, eff2.step_count),
+                None,
+                Some(eff2.block_span),
+            );
+            assert!(
+                aura.locks.iter().any(|l| {
+                    l.kind == AuraFloodgateKind::AttackLock
+                        && l.side == BoardSide::Player
+                        && l.zone == DuelZone::MonsterZone
+                        && l.scope == AuraScope::SingleCard
+                        && l.is_self_lock
+                }) && !aura.locks.iter().any(|l| l.side == BoardSide::Opponent),
+                "Penguin Torpedo Effect 2 must emit Player SingleCard self AttackLock (ZERO Opponent lock), got {:?}",
+                aura.locks
+            );
+        }
+        {
+            let ct = CardType::SPELL | CardType::FIELD;
+            let (doc, gist, steps) = compile_with_gist(
+                "Vaalmonica, the Agathokakological Voice",
+                "When this card is activated: You can add 1 \"Vaalmonica\" monster from your Deck to your hand. If a card in your Pendulum Zone has a 3rd Resonance Counter placed on it: You can target 1 monster your opponent controls; take control of it until the End Phase, but it cannot declare an attack. You can only use this effect of \"Vaalmonica, the Agathokakological Voice\" once per turn. You can only activate 1 \"Vaalmonica, the Agathokakological Voice\" per turn.",
+                ct,
+            );
+            let eff2 = &gist.recipes[1];
+            let aura = extract_board_aura_state_for_effect(
+                Some(&doc),
+                Some(&gist),
+                &steps,
+                Some(ct),
+                (eff2.step_start, eff2.step_count),
+                None,
+                Some(eff2.block_span),
+            );
+            assert!(
+                aura.locks.iter().any(|l| {
+                    l.kind == AuraFloodgateKind::AttackLock
+                        && l.side == BoardSide::Player
+                        && l.zone == DuelZone::MonsterZone
+                        && l.scope == AuraScope::SingleCard
+                        && l.is_self_lock
+                }) && !aura.locks.iter().any(|l| l.side == BoardSide::Opponent),
+                "Vaalmonica Field Effect 2 must emit Player SingleCard self AttackLock (ZERO Opponent lock), got {:?}",
+                aura.locks
+            );
+        }
+        {
+            let ct = CardType::TRAP;
+            let (doc, gist, steps) = compile_with_gist(
+                "D/D/D Headhunt",
+                "If you control a \"D/D/D\" monster: Target 1 face-up monster your opponent controls; take control of it until the End Phase of the next turn, but its effects are negated, it cannot declare an attack, also if it is a monster Special Summoned from the Extra Deck, it is also treated as a \"D/D/D\" monster. You can only activate 1 \"D/D/D Headhunt\" per turn.",
+                ct,
+            );
+            let r0 = &gist.recipes[0];
+            let aura = extract_board_aura_state_for_effect(
+                Some(&doc),
+                Some(&gist),
+                &steps,
+                Some(ct),
+                (r0.step_start, r0.step_count),
+                None,
+                Some(r0.block_span),
+            );
+            assert!(
+                aura.locks.iter().any(|l| {
+                    l.kind == AuraFloodgateKind::AttackLock
+                        && l.side == BoardSide::Player
+                        && l.zone == DuelZone::MonsterZone
+                        && l.scope == AuraScope::SingleCard
+                        && l.is_self_lock
+                }) && !aura.locks.iter().any(|l| l.side == BoardSide::Opponent),
+                "D/D/D Headhunt must emit Player SingleCard self AttackLock (ZERO Opponent lock), got {:?}",
+                aura.locks
+            );
+        }
+
+        // Negative controls: non-take-control opponent-targeting restrictions MUST stay BoardSide::Opponent
+        for (name, ct, desc) in [
+            (
+                "Springans Blast!",
+                CardType::TRAP,
+                "If you control a \"Springans\" monster: Choose 1 opponent's Main Monster Zone; if a monster is face-up in that zone, during this turn, it cannot attack directly, also its effects are negated. If no monster is in that zone, it cannot be used this turn. If you control a Fusion Monster that lists \"Fallen of Albaz\" as material, you can choose 2 zones instead. You can only activate 1 \"Springans Blast!\" per turn.",
+            ),
+            (
+                "CONTAIN!",
+                CardType::TRAP,
+                "(This card is always treated as a \"Rescue-ACE\" card.)\nIf you control a \"Rescue-ACE\" monster: Target 1 Effect Monster your opponent controls; this turn, that Effect Monster cannot attack, also its effects are negated. If you control \"Rescue-ACE Hydrant\" at resolution of this effect, that monster also cannot be used as material for a Fusion, Synchro, Xyz, or Link Summon this turn.",
+            ),
+        ] {
+            let (doc, gist, steps) = compile_with_gist(name, desc, ct);
+            let aura = extract_board_aura_state(Some(&doc), Some(&gist), &steps, Some(ct), (0, 1));
+            assert!(
+                aura.locks.iter().any(|l| {
+                    l.kind == AuraFloodgateKind::AttackLock
+                        && l.side == BoardSide::Opponent
+                        && l.zone == DuelZone::MonsterZone
+                }),
+                "{name} must keep Opponent-side AttackLock, got {:?}",
+                aura.locks
+            );
+        }
+        {
+            let ct = CardType::MONSTER | CardType::EFFECT;
+            let (doc, gist, steps) = compile_with_gist(
+                "Gnomaterial",
+                "If your opponent Special Summons a monster(s) while you control no cards: You can discard this card, then target 1 face-up monster your opponent controls; this turn, that monster cannot be Tributed, or used as material for a Fusion, Synchro, Xyz, or Link Summon. You can only use this effect of \"Gnomaterial\" once per turn.",
+                ct,
+            );
+            let aura = extract_board_aura_state(Some(&doc), Some(&gist), &steps, Some(ct), (0, 1));
+            assert!(
+                aura.shields.iter().any(|s| {
+                    s.side == BoardSide::Opponent
+                        && s.zone() == Some(DuelZone::MonsterZone)
+                        && (s.flags_mask & protection_bit(AuraProtectionKind::TributeImmune)) != 0
+                }),
+                "Gnomaterial must keep Opponent-side TributeImmune, got {:?}",
+                aura.shields
+            );
+        }
+    }
+
+    #[test]
+    fn epic_5ao_iter6_ticket_22_invariants() {
+        let dest_and_target_mask = protection_bit(AuraProtectionKind::DestructionImmune)
+            | protection_bit(AuraProtectionKind::TargetImmune);
+
+        // 22.1 Multi-Universe Effect 2 emits DestructionReplacement on BOTH Player & Opponent Field Zones
+        {
+            let ct = CardType::SPELL | CardType::FIELD;
+            let (doc, gist, steps) = compile_with_gist(
+                "Multi-Universe",
+                "Activate only if you do not control a face-up card in your Field Zone. You can target 1 Field Spell that is banished or in either GY; destroy this card, and if you do, place that targeted card face-up in your Field Zone. You can only use this effect of \"Multi-Universe\" once per turn. If a card(s) in the Field Zone would be destroyed by card effect, you can banish this card from your GY instead.",
+                ct,
+            );
+            let r2 = gist.recipes.last().expect("Multi-Universe Effect 2");
+            let aura = extract_board_aura_state_for_effect(
+                Some(&doc),
+                Some(&gist),
+                &steps,
+                Some(ct),
+                (r2.step_start, r2.step_count),
+                None,
+                Some(r2.block_span),
+            );
+            for side in [BoardSide::Player, BoardSide::Opponent] {
+                assert!(
+                    aura.shields.iter().any(|s| {
+                        s.side == side
+                            && s.zone() == Some(DuelZone::Field)
+                            && (s.flags_mask
+                                & protection_bit(AuraProtectionKind::DestructionReplacement))
+                                != 0
+                    }),
+                    "Multi-Universe Effect 2 must emit DestructionReplacement on {side:?} Field Zone, got {:?}",
+                    aura.shields
+                );
+            }
+        }
+        // Negative controls for 22.1: Pennant of Revolution & Fire King Sanctuary remain Player-only
+        {
+            let ct = CardType::TRAP | CardType::CONTINUOUS;
+            let (doc, gist, steps) = compile_with_gist(
+                "Pennant of Revolution",
+                "If another card(s) you control is destroyed by battle or card effect: You can add 1 \"Liberty at Last!\" from your Deck or GY to your hand. At the start of the Damage Step, if a Synchro Monster battles a monster: You can destroy your opponent's battling monster. If this card in the Spell & Trap Zone would be destroyed by a card effect, you can destroy 1 monster you control instead. You can only use each effect of \"Pennant of Revolution\" once per turn.",
+                ct,
+            );
+            let rep_recipe = gist
+                .recipes
+                .iter()
+                .find(|r| {
+                    r.step_count > 0
+                        && r.block_span != gist.recipes[0].block_span
+                        && r.block_span != gist.recipes[1].block_span
+                })
+                .unwrap_or_else(|| gist.recipes.last().unwrap());
+            let aura = extract_board_aura_state_for_effect(
+                Some(&doc),
+                Some(&gist),
+                &steps,
+                Some(ct),
+                (rep_recipe.step_start, rep_recipe.step_count),
+                None,
+                Some(rep_recipe.block_span),
+            );
+            assert!(
+                aura.shields.iter().any(|s| {
+                    s.side == BoardSide::Player
+                        && s.zone() == Some(DuelZone::SpellTrapZone)
+                        && (s.flags_mask
+                            & protection_bit(AuraProtectionKind::DestructionReplacement))
+                            != 0
+                }) && aura.shields.iter().all(|s| s.side == BoardSide::Player),
+                "Pennant of Revolution must keep Player-only DestructionReplacement, got {:?}",
+                aura.shields
+            );
+        }
+        {
+            let ct = CardType::SPELL | CardType::CONTINUOUS;
+            let (doc, gist, steps) = compile_with_gist(
+                "Fire King Sanctuary",
+                "When this card is activated: You can place 1 \"Fire King Island\" from your Deck face-up in your Field Zone. Once per turn, if a card in your Field Zone would be destroyed by card effect, you can destroy 1 FIRE monster in your hand or face-up field instead. Once per turn, if your opponent Special Summons a monster(s), you can: Immediately after this effect resolves, Xyz Summon 1 FIRE Xyz Monster using only \"Fire King\" monsters you control. You can only activate 1 \"Fire King Sanctuary\" per turn.",
+                ct,
+            );
+            let r2 = &gist.recipes[1];
+            let aura = extract_board_aura_state_for_effect(
+                Some(&doc),
+                Some(&gist),
+                &steps,
+                Some(ct),
+                (r2.step_start, r2.step_count),
+                None,
+                Some(r2.block_span),
+            );
+            assert!(
+                aura.shields.iter().any(|s| {
+                    s.side == BoardSide::Player
+                        && s.zone() == Some(DuelZone::Field)
+                        && (s.flags_mask
+                            & protection_bit(AuraProtectionKind::DestructionReplacement))
+                            != 0
+                }) && aura.shields.iter().all(|s| s.side == BoardSide::Player),
+                "Fire King Sanctuary must keep Player-only Field Zone DestructionReplacement, got {:?}",
+                aura.shields
+            );
+        }
+
+        // 22.2 Madolche Fresh Sistart Effect 1 shields SpellTrapZone ONLY (no MonsterZone leak even when sub.queries has Monster from the leading While clause)
+        {
+            let ct = CardType::MONSTER | CardType::EFFECT | CardType::LINK;
+            let (mut doc, gist, steps) = compile_with_gist(
+                "Madolche Fresh Sistart",
+                "2 \"Madolche\" monsters\nWhile this card points to a \"Madolche\" monster, \"Madolche\" Spells/Traps you control cannot be destroyed by card effects, also neither player can target them with card effects. If this card on the field would be destroyed by battle or card effect, you can shuffle 1 \"Madolche\" monster from your GY into the Deck instead.",
+                ct,
+            );
+            // Simulate CardIndex NER populating queries for both the leading `While` condition
+            // (`"Madolche" monster`) and the main clause (`"Madolche" Spells/Traps`).
+            if let Some(Block::NumberedEffect { sentences, .. }) = doc
+                .monster_blocks
+                .iter_mut()
+                .find(|b| matches!(b, Block::NumberedEffect { .. }))
+            {
+                if let Some(sub) = sentences
+                    .first_mut()
+                    .and_then(|s| s.resolution.sub_clauses.first_mut())
+                {
+                    sub.queries
+                        .push(CardQuery::Category(CardCategoryFilter::Monster));
+                    sub.queries
+                        .push(CardQuery::Category(CardCategoryFilter::SpellOrTrap));
+                }
+            }
+            let r1 = &gist.recipes[0];
+            let aura = extract_board_aura_state_for_effect(
+                Some(&doc),
+                Some(&gist),
+                &steps,
+                Some(ct),
+                (r1.step_start, r1.step_count),
+                None,
+                Some(r1.block_span),
+            );
+            assert!(
+                aura.shields.iter().any(|s| {
+                    s.side == BoardSide::Player
+                        && s.zone() == Some(DuelZone::SpellTrapZone)
+                        && (s.flags_mask & dest_and_target_mask) == dest_and_target_mask
+                }),
+                "Madolche Fresh Sistart Effect 1 must shield Player SpellTrapZone with DestructionImmune | TargetImmune, got {:?}",
+                aura.shields
+            );
+            assert!(
+                !aura
+                    .shields
+                    .iter()
+                    .any(|s| s.zone() == Some(DuelZone::MonsterZone)),
+                "Madolche Fresh Sistart Effect 1 must NOT shield MonsterZone, got {:?}",
+                aura.shields
+            );
+        }
+
+        // 22.3 Spellbound emits both TributeImmune and MaterialLock exclusively on Opponent MonsterZone
+        {
+            let ct = CardType::SPELL | CardType::QUICKPLAY;
+            let (doc, gist, steps) = compile_with_gist(
+                "Spellbound",
+                "All face-up monsters your opponent currently controls cannot be Tributed, or used as material for a Fusion, Synchro, Xyz, or Link Summon, until the end of this turn.",
+                ct,
+            );
+            let r0 = &gist.recipes[0];
+            let aura = extract_board_aura_state_for_effect(
+                Some(&doc),
+                Some(&gist),
+                &steps,
+                Some(ct),
+                (r0.step_start, r0.step_count),
+                None,
+                Some(r0.block_span),
+            );
+            assert!(
+                aura.shields.iter().any(|s| {
+                    s.side == BoardSide::Opponent
+                        && s.zone() == Some(DuelZone::MonsterZone)
+                        && (s.flags_mask & protection_bit(AuraProtectionKind::TributeImmune)) != 0
+                }) && aura.shields.iter().all(|s| s.side == BoardSide::Opponent),
+                "Spellbound must emit TributeImmune exclusively on Opponent MonsterZone (zero Player shields), got {:?}",
+                aura.shields
+            );
+            assert!(
+                aura.locks.iter().any(|l| {
+                    l.kind == AuraFloodgateKind::MaterialLock
+                        && l.side == BoardSide::Opponent
+                        && l.zone == DuelZone::MonsterZone
+                }) && aura.locks.iter().all(|l| l.side == BoardSide::Opponent),
+                "Spellbound must emit MaterialLock exclusively on Opponent MonsterZone, got {:?}",
+                aura.locks
+            );
+        }
+
+        // 22.4 The Sanctum of Parshath Effect 3 emits DestructionImmune | TargetImmune on BOTH Player and Opponent SpellTrapZone
+        {
+            let ct = CardType::SPELL | CardType::CONTINUOUS;
+            let (doc, gist, steps) = compile_with_gist(
+                "The Sanctum of Parshath",
+                "This card's name becomes \"The Sanctuary in the Sky\" while on the field or in the GY. Fairy monsters on the field gain 300 ATK/DEF. Set Spells/Traps cannot be destroyed by card effects, also neither player can target them with card effects. Once per turn: You can target a total of 3 Fairy monsters and/or Counter Traps with different names in your GY; place them on top of your Deck in any order.",
+                ct,
+            );
+            let r3 = &gist.recipes[2];
+            let aura = extract_board_aura_state_for_effect(
+                Some(&doc),
+                Some(&gist),
+                &steps,
+                Some(ct),
+                (r3.step_start, r3.step_count),
+                None,
+                Some(r3.block_span),
+            );
+            for side in [BoardSide::Player, BoardSide::Opponent] {
+                assert!(
+                    aura.shields.iter().any(|s| {
+                        s.side == side
+                            && s.zone() == Some(DuelZone::SpellTrapZone)
+                            && (s.flags_mask & dest_and_target_mask) == dest_and_target_mask
+                    }),
+                    "The Sanctum of Parshath Effect 3 must emit DestructionImmune | TargetImmune on {side:?} SpellTrapZone, got {:?}",
+                    aura.shields
+                );
+            }
+        }
+        // Negative controls for 22.4: March of the Monarchs & Dark Magician the Dragon Knight remain Player-only
+        for (name, ct, desc, expected_zone) in [
+            (
+                "March of the Monarchs",
+                CardType::SPELL | CardType::CONTINUOUS,
+                "Tribute Summoned monsters you control cannot be destroyed by card effects, also neither player can target them with card effects. You cannot Special Summon monsters from the Extra Deck.",
+                DuelZone::MonsterZone,
+            ),
+            (
+                "Dark Magician the Dragon Knight",
+                CardType::MONSTER | CardType::FUSION | CardType::EFFECT,
+                "\"Dark Magician\" + 1 Dragon monster\nThis card's name becomes \"Dark Magician\" while on the field or in the GY. Your opponent cannot target Spells/Traps you control with card effects, also they cannot be destroyed by your opponent's card effects.",
+                DuelZone::SpellTrapZone,
+            ),
+        ] {
+            let (doc, gist, steps) = compile_with_gist(name, desc, ct);
+            let aura = extract_board_aura_state(Some(&doc), Some(&gist), &steps, Some(ct), (0, 0));
+            assert!(
+                aura.shields.iter().all(|s| s.side == BoardSide::Player)
+                    && aura.shields.iter().any(|s| {
+                        s.side == BoardSide::Player
+                            && s.zone() == Some(expected_zone)
+                            && (s.flags_mask & dest_and_target_mask) == dest_and_target_mask
+                    }),
+                "{name} must keep Player-only {expected_zone:?} DestructionImmune | TargetImmune, got {:?}",
+                aura.shields
+            );
+        }
+
+        // 22.5 Dark Contract with the Eternal Darkness Effect 1 emits BOTH TargetImmune and TributeImmune on BOTH Monster Zones, zero leak into Effect 2
+        {
+            let ct = CardType::TRAP | CardType::CONTINUOUS;
+            let (doc, gist, steps) = compile_with_gist(
+                "Dark Contract with the Eternal Darkness",
+                "While you have 2 \"D/D\" cards in your Pendulum Zones, your opponent cannot target monsters on the field with Spell/Trap effects, Tribute them for a Tribute Summon, nor use them as Materials for a Fusion, Synchro, or Xyz Summon. Once per turn, during your Standby Phase: Take 1000 damage.",
+                ct,
+            );
+            let r1 = &gist.recipes[0];
+            let r2 = &gist.recipes[1];
+            let aura1 = extract_board_aura_state_for_effect(
+                Some(&doc),
+                Some(&gist),
+                &steps,
+                Some(ct),
+                (r1.step_start, r1.step_count),
+                None,
+                Some(r1.block_span),
+            );
+            let target_and_tribute = protection_bit(AuraProtectionKind::TargetImmune)
+                | protection_bit(AuraProtectionKind::TributeImmune);
+            for side in [BoardSide::Player, BoardSide::Opponent] {
+                assert!(
+                    aura1.shields.iter().any(|s| {
+                        s.side == side
+                            && s.zone() == Some(DuelZone::MonsterZone)
+                            && (s.flags_mask & target_and_tribute) == target_and_tribute
+                    }),
+                    "Dark Contract with the Eternal Darkness Effect 1 must emit TargetImmune | TributeImmune on {side:?} MonsterZone, got {:?}",
+                    aura1.shields
+                );
+            }
+            let aura2 = extract_board_aura_state_for_effect(
+                Some(&doc),
+                Some(&gist),
+                &steps,
+                Some(ct),
+                (r2.step_start, r2.step_count),
+                None,
+                Some(r2.block_span),
+            );
+            assert!(
+                aura2.shields.is_empty(),
+                "Dark Contract with the Eternal Darkness Effect 2 must NOT leak Effect 1 shields, got {:?}",
+                aura2.shields
+            );
+        }
+        // Negative control for 22.5: Revealer of the Ice Barrier ("cannot Tribute Summon") must NOT emit TributeImmune
+        {
+            let ct = CardType::MONSTER | CardType::EFFECT;
+            let (doc, gist, steps) = compile_with_gist(
+                "Revealer of the Ice Barrier",
+                "While you control another \"Ice Barrier\" monster, your opponent cannot Tribute Summon. You can only use each of the following effects of \"Revealer of the Ice Barrier\" once per turn. You can discard 1 card; Special Summon 1 \"Ice Barrier\" Tuner from your Deck, also you cannot Special Summon monsters for the rest of this turn, except WATER monsters. If you would discard, or send a card(s) from your hand to the GY, to activate an \"Ice Barrier\" monster's effect, you can banish this card from your GY instead of 1 of those cards.",
+                ct,
+            );
+            let r1 = &gist.recipes[0];
+            let aura1 = extract_board_aura_state_for_effect(
+                Some(&doc),
+                Some(&gist),
+                &steps,
+                Some(ct),
+                (r1.step_start, r1.step_count),
+                None,
+                Some(r1.block_span),
+            );
+            assert!(
+                !aura1.shields.iter().any(|s| {
+                    (s.flags_mask & protection_bit(AuraProtectionKind::TributeImmune)) != 0
+                }),
+                "Revealer of the Ice Barrier Effect 1 must NOT emit TributeImmune for 'cannot Tribute Summon', got {:?}",
+                aura1.shields
+            );
+        }
+    }
+
+    #[test]
+    fn epic_5ao_iter6_ticket_21_invariants() {
+        // 21.1 While-this-card floodgates are NOT suppressed by leading "While this card ..." self-refs
+        {
+            let ct = CardType::MONSTER | CardType::XYZ | CardType::EFFECT;
+            let (doc, gist, steps) = compile_with_gist(
+                "Evilswarm Ophion",
+                "2 Level 4 \"lswarm\" monsters\nWhile this card has Xyz Material, Level 5 or higher monsters cannot be Special Summoned. Once per turn: You can detach 1 Xyz Material from this card; add 1 \"Infestation\" Spell/Trap Card from your Deck to your hand.",
+                ct,
+            );
+            assert!(
+                gist.role_mask.contains(TacticalRoleTag::Floodgate),
+                "Evilswarm Ophion must include Floodgate role, got {:?}",
+                gist.role_mask
+            );
+            assert!(
+                gist.recipes.len() >= 2,
+                "Evilswarm Ophion must have both Continuous passive tab and Ignition tab, got {:?}",
+                gist.recipes
+            );
+            let r0 = &gist.recipes[0];
+            let aura0 = extract_board_aura_state_for_effect(
+                Some(&doc),
+                Some(&gist),
+                &steps,
+                Some(ct),
+                (r0.step_start, r0.step_count),
+                None,
+                Some(r0.block_span),
+            );
+            assert!(
+                aura0
+                    .locks
+                    .iter()
+                    .any(|l| l.kind == AuraFloodgateKind::SummonLock),
+                "Evilswarm Ophion Tab 0 must emit SummonLock, got {:?}",
+                aura0.locks
+            );
+        }
+        {
+            let ct = CardType::MONSTER | CardType::EFFECT;
+            let (doc, gist, steps) = compile_with_gist(
+                "Wizard Buster Destruction Sword",
+                "You can target 1 \"Buster Blader\" you control; equip this monster from your hand or field to that monster. While this card is equipped to a monster, monsters in your opponent's GY cannot activate their effects. You can send this Equip Card to the GY, then target 1 \"Destruction Sword\" monster in your GY, except \"Wizard Buster Destruction Sword\"; add it to your hand.",
+                ct,
+            );
+            assert!(
+                gist.recipes.len() >= 3,
+                "Wizard Buster Destruction Sword must include Effect 2 passive tab, got {} recipes",
+                gist.recipes.len()
+            );
+            let r1 = &gist.recipes[1];
+            let aura1 = extract_board_aura_state_for_effect(
+                Some(&doc),
+                Some(&gist),
+                &steps,
+                Some(ct),
+                (r1.step_start, r1.step_count),
+                None,
+                Some(r1.block_span),
+            );
+            assert!(
+                aura1.locks.iter().any(|l| {
+                    l.kind == AuraFloodgateKind::ActivationLock
+                        && l.side == BoardSide::Opponent
+                        && l.zone == DuelZone::GY
+                }),
+                "Wizard Buster Destruction Sword Effect 2 must emit Opponent GY ActivationLock, got {:?}",
+                aura1.locks
+            );
+        }
+        {
+            let ct = CardType::MONSTER | CardType::EFFECT;
+            let (doc, gist, steps) = compile_with_gist(
+                "Robot Buster Destruction Sword",
+                "You can target 1 \"Buster Blader\" you control; equip this monster from your hand or field to that monster. While this card is equipped to a monster, Spell/Trap Cards that are already face-up on your opponent's side of the field cannot activate their effects. You can send this Equip Card to the GY; the monster that was equipped with this card gains 1000 ATK until the end of this turn.",
+                ct,
+            );
+            assert!(
+                gist.recipes.len() >= 3,
+                "Robot Buster Destruction Sword must include Effect 2 passive tab, got {} recipes",
+                gist.recipes.len()
+            );
+            let r1 = &gist.recipes[1];
+            let aura1 = extract_board_aura_state_for_effect(
+                Some(&doc),
+                Some(&gist),
+                &steps,
+                Some(ct),
+                (r1.step_start, r1.step_count),
+                None,
+                Some(r1.block_span),
+            );
+            assert!(
+                aura1.locks.iter().any(|l| {
+                    l.kind == AuraFloodgateKind::ActivationLock
+                        && l.side == BoardSide::Opponent
+                        && l.zone == DuelZone::SpellTrapZone
+                }),
+                "Robot Buster Destruction Sword Effect 2 must emit Opponent SpellTrapZone ActivationLock, got {:?}",
+                aura1.locks
+            );
+        }
+        {
+            let ct = CardType::TRAP | CardType::CONTINUOUS;
+            let (doc, gist, steps) = compile_with_gist(
+                "Armor Ninjitsu Art of Freezing",
+                "When an opponent's monster declares an attack, if you control a \"Ninja\" monster: You can flip this card face-up; negate that attack and end the Battle Phase. While this card is face-up on the field and you control a \"Ninja\" monster, monsters your opponent controls cannot change their battle positions.",
+                ct,
+            );
+            assert!(
+                gist.recipes.len() >= 2,
+                "Armor Ninjitsu Art of Freezing must include Effect 2 passive tab, got {} recipes",
+                gist.recipes.len()
+            );
+            let r1 = &gist.recipes[1];
+            let aura1 = extract_board_aura_state_for_effect(
+                Some(&doc),
+                Some(&gist),
+                &steps,
+                Some(ct),
+                (r1.step_start, r1.step_count),
+                None,
+                Some(r1.block_span),
+            );
+            assert!(
+                aura1.locks.iter().any(|l| {
+                    l.side == BoardSide::Opponent && l.zone == DuelZone::MonsterZone
+                }),
+                "Armor Ninjitsu Art of Freezing Effect 2 must emit Opponent MonsterZone floodgate, got {:?}",
+                aura1.locks
+            );
+        }
+
+        // 21.2 Stolen-monster activation/attack locks & Extra Deck SummonLock vs ActivationLock
+        {
+            let ct = CardType::MONSTER | CardType::XYZ | CardType::EFFECT;
+            let (doc, gist, steps) = compile_with_gist(
+                "Jinzo - Layered",
+                "2 Level 6 monsters\nYou can detach 1 material from this card, then target 1 face-up monster your opponent controls; take control of it until the End Phase, but it cannot activate its effects or declare an attack. If a Trap is on the field: You can Tribute 1 monster, and if you do, destroy 1 face-up card on the field. You can only use each effect of \"Jinzo - Layered\" once per turn.",
+                ct,
+            );
+            let r0 = &gist.recipes[0];
+            let aura0 = extract_board_aura_state_for_effect(
+                Some(&doc),
+                Some(&gist),
+                &steps,
+                Some(ct),
+                (r0.step_start, r0.step_count),
+                None,
+                Some(r0.block_span),
+            );
+            assert!(
+                aura0.locks.iter().any(|l| {
+                    l.kind == AuraFloodgateKind::ActivationLock
+                        && l.side == BoardSide::Player
+                        && l.zone == DuelZone::MonsterZone
+                        && l.scope == AuraScope::SingleCard
+                        && l.is_self_lock
+                }) && aura0.locks.iter().any(|l| {
+                    l.kind == AuraFloodgateKind::AttackLock
+                        && l.side == BoardSide::Player
+                        && l.zone == DuelZone::MonsterZone
+                        && l.scope == AuraScope::SingleCard
+                        && l.is_self_lock
+                }) && !aura0.locks.iter().any(|l| l.side == BoardSide::Opponent),
+                "Jinzo - Layered Tab 0 must emit Player SingleCard self ActivationLock + AttackLock (zero Opponent locks), got {:?}",
+                aura0.locks
+            );
+        }
+        {
+            let ct = CardType::MONSTER | CardType::FUSION | CardType::EFFECT;
+            let (doc, gist, steps) = compile_with_gist(
+                "Aiwass, the Magistus Spell Spirit",
+                "1 \"Magistus\" monster + 1 Spellcaster monster\nWhile this card is an Equip Card, the equipped monster gains 1000 ATK/DEF. During the Main Phase (Quick Effect): You can target 1 other face-up monster on the field; equip this card you control to it. If this card was equipped to an opponent's monster by this effect, take control of the equipped monster, also it cannot activate its effects. You can only use this effect of \"Aiwass, the Magistus Spell Spirit\" once per turn.",
+                ct,
+            );
+            let r1 = &gist.recipes[1];
+            let aura1 = extract_board_aura_state_for_effect(
+                Some(&doc),
+                Some(&gist),
+                &steps,
+                Some(ct),
+                (r1.step_start, r1.step_count),
+                None,
+                Some(r1.block_span),
+            );
+            assert!(
+                aura1.locks.iter().any(|l| {
+                    l.kind == AuraFloodgateKind::ActivationLock
+                        && l.side == BoardSide::Player
+                        && l.zone == DuelZone::MonsterZone
+                        && l.scope == AuraScope::SingleCard
+                        && l.is_self_lock
+                }) && !aura1.locks.iter().any(|l| l.side == BoardSide::Opponent),
+                "Aiwass Tab 1 must emit Player SingleCard self ActivationLock (zero Opponent locks), got {:?}",
+                aura1.locks
+            );
+        }
+        {
+            let ct = CardType::MONSTER | CardType::EFFECT;
+            let (doc, gist, steps) = compile_with_gist(
+                "Mad Hacker",
+                "If a monster(s) is Special Summoned to your opponent's field (except during the Damage Step): You can Special Summon this card from your hand. During the End Phase: You can banish this card you control; take control of 1 monster your opponent controls with the lowest ATK (your choice, if tied), but while it is face-up on your field, it cannot activate its effects also you cannot Special Summon monsters from the Extra Deck, except Link Monsters. You can only use each effect of \"Mad Hacker\" once per turn.",
+                ct,
+            );
+            let r1 = &gist.recipes[1];
+            let aura1 = extract_board_aura_state_for_effect(
+                Some(&doc),
+                Some(&gist),
+                &steps,
+                Some(ct),
+                (r1.step_start, r1.step_count),
+                None,
+                Some(r1.block_span),
+            );
+            assert!(
+                aura1.locks.iter().any(|l| {
+                    l.kind == AuraFloodgateKind::SummonLock
+                        && l.side == BoardSide::Player
+                        && l.zone == DuelZone::ExtraDeck
+                        && l.scope == AuraScope::EntireZone
+                        && l.is_self_lock
+                }) && !aura1.locks.iter().any(|l| {
+                    l.zone == DuelZone::ExtraDeck && l.kind == AuraFloodgateKind::ActivationLock
+                }),
+                "Mad Hacker Tab 1 must emit ExtraDeck EntireZone SummonLock (NOT ActivationLock), got {:?}",
+                aura1.locks
+            );
+            assert!(
+                aura1.locks.iter().any(|l| {
+                    l.kind == AuraFloodgateKind::ActivationLock
+                        && l.side == BoardSide::Player
+                        && l.zone == DuelZone::MonsterZone
+                        && l.scope == AuraScope::SingleCard
+                        && l.is_self_lock
+                }),
+                "Mad Hacker Tab 1 must also emit Player MonsterZone SingleCard ActivationLock, got {:?}",
+                aura1.locks
+            );
+        }
+
+        // 21.3 Block::SummonCondition & Block::InherentSummon duration_expiry
+        {
+            let ct = CardType::MONSTER | CardType::EFFECT;
+            let (doc, gist, steps) = compile_with_gist(
+                "Ice Ryzeal",
+                "You can Special Summon this card (from your hand) by sending 1 card from your hand or field to the GY. If Summoned this way, you cannot Special Summon from the Extra Deck for the rest of this turn, except Rank 4 Xyz Monsters. You can only Special Summon \"Ice Ryzeal\" once per turn this way. If this card is Normal Summoned: You can Special Summon 1 \"Ryzeal\" monster from your Deck, except \"Ice Ryzeal\". You can only use this effect of \"Ice Ryzeal\" once per turn.",
+                ct,
+            );
+            let r0 = &gist.recipes[0];
+            let aura0 = extract_board_aura_state_for_effect(
+                Some(&doc),
+                Some(&gist),
+                &steps,
+                Some(ct),
+                (r0.step_start, r0.step_count),
+                None,
+                Some(r0.block_span),
+            );
+            assert!(
+                aura0.locks.iter().any(|l| {
+                    l.kind == AuraFloodgateKind::SummonLock
+                        && l.side == BoardSide::Player
+                        && l.zone == DuelZone::ExtraDeck
+                        && l.is_self_lock
+                        && l.duration_expiry == Some(DurationExpirySpec::EndOfCurrentTurn)
+                }),
+                "Ice Ryzeal Tab 0 must stamp EndOfCurrentTurn on ExtraDeck SummonLock, got {:?}",
+                aura0.locks
+            );
+        }
+        {
+            let ct = CardType::MONSTER | CardType::EFFECT;
+            let (doc, gist, steps) = compile_with_gist(
+                "Evil HERO Toxic Bubble",
+                "You can Special Summon this card (from your hand), but you cannot Special Summon for the rest of this turn, except \"HERO\" monsters. You can only Special Summon \"Evil HERO Toxic Bubble\" once per turn this way. If this card is Special Summoned, and you control a Fusion Monster that must be Special Summoned with \"Dark Fusion\": You can draw 2 cards. You can only use this effect of \"Evil HERO Toxic Bubble\" once per turn.",
+                ct,
+            );
+            let r0 = &gist.recipes[0];
+            let aura0 = extract_board_aura_state_for_effect(
+                Some(&doc),
+                Some(&gist),
+                &steps,
+                Some(ct),
+                (r0.step_start, r0.step_count),
+                None,
+                Some(r0.block_span),
+            );
+            assert!(
+                aura0.locks.iter().any(|l| {
+                    l.kind == AuraFloodgateKind::SummonLock
+                        && l.side == BoardSide::Player
+                        && l.zone == DuelZone::MonsterZone
+                        && l.is_self_lock
+                        && l.duration_expiry == Some(DurationExpirySpec::EndOfCurrentTurn)
+                }),
+                "Evil HERO Toxic Bubble Tab 0 must stamp EndOfCurrentTurn on MonsterZone SummonLock, got {:?}",
+                aura0.locks
+            );
+        }
+
+        // 21.4 Viper's Grudge Effect 1 keeps BOTH AttackLock and ActivationLock on Player MonsterZone
+        {
+            let ct = CardType::TRAP | CardType::CONTINUOUS;
+            let (doc, gist, steps) = compile_with_gist(
+                "Viper's Grudge",
+                "Non-Reptile monsters you control cannot attack, also you cannot activate their effects. You can only use each of the following effects of \"Viper's Grudge\" once per turn. If a face-up Reptile monster(s) you control is destroyed by battle or sent to the GY: You can Special Summon 1 Level 4 or lower Reptile monster from your Deck. If this card is destroyed in the Spell & Trap Zone: You can return all your banished Reptile monsters to your GY.",
+                ct,
+            );
+            let r0 = &gist.recipes[0];
+            let aura0 = extract_board_aura_state_for_effect(
+                Some(&doc),
+                Some(&gist),
+                &steps,
+                Some(ct),
+                (r0.step_start, r0.step_count),
+                None,
+                Some(r0.block_span),
+            );
+            assert!(
+                aura0.locks.iter().any(|l| {
+                    l.kind == AuraFloodgateKind::AttackLock
+                        && l.side == BoardSide::Player
+                        && l.zone == DuelZone::MonsterZone
+                        && l.is_self_lock
+                }) && aura0.locks.iter().any(|l| {
+                    l.kind == AuraFloodgateKind::ActivationLock
+                        && l.side == BoardSide::Player
+                        && l.zone == DuelZone::MonsterZone
+                        && l.is_self_lock
+                }),
+                "Viper's Grudge Tab 0 must emit BOTH AttackLock and ActivationLock on Player MonsterZone, got {:?}",
+                aura0.locks
+            );
+        }
+    }
+
+    #[test]
+    fn epic_5ao_iter6_ticket_20_invariants() {
+        // 20.1 Archlord Kristya Tab 3 emits GY -> Deck redirect with zero leak on Tabs 0, 1, 2
+        {
+            let ct = CardType::MONSTER | CardType::EFFECT;
+            let (doc, gist, steps) = compile_with_gist(
+                "Archlord Kristya",
+                "If you have exactly 4 Fairy monsters in your GY, you can Special Summon this card (from your hand). If Summoned this way: Target 1 Fairy monster in your GY; add that target to your hand. Neither player can Special Summon monsters. If this face-up card would be sent from the field to the GY, place it on top of the Deck, instead.",
+                ct,
+            );
+            assert!(
+                gist.recipes.len() >= 4,
+                "Archlord Kristya must have 4 recipe tabs, got {}",
+                gist.recipes.len()
+            );
+            for tab_idx in 0..3 {
+                let r = &gist.recipes[tab_idx];
+                let aura = extract_board_aura_state_for_effect(
+                    Some(&doc),
+                    Some(&gist),
+                    &steps,
+                    Some(ct),
+                    (r.step_start, r.step_count),
+                    None,
+                    Some(r.block_span),
+                );
+                assert!(
+                    aura.redirects.is_empty(),
+                    "Archlord Kristya Tab {tab_idx} must NOT leak Deck redirect, got {:?}",
+                    aura.redirects
+                );
+            }
+            let r3 = &gist.recipes[3];
+            let aura3 = extract_board_aura_state_for_effect(
+                Some(&doc),
+                Some(&gist),
+                &steps,
+                Some(ct),
+                (r3.step_start, r3.step_count),
+                None,
+                Some(r3.block_span),
+            );
+            assert!(
+                aura3.redirects.len() == 1
+                    && aura3.redirects[0].side == BoardSide::Player
+                    && aura3.redirects[0].dest == AuraRedirectDest::Deck,
+                "Archlord Kristya Tab 3 must emit Player-only GY -> Deck redirect, got {:?}",
+                aura3.redirects
+            );
+        }
+
+        // 20.2 Destiny HERO - Departed Tab 2 & Tab 3 both emit Player-only GY -> Banished redirect with zero leak on Tab 0
+        {
+            let ct = CardType::MONSTER | CardType::EFFECT;
+            let (doc, gist, steps) = compile_with_gist(
+                "Destiny HERO - Departed",
+                "During your Standby Phase, if this card is in your Graveyard: Special Summon it in face-up Attack Position to your opponent's side of the field. If this card is destroyed by battle, banish it instead of sending it to the Graveyard. If a card effect would send this card to the Graveyard from the hand or Deck, banish it instead.",
+                ct,
+            );
+            assert!(
+                gist.recipes.len() >= 3,
+                "Destiny HERO - Departed must have 3 recipe tabs, got {}",
+                gist.recipes.len()
+            );
+            let r0 = &gist.recipes[0];
+            let aura0 = extract_board_aura_state_for_effect(
+                Some(&doc),
+                Some(&gist),
+                &steps,
+                Some(ct),
+                (r0.step_start, r0.step_count),
+                None,
+                Some(r0.block_span),
+            );
+            assert!(
+                aura0.redirects.is_empty(),
+                "Destiny HERO - Departed Tab 0 must NOT leak Banished redirect, got {:?}",
+                aura0.redirects
+            );
+            for tab_idx in [1usize, 2usize] {
+                let r = &gist.recipes[tab_idx];
+                let aura = extract_board_aura_state_for_effect(
+                    Some(&doc),
+                    Some(&gist),
+                    &steps,
+                    Some(ct),
+                    (r.step_start, r.step_count),
+                    None,
+                    Some(r.block_span),
+                );
+                assert!(
+                    aura.redirects.len() == 1
+                        && aura.redirects[0].side == BoardSide::Player
+                        && aura.redirects[0].dest == AuraRedirectDest::Banished,
+                    "Destiny HERO - Departed Tab {tab_idx} must emit Player-only GY -> Banished redirect, got {:?}",
+                    aura.redirects
+                );
+            }
+        }
+
+        // Bilateral floodgate negative controls for Iter 7 Ticket 5ao.26: Macro Cosmos, Dimension Shifter,
+        // Kashtira Arise-Heart, and Stellarknight Constellar Diamond MUST remain bilateral [Player, Opponent].
+        for (name, ct, desc, recipe_idx) in [
+            (
+                "Macro Cosmos",
+                CardType::TRAP | CardType::CONTINUOUS,
+                "When this card is activated: You can Special Summon 1 \"Helios - The Primordial Sun\" from your hand or Deck. While this card is face-up on the field, any card sent to the GY is banished instead.",
+                1usize,
+            ),
+            (
+                "Dimension Shifter",
+                CardType::MONSTER | CardType::EFFECT,
+                "If you have no cards in your GY (Quick Effect): You can send this card from your hand to the GY; until the end of the next turn, any card sent to the GY is banished instead.",
+                0usize,
+            ),
+            (
+                "Kashtira Arise-Heart",
+                CardType::MONSTER | CardType::XYZ | CardType::EFFECT,
+                "3 Level 7 monsters\nOnce per turn, you can also Xyz Summon \"Kashtira Arise-Heart\" by using 1 \"Kashtira\" monster you control, if an effect of \"Kashtira Shangri-Ira\" was successfully activated this turn. (Transfer its materials to this card.) Any card sent to the GY is banished instead. Once per Chain, each time a card(s) is banished: Attach 1 banished card to this card as material. Once per turn (Quick Effect): You can detach 3 materials from this card, then target 1 card on the field; banish it face-down.",
+                1usize,
+            ),
+            (
+                "Stellarknight Constellar Diamond",
+                CardType::MONSTER | CardType::XYZ | CardType::EFFECT,
+                "3+ Level 5 LIGHT monsters\nDuring your Main Phase 2, you can also Xyz Summon this card by using a \"tellarknight\" Xyz Monster you control as material, except \"Stellarknight Constellar Diamond\". (Transfer its materials to this card.) While this card has material, neither player can send cards from the Deck to the GY, and any card that returns from the GY to the hand is banished instead. When an opponent's DARK monster's effect is activated (Quick Effect): You can detach 1 material from this card; negate that activation, and if you do, destroy it.",
+                1usize,
+            ),
+        ] {
+            let (doc, gist, steps) = compile_with_gist(name, desc, ct);
+            let r = &gist.recipes[recipe_idx];
+            let aura = extract_board_aura_state_for_effect(
+                Some(&doc),
+                Some(&gist),
+                &steps,
+                Some(ct),
+                (r.step_start, r.step_count),
+                None,
+                Some(r.block_span),
+            );
+            for side in [BoardSide::Player, BoardSide::Opponent] {
+                assert!(
+                    aura.redirects
+                        .iter()
+                        .any(|rd| rd.side == side && rd.dest == AuraRedirectDest::Banished),
+                    "Bilateral floodgate {name} must preserve {side:?} Banished redirect, got {:?}",
+                    aura.redirects
+                );
+            }
+        }
+
+        // Negative controls for 20.2: cost substitutions, destruction replacements, activated triggers, and GY-to-hand redirects must emit ZERO GY-redirect auras
+        let negative_controls: [(&str, CardType, &str); 8] = [
+            (
+                "Daruma Dropper",
+                CardType::MONSTER | CardType::EFFECT,
+                "(Quick Effect): You can detach 1 material from a monster you control, then target 1 face-up monster your opponent controls; change its ATK to 0 until the end of this turn. If an Xyz Monster you control would activate an effect by detaching material(s), except the turn this card was sent to the GY, you can banish this card from your GY instead of 1 of those materials. You can only use each effect of \"Daruma Dropper\" once per turn.",
+            ),
+            (
+                "Revealer of the Ice Barrier",
+                CardType::MONSTER | CardType::EFFECT,
+                "While you control another \"Ice Barrier\" monster, your opponent cannot Tribute Summon. You can only use each of the following effects of \"Revealer of the Ice Barrier\" once per turn. You can discard 1 card; Special Summon 1 \"Ice Barrier\" Tuner from your Deck, also you cannot Special Summon monsters for the rest of this turn, except WATER monsters. If you would discard, or send a card(s) from your hand to the GY, to activate an \"Ice Barrier\" monster's effect, you can banish this card from your GY instead of 1 of those cards.",
+            ),
+            (
+                "Ursarctic Departure",
+                CardType::SPELL,
+                "Discard 1 card; add 2 \"Ursarctic\" monsters from your Deck to your hand. If you would Tribute a monster(s) to activate an \"Ursarctic\" monster's effect, except the turn this card was sent to the GY, you can banish this card from your GY instead. You can only use each effect of \"Ursarctic Departure\" once per turn.",
+            ),
+            (
+                "Palace of the Elemental Lords",
+                CardType::SPELL | CardType::FIELD,
+                "All monsters you control gain ATK/DEF equal to the number of different Attributes in your GY x 200. Once per turn: You can add 1 \"Elementsaber\" monster from your Deck to your hand, but skip the Battle Phase of your next turn (even if this card leaves the field). Once per turn, if an \"Elementsaber\" monster in your hand or field would send a card(s) from the hand to the GY to activate an effect, you can send that many \"Elementsaber\" monster(s) from your Deck to the GY, instead.",
+            ),
+            (
+                "Decisive Battle of Golgonda",
+                CardType::SPELL | CardType::CONTINUOUS,
+                "This card's name becomes \"Great Sand Sea - Gold Golgonda\" while on the field or in the GY. Once per turn, if a card(s) you control would be destroyed by battle or card effect, you can send 1 Fusion Monster that mentions \"Fallen of Albaz\" as material from your Extra Deck to the GY, instead. During the End Phase, if you have \"Fallen of Albaz\" on your field or in your GY: You can Special Summon 1 \"Springans\" monster from your hand or Deck. You can only use this effect of \"Decisive Battle of Golgonda\" once per turn.",
+            ),
+            (
+                "Code Generator",
+                CardType::MONSTER | CardType::EFFECT,
+                "If a Cyberse monster you control would be used as Link Material for a \"Code Talker\" monster, this card in your hand can also be used as material. If this card is sent from the hand or field to the GY as material for the Link Summon of a \"Code Talker\" monster: You can send 1 Cyberse monster with 1200 or less ATK from your Deck to the GY, or, if this card on the field was used as material, you can add that card to your hand instead. You can only use each effect of \"Code Generator\" once per turn.",
+            ),
+            (
+                "Cyberse Code Magician",
+                CardType::MONSTER | CardType::RITUAL | CardType::EFFECT,
+                "You can Ritual Summon this card with \"Cynet Ritual\". If a Link Monster you control would be used as Link Material for a Cyberse monster, this card in your hand can also be used as material. If this card is sent from the hand or field to the GY: You can send 1 Cyberse monster from your Deck to the GY, or if this Ritual Summoned card was sent to the GY, you can Special Summon that monster instead, also in either case, you cannot Special Summon for the rest of this turn, except Cyberse monsters. You can only use each effect of \"Cyberse Code Magician\" once per turn.",
+            ),
+            (
+                "Blizzard",
+                CardType::SPELL | CardType::QUICKPLAY,
+                "Target 1 face-up Spell your opponent controls; this turn, negate the activated effects of that Spell and all Spells on the field with that same original name. If the targeted card would be sent to the opponent's GY this turn, it is added to their hand instead. You can only activate 1 \"Blizzard\" per turn.",
+            ),
+        ];
+        for (name, ct, desc) in negative_controls {
+            let (doc, gist, steps) = compile_with_gist(name, desc, ct);
+            let aura = extract_board_aura_state(Some(&doc), Some(&gist), &steps, Some(ct), (0, 0));
+            assert!(
+                aura.redirects.is_empty(),
+                "Negative control {name} must emit ZERO GY-redirect auras, got {:?}",
+                aura.redirects
+            );
+        }
+    }
+
+    #[test]
+    fn epic_5ao_iter6_ticket_23_invariants() {
+        // 23.1 Tour Guide From the Underworld & Raidraptor - Wise Strix emit Player SingleCard self MaterialLock (zero Opponent locks)
+        {
+            let ct = CardType::MONSTER | CardType::EFFECT;
+            let (doc, gist, steps) = compile_with_gist(
+                "Tour Guide From the Underworld",
+                "When this card is Normal Summoned: You can Special Summon 1 Level 3 Fiend monster from your hand or Deck, but negate its effects, also it cannot be used as Synchro Material.",
+                ct,
+            );
+            let r0 = &gist.recipes[0];
+            let aura0 = extract_board_aura_state_for_effect(
+                Some(&doc),
+                Some(&gist),
+                &steps,
+                Some(ct),
+                (r0.step_start, r0.step_count),
+                None,
+                Some(r0.block_span),
+            );
+            assert!(
+                aura0.locks.iter().any(|l| {
+                    l.kind == AuraFloodgateKind::MaterialLock
+                        && l.side == BoardSide::Player
+                        && l.zone == DuelZone::MonsterZone
+                        && l.scope == AuraScope::SingleCard
+                        && l.is_self_lock
+                }) && !aura0.locks.iter().any(|l| l.side == BoardSide::Opponent),
+                "Tour Guide From the Underworld must emit Player SingleCard self MaterialLock with zero Opponent locks, got {:?}",
+                aura0.locks
+            );
+        }
+        {
+            let ct = CardType::MONSTER | CardType::LINK | CardType::EFFECT;
+            let (doc, gist, steps) = compile_with_gist(
+                "Raidraptor - Wise Strix",
+                "2 DARK Winged Beast monsters\nIf this card is Link Summoned: You can Special Summon 1 Level 4 DARK Winged Beast monster from your Deck in Defense Position, but negate its effects, also it cannot be used as Link Material. If your \"Raidraptor\" Xyz Monster's effect is activated: Set 1 \"Rank-Up-Magic\" Spell directly from your Deck, and if it is a Quick-Play Spell, it can be activated this turn. You can only use each effect of \"Raidraptor - Wise Strix\" once per turn.",
+                ct,
+            );
+            let r0 = &gist.recipes[0];
+            let aura0 = extract_board_aura_state_for_effect(
+                Some(&doc),
+                Some(&gist),
+                &steps,
+                Some(ct),
+                (r0.step_start, r0.step_count),
+                None,
+                Some(r0.block_span),
+            );
+            assert!(
+                aura0.locks.iter().any(|l| {
+                    l.kind == AuraFloodgateKind::MaterialLock
+                        && l.side == BoardSide::Player
+                        && l.zone == DuelZone::MonsterZone
+                        && l.scope == AuraScope::SingleCard
+                        && l.is_self_lock
+                }) && !aura0.locks.iter().any(|l| l.side == BoardSide::Opponent),
+                "Raidraptor - Wise Strix Effect 1 must emit Player SingleCard self MaterialLock with zero Opponent locks, got {:?}",
+                aura0.locks
+            );
+        }
+
+        // Negative controls for 23.1 & 23.3: Gnomaterial, CONTAIN!, Stare of the Snake Hair, Springans Blast! keep Opponent side
+        for (name, ct, desc, expected_kind) in [
+            (
+                "Gnomaterial",
+                CardType::MONSTER | CardType::EFFECT,
+                "If your opponent Special Summons a monster(s) while you control no cards: You can discard this card, then target 1 face-up monster your opponent controls; this turn, that monster cannot be Tributed, or used as material for a Fusion, Synchro, Xyz, or Link Summon. You can only use this effect of \"Gnomaterial\" once per turn.",
+                AuraFloodgateKind::MaterialLock,
+            ),
+            (
+                "CONTAIN!",
+                CardType::TRAP,
+                "(This card is always treated as a \"Rescue-ACE\" card.)\nIf you control a \"Rescue-ACE\" monster: Target 1 Effect Monster your opponent controls; this turn, that Effect Monster cannot attack, also its effects are negated. If you control \"Rescue-ACE Hydrant\" at resolution of this effect, that monster also cannot be used as material for a Fusion, Synchro, Xyz, or Link Summon this turn.",
+                AuraFloodgateKind::MaterialLock,
+            ),
+            (
+                "Stare of the Snake Hair",
+                CardType::MONSTER | CardType::EFFECT,
+                "You can discard this card; add 1 \"Call of the Haunted\" or 1 Spell/Trap that mentions it from your Deck to your hand. If this card is Special Summoned: You can target 1 Attack Position monster your opponent controls; that face-up monster cannot attack, its effects are negated, also it cannot be used as material for a Fusion, Synchro, Xyz, or Link Summon. You can only use each effect of \"Stare of the Snake Hair\" once per turn.",
+                AuraFloodgateKind::MaterialLock,
+            ),
+            (
+                "Springans Blast!",
+                CardType::TRAP,
+                "If you control a \"Springans\" monster: Choose 1 opponent's Main Monster Zone; if a monster is face-up in that zone, during this turn, it cannot attack directly, also its effects are negated. If no monster is in that zone, it cannot be used this turn. If you control a Fusion Monster that lists \"Fallen of Albaz\" as material, you can choose 2 zones instead. You can only activate 1 \"Springans Blast!\" per turn.",
+                AuraFloodgateKind::AttackLock,
+            ),
+        ] {
+            let (doc, gist, steps) = compile_with_gist(name, desc, ct);
+            let aura = extract_board_aura_state(Some(&doc), Some(&gist), &steps, Some(ct), (0, 0));
+            assert!(
+                aura.locks.iter().any(|l| {
+                    l.kind == expected_kind
+                        && l.side == BoardSide::Opponent
+                        && l.zone == DuelZone::MonsterZone
+                }),
+                "Negative control {name} must preserve Opponent MonsterZone {expected_kind:?}, got {:?}",
+                aura.locks
+            );
+        }
+
+        // 23.2 Gimmick Puppet Gigantes Doll Effect 1: ExtraDeck gets SummonLock (NOT AttackLock), MonsterZone gets AttackLock
+        {
+            let ct = CardType::MONSTER | CardType::XYZ | CardType::EFFECT;
+            let (mut doc, gist, steps) = compile_with_gist(
+                "Gimmick Puppet Gigantes Doll",
+                "2 Level 4 \"Gimmick Puppet\" monsters\nYou can detach 2 materials from this card, then target up to 2 monsters your opponent controls; gain control of them until the End Phase, also for the rest of this turn you cannot Special Summon monsters, except \"Gimmick Puppet\" monsters, nor declare an attack, except with Xyz Monsters. You can Tribute this card; all monsters you currently control become Level 8 until the end of this turn. You can only use each effect of \"Gimmick Puppet Gigantes Doll\" once per turn.",
+                ct,
+            );
+            // Also simulate CardIndex NER populating ExtraDeckMonster (`Xyz Monsters`) query on sub-clause 1
+            if let Some(Block::NumberedEffect { sentences, .. }) = doc
+                .monster_blocks
+                .iter_mut()
+                .find(|b| matches!(b, Block::NumberedEffect { .. }))
+            {
+                if let Some(sub) = sentences
+                    .first_mut()
+                    .and_then(|s| s.resolution.sub_clauses.get_mut(1))
+                {
+                    sub.queries
+                        .push(CardQuery::Category(CardCategoryFilter::XyzMonster));
+                }
+            }
+            let r0 = &gist.recipes[0];
+            let aura0 = extract_board_aura_state_for_effect(
+                Some(&doc),
+                Some(&gist),
+                &steps,
+                Some(ct),
+                (r0.step_start, r0.step_count),
+                None,
+                Some(r0.block_span),
+            );
+            assert!(
+                aura0.locks.iter().any(|l| {
+                    l.kind == AuraFloodgateKind::SummonLock
+                        && l.side == BoardSide::Player
+                        && l.zone == DuelZone::ExtraDeck
+                        && l.scope == AuraScope::EntireZone
+                        && l.is_self_lock
+                }) && !aura0.locks.iter().any(|l| {
+                    l.zone == DuelZone::ExtraDeck && l.kind == AuraFloodgateKind::AttackLock
+                }),
+                "Gimmick Puppet Gigantes Doll Effect 1 must emit ExtraDeck EntireZone SummonLock (NEVER AttackLock), got {:?}",
+                aura0.locks
+            );
+            assert!(
+                aura0.locks.iter().any(|l| {
+                    l.kind == AuraFloodgateKind::AttackLock
+                        && l.side == BoardSide::Player
+                        && l.zone == DuelZone::MonsterZone
+                        && l.is_self_lock
+                }),
+                "Gimmick Puppet Gigantes Doll Effect 1 must also emit Player MonsterZone AttackLock, got {:?}",
+                aura0.locks
+            );
+        }
+    }
+
+    #[test]
+    fn epic_5ao_iter7_ticket_24_invariants() {
+        // 24.1 Madolche Fresh Sistart Effect 2: DestructionReplacement only (SingleCard on EMZ/MZ), ZERO GY->Deck redirects
+        let ct = CardType::MONSTER | CardType::EFFECT | CardType::LINK;
+        let (doc, gist, steps) = compile_with_gist(
+            "Madolche Fresh Sistart",
+            "2 \"Madolche\" monsters\nWhile this card points to a \"Madolche\" monster, \"Madolche\" Spells/Traps you control cannot be destroyed by card effects, also neither player can target them with card effects. If this card on the field would be destroyed by battle or card effect, you can shuffle 1 \"Madolche\" monster from your GY into the Deck instead.",
+            ct,
+        );
+        assert!(
+            gist.recipes.len() >= 2,
+            "Madolche Fresh Sistart must have 2 recipes, got {}",
+            gist.recipes.len()
+        );
+        let r2 = &gist.recipes[1];
+        let aura2 = extract_board_aura_state_for_effect(
+            Some(&doc),
+            Some(&gist),
+            &steps,
+            Some(ct),
+            (r2.step_start, r2.step_count),
+            None,
+            Some(r2.block_span),
+        );
+        assert!(
+            aura2.shields.iter().any(|s| {
+                s.side == BoardSide::Player
+                    && s.zone() == Some(DuelZone::MonsterZone)
+                    && s.scope == AuraScope::SingleCard
+                    && (s.flags_mask
+                        & protection_bit(AuraProtectionKind::DestructionReplacement))
+                        != 0
+            }),
+            "Madolche Fresh Sistart Effect 2 must emit SingleCard DestructionReplacement shield, got {:?}",
+            aura2.shields
+        );
+        assert!(
+            aura2.redirects.is_empty(),
+            "Madolche Fresh Sistart Effect 2 must emit ZERO GY-redirect auras, got {:?}",
+            aura2.redirects
+        );
+    }
+
+    #[test]
+    fn epic_5ao_iter7_ticket_25_invariants() {
+        // 25.1 Link-summoned anaphoric MMZ anchor: Raidraptor - Wise Strix & Dragunity Knight - Romulus
+        // must anchor MaterialLock on MMZ (`on_emz == false`), while Bujinki Ahashima keeps `on_emz == true`.
+        {
+            let ct = CardType::MONSTER | CardType::LINK | CardType::EFFECT;
+            let (doc, gist, steps) = compile_with_gist(
+                "Raidraptor - Wise Strix",
+                "2 DARK Winged Beast monsters\nIf this card is Link Summoned: You can Special Summon 1 Level 4 DARK Winged Beast monster from your Deck in Defense Position, but negate its effects, also it cannot be used as Link Material. If your \"Raidraptor\" Xyz Monster's effect is activated: Set 1 \"Rank-Up-Magic\" Spell directly from your Deck, and if it is a Quick-Play Spell, it can be activated this turn. You can only use each effect of \"Raidraptor - Wise Strix\" once per turn.",
+                ct,
+            );
+            let r0 = &gist.recipes[0];
+            let aura0 = extract_board_aura_state_for_effect(
+                Some(&doc),
+                Some(&gist),
+                &steps,
+                Some(ct),
+                (r0.step_start, r0.step_count),
+                None,
+                Some(r0.block_span),
+            );
+            assert!(
+                aura0.locks.iter().any(|l| {
+                    l.kind == AuraFloodgateKind::MaterialLock
+                        && l.side == BoardSide::Player
+                        && l.zone == DuelZone::MonsterZone
+                        && l.scope == AuraScope::SingleCard
+                        && !l.on_emz
+                }),
+                "Raidraptor - Wise Strix Effect 1 must anchor MaterialLock on MMZ (on_emz == false), got {:?}",
+                aura0.locks
+            );
+        }
+        {
+            let ct = CardType::MONSTER | CardType::LINK | CardType::EFFECT;
+            let (doc, gist, steps) = compile_with_gist(
+                "Dragunity Knight - Romulus",
+                "2 Dragon and/or Winged Beast monsters, except Tokens\nIf this card is Link Summoned: You can add 1 \"Dragunity\" Spell/Trap or 1 \"Dragon Ravine\" from your Deck to your hand. If a Dragon monster(s) is Special Summoned from the Extra Deck to a zone this card points to (except during the Damage Step): You can Special Summon 1 Dragon or Winged Beast monster from your hand in Defense Position, but for the rest of this turn, its effects (if any) are negated and it cannot be used as Link Material. You can only use each effect of \"Dragunity Knight - Romulus\" once per turn.",
+                ct,
+            );
+            let r1 = &gist.recipes[1];
+            let aura1 = extract_board_aura_state_for_effect(
+                Some(&doc),
+                Some(&gist),
+                &steps,
+                Some(ct),
+                (r1.step_start, r1.step_count),
+                None,
+                Some(r1.block_span),
+            );
+            assert!(
+                aura1.locks.iter().any(|l| {
+                    l.kind == AuraFloodgateKind::MaterialLock
+                        && l.side == BoardSide::Player
+                        && l.zone == DuelZone::MonsterZone
+                        && l.scope == AuraScope::SingleCard
+                        && !l.on_emz
+                }),
+                "Dragunity Knight - Romulus Effect 2 must anchor MaterialLock on MMZ (on_emz == false), got {:?}",
+                aura1.locks
+            );
+        }
+        {
+            let ct = CardType::MONSTER | CardType::LINK | CardType::EFFECT;
+            let (doc, gist, steps) = compile_with_gist(
+                "Bujinki Ahashima",
+                "2 monsters with the same Level\nCannot be used as Link Material. You can only use each of the following effects of \"Bujinki Ahashima\" once per turn.\n● If this card is Link Summoned: You can Special Summon 2 monsters with the same Level, 1 from your hand and 1 from your GY, but negate their effects, and immediately after this effect resolves, Xyz Summon 1 Xyz Monster using those 2 monsters only.\n● If an Xyz Monster this card points to activates an effect by detaching material(s) (except during the Damage Step): You can target 1 Spell/Trap your opponent controls; destroy it.",
+                ct,
+            );
+            let r0 = &gist.recipes[0];
+            let aura0 = extract_board_aura_state_for_effect(
+                Some(&doc),
+                Some(&gist),
+                &steps,
+                Some(ct),
+                (r0.step_start, r0.step_count),
+                None,
+                Some(r0.block_span),
+            );
+            assert!(
+                aura0.locks.iter().any(|l| {
+                    l.kind == AuraFloodgateKind::MaterialLock
+                        && l.side == BoardSide::Player
+                        && l.zone == DuelZone::MonsterZone
+                        && l.scope == AuraScope::SingleCard
+                        && l.on_emz
+                }),
+                "Bujinki Ahashima Tab 0 must preserve EMZ anchor (on_emz == true), got {:?}",
+                aura0.locks
+            );
+        }
+
+        // 25.2 Mystic Mine coordinated lock: BOTH ActivationLock + AttackLock on BOTH sides with EntireZone scope
+        {
+            let ct = CardType::SPELL | CardType::FIELD;
+            let (doc, gist, steps) = compile_with_gist(
+                "Mystic Mine",
+                "If your opponent controls more monsters than you do, your opponent cannot activate monster effects or declare an attack. If you control more monsters than your opponent does, you cannot activate monster effects or declare an attack. Once per turn, during the End Phase, if both players control the same number of monsters: Destroy this card.",
+                ct,
+            );
+            let r0 = &gist.recipes[0];
+            let aura0 = extract_board_aura_state_for_effect(
+                Some(&doc),
+                Some(&gist),
+                &steps,
+                Some(ct),
+                (r0.step_start, r0.step_count),
+                None,
+                Some(r0.block_span),
+            );
+            for side in [BoardSide::Player, BoardSide::Opponent] {
+                for expected_kind in [
+                    AuraFloodgateKind::ActivationLock,
+                    AuraFloodgateKind::AttackLock,
+                ] {
+                    assert!(
+                        aura0.locks.iter().any(|l| {
+                            l.kind == expected_kind
+                                && l.side == side
+                                && l.zone == DuelZone::MonsterZone
+                                && l.scope == AuraScope::EntireZone
+                        }),
+                        "Mystic Mine Tab 0 must emit EntireZone {expected_kind:?} on {side:?} MonsterZone, got {:?}",
+                        aura0.locks
+                    );
+                }
+            }
+        }
+
+        // 25.3 Crackdown Tab 1 emits BOTH SingleCard ActivationLock & AttackLock on Player MMZ;
+        // Crystron Halqifibrax Tab 0 emits temporary SingleCard ActivationLock on Player MMZ (on_emz == false)
+        {
+            let ct = CardType::TRAP | CardType::CONTINUOUS;
+            let (doc, gist, steps) = compile_with_gist(
+                "Crackdown",
+                "Activate by targeting 1 face-up monster your opponent controls; take control of that monster. While you control that monster, it cannot attack or activate effects. When that monster leaves the field, destroy this card.",
+                ct,
+            );
+            let r1 = &gist.recipes[1];
+            let aura1 = extract_board_aura_state_for_effect(
+                Some(&doc),
+                Some(&gist),
+                &steps,
+                Some(ct),
+                (r1.step_start, r1.step_count),
+                None,
+                Some(r1.block_span),
+            );
+            for expected_kind in [
+                AuraFloodgateKind::ActivationLock,
+                AuraFloodgateKind::AttackLock,
+            ] {
+                assert!(
+                    aura1.locks.iter().any(|l| {
+                        l.kind == expected_kind
+                            && l.side == BoardSide::Player
+                            && l.zone == DuelZone::MonsterZone
+                            && l.scope == AuraScope::SingleCard
+                            && !l.on_emz
+                    }),
+                    "Crackdown Tab 1 must emit SingleCard {expected_kind:?} on Player MMZ, got {:?}",
+                    aura1.locks
+                );
+            }
+        }
+        {
+            let ct = CardType::MONSTER | CardType::LINK | CardType::EFFECT;
+            let (doc, gist, steps) = compile_with_gist(
+                "Crystron Halqifibrax",
+                "2 monsters, including a Tuner\nIf this card is Link Summoned: You can Special Summon 1 Level 3 or lower Tuner from your hand or Deck in Defense Position, but it cannot activate its effects this turn. During your opponent's Main Phase or Battle Phase (Quick Effect): You can banish this card you control; Special Summon 1 Tuner Synchro Monster from your Extra Deck. (This is treated as a Synchro Summon.) You can only use each effect of \"Crystron Halqifibrax\" once per turn.",
+                ct,
+            );
+            let r0 = &gist.recipes[0];
+            let aura0 = extract_board_aura_state_for_effect(
+                Some(&doc),
+                Some(&gist),
+                &steps,
+                Some(ct),
+                (r0.step_start, r0.step_count),
+                None,
+                Some(r0.block_span),
+            );
+            assert!(
+                aura0.locks.iter().any(|l| {
+                    l.kind == AuraFloodgateKind::ActivationLock
+                        && l.side == BoardSide::Player
+                        && l.zone == DuelZone::MonsterZone
+                        && l.scope == AuraScope::SingleCard
+                        && l.is_self_lock
+                        && !l.on_emz
+                        && l.duration_expiry == Some(DurationExpirySpec::EndOfCurrentTurn)
+                }),
+                "Crystron Halqifibrax Tab 0 must emit temporary SingleCard ActivationLock on Player MMZ (on_emz == false), got {:?}",
+                aura0.locks
+            );
+        }
+    }
+
+    #[test]
+    fn epic_5ao_iter7_ticket_27_invariants() {
+        // 27.1 Overburst Dragon Effect 1 anchors MaterialLock on MMZ (on_emz == false),
+        // while Platinum Gadget Tab 0 preserves EMZ anchor (on_emz == true).
+        {
+            let ct = CardType::MONSTER | CardType::LINK | CardType::EFFECT;
+            let (doc, gist, steps) = compile_with_gist(
+                "Overburst Dragon",
+                "2 \"Rokket\" monsters\nYou can target 1 other Link Monster you control; Special Summon 1 \"Rokket\" monster from your hand to your zone that target points to, but the monster Summoned by this effect cannot be used as Link Material, also destroy it during the End Phase. You can only use this effect of \"Overburst Dragon\" once per turn. When this card is destroyed by battle and sent to the GY: You can target 1 \"Rokket\" monster in your GY; add it to your hand.",
+                ct,
+            );
+            let r0 = &gist.recipes[0];
+            let aura0 = extract_board_aura_state_for_effect(
+                Some(&doc),
+                Some(&gist),
+                &steps,
+                Some(ct),
+                (r0.step_start, r0.step_count),
+                None,
+                Some(r0.block_span),
+            );
+            assert!(
+                aura0.locks.iter().any(|l| {
+                    l.kind == AuraFloodgateKind::MaterialLock
+                        && l.side == BoardSide::Player
+                        && l.zone == DuelZone::MonsterZone
+                        && l.scope == AuraScope::SingleCard
+                        && !l.on_emz
+                }),
+                "Overburst Dragon Effect 1 must anchor MaterialLock on MMZ (on_emz == false), got {:?}",
+                aura0.locks
+            );
+        }
+        {
+            let ct = CardType::MONSTER | CardType::LINK | CardType::EFFECT;
+            let (doc, gist, steps) = compile_with_gist(
+                "Platinum Gadget",
+                "2 Machine monsters\nCannot be used as Link Material the turn it is Link Summoned. During your Main Phase: You can Special Summon 1 Level 4 or lower Machine monster from your hand to your zone this card points to. If this card is destroyed by battle or card effect: You can Special Summon 1 Level 4 \"Gadget\" monster from your Deck. You can only use each effect of \"Platinum Gadget\" once per turn.",
+                ct,
+            );
+            let r0 = &gist.recipes[0];
+            let aura0 = extract_board_aura_state_for_effect(
+                Some(&doc),
+                Some(&gist),
+                &steps,
+                Some(ct),
+                (r0.step_start, r0.step_count),
+                None,
+                Some(r0.block_span),
+            );
+            assert!(
+                aura0.locks.iter().any(|l| {
+                    l.kind == AuraFloodgateKind::MaterialLock
+                        && l.side == BoardSide::Player
+                        && l.zone == DuelZone::MonsterZone
+                        && l.scope == AuraScope::SingleCard
+                        && l.on_emz
+                }),
+                "Platinum Gadget Tab 0 must keep EMZ anchor (on_emz == true), got {:?}",
+                aura0.locks
+            );
+        }
+
+        // 27.2 Eldlich the Mad Golden Lord Effect 3 emits BOTH ActivationLock and AttackLock on Player MMZ (SingleCard)
+        {
+            let ct = CardType::MONSTER | CardType::FUSION | CardType::EFFECT;
+            let (doc, gist, steps) = compile_with_gist(
+                "Eldlich the Mad Golden Lord",
+                "1 \"Eldlich\" monster + 1 Level 5 or higher Zombie monster\nThis card's name becomes \"Eldlich the Golden Lord\" while on the field. Cannot be destroyed by battle or card effects. You can Tribute 1 Zombie monster, then target 1 face-up monster your opponent controls; take control of it, but it cannot attack or activate its effects this turn. You can only use this effect of \"Eldlich the Mad Golden Lord\" once per turn.",
+                ct,
+            );
+            let eff3 = gist.recipes.last().expect("Eldlich Effect 3");
+            let aura3 = extract_board_aura_state_for_effect(
+                Some(&doc),
+                Some(&gist),
+                &steps,
+                Some(ct),
+                (eff3.step_start, eff3.step_count),
+                None,
+                Some(eff3.block_span),
+            );
+            for expected_kind in [
+                AuraFloodgateKind::ActivationLock,
+                AuraFloodgateKind::AttackLock,
+            ] {
+                assert!(
+                    aura3.locks.iter().any(|l| {
+                        l.kind == expected_kind
+                            && l.side == BoardSide::Player
+                            && l.zone == DuelZone::MonsterZone
+                            && l.scope == AuraScope::SingleCard
+                            && l.is_self_lock
+                            && !l.on_emz
+                    }),
+                    "Eldlich Effect 3 must emit Player SingleCard {expected_kind:?}, got {:?}",
+                    aura3.locks
+                );
+            }
+            assert!(
+                !aura3.locks.iter().any(|l| l.side == BoardSide::Opponent),
+                "Eldlich Effect 3 must NOT emit Opponent locks, got {:?}",
+                aura3.locks
+            );
+        }
+
+        // 27.3 Continuous Equip negate zone & side: Grief Tablet Eff 1, Living Fossil Eff 2, Axe of Fools Eff 1
+        // must narrow Negate step to MonsterZone with Monster item_class, MonsterEffect scope, and SelfControl.
+        for (name, desc) in [
+            (
+                "Grief Tablet",
+                "(This card is always treated as a \"Wedju\" card.)\nThe equipped monster cannot attack or be Tributed, also its effects are negated. Once per turn, if you control the equipped monster: You can add 1 \"Wedju\" card from your Deck to your hand, except \"Grief Tablet\". If this card is sent to the GY because the equipped monster is destroyed: You can inflict 500 damage to your opponent. You can only activate 1 \"Grief Tablet\" per turn.",
+            ),
+            (
+                "Living Fossil",
+                "Activate this card by targeting 1 Level 4 or lower monster in your GY; Special Summon it and equip it with this card, but banish it when it leaves the field (even if this card leaves the field). When this card leaves the field, banish the equipped monster. The equipped monster loses 1000 ATK/DEF, also its effects are negated. You can only activate 1 \"Living Fossil\" per turn.",
+            ),
+            (
+                "Axe of Fools",
+                "The equipped monster gains 1000 ATK, also its effects are negated. Once per turn, during your Standby Phase: Inflict 500 damage to the controller of the equipped monster.",
+            ),
+        ] {
+            let ct = CardType::SPELL | CardType::EQUIP;
+            let (_doc, _gist, steps) = compile_with_gist(name, desc, ct);
+            let neg_step = steps
+                .iter()
+                .find(|s| s.action == ActionKind::Negate)
+                .unwrap_or_else(|| panic!("{name} must emit an ActionKind::Negate step"));
+            assert_eq!(
+                neg_step.from_zones,
+                vec![DuelZone::MonsterZone],
+                "{name} continuous equip Negate step must narrow from_zones to [MonsterZone], got {:?}",
+                neg_step.from_zones
+            );
+            assert_eq!(
+                neg_step.item_class,
+                AffectedItemClass::Monster,
+                "{name} continuous equip Negate step must have item_class == Monster"
+            );
+            assert_eq!(
+                neg_step.negate_scope,
+                NegateScope::MonsterEffect,
+                "{name} continuous equip Negate step must have negate_scope == MonsterEffect"
+            );
+            assert_eq!(
+                neg_step.from_controller,
+                TargetController::SelfControl,
+                "{name} continuous equip Negate step must resolve on SelfControl, got {:?}",
+                neg_step.from_controller
+            );
+        }
+    }
+
+    #[test]
+    fn epic_5ao_iter8_ticket_29_invariants() {
+        // 29.1 Eater of Millions: dedicated passive tab for TributeImmune + MaterialLock (SingleCard, Player MZ), zero leak onto other tabs
+        {
+            let ct = CardType::MONSTER | CardType::EFFECT | CardType::SPSUMMON;
+            let (doc, gist, steps) = compile_with_gist(
+                "Eater of Millions",
+                "Cannot be Normal Summoned/Set. Must be Special Summoned (from your hand) by banishing 5 or more cards from your hand, field, and/or Extra Deck, face-down. Gains 100 ATK/DEF for each face-down banished card. Cannot be Tributed, nor used as material for a Fusion, Synchro, or Xyz Summon. Once per turn, at the start of the Damage Step, if this card battles an opponent's monster: You can banish that opponent's monster, face-down.",
+                ct,
+            );
+            let mut found_prot_tab = None;
+            for (idx, r) in gist.recipes.iter().enumerate() {
+                let aura = extract_board_aura_state_for_effect(
+                    Some(&doc),
+                    Some(&gist),
+                    &steps,
+                    Some(ct),
+                    (r.step_start, r.step_count),
+                    None,
+                    Some(r.block_span),
+                );
+                let has_trib = aura.shields.iter().any(|s| {
+                    s.side == BoardSide::Player
+                        && s.zone() == Some(DuelZone::MonsterZone)
+                        && s.scope == AuraScope::SingleCard
+                        && (s.flags_mask & protection_bit(AuraProtectionKind::TributeImmune)) != 0
+                });
+                let has_mat = aura.locks.iter().any(|l| {
+                    l.kind == AuraFloodgateKind::MaterialLock
+                        && l.side == BoardSide::Player
+                        && l.zone == DuelZone::MonsterZone
+                        && l.scope == AuraScope::SingleCard
+                });
+                if has_trib && has_mat {
+                    assert!(
+                        found_prot_tab.is_none(),
+                        "Eater of Millions Tribute+Material immunity leaked into multiple tabs"
+                    );
+                    found_prot_tab = Some(idx);
+                } else {
+                    assert!(
+                        !has_trib && !has_mat,
+                        "Eater of Millions tab {idx} leaked partial Tribute/Material immunity: shields={:?}, locks={:?}",
+                        aura.shields,
+                        aura.locks
+                    );
+                }
+            }
+            assert!(
+                found_prot_tab.is_some(),
+                "Eater of Millions must expose a dedicated passive tab for TributeImmune + MaterialLock; recipes={:?}",
+                gist.recipes.iter().map(|r| &r.summary).collect::<Vec<_>>()
+            );
+        }
+
+        // 29.2 Fallin' Cheatah: Sentence 1 has its own passive tab (Player SingleCard TributeImmune + MaterialLock);
+        // Sentence 2 routes BOTH TributeImmune AND MaterialLock onto Opponent MZ (zero Player TributeImmune).
+        {
+            let ct = CardType::MONSTER | CardType::EFFECT;
+            let (doc, gist, steps) = compile_with_gist(
+                "Fallin' Cheatah",
+                "Cannot be Tributed, nor used as material for a Fusion, Synchro, Xyz, or Link Summon, while face-up on the field. If a monster(s) is Special Summoned to your opponent's field, while this card is in your Monster Zone: Target 1 of them; give control of this card to that monster's controller, also that monster cannot be Tributed nor used as material for a Fusion, Synchro, Xyz or Link Summon while this monster is face-up on the field.",
+                ct,
+            );
+            assert!(
+                gist.recipes.len() >= 2,
+                "Fallin' Cheatah must have separate tabs for Sentence 1 (passive) and Sentence 2 (trigger), got {} recipes",
+                gist.recipes.len()
+            );
+            let r0 = &gist.recipes[0];
+            let aura0 = extract_board_aura_state_for_effect(
+                Some(&doc),
+                Some(&gist),
+                &steps,
+                Some(ct),
+                (r0.step_start, r0.step_count),
+                None,
+                Some(r0.block_span),
+            );
+            assert!(
+                aura0.shields.iter().any(|s| {
+                    s.side == BoardSide::Player
+                        && s.zone() == Some(DuelZone::MonsterZone)
+                        && s.scope == AuraScope::SingleCard
+                        && (s.flags_mask & protection_bit(AuraProtectionKind::TributeImmune)) != 0
+                }),
+                "Fallin' Cheatah Tab 0 must emit Player SingleCard TributeImmune, got {:?}",
+                aura0.shields
+            );
+            assert!(
+                aura0.locks.iter().any(|l| {
+                    l.kind == AuraFloodgateKind::MaterialLock
+                        && l.side == BoardSide::Player
+                        && l.zone == DuelZone::MonsterZone
+                        && l.scope == AuraScope::SingleCard
+                }),
+                "Fallin' Cheatah Tab 0 must emit Player SingleCard MaterialLock, got {:?}",
+                aura0.locks
+            );
+
+            let r1 = &gist.recipes[1];
+            let aura1 = extract_board_aura_state_for_effect(
+                Some(&doc),
+                Some(&gist),
+                &steps,
+                Some(ct),
+                (r1.step_start, r1.step_count),
+                None,
+                Some(r1.block_span),
+            );
+            assert!(
+                aura1.shields.iter().any(|s| {
+                    s.side == BoardSide::Opponent
+                        && s.zone() == Some(DuelZone::MonsterZone)
+                        && (s.flags_mask & protection_bit(AuraProtectionKind::TributeImmune)) != 0
+                }),
+                "Fallin' Cheatah Tab 1 must emit Opponent MonsterZone TributeImmune, got {:?}",
+                aura1.shields
+            );
+            assert!(
+                !aura1.shields.iter().any(|s| {
+                    s.side == BoardSide::Player
+                        && (s.flags_mask & protection_bit(AuraProtectionKind::TributeImmune)) != 0
+                }),
+                "Fallin' Cheatah Tab 1 must NOT misroute TributeImmune to Player MZ, got {:?}",
+                aura1.shields
+            );
+            assert!(
+                aura1.locks.iter().any(|l| {
+                    l.kind == AuraFloodgateKind::MaterialLock
+                        && l.side == BoardSide::Opponent
+                        && l.zone == DuelZone::MonsterZone
+                }),
+                "Fallin' Cheatah Tab 1 must emit Opponent MonsterZone MaterialLock, got {:?}",
+                aura1.locks
+            );
+        }
+
+        // 29.3 Dark Contract with the Eternal Darkness: Eff 1 emits TargetImmune + TributeImmune + MaterialLock
+        // on BOTH Monster Zones (MultiCardGroup, is_self_lock == false), with zero leak on Eff 2.
+        {
+            let ct = CardType::TRAP | CardType::CONTINUOUS;
+            let (doc, gist, steps) = compile_with_gist(
+                "Dark Contract with the Eternal Darkness",
+                "While you have 2 \"D/D\" cards in your Pendulum Zones, your opponent cannot target monsters on the field with Spell/Trap effects, Tribute them for a Tribute Summon, nor use them as Materials for a Fusion, Synchro, or Xyz Summon. Once per turn, during your Standby Phase: Take 1000 damage.",
+                ct,
+            );
+            assert!(
+                gist.recipes.len() >= 2,
+                "Dark Contract with the Eternal Darkness must have 2 recipes"
+            );
+            let r0 = &gist.recipes[0];
+            let aura0 = extract_board_aura_state_for_effect(
+                Some(&doc),
+                Some(&gist),
+                &steps,
+                Some(ct),
+                (r0.step_start, r0.step_count),
+                None,
+                Some(r0.block_span),
+            );
+            let expected_shields = protection_bit(AuraProtectionKind::TargetImmune)
+                | protection_bit(AuraProtectionKind::TributeImmune);
+            for side in [BoardSide::Player, BoardSide::Opponent] {
+                assert!(
+                    aura0.shields.iter().any(|s| {
+                        s.side == side
+                            && s.zone() == Some(DuelZone::MonsterZone)
+                            && s.scope == AuraScope::MultiCardGroup
+                            && (s.flags_mask & expected_shields) == expected_shields
+                    }),
+                    "Dark Contract with the Eternal Darkness Eff 1 must emit TargetImmune+TributeImmune on {side:?} MZ, got {:?}",
+                    aura0.shields
+                );
+                assert!(
+                    aura0.locks.iter().any(|l| {
+                        l.kind == AuraFloodgateKind::MaterialLock
+                            && l.side == side
+                            && l.zone == DuelZone::MonsterZone
+                            && l.scope == AuraScope::MultiCardGroup
+                            && !l.is_self_lock
+                    }),
+                    "Dark Contract with the Eternal Darkness Eff 1 must emit MultiCardGroup non-self MaterialLock on {side:?} MZ, got {:?}",
+                    aura0.locks
+                );
+            }
+            let r1 = &gist.recipes[1];
+            let aura1 = extract_board_aura_state_for_effect(
+                Some(&doc),
+                Some(&gist),
+                &steps,
+                Some(ct),
+                (r1.step_start, r1.step_count),
+                None,
+                Some(r1.block_span),
+            );
+            assert!(
+                aura1.shields.is_empty() && aura1.locks.is_empty(),
+                "Dark Contract with the Eternal Darkness Eff 2 must have zero aura leak, got shields={:?}, locks={:?}",
+                aura1.shields,
+                aura1.locks
+            );
+        }
+
+        // 29.4 Lunalight Cat Dancer: Eff 1 keeps Player SingleCard BattleIndestructible;
+        // Eff 2 routes BattleIndestructible to Opponent MZ (zero Player BattleIndestructible); Eff 3 has zero leak.
+        {
+            let ct = CardType::MONSTER | CardType::FUSION | CardType::EFFECT;
+            let (doc, gist, steps) = compile_with_gist(
+                "Lunalight Cat Dancer",
+                "2 \"Lunalight\" monsters\nCannot be destroyed by battle. Once per turn, during your Main Phase 1: You can Tribute 1 other \"Lunalight\" monster; for the rest of this turn, the first time each monster your opponent controls would be destroyed by battle, it is not destroyed, also this card can attack all monsters your opponent controls, twice each, this turn. If this card declares an attack: Inflict 100 damage to your opponent.",
+                ct,
+            );
+            assert!(
+                gist.recipes.len() >= 3,
+                "Lunalight Cat Dancer must have 3 recipes, got {}",
+                gist.recipes.len()
+            );
+            let r0 = &gist.recipes[0];
+            let aura0 = extract_board_aura_state_for_effect(
+                Some(&doc),
+                Some(&gist),
+                &steps,
+                Some(ct),
+                (r0.step_start, r0.step_count),
+                None,
+                Some(r0.block_span),
+            );
+            assert!(
+                aura0.shields.iter().any(|s| {
+                    s.side == BoardSide::Player
+                        && s.zone() == Some(DuelZone::MonsterZone)
+                        && s.scope == AuraScope::SingleCard
+                        && (s.flags_mask & protection_bit(AuraProtectionKind::BattleIndestructible))
+                            != 0
+                }),
+                "Lunalight Cat Dancer Eff 1 must emit Player SingleCard BattleIndestructible, got {:?}",
+                aura0.shields
+            );
+
+            let r1 = &gist.recipes[1];
+            let aura1 = extract_board_aura_state_for_effect(
+                Some(&doc),
+                Some(&gist),
+                &steps,
+                Some(ct),
+                (r1.step_start, r1.step_count),
+                None,
+                Some(r1.block_span),
+            );
+            assert!(
+                aura1.shields.iter().any(|s| {
+                    s.side == BoardSide::Opponent
+                        && s.zone() == Some(DuelZone::MonsterZone)
+                        && (s.flags_mask & protection_bit(AuraProtectionKind::BattleIndestructible))
+                            != 0
+                }),
+                "Lunalight Cat Dancer Eff 2 must emit Opponent MZ BattleIndestructible, got {:?}",
+                aura1.shields
+            );
+            assert!(
+                !aura1.shields.iter().any(|s| {
+                    s.side == BoardSide::Player
+                        && (s.flags_mask & protection_bit(AuraProtectionKind::BattleIndestructible))
+                            != 0
+                }),
+                "Lunalight Cat Dancer Eff 2 must NOT emit Player BattleIndestructible, got {:?}",
+                aura1.shields
+            );
+
+            let r2 = &gist.recipes[2];
+            let aura2 = extract_board_aura_state_for_effect(
+                Some(&doc),
+                Some(&gist),
+                &steps,
+                Some(ct),
+                (r2.step_start, r2.step_count),
+                None,
+                Some(r2.block_span),
+            );
+            assert!(
+                aura2.shields.is_empty(),
+                "Lunalight Cat Dancer Eff 3 must have zero leaked shields, got {:?}",
+                aura2.shields
+            );
+        }
+    }
+
+    #[test]
+    fn epic_5ao_iter8_ticket_28_invariants() {
+        // 28.1 Orichalcos Sword of Sealing Eff 1: possessive continuous equip negate narrows
+        // from_zones to [MonsterZone], item_class == Monster, negate_scope == MonsterEffect, SelfControl.
+        {
+            let ct = CardType::SPELL | CardType::EQUIP;
+            let (doc, gist, steps) = compile_with_gist(
+                "Orichalcos Sword of Sealing",
+                "The equipped monster's effects are negated. If you have a card in your Field Zone: You can target 1 Effect Monster you control; that Effect Monster gains this effect until the end of your opponent's turn. You can only use the previous effect of \"Orichalcos Sword of Sealing\" once per turn.\n● Once per turn (Quick Effect): You can send 1 card from your hand to the GY, then target 1 face-up card on the field; destroy that target.",
+                ct,
+            );
+            let r0 = &gist.recipes[0];
+            let eff0_steps = &steps[r0.step_start..r0.step_start + r0.step_count];
+            let neg_step = eff0_steps
+                .iter()
+                .find(|s| s.action == ActionKind::Negate)
+                .unwrap_or_else(|| {
+                    panic!(
+                        "Orichalcos Sword of Sealing Eff 1 must emit ActionKind::Negate, got {eff0_steps:?}"
+                    )
+                });
+            assert_eq!(
+                neg_step.from_zones,
+                vec![DuelZone::MonsterZone],
+                "Orichalcos Sword of Sealing Eff 1 Negate must narrow from_zones to [MonsterZone], got {:?}",
+                neg_step.from_zones
+            );
+            assert_eq!(neg_step.item_class, AffectedItemClass::Monster);
+            assert_eq!(neg_step.negate_scope, NegateScope::MonsterEffect);
+            assert_eq!(
+                neg_step.from_controller,
+                TargetController::SelfControl,
+                "Orichalcos Sword of Sealing Eff 1 Negate must resolve on SelfControl, got {:?}",
+                neg_step.from_controller
+            );
+            // Also ensure parser set is_continuous_equip_subject_rule on Eff 1
+            let Block::NumberedEffect { sentences, .. } = &doc.monster_blocks[0] else {
+                panic!("Expected NumberedEffect for Orichalcos Sword of Sealing Eff 1");
+            };
+            assert!(
+                sentences[0].resolution.sub_clauses[0].is_continuous_equip_subject_rule,
+                "Orichalcos Sword of Sealing Eff 1 must set is_continuous_equip_subject_rule"
+            );
+        }
+
+        // 28.2 Detonating Kuriboh Eff 2: granted equip-spell bullet narrows Negate to
+        // [MonsterZone] while preserving OpponentControl (equipped to opponent's monster).
+        {
+            let ct = CardType::MONSTER | CardType::EFFECT;
+            let (_doc, gist, steps) = compile_with_gist(
+                "Detonating Kuriboh",
+                "If a \"Kuriboh\" Monster Card is on the field: You can Special Summon this card from your hand. When your opponent activates a monster effect on the field (Quick Effect): You can equip this card you control to that opponent's monster as an Equip Spell with the following effect.\n● The equipped monster's effects are negated.\nYou can only use each effect of \"Detonating Kuriboh\" once per turn.",
+                ct,
+            );
+            assert!(
+                gist.recipes.len() >= 2,
+                "Detonating Kuriboh must have at least 2 recipes, got {}",
+                gist.recipes.len()
+            );
+            let r1 = &gist.recipes[1];
+            let eff1_steps = &steps[r1.step_start..r1.step_start + r1.step_count];
+            let neg_step = eff1_steps
+                .iter()
+                .find(|s| s.action == ActionKind::Negate)
+                .unwrap_or_else(|| {
+                    panic!(
+                        "Detonating Kuriboh Eff 2 must emit ActionKind::Negate, got {eff1_steps:?}"
+                    )
+                });
+            assert_eq!(
+                neg_step.from_zones,
+                vec![DuelZone::MonsterZone],
+                "Detonating Kuriboh Eff 2 Negate must narrow from_zones to [MonsterZone], got {:?}",
+                neg_step.from_zones
+            );
+            assert_eq!(neg_step.item_class, AffectedItemClass::Monster);
+            assert_eq!(neg_step.negate_scope, NegateScope::MonsterEffect);
+            assert_eq!(
+                neg_step.from_controller,
+                TargetController::OpponentControl,
+                "Detonating Kuriboh Eff 2 Negate must preserve OpponentControl, got {:?}",
+                neg_step.from_controller
+            );
+        }
+    }
+
+    #[test]
+    fn epic_5ao_iter10_ticket32_five_rainbow_symmetric_bullets_invariants() {
+        let ct = CardType::MONSTER | CardType::PENDULUM | CardType::EFFECT;
+        let (doc, gist, steps) = compile_with_gist(
+            "Performapal Five-Rainbow Magician",
+            "[ Pendulum Effect ]\nYou cannot Pendulum Summon, except from the Extra Deck. This effect cannot be negated. Each player applies 1 of these effects based on the number of Set cards in their Spell & Trap Zones.\n● 0: All monsters they control cannot attack or activate their effects.\n● 4 or more: The ATK of all monsters they control become double their original ATK.\n----------------------------------------\n[ Monster Effect ]\nIf either player Sets a Spell/Trap on your field while this card is in your GY (except during the Damage Step): You can place this card in your Pendulum Zone.",
+            ct,
+        );
+
+        let modal_block_span = doc
+            .pendulum_blocks
+            .iter()
+            .find_map(|b| match b {
+                Block::NumberedEffect { span, bullets, .. } if bullets.len() == 2 => Some(*span),
+                _ => None,
+            })
+            .expect("Performapal Five-Rainbow Magician P2 modal block with 2 bullets");
+
+        // Option 1 ("● 0: All monsters they control cannot attack or activate their effects."):
+        // Must emit BOTH AttackLock AND ActivationLock on BOTH Player and Opponent Monster Zones.
+        let opt1_aura = extract_board_aura_state_for_effect_with_bullet(
+            Some(&doc),
+            Some(&gist),
+            &steps,
+            Some(ct),
+            (0, 0),
+            None,
+            Some(modal_block_span),
+            Some(0),
+        );
+        for expected_side in [BoardSide::Player, BoardSide::Opponent] {
+            for expected_kind in [
+                AuraFloodgateKind::AttackLock,
+                AuraFloodgateKind::ActivationLock,
+            ] {
+                assert!(
+                    opt1_aura.locks.iter().any(|l| {
+                        l.kind == expected_kind
+                            && l.side == expected_side
+                            && l.zone == DuelZone::MonsterZone
+                            && !l.is_self_lock
+                    }),
+                    "Five-Rainbow Magician P2 Option 1 must emit {expected_kind:?} on {expected_side:?} MonsterZone, got {:?}",
+                    opt1_aura.locks
+                );
+            }
+        }
+
+        // Option 2 ("● 4 or more: The ATK of all monsters they control become double their original ATK."):
+        // Must emit ChangeStat with CountSpec::All on Both Monster Zones (AllOnField).
+        let stat_step = steps
+            .iter()
+            .find(|s| s.action == ActionKind::ChangeStat)
+            .expect("Five-Rainbow Magician P2 Option 2 ChangeStat step");
+        assert_eq!(
+            stat_step.count,
+            crate::visualizer::CountSpec::All,
+            "Five-Rainbow Magician P2 Option 2 must have CountSpec::All, got {stat_step:?}"
+        );
+        assert_eq!(stat_step.from_zones, vec![DuelZone::MonsterZone]);
+        assert!(
+            stat_step.from_controller.is_either_or_both(),
+            "Five-Rainbow Magician P2 Option 2 from_controller must be Both/AllOnField, got {:?}",
+            stat_step.from_controller
+        );
+        assert!(
+            stat_step.affected_controller.is_either_or_both(),
+            "Five-Rainbow Magician P2 Option 2 affected_controller must be Both/AllOnField, got {:?}",
+            stat_step.affected_controller
         );
     }
 }

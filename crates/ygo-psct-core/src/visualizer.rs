@@ -104,6 +104,7 @@ pub enum SubActionDetail {
     CopyEffect,
     BecomeName,
     TreatAsTuner,
+    TreatAsNonTuner,
     ChangeAttributeOrRace,
     MaterialExtension,
     // Rule / Info details
@@ -1296,6 +1297,15 @@ pub(crate) fn populate_visual_steps_with_tokens(
                                 let s_toks = slice_tokens_in_span(all_tokens, s.span);
                                 has_symmetric_bullet_activator(s_toks)
                             });
+                        let intro_grants_material_host_effect = !bullets.is_empty()
+                            && sentences.iter().any(|s| {
+                                s.grants_xmaterial_effect_bullets
+                                    || s.grants_material_effect_bullets
+                                    || s.resolution
+                                        .sub_clauses
+                                        .iter()
+                                        .any(|sc| sc.is_material_granted_effect)
+                            });
                         let intro_applies_to_all_monsters = sentences.iter().any(|s| {
                             let s_toks = slice_tokens_in_span(all_tokens, s.span);
                             let sv = ClauseTokenView::from_tokens(s_toks);
@@ -1316,6 +1326,8 @@ pub(crate) fn populate_visual_steps_with_tokens(
                             });
                             let mut bullet_ctx = inherited_ctx.clone();
                             bullet_ctx.bullet_symmetric_activator |= intro_has_symmetric_activator;
+                            bullet_ctx.bullet_grants_material_host_effect |=
+                                intro_grants_material_host_effect;
                             for sent in bullet.all_sentences_mut() {
                                 if let Some(spans) = b_span_iter.next() {
                                     enrich_sentence_steps_with_context(
@@ -2771,6 +2783,7 @@ struct InheritedSentenceContext {
     is_hand_self: bool,
     opp_context: bool,
     bullet_symmetric_activator: bool,
+    bullet_grants_material_host_effect: bool,
     block_treated_as_xyz: bool,
     block_banishes_materials: bool,
     block_own_non_fusion_banishes: bool,
@@ -4635,18 +4648,6 @@ fn enrich_sentence_steps_with_context(
     });
 
     let res_mentions_main_deck = sent.resolution.mentions_main_deck;
-    let sent_negates = sent.resolution.sub_clauses.iter().any(|sc| {
-        sc.visual_steps
-            .iter()
-            .any(|st| st.action == ActionKind::Negate)
-            || sc.passive_negate_scope != NegateScope::None
-    });
-    let sent_negates_summon = sent
-        .resolution
-        .sub_clauses
-        .iter()
-        .any(|sc| sc.visual_steps.iter().any(|st| st.negates_summon));
-
     let sent_tokens = slice_tokens_in_span(all_tokens, sent.span);
     let sent_view = ClauseTokenView::from_tokens(sent_tokens);
     let effect_summons_monster = effect_summons_monster
@@ -4658,6 +4659,27 @@ fn enrich_sentence_steps_with_context(
             &["gains", "control", "of"],
             &["summoned", "without", "tributing"],
         ]);
+    let sent_targets_opponent = sent
+        .cost_or_target
+        .as_ref()
+        .is_some_and(|c| c.targets && c.target_controller == TargetController::OpponentControl);
+    let sent_negates = sent.resolution.sub_clauses.iter().any(|sc| {
+        if sc.polarity == ClausePolarity::SelfSummonDrawback
+            && effect_summons_monster
+            && !sent_targets_opponent
+        {
+            return false;
+        }
+        sc.visual_steps
+            .iter()
+            .any(|st| st.action == ActionKind::Negate)
+            || sc.passive_negate_scope != NegateScope::None
+    });
+    let sent_negates_summon = sent
+        .resolution
+        .sub_clauses
+        .iter()
+        .any(|sc| sc.visual_steps.iter().any(|st| st.negates_summon));
 
     let mut anaphoric_source_zones = inherited.anaphoric_source_zones.clone();
     let mut anaphoric_pool_controller = inherited.anaphoric_pool_controller;
@@ -5018,6 +5040,12 @@ fn enrich_sentence_steps_with_context(
     let sent_is_actionable_paren = crate::splitter::is_actionable_parenthetical_rule(
         slice_tokens_in_span(all_tokens, sent.span),
     );
+    let sent_has_continuous_equip_subject = sent.establishes_equip_subject
+        || sent
+            .resolution
+            .sub_clauses
+            .iter()
+            .any(|sc| sc.is_continuous_equip_subject_rule);
     let mut prev_sub_move: Option<(MoveReason, DuelZone)> = None;
     let mut saw_opp_negate_option = false;
     for (sub_idx, sub) in sent.resolution.sub_clauses.iter_mut().enumerate() {
@@ -5041,6 +5069,40 @@ fn enrich_sentence_steps_with_context(
             && !has_symmetric_player_antecedent(&sub_view)
         {
             sentence_symmetric_player_context = false;
+        }
+        // Under a symmetric modal preamble (`"Each player applies 1 of these effects..."`,
+        // `Performapal Five-Rainbow Magician`), epicene `"they"` / `"they control"` inside a
+        // bullet refers symmetrically to each applying player (`AllOnField` / `Both`), not
+        // `OpponentControl`.
+        if inherited.bullet_symmetric_activator
+            && !cond_mentions_opp
+            && !sub_view.has_any_word(&["opponent", "opponent's", "you", "your"])
+            && sub_view.has_any_word(&["they", "their", "them"])
+        {
+            if sub.location_semantics.actor == crate::types::ClauseActor::Opponent {
+                sub.location_semantics.actor = crate::types::ClauseActor::Both;
+            }
+            if sub.location_semantics.explicit_from_controller == TargetController::OpponentControl
+            {
+                sub.location_semantics.explicit_from_controller = TargetController::AllOnField;
+            }
+            if sub.location_semantics.explicit_to_controller == TargetController::OpponentControl {
+                sub.location_semantics.explicit_to_controller = TargetController::AllOnField;
+            }
+            for st in &mut sub.visual_steps {
+                if st.from_controller == TargetController::OpponentControl {
+                    st.from_controller = TargetController::AllOnField;
+                }
+                if st.to_controller == TargetController::OpponentControl {
+                    st.to_controller = TargetController::AllOnField;
+                }
+                if st.affected_controller == TargetController::OpponentControl
+                    || (st.affected_controller == TargetController::Any
+                        && st.from_controller == TargetController::AllOnField)
+                {
+                    st.affected_controller = TargetController::AllOnField;
+                }
+            }
         }
         let lead_stripped_tokens = skip_leading_condition_clause(sub_tokens);
         let action_tokens = crate::chunker::strip_trailing_condition_clause(lead_stripped_tokens);
@@ -7947,7 +8009,46 @@ fn enrich_sentence_steps_with_context(
                         ])
                     {
                         step.is_self_summon_drawback = true;
+                        if !step.from_controller.is_specified()
+                            || step.from_controller == TargetController::OpponentControl
+                        {
+                            step.from_controller = TargetController::SelfControl;
+                        }
                         step.negate_scope = NegateScope::MonsterEffect;
+                    } else if (sent_has_continuous_equip_subject
+                        && sub_view.has_any_seq(&[
+                            &["its", "effects", "are", "negated"],
+                            &["negate", "its", "effects"],
+                            &["has", "its", "effects", "negated"],
+                        ]))
+                        || sub_view.has_any_seq(&[
+                            &["the", "equipped", "monster's", "effects", "are", "negated"],
+                            &["the", "equipped", "monster's", "effect", "is", "negated"],
+                            &["negate", "the", "equipped", "monster's", "effects"],
+                            &["equipped", "monster's", "effects", "are", "negated"],
+                        ])
+                    {
+                        step.negate_scope = NegateScope::MonsterEffect;
+                        step.item_class = AffectedItemClass::Monster;
+                        if step.from_zones.as_slice() == [DuelZone::Field]
+                            || step.from_zones.is_empty()
+                        {
+                            step.from_zones = vec![DuelZone::MonsterZone];
+                        }
+                        if !inherited.opp_context
+                            && !sent_view.has_any_word(&["opponent", "opponent's"])
+                            && cost_target_controller != TargetController::OpponentControl
+                            && anaphoric_pool_controller != TargetController::OpponentControl
+                            && (!step.from_controller.is_specified()
+                                || step.from_controller == TargetController::OpponentControl)
+                        {
+                            step.from_controller = TargetController::SelfControl;
+                            if !step.affected_controller.is_specified()
+                                || step.affected_controller == TargetController::OpponentControl
+                            {
+                                step.affected_controller = TargetController::SelfControl;
+                            }
+                        }
                     } else {
                         step.negate_scope = resolve_negate_scope(
                             &sub_view,
@@ -9408,6 +9509,49 @@ fn enrich_sentence_steps_with_context(
             let step_is_anaphoric = is_anaphoric
                 || sub_sem.is_anaphoric_object
                 || sub_view.has_any_word(&["its", "their"]);
+            // Subjectless material-granted `ChangeStat` bullets (`Purrely Delicious Memory`:
+            // `"A \"Purrely\" Xyz Monster that has this card as material gains the following effect.\n
+            // ● Gains 300 ATK/DEF for each material attached to it."`) apply strictly to the
+            // host monster in Your Monster Zone (`targets_self = true`, `SelfControl`).
+            if inherited.bullet_grants_material_host_effect
+                && !is_inner_quote_step
+                && step.action == ActionKind::ChangeStat
+                && !step.targets_self
+                && !matches!(
+                    step.count,
+                    CountSpec::Exact(2..) | CountSpec::UpTo(2..) | CountSpec::All
+                )
+            {
+                let step_toks = sub_step_metas
+                    .get(step_idx)
+                    .and_then(|m| m.span)
+                    .map(|sp| slice_tokens_in_span(all_tokens, sp))
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(sub_tokens);
+                let step_view = ClauseTokenView::from_tokens(step_toks);
+                let starts_with_bare_stat_verb = step_view.starts_with_seq(&["gains"])
+                    || step_view.starts_with_seq(&["loses"])
+                    || sub_view.starts_with_seq(&["gains"])
+                    || sub_view.starts_with_seq(&["loses"]);
+                let is_subjectless_host_stat = starts_with_bare_stat_verb
+                    || (!matches!(
+                        sub_sem.explicit_from_controller,
+                        TargetController::OpponentControl
+                            | TargetController::AllOnField
+                            | TargetController::Either
+                    ) && crate::chunker::chunk_sub_clause(step_toks)
+                        .subject
+                        .head_span
+                        .is_none());
+                if is_subjectless_host_stat {
+                    step.targets_self = true;
+                    step.from_controller = TargetController::SelfControl;
+                    step.affected_controller = TargetController::SelfControl;
+                    if step.from_zones.is_empty() {
+                        step.from_zones.push(DuelZone::MonsterZone);
+                    }
+                }
+            }
             let is_self_subject_or_target =
                 step.targets_self || sub_sem.explicit_from_controller == TargetController::SelfCard;
             if !is_inner_quote_step
@@ -9436,27 +9580,48 @@ fn enrich_sentence_steps_with_context(
                     .map(|sp| slice_tokens_in_span(all_tokens, sp))
                     .filter(|s| !s.is_empty())
                     .unwrap_or(sub_tokens);
+                let step_chunk = crate::chunker::chunk_sub_clause(step_toks);
                 let step_sem = if step_toks.len() < sub_tokens.len() {
-                    crate::chunker::chunk_sub_clause(step_toks)
-                        .resolve_location_semantics(step_toks, step_toks, false)
+                    step_chunk.resolve_location_semantics(step_toks, step_toks, false)
                 } else {
                     sub_sem
                 };
                 let step_view = ClauseTokenView::from_tokens(step_toks);
+                let subject_start = step_chunk
+                    .leading_conditions
+                    .last()
+                    .map(|c| {
+                        let mut s = (c.span.end as usize).min(step_toks.len());
+                        while s < step_toks.len()
+                            && !step_toks[s].in_paren
+                            && step_toks[s].tok == Token::Comma
+                        {
+                            s += 1;
+                        }
+                        s
+                    })
+                    .unwrap_or(0);
                 let subject_end = step_toks
                     .iter()
                     .enumerate()
+                    .skip(subject_start)
                     .position(|(i, t)| {
                         !t.in_paren
                             && (t.is_any_word(&["equal", "equals"])
-                                || (i > 0
-                                    && t.is_word("for")
-                                    && step_toks
-                                        .get(i + 1)
-                                        .is_some_and(|nt| !nt.in_paren && nt.is_word("each"))))
+                                || (i > subject_start
+                                    && (t.tok == Token::Comma
+                                        || t.is_any_word(&[
+                                            "gain", "gains", "lose", "loses", "become", "becomes",
+                                        ])
+                                        || (t.is_word("for")
+                                            && step_toks.get(i + 1).is_some_and(|nt| {
+                                                !nt.in_paren && nt.is_word("each")
+                                            })))))
                     })
+                    .map(|rel| subject_start + rel)
                     .unwrap_or(step_toks.len());
-                let step_subject_view = ClauseTokenView::from_tokens(&step_toks[..subject_end]);
+                let step_subject_view =
+                    ClauseTokenView::from_tokens(&step_toks[subject_start..subject_end]);
                 let excluded_self_anaphoric_or_variable = step_sem.explicit_from_controller
                     == TargetController::SelfCard
                     || step_subject_view.has_self_ref()
@@ -9617,6 +9782,7 @@ fn enrich_sentence_steps_with_context(
                 }
             }
             if step.from_controller == TargetController::OpponentControl
+                && !step.is_self_summon_drawback
                 && matches!(
                     step.action,
                     ActionKind::Move
@@ -15575,12 +15741,17 @@ impl ClauseActionSpec {
             Self::CopyOrChangeProperty { sub_detail } => {
                 let prop_count = if count == CountSpec::All
                     || frame_has_universal_all_np(tokens, token_chunk, owner_verb_idx)
+                    || (sub_detail == SubActionDetail::ChangeAttributeOrRace
+                        && frame_has_universal_plural_subject(tokens, token_chunk, owner_verb_idx))
                 {
                     CountSpec::All
                 } else {
                     CountSpec::Exact(1)
                 };
-                let prop_zones = if sub_detail == SubActionDetail::MaterialExtension {
+                let prop_zones = if matches!(
+                    sub_detail,
+                    SubActionDetail::MaterialExtension | SubActionDetail::ChangeAttributeOrRace
+                ) {
                     let mut inferred =
                         token_chunk.infer_source_zones(tokens, &[DuelZone::MonsterZone]);
                     for z in &mut inferred {
@@ -15645,7 +15816,7 @@ impl ClauseActionSpec {
                 ..
             }
         );
-        let (from_controller, to_controller, affected_controller) =
+        let (mut from_controller, to_controller, affected_controller) =
             crate::query::resolve_step_controllers_with_chunk(
                 tokens,
                 full_tokens,
@@ -15657,6 +15828,21 @@ impl ClauseActionSpec {
                 targets_self,
                 is_extra_summon,
             );
+        if matches!(
+            self,
+            Self::CopyOrChangeProperty {
+                sub_detail: SubActionDetail::ChangeAttributeOrRace
+            }
+        ) && final_count == CountSpec::All
+            && !targets_self
+            && from_controller == TargetController::Any
+        {
+            from_controller = if from_zones.as_slice() == [DuelZone::GY] {
+                TargetController::Either
+            } else {
+                TargetController::AllOnField
+            };
+        }
 
         let lp_amount = extract_lp_amount_spec(tokens, full_tokens, action, sub_detail);
         let phase_timing = extract_phase_timing_spec(tokens, full_tokens, action, sub_detail);
@@ -15865,11 +16051,24 @@ fn frame_has_universal_all_np(
                     .is_some_and(|n| matches!(n.tok, Token::Number(_)))
         })
     };
+    let subj_has_universal_all = |subj: &crate::chunker::SubjectChunk| -> bool {
+        if subj.head_span.is_some_and(range_has_all) {
+            return true;
+        }
+        subj.modifiers.iter().any(|m| {
+            m.kind == crate::chunker::ModifierKind::Prepositional
+                && m.span
+                    .slice(tokens)
+                    .first()
+                    .is_some_and(|ft| !ft.in_paren && ft.is_word("of"))
+                && range_has_all(m.span)
+        })
+    };
     let frame_matches = |fi: usize, p: &crate::chunker::PredicateFrame| -> bool {
         let subj_has_all = if let Some(ref inl) = p.inline_subject {
-            inl.head_span.is_some_and(range_has_all)
+            subj_has_universal_all(inl)
         } else if fi == 0 {
-            token_chunk.subject.head_span.is_some_and(range_has_all)
+            subj_has_universal_all(&token_chunk.subject)
         } else {
             false
         };
@@ -15893,7 +16092,7 @@ fn frame_has_universal_all_np(
     if let Some(p) = token_chunk.predicates.first() {
         frame_matches(0, p)
     } else {
-        token_chunk.subject.head_span.is_some_and(range_has_all)
+        subj_has_universal_all(&token_chunk.subject)
     }
 }
 
@@ -16253,7 +16452,7 @@ pub(crate) fn parse_duration_expiry_in_view(
                         saw_turn = true;
                         break;
                     }
-                    if rw.eq_ignore_ascii_case("next") {
+                    if rw.eq_ignore_ascii_case("next") || rw.eq_ignore_ascii_case("opponent's") {
                         is_next = true;
                     }
                 }
@@ -16276,9 +16475,11 @@ pub(crate) fn parse_duration_expiry_in_view(
             && words
                 .get(i + 3)
                 .is_some_and(|w| w.eq_ignore_ascii_case("of"))
-            && words
-                .get(i + 4)
-                .is_some_and(|w| w.eq_ignore_ascii_case("this") || w.eq_ignore_ascii_case("the"))
+            && words.get(i + 4).is_some_and(|w| {
+                w.eq_ignore_ascii_case("this")
+                    || w.eq_ignore_ascii_case("the")
+                    || w.eq_ignore_ascii_case("that")
+            })
         {
             if words
                 .get(i + 5)
@@ -16361,6 +16562,28 @@ pub(crate) fn parse_duration_expiry_in_view(
                 is_recurring: false,
             }));
         }
+        // `"during that/this Main Phase [only]"` -> `DurationExpirySpec::Phase(Main1, is_any_main: true)`
+        if words[i].eq_ignore_ascii_case("during")
+            && !(i > 0 && words[i - 1].eq_ignore_ascii_case("except"))
+            && words
+                .get(i + 1)
+                .is_some_and(|w| w.eq_ignore_ascii_case("that") || w.eq_ignore_ascii_case("this"))
+            && words
+                .get(i + 2)
+                .is_some_and(|w| w.eq_ignore_ascii_case("main"))
+            && words
+                .get(i + 3)
+                .is_some_and(|w| w.eq_ignore_ascii_case("phase"))
+        {
+            return Some(DurationExpirySpec::Phase(ScheduledPhaseSpec {
+                phase: DuelPhase::Main1,
+                is_any_main: true,
+                boundary: PhaseBoundary::During,
+                turn_owner: PhaseTurnOwner::Unspecified,
+                turn_offset: TurnOffset::CurrentTurn,
+                is_recurring: false,
+            }));
+        }
         // Bare `"this/that Battle Phase"` (`Shootingcode Talker`: `"this Battle Phase, this card can make attacks..."`)
         // excluding `EndBattlePhase`, `"except ..."`, `"of ..."`, `"during ..."` (handled above with its `except` guard),
         // and phase-action verbs (`"end"`, `"skip"`, `"conduct"`).
@@ -16391,6 +16614,44 @@ pub(crate) fn parse_duration_expiry_in_view(
                 turn_offset: TurnOffset::CurrentTurn,
                 is_recurring: false,
             }));
+        }
+        // `"during the turn you activate/summon"`, `"during the turn this card/effect is/was"`,
+        // and `"the turn you activate/activated"` -> `DurationExpirySpec::EndOfCurrentTurn`
+        // (excluding `"except [during] the turn ..."`).
+        if words[i].eq_ignore_ascii_case("the")
+            && words
+                .get(i + 1)
+                .is_some_and(|w| w.eq_ignore_ascii_case("turn"))
+        {
+            let prev = i.checked_sub(1).and_then(|pi| words.get(pi).copied());
+            let prev2 = i.checked_sub(2).and_then(|pi| words.get(pi).copied());
+            let is_except = prev.is_some_and(|w| w.eq_ignore_ascii_case("except"))
+                || (prev.is_some_and(|w| w.eq_ignore_ascii_case("during"))
+                    && prev2.is_some_and(|w| w.eq_ignore_ascii_case("except")));
+            if !is_except {
+                let w2 = words.get(i + 2).copied();
+                let w3 = words.get(i + 3).copied();
+                let w4 = words.get(i + 4).copied();
+                let is_you_turn = w2.is_some_and(|w| w.eq_ignore_ascii_case("you"))
+                    && (w3.is_some_and(|w| {
+                        w.eq_ignore_ascii_case("activate")
+                            || w.eq_ignore_ascii_case("activated")
+                            || w.eq_ignore_ascii_case("summon")
+                    }) || (w3.is_some_and(|w| {
+                        w.eq_ignore_ascii_case("special") || w.eq_ignore_ascii_case("normal")
+                    }) && w4.is_some_and(|w| w.eq_ignore_ascii_case("summon"))));
+                let is_this_card_or_effect_turn = w2
+                    .is_some_and(|w| w.eq_ignore_ascii_case("this"))
+                    && w3.is_some_and(|w| {
+                        w.eq_ignore_ascii_case("card") || w.eq_ignore_ascii_case("effect")
+                    })
+                    && w4.is_some_and(|w| {
+                        w.eq_ignore_ascii_case("is") || w.eq_ignore_ascii_case("was")
+                    });
+                if is_you_turn || is_this_card_or_effect_turn {
+                    return Some(DurationExpirySpec::EndOfCurrentTurn);
+                }
+            }
         }
         // `"for/during/in/from that/this battle"` -> `DurationExpirySpec::SingleBattle`
         if (words[i].eq_ignore_ascii_case("for")
@@ -16428,20 +16689,23 @@ pub(crate) fn parse_duration_expiry_in_view(
         for i in 0..words.len().saturating_sub(1) {
             if words[i].eq_ignore_ascii_case("this") && words[i + 1].eq_ignore_ascii_case("turn") {
                 let prev = i.checked_sub(1).and_then(|pi| words.get(pi).copied());
-                let is_event_or_genitive = prev.is_some_and(|pw| {
-                    pw.eq_ignore_ascii_case("of")
-                        || pw.eq_ignore_ascii_case("during")
-                        || pw.eq_ignore_ascii_case("summoned")
-                        || pw.eq_ignore_ascii_case("activated")
-                        || pw.eq_ignore_ascii_case("destroyed")
-                        || pw.eq_ignore_ascii_case("sent")
-                        || pw.eq_ignore_ascii_case("banished")
-                        || pw.eq_ignore_ascii_case("inflicted")
-                        || pw.eq_ignore_ascii_case("used")
-                        || pw.eq_ignore_ascii_case("applied")
-                        || pw.eq_ignore_ascii_case("set")
-                        || pw.eq_ignore_ascii_case("declared")
-                });
+                let prev2 = i.checked_sub(2).and_then(|pi| words.get(pi).copied());
+                let is_except_during = prev.is_some_and(|pw| pw.eq_ignore_ascii_case("during"))
+                    && prev2.is_some_and(|pw| pw.eq_ignore_ascii_case("except"));
+                let is_event_or_genitive = is_except_during
+                    || prev.is_some_and(|pw| {
+                        pw.eq_ignore_ascii_case("of")
+                            || pw.eq_ignore_ascii_case("summoned")
+                            || pw.eq_ignore_ascii_case("activated")
+                            || pw.eq_ignore_ascii_case("destroyed")
+                            || pw.eq_ignore_ascii_case("sent")
+                            || pw.eq_ignore_ascii_case("banished")
+                            || pw.eq_ignore_ascii_case("inflicted")
+                            || pw.eq_ignore_ascii_case("used")
+                            || pw.eq_ignore_ascii_case("applied")
+                            || pw.eq_ignore_ascii_case("set")
+                            || pw.eq_ignore_ascii_case("declared")
+                    });
                 if !is_event_or_genitive {
                     return Some(DurationExpirySpec::EndOfCurrentTurn);
                 }
@@ -17509,7 +17773,7 @@ fn has_symmetric_player_antecedent(view: &ClauseTokenView<'_>) -> bool {
 /// to a symmetric player (e.g. `"The turn player can activate these effect(s)."` on
 /// Mausoleum of the Emperor, or `"Each player receives effects..."` on Clear World),
 /// excluding negated prohibitions like `"Neither player can activate cards..."`.
-fn has_symmetric_bullet_activator(tokens: &[SpannedToken<'_>]) -> bool {
+pub(crate) fn has_symmetric_bullet_activator(tokens: &[SpannedToken<'_>]) -> bool {
     for (idx, t) in tokens.iter().enumerate() {
         if t.in_paren {
             continue;
@@ -21594,6 +21858,28 @@ fn extract_steps_and_spans_from_clause_with_tokens(
                 {
                     return false;
                 }
+                // Effect-granting preambles (`"it gains the following effects based on its ATK"`,
+                // `"this card gains these effects based on..."`) take `"effect(s)"` as the direct
+                // object of `gain(s)` and only reference `ATK`/`DEF` in a threshold modifier —
+                // never emit a bogus `ChangeStat` step for them.
+                if tokens[idx].is_any_word(&["gain", "gains", "gained"]) {
+                    let mut grants_effect_obj = false;
+                    for nt in tokens[idx + 1..tokens.len().min(idx + 6)]
+                        .iter()
+                        .filter(|t| !t.in_paren)
+                    {
+                        if matches!(nt.tok, Token::StatKw(_) | Token::Comma | Token::Semicolon) {
+                            break;
+                        }
+                        if nt.is_any_word(&["effect", "effects"]) {
+                            grants_effect_obj = true;
+                            break;
+                        }
+                    }
+                    if grants_effect_obj {
+                        return false;
+                    }
+                }
                 let win_start = idx.saturating_sub(3);
                 let win_end = (idx + 7).min(tokens.len());
                 let win = &tokens[win_start..win_end];
@@ -22625,20 +22911,20 @@ fn append_secondary_clause_action_specs(
             &["effects", "become"],
             &["replace", "this", "effect"],
             &["gains", "that", "monster's", "effects"],
+            &["gains", "that", "monster's", "effect"],
+            &["gains", "that", "target's", "effects"],
+            &["gains", "that", "target's", "effect"],
+            &["gains", "the", "banished", "monster's", "effects"],
+            &["gains", "the", "banished", "monster's", "effect"],
             &["gains", "that", "card's", "effects"],
+            &["gains", "that", "card's", "effect"],
             &["gains", "that", "effect"],
             &["gains", "its", "effects"],
+            &["gains", "its", "effect"],
             &["gains", "their", "effects"],
             &["gains", "the", "effects"],
             &["gain", "its", "effects"],
-            &["gains", "this", "effect"],
-            &["gain", "this", "effect"],
-            &["gains", "these", "effects"],
-            &["gain", "these", "effects"],
-            &["gains", "the", "following", "effect"],
-            &["gains", "the", "following", "effects"],
-            &["gain", "the", "following", "effect"],
-            &["gain", "the", "following", "effects"],
+            &["gain", "its", "effect"],
             &["copy", "the", "effect"],
             &["becomes", "that", "card's", "effect"],
             &["becomes", "that", "spell's", "effect"],
@@ -22735,11 +23021,23 @@ fn append_secondary_clause_action_specs(
                     },
                 ));
             } else if (view.has_any_word(&["treat", "treated"])
-                && view.has_any_seq(&[&["as", "a", "tuner"], &["as", "a", "non-tuner"]]))
+                && view.has_seq(&["as", "a", "non-tuner"]))
+                || view.has_any_seq(&[
+                    &["treated", "as", "a", "non-tuner"],
+                    &["treat", "it", "as", "a", "non-tuner"],
+                ])
+            {
+                specs.push((
+                    0,
+                    ClauseActionSpec::CopyOrChangeProperty {
+                        sub_detail: SubActionDetail::TreatAsNonTuner,
+                    },
+                ));
+            } else if (view.has_any_word(&["treat", "treated"])
+                && view.has_seq(&["as", "a", "tuner"]))
                 || view.has_any_seq(&[
                     &["treated", "as", "a", "tuner"],
                     &["treat", "it", "as", "a", "tuner"],
-                    &["treated", "as", "a", "non-tuner"],
                 ])
             {
                 specs.push((
@@ -23141,14 +23439,53 @@ fn materialize_clause_action_steps(
                 .unwrap_or(sub_slice.len());
             query_end = pos + mat_rel;
         }
-        let mut step_span = if seg_start < query_end {
+        let is_passive_participle_verb = tokens.get(pos).is_some_and(|t| {
+            t.is_any_word(&[
+                "destroyed",
+                "sent",
+                "banished",
+                "returned",
+                "shuffled",
+                "tributed",
+            ])
+        });
+        let eff_start = if i > 0
+            && (matches!(
+                spec,
+                ClauseActionSpec::ChangeStat { .. }
+                    | ClauseActionSpec::ChangeLevelRankScale { .. }
+                    | ClauseActionSpec::Negate
+            ) || is_passive_participle_verb)
+        {
+            let prev_pos = specs[i - 1].0;
+            let prev_bound = crate::query::bound_verb_arg_end(tokens, prev_pos, pos);
+            let mut subj_start = prev_bound;
+            while subj_start < pos
+                && (tokens[subj_start].in_paren
+                    || matches!(
+                        tokens[subj_start].tok,
+                        Token::Comma | Token::And | Token::Or | Token::Conjunction(_)
+                    )
+                    || tokens[subj_start].is_any_word(&["but", "also", "then"]))
+            {
+                subj_start += 1;
+            }
+            if subj_start < pos {
+                subj_start
+            } else {
+                seg_start
+            }
+        } else {
+            seg_start
+        };
+        let mut step_span = if eff_start < query_end {
             Some(Span::new(
-                tokens[seg_start].span.start,
+                tokens[eff_start].span.start,
                 tokens[query_end - 1].span.end,
             ))
-        } else if seg_start < next_pos {
+        } else if eff_start < next_pos {
             Some(Span::new(
-                tokens[seg_start].span.start,
+                tokens[eff_start].span.start,
                 tokens[next_pos - 1].span.end,
             ))
         } else {
@@ -23168,23 +23505,28 @@ fn materialize_clause_action_steps(
                 ..
             }
         ) && query_end < tokens.len()
-            && seg_start < query_end
+            && eff_start < query_end
         {
-            extract_subject_label(source_text, &tokens[seg_start..query_end])
-        } else if specs_len > 1 && seg_start < query_end {
-            let step_slice = &tokens[seg_start..query_end];
+            extract_subject_label(source_text, &tokens[eff_start..query_end])
+        } else if specs_len > 1 && eff_start < query_end {
+            let step_slice = &tokens[eff_start..query_end];
             let has_own_quote = step_slice.iter().any(|t| {
                 t.tok == Token::Quoted
                     && !crate::db::is_negative_or_excluded_card_reference(source_text, t.span)
                     && !crate::db::is_restriction_self_reference(source_text, t.span)
                     && !crate::query::is_span_in_subordinate_adjunct_tokens(step_slice, t.span)
             });
-            let has_own_head = step_slice
-                .iter()
-                .any(|t| !t.in_paren && matches!(t.tok, Token::HeadCategory(_)));
-            if has_own_quote {
+            let pre_verb_has_head = eff_start < pos
+                && tokens[eff_start..pos]
+                    .iter()
+                    .any(|t| !t.in_paren && matches!(t.tok, Token::HeadCategory(_)));
+            let post_verb_has_head = pos < query_end
+                && tokens[pos..query_end]
+                    .iter()
+                    .any(|t| !t.in_paren && matches!(t.tok, Token::HeadCategory(_)));
+            if has_own_quote || pre_verb_has_head {
                 extract_subject_label(source_text, step_slice)
-            } else if has_own_head && pos < query_end {
+            } else if post_verb_has_head {
                 extract_subject_label(source_text, &tokens[pos..query_end])
             } else {
                 subject.clone()
@@ -23192,49 +23534,10 @@ fn materialize_clause_action_steps(
         } else {
             subject.clone()
         };
-        let (verb_start, verb_tokens) = if specs_len > 1 && seg_start < ctrl_end {
-            let is_passive_participle_verb = tokens.get(pos).is_some_and(|t| {
-                t.is_any_word(&[
-                    "destroyed",
-                    "sent",
-                    "banished",
-                    "returned",
-                    "shuffled",
-                    "tributed",
-                ])
-            });
-            let eff_start = if i > 0
-                && (matches!(
-                    spec,
-                    ClauseActionSpec::ChangeStat { .. }
-                        | ClauseActionSpec::ChangeLevelRankScale { .. }
-                        | ClauseActionSpec::Negate
-                ) || is_passive_participle_verb)
-            {
-                let prev_pos = specs[i - 1].0;
-                let prev_bound = crate::query::bound_verb_arg_end(tokens, prev_pos, pos);
-                let mut subj_start = prev_bound;
-                while subj_start < pos
-                    && (tokens[subj_start].in_paren
-                        || matches!(
-                            tokens[subj_start].tok,
-                            Token::Comma | Token::And | Token::Or | Token::Conjunction(_)
-                        )
-                        || tokens[subj_start].is_any_word(&["but", "also", "then"]))
-                {
-                    subj_start += 1;
-                }
-                if subj_start < pos {
-                    subj_start
-                } else {
-                    seg_start
-                }
-            } else {
-                seg_start
-            };
+        let (verb_start, verb_tokens) = if specs_len > 1 && eff_start < ctrl_end {
             (eff_start, &tokens[eff_start..ctrl_end])
-        } else if specs_len > 1 && seg_start < next_pos {
-            (seg_start, &tokens[seg_start..next_pos])
+        } else if specs_len > 1 && eff_start < next_pos {
+            (eff_start, &tokens[eff_start..next_pos])
         } else if seg_start < ctrl_end && ctrl_end < tokens.len() {
             (seg_start, &tokens[seg_start..ctrl_end])
         } else {
@@ -28738,7 +29041,7 @@ mod tests {
         let afd_gist = crate::gist::extract_card_gist(&afd_card, &afd, &afd_owned_steps);
         assert_eq!(
             afd_gist.recipes.len(),
-            2,
+            3,
             "AFD recipes: {:?}",
             afd_gist.recipes
         );
@@ -28751,12 +29054,20 @@ mod tests {
         );
         assert_eq!(
             (
+                afd_gist.recipes[1].window,
                 afd_gist.recipes[1].step_start,
                 afd_gist.recipes[1].step_count
             ),
+            (crate::gist::RecipeWindow::Restriction, 1, 1)
+        );
+        assert_eq!(
+            (
+                afd_gist.recipes[2].step_start,
+                afd_gist.recipes[2].step_count
+            ),
             (2, 3),
             "AFD Effect 2 recipe must start at idx 2 (after RestrictionBlock at idx 1), got {:?}",
-            afd_gist.recipes[1]
+            afd_gist.recipes[2]
         );
 
         // yoj.5 #3: Trailing duration continuation sentences, modal preamble durations, and multi-subclause leading durations
@@ -31584,5 +31895,391 @@ mod tests {
             "Tuner's High must remain a single ResolutionSubClause, got {:?}",
             th_sent.resolution.sub_clauses
         );
+    }
+
+    #[test]
+    fn test_compound_uncommad_continuous_stat_modifier_controllers() {
+        // 1. Swordsoul Supreme Sovereign - Chengying (#96633955) Eff ①:
+        // `"For each banished card, this card gains 100 ATK/DEF and monsters your opponent controls lose 100 ATK/DEF."`
+        let chengying = compile_card_text(
+            "1 Tuner + 1+ non-Tuner monsters\nFor each banished card, this card gains 100 ATK/DEF and monsters your opponent controls lose 100 ATK/DEF. If this card would be destroyed by card effect, you can banish 1 card from your GY instead.",
+            Some(CardType::MONSTER | CardType::SYNCHRO | CardType::EFFECT),
+            None,
+        );
+        let chengying_eff1_steps: Vec<&VisualStep> = match &chengying.monster_blocks[1] {
+            Block::NumberedEffect { sentences, .. } => sentences
+                .iter()
+                .flat_map(|s| s.resolution.sub_clauses.iter())
+                .flat_map(|sub| sub.visual_steps.iter())
+                .collect(),
+            other => panic!("Expected NumberedEffect for Chengying Eff 1, got {other:?}"),
+        };
+        assert_eq!(
+            chengying_eff1_steps.len(),
+            2,
+            "Chengying Eff 1 must emit 2 ChangeStat steps, got {chengying_eff1_steps:?}"
+        );
+        let ch_gain = chengying_eff1_steps[0];
+        let ch_lose = chengying_eff1_steps[1];
+        assert_eq!(ch_gain.action, ActionKind::ChangeStat);
+        assert_eq!(ch_gain.sub_detail, SubActionDetail::StatGain);
+        assert_eq!(ch_gain.from_zones, vec![DuelZone::MonsterZone]);
+        assert!(ch_gain.targets_self);
+        assert_eq!(ch_gain.from_controller, TargetController::SelfControl);
+        assert!(
+            !ch_gain.affected_controller.is_either_or_both()
+                && ch_gain.affected_controller != TargetController::OpponentControl
+        );
+        assert_eq!(
+            ch_gain.subject_label,
+            "For each banished card, this card gains 100 ATK/DEF"
+        );
+
+        assert_eq!(ch_lose.action, ActionKind::ChangeStat);
+        assert_eq!(ch_lose.sub_detail, SubActionDetail::StatLose);
+        assert_eq!(ch_lose.from_zones, vec![DuelZone::MonsterZone]);
+        assert!(!ch_lose.targets_self);
+        assert_eq!(ch_lose.from_controller, TargetController::OpponentControl);
+        assert_eq!(
+            ch_lose.affected_controller,
+            TargetController::OpponentControl
+        );
+        assert_eq!(
+            ch_lose.subject_label,
+            "monsters your opponent controls lose 100 ATK/DEF"
+        );
+
+        // 2. Ryzeal Duo Drive (#7511613) Eff ①:
+        // `"For each material this card has, monsters you control gain 100 ATK and monsters your opponent controls lose 100 ATK."`
+        let duo_drive = compile_card_text(
+            "2+ Level 4 monsters\nFor each material this card has, monsters you control gain 100 ATK and monsters your opponent controls lose 100 ATK.",
+            Some(CardType::MONSTER | CardType::XYZ | CardType::EFFECT),
+            None,
+        );
+        let duo_eff1_steps: Vec<&VisualStep> = match &duo_drive.monster_blocks[1] {
+            Block::NumberedEffect { sentences, .. } => sentences
+                .iter()
+                .flat_map(|s| s.resolution.sub_clauses.iter())
+                .flat_map(|sub| sub.visual_steps.iter())
+                .collect(),
+            other => panic!("Expected NumberedEffect for Ryzeal Duo Drive Eff 1, got {other:?}"),
+        };
+        assert_eq!(
+            duo_eff1_steps.len(),
+            2,
+            "Ryzeal Duo Drive Eff 1 must emit 2 ChangeStat steps, got {duo_eff1_steps:?}"
+        );
+        let dd_gain = duo_eff1_steps[0];
+        let dd_lose = duo_eff1_steps[1];
+        assert_eq!(dd_gain.action, ActionKind::ChangeStat);
+        assert_eq!(dd_gain.sub_detail, SubActionDetail::StatGain);
+        assert_eq!(dd_gain.from_zones, vec![DuelZone::MonsterZone]);
+        assert_eq!(dd_gain.count, CountSpec::All);
+        assert!(!dd_gain.targets_self);
+        assert_eq!(dd_gain.from_controller, TargetController::SelfControl);
+        assert!(
+            !dd_gain.affected_controller.is_either_or_both()
+                && dd_gain.affected_controller != TargetController::OpponentControl
+        );
+        assert_eq!(
+            dd_gain.subject_label,
+            "For each material this card has, monsters you control gain 100 ATK"
+        );
+
+        assert_eq!(dd_lose.action, ActionKind::ChangeStat);
+        assert_eq!(dd_lose.sub_detail, SubActionDetail::StatLose);
+        assert_eq!(dd_lose.from_zones, vec![DuelZone::MonsterZone]);
+        assert_eq!(dd_lose.count, CountSpec::All);
+        assert!(!dd_lose.targets_self);
+        assert_eq!(dd_lose.from_controller, TargetController::OpponentControl);
+        assert_eq!(
+            dd_lose.affected_controller,
+            TargetController::OpponentControl
+        );
+        assert_eq!(
+            dd_lose.subject_label,
+            "monsters your opponent controls lose 100 ATK"
+        );
+
+        // 3. Negative control: Minimalian (#21147203) uncomma'd `"same original Type and Attribute
+        // that the banished monster had on the field"` must NOT split into a second predicate frame
+        // leaking Banished/OnField into Resolution From Zones.
+        let minimalian = compile_card_text(
+            "You can banish 1 face-up Level 4 or lower monster you control; Special Summon 1 monster from your Deck with the same original Type and Attribute that the banished monster had on the field, but 1 or 2 Levels lower than its original Level.",
+            Some(CardType::MONSTER | CardType::EFFECT),
+            None,
+        );
+        let min_res_steps: Vec<&VisualStep> = minimalian
+            .all_visual_steps()
+            .into_iter()
+            .filter(|s| s.timing == StepTiming::Resolution)
+            .collect();
+        assert_eq!(min_res_steps.len(), 1);
+        assert_eq!(min_res_steps[0].from_zones, vec![DuelZone::Deck]);
+    }
+
+    #[test]
+    fn test_symmetric_field_wide_copy_or_change_property_controllers() {
+        // 1. Symmetric board-wide Type/Attribute transformation auras must all resolve to AllOnField
+        // (`Both: Monster Zone`), including explicit `"on the field"` and unqualified universal
+        // `"All face-up monsters become that Attribute."` (`DNA Transplant`).
+        let symmetric_cases = [
+            (
+                "Lair of Darkness",
+                "All face-up monsters on the field become DARK.",
+                CardType::SPELL | CardType::FIELD,
+                vec![DuelZone::MonsterZone],
+            ),
+            (
+                "Clockwork Night",
+                "All face-up monsters on the field become Machine monsters. Machine monsters you control gain 500 ATK/DEF, also Machine monsters your opponent controls lose 500 ATK/DEF.",
+                CardType::SPELL | CardType::CONTINUOUS,
+                vec![DuelZone::MonsterZone],
+            ),
+            (
+                "Number 4: Stealth Kragen",
+                "2 Level 4 WATER monsters\nAll face-up monsters on the field become WATER.",
+                CardType::MONSTER | CardType::XYZ | CardType::EFFECT,
+                vec![DuelZone::MonsterZone],
+            ),
+            (
+                "Advanced Dark",
+                "All \"Crystal Beast\" monsters on the field and in the GY become DARK.",
+                CardType::SPELL | CardType::FIELD,
+                vec![DuelZone::GY, DuelZone::MonsterZone],
+            ),
+            (
+                "DNA Surgery",
+                "Activate this card by declaring 1 Monster Type. All face-up monsters on the field become that Type.",
+                CardType::TRAP | CardType::CONTINUOUS,
+                vec![DuelZone::MonsterZone],
+            ),
+            (
+                "DNA Transplant",
+                "Activate by declaring 1 monster Attribute. All face-up monsters become that Attribute.",
+                CardType::TRAP | CardType::CONTINUOUS,
+                vec![DuelZone::MonsterZone],
+            ),
+        ];
+
+        for (name, text, card_type, expected_zones) in symmetric_cases {
+            let doc = compile_card_text(text, Some(card_type), None);
+            let step = doc
+                .all_visual_steps()
+                .into_iter()
+                .find(|s| {
+                    s.action == ActionKind::CopyOrChangeProperty
+                        && s.sub_detail == SubActionDetail::ChangeAttributeOrRace
+                })
+                .unwrap_or_else(|| panic!("{name} must emit ChangeAttributeOrRace visual step"));
+            assert_eq!(
+                step.from_zones, expected_zones,
+                "{name} must target {expected_zones:?}"
+            );
+            assert_eq!(
+                step.count,
+                CountSpec::All,
+                "{name} must have CountSpec::All"
+            );
+            assert!(
+                !step.targets_self,
+                "{name} must not collapse to targets_self"
+            );
+            assert_eq!(
+                step.from_controller,
+                TargetController::AllOnField,
+                "{name} must resolve from_controller to AllOnField (got {step:?})"
+            );
+            assert_eq!(
+                step.affected_controller,
+                TargetController::AllOnField,
+                "{name} must resolve affected_controller to AllOnField (got {step:?})"
+            );
+        }
+
+        // 2. Negative control: Buster Dragon (#11790356) explicitly scopes opponent's monsters only.
+        let buster_dragon = compile_card_text(
+            "1 Tuner + 1+ non-Tuner monsters\nAll monsters your opponent controls become Dragons.",
+            Some(CardType::MONSTER | CardType::SYNCHRO | CardType::EFFECT),
+            None,
+        );
+        let bd_step = buster_dragon
+            .all_visual_steps()
+            .into_iter()
+            .find(|s| {
+                s.action == ActionKind::CopyOrChangeProperty
+                    && s.sub_detail == SubActionDetail::ChangeAttributeOrRace
+            })
+            .expect("Buster Dragon ChangeAttributeOrRace step");
+        assert_eq!(bd_step.from_controller, TargetController::OpponentControl);
+        assert_eq!(
+            bd_step.affected_controller,
+            TargetController::OpponentControl
+        );
+
+        // 3. Negative control: Eldlich the Mad Golden Lord (#74889525) self-card name alias while on the field.
+        let eldlich = compile_card_text(
+            "1 \"Eldlich\" monster + 1 Level 5 or higher Zombie monster\nThis card's name becomes \"Eldlich the Golden Lord\" while on the field. Cannot be destroyed by battle or card effects.",
+            Some(CardType::MONSTER | CardType::FUSION | CardType::EFFECT),
+            None,
+        );
+        let eldlich_eff1_sub = match &eldlich.monster_blocks[1] {
+            Block::NumberedEffect { sentences, .. } => &sentences[0].resolution.sub_clauses[0],
+            other => panic!("Expected NumberedEffect for Eldlich Eff 1, got {other:?}"),
+        };
+        assert_eq!(
+            eldlich_eff1_sub.location_semantics.explicit_from_controller,
+            TargetController::SelfCard,
+            "Eldlich Eff 1 location semantics must stay SelfCard"
+        );
+        let eldlich_step = eldlich_eff1_sub
+            .visual_steps
+            .iter()
+            .find(|s| {
+                s.action == ActionKind::CopyOrChangeProperty
+                    && s.sub_detail == SubActionDetail::BecomeName
+            })
+            .expect("Eldlich BecomeName step");
+        assert!(eldlich_step.targets_self);
+        assert_eq!(eldlich_step.from_controller, TargetController::SelfControl);
+        assert!(
+            !eldlich_step.affected_controller.is_either_or_both()
+                && eldlich_step.affected_controller != TargetController::OpponentControl
+        );
+    }
+
+    #[test]
+    fn iter10_ticket32_gy_property_purrely_host_and_bef_zelos_invariants() {
+        // 1. GY-scoped & Field+GY `ChangeAttributeOrRace` continuous/lingering property auras:
+        //    The Immortal Bushi Mourns the Mortal Body (#3461403) -> Player GY only
+        {
+            let doc = compile_card_text(
+                "All monsters in your GY become Warrior monsters. Once per turn, during the End Phase: You can destroy all monsters you control.",
+                Some(CardType::SPELL | CardType::CONTINUOUS),
+                None,
+            );
+            let step = doc
+                .all_visual_steps()
+                .into_iter()
+                .find(|s| {
+                    s.action == ActionKind::CopyOrChangeProperty
+                        && s.sub_detail == SubActionDetail::ChangeAttributeOrRace
+                })
+                .expect("Immortal Bushi ChangeAttributeOrRace step");
+            assert_eq!(step.from_zones, vec![DuelZone::GY]);
+            assert_eq!(step.count, CountSpec::All);
+            assert!(!step.targets_self);
+            assert_eq!(step.from_controller, TargetController::SelfControl);
+        }
+
+        //    Rebirth Judgment (#45064756) -> Both GYs only; parenthetical `(even if this card
+        //    leaves the field)` must NOT inject MonsterZone/Field.
+        {
+            let doc = compile_card_text(
+                "Once per turn: You can declare 1 Monster Type; monsters in the GYs become that Type for the rest of this turn (even if this card leaves the field).",
+                Some(CardType::TRAP | CardType::CONTINUOUS),
+                None,
+            );
+            let step = doc
+                .all_visual_steps()
+                .into_iter()
+                .find(|s| {
+                    s.action == ActionKind::CopyOrChangeProperty
+                        && s.sub_detail == SubActionDetail::ChangeAttributeOrRace
+                })
+                .expect("Rebirth Judgment ChangeAttributeOrRace step");
+            assert_eq!(
+                step.from_zones,
+                vec![DuelZone::GY],
+                "Rebirth Judgment must scope strictly to GY, got {:?}",
+                step.from_zones
+            );
+            assert_eq!(step.count, CountSpec::All);
+            assert!(!step.targets_self);
+            assert!(
+                step.from_controller.is_either_or_both(),
+                "Rebirth Judgment must affect Both GYs, got {:?}",
+                step.from_controller
+            );
+        }
+
+        //    Zombie World (#4064256) & Advanced Dark (#12644061) -> Both MonsterZone + GY
+        for (name, text) in [
+            (
+                "Zombie World",
+                "All monsters on the field and in the GYs become Zombie monsters. Neither player can Tribute Summon monsters, except Zombie monsters.",
+            ),
+            (
+                "Advanced Dark",
+                "All \"Crystal Beast\" monsters on the field and in the GY become DARK. If an \"Ultimate Crystal\" monster attacks, negate the effects of the attack target during that Battle Phase.",
+            ),
+        ] {
+            let doc = compile_card_text(text, Some(CardType::SPELL | CardType::FIELD), None);
+            let step = doc
+                .all_visual_steps()
+                .into_iter()
+                .find(|s| {
+                    s.action == ActionKind::CopyOrChangeProperty
+                        && s.sub_detail == SubActionDetail::ChangeAttributeOrRace
+                })
+                .unwrap_or_else(|| panic!("{name} must emit ChangeAttributeOrRace step"));
+            assert_eq!(
+                step.from_zones,
+                vec![DuelZone::GY, DuelZone::MonsterZone],
+                "{name} must include both GY and MonsterZone, got {:?}",
+                step.from_zones
+            );
+            assert_eq!(step.count, CountSpec::All);
+            assert!(
+                step.from_controller.is_either_or_both(),
+                "{name} must apply to both sides, got {:?}",
+                step.from_controller
+            );
+        }
+
+        // 2. Purrely Delicious Memory (#55584558) Eff 3 Step 2: subjectless Xyz-material-granted
+        //    `ChangeStat` bullet must anchor to the Player's host Xyz Monster (`targets_self = true`, `SelfControl`).
+        {
+            let doc = compile_card_text(
+                "Choose 1 monster on the field, and until the end of the next turn, it cannot be destroyed by battle. After choosing a card, then you can apply the following effect.\n● Discard 1 card, and if you do, Special Summon 1 Level 1 \"Purrely\" monster from your Deck.\nA \"Purrely\" Xyz Monster that has this card as material gains the following effect.\n● Gains 300 ATK/DEF for each material attached to it.",
+                Some(CardType::SPELL | CardType::QUICKPLAY),
+                None,
+            );
+            let stat_step = doc
+                .all_visual_steps()
+                .into_iter()
+                .find(|s| s.action == ActionKind::ChangeStat)
+                .expect("Purrely Delicious Memory Eff 3 ChangeStat step");
+            assert!(
+                stat_step.targets_self,
+                "Purrely Delicious Memory host stat boost must set targets_self == true, got {stat_step:?}"
+            );
+            assert_eq!(stat_step.from_controller, TargetController::SelfControl);
+            assert_eq!(stat_step.affected_controller, TargetController::SelfControl);
+            assert_eq!(stat_step.from_zones, vec![DuelZone::MonsterZone]);
+        }
+
+        // 3. B.E.F. Zelos (#975299) Eff 2: compound continuous sentence with comma + player-subject
+        //    protection clause must preserve `CountSpec::All` and `SelfControl` on `"All \"B.E.S.\" monsters you control"`.
+        {
+            let doc = compile_card_text(
+                "When this card is activated: You can add 1 \"Boss Rush\" from your Deck to your hand. All \"B.E.S.\" monsters you control gain 500 ATK and DEF, your opponent cannot target them with card effects, and they cannot be destroyed by your opponent's card effects. Once per turn: You can Special Summon 1 \"B.E.S.\" monster from your hand. If a \"B.E.S.\" monster(s) is Normal or Special Summoned to your field: Place 1 counter on it.",
+                Some(CardType::SPELL | CardType::FIELD),
+                None,
+            );
+            let stat_step = doc
+                .all_visual_steps()
+                .into_iter()
+                .find(|s| s.action == ActionKind::ChangeStat)
+                .expect("B.E.F. Zelos Eff 2 ChangeStat step");
+            assert_eq!(
+                stat_step.count,
+                CountSpec::All,
+                "B.E.F. Zelos Eff 2 must preserve CountSpec::All, got {stat_step:?}"
+            );
+            assert!(!stat_step.targets_self);
+            assert_eq!(stat_step.from_controller, TargetController::SelfControl);
+            assert_eq!(stat_step.from_zones, vec![DuelZone::MonsterZone]);
+        }
     }
 }

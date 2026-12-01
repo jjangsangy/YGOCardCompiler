@@ -500,8 +500,8 @@ impl OracleComplianceReport {
         );
         assert_eq!(
             self.windows_mask.count_ones(),
-            8,
-            "Expected all 8 RecipeWindow variants across corpus, got {}",
+            9,
+            "Expected all 9 RecipeWindow variants across corpus, got {}",
             self.windows_mask.count_ones()
         );
 

@@ -1198,8 +1198,8 @@ fn tier1_cdb_engine_oracle_and_psct_cohort_invariants() {
     );
     assert_eq!(
         total.windows_mask.count_ones(),
-        8,
-        "Expected all 8 RecipeWindow variants across corpus, got {}",
+        9,
+        "Expected all 9 RecipeWindow variants across corpus, got {}",
         total.windows_mask.count_ones()
     );
 
@@ -1346,9 +1346,13 @@ fn tier1_cdb_engine_oracle_and_psct_cohort_invariants() {
         !clusters.actionable_fn_clusters.is_empty(),
         "Expected non-empty actionable_fn_clusters"
     );
-    assert!(
-        !clusters.cross_pass_clusters.is_empty(),
-        "Expected non-empty cross_pass_clusters"
+    let total_cross_pass_gaps = total.cross_pass_clause_to_gist_gaps
+        + total.cross_pass_cost_to_callout_gaps
+        + total.cross_pass_step_to_gist_gaps;
+    assert_eq!(
+        clusters.cross_pass_clusters.is_empty(),
+        total_cross_pass_gaps == 0,
+        "cross_pass_clusters emptiness must match total cross-pass gap count ({total_cross_pass_gaps})"
     );
     let cluster_md = render_cluster_markdown(&total, None, None, None);
     assert!(cluster_md.contains("Actionable FN Pattern Clusters"));
@@ -1429,7 +1433,11 @@ fn tier1_cdb_engine_oracle_and_psct_cohort_invariants() {
             .expect("parse --gap clause --limit 3");
     assert_eq!(cli_gap_clause.gap_filter, Some(GapFilter::Clause));
     let clause_gap_records = filter_card_records(&total, &cli_gap_clause);
-    assert!(!clause_gap_records.is_empty());
+    assert_eq!(
+        clause_gap_records.len(),
+        total.cross_pass_clause_to_gist_gaps.min(3),
+        "--gap clause --limit 3 must match cross_pass_clause_to_gist_gaps capped at 3"
+    );
 
     // Verify watermark code generation & 4-space indentation:
     let wm_rust = render_updated_watermarks_rust(&total);
@@ -1965,7 +1973,7 @@ mod tests {
             sub_details_mask: u64::MAX,
             role_tags_mask: u64::MAX,
             callouts_mask: 0x1_FFFF,
-            windows_mask: 0xFF,
+            windows_mask: 0x1FF,
             cross_pass_checked: 1_410,
             cross_pass_zero_gap_cards: 1_409,
             cross_pass_clause_to_gist_gaps: 0,
@@ -2668,10 +2676,22 @@ mod tests {
                 rec.cross_pass_gaps
             );
         }
-        // Even with full_gist, RestrictionBlock(HardOncePerTurnUse, is_self_lock=true) exposes the SelfLock gap:
-        let full_rec = evaluate_compiled_card_record(&complex, &doc, &full_gist, None);
+        // With our gist.rs fix, full_gist now properly emits TacticalRoleTag::SelfLock for
+        // RestrictionBlock(HardOncePerTurnUse, is_self_lock=true); stripping SelfLock from
+        // full_gist must still expose the RestrictionBlock.is_self_lock cross-pass gap:
         assert!(
-            full_rec.cross_pass_gaps.iter().any(|g| {
+            full_gist
+                .role_mask
+                .contains(ygo_psct_core::gist::TacticalRoleTag::SelfLock),
+            "full_gist must emit TacticalRoleTag::SelfLock for RestrictionBlock(is_self_lock=true)"
+        );
+        let mut no_self_lock_gist = full_gist.clone();
+        no_self_lock_gist
+            .role_mask
+            .remove(ygo_psct_core::gist::TacticalRoleTag::SelfLock);
+        let stripped_rec = evaluate_compiled_card_record(&complex, &doc, &no_self_lock_gist, None);
+        assert!(
+            stripped_rec.cross_pass_gaps.iter().any(|g| {
                 g.source_summary == "RestrictionBlock.is_self_lock"
                     && g.missing_expectation == "TacticalRoleTag::SelfLock"
             }),
@@ -2830,7 +2850,7 @@ mod tests {
             sub_details_mask: (1u64 << 48) - 1,
             role_tags_mask: (1u64 << 49) - 1,
             callouts_mask: 0x1_FFFF,
-            windows_mask: 0xFF,
+            windows_mask: 0x1FF,
             cross_pass_checked: 10_703,
             cross_pass_zero_gap_cards: 10_685,
             cross_pass_clause_to_gist_gaps: CROSS_PASS_CLAUSE_TO_GIST_WATERMARK,

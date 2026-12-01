@@ -2010,6 +2010,18 @@ pub struct ResolutionSubClause {
     /// `Lane Restriction`, `Sour Scheduling - Red Vinegar Vamoose`).
     #[serde(default)]
     pub is_physical_zone_lock: bool,
+    /// `true` for any visual physical zone-lock predicate (`"Monster Card Zone cannot be used"`,
+    /// `"that zone cannot be used"`, `"those zones cannot be used"`, `"unused Monster Zones
+    /// this card points to cannot be used"`, etc.), decoupled from Lua `aura_scope_zones` gating.
+    #[serde(default)]
+    pub is_visual_zone_lock: bool,
+    /// `true` for control-switch immunity (`"Control of this card/it cannot switch"`).
+    #[serde(default)]
+    pub is_control_switch_immune: bool,
+    /// `true` for continuous activation cost-exemption rules (`Guiding Ariadne`:
+    /// `"You do not pay LP to activate Counter Trap Cards."`, `"You do not discard to activate ..."`).
+    #[serde(default)]
+    pub is_cost_exemption_rule: bool,
     /// `true` for lingering zone-wide card negates (`Beyond the Pendulum`, `PenduLuMoon`:
     /// `"the effects of any cards in your Pendulum Zones are negated"`).
     #[serde(default)]
@@ -2107,6 +2119,11 @@ pub struct ResolutionSubClause {
     /// `"when a monster is Fusion Summoned"` suffixes on activation locks like `Branded Lost`).
     #[serde(default)]
     pub is_direct_summon_prohibition: bool,
+    /// `true` when the clause prohibits using a monster as Summon material
+    /// (`"cannot be used as material for a Fusion, Synchro, Xyz, or Link Summon"`,
+    /// `"or used as material for a ... Summon"`).
+    #[serde(default)]
+    pub is_material_lock: bool,
     /// `true` for target/zone selection eligibility rules (`"You cannot select a zone that is occupied..."`
     /// on `Ground Collapse`), which are not gameplay self-locks.
     #[serde(default)]

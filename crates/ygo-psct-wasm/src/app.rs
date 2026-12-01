@@ -4883,8 +4883,10 @@ mod tests {
 
         #[component]
         fn BoardVisibilityHarness(props: BoardVisibilityHarnessProps) -> Element {
-            let active_step_idx = use_signal(|| Some(0usize));
-            let active_step_range = use_signal(|| (0usize, 1usize));
+            // Select Kashtira Shangri-Ira's Effect ③ (DestructionReplacement, step 1) so the board
+            // actively mounts its `.board-aura-shield` overlay when visible.
+            let active_step_idx = use_signal(|| Some(1usize));
+            let active_step_range = use_signal(|| (1usize, 1usize));
             let active_query = use_signal(|| None::<ActiveRequirementQuery>);
             let is_playing = use_signal(|| false);
             rsx! {

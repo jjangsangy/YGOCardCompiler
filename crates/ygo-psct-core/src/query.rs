@@ -3834,6 +3834,7 @@ impl<'a> ParsedRequirementNP<'a> {
 
         !self.post_stats.is_empty()
             || self.post_origin.is_some()
+            || self.summon_subtype_mask != 0
             || has_tuner
             || (has_tuner_or_nontuner && has_subtype)
             || has_specific_monster_subtype
@@ -14293,6 +14294,7 @@ pub fn resolve_step_controllers_with_chunk(
                 | ActionKind::ChangePosition
                 | ActionKind::ChangeStat
                 | ActionKind::ChangeLevelRankScale
+                | ActionKind::CopyOrChangeProperty
         );
 
     let sem = match pre_chunk {

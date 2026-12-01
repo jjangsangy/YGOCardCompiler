@@ -487,8 +487,14 @@ pub fn CardDossierView(
                                 (true, None) => Some(Cow::Borrowed("P")),
                                 (false, None) => None,
                             };
-                            let is_span_selected = active_effect_span() == Some(r_span);
-                            let is_step_selected = r_count > 0
+                            let selected_span = active_effect_span();
+                            let is_span_selected = selected_span == Some(r_span);
+                            let is_single_passive_default = selected_span.is_none()
+                                && visual_steps.is_empty()
+                                && gist.recipes.len() == 1
+                                && r_count == 0;
+                            let is_step_selected = selected_span.is_none()
+                                && r_count > 0
                                 && is_step_range_active(
                                     &visual_steps,
                                     active_step_idx(),
@@ -496,7 +502,8 @@ pub fn CardDossierView(
                                     r_start,
                                     r_count,
                                 );
-                            let is_row_active = is_span_selected || is_step_selected;
+                            let is_row_active =
+                                is_span_selected || is_single_passive_default || is_step_selected;
                             let row_cls = if is_row_active {
                                 "dossier-recipe-row active"
                             } else {
@@ -550,6 +557,9 @@ pub fn CardDossierView(
                                                 );
                                                 active_step_idx.set(Some(range.0));
                                                 active_step_range.set(range);
+                                            } else {
+                                                active_step_idx.set(None);
+                                                active_step_range.set((0, 0));
                                             }
                                         }
                                     },

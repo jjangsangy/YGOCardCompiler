@@ -1459,6 +1459,7 @@ impl ChunkedSubClause {
                     || ov.has_any_seq(&[
                         &["for", "the", "rest", "of", "this", "turn"],
                         &["for", "the", "rest", "of", "the", "turn"],
+                        &["for", "the", "rest", "of", "that", "turn"],
                         &["during", "the", "damage", "step"],
                         &["during", "that", "damage", "calculation"],
                         &["for", "that", "battle"],
@@ -1468,6 +1469,11 @@ impl ChunkedSubClause {
                         &["for", "this", "battle"],
                         &["from", "this", "battle"],
                         &["during", "this", "turn"],
+                        &["during", "that", "turn"],
+                        &["during", "this", "main", "phase"],
+                        &["during", "that", "main", "phase"],
+                        &["during", "this", "battle", "phase"],
+                        &["during", "that", "battle", "phase"],
                     ])
             })
         });
@@ -1497,6 +1503,7 @@ impl ChunkedSubClause {
                 || has_this_or_that_battle_phase(s, e)
                 || cv.has_seq(&["for", "the", "rest", "of", "this", "turn"])
                 || cv.has_seq(&["for", "the", "rest", "of", "the", "turn"])
+                || cv.has_seq(&["for", "the", "rest", "of", "that", "turn"])
                 || cv.has_seq(&["until", "the", "end", "of", "this", "turn"])
                 || cv.has_seq(&["until", "the", "end", "of", "your", "next", "turn"])
                 || cv.has_seq(&["until", "the", "end", "of", "the", "next", "turn"])
@@ -1509,6 +1516,11 @@ impl ChunkedSubClause {
                 || cv.has_seq(&["from", "that", "battle"])
                 || cv.has_seq(&["from", "this", "battle"])
                 || cv.has_seq(&["during", "this", "turn"])
+                || cv.has_seq(&["during", "that", "turn"])
+                || cv.has_seq(&["during", "this", "main", "phase"])
+                || cv.has_seq(&["during", "that", "main", "phase"])
+                || cv.has_seq(&["during", "this", "battle", "phase"])
+                || cv.has_seq(&["during", "that", "battle", "phase"])
                 || cv.has_seq(&[
                     "until",
                     "the",
@@ -1518,6 +1530,19 @@ impl ChunkedSubClause {
                     "opponent's",
                     "next",
                     "turn",
+                ])
+                || cv.has_any_seq(&[
+                    &["during", "the", "turn", "you", "activate"],
+                    &["during", "the", "turn", "you", "activated"],
+                    &["during", "the", "turn", "you", "special", "summon"],
+                    &["during", "the", "turn", "you", "normal", "summon"],
+                    &["during", "the", "turn", "you", "summon"],
+                    &["during", "the", "turn", "this", "card", "is"],
+                    &["during", "the", "turn", "this", "card", "was"],
+                    &["during", "the", "turn", "this", "effect", "is"],
+                    &["during", "the", "turn", "this", "effect", "was"],
+                    &["the", "turn", "you", "activate"],
+                    &["the", "turn", "you", "activated"],
                 ])
                 || (cv.has_seq(&["this", "turn"])
                     && cv.has_any_word(&["battles", "attacks"])
@@ -1547,17 +1572,63 @@ impl ChunkedSubClause {
         };
         let ends_with_this_or_that_turn = main_tail.windows(2).enumerate().any(|(rel, w)| {
             let abs_idx = main_start_idx + rel;
+            let prev_is_past_event = abs_idx
+                .checked_sub(1)
+                .and_then(|p| tokens.get(p))
+                .is_some_and(|pt| {
+                    pt.is_any_word(&[
+                        "summoned",
+                        "activated",
+                        "destroyed",
+                        "sent",
+                        "banished",
+                        "inflicted",
+                        "used",
+                        "applied",
+                        "set",
+                        "declared",
+                        "tributed",
+                        "discarded",
+                        "drawn",
+                        "attacked",
+                        "battled",
+                    ])
+                });
             !w[0].in_paren
                 && !w[1].in_paren
                 && w[0].is_any_word(&["this", "that"])
                 && w[1].is_word("turn")
+                && !prev_is_past_event
                 && !is_inside_filter_modifier(abs_idx)
-        }) || main_tail.windows(4).any(|w| {
+        }) || main_tail.windows(4).enumerate().any(|(rel, w)| {
+            let abs_idx = main_start_idx + rel;
             !w[0].in_paren
+                && !w[1].in_paren
+                && !w[2].in_paren
+                && !w[3].in_paren
+                && !is_inside_filter_modifier(abs_idx)
                 && w[0].is_word("the")
                 && w[1].is_word("turn")
-                && w[2].is_word("you")
-                && w[3].is_any_word(&["activate", "activated"])
+                && ((w[2].is_word("you") && w[3].is_any_word(&["activate", "activated"]))
+                    || (w[2].is_word("it")
+                        && w[3].is_word("is")
+                        && main_tail.get(rel + 4).is_some_and(|n4| {
+                            !n4.in_paren
+                                && (matches!(
+                                    n4.tok,
+                                    Token::ActionVerb(
+                                        ActionVerbToken::NormalSummon
+                                            | ActionVerbToken::SpecialSummon
+                                            | ActionVerbToken::ExtraSummon
+                                            | ActionVerbToken::Set
+                                    )
+                                ) || n4.is_any_word(&["summoned", "set", "activated"]))
+                        }))
+                    || (w[2].is_word("this")
+                        && w[3].is_any_word(&["effect", "card"])
+                        && main_tail
+                            .get(rel + 4)
+                            .is_some_and(|n4| !n4.in_paren && n4.is_word("is"))))
         });
         let is_single_battle_slice = |sl: &[SpannedToken<'_>]| -> bool {
             let cv = ClauseTokenView::from_tokens_with_parens(sl);
@@ -1593,7 +1664,7 @@ impl ChunkedSubClause {
                 || w[1].in_paren
                 || w[2].in_paren
                 || !w[0].is_any_word(&["this", "that"])
-                || !w[1].is_word("battle")
+                || !w[1].is_any_word(&["battle", "main"])
                 || !w[2].is_word("phase")
                 || is_inside_filter_modifier(abs_idx)
             {
@@ -1645,6 +1716,7 @@ impl ChunkedSubClause {
                 && !full_v.has_any_seq(&[
                     &["for", "the", "rest", "of", "this", "turn"],
                     &["for", "the", "rest", "of", "the", "turn"],
+                    &["for", "the", "rest", "of", "that", "turn"],
                 ])
         };
         let targets_face_up_cards = {
@@ -1652,7 +1724,8 @@ impl ChunkedSubClause {
             mv.has_any_seq(&[
                 &["face-up", "monsters"],
                 &["face-up", "cards"],
-                &["face-up", "spell/trap"],
+                &["face-up", "spell", "trap"],
+                &["face-up", "spells", "traps"],
                 &["face-up", "spells"],
                 &["face-up", "traps"],
             ])
@@ -1900,8 +1973,10 @@ impl ChunkedSubClause {
                     &["all", "other", "monsters"],
                     &["all", "cards"],
                     &["all", "face-up", "cards"],
-                    &["all", "other", "spell/trap"],
-                    &["all", "spell/trap"],
+                    &["all", "other", "spell", "trap"],
+                    &["all", "spell", "trap"],
+                    &["all", "other", "spells", "traps"],
+                    &["all", "spells", "traps"],
                     &["all", "spells"],
                     &["all", "traps"],
                 ]) || plural_slice.iter().enumerate().any(|(i, t)| {
@@ -3592,6 +3667,8 @@ fn match_player_subject_np_at(
     } else if t.is_word("they") {
         is_they_subj = true;
         (ClauseActor::Opponent, idx + 1)
+    } else if t.is_word("players") {
+        (ClauseActor::Both, idx + 1)
     } else {
         let n1 = slice.get(idx + 1).filter(|n| !n.in_paren)?;
         if t.is_any_word(&["each", "both", "either", "neither"])
@@ -3610,6 +3687,13 @@ fn match_player_subject_np_at(
                 .is_some_and(|n2| !n2.in_paren && n2.is_any_word(&["owner", "controller"]))
         {
             (ClauseActor::Opponent, idx + 3)
+        } else if t.is_any_word(&["any", "a"])
+            && n1.is_word("player")
+            && slice
+                .get(idx + 2)
+                .is_some_and(|n2| !n2.in_paren && n2.is_any_word(&["who", "that", "whose"]))
+        {
+            (ClauseActor::Both, idx + 2)
         } else if t.is_word("the")
             && n1.is_any_word(&["player", "owner", "controller"])
             && slice
@@ -4005,6 +4089,12 @@ fn parse_subject_chunk(
             continue;
         }
         if t.tok == Token::Except || t.is_any_word(&["but", "unless", "until", "so"]) {
+            break;
+        }
+        if idx > 0
+            && t.is_any_word(&["gain", "gains", "lose", "loses", "become", "becomes"])
+            && is_nominal_subject_predicate_starter(slice, idx)
+        {
             break;
         }
         if let Some((actor, head_range, modifiers, verb_rel_idx)) =
@@ -4566,10 +4656,16 @@ fn is_coordinated_verb_frame_start(
 
     let first_has_arg = has_arg_in_range(tokens, frame_start + 1, prev_end);
     let preceded_by_comma = idx > frame_start && tokens[idx - 1].tok == Token::Comma;
+    let is_uncommad_and = !preceded_by_comma && t.tok == Token::And;
 
     // Case 3: Coordinated clause introducing a new nominal subject + finite/modal predicate after `, and` / `, also`
-    // (e.g. `", and monsters your opponent controls lose 500 ATK"`, `", also cards in your Pendulum Zones cannot be destroyed"`)
-    if first_has_arg && (preceded_by_comma || matches!(t.tok, Token::Conjunction(_))) {
+    // (or an uncomma'd `and <bounded nominal subject NP> <finite/modal predicate>`, e.g.
+    //  `"this card gains 100 ATK/DEF and monsters your opponent controls lose 100 ATK/DEF"`,
+    //  `", and monsters your opponent controls lose 500 ATK"`,
+    //  `", also cards in your Pendulum Zones cannot be destroyed"`).
+    if first_has_arg
+        && (preceded_by_comma || matches!(t.tok, Token::Conjunction(_)) || is_uncommad_and)
+    {
         let rest = &tokens[cur..];
         let starts_with_prep_or_rel = rest.first().is_some_and(|ft| {
             matches!(
@@ -4592,6 +4688,37 @@ fn is_coordinated_verb_frame_start(
                                 || (rest[k - 1].tok == Token::Comma && rest[k].tok == Token::And))
                     });
                 let subj_slice = &rest[..pred_rel];
+                let uncommad_and_bounded = !is_uncommad_and
+                    || (!rest[pred_rel].is_any_word(&["has", "have", "had"])
+                        && pred_rel + 1 < rest.len()
+                        && !rest[pred_rel + 1].in_paren
+                        && rest[pred_rel + 1].tok != Token::Comma
+                        && !subj_slice.iter().enumerate().any(|(si, st)| {
+                            !st.in_paren
+                                && (matches!(
+                                    st.tok,
+                                    Token::Comma
+                                        | Token::Conjunction(_)
+                                        | Token::And
+                                        | Token::Or
+                                        | Token::AndOr
+                                ) || st.is_any_word(&[
+                                    "if",
+                                    "when",
+                                    "while",
+                                    "unless",
+                                    "until",
+                                    "but",
+                                    "so",
+                                    "then",
+                                    "also",
+                                    "otherwise",
+                                ]) || (matches!(st.tok, Token::ActionVerb(_))
+                                    && !is_passive_participle_verb_token(st)
+                                    && !crate::visualizer::is_passive_summon_noun(subj_slice, si)
+                                    && !st.slice.ends_with("ing")
+                                    && !st.is_any_word(&["control", "controls", "controlled"])))
+                        }));
                 let subj_has_head = subj_slice.iter().enumerate().any(|(si, st)| {
                     !st.in_paren
                         && (matches!(st.tok, Token::HeadCategory(_) | Token::Quoted)
@@ -4604,7 +4731,7 @@ fn is_coordinated_verb_frame_start(
                                     .get(si + 1)
                                     .is_some_and(|nt| !nt.in_paren && nt.is_word("name"))))
                 });
-                if !or_crosses_clause_conj && subj_has_head {
+                if !or_crosses_clause_conj && uncommad_and_bounded && subj_has_head {
                     return Some((prev_end, is_disjunctive, None, None));
                 }
             }

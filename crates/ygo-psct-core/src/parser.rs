@@ -576,7 +576,7 @@ fn parse_sentence_inner(
         && sent_view.has_any_word(&["activate", "activates", "activated"])
         && sent_view.has_seq(&["from", "your", "hand"])
         && sent_view.has_any_word(&["spell", "spells"])
-        && !sent_view.has_any_word(&["trap", "traps", "spell/trap"]);
+        && !sent_view.has_any_word(&["trap", "traps"]);
     let sent_prohibits_set_turn_act = sent_view.has_any_seq(&[
         &["cannot", "be", "activated"],
         &["can't", "be", "activated"],
@@ -4535,7 +4535,26 @@ fn infer_prohibition_predicate_semantics(tokens: &[SpannedToken<'_>]) -> (bool, 
     }
     let predicate_tail = &after_modal[..tail_end];
 
-    let is_direct_summon = predicate_tail.iter().any(|t| {
+    // Stop scanning for direct summon verbs once `"as [a/an/Fusion/Synchro/Xyz/Link] material"`
+    // begins so `"cannot be used as material for a Fusion, Synchro, Xyz, or Link Summon"` does not
+    // masquerade as a direct summon prohibition (`Aiza`, `Gnomaterial`, `CONTAIN!`).
+    let mut direct_summon_end = predicate_tail.len();
+    for (idx, t) in predicate_tail.iter().enumerate() {
+        if t.in_paren {
+            continue;
+        }
+        if t.is_word("as") {
+            let lookahead = &predicate_tail[idx + 1..(idx + 5).min(predicate_tail.len())];
+            if lookahead
+                .iter()
+                .any(|u| !u.in_paren && u.is_any_word(&["material", "materials"]))
+            {
+                direct_summon_end = idx;
+                break;
+            }
+        }
+    }
+    let is_direct_summon = predicate_tail[..direct_summon_end].iter().any(|t| {
         !t.in_paren
             && (matches!(
                 t.tok,
@@ -4547,11 +4566,10 @@ fn infer_prohibition_predicate_semantics(tokens: &[SpannedToken<'_>]) -> (bool, 
             ) || t.is_any_word(&["summon", "summoned"]))
     });
 
-    let mut saw_monster = false;
-    let mut saw_spell_trap = false;
-    let mut saw_any_card = false;
-
-    let mut scan_category = |slice: &[SpannedToken<'_>]| {
+    let scan_category = |slice: &[SpannedToken<'_>]| -> (bool, bool, bool) {
+        let mut saw_monster = false;
+        let mut saw_spell_trap = false;
+        let mut saw_any_card = false;
         for (i, t) in slice.iter().enumerate() {
             if t.in_paren {
                 continue;
@@ -4607,11 +4625,15 @@ fn infer_prohibition_predicate_semantics(tokens: &[SpannedToken<'_>]) -> (bool, 
                 _ => {}
             }
         }
+        (saw_monster, saw_spell_trap, saw_any_card)
     };
 
-    scan_category(predicate_tail);
-    if is_passive_cannot {
-        scan_category(&main_slice[..m_idx]);
+    let (mut saw_monster, mut saw_spell_trap, mut saw_any_card) = scan_category(predicate_tail);
+    if is_passive_cannot || (!saw_monster && !saw_spell_trap && !saw_any_card) {
+        let (m, st, any) = scan_category(&main_slice[..m_idx]);
+        saw_monster |= m;
+        saw_spell_trap |= st;
+        saw_any_card |= any;
     }
 
     let item_class = if saw_any_card || (saw_monster && saw_spell_trap) {
@@ -5078,6 +5100,9 @@ fn default_sub_clause(
         is_field_piercing_aura: false,
         is_max_field_limit_floodgate: false,
         is_physical_zone_lock: false,
+        is_visual_zone_lock: false,
+        is_control_switch_immune: false,
+        is_cost_exemption_rule: false,
         has_lingering_zone_negate: false,
         is_field_activation_lock: false,
         references_prior_effect: false,
@@ -5107,6 +5132,7 @@ fn default_sub_clause(
         is_activation_prohibition: false,
         is_banish_prohibition: false,
         is_direct_summon_prohibition: false,
+        is_material_lock: false,
         is_zone_select_eligibility_rule: false,
         prohibition_item_class: AffectedItemClass::Unspecified,
         selected_zone_count: 0,
@@ -5152,7 +5178,10 @@ fn enrich_resolution_semantics(
             || res_view.has_word("choose"));
 
     let mut prev_sub_actor = ClauseActor::You;
+    let mut prev_sub_was_plural_field_group = false;
     let mut sent_has_anaphoric_continuation_subject = false;
+    let mut prior_sub_took_control_to_player = false;
+    let mut prior_sub_summoned_to_player = false;
     for sub in &mut resolution.sub_clauses {
         let body_span = sub.body_span();
         let rel_body = Span::new(
@@ -5178,6 +5207,8 @@ fn enrich_resolution_semantics(
             loc_sem.actor = prev_sub_actor;
         }
         prev_sub_actor = loc_sem.actor;
+        let prior_sub_was_plural_field_group = prev_sub_was_plural_field_group;
+        prev_sub_was_plural_field_group = loc_sem.is_plural_field_group;
         sub.is_parenthetical_only = !sub_tokens.is_empty()
             && sub_tokens.iter().all(|t| {
                 t.in_paren || matches!(t.tok, Token::LParen | Token::RParen | Token::Period)
@@ -5228,12 +5259,94 @@ fn enrich_resolution_semantics(
                 &["gy", "is", "unaffected"],
                 &["graveyard", "is", "unaffected"],
             ]);
-        sub.is_target_immune = sub_view.has_any_seq(&[
+        let raw_target_immune = sub_view.has_any_seq(&[
             &["cannot", "be", "targeted"],
             &["opponent", "cannot", "target"],
             &["they", "cannot", "target"],
             &["neither", "player", "can", "target"],
-        ]);
+        ]) || (!sub_view.has_seq(&["you", "cannot", "target"])
+            && sub_view.has_any_seq(&[
+                &["cannot", "target", "it", "with"],
+                &["cannot", "target", "them", "with"],
+                &["cannot", "target", "this", "with"],
+                &["cannot", "target", "this", "card", "with"],
+                &["cannot", "target", "that", "monster", "with"],
+                &["can't", "target", "it", "with"],
+                &["can't", "target", "them", "with"],
+                &["nor", "target", "it"],
+                &["nor", "target", "them"],
+                &["nor", "target", "this"],
+            ]));
+        let has_for_attacks_target_clause =
+            sub_view.has_any_seq(&[&["for", "attacks"], &["for", "an", "attack"]]);
+        let has_effect_targeting_qualifier = if raw_target_immune && has_for_attacks_target_clause {
+            // Check whether any `target` / `targeted` predicate in this sub-clause attaches an
+            // effect-targeting qualifier (`with`/`by` + card/effect/spell/trap, or `or`/`nor` +
+            // card/effect/spell/trap) within that targeting clause, so clauses like
+            // `"cannot be destroyed by card effects, and cannot be targeted for attacks"` or
+            // `"cannot target other monsters for attacks, except Effect Monsters"` do not
+            // falsely set `is_target_immune`.
+            sub_tokens.iter().enumerate().any(|(ti, tok)| {
+                if tok.in_paren || !tok.is_any_word(&["target", "targeted"]) {
+                    return false;
+                }
+                let mut tail_words: Vec<&str> = Vec::with_capacity(12);
+                for u in &sub_tokens[ti + 1..] {
+                    if u.in_paren {
+                        continue;
+                    }
+                    if matches!(u.tok, Token::Semicolon | Token::Period)
+                        || u.is_any_word(&[
+                            "but",
+                            "also",
+                            "cannot",
+                            "can't",
+                            "destroyed",
+                            "banished",
+                            "tributed",
+                            "affected",
+                            "except",
+                        ])
+                    {
+                        break;
+                    }
+                    if !matches!(u.tok, Token::Comma) {
+                        tail_words.push(u.slice);
+                    }
+                }
+                tail_words.iter().enumerate().any(|(wi, w)| {
+                    if w.eq_ignore_ascii_case("by") || w.eq_ignore_ascii_case("with") {
+                        tail_words[wi + 1..tail_words.len().min(wi + 6)]
+                            .iter()
+                            .any(|nw| {
+                                nw.eq_ignore_ascii_case("effect")
+                                    || nw.eq_ignore_ascii_case("effects")
+                                    || nw.eq_ignore_ascii_case("card")
+                                    || nw.eq_ignore_ascii_case("cards")
+                                    || nw.eq_ignore_ascii_case("spell")
+                                    || nw.eq_ignore_ascii_case("spells")
+                                    || nw.eq_ignore_ascii_case("trap")
+                                    || nw.eq_ignore_ascii_case("traps")
+                            })
+                    } else if w.eq_ignore_ascii_case("or") || w.eq_ignore_ascii_case("nor") {
+                        tail_words[wi + 1..tail_words.len().min(wi + 4)]
+                            .iter()
+                            .any(|nw| {
+                                nw.eq_ignore_ascii_case("effect")
+                                    || nw.eq_ignore_ascii_case("effects")
+                                    || nw.eq_ignore_ascii_case("card")
+                                    || nw.eq_ignore_ascii_case("spell")
+                                    || nw.eq_ignore_ascii_case("trap")
+                            })
+                    } else {
+                        false
+                    }
+                })
+            })
+        } else {
+            true
+        };
+        sub.is_target_immune = raw_target_immune && has_effect_targeting_qualifier;
         let paren_destroyed_immunity = sub_tokens.windows(3).enumerate().find_map(|(i, w)| {
             if w[0].in_paren
                 || w[1].in_paren
@@ -5342,18 +5455,321 @@ fn enrich_resolution_semantics(
                     &["cannot", "be", "destroyed", "by", "battle"],
                     &["cannot", "be", "destroyed", "by", "this", "battle"],
                     &["cannot", "be", "destroyed", "by", "that", "battle"],
+                ])
+                && !(sub_view.has_any_seq(&[
+                    &["for", "that", "battle"],
+                    &["during", "that", "battle"],
+                    &["for", "this", "battle"],
+                    &["during", "this", "battle"],
+                ]) && !sub_view.has_any_word(&["effect", "effects"])))
+            || (sub_view.has_any_seq(&[&["cannot", "be"], &["can't", "be"]])
+                && sub_view.has_any_seq(&[
+                    &["targeted", "or", "destroyed"],
+                    &["targeted", ",", "or", "destroyed"],
+                    &["targeted", ",", "destroyed"],
+                    &["targeted", "by", "or", "destroyed"],
+                    &["targeted", "by", ",", "or", "destroyed"],
+                ])
+                && !sub_view.has_any_seq(&[
+                    &["or", "destroyed", "by", "battle"],
+                    &["or", "destroyed", "by", "this", "battle"],
+                    &["or", "destroyed", "by", "that", "battle"],
                 ]))
             || (sub_view.has_seq(&["would", "be", "destroyed"])
                 && sub_view.has_seq(&["is", "not", "destroyed"])
                 && sub_view.has_any_word(&["effect", "effects"]));
 
-        sub.is_negation_immune = sub_view.has_seq(&["cannot", "be", "negated"]);
-        sub.is_unrespondable = (sub_has_cannot
+        sub.is_negation_immune = ClauseTokenView::from_tokens_with_parens(sub_tokens)
+            .has_seq(&["cannot", "be", "negated"]);
+        let has_summon_response_timing = sub_view.has_any_seq(&[
+            &["when", "normal", "summoned"],
+            &["when", "special", "summoned"],
+            &["when", "flip", "summoned"],
+            &["when", "fusion", "summoned"],
+            &["when", "synchro", "summoned"],
+            &["when", "xyz", "summoned"],
+            &["when", "pendulum", "summoned"],
+            &["when", "link", "summoned"],
+            &["when", "ritual", "summoned"],
+            &["when", "summoned"],
+            &["when", "a", "monster", "is"],
+            &["when", "that", "monster", "is"],
+            &["when", "this", "card", "is"],
+            &["when", "it", "is"],
+        ]);
+        let has_when_summon_or_attack_decl = !sub_view
+            .has_seq(&["until", "the", "end", "of", "the", "damage", "step"])
+            && sub_tokens.iter().enumerate().any(|(wi, tok)| {
+                if tok.in_paren || !tok.is_word("when") {
+                    return false;
+                }
+                let mut saw_summon = false;
+                let mut saw_declare = false;
+                let mut saw_attack = false;
+                for (offset, u) in sub_tokens[wi + 1..].iter().enumerate() {
+                    if u.in_paren {
+                        continue;
+                    }
+                    if matches!(u.tok, Token::Semicolon | Token::Period)
+                        || u.is_any_word(&["cannot", "can't", "also", "but"])
+                    {
+                        break;
+                    }
+                    if u.tok == Token::Comma {
+                        let next_v =
+                            ClauseTokenView::from_tokens(&sub_tokens[wi + 1 + offset + 1..]);
+                        if next_v.starts_with_seq(&["your", "opponent"])
+                            || next_v.starts_with_seq(&["neither", "player"])
+                            || next_v.starts_with_seq(&["cards", "and"])
+                            || next_v.starts_with_seq(&["cards", "or"])
+                            || next_v.starts_with_seq(&["other", "cards"])
+                            || next_v.starts_with_seq(&["you", "cannot"])
+                        {
+                            break;
+                        }
+                    }
+                    if matches!(
+                        u.tok,
+                        Token::ActionVerb(
+                            ActionVerbToken::NormalSummon
+                                | ActionVerbToken::SpecialSummon
+                                | ActionVerbToken::ExtraSummon
+                        )
+                    ) || u.is_any_word(&["summon", "summons", "summoned", "summoning"])
+                    {
+                        saw_summon = true;
+                    }
+                    if u.is_any_word(&["declare", "declares", "declared"]) {
+                        saw_declare = true;
+                    }
+                    if u.is_any_word(&["attack", "attacks"]) {
+                        saw_attack = true;
+                    }
+                }
+                saw_summon || (saw_declare && saw_attack)
+            });
+        let prohibits_card_or_effect_activation_by_tokens = {
+            let mut matched = false;
+            for (idx, t) in sub_tokens.iter().enumerate() {
+                if t.in_paren {
+                    continue;
+                }
+                if t.is_any_word(&["cannot", "can't", "can"]) {
+                    let mut j = idx + 1;
+                    while j < sub_tokens.len() && sub_tokens[j].in_paren {
+                        j += 1;
+                    }
+                    if j < sub_tokens.len() && sub_tokens[j].is_word("activate") {
+                        j += 1;
+                        let mut steps = 0usize;
+                        while j < sub_tokens.len() && steps < 4 {
+                            if sub_tokens[j].in_paren {
+                                j += 1;
+                                continue;
+                            }
+                            let u = &sub_tokens[j];
+                            if matches!(
+                                u.tok,
+                                Token::HeadCategory(
+                                    HeadCategory::SpellOrTrap
+                                        | HeadCategory::Spell
+                                        | HeadCategory::Trap
+                                        | HeadCategory::Card
+                                )
+                            ) {
+                                matched = true;
+                                break;
+                            }
+                            if u.is_any_word(&[
+                                "a",
+                                "an",
+                                "any",
+                                "other",
+                                "face-down",
+                                "set",
+                                "normal",
+                                "quick-play",
+                                "continuous",
+                                "counter",
+                                "equip",
+                                "field",
+                                "ritual",
+                            ]) || matches!(u.tok, Token::SubType(_))
+                            {
+                                j += 1;
+                                steps += 1;
+                                continue;
+                            }
+                            break;
+                        }
+                    }
+                }
+                if !matched
+                    && matches!(
+                        t.tok,
+                        Token::HeadCategory(
+                            HeadCategory::SpellOrTrap
+                                | HeadCategory::Spell
+                                | HeadCategory::Trap
+                                | HeadCategory::Card
+                        )
+                    )
+                {
+                    let mut j = idx + 1;
+                    let mut steps = 0usize;
+                    while j < sub_tokens.len() && steps < 5 {
+                        if sub_tokens[j].in_paren {
+                            j += 1;
+                            continue;
+                        }
+                        let u = &sub_tokens[j];
+                        if u.is_any_word(&["cannot", "can't"]) {
+                            let tail = ClauseTokenView::from_tokens(&sub_tokens[j..]);
+                            if tail.starts_with_seq(&["cannot", "be", "activated"])
+                                || tail.starts_with_seq(&["can't", "be", "activated"])
+                                || tail.starts_with_seq(&["cannot", "activate"])
+                                || tail.starts_with_seq(&["can't", "activate"])
+                            {
+                                matched = true;
+                            }
+                            break;
+                        }
+                        if u.is_any_word(&["or", "and", "effect", "effects"])
+                            || matches!(u.tok, Token::Comma | Token::HeadCategory(_))
+                        {
+                            j += 1;
+                            steps += 1;
+                            continue;
+                        }
+                        break;
+                    }
+                }
+                if matched {
+                    break;
+                }
+            }
+            matched
+        };
+        let prohibits_card_or_effect_activation = prohibits_card_or_effect_activation_by_tokens
+            || sub_view.has_any_seq(&[
+                &["cannot", "activate", "cards", "or", "effects"],
+                &["cannot", "activate", "cards", "and", "effects"],
+                &["cannot", "activate", "other", "cards", "or", "effects"],
+                &["cannot", "activate", "other", "cards", "and", "effects"],
+                &["cannot", "activate", "monster", "effects"],
+                &["cannot", "activate", "a", "monster", "effect"],
+                &["cannot", "activate", "a", "card", "or", "effect"],
+                &["cannot", "activate", "spell", "trap"],
+                &["cannot", "activate", "a", "spell", "trap"],
+                &["cannot", "activate", "spells", "traps"],
+                &["cannot", "activate", "spell", "or", "trap"],
+                &["cannot", "activate", "spell", "cards"],
+                &["cannot", "activate", "trap", "cards"],
+                &["cannot", "activate", "spells"],
+                &["cannot", "activate", "traps"],
+                &["can", "activate", "cards", "or", "effects"],
+                &["can", "activate", "cards", "and", "effects"],
+                &["can", "activate", "monster", "effects"],
+                &["can", "activate", "spell", "trap"],
+                &["can", "activate", "a", "spell", "trap"],
+                &["cards", "and", "effects", "cannot", "be", "activated"],
+                &["cards", "or", "effects", "cannot", "be", "activated"],
+                &["cards", "and", "effects", "cannot", "activate"],
+                &["cards", "or", "effects", "cannot", "activate"],
+                &["monster", "effects", "cannot", "be", "activated"],
+                &["spell", "trap", "cards", "cannot", "be", "activated"],
+                &["spells", "traps", "cannot", "be", "activated"],
+                &["spells", "and", "traps", "cannot", "be", "activated"],
+                &[
+                    "other",
+                    "cards",
+                    "and",
+                    "effects",
+                    "cannot",
+                    "be",
+                    "activated",
+                ],
+                &[
+                    "other",
+                    "cards",
+                    "or",
+                    "effects",
+                    "cannot",
+                    "be",
+                    "activated",
+                ],
+                &["other", "cards", "and", "effects", "cannot", "activate"],
+                &["other", "cards", "or", "effects", "cannot", "activate"],
+            ]);
+        sub.is_unrespondable = sub_has_cannot
             && (sub_view.has_seq(&["in", "response", "to"])
-                || sub_view.has_seq(&[
-                    "cannot", "activate", "cards", "or", "effects", "when", "that", "monster", "is",
-                ])))
-            || sub.is_negation_immune;
+                || (has_when_summon_or_attack_decl && prohibits_card_or_effect_activation)
+                || sub_view.has_any_seq(&[
+                    &[
+                        "cannot", "activate", "cards", "or", "effects", "when", "that", "monster",
+                        "is",
+                    ],
+                    &[
+                        "cannot", "activate", "cards", "or", "effects", "when", "a", "monster",
+                        "is",
+                    ],
+                    &[
+                        "cannot", "activate", "cards", "or", "effects", "when", "this", "card",
+                        "is",
+                    ],
+                    &[
+                        "cannot", "activate", "cards", "or", "effects", "when", "it", "is",
+                    ],
+                    &["cards", "and", "effects", "cannot", "activate", "when"],
+                    &["cards", "or", "effects", "cannot", "activate", "when"],
+                    &[
+                        "cards",
+                        "and",
+                        "effects",
+                        "cannot",
+                        "be",
+                        "activated",
+                        "when",
+                    ],
+                    &[
+                        "cards",
+                        "or",
+                        "effects",
+                        "cannot",
+                        "be",
+                        "activated",
+                        "when",
+                    ],
+                    &[
+                        "other", "cards", "and", "effects", "cannot", "activate", "when",
+                    ],
+                    &[
+                        "other", "cards", "or", "effects", "cannot", "activate", "when",
+                    ],
+                ])
+                || (has_summon_response_timing
+                    && sub_view.has_any_seq(&[
+                        &["cards", "and", "effects", "cannot", "be", "activated"],
+                        &["cards", "or", "effects", "cannot", "be", "activated"],
+                        &[
+                            "other",
+                            "cards",
+                            "and",
+                            "effects",
+                            "cannot",
+                            "be",
+                            "activated",
+                        ],
+                        &[
+                            "other",
+                            "cards",
+                            "or",
+                            "effects",
+                            "cannot",
+                            "be",
+                            "activated",
+                        ],
+                    ])));
 
         let has_non_opt_you_can_only = sub_tokens
             .iter()
@@ -5384,143 +5800,325 @@ fn enrich_resolution_semantics(
                     )
             }));
 
-        sub.is_self_lock = sub_view.has_seq(&["you", "cannot"])
-            || has_non_opt_you_can_only
-            || ((sub_view.has_any_seq(&[
-                &["this", "card", "cannot", "attack"],
-                &["this", "card", "cannot", "declare", "an", "attack"],
+        let is_same_effect_opt_clause = sub_view.has_any_seq(&[
+            &["cannot", "apply", "that", "same", "effect"],
+            &["cannot", "use", "that", "same", "effect"],
+            &["cannot", "activate", "that", "same", "effect"],
+            &["cannot", "choose", "the", "same", "effect"],
+            &["cannot", "choose", "that", "same", "effect"],
+            &["cannot", "apply", "that", "effect"],
+            &["cannot", "apply", "the", "same", "effect"],
+            &["cannot", "use", "the", "same", "effect"],
+            &["cannot", "activate", "the", "same", "effect"],
+        ]);
+        let has_imperative_you_cannot = !is_same_effect_opt_clause
+            && sub_tokens.windows(2).enumerate().any(|(i, w)| {
+                !w[0].in_paren
+                    && !w[1].in_paren
+                    && w[0].is_word("you")
+                    && w[1].is_any_word(&["cannot", "can't"])
+                    && !i
+                        .checked_sub(1)
+                        .and_then(|p| sub_tokens.get(p))
+                        .is_some_and(|prev| prev.is_word("if"))
+            });
+        let sub_takes_control_to_player = sub_view_takes_control_to_player(&sub_view);
+        if sub_takes_control_to_player {
+            prior_sub_took_control_to_player = true;
+        }
+        let sub_summons_to_player = !sub_has_cannot
+            && sub.location_semantics.actor == ClauseActor::You
+            && sub_view.has_verb(ActionVerbToken::SpecialSummon)
+            && !sub_view.has_any_seq(&[
+                &["to", "your", "opponent's", "field"],
+                &["to", "their", "field"],
+                &["to", "your", "opponent's", "side"],
+                &["to", "their", "side"],
+                &["to", "either", "field"],
+                &["to", "your", "opponent's", "main", "monster", "zone"],
+                &["to", "their", "main", "monster", "zone"],
+            ]);
+        if sub_summons_to_player {
+            prior_sub_summoned_to_player = true;
+        }
+        let cost_targets_opponent =
+            cost.is_some_and(|c| c.target_controller == TargetController::OpponentControl);
+        let is_anaphoric_opp_attack_lock = cost_targets_opponent
+            && !prior_sub_took_control_to_player
+            && sub_view.has_any_seq(&[
                 &["it", "cannot", "attack"],
                 &["it", "cannot", "declare", "an", "attack"],
                 &["they", "cannot", "attack"],
                 &["they", "cannot", "declare", "an", "attack"],
-                &["your", "monsters", "cannot", "attack"],
-                &["monsters", "you", "control", "cannot", "attack"],
-            ]) || sub_view.starts_with_seq(&["cannot", "attack"])
-                || sub_view.starts_with_seq(&["cannot", "declare", "an", "attack"]))
-                && !sub_view.has_seq(&["monsters", "your", "opponent", "controls"])
-                && !sub_view.has_seq(&["opponent's", "monsters"]));
+            ]);
+        let main_tail_tokens = sub_chunk.tokens_after_leading(sub_tokens);
+        let main_tail_view = ClauseTokenView::from_tokens(main_tail_tokens);
+        let is_anaphoric_player_activation_lock = (prior_sub_took_control_to_player
+            || prior_sub_summoned_to_player)
+            && sub_view.has_any_seq(&[
+                &["it", "cannot", "activate"],
+                &["it", "can't", "activate"],
+                &["they", "cannot", "activate"],
+                &["they", "can't", "activate"],
+            ])
+            && !sub_view.has_seq(&["monsters", "your", "opponent", "controls"])
+            && !sub_view.has_seq(&["opponent's", "monsters"]);
+        sub.is_self_lock = !is_same_effect_opt_clause
+            && (has_imperative_you_cannot
+                || has_non_opt_you_can_only
+                || is_anaphoric_player_activation_lock
+                || sub_view.has_seq(&["player", "who", "summoned", "it", "cannot"])
+                || (!is_anaphoric_opp_attack_lock
+                    && (sub_view.has_any_seq(&[
+                        &["this", "card", "cannot", "attack"],
+                        &["this", "card", "cannot", "declare", "an", "attack"],
+                        &["it", "cannot", "attack"],
+                        &["it", "cannot", "declare", "an", "attack"],
+                        &["they", "cannot", "attack"],
+                        &["they", "cannot", "declare", "an", "attack"],
+                        &["your", "monsters", "cannot", "attack"],
+                        &["your", "other", "monsters", "cannot", "attack"],
+                        &["monsters", "you", "control", "cannot", "attack"],
+                        &["other", "monsters", "you", "control", "cannot", "attack"],
+                    ]) || sub_view.starts_with_seq(&["cannot", "attack"])
+                        || sub_view.starts_with_seq(&["cannot", "declare", "an", "attack"]))
+                    && !sub_view.has_seq(&["monsters", "your", "opponent", "controls"])
+                    && !sub_view.has_seq(&["opponent's", "monsters"])));
 
-        sub.is_floodgate = (sub_view.has_seq(&["neither", "player", "can"])
-            && !sub_view.has_any_seq(&[
-                &["neither", "player", "can", "target"],
-                &["neither", "player", "can", "destroy"],
-                &["neither", "player", "can", "activate", "its", "effects"],
-                &["neither", "player", "can", "activate", "their", "effects"],
-                &["neither", "player", "can", "activate", "those"],
-                &["neither", "player", "can", "activate", "that"],
-                &["in", "response", "to"],
-                &["take", "any", "battle", "damage"],
-            ]))
-            || sub_view.has_any_seq(&[
-                &["cards", "cannot", "be", "added"],
-                &["cannot", "be", "banished"],
-                &["each", "player", "can", "only", "control", "1"],
-                &["each", "player", "can", "only", "special", "summon"],
-                &[
-                    "each", "player", "can", "special", "summon", "a", "maximum", "of",
-                ],
-                &["must", "first", "be", "set"],
-                &["both", "players", "must", "set"],
-                &["cannot", "be", "activated", "until"],
-                &["monsters", "cannot", "activate", "their", "effects"],
-                &["monster", "effects", "cannot", "be", "activated"],
-                &["spells", "and", "traps", "cannot", "be", "activated"],
-                &["spell/trap", "cards", "cannot", "be", "activated"],
-                &["cards", "and", "effects", "cannot", "be", "activated"],
-                &["player", "who", "summoned", "it", "cannot"],
+        sub.is_banish_immune = sub_view
+            .has_any_seq(&[&["cannot", "be", "banished"], &["can't", "be", "banished"]])
+            || (sub_view.has_any_seq(&[&["cannot", "be"], &["can't", "be"]])
+                && sub_view.has_any_seq(&[&["or", "banished"], &["and", "banished"]]));
+        let is_anaphoric_continuation_unreleasable = sub_has_anaphoric_cont_subj
+            || (sub_chunk.subject.head_span.is_none() && sent_has_anaphoric_continuation_subject);
+        let has_passive_tribute_immunity = sub_view
+            .has_any_seq(&[&["cannot", "be", "tributed"], &["can't", "be", "tributed"]])
+            || (sub_has_cannot
+                && sub_view.has_any_seq(&[&["or", "be", "tributed"], &["nor", "be", "tributed"]]));
+        let is_attack_only_self_lock = sub.is_self_lock
+            && sub_view.has_any_seq(&[
+                &["cannot", "attack"],
+                &["cannot", "declare", "an", "attack"],
             ])
-            || (sub_view.has_seq(&["cannot", "activate", "monster", "effects"])
-                && !(sub_view.has_seq(&["you", "cannot", "activate", "monster", "effects"])
-                    && sub_view.has_any_seq(&[&["add", "1"], &["special", "summon"]])))
-            || (sub_view.has_seq(&["cannot", "activate", "their", "effects"])
-                && !sub_view.has_self_ref()
-                && !sub_view.has_any_seq(&[
-                    &["it", "cannot", "activate"],
-                    &["they", "cannot", "activate"],
-                    &["that", "monster", "cannot", "activate"],
-                    &["those", "monsters", "cannot", "activate"],
-                    &["monsters", "you", "control", "cannot", "activate"],
-                    &["you", "cannot", "activate", "their", "effects"],
-                ]))
-            || (sub_view.has_seq(&["cannot", "change", "their", "battle", "positions"])
-                && !sub_view.has_self_ref()
-                && !sub_view.has_seq(&["monsters", "you", "control"])
-                && !sub_view.has_any_seq(&[
-                    &["they", "cannot", "change"],
-                    &["but", "they", "cannot"],
-                    &["those", "monsters", "cannot", "change"],
-                ]))
-            || (sub_view.has_seq(&["monsters", "cannot", "be", "special", "summoned"])
-                && !sub_view.has_self_ref())
-            || (sub_view.has_any_seq(&[
-                &["monsters", "cannot", "attack"],
-                &[
-                    "monsters", "this", "card", "points", "to", "cannot", "attack",
-                ],
-            ]) && !sub_view.has_any_seq(&[
-                &["your", "monsters", "cannot", "attack"],
-                &["other", "monsters", "cannot", "attack"],
-                &["monsters", "you", "control", "cannot", "attack"],
-                &["these", "monsters", "cannot"],
-                &["these", "2", "monsters", "cannot"],
-                &["those", "monsters", "cannot"],
-                &["but", "these"],
-                &["but", "those"],
-            ]))
-            || (!sub.location_semantics.has_restricted_sent_from_source
-                && !sub_view.has_seq(&[
-                    "from", "the", "gy", "to", "the", "hand", "is", "banished", "instead",
-                ])
-                && !sub_view.has_seq(&["xyz", "material", "detached"])
-                && !crate::chunker::has_activated_spell_trap_redirect_subject(
-                    sub_tokens, &sub_chunk,
-                )
-                && (crate::chunker::is_gy_to_banish_redirect_clause(sub_tokens)
-                    || (sub_view.has_any_seq(&[
-                        &["is", "banished", "instead"],
-                        &["are", "banished", "instead"],
-                    ]) && sub_view.has_zone(DuelZone::GY)
-                        && !sub_view.has_self_ref())))
-            || (sub_view.has_any_word(&["opponent", "opponent's"])
-                && sub_view.has_seq(&["cannot", "be", "used", "as", "material"]))
-            || (sub_view.has_seq(&["opponent", "cannot"])
-                && !sub_view.has_any_seq(&[
-                    &["opponent", "cannot", "target"],
-                    &["opponent", "cannot", "destroy"],
-                    &["in", "response", "to"],
-                    &[
-                        "cannot", "activate", "cards", "or", "effects", "when", "that", "monster",
-                        "is",
-                    ],
-                ])
-                && sub_view.has_any_seq(&[
-                    &["opponent", "cannot", "activate"],
-                    &["opponent", "cannot", "special", "summon"],
-                    &["opponent", "cannot", "add"],
-                    &["opponent", "cannot", "draw"],
-                    &["opponent", "cannot", "set"],
-                    &["opponent", "cannot", "banish"],
-                    &["opponent", "cannot", "conduct"],
-                    &["opponent", "cannot", "attack"],
-                    &["opponent", "cannot", "declare", "an", "attack"],
-                ]))
-            || sub_view.has_any_seq(&[
-                &[
-                    "monsters", "your", "opponent", "controls", "cannot", "attack",
-                ],
-                &["opponent's", "monsters", "cannot", "attack"],
-            ])
-            || (!is_activated
-                && !sub_view.has_seq(&["currently", "controls"])
-                && !sub_view.has_seq(&["until", "the", "end", "of", "this", "turn"])
-                && sub_view.has_any_seq(&[
-                    &[
-                        "negate", "the", "effects", "of", "all", "face-up", "monsters",
-                    ],
-                    &["negate", "all", "spell"],
-                    &["negate", "all", "trap"],
-                    &["negate", "the", "activated", "effects", "of", "monsters"],
+            && !has_imperative_you_cannot;
+        let has_coordinated_opp_cannot_tribute = {
+            let mut non_paren = sub_tokens.iter().filter(|t| !t.in_paren).peekable();
+            let mut saw_opp_cannot = false;
+            let mut after_coord = false;
+            let mut found = false;
+            while let Some(t) = non_paren.next() {
+                if !saw_opp_cannot {
+                    if t.is_word("opponent")
+                        && non_paren
+                            .peek()
+                            .is_some_and(|n| n.is_any_word(&["cannot", "can't"]))
+                    {
+                        non_paren.next();
+                        saw_opp_cannot = true;
+                    }
+                    continue;
+                }
+                if matches!(t.tok, Token::Comma | Token::Or | Token::And) || t.is_word("nor") {
+                    after_coord = true;
+                    continue;
+                }
+                if after_coord
+                    && t.is_word("tribute")
+                    && non_paren
+                        .peek()
+                        .is_some_and(|n| n.is_any_word(&["this", "it", "them", "that"]))
+                {
+                    found = true;
+                    break;
+                }
+                after_coord = false;
+            }
+            found
+        };
+        sub.is_unreleasable = (!sub.is_self_lock
+            || sub.location_semantics.is_plural_field_group
+            || (is_attack_only_self_lock && has_passive_tribute_immunity))
+            && (!is_anaphoric_continuation_unreleasable
+                || (is_attack_only_self_lock && has_passive_tribute_immunity))
+            && (has_passive_tribute_immunity
+                || has_coordinated_opp_cannot_tribute
+                || sub_view.has_any_seq(&[
+                    &["opponent", "cannot", "tribute", "this"],
+                    &["opponent", "cannot", "tribute", "it"],
+                    &["opponent", "cannot", "tribute", "them"],
+                    &["opponent", "cannot", "tribute", "that"],
+                    &["opponent", "can't", "tribute", "this"],
+                    &["opponent", "can't", "tribute", "it"],
+                    &["opponent", "can't", "tribute", "them"],
+                    &["opponent", "can't", "tribute", "that"],
                 ]));
+
+        let is_continuous_plural_neither_activate = !is_activated
+            && prior_sub_was_plural_field_group
+            && sub_view.has_seq(&["neither", "player", "can", "activate", "their", "effects"]);
+        sub.is_floodgate = !sub.is_unrespondable
+            && ((sub_view.has_seq(&["neither", "player", "can"])
+                && !sub_view.has_any_seq(&[
+                    &["neither", "player", "can", "target"],
+                    &["neither", "player", "can", "destroy"],
+                    &["neither", "player", "can", "activate", "its", "effects"],
+                    &["neither", "player", "can", "activate", "those"],
+                    &["neither", "player", "can", "activate", "that"],
+                    &["in", "response", "to"],
+                    &["take", "any", "battle", "damage"],
+                ])
+                && (is_continuous_plural_neither_activate
+                    || !sub_view
+                        .has_seq(&["neither", "player", "can", "activate", "their", "effects"])))
+                || (sub_has_cannot
+                    && sub_view
+                        .has_any_seq(&[&["any", "player", "who"], &["a", "player", "who"]]))
+                || (sub_view.has_seq(&["that", "player", "cannot"])
+                    && !sub_view.has_any_seq(&[
+                        &["that", "player", "cannot", "target"],
+                        &["that", "player", "cannot", "destroy"],
+                    ])
+                    && (sub_view.has_any_word(&[
+                        "summon", "summons", "activate", "attack", "attacks", "add", "draw", "set",
+                        "banish", "conduct", "declare",
+                    ]) || sub_tokens.iter().any(|t| {
+                        !t.in_paren
+                            && matches!(
+                                t.tok,
+                                Token::ActionVerb(
+                                    ActionVerbToken::NormalSummon
+                                        | ActionVerbToken::SpecialSummon
+                                        | ActionVerbToken::ExtraSummon
+                                )
+                            )
+                    })))
+                || sub_view.has_any_seq(&[
+                    &["cards", "cannot", "be", "added"],
+                    &["cards", "cannot", "be", "banished"],
+                    &["in", "the", "gy", "cannot", "be", "banished"],
+                    &["in", "either", "gy", "cannot", "be", "banished"],
+                    &["in", "either", "player's", "gy", "cannot", "be", "banished"],
+                    &["in", "the", "graveyards", "cannot", "be", "banished"],
+                    &["in", "any", "gy", "cannot", "be", "banished"],
+                    &["each", "player", "can", "only", "control", "1"],
+                    &["each", "player", "can", "only", "special", "summon"],
+                    &[
+                        "each", "player", "can", "special", "summon", "a", "maximum", "of",
+                    ],
+                    &["must", "first", "be", "set"],
+                    &["both", "players", "must", "set"],
+                    &["cannot", "be", "activated", "until"],
+                    &["monsters", "cannot", "activate", "their", "effects"],
+                    &["monster", "effects", "cannot", "be", "activated"],
+                    &["spells", "and", "traps", "cannot", "be", "activated"],
+                    &["spell", "trap", "cards", "cannot", "be", "activated"],
+                    &["spells", "traps", "cannot", "be", "activated"],
+                    &["cards", "and", "effects", "cannot", "be", "activated"],
+                ])
+                || (sub_view.has_seq(&["cannot", "activate", "monster", "effects"])
+                    && !(sub_view.has_seq(&["you", "cannot", "activate", "monster", "effects"])
+                        && sub_view.has_any_seq(&[&["add", "1"], &["special", "summon"]])))
+                || (sub_view.has_seq(&["cannot", "activate", "their", "effects"])
+                    && !main_tail_view.has_self_ref()
+                    && !sub_view.has_any_seq(&[
+                        &["it", "cannot", "activate"],
+                        &["they", "cannot", "activate"],
+                        &["that", "monster", "cannot", "activate"],
+                        &["those", "monsters", "cannot", "activate"],
+                        &["monsters", "you", "control", "cannot", "activate"],
+                        &["you", "cannot", "activate", "their", "effects"],
+                    ]))
+                || (sub_view.has_seq(&["cannot", "change", "their", "battle", "positions"])
+                    && !main_tail_view.has_self_ref()
+                    && !sub_view.has_seq(&["monsters", "you", "control"])
+                    && !sub_view.has_any_seq(&[
+                        &["they", "cannot", "change"],
+                        &["but", "they", "cannot"],
+                        &["those", "monsters", "cannot", "change"],
+                    ]))
+                || (sub_view.has_seq(&["monsters", "cannot", "be", "special", "summoned"])
+                    && !main_tail_view.has_self_ref())
+                || (sub_view.has_any_seq(&[
+                    &["monsters", "cannot", "attack"],
+                    &[
+                        "monsters", "this", "card", "points", "to", "cannot", "attack",
+                    ],
+                ]) && !sub_view.has_any_seq(&[
+                    &["your", "monsters", "cannot", "attack"],
+                    &["other", "monsters", "cannot", "attack"],
+                    &["monsters", "you", "control", "cannot", "attack"],
+                    &["these", "monsters", "cannot"],
+                    &["these", "2", "monsters", "cannot"],
+                    &["those", "monsters", "cannot"],
+                    &["but", "these"],
+                    &["but", "those"],
+                ]))
+                || (!sub.location_semantics.has_restricted_sent_from_source
+                    && !sub_view.has_seq(&[
+                        "from", "the", "gy", "to", "the", "hand", "is", "banished", "instead",
+                    ])
+                    && !sub_view.has_seq(&["xyz", "material", "detached"])
+                    && !crate::chunker::has_activated_spell_trap_redirect_subject(
+                        sub_tokens, &sub_chunk,
+                    )
+                    && (crate::chunker::is_gy_to_banish_redirect_clause(sub_tokens)
+                        || (sub_view.has_any_seq(&[
+                            &["is", "banished", "instead"],
+                            &["are", "banished", "instead"],
+                        ]) && sub_view.has_zone(DuelZone::GY)
+                            && !sub_view.has_self_ref())))
+                || (sub_view.has_any_word(&["opponent", "opponent's"])
+                    && sub_view.has_seq(&["cannot", "be", "used", "as", "material"]))
+                || (sub_view.has_seq(&["opponent", "cannot"])
+                    && !sub.is_unrespondable
+                    && !sub_view.has_any_seq(&[
+                        &["opponent", "cannot", "target"],
+                        &["opponent", "cannot", "destroy"],
+                    ])
+                    && sub_view.has_any_seq(&[
+                        &["opponent", "cannot", "activate"],
+                        &["opponent", "cannot", "special", "summon"],
+                        &["opponent", "cannot", "normal", "or", "special", "summon"],
+                        &["opponent", "cannot", "normal", "summon"],
+                        &["opponent", "cannot", "add"],
+                        &["opponent", "cannot", "draw"],
+                        &["opponent", "cannot", "set"],
+                        &["opponent", "cannot", "banish"],
+                        &["opponent", "cannot", "conduct"],
+                        &["opponent", "cannot", "attack"],
+                        &["opponent", "cannot", "declare", "an", "attack"],
+                    ]))
+                || sub_view.has_any_seq(&[
+                    &[
+                        "monsters", "your", "opponent", "controls", "cannot", "attack",
+                    ],
+                    &["opponent's", "monsters", "cannot", "attack"],
+                ])
+                || (!is_activated
+                    && !sub_view.has_seq(&["currently", "controls"])
+                    && !sub_view.has_seq(&["until", "the", "end", "of", "this", "turn"])
+                    && sub_view.has_any_seq(&[
+                        &[
+                            "negate", "the", "effects", "of", "all", "face-up", "monsters",
+                        ],
+                        &["negate", "all", "spell"],
+                        &["negate", "all", "trap"],
+                        &["negate", "the", "activated", "effects", "of", "monsters"],
+                    ])));
+
+        if sub.is_floodgate
+            && sub_view.has_seq(&["that", "player", "cannot"])
+            && sub_view.has_any_seq(&[
+                &["a", "player"],
+                &["a", "player's"],
+                &["either", "player"],
+                &["either", "player's"],
+                &["each", "player"],
+                &["each", "player's"],
+            ])
+        {
+            sub.location_semantics.actor = ClauseActor::Both;
+        }
 
         sub.is_tribute_removal = (sub_view.has_any_seq(&[
             &["tributes", "from", "either", "side", "of", "the", "field"],
@@ -5626,6 +6224,12 @@ fn enrich_resolution_semantics(
 
         sub.is_non_targeting_opponent_choice = res_non_targeting_choice;
 
+        let has_battle_window_framing = sub_view.has_any_seq(&[
+            &["for", "that", "battle"],
+            &["during", "that", "battle"],
+            &["for", "this", "battle"],
+            &["during", "this", "battle"],
+        ]);
         sub.is_battle_indestructible = paren_destroyed_immunity.is_some_and(|(_, bat)| bat)
             || sub_view.has_any_seq(&[
                 &["cannot", "be", "destroyed", "by", "battle"],
@@ -5633,6 +6237,19 @@ fn enrich_resolution_semantics(
                 &["not", "destroyed", "by", "battle"],
                 &["not", "destroyed", "by", "that", "battle"],
             ])
+            || (sub_view.has_any_seq(&[&["cannot", "be"], &["can't", "be"]])
+                && sub_view.has_any_seq(&[
+                    &["or", "destroyed", "by", "battle"],
+                    &["or", "be", "destroyed", "by", "battle"],
+                    &["or", "destroyed", "by", "that", "battle"],
+                    &["or", "be", "destroyed", "by", "that", "battle"],
+                ]))
+            || (has_battle_window_framing
+                && sub_view.has_any_seq(&[
+                    &["cannot", "be", "destroyed"],
+                    &["can't", "be", "destroyed"],
+                ])
+                && !sub_view.has_any_word(&["effect", "effects"]))
             || (sub_view.has_seq(&["would", "be", "destroyed"])
                 && sub_view.has_seq(&["is", "not", "destroyed"])
                 && sub_view.has_word("battle"))
@@ -5742,7 +6359,18 @@ fn enrich_resolution_semantics(
                 &["cannot", "declare", "attacks"],
                 &["can", "only", "attack"],
             ])
-            || sub_view.has_seq(&["cannot", "activate", "their", "effects", "or", "attack"]);
+            || (sub_has_cannot
+                && sub_view.has_any_seq(&[
+                    &["nor", "declare", "an", "attack"],
+                    &["nor", "declare", "attacks"],
+                    &["nor", "attack"],
+                    &["or", "declare", "an", "attack"],
+                    &["or", "declare", "attacks"],
+                ]))
+            || sub_view.has_any_seq(&[
+                &["cannot", "activate", "their", "effects", "or", "attack"],
+                &["cannot", "activate", "its", "effects", "or", "attack"],
+            ]);
         let has_ss_then_but_drawback = sub_tokens
             .iter()
             .position(|t| !t.in_paren && t.tok == Token::ActionVerb(ActionVerbToken::SpecialSummon))
@@ -5774,8 +6402,6 @@ fn enrich_resolution_semantics(
                     "activate",
                 ],
             ]);
-        let main_tail_tokens = &sub_tokens[(sub_chunk.main_start as usize).min(sub_tokens.len())..];
-        let main_tail_view = ClauseTokenView::from_tokens(main_tail_tokens);
         let np_is_this_card = |span: crate::chunker::TokenRange| -> bool {
             let start = span.start as usize;
             let end = (span.end as usize).min(sub_tokens.len());
@@ -5822,11 +6448,36 @@ fn enrich_resolution_semantics(
             &["co-linked", "to", "this", "card"],
         ]) || main_tail_pre_cond_view
             .has_seq(&["this", "card", "points", "to"]);
+        sub.is_control_switch_immune = sub_view.has_any_seq(&[
+            &["control", "of", "this", "card", "cannot", "switch"],
+            &["control", "of", "it", "cannot", "switch"],
+            &[
+                "control", "of", "this", "face-up", "card", "cannot", "switch",
+            ],
+            &["control", "of", "this", "monster", "cannot", "switch"],
+            &["control", "cannot", "switch"],
+            &["possession", "cannot", "switch"],
+        ]) || ((sub_view.has_seq(&["control", "of"])
+            || sub_view.has_seq(&["possession", "of"]))
+            && sub_view.has_seq(&["cannot", "switch"]));
+        sub.is_cost_exemption_rule = sub_view.has_any_seq(&[
+            &["do", "not", "pay", "lp", "to", "activate"],
+            &["don't", "pay", "lp", "to", "activate"],
+            &["do", "not", "discard", "to", "activate"],
+            &["don't", "discard", "to", "activate"],
+            &["do", "not", "have", "to", "pay", "lp"],
+            &["do", "not", "have", "to", "discard"],
+            &["do", "not", "have", "to", "tribute"],
+            &["without", "paying", "lp", "to", "activate"],
+        ]);
         let has_protection_flag = sub.is_unaffected
             || sub.is_target_immune
             || sub.is_destruction_immune
             || sub.is_battle_indestructible
-            || sub.is_attack_target_immune;
+            || sub.is_attack_target_immune
+            || (sub.is_banish_immune && !sub.is_floodgate)
+            || sub.is_unreleasable
+            || sub.is_control_switch_immune;
         sub.is_linked_target_protection = has_protection_flag && sub.is_linked_target_subject;
         let is_equip_subject_prefix = sub_view.starts_with_seq(&["the", "equipped", "monster"])
             || sub_view.starts_with_seq(&["a", "monster", "equipped", "with", "this", "card"]);
@@ -5962,7 +6613,8 @@ fn enrich_resolution_semantics(
         sub.is_attack_lock = has_non_must_attack_lock || sub_view.has_seq(&["must", "attack"]);
         sub.is_field_wide_attack_lock = (sub.is_attack_target_immune
             && !sub.location_semantics.is_anaphoric_object
-            && !is_activated_single_attack_shield)
+            && !is_activated_single_attack_shield
+            && !is_equip_subject_prefix)
             || has_quoted_subject_cannot_attack
             || sub_view.has_any_seq(&[
                 &["can", "only", "declare", "attacks", "with"],
@@ -5972,6 +6624,14 @@ fn enrich_resolution_semantics(
             ])
             || (sub_view.has_seq(&["or", "attack"])
                 && sub_view.has_seq(&["during", "the", "turn", "you", "activate"]))
+            || (sub_view.has_any_seq(&[
+                &["you", "cannot"],
+                &["your", "opponent", "cannot"],
+                &["neither", "player", "can"],
+            ]) && sub_view.has_any_seq(&[
+                &["or", "declare", "an", "attack"],
+                &["or", "declare", "attacks"],
+            ]))
             || (!is_unfiltered_your_monsters_oath
                 && sub_view.has_any_seq(&[
                     &["monsters", "you", "control", "cannot", "attack"],
@@ -6145,10 +6805,6 @@ fn enrich_resolution_semantics(
             &["attack", "while", "in", "face-up", "defense", "position"],
             &["attack", "while", "in", "defense", "position"],
         ]);
-        sub.is_banish_immune = sub_view
-            .has_any_seq(&[&["cannot", "be", "banished"], &["can't", "be", "banished"]])
-            || (sub_view.has_any_seq(&[&["cannot", "be"], &["can't", "be"]])
-                && sub_view.has_any_seq(&[&["or", "banished"], &["and", "banished"]]));
         sub.is_optional_you_can_change = sub_view.has_seq(&["you", "can", "change"]);
         sub.is_each_monster_count_prot = sub.is_mutual_or_count_battle_prot
             && sub_view.has_seq(&["first", "time", "each"])
@@ -6214,6 +6870,7 @@ fn enrich_resolution_semantics(
             !is_effectively_activated && is_continuous_monster_treatment_rule;
         sub.is_continuous_equip_subject_rule = !is_effectively_activated
             && (sub_view.starts_with_seq(&["the", "equipped", "monster"])
+                || sub_view.starts_with_seq(&["the", "equipped", "monster's"])
                 || sub_view.starts_with_seq(&["a", "monster", "equipped", "with", "this", "card"]));
         sub.starts_with_anaphoric_it_subject = !is_effectively_activated
             && sub_tokens
@@ -6263,51 +6920,37 @@ fn enrich_resolution_semantics(
             &["plays", "with", "their", "hand", "revealed"],
             &["play", "with", "their", "hands", "revealed"],
             &["plays", "with", "their", "hands", "revealed"],
+            &["show", "their", "opponent", "their", "hand"],
+            &["shows", "their", "opponent", "their", "hand"],
+            &["show", "their", "hand", "to", "their", "opponent"],
+            &["shows", "their", "hand", "to", "their", "opponent"],
             &["must", "remain", "revealed"],
         ]);
-        sub.is_field_group_destruction_replacement =
-            sub_view.has_seq(&["would", "be", "destroyed"])
-                && !sub_view.has_any_seq(&[
-                    &["if", "this", "card", "would", "be", "destroyed"],
-                    &["if", "this", "face-up", "card", "would", "be", "destroyed"],
-                    &[
-                        "if",
-                        "this",
-                        "card",
-                        "on",
-                        "the",
-                        "field",
-                        "would",
-                        "be",
-                        "destroyed",
-                    ],
-                    &[
-                        "if",
-                        "this",
-                        "face-up",
-                        "card",
-                        "on",
-                        "the",
-                        "field",
-                        "would",
-                        "be",
-                        "destroyed",
-                    ],
-                    &[
-                        "if",
-                        "the",
-                        "equipped",
-                        "monster",
-                        "would",
-                        "be",
-                        "destroyed",
-                    ],
-                ])
-                && (sub_view.has_any_word(&["monsters", "cards", "monster(s)", "card(s)"])
-                    || sub_view.has_any_seq(&[
-                        &["you", "control", "would", "be", "destroyed"],
-                        &["on", "the", "field", "would", "be", "destroyed"],
-                    ]));
+        if sub.is_hand_reveal_aura {
+            let has_explicit_self_hand = sub_view.has_any_seq(&[
+                &["keep", "your", "hand", "revealed"],
+                &["play", "with", "your", "hand", "revealed"],
+                &["your", "hand", "revealed"],
+                &["you", "must", "keep", "your", "hand"],
+            ]);
+            let has_explicit_opp_hand = sub_view.has_any_word(&["opponent", "opponent's"]);
+            let has_both_hands = sub_view.has_any_seq(&[
+                &["both", "players"],
+                &["each", "player"],
+                &["their", "hands", "revealed"],
+            ]) || (!has_explicit_self_hand
+                && !has_explicit_opp_hand
+                && sub_view.has_seq(&["must", "remain", "revealed"]));
+            if has_both_hands {
+                sub.location_semantics.actor = ClauseActor::Both;
+            }
+        }
+        sub.is_field_group_destruction_replacement = slice_destruction_replacement_protasis(
+            sub_tokens,
+        )
+        .is_some_and(|(protasis_start, would_idx)| {
+            destruction_replacement_protasis_is_field_group(&sub_tokens[protasis_start..would_idx])
+        });
         sub.is_continuation_if_you_do = sub_view.starts_with_seq(&["if", "you", "do"])
             || sub_view.starts_with_seq(&["if", "you", "did"]);
         sub.is_resolve_negate_trigger = (sub_view.has_word("first")
@@ -6370,6 +7013,34 @@ fn enrich_resolution_semantics(
                 &["must", "use", "their", "leftmost"],
                 &["must", "use", "their", "rightmost"],
             ]);
+        let has_zone_cannot_be_used = sub_tokens.windows(3).enumerate().any(|(ci, w)| {
+            if w[0].in_paren
+                || w[1].in_paren
+                || w[2].in_paren
+                || !w[0].is_any_word(&["cannot", "can't"])
+                || !w[1].is_word("be")
+                || !w[2].is_word("used")
+            {
+                return false;
+            }
+            let after_used = &sub_tokens[ci + 3..];
+            let followed_by_material = after_used
+                .iter()
+                .filter(|t| !t.in_paren)
+                .take(4)
+                .any(|t| t.is_any_word(&["material", "materials", "tribute"]));
+            if followed_by_material {
+                return false;
+            }
+            sub_tokens[..ci].iter().any(|t| {
+                !t.in_paren
+                    && (matches!(
+                        t.tok,
+                        Token::Zone(DuelZone::MonsterZone | DuelZone::SpellTrapZone)
+                    ) || t.is_any_word(&["zone", "zones"]))
+            })
+        });
+        sub.is_visual_zone_lock = sub.is_physical_zone_lock || has_zone_cannot_be_used;
         sub.has_lingering_zone_negate = sub_view.has_any_seq(&[
             &["cards", "in", "your", "pendulum", "zones", "are", "negated"],
             &["cards", "in", "the", "pendulum", "zones", "are", "negated"],
@@ -6384,7 +7055,7 @@ fn enrich_resolution_semantics(
             &["in", "this", "card's", "column"],
             &["in", "that", "column"],
         ]) && ((sub_view.has_word("negated")
-            && sub_view.has_any_word(&["spell/trap", "spell", "trap"]))
+            && sub_view.has_any_word(&["spell", "trap"]))
             || (!is_activated && sub_view.has_verb(ActionVerbToken::Negate))));
         sub.is_summon_lock = sub_has_cannot
             && (sub_view.has_verb(ActionVerbToken::SpecialSummon)
@@ -6434,6 +7105,7 @@ fn enrich_resolution_semantics(
                         || sub_view.has_seq(&["as", "materials"]))));
         sub.is_field_activation_lock = (sub_has_cannot || sub_view.has_seq(&["nor", "activate"]))
             && !sub.is_unrespondable
+            && !sub.is_negation_immune
             && !sub_view.has_any_seq(&[&["those", "monsters'"], &["that", "monster's"]])
             && (is_xyz_material_summon_lock
                 || sub_view.has_any_seq(&[
@@ -6564,11 +7236,6 @@ fn enrich_resolution_semantics(
         sub.is_damage_prevention_player_effect = sub.is_damage_prevention
             && ((!sub_view.has_word("battle") && sub_view.has_seq(&["effect", "damage"]))
                 || sub_view.has_seq(&["battle", "or", "effect", "damage"]));
-        let is_anaphoric_continuation_unreleasable = sub_has_anaphoric_cont_subj
-            || (sub_chunk.subject.head_span.is_none() && sent_has_anaphoric_continuation_subject);
-        sub.is_unreleasable = (!sub.is_self_lock || sub.location_semantics.is_plural_field_group)
-            && !is_anaphoric_continuation_unreleasable
-            && sub_view.has_any_seq(&[&["cannot", "be", "tributed"], &["can't", "be", "tributed"]]);
         sub.is_piercing = !sub_view.has_seq(&["cannot", "inflict", "piercing"])
             && (sub_view.has_word("piercing")
                 || sub_view.has_seq(&["inflict", "the", "difference", "as", "battle", "damage"]));
@@ -6704,6 +7371,7 @@ fn enrich_resolution_semantics(
         sub.is_extra_normal_summon = !main_has_cannot
             && (sub_view.has_any_seq(&[
                 &["in", "addition", "to", "your", "normal"],
+                &["in", "addition", "to", "their", "normal"],
                 &["additional", "normal", "summon"],
                 &["normal", "summon", "1", "more"],
                 &["conduct", "2", "normal", "summons"],
@@ -6802,10 +7470,13 @@ fn enrich_resolution_semantics(
                 != 0
             && sub_view.has_word("unless")
             && sub_view.has_verb(ActionVerbToken::Tribute);
-        sub.is_gy_replacement_redirect = sub_view.has_any_seq(&[
+        sub.is_gy_replacement_redirect = (sub_view.has_any_seq(&[
             &["instead", "of", "going", "to"],
             &["instead", "of", "being", "sent", "to"],
-        ]) && sub_view.has_zone(DuelZone::GY);
+        ]) && sub_view.has_zone(DuelZone::GY))
+            || has_gy_to_hand_banish_redirect(sub_tokens, &sub_view)
+            || has_active_instead_of_sending_to_gy(sub_tokens, &sub_view)
+            || has_conditional_gy_send_redirect(sub_tokens, &sub_view, &sub_chunk, is_activated);
         sub.is_banish_prohibition = sub_view.has_any_seq(&[
             &["cannot", "banish"],
             &["can't", "banish"],
@@ -6814,7 +7485,8 @@ fn enrich_resolution_semantics(
             &["neither", "player", "can", "banish"],
         ]);
         sub.is_activation_prohibition = !sub.is_unrespondable
-            && sub_view.has_any_seq(&[
+            && !sub.is_negation_immune
+            && (sub_view.has_any_seq(&[
                 &["cannot", "activate"],
                 &["can't", "activate"],
                 &["neither", "player", "can", "activate"],
@@ -6823,13 +7495,53 @@ fn enrich_resolution_semantics(
                 &["must", "first", "be", "set"],
                 &["both", "players", "must", "set"],
                 &["nor", "activate"],
-            ]);
+            ]) || (sub_has_cannot
+                && sub_view.has_any_seq(&[&["or", "activate"], &["or", "be", "activated"]])));
         sub.is_zone_select_eligibility_rule = sub_view.has_any_seq(&[
             &["cannot", "select", "a", "zone"],
             &["cannot", "choose", "a", "zone"],
         ]);
         let (is_direct_summon, proh_item_class) = infer_prohibition_predicate_semantics(sub_tokens);
         sub.is_direct_summon_prohibition = is_direct_summon;
+        sub.is_material_lock = sub_has_cannot
+            && sub_view.has_any_seq(&[
+                &["cannot", "be", "used", "as", "material"],
+                &["cannot", "be", "used", "as", "a", "material"],
+                &["cannot", "be", "used", "as", "fusion", "material"],
+                &["cannot", "be", "used", "as", "synchro", "material"],
+                &["cannot", "be", "used", "as", "xyz", "material"],
+                &["cannot", "be", "used", "as", "link", "material"],
+                &["cannot", "be", "used", "as", "a", "fusion", "material"],
+                &["cannot", "be", "used", "as", "a", "synchro", "material"],
+                &["cannot", "be", "used", "as", "an", "xyz", "material"],
+                &["cannot", "be", "used", "as", "a", "link", "material"],
+                &["or", "used", "as", "material"],
+                &["nor", "used", "as", "material"],
+                &["or", "used", "as", "fusion", "material"],
+                &["or", "used", "as", "synchro", "material"],
+                &["or", "used", "as", "xyz", "material"],
+                &["or", "used", "as", "link", "material"],
+                &["or", "used", "as", "a", "fusion", "material"],
+                &["or", "used", "as", "a", "synchro", "material"],
+                &["or", "used", "as", "an", "xyz", "material"],
+                &["or", "used", "as", "a", "link", "material"],
+                &["used", "as", "material", "for", "a", "fusion"],
+                &["used", "as", "material", "for", "a", "synchro"],
+                &["used", "as", "material", "for", "an", "xyz"],
+                &["used", "as", "material", "for", "a", "link"],
+                &["cannot", "use", "it", "as", "material"],
+                &["cannot", "use", "this", "card", "as", "material"],
+                &["cannot", "use", "that", "monster", "as", "material"],
+                &["cannot", "use", "them", "as", "material"],
+                &["cannot", "use", "them", "as", "materials"],
+                &["nor", "use", "them", "as", "materials"],
+                &["nor", "use", "them", "as", "material"],
+                &["or", "use", "them", "as", "materials"],
+                &["or", "use", "them", "as", "material"],
+                &["use", "them", "as", "materials", "for"],
+                &["use", "it", "as", "material"],
+                &["use", "it", "as", "materials"],
+            ]);
         sub.prohibition_item_class = proh_item_class;
         sub.selected_zone_count = extract_selected_zone_count(sub_tokens);
 
@@ -6883,6 +7595,10 @@ fn enrich_resolution_semantics(
             || sub.is_battle_indestructible
             || sub.is_attack_target_immune
             || sub.is_damage_prevention
+            || (sub.is_banish_immune && !sub.is_floodgate)
+            || sub.is_unreleasable
+            || sub.is_negation_immune
+            || sub.is_control_switch_immune
         {
             sub.polarity = ClausePolarity::Protection;
         } else if sub.is_floodgate || sub.is_self_lock || main_has_cannot {
@@ -7309,6 +8025,415 @@ pub(crate) fn resolve_negate_scope(
             NegateScope::MonsterEffect
         }
     }
+}
+
+pub(crate) fn sub_view_takes_control_to_player(view: &ClauseTokenView<'_>) -> bool {
+    view.has_any_seq(&[&["take", "control", "of"], &["gain", "control", "of"]])
+        && !view.has_any_word(&["switch", "give"])
+        && !view.has_any_seq(&[
+            &["opponent", "takes", "control"],
+            &["opponent", "gains", "control"],
+            &["opponent", "can", "take", "control"],
+            &["opponent", "can", "gain", "control"],
+            &["takes", "control", "of", "this", "card"],
+        ])
+}
+
+#[inline]
+fn next_non_paren(tokens: &[SpannedToken<'_>], from: usize) -> Option<usize> {
+    let mut i = from;
+    while i < tokens.len() {
+        if !tokens[i].in_paren {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
+fn has_gy_to_hand_banish_redirect(tokens: &[SpannedToken<'_>], view: &ClauseTokenView<'_>) -> bool {
+    if !view.has_zone(DuelZone::GY) || !view.has_zone(DuelZone::Hand) || !view.has_word("banished")
+    {
+        return false;
+    }
+    let mut i = 0usize;
+    while let Some(from_idx) = next_non_paren(tokens, i) {
+        i = from_idx + 1;
+        if !tokens[from_idx].is_word("from") {
+            continue;
+        }
+        // Look up to 3 non-paren tokens after `from` for `DuelZone::GY`
+        let mut gy_idx = None;
+        let mut cur = from_idx + 1;
+        for _ in 0..3 {
+            let Some(n) = next_non_paren(tokens, cur) else {
+                break;
+            };
+            if tokens[n].tok == Token::Zone(DuelZone::GY) {
+                gy_idx = Some(n);
+                break;
+            }
+            cur = n + 1;
+        }
+        let Some(gy_idx) = gy_idx else {
+            continue;
+        };
+        let Some(to_idx) = next_non_paren(tokens, gy_idx + 1) else {
+            continue;
+        };
+        if !tokens[to_idx].is_word("to") {
+            continue;
+        }
+        // Look up to 3 non-paren tokens after `to` for `DuelZone::Hand`
+        let mut hand_idx = None;
+        cur = to_idx + 1;
+        for _ in 0..3 {
+            let Some(n) = next_non_paren(tokens, cur) else {
+                break;
+            };
+            if tokens[n].tok == Token::Zone(DuelZone::Hand) {
+                hand_idx = Some(n);
+                break;
+            }
+            cur = n + 1;
+        }
+        let Some(hand_idx) = hand_idx else {
+            continue;
+        };
+        // Look up to 3 non-paren tokens after `Hand` for `is/are banished instead`
+        cur = hand_idx + 1;
+        for _ in 0..3 {
+            let Some(c) = next_non_paren(tokens, cur) else {
+                break;
+            };
+            if tokens[c].is_any_word(&["is", "are"]) {
+                if let Some(b) = next_non_paren(tokens, c + 1) {
+                    if tokens[b].is_word("banished") {
+                        if let Some(ins) = next_non_paren(tokens, b + 1) {
+                            if tokens[ins].is_word("instead") {
+                                return true;
+                            }
+                        }
+                    }
+                }
+            }
+            cur = c + 1;
+        }
+    }
+    false
+}
+
+fn has_active_instead_of_sending_to_gy(
+    tokens: &[SpannedToken<'_>],
+    view: &ClauseTokenView<'_>,
+) -> bool {
+    if !view.has_zone(DuelZone::GY)
+        || !view.has_seq(&["instead", "of", "sending"])
+        || view.has_any_seq(&[
+            &["after", "activation"],
+            &["after", "its", "activation"],
+            &["after", "it", "resolves"],
+            &["after", "this", "card", "resolves"],
+        ])
+    {
+        return false;
+    }
+    let mut i = 0usize;
+    while let Some(ins_idx) = next_non_paren(tokens, i) {
+        i = ins_idx + 1;
+        if !tokens[ins_idx].is_word("instead") {
+            continue;
+        }
+        let Some(of_idx) = next_non_paren(tokens, ins_idx + 1) else {
+            break;
+        };
+        if !tokens[of_idx].is_word("of") {
+            continue;
+        }
+        let Some(send_idx) = next_non_paren(tokens, of_idx + 1) else {
+            break;
+        };
+        if !tokens[send_idx].is_word("sending") {
+            continue;
+        }
+        // Require at least 1 object token after `sending`, then look up to 4 non-paren tokens for `to ... GY`
+        let Some(first_obj) = next_non_paren(tokens, send_idx + 1) else {
+            break;
+        };
+        let mut cur = first_obj;
+        for step in 0..5 {
+            let Some(n) = next_non_paren(tokens, cur) else {
+                break;
+            };
+            if step > 0 && tokens[n].is_word("to") {
+                let mut gy_cur = n + 1;
+                for _ in 0..3 {
+                    let Some(g) = next_non_paren(tokens, gy_cur) else {
+                        break;
+                    };
+                    if tokens[g].tok == Token::Zone(DuelZone::GY) {
+                        return true;
+                    }
+                    gy_cur = g + 1;
+                }
+            }
+            if matches!(
+                tokens[n].tok,
+                Token::Comma
+                    | Token::Period
+                    | Token::Colon
+                    | Token::Semicolon
+                    | Token::Conjunction(_)
+            ) {
+                break;
+            }
+            cur = n + 1;
+        }
+    }
+    false
+}
+
+/// Detects non-activated conditional-protasis GY-send replacement redirects such as:
+/// - `Archlord Kristya`: `"If this face-up card would be sent from the field to the GY, place it on top of the Deck, instead."`
+/// - `Destiny HERO - Departed`: `"If a card effect would send this card to the Graveyard from the hand or Deck, banish it instead."`
+///
+/// Strictly excludes activated triggers (`is_activated`), cost substitutions (`"to activate"`,
+/// `"by detaching"`, `"instead of"`), destruction replacements (`"would be destroyed"`), and
+/// GY-to-hand redirects (`Blizzard`). Zero heap allocations.
+fn has_conditional_gy_send_redirect(
+    tokens: &[SpannedToken<'_>],
+    view: &ClauseTokenView<'_>,
+    sub_chunk: &crate::chunker::ChunkedSubClause,
+    is_activated: bool,
+) -> bool {
+    if is_activated
+        || !view.has_zone(DuelZone::GY)
+        || !view.has_word("would")
+        || !view.has_word("instead")
+    {
+        return false;
+    }
+    let protasis_end = (sub_chunk.main_start as usize).min(tokens.len());
+    if protasis_end == 0 || protasis_end >= tokens.len() {
+        return false;
+    }
+    let protasis = &tokens[..protasis_end];
+    let tail = &tokens[protasis_end..];
+
+    let tail_view = ClauseTokenView::from_tokens(tail);
+    if !tail_view.has_word("instead") || tail_view.has_seq(&["instead", "of"]) {
+        return false;
+    }
+    let redirects_to_deck_or_banished = tail_view.has_zone(DuelZone::Deck)
+        || tail_view.has_zone(DuelZone::Banished)
+        || tail_view.has_any_word(&["banish", "banished"]);
+    if !redirects_to_deck_or_banished {
+        return false;
+    }
+
+    let prot_view = ClauseTokenView::from_tokens(protasis);
+    if !prot_view.has_zone(DuelZone::GY)
+        || !prot_view.has_any_word(&["if", "when"])
+        || prot_view.has_any_seq(&[
+            &["to", "activate"],
+            &["by", "detaching"],
+            &["would", "discard"],
+            &["would", "tribute"],
+            &["would", "be", "destroyed"],
+        ])
+    {
+        return false;
+    }
+
+    // Bounded token-window scan in `protasis` for `would be sent ... to ... GY`
+    // or `would send ... to ... GY` with zero heap allocation.
+    let mut i = 0usize;
+    while let Some(w_idx) = next_non_paren(protasis, i) {
+        i = w_idx + 1;
+        if !protasis[w_idx].is_word("would") {
+            continue;
+        }
+        let Some(after_w) = next_non_paren(protasis, w_idx + 1) else {
+            break;
+        };
+        let scan_start = if protasis[after_w].is_word("send") {
+            after_w + 1
+        } else if protasis[after_w].is_word("be") {
+            let Some(sent_idx) = next_non_paren(protasis, after_w + 1) else {
+                break;
+            };
+            if protasis[sent_idx].is_word("sent") {
+                sent_idx + 1
+            } else {
+                continue;
+            }
+        } else {
+            continue;
+        };
+        let mut cur = scan_start;
+        for _ in 0..8 {
+            let Some(n) = next_non_paren(protasis, cur) else {
+                break;
+            };
+            if matches!(
+                protasis[n].tok,
+                Token::Comma | Token::Period | Token::Colon | Token::Semicolon
+            ) {
+                break;
+            }
+            if protasis[n].is_word("to") {
+                let mut gy_cur = n + 1;
+                for _ in 0..4 {
+                    let Some(g) = next_non_paren(protasis, gy_cur) else {
+                        break;
+                    };
+                    if protasis[g].tok == Token::Zone(DuelZone::GY) {
+                        return true;
+                    }
+                    if matches!(
+                        protasis[g].tok,
+                        Token::Comma | Token::Period | Token::Colon | Token::Semicolon
+                    ) {
+                        break;
+                    }
+                    gy_cur = g + 1;
+                }
+            }
+            cur = n + 1;
+        }
+    }
+    false
+}
+
+pub(crate) fn slice_destruction_replacement_protasis(
+    tokens: &[SpannedToken<'_>],
+) -> Option<(usize, usize)> {
+    let would_idx = tokens.windows(3).position(|w| {
+        !w[0].in_paren
+            && !w[1].in_paren
+            && !w[2].in_paren
+            && w[0].is_word("would")
+            && w[1].is_word("be")
+            && w[2].is_word("destroyed")
+    })?;
+    let protasis_start = tokens[..would_idx]
+        .iter()
+        .rposition(|t| !t.in_paren && t.is_any_word(&["if", "when"]))
+        .unwrap_or(0);
+    Some((protasis_start, would_idx))
+}
+
+fn protasis_has_plural_head(protasis: &[SpannedToken<'_>]) -> bool {
+    for (idx, t) in protasis.iter().enumerate() {
+        if t.in_paren {
+            continue;
+        }
+        if matches!(
+            t.tok,
+            Token::HeadCategory(
+                HeadCategory::Card
+                    | HeadCategory::Monster
+                    | HeadCategory::Spell
+                    | HeadCategory::Trap
+                    | HeadCategory::SpellOrTrap
+                    | HeadCategory::Tuner
+            )
+        ) {
+            if t.is_plural_head() {
+                return true;
+            }
+            if protasis
+                .get(idx + 1)
+                .is_some_and(|p| p.in_paren && p.tok == Token::LParen)
+                && protasis
+                    .get(idx + 2)
+                    .is_some_and(|p| p.in_paren && p.slice.eq_ignore_ascii_case("s"))
+                && protasis
+                    .get(idx + 3)
+                    .is_some_and(|p| p.in_paren && p.tok == Token::RParen)
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+pub(crate) fn destruction_replacement_protasis_is_self_or_equip(
+    protasis: &[SpannedToken<'_>],
+) -> bool {
+    let first_non_paren = protasis.iter().position(|t| !t.in_paren);
+    let subj_start = match first_non_paren {
+        Some(idx) if protasis[idx].is_any_word(&["if", "when"]) => idx + 1,
+        Some(idx) => idx,
+        None => return false,
+    };
+    let subj = &protasis[subj_start..];
+    let subj_view = ClauseTokenView::from_tokens(subj);
+    let has_group_excl = subj_view.has_any_word(&["other", "another", "except"])
+        || subj_view.has_any_seq(&[
+            &["or", "a"],
+            &["or", "an"],
+            &["or", "1"],
+            &["or", "your"],
+            &["and", "a"],
+            &["and", "an"],
+            &["and", "your"],
+        ])
+        || protasis_has_plural_head(subj);
+    if has_group_excl {
+        return false;
+    }
+    if subj_view.starts_with_seq(&["the", "equipped", "monster"])
+        || subj_view.starts_with_seq(&["the", "equipped", "card"])
+        || subj_view.has_seq(&["equipped", "with", "this", "card"])
+    {
+        return true;
+    }
+    subj_view.starts_with_seq(&["this"])
+        && subj.iter().any(|t| {
+            !t.in_paren
+                && matches!(
+                    t.tok,
+                    Token::HeadCategory(HeadCategory::Card | HeadCategory::Monster)
+                )
+        })
+}
+
+pub(crate) fn destruction_replacement_protasis_is_field_group(
+    protasis: &[SpannedToken<'_>],
+) -> bool {
+    if destruction_replacement_protasis_is_self_or_equip(protasis) {
+        return false;
+    }
+    let pv = ClauseTokenView::from_tokens(protasis);
+    let has_explicit_field_zone = protasis.iter().any(|t| {
+        !t.in_paren
+            && matches!(
+                t.tok,
+                Token::Zone(DuelZone::MonsterZone | DuelZone::SpellTrapZone | DuelZone::Field)
+            )
+    });
+    let has_subject_det = pv.has_any_seq(&[
+        &["if", "a"],
+        &["if", "an"],
+        &["if", "your"],
+        &["if", "another"],
+        &["if", "other"],
+        &["if", "1"],
+        &["if", "any"],
+        &["when", "a"],
+        &["when", "an"],
+        &["when", "your"],
+        &["when", "another"],
+        &["when", "other"],
+        &["when", "1"],
+        &["when", "any"],
+    ]);
+    protasis_has_plural_head(protasis)
+        || has_explicit_field_zone
+        || pv.has_any_seq(&[&["you", "control"], &["on", "the", "field"]])
+        || has_subject_det
 }
 
 #[cfg(test)]

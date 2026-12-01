@@ -1,11 +1,12 @@
 #[cfg(test)]
 use crate::components::duel_board_aura::extract_board_aura_state;
 use crate::components::duel_board_aura::{
-    build_aura_summary_items, count_aura_summary_items, extract_board_aura_state_with_link_markers,
-    extract_modal_branch_group, layout_board_aura_overlays_with_pulses,
-    pre_reserve_aura_vfx_obstacles, render_aura_foreground_svg, render_aura_underlay_svg,
-    AuraFloodgateKind, AuraScope, AuraShieldTarget, AuraZoneMood, BoardAuraGeometry,
-    BoardAuraState, ModalBranchGroup, ModalBranchMode, SelfOriginKind,
+    build_aura_summary_items, count_aura_summary_items,
+    extract_board_aura_state_for_effect_with_bullet, extract_modal_branch_group,
+    layout_board_aura_overlays_with_pulses, pre_reserve_aura_vfx_obstacles,
+    render_aura_foreground_svg, render_aura_underlay_svg, AuraFloodgateKind, AuraScope,
+    AuraShieldTarget, AuraZoneMood, BoardAuraGeometry, BoardAuraState, ModalBranchGroup,
+    ModalBranchMode, SelfOriginKind,
 };
 use crate::components::psct_inspector::{
     deck_zone_scope_for_visual_step, render_inert_annotated_text_slice_ghost,
@@ -230,6 +231,7 @@ pub enum InSlotVisualKind {
     PropChangeAttrOrRace,
     PropBecomeName,
     PropTreatAsTuner,
+    PropTreatAsNonTuner,
     PropMaterialExtension,
     PropTrapMonsterShimmer,
     // 7. Reveal / Look / Excavate / Deck Order & Shuffle
@@ -284,6 +286,7 @@ impl InSlotVisualKind {
             InSlotVisualKind::PropChangeAttrOrRace => "prop-attr-race",
             InSlotVisualKind::PropBecomeName => "prop-become-name",
             InSlotVisualKind::PropTreatAsTuner => "prop-tuner",
+            InSlotVisualKind::PropTreatAsNonTuner => "prop-non-tuner",
             InSlotVisualKind::PropMaterialExtension => "prop-material-ext",
             InSlotVisualKind::PropTrapMonsterShimmer => "prop-trap-monster",
             InSlotVisualKind::InfoLookScan => "info-look-scan",
@@ -330,6 +333,7 @@ impl InSlotVisualKind {
             InSlotVisualKind::PropChangeAttrOrRace => "#2DD4BF",
             InSlotVisualKind::PropBecomeName => "#A78BFA",
             InSlotVisualKind::PropTreatAsTuner => "#34D399",
+            InSlotVisualKind::PropTreatAsNonTuner => "#F59E0B",
             InSlotVisualKind::PropMaterialExtension => "#818CF8",
             InSlotVisualKind::PropTrapMonsterShimmer => "#EC4899",
             InSlotVisualKind::InfoLookScan => "#22D3EE",
@@ -1257,6 +1261,28 @@ fn format_disjunctive_choice_badge(count: CountSpec) -> String {
     }
 }
 
+fn merge_zone_role_badge(existing: &mut Option<String>, incoming: Option<&str>) {
+    let Some(next) = incoming else {
+        return;
+    };
+    let Some(cur) = existing.as_deref() else {
+        *existing = Some(next.to_string());
+        return;
+    };
+    let combined = match (cur, next) {
+        ("A/D+", "A/D-") | ("A/D-", "A/D+") => Some("A/D±"),
+        ("ATK+", "ATK-") | ("ATK-", "ATK+") => Some("ATK±"),
+        ("DEF+", "DEF-") | ("DEF-", "DEF+") => Some("DEF±"),
+        ("STAT+", "STAT-") | ("STAT-", "STAT+") => Some("STAT±"),
+        ("A/D+" | "ATK+" | "DEF+" | "STAT+", "A/D-" | "ATK-" | "DEF-" | "STAT-")
+        | ("A/D-" | "ATK-" | "DEF-" | "STAT-", "A/D+" | "ATK+" | "DEF+" | "STAT+") => Some("A/D±"),
+        _ => None,
+    };
+    if let Some(merged) = combined {
+        *existing = Some(merged.to_string());
+    }
+}
+
 fn in_place_role_badge(step: &VisualStep, is_pendulum_scale: bool) -> Option<String> {
     if step.action == ActionKind::Target {
         return Some(match step.count {
@@ -1339,6 +1365,7 @@ fn in_place_role_badge(step: &VisualStep, is_pendulum_scale: bool) -> Option<Str
             SubActionDetail::CopyEffect => "COPY",
             SubActionDetail::BecomeName => "NAME",
             SubActionDetail::TreatAsTuner => "TUNER",
+            SubActionDetail::TreatAsNonTuner => "NON-TUNER",
             SubActionDetail::ChangeAttributeOrRace => "MORPH",
             SubActionDetail::MaterialExtension => "MAT",
             _ => "EFFECT",
@@ -1833,24 +1860,18 @@ fn compute_active_zone_states_with_full_context(
                 if is_col_negate {
                     // D4.5: Suppress full-width 5-slot amber container highlight on column negate;
                     // the vertical beam + slot seals + "COL NEG" rim pill convey single-column scope.
-                    if src_entry.badge_label.is_none() {
-                        src_entry.badge_label = role_badge.clone();
-                    }
+                    merge_zone_role_badge(&mut src_entry.badge_label, role_badge.as_deref());
                 } else if is_disjunctive_in_place {
                     src_entry.is_from = true;
                     src_entry.is_disjunctive_choice = true;
-                    if src_entry.badge_label.is_none() {
-                        src_entry.badge_label = role_badge.clone();
-                    }
+                    merge_zone_role_badge(&mut src_entry.badge_label, role_badge.as_deref());
                 } else {
                     // D4.1: Single-card Target/Negate on a 5-slot zone avoids full-width `zone-from`
                     // container glow so it stays visually distinct from whole-board `CountSpec::All`.
                     if !is_single_slot_target_or_neg {
                         src_entry.is_from = true;
                     }
-                    if src_entry.badge_label.is_none() {
-                        src_entry.badge_label = role_badge.clone();
-                    }
+                    merge_zone_role_badge(&mut src_entry.badge_label, role_badge.as_deref());
                 }
             }
         }
@@ -2369,7 +2390,9 @@ struct PulseIndicator {
     extra_slot_xs: Vec<i32>,
     /// True when the in-slot pulse spans the entire 5-slot zone (`CountSpec::All` or `is_board_wipe`).
     is_zone_wide: bool,
-    /// True when 2+ pulses share the exact same single card slot and render in compact vertical stack mode.
+    /// Deduplicated per co-located zone-wide stack so stacked zone-wide pulses render ONE sweep band.
+    draw_zone_wide_band: bool,
+    /// True when 2+ pulses share the exact same slot(s) and render in compact vertical stack mode.
     is_colocated_stack: bool,
     /// Number of pulses sharing this co-located stack (`1` when unstacked, `2` or `3+` when stacked).
     colocated_stack_size: u8,
@@ -3168,6 +3191,7 @@ fn classify_in_slot_visual(
                 SubActionDetail::CopyEffect => InSlotVisualKind::CopyEffect,
                 SubActionDetail::BecomeName => InSlotVisualKind::PropBecomeName,
                 SubActionDetail::TreatAsTuner => InSlotVisualKind::PropTreatAsTuner,
+                SubActionDetail::TreatAsNonTuner => InSlotVisualKind::PropTreatAsNonTuner,
                 SubActionDetail::MaterialExtension => InSlotVisualKind::PropMaterialExtension,
                 SubActionDetail::ChangeAttributeOrRace => {
                     if is_trap_card && step.item_class == AffectedItemClass::SpellTrap {
@@ -5247,6 +5271,7 @@ fn build_board_overlays_with_context_and_flags(
                     column_beam: None,
                     extra_slot_xs: Vec::new(),
                     is_zone_wide: false,
+                    draw_zone_wide_band: false,
                     is_colocated_stack: false,
                     colocated_stack_size: 1,
                     stat_axis: step.stat_axis,
@@ -6356,6 +6381,7 @@ fn build_board_overlays_with_context_and_flags(
                         column_beam: None,
                         extra_slot_xs: Vec::new(),
                         is_zone_wide: false,
+                        draw_zone_wide_band: false,
                         is_colocated_stack: false,
                         colocated_stack_size: 1,
                         stat_axis: StatAxis::Unknown,
@@ -6687,6 +6713,7 @@ fn build_board_overlays_with_context_and_flags(
                     column_beam,
                     extra_slot_xs,
                     is_zone_wide,
+                    draw_zone_wide_band: is_zone_wide,
                     is_colocated_stack: false,
                     colocated_stack_size: 1,
                     stat_axis: step.stat_axis,
@@ -6704,9 +6731,9 @@ fn build_board_overlays_with_context_and_flags(
         }
     }
 
-    // D3.4: When 2+ single-slot pulses share the exact same card slot (`side, zone, cx, cy`),
-    // stack them vertically inside the same slot in compact mode so both effects clearly apply
-    // to the same single card without overlapping each other.
+    // D3.4: When 2+ single-slot pulses OR 2+ zone-wide pulses share the exact same
+    // `(side, zone, cx, cy)` (and matching `extra_slot_xs`), stack them vertically in compact
+    // mode across all matching slots so both effects clearly apply without overlapping each other.
     {
         let mut visited = vec![false; pulses.len()];
         for i in 0..pulses.len() {
@@ -6714,23 +6741,29 @@ fn build_board_overlays_with_context_and_flags(
                 || pulses[i].is_chain_link
                 || pulses[i].column_beam.is_some()
                 || pulses[i].scale_pair_cx.is_some()
-                || !pulses[i].extra_slot_xs.is_empty()
+                || (!pulses[i].extra_slot_xs.is_empty() && !pulses[i].is_zone_wide)
             {
                 continue;
             }
-            let (side, zone, cx, base_cy) =
-                (pulses[i].side, pulses[i].zone, pulses[i].cx, pulses[i].cy);
+            let (side, zone, cx, base_cy, is_zw) = (
+                pulses[i].side,
+                pulses[i].zone,
+                pulses[i].cx,
+                pulses[i].cy,
+                pulses[i].is_zone_wide,
+            );
             let mut group = vec![i];
             for (j, pj) in pulses.iter().enumerate().skip(i + 1) {
                 if !visited[j]
                     && !pj.is_chain_link
                     && pj.column_beam.is_none()
                     && pj.scale_pair_cx.is_none()
-                    && pj.extra_slot_xs.is_empty()
+                    && pj.is_zone_wide == is_zw
                     && pj.side == side
                     && pj.zone == zone
                     && pj.cx == cx
                     && pj.cy == base_cy
+                    && pj.extra_slot_xs == pulses[i].extra_slot_xs
                 {
                     group.push(j);
                 }
@@ -6756,6 +6789,7 @@ fn build_board_overlays_with_context_and_flags(
                     pulses[idx].colocated_stack_size = stack_sz;
                     if pos > 0 {
                         pulses[idx].draw_nontarget_outline = false;
+                        pulses[idx].draw_zone_wide_band = false;
                     }
                 }
             }
@@ -7865,7 +7899,14 @@ impl ActionableEffectTab {
 
     #[inline]
     pub fn contains_step(&self, step_idx: usize) -> bool {
-        step_idx >= self.step_start && step_idx < self.step_start.saturating_add(self.step_count)
+        self.step_count > 0
+            && step_idx >= self.step_start
+            && step_idx < self.step_start.saturating_add(self.step_count)
+    }
+
+    #[inline]
+    pub const fn is_passive(&self) -> bool {
+        self.step_count == 0
     }
 
     /// Returns the compact OCG circled / Pendulum prefix badge (`①`, `P①`, `P`, or `None` for Inherent).
@@ -7890,10 +7931,10 @@ impl ActionableEffectTab {
 
     #[inline]
     pub fn step_count_label(&self) -> Cow<'static, str> {
-        if self.step_count == 1 {
-            Cow::Borrowed("1 step")
-        } else {
-            Cow::Owned(format!("{} steps", self.step_count))
+        match self.step_count {
+            0 => Cow::Borrowed("Passive"),
+            1 => Cow::Borrowed("1 step"),
+            n => Cow::Owned(format!("{n} steps")),
         }
     }
 }
@@ -7925,10 +7966,62 @@ fn effect_tab_badge_parts(
     }
 }
 
-/// Partitions actionable (`step_count > 0`) `EffectRecipe` entries clamped to `0..total_steps`.
-/// When an `RngOutcome` `ModalBranchGroup` spans multiple consecutive recipes (e.g. a Coin Toss
-/// followed by separate outcome blocks like *Time Wizard*), coalesces those recipes into one
-/// unified tab so the RNG branches stay intact under a single playthrough.
+/// Partitions all selectable `EffectRecipe` entries (both step-bearing and 0-step passive/aura
+/// recipes) clamped to `0..total_steps`. When an `RngOutcome` `ModalBranchGroup` spans multiple
+/// consecutive step-bearing recipes (e.g. a Coin Toss followed by separate outcome blocks like
+/// *Time Wizard*), coalesces those recipes into one unified tab while keeping 0-step passive
+/// recipes isolated in their own tabs.
+/// Partitions all selectable `EffectRecipe` entries (step-bearing recipes and aura-bearing 0-step
+/// passive recipes) clamped to `0..total_steps`. Filters out 0-step non-aura prerequisite/condition
+/// recipes (e.g. `"Equip only to ..."`, `"Activate this card at the start of Main Phase 1 or 2."`,
+/// bare SummonConditions) when `document` is provided so empty playmat tabs are not created.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn derive_actionable_effect_tabs_with_auras(
+    document: Option<&CardDocument>,
+    gist: Option<&CardGist>,
+    visual_steps: &[VisualStep],
+    card_type: Option<CardType>,
+    link_markers: Option<LinkMarkers>,
+    modal_group: Option<&ModalBranchGroup>,
+) -> Vec<ActionableEffectTab> {
+    let total_steps = visual_steps.len();
+    let tabs = derive_actionable_effect_tabs(gist, total_steps, modal_group);
+    let (Some(doc), Some(gist)) = (document, gist) else {
+        return tabs;
+    };
+    let has_any_non_blank_tab = tabs.iter().any(|t| {
+        t.step_count > 0
+            || !ygo_psct_core::board_aura::extract_board_aura_state_for_effect(
+                Some(doc),
+                Some(gist),
+                visual_steps,
+                card_type,
+                (0, 0),
+                link_markers,
+                Some(t.block_span),
+            )
+            .is_empty()
+    });
+    if !has_any_non_blank_tab {
+        return tabs;
+    }
+    tabs.into_iter()
+        .filter(|t| {
+            t.step_count > 0
+                || !ygo_psct_core::board_aura::extract_board_aura_state_for_effect(
+                    Some(doc),
+                    Some(gist),
+                    visual_steps,
+                    card_type,
+                    (0, 0),
+                    link_markers,
+                    Some(t.block_span),
+                )
+                .is_empty()
+        })
+        .collect()
+}
+
 pub(crate) fn derive_actionable_effect_tabs(
     gist: Option<&CardGist>,
     total_steps: usize,
@@ -7937,20 +8030,25 @@ pub(crate) fn derive_actionable_effect_tabs(
     let Some(gist) = gist else {
         return Vec::new();
     };
-    if total_steps == 0 || gist.recipes.is_empty() {
+    if gist.recipes.is_empty() {
         return Vec::new();
     }
 
     let mut tabs = Vec::with_capacity(gist.recipes.len());
     for (recipe_index, recipe) in gist.recipes.iter().enumerate() {
-        if recipe.step_count == 0 || recipe.step_start >= total_steps {
-            continue;
-        }
-        let step_start = recipe.step_start;
-        let step_count = recipe.step_count.min(total_steps - step_start);
-        if step_count == 0 {
-            continue;
-        }
+        let (step_start, step_count) = if recipe.step_count == 0 {
+            (0, 0)
+        } else {
+            if recipe.step_start >= total_steps {
+                continue;
+            }
+            let start = recipe.step_start;
+            let count = recipe.step_count.min(total_steps - start);
+            if count == 0 {
+                continue;
+            }
+            (start, count)
+        };
         let (badge_label, badge_slug, location_label) = effect_tab_badge_parts(recipe);
         tabs.push(ActionableEffectTab {
             recipe_index,
@@ -7966,7 +8064,7 @@ pub(crate) fn derive_actionable_effect_tabs(
         });
     }
 
-    // Coalesce consecutive recipes spanned by a single Coin/Die RngOutcome modal group.
+    // Coalesce consecutive step-bearing recipes spanned by a single Coin/Die RngOutcome modal group.
     if let Some(group) = modal_group {
         if group.mode == ModalBranchMode::RngOutcome {
             if let Some((rng_start, rng_end)) = group.own_step_bounds() {
@@ -7975,11 +8073,15 @@ pub(crate) fn derive_actionable_effect_tabs(
                     let mut merged: Vec<ActionableEffectTab> = Vec::with_capacity(tabs.len());
                     for tab in tabs {
                         let tab_end = tab.step_start + tab.step_count;
-                        let in_rng = tab.step_start < rng_end && tab_end > rng_start;
+                        let in_rng =
+                            tab.step_count > 0 && tab.step_start < rng_end && tab_end > rng_start;
                         if in_rng {
                             if let Some(last) = merged.last_mut() {
                                 let last_end = last.step_start + last.step_count;
-                                if last.step_start < rng_end && last_end > rng_start {
+                                if last.step_count > 0
+                                    && last.step_start < rng_end
+                                    && last_end > rng_start
+                                {
                                     let new_start = last.step_start.min(tab.step_start);
                                     let new_end = last_end.max(tab_end).min(total_steps);
                                     last.step_start = new_start;
@@ -8005,11 +8107,10 @@ pub(crate) fn derive_actionable_effect_tabs(
 /// Deterministically resolves the active index into `tabs` without mutating signals during render.
 ///
 /// Priority:
-/// 1. `active_effect_span` matching an actionable tab (`block_span` or coalesced RNG span).
-/// 2. `active_step_range` (`count > 0 && start < total_steps`) falling inside an actionable tab.
-/// 3. `active_step_idx` (`idx < total_steps`) falling inside an actionable tab.
-/// 4. Safe fallback to tab `0` (e.g. when `active_effect_span` points to a 0-step passive recipe
-///    and step selection was cleared).
+/// 1. `active_effect_span` matching any tab (`block_span` or coalesced RNG span), including 0-step passive tabs.
+/// 2. `active_step_range` (`count > 0 && start < total_steps`) falling inside a step-bearing tab.
+/// 3. `active_step_idx` (`idx < total_steps`) falling inside a step-bearing tab.
+/// 4. Safe fallback to tab `0`.
 pub(crate) fn resolve_active_effect_tab_index(
     tabs: &[ActionableEffectTab],
     active_effect_span: Option<Span>,
@@ -8017,17 +8118,22 @@ pub(crate) fn resolve_active_effect_tab_index(
     active_step_idx: Option<usize>,
     total_steps: usize,
 ) -> Option<usize> {
-    if tabs.is_empty() || total_steps == 0 {
+    if tabs.is_empty() {
         return None;
     }
-    if tabs.len() == 1 {
-        return Some(0);
-    }
 
+    let explicit_passive_unmatched =
+        active_effect_span.is_some() && active_step_idx.is_none() && active_step_range.1 == 0;
     if let Some(span) = active_effect_span {
         if let Some(pos) = tabs.iter().position(|t| t.matches_span(span)) {
             return Some(pos);
         }
+        if explicit_passive_unmatched {
+            return None;
+        }
+    }
+    if tabs.len() == 1 {
+        return Some(0);
     }
     if active_step_range.1 > 0 && active_step_range.0 < total_steps {
         if let Some(pos) = tabs
@@ -8074,18 +8180,6 @@ pub(crate) fn resolve_playthrough_scope(
     card_id: u32,
 ) -> ResolvedPlaythroughScope {
     let total_steps = visual_steps.len();
-    if total_steps == 0 {
-        return ResolvedPlaythroughScope {
-            active_tab_idx: None,
-            eff_start: 0,
-            eff_end: 0,
-            show_modal_tabs: false,
-            effective_branch: None,
-            visible_step_indices: Vec::new(),
-            visible_frames: Vec::new(),
-        };
-    }
-
     let active_tab_idx = resolve_active_effect_tab_index(
         actionable_tabs,
         active_effect_span,
@@ -8093,6 +8187,41 @@ pub(crate) fn resolve_playthrough_scope(
         active_step_idx,
         total_steps,
     );
+    let active_is_passive = active_tab_idx
+        .and_then(|i| actionable_tabs.get(i))
+        .is_some_and(ActionableEffectTab::is_passive);
+    let unmatched_passive_span = active_tab_idx.is_none()
+        && active_effect_span.is_some()
+        && active_step_idx.is_none()
+        && active_step_range.1 == 0;
+
+    let active_tab_span = active_tab_idx
+        .and_then(|i| actionable_tabs.get(i))
+        .map(|t| t.block_span);
+    if total_steps == 0 || active_is_passive || unmatched_passive_span {
+        let show_passive_modal = !unmatched_passive_span
+            && modal_group.is_some_and(|group| {
+                group.block_span.is_some()
+                    && (group.block_span == active_tab_span || actionable_tabs.len() <= 1)
+            });
+        let effective_branch = if show_passive_modal {
+            modal_group.and_then(|group| match stored_branch_choice {
+                Some((cid, len, chosen)) if cid == card_id && len == total_steps => chosen,
+                _ => group.default_selected(),
+            })
+        } else {
+            None
+        };
+        return ResolvedPlaythroughScope {
+            active_tab_idx,
+            eff_start: 0,
+            eff_end: 0,
+            show_modal_tabs: show_passive_modal,
+            effective_branch,
+            visible_step_indices: Vec::new(),
+            visible_frames: Vec::new(),
+        };
+    }
 
     let (eff_start, eff_end) = if actionable_tabs.len() >= 2 {
         if let Some(t_idx) = active_tab_idx {
@@ -8108,8 +8237,10 @@ pub(crate) fn resolve_playthrough_scope(
         (0, total_steps)
     };
 
-    let show_modal_tabs = modal_group
-        .is_some_and(|group| group.intersects_range(eff_start, eff_end.saturating_sub(eff_start)));
+    let show_modal_tabs = modal_group.is_some_and(|group| {
+        group.intersects_range(eff_start, eff_end.saturating_sub(eff_start))
+            || (active_tab_span.is_some() && group.block_span == active_tab_span)
+    });
 
     let eff_len = eff_end.saturating_sub(eff_start);
     let is_whole_effect_range =
@@ -8450,8 +8581,14 @@ pub fn DuelBoardView(
 
     let total_steps = visual_steps.len();
     let modal_group = extract_modal_branch_group(document.as_deref(), &visual_steps);
-    let actionable_tabs =
-        derive_actionable_effect_tabs(gist.as_deref(), total_steps, modal_group.as_ref());
+    let actionable_tabs = derive_actionable_effect_tabs_with_auras(
+        document.as_deref(),
+        gist.as_deref(),
+        &visual_steps,
+        card_type,
+        link_markers,
+        modal_group.as_ref(),
+    );
 
     let latest_branch_ctx = use_hook(|| {
         Rc::new(std::cell::RefCell::new((
@@ -8487,10 +8624,14 @@ pub fn DuelBoardView(
         let (eff_start, eff_end) = if cur_tabs.len() >= 2 {
             if let Some(t_idx) = active_tab_idx {
                 let tab = &cur_tabs[t_idx];
-                (
-                    tab.step_start,
-                    (tab.step_start + tab.step_count).min(cur_total),
-                )
+                if tab.is_passive() {
+                    (0, 0)
+                } else {
+                    (
+                        tab.step_start,
+                        (tab.step_start + tab.step_count).min(cur_total),
+                    )
+                }
             } else {
                 (0, cur_total)
             }
@@ -8555,7 +8696,7 @@ pub fn DuelBoardView(
                     },
                 };
                 Some(group.scoped_visible_step_indices(eff_branch, eff_start, eff_end))
-            } else if cur_tabs.len() >= 2 {
+            } else if cur_tabs.len() >= 2 && eff_start < eff_end {
                 Some((eff_start..eff_end).collect())
             } else {
                 None
@@ -8597,7 +8738,14 @@ pub fn DuelBoardView(
     let active_tab_span: Option<Span> = scope
         .active_tab_idx
         .and_then(|i| actionable_tabs.get(i))
-        .map(|t| t.block_span);
+        .map(|t| t.block_span)
+        .or_else(|| {
+            if current_step_idx.is_none() && current_step_range.1 == 0 {
+                current_effect_span
+            } else {
+                None
+            }
+        });
     let show_effect_tabs = actionable_tabs.len() >= 2;
 
     let (raw_range_start, raw_range_count) = if total_steps == 0 {
@@ -8653,13 +8801,24 @@ pub fn DuelBoardView(
         &[]
     };
 
-    let aura_state = extract_board_aura_state_with_link_markers(
+    let active_bullet_idx: Option<usize> = if scope.show_modal_tabs {
+        modal_group
+            .as_ref()
+            .and_then(|g| scope.effective_branch.and_then(|b| g.branches.get(b)))
+            .and_then(|b| b.bullet_index)
+    } else {
+        None
+    };
+
+    let aura_state = extract_board_aura_state_for_effect_with_bullet(
         document.as_deref(),
         gist.as_deref(),
         &visual_steps,
         card_type,
         (range_start, range_count),
         link_markers,
+        active_tab_span,
+        active_bullet_idx,
     );
     let overlay_ctx = OverlayBuildContext {
         range_start,
@@ -8729,7 +8888,7 @@ pub fn DuelBoardView(
                 div {
                     h2 { "Step-by-Step Board Playthrough" }
                     span { class: "brand-sub", id: "board-cadence-badge",
-                        if total_steps == 0 && !aura_state.is_empty() {
+                        if scope.visible_step_indices.is_empty() && !aura_state.is_empty() {
                             "Live continuous Board State & Aura overlay active on the 2-player playmat."
                         } else {
                             "Step through how this card moves cards across the 2-player field, hand, Deck, and GY."
@@ -8884,30 +9043,35 @@ pub fn DuelBoardView(
                                 .map(|r| r.summary.as_str())
                                 .unwrap_or("");
                             let tab_span = tab.block_span;
+                            let tab_is_passive = tab.is_passive();
                             let tab_start = tab.step_start;
                             let tab_end = (tab.step_start + tab.step_count).min(total_steps);
 
                             // Precompute scoped visible indices & entry frame for this tab.
-                            let tab_indices: Vec<usize> = match modal_group.as_ref() {
-                                Some(group)
-                                    if group.intersects_range(
-                                        tab_start,
-                                        tab_end.saturating_sub(tab_start),
-                                    ) =>
-                                {
-                                    let eff_branch = match current_branch_choice {
-                                        Some((cid, len, chosen))
-                                            if cid == card_id && len == total_steps =>
-                                        {
-                                            chosen
-                                        }
-                                        _ => group.default_selected(),
-                                    };
-                                    group.scoped_visible_step_indices(
-                                        eff_branch, tab_start, tab_end,
-                                    )
+                            let tab_indices: Vec<usize> = if tab_is_passive {
+                                Vec::new()
+                            } else {
+                                match modal_group.as_ref() {
+                                    Some(group)
+                                        if group.intersects_range(
+                                            tab_start,
+                                            tab_end.saturating_sub(tab_start),
+                                        ) =>
+                                    {
+                                        let eff_branch = match current_branch_choice {
+                                            Some((cid, len, chosen))
+                                                if cid == card_id && len == total_steps =>
+                                            {
+                                                chosen
+                                            }
+                                            _ => group.default_selected(),
+                                        };
+                                        group.scoped_visible_step_indices(
+                                            eff_branch, tab_start, tab_end,
+                                        )
+                                    }
+                                    _ => (tab_start..tab_end).collect(),
                                 }
-                                _ => (tab_start..tab_end).collect(),
                             };
                             let tab_frames =
                                 build_scoped_visible_frames(&visual_steps, &tab_indices);
@@ -8937,11 +9101,19 @@ pub fn DuelBoardView(
                                         if let Some(ref mut esig) = eff_sig {
                                             esig.set(Some(tab_span));
                                         }
-                                        if let Some(ref mut fsig) = filter_sig {
-                                            fsig.set(Some(Rc::clone(&tab_indices_rc)));
+                                        if tab_is_passive {
+                                            if let Some(ref mut fsig) = filter_sig {
+                                                fsig.set(None);
+                                            }
+                                            active_step_idx.set(None);
+                                            active_step_range.set((0, 0));
+                                        } else {
+                                            if let Some(ref mut fsig) = filter_sig {
+                                                fsig.set(Some(Rc::clone(&tab_indices_rc)));
+                                            }
+                                            active_step_idx.set(Some(entry_frame.0));
+                                            active_step_range.set(entry_frame);
                                         }
-                                        active_step_idx.set(Some(entry_frame.0));
-                                        active_step_range.set(entry_frame);
                                     },
                                     if let Some(badge) = num_badge {
                                         span { class: "effect-tab-num", "{badge}" }
@@ -9063,8 +9235,13 @@ pub fn DuelBoardView(
                                             if let Some(ref mut fsig) = filter_sig {
                                                 fsig.set(Some(Rc::clone(&b_visible)));
                                             }
-                                            active_step_idx.set(Some(entry_frame.0));
-                                            active_step_range.set(entry_frame);
+                                            if b_visible.is_empty() {
+                                                active_step_idx.set(None);
+                                                active_step_range.set((0, 0));
+                                            } else {
+                                                active_step_idx.set(Some(entry_frame.0));
+                                                active_step_range.set(entry_frame);
+                                            }
                                         },
                                         "{branch.label}"
                                     }
@@ -9215,34 +9392,46 @@ pub fn DuelBoardView(
                                         &card_name,
                                         false,
                                     ),
-                                    ActiveStepHudModel::AuraSummary { count_label, .. } => rsx! {
-                                        div { class: "hud-top-row",
-                                            div { class: "hud-context-left",
-                                                span { class: "hud-aura-heading", "Live Board Aura" }
-                                                span { class: "hud-context-sep", "aria-hidden": "true", "•" }
-                                                span { class: "hud-step-counter", "{count_label}" }
-                                            }
-                                            span { class: "hud-conj-pill hud-conj-sim", "Continuous Board State" }
-                                        }
-                                        div { class: "hud-aura-list",
-                                            for (a_idx , item) in aura_summary_items.iter().enumerate() {
-                                                div {
-                                                    key: "hud-aura-{a_idx}",
-                                                    class: "hud-aura-item",
-                                                    "data-aura-idx": "{a_idx}",
-                                                    div { class: "hud-aura-item-main",
-                                                        span { class: "{item.badge_class}", "{item.badge_label}" }
-                                                        strong { class: "hud-action-headline", "{item.title}" }
-                                                        if !item.detail.is_empty() {
-                                                            span { class: "hud-narration-sep", "aria-hidden": "true", "—" }
-                                                            span { class: "hud-action-subject", "{item.detail}" }
+                                    ActiveStepHudModel::AuraSummary { count_label, .. } => {
+                                        let (passive_eff_badge, passive_eff_slug) =
+                                            format_hud_effect_badge(&actionable_tabs, scope.active_tab_idx);
+                                        rsx! {
+                                            div { class: "hud-top-row",
+                                                div { class: "hud-context-left",
+                                                    if let Some(eff_badge) = passive_eff_badge {
+                                                        span {
+                                                            class: "hud-effect-badge",
+                                                            "data-effect-window": "{passive_eff_slug.unwrap_or(\"continuous\")}",
+                                                            "{eff_badge}"
                                                         }
+                                                        span { class: "hud-context-sep", "aria-hidden": "true", "•" }
                                                     }
-                                                    code { class: "hud-route-chip", "{item.zone_tag}" }
+                                                    span { class: "hud-aura-heading", "Live Board Aura" }
+                                                    span { class: "hud-context-sep", "aria-hidden": "true", "•" }
+                                                    span { class: "hud-step-counter", "{count_label}" }
+                                                }
+                                                span { class: "hud-conj-pill hud-conj-sim", "Continuous Board State" }
+                                            }
+                                            div { class: "hud-aura-list",
+                                                for (a_idx , item) in aura_summary_items.iter().enumerate() {
+                                                    div {
+                                                        key: "hud-aura-{a_idx}",
+                                                        class: "hud-aura-item",
+                                                        "data-aura-idx": "{a_idx}",
+                                                        div { class: "hud-aura-item-main",
+                                                            span { class: "{item.badge_class}", "{item.badge_label}" }
+                                                            strong { class: "hud-action-headline", "{item.title}" }
+                                                            if !item.detail.is_empty() {
+                                                                span { class: "hud-narration-sep", "aria-hidden": "true", "—" }
+                                                                span { class: "hud-action-subject", "{item.detail}" }
+                                                            }
+                                                        }
+                                                        code { class: "hud-route-chip", "{item.zone_tag}" }
+                                                    }
                                                 }
                                             }
                                         }
-                                    },
+                                    }
                                     ActiveStepHudModel::PassiveEmpty => rsx! {
                                         div { class: "hud-top-row",
                                             div { class: "hud-context-left",
@@ -10262,7 +10451,7 @@ pub fn DuelBoardView(
             }
 
             div { class: "visual-steps-list", id: "visual-steps-list",
-                if visual_steps.is_empty() {
+                if scope.visible_step_indices.is_empty() {
                     if !aura_summary_items.is_empty() {
                         for (a_idx , item) in aura_summary_items.iter().enumerate() {
                             div {
@@ -11728,6 +11917,7 @@ fn render_single_slot_vfx_body(pulse: &PulseIndicator, cx: i32) -> Element {
         | InSlotVisualKind::PropChangeAttrOrRace
         | InSlotVisualKind::PropBecomeName
         | InSlotVisualKind::PropTreatAsTuner
+        | InSlotVisualKind::PropTreatAsNonTuner
         | InSlotVisualKind::PropMaterialExtension
         | InSlotVisualKind::PropTrapMonsterShimmer => render_property_copy_vfx_svg(pulse, cx),
 
@@ -11853,7 +12043,7 @@ fn render_in_slot_effect_svg(pulse: &PulseIndicator) -> Element {
             "data-non-targeting": "{nontarget_attr}",
             "data-zone-wide": "{zone_wide_attr}",
             // Coordinated zone-wide sweep frame for `CountSpec::All` / `is_board_wipe` in-slot effects.
-            if pulse.is_zone_wide {
+            if pulse.draw_zone_wide_band {
                 rect {
                     class: "duel-zone-wide-in-slot-band",
                     x: "{zone_spec.x + 8}",
@@ -11916,7 +12106,13 @@ fn render_in_slot_effect_svg(pulse: &PulseIndicator) -> Element {
             }
             for (idx , &ex) in pulse.extra_slot_xs.iter().enumerate() {
                 g { key: "{pulse.key}-extra-vfx-{idx}",
-                    {render_single_slot_vfx_body(pulse, ex)}
+                    if pulse.is_colocated_stack {
+                        g { transform: "translate({ex}, {pulse.cy}) scale({stack_scale}) translate({-ex}, {-pulse.cy})",
+                            {render_single_slot_vfx_body(pulse, ex)}
+                        }
+                    } else {
+                        {render_single_slot_vfx_body(pulse, ex)}
+                    }
                     if pulse.is_temporary {
                         {render_temp_duration_pip_svg(ex, pulse.cy, pulse.stroke_color)}
                     }
@@ -13731,6 +13927,46 @@ fn render_property_copy_vfx_svg(pulse: &PulseIndicator, cx: i32) -> Element {
                             "font-size": "6.8",
                             "font-weight": "900",
                             "TUNER"
+                        }
+                    },
+                    InSlotVisualKind::PropTreatAsNonTuner => rsx! {
+                        // Slashed non-Tuner Synchro material ring
+                        circle {
+                            cx: "0",
+                            cy: "0",
+                            r: "16",
+                            fill: "rgba(245, 158, 11, 0.12)",
+                            stroke: "#F59E0B",
+                            "stroke-width": "1.8",
+                            "stroke-dasharray": "6 4",
+                        }
+                        line {
+                            x1: "-8",
+                            y1: "8",
+                            x2: "8",
+                            y2: "-8",
+                            stroke: "#FBBF24",
+                            "stroke-width": "2.0",
+                            "stroke-linecap": "round",
+                        }
+                        rect {
+                            x: "-24",
+                            y: "12",
+                            width: "48",
+                            height: "12",
+                            rx: "3",
+                            fill: "#271A06",
+                            stroke: "#F59E0B",
+                            "stroke-width": "1.1",
+                        }
+                        text {
+                            x: "0",
+                            y: "20.5",
+                            "text-anchor": "middle",
+                            fill: "#FDE68A",
+                            "font-size": "6.2",
+                            "font-weight": "900",
+                            "NON-TUNER"
                         }
                     },
                     InSlotVisualKind::PropMaterialExtension => rsx! {
@@ -24859,8 +25095,8 @@ mod tests {
                     active_step_range,
                     active_query,
                     is_playing,
-                    card_id: 269012,
-                    card_name: "Mound of the Bound Creator".to_string(),
+                    card_id: 5560911,
+                    card_name: "Destrudo the Lost Dragon's Frisson".to_string(),
                     card_type: Some(props.card_type),
                     document: Some(props.document),
                     gist: Some(props.gist),
@@ -24868,23 +25104,24 @@ mod tests {
             }
         }
 
-        // Mound of the Bound Creator (#269012): Step 1 renders BOTH an LP Burn Damage trajectory
-        // (`#board-lp-overlay-layer`) AND protection shield badges (`#board-aura-badge-layer`).
-        let ct = CardType::SPELL | CardType::FIELD;
-        let desc = "Level 10 or higher monsters on the field cannot be targeted or destroyed by card effects. If a Level 10 or higher monster destroys a monster by battle and sends it to the GY: The player who controlled the destroyed monster takes 1000 damage. When this card on the field is destroyed by card effect and sent to the GY: You can add 1 DIVINE monster from your Deck to your hand.";
+        // Destrudo the Lost Dragon's Frisson (#5560911): Step 1 renders BOTH a Pay Half LP
+        // overlay (`#board-lp-overlay-layer`) AND Hand/GY origin beacon badges (`#board-aura-badge-layer`)
+        // within the exact same effect.
+        let ct = CardType::MONSTER | CardType::EFFECT | CardType::TUNER;
+        let desc = "If this card is in your hand or GY: You can pay half your LP, then target 1 Level 6 or lower monster you control; Special Summon this card, and if you do, this card's Level is reduced by the Level of the targeted monster, also place this card on the bottom of the Deck if it leaves the field. You can only use this effect of \"Destrudo the Lost Dragon's Frisson\" once per turn.";
         let doc = ygo_psct_core::compile_card_text(desc, Some(ct), None);
         let steps: Vec<VisualStep> = doc.all_visual_steps().into_iter().cloned().collect();
         let card = CardData {
-            id: 269012,
+            id: 5560911,
             alias: 0,
             conditional_alias: None,
-            name: "Mound of the Bound Creator".to_string(),
+            name: "Destrudo the Lost Dragon's Frisson".to_string(),
             card_type: ct,
-            atk: 0,
-            def: 0,
-            level: 0,
-            race: Race::empty(),
-            attribute: Attribute::empty(),
+            atk: 1000,
+            def: 3000,
+            level: 7,
+            race: Race::DRAGON,
+            attribute: Attribute::DARK,
             setcode: 0,
             desc: desc.to_string(),
             art: None,
@@ -24913,11 +25150,11 @@ mod tests {
         let lp_idx = id_order
             .iter()
             .position(|id| id == "board-lp-overlay-layer")
-            .expect("Mound of the Bound Creator Step 1 must render #board-lp-overlay-layer");
+            .expect("Destrudo Step 1 must render #board-lp-overlay-layer");
         let aura_badge_idx = id_order
             .iter()
             .position(|id| id == "board-aura-badge-layer")
-            .expect("Mound of the Bound Creator Step 1 must render #board-aura-badge-layer");
+            .expect("Destrudo Step 1 must render #board-aura-badge-layer");
         assert!(
             aura_badge_idx > lp_idx,
             "#board-aura-badge-layer (pos {aura_badge_idx}) must render AFTER #board-lp-overlay-layer (pos {lp_idx}) so LP beams/projectiles never occlude aura badge text"
@@ -24975,9 +25212,10 @@ mod tests {
             PLAYER_ST_SPEC.h,
         );
 
+        // Use whole-card aura `(0, 0)` to stress-test SELF LOCK badge collision avoidance against the Xyz stack.
+        let aura_state =
+            extract_board_aura_state(Some(&doc), Some(&gist), &steps, Some(ct), (0, 0));
         for step_idx in 0..steps.len() {
-            let aura_state =
-                extract_board_aura_state(Some(&doc), Some(&gist), &steps, Some(ct), (step_idx, 1));
             let prior_slice = &steps[..step_idx];
             let active_slice = &steps[step_idx..=step_idx];
             let chain_flags = resolve_chain_link_step_flags(prior_slice, active_slice);
@@ -25123,14 +25361,10 @@ mod tests {
             let card_has_xyz = is_xyz_material_active(&steps);
             assert!(card_has_xyz, "{name} must detect active Xyz Material");
 
+            // Use whole-card aura `(0, 0)` to stress-test simultaneous aura badges vs Xyz fallback stack collision avoidance.
+            let aura_state =
+                extract_board_aura_state(Some(&doc), Some(&gist), &steps, Some(ct), (0, 0));
             for step_idx in 0..steps.len() {
-                let aura_state = extract_board_aura_state(
-                    Some(&doc),
-                    Some(&gist),
-                    &steps,
-                    Some(ct),
-                    (step_idx, 1),
-                );
                 let prior_slice = &steps[..step_idx];
                 let active_slice = &steps[step_idx..=step_idx];
                 let chain_flags = resolve_chain_link_step_flags(prior_slice, active_slice);
@@ -25462,16 +25696,22 @@ mod tests {
                 "Dragoon fixture must include at least one 0-step passive protection recipe"
             );
             let tabs = derive_actionable_effect_tabs(Some(&gist), steps.len(), modal.as_ref());
-            assert!(
-                tabs.len() >= 2,
-                "Red-Eyes Dark Dragoon must expose >= 2 actionable tabs after excluding 0-step passive recipes: {tabs:?}"
+            assert_eq!(
+                tabs.len(),
+                4,
+                "Red-Eyes Dark Dragoon must expose 4 tabs (2 passive Continuous protections + 2 actionable effects): {tabs:?}"
             );
             assert!(tabs
                 .iter()
-                .all(|t| t.step_count > 0 && t.step_start + t.step_count <= steps.len()));
+                .all(|t| t.step_start + t.step_count <= steps.len()));
+            assert_eq!(
+                tabs.iter().filter(|t| t.step_count == 0).count(),
+                2,
+                "Dragoon must expose its 2 passive protection effects as selectable 0-step tabs: {tabs:?}"
+            );
             assert!(
                 tabs.iter().any(|t| t.badge_slug == "quick"),
-                "Dragoon actionable tabs must include its Quick Effect badge: {tabs:?}"
+                "Dragoon tabs must include its Quick Effect badge: {tabs:?}"
             );
         }
 
@@ -25531,7 +25771,8 @@ mod tests {
             );
             assert!(steps.is_empty());
             let tabs = derive_actionable_effect_tabs(Some(&gist), steps.len(), modal.as_ref());
-            assert!(tabs.is_empty());
+            assert_eq!(tabs.len(), 1);
+            assert_eq!(tabs[0].step_count, 0);
             let scope = resolve_playthrough_scope(
                 &steps,
                 &tabs,
@@ -25663,8 +25904,8 @@ mod tests {
             let tabs = derive_actionable_effect_tabs(Some(&gist), steps.len(), Some(group));
             assert_eq!(
                 tabs.len(),
-                2,
-                "Arrive in Light must have 2 actionable tabs (activation placement + modal trigger): {tabs:?}"
+                3,
+                "Arrive in Light must have 3 tabs (activation placement + passive continuous + modal trigger): {tabs:?}"
             );
 
             // Selecting Effect 1 (non-modal): modal tabs hidden, strictly Effect 1 steps visible.
@@ -25681,20 +25922,35 @@ mod tests {
             assert_eq!(scope_eff1.active_tab_idx, Some(0));
             assert!(
                 !scope_eff1.show_modal_tabs,
-                "Arrive in Light Effect 1 must NOT show Effect 2's modal branch tabs"
+                "Arrive in Light Effect 1 must NOT show Effect 3's modal branch tabs"
             );
             assert!(scope_eff1
                 .visible_step_indices
                 .iter()
                 .all(|&i| tabs[0].contains_step(i)));
 
-            // Selecting Effect 2 (modal) from Effect 1 (or via whole-effect recipe click):
-            // modal tabs shown, Option 1 and Option 2 stay inside Effect 2 and NEVER leak Effect 1!
-            let scope_opt0 = resolve_playthrough_scope(
+            // Selecting Effect 2 (0-step passive Continuous): modal tabs hidden, 0 visible steps.
+            let scope_passive = resolve_playthrough_scope(
                 &steps,
                 &tabs,
                 Some(group),
                 Some(tabs[1].block_span),
+                (0, 0),
+                None,
+                None,
+                id,
+            );
+            assert_eq!(scope_passive.active_tab_idx, Some(1));
+            assert!(!scope_passive.show_modal_tabs);
+            assert!(scope_passive.visible_step_indices.is_empty());
+
+            // Selecting Effect 3 (modal) from Effect 1 (or via whole-effect recipe click):
+            // modal tabs shown, Option 1 and Option 2 stay inside Effect 3 and NEVER leak Effect 1!
+            let scope_opt0 = resolve_playthrough_scope(
+                &steps,
+                &tabs,
+                Some(group),
+                Some(tabs[2].block_span),
                 (tabs[0].step_start, 1),
                 Some(tabs[0].step_start),
                 Some((id, steps.len(), Some(0))),
@@ -25704,7 +25960,7 @@ mod tests {
                 &steps,
                 &tabs,
                 Some(group),
-                Some(tabs[1].block_span),
+                Some(tabs[2].block_span),
                 (tabs[0].step_start, 1),
                 Some(tabs[0].step_start),
                 Some((id, steps.len(), Some(1))),
@@ -25715,9 +25971,9 @@ mod tests {
                 &steps,
                 &tabs,
                 Some(group),
-                Some(tabs[1].block_span),
-                (tabs[1].step_start, tabs[1].step_count),
-                Some(tabs[1].step_start),
+                Some(tabs[2].block_span),
+                (tabs[2].step_start, tabs[2].step_count),
+                Some(tabs[2].step_start),
                 Some((id, steps.len(), Some(1))),
                 id,
             );
@@ -25725,7 +25981,7 @@ mod tests {
                 scope_opt1_whole.visible_step_indices,
                 scope_opt1.visible_step_indices
             );
-            assert_eq!(scope_opt0.active_tab_idx, Some(1));
+            assert_eq!(scope_opt0.active_tab_idx, Some(2));
             assert!(scope_opt0.show_modal_tabs);
             assert!(scope_opt1.show_modal_tabs);
             assert_ne!(
@@ -25734,17 +25990,17 @@ mod tests {
             );
             for &i in &scope_opt0.visible_step_indices {
                 assert!(
-                    tabs[1].contains_step(i),
+                    tabs[2].contains_step(i),
                     "Option 1 leaked step {i} outside modal effect {:?}",
-                    tabs[1]
+                    tabs[2]
                 );
                 assert!(!tabs[0].contains_step(i));
             }
             for &i in &scope_opt1.visible_step_indices {
                 assert!(
-                    tabs[1].contains_step(i),
+                    tabs[2].contains_step(i),
                     "Option 2 leaked step {i} outside modal effect {:?}",
-                    tabs[1]
+                    tabs[2]
                 );
                 assert!(!tabs[0].contains_step(i));
             }
@@ -26142,7 +26398,7 @@ mod tests {
         let gist = extract_card_gist(&card, &doc, &steps);
         let modal = extract_modal_branch_group(Some(&doc), &steps);
         let tabs = derive_actionable_effect_tabs(Some(&gist), steps.len(), modal.as_ref());
-        assert_eq!(tabs.len(), 2);
+        assert_eq!(tabs.len(), 3);
 
         let passive_span = gist
             .recipes
@@ -26151,40 +26407,40 @@ mod tests {
             .map(|r| r.block_span)
             .expect("Arrive in Light must include a 0-step passive recipe");
 
-        // 1. active_effect_span takes priority when matching an actionable tab
+        // 1. active_effect_span takes priority when matching a tab
         assert_eq!(
             resolve_active_effect_tab_index(
                 &tabs,
-                Some(tabs[1].block_span),
+                Some(tabs[2].block_span),
                 (tabs[0].step_start, 1),
                 Some(tabs[0].step_start),
                 steps.len()
             ),
-            Some(1)
+            Some(2)
         );
         // 2. When PsctInspectorView clears active_effect_span on clause click/hover, step range/idx resolves tab
         assert_eq!(
             resolve_active_effect_tab_index(
                 &tabs,
                 None,
-                (tabs[1].step_start, 1),
-                Some(tabs[1].step_start),
+                (tabs[2].step_start, 1),
+                Some(tabs[2].step_start),
                 steps.len()
             ),
-            Some(1)
+            Some(2)
         );
-        // 3. Clicking a 0-step passive recipe (span=passive, step=None/(0,0)) falls back safely to tab 0
+        // 3. Clicking a 0-step passive recipe selects its own passive tab (tab 1)
         assert_eq!(
             resolve_active_effect_tab_index(&tabs, Some(passive_span), (0, 0), None, steps.len()),
-            Some(0)
+            Some(1)
         );
-        // 4. Hovering a 0-step passive recipe while inspecting tab 1 keeps tab 1 stable
+        // 4. Hovering a 0-step passive recipe selects its own passive tab (tab 1) cleanly
         assert_eq!(
             resolve_active_effect_tab_index(
                 &tabs,
                 Some(passive_span),
-                (tabs[1].step_start, 1),
-                Some(tabs[1].step_start),
+                (tabs[2].step_start, 1),
+                Some(tabs[2].step_start),
                 steps.len()
             ),
             Some(1)
@@ -26262,15 +26518,15 @@ mod tests {
             "Arrive in Light Effect 1 must NOT render #modal-branch-tabs"
         );
 
-        // Render with Effect 2 (modal) active -> BOTH #effect-selector-tabs and #modal-branch-tabs present.
+        // Render with Effect 3 (modal) active -> BOTH #effect-selector-tabs and #modal-branch-tabs present.
         let mut vdom_eff2 = VirtualDom::new_with_props(
             EffectSyncHarness,
             EffectSyncHarnessProps {
                 visual_steps: Rc::clone(&steps_rc),
                 document: Rc::clone(&doc_rc),
                 gist: Rc::clone(&gist_rc),
-                initial_span: Some(tabs[1].block_span),
-                initial_step: tabs[1].step_start,
+                initial_span: Some(tabs[2].block_span),
+                initial_step: tabs[2].step_start,
             },
         );
         let mut dom_eff2 = TestDom::new();
@@ -26365,7 +26621,7 @@ mod tests {
             (model, scope, tabs, aura, steps)
         };
 
-        // 1. Single-effect card: Branded Fusion -> concise local counter, controller-aware route chip
+        // 1. Branded Fusion (Activate + Extra Deck Restriction tab) -> concise local counter, controller-aware route chip
         let branded_fusion = make_card(
             44362883,
             "Branded Fusion",
@@ -26373,8 +26629,8 @@ mod tests {
             "Fusion Summon 1 Fusion Monster that mentions \"Fallen of Albaz\" as material from your Extra Deck, using 2 monsters from your hand, Deck, or field as Fusion Material. You cannot Special Summon monsters from the Extra Deck, except Fusion Monsters, the turn you activate this card. You can only activate 1 \"Branded Fusion\" per turn.",
         );
         let (bf_hud, bf_scope, bf_tabs, _, bf_steps) =
-            build_hud_for(&branded_fusion, None, None, 0);
-        assert_eq!(bf_tabs.len(), 1);
+            build_hud_for(&branded_fusion, Some(0), None, 0);
+        assert_eq!(bf_tabs.len(), 2);
         match bf_hud {
             ActiveStepHudModel::Steps {
                 effect_badge,
@@ -26383,8 +26639,8 @@ mod tests {
                 ..
             } => {
                 assert!(
-                    effect_badge.is_none(),
-                    "Single Activate spell should omit redundant Activate badge, got {effect_badge:?}"
+                    effect_badge.is_some(),
+                    "Branded Fusion with Activate + Restriction tabs should display its effect badge, got {effect_badge:?}"
                 );
                 assert_eq!(
                     counter_label, "Steps 1–2 of 2",
@@ -26478,11 +26734,11 @@ mod tests {
             "\"Dark Magician\" + \"Red-Eyes Black Dragon\" or 1 Dragon Effect Monster\nCannot be destroyed by card effects. Neither player can target this card with card effects. During your Main Phase: You can destroy 1 monster your opponent controls, and if you do, inflict damage to your opponent equal to that monster's original ATK. You can use this effect a number of times per turn up to the number of Normal Monsters used as Fusion Material for this card. Once per turn, when a card or effect is activated (Quick Effect): You can discard 1 card; negate the activation, and if you do, destroy that card, and if you do, this card gains 1000 ATK.",
         );
         let (_, dragoon_scope_check, dragoon_tabs, _, _) =
-            build_hud_for(&dragoon, Some(1), None, 0);
+            build_hud_for(&dragoon, Some(3), None, 0);
         assert_eq!(
             dragoon_tabs.len(),
-            2,
-            "Dragoon must have 2 actionable effects"
+            4,
+            "Dragoon must have 4 effect tabs (2 passive Continuous + 2 actionable)"
         );
         let sim_frame_pos = dragoon_scope_check
             .visible_frames
@@ -26490,7 +26746,7 @@ mod tests {
             .position(|&(_, cnt)| cnt > 1)
             .expect("Dragoon Quick Effect must contain a simultaneous multi-step frame");
         let (dragoon_sim_hud, dragoon_sim_scope, _, _, _) =
-            build_hud_for(&dragoon, Some(1), None, sim_frame_pos);
+            build_hud_for(&dragoon, Some(3), None, sim_frame_pos);
         match dragoon_sim_hud {
             ActiveStepHudModel::Steps {
                 effect_badge,
@@ -26827,7 +27083,7 @@ mod tests {
             &dragoon_steps,
             &dragoon_tabs,
             None,
-            Some(dragoon_tabs[1].block_span),
+            Some(dragoon_tabs[3].block_span),
             (0, 0),
             None,
             None,
@@ -26839,7 +27095,7 @@ mod tests {
             .copied()
             .find(|&(_, cnt)| cnt > 1)
             .expect("Dragoon Effect ④ must have a simultaneous frame");
-        let dragoon_dom = render_card(&dragoon, sim_frame, Some(dragoon_tabs[1].block_span));
+        let dragoon_dom = render_card(&dragoon, sim_frame, Some(dragoon_tabs[3].block_span));
         let dragoon_hud_id = dragoon_dom.find_by_attr(0, "id", Some("board-active-step-hud"))[0];
         assert_eq!(
             dragoon_dom.attr(dragoon_hud_id, "data-hud-mode"),
@@ -28002,9 +28258,9 @@ mod tests {
             }
         };
 
-        // 1. Red-Eyes Dark Dragoon Effect ④: multi-frame (Step 1 single ↔ Steps 2–4 simultaneous)
+        // 1. Red-Eyes Dark Dragoon Effect ④ (tab 3): multi-frame (Step 1 single ↔ Steps 2–4 simultaneous)
         {
-            let (doc, steps, gist, span, scope, timeline) = compile_and_scope(&dragoon, Some(1));
+            let (doc, steps, gist, span, scope, timeline) = compile_and_scope(&dragoon, Some(3));
             assert!(
                 timeline.len() >= 2,
                 "Dragoon Effect ④ must have >= 2 timeline frames"
@@ -28124,12 +28380,19 @@ mod tests {
         }
 
         // 5. Relocated #board-aura-status-bar renders strictly AFTER #duel-board-svg (and outside .duel-board-wrapper)
-        //    and BEFORE #visual-steps-list on cards with both steps and board auras (Macro Cosmos & Kashtira Shangri-Ira).
-        for (card, label) in [
-            (&macro_cosmos, "Macro Cosmos"),
-            (&shangri_ira, "Kashtira Shangri-Ira"),
+        //    and BEFORE #visual-steps-list on effects that combine active steps and board auras
+        //    (Dimension Shifter Effect ① & Kashtira Shangri-Ira Effect ③ Destruction Replacement).
+        let dimension_shifter = make_card(
+            91800273,
+            "Dimension Shifter",
+            CardType::MONSTER | CardType::EFFECT,
+            "If you have no cards in your GY (Quick Effect): You can send this card from your hand to the GY; until the end of the next turn, any card sent to the GY is banished instead.",
+        );
+        for (card, tab_idx, label) in [
+            (&dimension_shifter, 0usize, "Dimension Shifter"),
+            (&shangri_ira, 2usize, "Kashtira Shangri-Ira Eff 3"),
         ] {
-            let (doc, steps, gist, span, scope, _timeline) = compile_and_scope(card, Some(0));
+            let (doc, steps, gist, span, scope, _timeline) = compile_and_scope(card, Some(tab_idx));
             let dom = render_vdom(card, doc, steps, gist, scope.visible_frames[0], span);
             let wrapper_id = dom.find_by_class(0, "duel-board-wrapper")[0];
             assert!(
@@ -32112,8 +32375,8 @@ mod tests {
                 .iter()
                 .position(|s| s.summon_mechanic == SummonMechanic::Token)
                 .expect("Dracossack Token step");
-            let aura =
-                extract_board_aura_state(Some(&doc), Some(&gist), &steps, Some(ct), (tok_idx, 1));
+            // Whole-card aura `(0, 0)` stress-tests simultaneous self-aura + Token Spawn badge collision avoidance.
+            let aura = extract_board_aura_state(Some(&doc), Some(&gist), &steps, Some(ct), (0, 0));
             let ov = build_board_overlays_with_context_and_flags(
                 &steps[..tok_idx],
                 &steps[tok_idx..=tok_idx],
@@ -32251,13 +32514,9 @@ mod tests {
                     .iter()
                     .position(|s| s.summon_mechanic == SummonMechanic::Token)
                     .unwrap_or_else(|| panic!("{name} must have a Token summon step"));
-                let aura = extract_board_aura_state(
-                    Some(&doc),
-                    Some(&gist),
-                    &steps,
-                    Some(ct),
-                    (tok_idx, 1),
-                );
+                // Whole-card aura `(0, 0)` stress-tests SingleCard self-aura Slot 3 exclusion vs Token Spawn.
+                let aura =
+                    extract_board_aura_state(Some(&doc), Some(&gist), &steps, Some(ct), (0, 0));
                 let ov = build_board_overlays_with_context_and_flags(
                     &steps[..tok_idx],
                     &steps[tok_idx..=tok_idx],
@@ -33445,5 +33704,177 @@ mod tests {
             insp_tag.starts_with("Delayed (EP)"),
             "Delayed inspector conjunction tag must start with 'Delayed (EP)', got {insp_tag:?}"
         );
+    }
+
+    #[test]
+    fn epic_5ao_iter4_unmatched_zero_step_passive_recipe_does_not_leak() {
+        let ct = CardType::MONSTER | CardType::XYZ | CardType::EFFECT;
+        let desc = "2+ Level 9 monsters\nOnce per turn (Quick Effect): You can detach 1 material from this card and declare 1 Attribute; this turn, all face-up monsters on the field become that Attribute, also all monsters in your opponent's possession with that Attribute cannot activate their effects or attack. Monsters that \"True Draco\" and \"True King\" monsters in your hand would destroy with their effects can be chosen from your opponent's field.";
+        let (doc, gist, steps) = crate::components::duel_board_aura::tests::compile_with_gist(
+            "True King of All Calamities",
+            desc,
+            ct,
+        );
+        let tabs = derive_actionable_effect_tabs_with_auras(
+            Some(&doc),
+            Some(&gist),
+            &steps,
+            Some(ct),
+            None,
+            None,
+        );
+        assert_eq!(
+            tabs.len(),
+            1,
+            "True King of All Calamities should have 1 actionable tab (Effect 1); Recipe 2 is 0-step non-aura"
+        );
+        assert!(gist.recipes.len() >= 2);
+        let recipe2_span = gist.recipes[1].block_span;
+
+        // Clicking Recipe 2 sets active_effect_span = Some(recipe2_span), step_idx = None, step_range = (0, 0).
+        let resolved_tab =
+            resolve_active_effect_tab_index(&tabs, Some(recipe2_span), (0, 0), None, steps.len());
+        assert_eq!(
+            resolved_tab, None,
+            "Unmatched explicit passive recipe span must return None instead of falling back to Tab 0"
+        );
+
+        let scope = resolve_playthrough_scope(
+            &steps,
+            &tabs,
+            None,
+            Some(recipe2_span),
+            (0, 0),
+            None,
+            None,
+            88581108,
+        );
+        assert_eq!(scope.active_tab_idx, None);
+        assert!(scope.visible_step_indices.is_empty());
+        assert!(scope.visible_frames.is_empty());
+        assert!(!scope.show_modal_tabs);
+
+        // And passing recipe2_span to board aura extraction must emit ZERO Effect 1 floodgates!
+        let aura = ygo_psct_core::board_aura::extract_board_aura_state_for_effect(
+            Some(&doc),
+            Some(&gist),
+            &steps,
+            Some(ct),
+            (0, 0),
+            None,
+            Some(recipe2_span),
+        );
+        assert!(
+            aura.is_empty(),
+            "True King of All Calamities Recipe 2 must NOT leak Effect 1 floodgates, got {aura:?}"
+        );
+    }
+
+    #[test]
+    fn epic_5ao_iter10_ticket32_zone_wide_pulse_stacking_and_dual_corner_badge_invariants() {
+        use crate::components::duel_board_aura::tests::compile_with_gist;
+        let link_ct = CardType::MONSTER | CardType::LINK | CardType::EFFECT;
+
+        for (name, desc) in [
+            (
+                "Missus Radiant",
+                "2 EARTH monsters\nAll EARTH monsters on the field gain 500 ATK and DEF, also all WIND monsters on the field lose 400 ATK and DEF. If this card is destroyed by battle or card effect: You can target 1 EARTH monster in your GY; add it to your hand. You can only use this effect of \"Missus Radiant\" once per turn.",
+            ),
+            (
+                "Mistar Boy",
+                "2 WATER monsters\nAll WATER monsters on the field gain 500 ATK and DEF, also all FIRE monsters on the field lose 400 ATK and DEF. If this card is destroyed by battle or card effect: You can target 1 WATER monster in your GY; add it to your hand. You can only use this effect of \"Mistar Boy\" once per turn.",
+            ),
+        ] {
+            let (doc, gist, steps) = compile_with_gist(name, desc, link_ct);
+            let eff_starts = collect_effect_step_starts(&doc);
+            let r0 = &gist.recipes[0];
+            let slice = &steps[r0.step_start..r0.step_start + r0.step_count];
+            assert_eq!(
+                slice.len(),
+                2,
+                "{name} Eff 1 must have 2 simultaneous zone-wide ChangeStat steps, got {slice:?}"
+            );
+            let flags = vec![false; slice.len()];
+            let ctx = OverlayBuildContext {
+                range_start: r0.step_start,
+                card_type: Some(link_ct),
+                effect_step_starts: &eff_starts,
+                ..OverlayBuildContext::default()
+            };
+            let ov = build_board_overlays_with_context_and_flags(
+                &steps[..r0.step_start],
+                slice,
+                &flags,
+                ctx,
+            );
+
+            for expected_side in [BoardSide::Player, BoardSide::Opponent] {
+                let side_pulses: Vec<&PulseIndicator> = ov
+                    .pulses
+                    .iter()
+                    .filter(|p| p.side == expected_side && p.zone == DuelZone::MonsterZone)
+                    .collect();
+                assert_eq!(
+                    side_pulses.len(),
+                    2,
+                    "{name} must emit 2 stacked MonsterZone pulses on {expected_side:?}, got {side_pulses:?}"
+                );
+                let gain = side_pulses
+                    .iter()
+                    .find(|p| p.kind == InSlotVisualKind::StatGain)
+                    .unwrap_or_else(|| panic!("{name} missing StatGain pulse on {expected_side:?}"));
+                let lose = side_pulses
+                    .iter()
+                    .find(|p| p.kind == InSlotVisualKind::StatLose)
+                    .unwrap_or_else(|| panic!("{name} missing StatLose pulse on {expected_side:?}"));
+                assert!(gain.is_zone_wide && lose.is_zone_wide);
+                assert_eq!(gain.extra_slot_xs.len(), 4);
+                assert_eq!(lose.extra_slot_xs, gain.extra_slot_xs);
+                assert!(
+                    gain.is_colocated_stack
+                        && lose.is_colocated_stack
+                        && gain.colocated_stack_size == 2
+                        && lose.colocated_stack_size == 2,
+                    "{name} zone-wide pulses on {expected_side:?} must be co-located stacked (size 2), got gain={gain:?} lose={lose:?}"
+                );
+                assert_ne!(
+                    gain.cy, lose.cy,
+                    "{name} stacked zone-wide pulses on {expected_side:?} must have distinct vertical centers"
+                );
+                assert_eq!(
+                    (lose.cy - gain.cy).abs(),
+                    30,
+                    "{name} 2-pulse vertical stack spacing must be 30px"
+                );
+                assert_eq!(
+                    side_pulses
+                        .iter()
+                        .filter(|p| p.draw_zone_wide_band)
+                        .count(),
+                    1,
+                    "{name} must draw strictly ONE deduplicated zone-wide sweep band on {expected_side:?}"
+                );
+            }
+
+            let states = compute_active_zone_states_with_full_context(
+                &steps[..r0.step_start],
+                slice,
+                &flags,
+                ctx,
+            );
+            for expected_side in [BoardSide::Player, BoardSide::Opponent] {
+                let st = states
+                    .get(&BoardZoneKey::new(expected_side, DuelZone::MonsterZone))
+                    .unwrap_or_else(|| {
+                        panic!("{name} missing MonsterZone active state on {expected_side:?}")
+                    });
+                assert_eq!(
+                    st.badge_label.as_deref(),
+                    Some("A/D±"),
+                    "{name} simultaneous StatGain+StatLose corner badge on {expected_side:?} must combine to 'A/D±', got {:?}",
+                    st.badge_label
+                );
+            }
+        }
     }
 }

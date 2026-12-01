@@ -138,6 +138,10 @@ const SUB_DETAIL_CATEGORY_TABLE: &[(SubActionDetail, EngineCategory)] = &[
         SubActionDetail::TreatAsTuner,
         EngineCategory::SYNCHRO_RELATED,
     ),
+    (
+        SubActionDetail::TreatAsNonTuner,
+        EngineCategory::SYNCHRO_RELATED,
+    ),
     (SubActionDetail::MoveMonsterZone, EngineCategory::MOVE_ZONES),
     (
         SubActionDetail::PlaceInSpellTrapZone,

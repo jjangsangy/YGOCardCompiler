@@ -153,7 +153,7 @@ let hoverControllerInstalled = false;
 let scrollPreservationInstalled = false;
 
 export const HOVER_TARGET_SELECTOR =
-  ".mdm-card-tile[data-card-id], .psct-inspector-center .psct-entity-card[data-card-id], .duel-board-wrapper .psct-entity-card[data-card-id], .visual-steps-list .psct-entity-card[data-card-id], #svg-card-container .psct-entity-card[data-card-id]";
+  ".mdm-card-tile[data-card-id], .psct-inspector-center .psct-entity-card[data-card-id], .visual-steps-list .psct-entity-card[data-card-id], #svg-card-container .psct-entity-card[data-card-id]";
 
 let lastPointerType = "mouse";
 let lastHoverTargetEl: Element | null = null;
@@ -1363,11 +1363,15 @@ export function clickBoardScrubberEndpoint(
   isLast: boolean,
   doc: Document = document,
 ): boolean {
-  const pills = doc?.querySelectorAll(".step-scrubber-bar button[data-frame-idx]");
-  if (!pills || pills.length === 0) {
+  const stepCards = doc?.querySelectorAll(
+    "#visual-steps-list .visual-step-card[data-step-idx]",
+  );
+  if (!stepCards || stepCards.length === 0) {
     return false;
   }
-  const target = pills[isLast ? pills.length - 1 : 0] as HTMLElement | undefined;
+  const target = stepCards[isLast ? stepCards.length - 1 : 0] as
+    | HTMLElement
+    | undefined;
   if (!target || typeof target.click !== "function") {
     return false;
   }

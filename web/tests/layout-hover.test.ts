@@ -1665,7 +1665,7 @@ describe("installCardHoverController pointerdown dismissal sync", () => {
         return null;
       },
       querySelectorAll: (sel: string) => {
-        if (sel.includes("step-scrubber-bar")) {
+        if (sel.includes("visual-steps-list")) {
           return [
             { click: () => (firstFrameClicks += 1) },
             { click: () => (lastFrameClicks += 1) },
@@ -2097,13 +2097,17 @@ describe("lore box DOM observer invariants", () => {
   });
 });
 
-describe("duel board Active Step HUD card-pill hover preview delegation", () => {
-  it("includes .duel-board-wrapper .psct-entity-card[data-card-id] in HOVER_TARGET_SELECTOR and anchors placement to the HUD pill instead of a duplicate .visual-steps-list pill below", () => {
+describe("duel board unified Step Panel card-pill hover preview delegation", () => {
+  it("keeps .visual-steps-list .psct-entity-card[data-card-id] active in HOVER_TARGET_SELECTOR (without stale .duel-board-wrapper selector) and anchors placement cleanly", () => {
     assert.ok(
       HOVER_TARGET_SELECTOR.includes(
-        ".duel-board-wrapper .psct-entity-card[data-card-id]",
+        ".visual-steps-list .psct-entity-card[data-card-id]",
       ),
-      "HOVER_TARGET_SELECTOR must match .psct-entity-card[data-card-id] inside .duel-board-wrapper",
+      "HOVER_TARGET_SELECTOR must match .psct-entity-card[data-card-id] inside .visual-steps-list",
+    );
+    assert.ok(
+      !HOVER_TARGET_SELECTOR.includes(".duel-board-wrapper"),
+      "HOVER_TARGET_SELECTOR must not retain stale .duel-board-wrapper selector once HUD is removed",
     );
 
     const listeners = new Map<string, Array<(evt: unknown) => void>>();
@@ -2130,8 +2134,7 @@ describe("duel board Active Step HUD card-pill hover preview delegation", () => 
       getBoundingClientRect: () => makeRect(0, 0, 0, 0),
     };
 
-    const hudRect = makeRect(720, 180, 120, 22);
-    const listRect = makeRect(720, 820, 120, 22);
+    const listRect = makeRect(1040, 320, 120, 22);
 
     const makeCardPill = (
       cardId: string,
@@ -2159,11 +2162,6 @@ describe("duel board Active Step HUD card-pill hover preview delegation", () => 
       return el;
     };
 
-    const hudPill = makeCardPill(
-      "68468459",
-      ".duel-board-wrapper .psct-entity-card[data-card-id]",
-      hudRect,
-    );
     const listPill = makeCardPill(
       "68468459",
       ".visual-steps-list .psct-entity-card[data-card-id]",
@@ -2180,14 +2178,6 @@ describe("duel board Active Step HUD card-pill hover preview delegation", () => 
         id === "card-hover-preview" ? mockPreview : null,
       elementFromPoint: (x: number, y: number) => {
         if (
-          x >= hudRect.left &&
-          x <= hudRect.right &&
-          y >= hudRect.top &&
-          y <= hudRect.bottom
-        ) {
-          return hudPill;
-        }
-        if (
           x >= listRect.left &&
           x <= listRect.right &&
           y >= listRect.top &&
@@ -2198,7 +2188,7 @@ describe("duel board Active Step HUD card-pill hover preview delegation", () => 
         return null;
       },
       querySelectorAll: (sel: string) =>
-        sel === HOVER_TARGET_SELECTOR ? [listPill, hudPill] : [],
+        sel === HOVER_TARGET_SELECTOR ? [listPill] : [],
     } as unknown as Document;
 
     const prevDocument = (globalThis as { document?: Document }).document;
@@ -2226,33 +2216,31 @@ describe("duel board Active Step HUD card-pill hover preview delegation", () => 
         for (const cb of listeners.get(type) ?? []) cb(evt);
       };
 
-      // Hover the Fallen of Albaz pill inside #board-active-step-hud
+      // Hover the Fallen of Albaz pill inside the unified #visual-steps-list
       emit("pointerover", {
         pointerType: "mouse",
-        clientX: 760,
-        clientY: 190,
-        target: hudPill,
+        clientX: 1090,
+        clientY: 330,
+        target: listPill,
       });
-      assert.deepEqual(showCalls, [[68468459, 760, 190]]);
+      assert.deepEqual(showCalls, [[68468459, 1090, 330]]);
 
-      // Compute placement while BOTH pills exist -> must anchor near y=180 (HUD), NOT y=820 (.visual-steps-list)
-      const placement = computeHoverPlacement(68468459, 760, 190, false);
+      const placement = computeHoverPlacement(68468459, 1090, 330, false);
       assert.ok(
         placement !== null,
-        "computeHoverPlacement must resolve HUD pill",
+        "computeHoverPlacement must resolve unified .visual-steps-list pill",
       );
       const top = placement[1];
       const height = placement[3];
-      const boxCenterY = top + height * 0.5;
       assert.ok(
-        Math.abs(boxCenterY - 191) < Math.abs(boxCenterY - 831),
-        `Hover preview must anchor near HUD pill (y~191), not jump to .visual-steps-list (y~831); got top=${top}, height=${height}`,
+        top >= 0 && top + height <= 900,
+        `Hover preview must stay inside viewport bounds; got top=${top}, height=${height}`,
       );
 
-      // Moving pointer off the HUD pill dismisses cleanly
+      // Moving pointer off the step-list pill dismisses cleanly
       emit("pointerout", {
         pointerType: "mouse",
-        target: hudPill,
+        target: listPill,
         relatedTarget: null,
       });
       assert.equal(dismissCalls, 1);

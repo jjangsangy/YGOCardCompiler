@@ -18,8 +18,9 @@ use crate::components::card_hover_preview::{
 use crate::components::card_svg::CardSvgView;
 use crate::components::card_tile::{CardListLoadingView, CardTileVariant, CardTileView};
 use crate::components::duel_board::{
-    collect_effect_step_starts, count_pendulum_visual_steps, split_contiguous_index_runs,
-    DuelBoardView, ModalBranchSelection,
+    collect_effect_step_starts, count_pendulum_visual_steps, resolve_or_compute_board_meta_cached,
+    split_contiguous_index_runs, visible_step_count, BoardMetaCacheEntry, DuelBoardView,
+    ModalBranchSelection,
 };
 use crate::components::expanded_section_modal::ExpandedPageJump;
 use crate::components::filter_panel::CardFilterPanelView;
@@ -2595,6 +2596,8 @@ fn WorkspaceRouteContent(
 
     // Single-pass synchronous card compilation, requirement resolution, archetype membership, and tactical gist cache
     let compiled_cache = use_hook(|| Rc::new(std::cell::RefCell::new(None::<CachedCompiledCard>)));
+    let board_meta_cache =
+        use_hook(|| Rc::new(std::cell::RefCell::new(None::<BoardMetaCacheEntry>)));
     let current_card = (ctx.editor_card)();
     let pop_epoch = (ctx.popularity_epoch)();
     let (
@@ -2605,6 +2608,16 @@ fn WorkspaceRouteContent(
         card_gist,
         desc_changed,
     ) = resolve_or_compile_card_cached(&compiled_cache, &current_card, &idx_rc, pop_epoch);
+    let current_link_markers = LinkMarkers::from_bits_truncate(current_card.def as u32);
+    let is_link_monster = current_card.card_type.contains(CardType::LINK);
+    let board_meta = resolve_or_compute_board_meta_cached(
+        &board_meta_cache,
+        Some(&compiled_doc),
+        Some(&card_gist),
+        &visual_steps,
+        Some(current_card.card_type),
+        is_link_monster.then_some(current_link_markers),
+    );
     let pendulum_step_count = count_pendulum_visual_steps(&compiled_doc);
     let effect_step_starts = collect_effect_step_starts(&compiled_doc);
 
@@ -2722,8 +2735,6 @@ fn WorkspaceRouteContent(
     let current_level_num = current_card.level_or_rank();
     let current_left_scale = current_card.left_scale();
     let current_right_scale = current_card.right_scale();
-    let current_link_markers = LinkMarkers::from_bits_truncate(current_card.def as u32);
-    let is_link_monster = current_card.card_type.contains(CardType::LINK);
     let is_pendulum_monster = current_card.card_type.is_pendulum();
 
     let (active_frame_tag, active_frame_lower) =
@@ -2781,6 +2792,10 @@ fn WorkspaceRouteContent(
                     active_query: ctx.active_query,
                     is_playing: ctx.is_playing,
                     search_query: q.clone(),
+                    document: Some(Rc::clone(&compiled_doc)),
+                    board_meta: Some(Rc::clone(&board_meta)),
+                    branch_step_filter: Some(ctx.branch_step_filter),
+                    modal_branch_choice: Some(ctx.modal_branch_choice),
                 }
             }
 
@@ -2903,8 +2918,11 @@ fn WorkspaceRouteContent(
                                 ctx.active_query.set(None);
                             },
                             span { "Board Playthrough" }
-                            if !visual_steps.is_empty() {
-                                span { class: "seg-badge", "{visual_steps.len()}" }
+                            {
+                                let total_visible_steps = visible_step_count(&visual_steps);
+                                (total_visible_steps > 0).then(|| rsx! {
+                                    span { class: "seg-badge", "{total_visible_steps}" }
+                                })
                             }
                         }
                         if current_tab == WorkspaceTab::Studio || current_card.id == 99999999 {
@@ -2982,6 +3000,7 @@ fn WorkspaceRouteContent(
                             effect_step_starts,
                             document: Some(Rc::clone(&compiled_doc)),
                             gist: Some(Rc::clone(&card_gist)),
+                            board_meta: Some(Rc::clone(&board_meta)),
                             active_effect_span: Some(ctx.active_effect_span),
                             branch_step_filter: Some(ctx.branch_step_filter),
                             modal_branch_choice: Some(ctx.modal_branch_choice),

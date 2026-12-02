@@ -15,7 +15,7 @@ serde.workspace = true
 wasm-bindgen.workspace = true
 wasm-bindgen-futures.workspace = true
 js-sys.workspace = true
-web-sys.workspace = true
+web-sys = { workspace = true, features = ["DomRect", "NodeList"] }
 dioxus.workspace = true
 dioxus-web.workspace = true
 

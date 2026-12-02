@@ -1632,38 +1632,3 @@ pub fn AnnotatedTextSliceView(
         }
     }
 }
-
-/// Renders an inert, non-interactive clone of `AnnotatedTextSliceView` for hidden CSS Grid
-/// ghost sizers. Mirrors exact inline entity pill typography, padding, and border metrics
-/// without emitting `.psct-entity*`, `data-card-id`, hover/click handlers, or focusable nodes.
-pub(crate) fn render_inert_annotated_text_slice_ghost(
-    text: &str,
-    step_query: Option<&CardQuery>,
-    card_index: &CardIndex,
-    card_id: u32,
-    card_name: &str,
-) -> Element {
-    let leaves = annotate_step_subject_leaves(text, step_query, card_index);
-    rsx! {
-        for (leaf_idx , leaf) in leaves.iter().enumerate() {
-            {
-                let slice = leaf.span.slice(text);
-                if is_leaf_suppressed_ref(text, leaf, card_id, card_name)
-                    || matches!(leaf.entity, EntitySpan::PlainText)
-                {
-                    rsx! {
-                        span { key: "gleaf-{leaf_idx}", "{slice}" }
-                    }
-                } else if matches!(leaf.entity, EntitySpan::QuickEffectMarker) {
-                    rsx! {
-                        span { key: "gleaf-{leaf_idx}", class: "hud-ghost-badge-quick", "{slice}" }
-                    }
-                } else {
-                    rsx! {
-                        span { key: "gleaf-{leaf_idx}", class: "hud-ghost-entity", "{slice}" }
-                    }
-                }
-            }
-        }
-    }
-}

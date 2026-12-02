@@ -2450,6 +2450,7 @@ pub(crate) mod tests {
         Element {
             tag: String,
             attrs: Vec<(String, String)>,
+            listeners: Vec<&'static str>,
             children: Vec<usize>,
         },
         Text(String),
@@ -2468,6 +2469,7 @@ pub(crate) mod tests {
                 nodes: vec![TestNode::Element {
                     tag: "root".to_string(),
                     attrs: Vec::new(),
+                    listeners: Vec::new(),
                     children: Vec::new(),
                 }],
                 stack: Vec::new(),
@@ -2497,6 +2499,7 @@ pub(crate) mod tests {
                     self.nodes.push(TestNode::Element {
                         tag: (*tag).to_string(),
                         attrs: out_attrs,
+                        listeners: Vec::new(),
                         children: child_ids,
                     });
                     idx
@@ -2606,6 +2609,14 @@ pub(crate) mod tests {
                 Self::attr_value(attrs, key)
             } else {
                 None
+            }
+        }
+
+        pub(crate) fn listeners(&self, id: usize) -> &[&'static str] {
+            if let TestNode::Element { listeners, .. } = &self.nodes[id] {
+                listeners.as_slice()
+            } else {
+                &[]
             }
         }
 
@@ -2737,8 +2748,22 @@ pub(crate) mod tests {
             self.nodes[target] = TestNode::Text(value.to_string());
         }
 
-        fn create_event_listener(&mut self, _name: &'static str, _id: ElementId) {}
-        fn remove_event_listener(&mut self, _name: &'static str, _id: ElementId) {}
+        fn create_event_listener(&mut self, name: &'static str, id: ElementId) {
+            if let Some(&target) = self.id_map.get(&id) {
+                if let TestNode::Element { listeners, .. } = &mut self.nodes[target] {
+                    if !listeners.contains(&name) {
+                        listeners.push(name);
+                    }
+                }
+            }
+        }
+        fn remove_event_listener(&mut self, name: &'static str, id: ElementId) {
+            if let Some(&target) = self.id_map.get(&id) {
+                if let TestNode::Element { listeners, .. } = &mut self.nodes[target] {
+                    listeners.retain(|&l| l != name);
+                }
+            }
+        }
         fn remove_node(&mut self, id: ElementId) {
             let target = self.id_map[&id];
             self.replace_child_in_tree(target, &[]);

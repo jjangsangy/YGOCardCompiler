@@ -446,40 +446,6 @@ fn format_lp_tag_for_sides(sides: &[BoardSide]) -> String {
     }
 }
 
-/// Counts summary items for `state` without allocating summary `String`s.
-pub fn count_aura_summary_items(state: &BoardAuraState) -> usize {
-    let mut count = 0usize;
-    for dest in [AuraRedirectDest::Banished, AuraRedirectDest::Deck] {
-        if state.redirects.iter().any(|r| r.dest == dest) {
-            count += 1;
-        }
-    }
-    for (idx, lock) in state.locks.iter().enumerate() {
-        let already_counted = state.locks[..idx].iter().any(|prev| {
-            prev.kind == lock.kind
-                && prev.zone == lock.zone
-                && prev.is_self_lock == lock.is_self_lock
-                && prev.scope == lock.scope
-        });
-        if !already_counted {
-            count += 1;
-        }
-    }
-    for (idx, shield) in state.shields.iter().enumerate() {
-        let already_counted = state.shields[..idx].iter().any(|prev| {
-            prev.flags_mask == shield.flags_mask
-                && prev.target == shield.target
-                && prev.scope == shield.scope
-        });
-        if !already_counted {
-            count += 1;
-        }
-    }
-    count += state.rule_modifiers.len();
-    count += state.origin_beacons.len();
-    count
-}
-
 #[inline]
 fn format_aura_duration_label(expiry: DurationExpirySpec) -> Cow<'static, str> {
     match expiry {
@@ -4554,20 +4520,6 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn ticket4_summary_items_match_count_helper() {
-        let ct = CardType::TRAP | CardType::CONTINUOUS;
-        let (doc, gist, steps) = compile_with_gist(
-            "Anti-Spell Fragrance",
-            "Both players must Set Spell Cards before activating them. If either player Sets a Spell Card, that Spell Card cannot be activated until their next turn.",
-            ct,
-        );
-        let aura = extract_board_aura_state(Some(&doc), Some(&gist), &steps, Some(ct), (0, 0));
-        let items = build_aura_summary_items(&aura);
-        assert!(!items.is_empty());
-        assert_eq!(items.len(), count_aura_summary_items(&aura));
-    }
-
-    #[test]
     fn ticket4_180_symmetry_and_collision_free_badge_invariants() {
         // 1. Exact 180° symmetry of locked slot centers for counts 1..=5
         for count in 1u8..=5 {
@@ -4624,11 +4576,6 @@ pub(crate) mod tests {
         crowded.push_rule_modifier(AuraRuleModifierKind::Unrespondable);
         crowded.push_rule_modifier(AuraRuleModifierKind::ExtraNormalSummon);
         crowded.push_origin_beacon(SelfOriginKind::Hand);
-
-        assert_eq!(
-            build_aura_summary_items(&crowded).len(),
-            count_aura_summary_items(&crowded)
-        );
 
         let obstacles = test_playmat_obstacles(true);
         let mut placed = Vec::new();
@@ -4780,6 +4727,7 @@ pub(crate) mod tests {
             title: "COIN TOSS",
             subtitle: "HEADS / TAILS".to_string(),
             accent_color: "#FBBF24",
+            seq_badge: None,
         };
         let mut unresp_aura = BoardAuraState::default();
         unresp_aura.push_rule_modifier(AuraRuleModifierKind::Unrespondable);

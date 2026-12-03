@@ -284,7 +284,7 @@ pub const SHORTCUT_REGISTRY: &[ShortcutSpec] = &[
         context: ShortcutContext::BoardPlaythrough,
         chords: &[&["←"], &["→"]],
         chord_joiner: "/",
-        description: "Previous / Next step frame",
+        description: "Previous / Next step (across effects)",
     },
     ShortcutSpec {
         id: ShortcutActionId::BoardFirstLastStep,
@@ -298,7 +298,7 @@ pub const SHORTCUT_REGISTRY: &[ShortcutSpec] = &[
         context: ShortcutContext::BoardPlaythrough,
         chords: &[&["Shift", "1–9"]],
         chord_joiner: "/",
-        description: "Switch effect branch tab",
+        description: "Switch effect or branch tab",
     },
     // Custom Card Studio
     ShortcutSpec {
@@ -772,7 +772,7 @@ pub fn resolve_shortcut(input: &KeyInput<'_>, state: &ShortcutUiState) -> Shortc
         return ShortcutCommand::None;
     }
 
-    // Board Playthrough: Shift+1..9 switches Modal Branch tabs.
+    // Board Playthrough: Shift+1..9 switches Modal Branch or Effect tabs.
     if state.view == ActiveWorkspaceView::CardBoard && input.shift {
         if let Some(branch_idx) = parse_shift_digit_1_to_9(input) {
             return ShortcutCommand::BoardSelectBranch(branch_idx);
@@ -1483,7 +1483,8 @@ mod tests {
             ShortcutCommand::BoardPrevStep
         );
 
-        // Shift+1..9 switches Modal Branch tabs on Board (handles both code=DigitN and US shifted symbols)
+        // Shift+1..9 switches Modal Branch or Effect tabs on Board across physical codes,
+        // US shifted symbols, synthetic keys without code, and non-US layouts (e.g. Shift+Digit7 -> "/").
         for (i, (sym, code)) in [
             ("!", "Digit1"),
             ("@", "Digit2"),
@@ -1512,7 +1513,96 @@ mod tests {
                 ),
                 ShortcutCommand::BoardSelectBranch(i)
             );
+            assert_eq!(
+                resolve_shortcut(
+                    &KeyInput {
+                        key: sym,
+                        code: "",
+                        ctrl: false,
+                        meta: false,
+                        alt: false,
+                        shift: true,
+                    },
+                    &board,
+                ),
+                ShortcutCommand::BoardSelectBranch(i)
+            );
+            let digit_str = (i + 1).to_string();
+            assert_eq!(
+                resolve_shortcut(
+                    &KeyInput {
+                        key: &digit_str,
+                        code,
+                        ctrl: false,
+                        meta: false,
+                        alt: false,
+                        shift: true,
+                    },
+                    &board,
+                ),
+                ShortcutCommand::BoardSelectBranch(i)
+            );
         }
+        // German/Nordic Shift+Digit7 (`key: "/"`) must route to BoardSelectBranch(6), not search.
+        assert_eq!(
+            resolve_shortcut(
+                &KeyInput {
+                    key: "/",
+                    code: "Digit7",
+                    ctrl: false,
+                    meta: false,
+                    alt: false,
+                    shift: true,
+                },
+                &board,
+            ),
+            ShortcutCommand::BoardSelectBranch(6)
+        );
+        // Shift+Numpad1 emitting navigation key "End" must NOT hijack branch switching.
+        assert_eq!(
+            resolve_shortcut(
+                &KeyInput {
+                    key: "End",
+                    code: "Numpad1",
+                    ctrl: false,
+                    meta: false,
+                    alt: false,
+                    shift: true,
+                },
+                &board,
+            ),
+            ShortcutCommand::None
+        );
+        // When focus rests on an interactive button/tab (e.g. after clicking an accordion header
+        // or branch tab), Shift+1..9 and ArrowLeft/ArrowRight still work while Space yields.
+        let mut board_btn_focus = board;
+        board_btn_focus.active_element_interactive_control = true;
+        assert_eq!(
+            resolve_shortcut(
+                &KeyInput {
+                    key: "@",
+                    code: "Digit2",
+                    ctrl: false,
+                    meta: false,
+                    alt: false,
+                    shift: true,
+                },
+                &board_btn_focus,
+            ),
+            ShortcutCommand::BoardSelectBranch(1)
+        );
+        assert_eq!(
+            resolve_shortcut(&key("ArrowLeft"), &board_btn_focus),
+            ShortcutCommand::BoardPrevStep
+        );
+        assert_eq!(
+            resolve_shortcut(&key("ArrowRight"), &board_btn_focus),
+            ShortcutCommand::BoardNextStep
+        );
+        assert_eq!(
+            resolve_shortcut(&key(" "), &board_btn_focus),
+            ShortcutCommand::None
+        );
 
         // Custom Card Studio Cmd/Ctrl+Enter works even while focused inside textarea/input
         let mut studio_editing = base_state(ActiveWorkspaceView::CustomStudio);
@@ -1714,6 +1804,118 @@ mod tests {
         assert_eq!(
             resolve_shortcut(&key("1"), &board_idle),
             ShortcutCommand::SwitchWorkspaceTab(WorkspaceTab::Matches)
+        );
+    }
+
+    #[test]
+    fn board_branch_tab_shortcut_guards_overlays_editable_focus_non_us_layouts_and_zero() {
+        let board = base_state(ActiveWorkspaceView::CardBoard);
+
+        // Non-US keyboard layouts (e.g., UK Shift+2 = `"`, German Shift+3 = `§`, German Shift+7 = `/`,
+        // French AZERTY Shift+1 = `1`) must still resolve via physical `Digit1..Digit9` code.
+        for (idx, (sym, code)) in [
+            ("1", "Digit1"),
+            ("\"", "Digit2"),
+            ("£", "Digit3"),
+            ("§", "Digit3"),
+            ("/", "Digit7"),
+        ]
+        .iter()
+        .enumerate()
+        {
+            let expected = match *code {
+                "Digit1" => 0,
+                "Digit2" => 1,
+                "Digit3" => 2,
+                "Digit7" => 6,
+                _ => idx,
+            };
+            assert_eq!(
+                resolve_shortcut(
+                    &KeyInput {
+                        key: sym,
+                        code,
+                        ctrl: false,
+                        meta: false,
+                        alt: false,
+                        shift: true,
+                    },
+                    &board,
+                ),
+                ShortcutCommand::BoardSelectBranch(expected),
+                "Non-US Shift+{code} (key=`{sym}`) must resolve to BoardSelectBranch({expected})"
+            );
+        }
+
+        // Shift+0 is outside 1–9 and must be a no-op.
+        assert_eq!(
+            resolve_shortcut(
+                &KeyInput {
+                    key: ")",
+                    code: "Digit0",
+                    ctrl: false,
+                    meta: false,
+                    alt: false,
+                    shift: true,
+                },
+                &board,
+            ),
+            ShortcutCommand::None
+        );
+
+        // Focusing a button/tab inside Board Playthrough must NOT block Shift+1..9.
+        let mut board_btn_focus = board;
+        board_btn_focus.active_element_interactive_control = true;
+        assert_eq!(
+            resolve_shortcut(
+                &KeyInput {
+                    key: "@",
+                    code: "Digit2",
+                    ctrl: false,
+                    meta: false,
+                    alt: false,
+                    shift: true,
+                },
+                &board_btn_focus,
+            ),
+            ShortcutCommand::BoardSelectBranch(1)
+        );
+
+        // Editable inputs and modals must suppress Shift+1..9.
+        let shift2 = KeyInput {
+            key: "@",
+            code: "Digit2",
+            ctrl: false,
+            meta: false,
+            alt: false,
+            shift: true,
+        };
+        let mut board_editable = board;
+        board_editable.active_element_editable = true;
+        assert_eq!(
+            resolve_shortcut(&shift2, &board_editable),
+            ShortcutCommand::None
+        );
+
+        let mut board_shortcuts_open = board;
+        board_shortcuts_open.shortcuts_modal_open = true;
+        assert_eq!(
+            resolve_shortcut(&shift2, &board_shortcuts_open),
+            ShortcutCommand::None
+        );
+
+        let mut board_browser_open = board;
+        board_browser_open.card_browser_open = true;
+        assert_eq!(
+            resolve_shortcut(&shift2, &board_browser_open),
+            ShortcutCommand::None
+        );
+
+        let mut board_expanded_open = board;
+        board_expanded_open.expanded_section_open = true;
+        assert_eq!(
+            resolve_shortcut(&shift2, &board_expanded_open),
+            ShortcutCommand::None
         );
     }
 }

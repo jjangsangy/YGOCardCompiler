@@ -1365,20 +1365,48 @@ export function clickBoardScrubberEndpoint(
   return true;
 }
 
-export function clickModalBranchTab(
+function clickTabListItem(
+  tabs: NodeListOf<Element> | ArrayLike<Element> | null | undefined,
   index: number,
-  doc: Document = document,
 ): boolean {
-  const tabs = doc?.querySelectorAll('#modal-branch-tabs button[role="tab"]');
-  if (!tabs || index < 0 || index >= tabs.length) {
+  if (!tabs || tabs.length < 2 || index < 0 || index >= tabs.length) {
     return false;
   }
-  const target = tabs[index] as HTMLElement | undefined;
+  const target = tabs[index] as
+    | (HTMLElement & { disabled?: boolean })
+    | undefined;
   if (!target || typeof target.click !== "function") {
+    return false;
+  }
+  const isDisabled =
+    Boolean(target.disabled) ||
+    (typeof target.hasAttribute === "function" &&
+      target.hasAttribute("disabled"));
+  if (isDisabled || isElementHiddenForShortcuts(target)) {
     return false;
   }
   target.click();
   return true;
+}
+
+export function clickModalBranchTab(
+  index: number,
+  doc: Document = document,
+): boolean {
+  if (index < 0 || !doc) {
+    return false;
+  }
+  const modalTabs = doc.querySelectorAll('#modal-branch-tabs button[role="tab"]');
+  if (modalTabs && modalTabs.length >= 2) {
+    return clickTabListItem(modalTabs, index);
+  }
+  const effectTabs = doc.querySelectorAll(
+    "#effect-accordion button.effect-accordion-header",
+  );
+  if (effectTabs && effectTabs.length >= 2) {
+    return clickTabListItem(effectTabs, index);
+  }
+  return false;
 }
 
 export function clickActiveExpandSectionBtn(

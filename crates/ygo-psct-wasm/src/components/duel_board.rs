@@ -9263,6 +9263,376 @@ fn apply_effect_accordion_selection(
     }
 }
 
+/// Step direction for Board Playthrough `←` / `◀ Prev` and `→` / `Next ▶` controls.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StepNavDirection {
+    Prev,
+    Next,
+}
+
+/// Returns the first navigable stop of `eff_idx`: `(eff_idx, Some(0))` if the effect has at least
+/// one playback frame, or `(eff_idx, None)` for a 0-step passive/continuous effect.
+#[inline]
+const fn first_stop_of_effect(
+    effect_frame_counts: &[usize],
+    eff_idx: usize,
+) -> (usize, Option<usize>) {
+    if effect_frame_counts[eff_idx] > 0 {
+        (eff_idx, Some(0))
+    } else {
+        (eff_idx, None)
+    }
+}
+
+/// Returns the last navigable stop of `eff_idx`: `(eff_idx, Some(count - 1))` if the effect has at
+/// least one playback frame, or `(eff_idx, None)` for a 0-step passive/continuous effect.
+#[inline]
+const fn last_stop_of_effect(
+    effect_frame_counts: &[usize],
+    eff_idx: usize,
+) -> (usize, Option<usize>) {
+    let count = effect_frame_counts[eff_idx];
+    if count > 0 {
+        (eff_idx, Some(count - 1))
+    } else {
+        (eff_idx, None)
+    }
+}
+
+/// Pure O(1) cross-effect cursor cycling across ALL effects, including 0-step passive/continuous
+/// effects.
+///
+/// Each effect `i` contributes `max(1, effect_frame_counts[i])` navigable stops:
+/// - A `0`-frame passive/continuous effect has `1` stop: `(i, None)`.
+/// - A `k >= 1`-frame effect has `k` stops: `(i, Some(0)) ..= (i, Some(k - 1))`.
+///
+/// - **Next**: advances within the current effect if `frame_idx + 1 < count`; otherwise advances
+///   to `(eff_idx + 1) % n` at its first stop (`Some(0)` if it has frames, `None` if passive).
+/// - **Prev**: moves backward within the current effect if `frame_idx > 0`; otherwise moves to
+///   `(eff_idx + n - 1) % n` at its last stop (`Some(count - 1)` if it has frames, `None` if passive).
+/// - Returns `None` iff `effect_frame_counts` is empty.
+pub fn step_across_effects(
+    effect_frame_counts: &[usize],
+    current: Option<(usize, Option<usize>)>,
+    dir: StepNavDirection,
+) -> Option<(usize, Option<usize>)> {
+    let n = effect_frame_counts.len();
+    if n == 0 {
+        return None;
+    }
+
+    match current {
+        Some((eff_idx, frame_opt)) if eff_idx < n => {
+            let cur_count = effect_frame_counts[eff_idx];
+            match dir {
+                StepNavDirection::Next => {
+                    if cur_count > 0 {
+                        match frame_opt {
+                            Some(frame_idx) if frame_idx + 1 < cur_count => {
+                                return Some((eff_idx, Some(frame_idx + 1)));
+                            }
+                            None => return Some((eff_idx, Some(0))),
+                            Some(_) => {}
+                        }
+                    }
+                    let next_eff = (eff_idx + 1) % n;
+                    Some(first_stop_of_effect(effect_frame_counts, next_eff))
+                }
+                StepNavDirection::Prev => {
+                    if cur_count > 0 {
+                        match frame_opt {
+                            Some(frame_idx) if frame_idx > 0 => {
+                                let prev_frame = if frame_idx < cur_count {
+                                    frame_idx - 1
+                                } else {
+                                    cur_count - 1
+                                };
+                                return Some((eff_idx, Some(prev_frame)));
+                            }
+                            None => return Some((eff_idx, Some(cur_count - 1))),
+                            Some(_) => {}
+                        }
+                    }
+                    let prev_eff = (eff_idx + n - 1) % n;
+                    Some(last_stop_of_effect(effect_frame_counts, prev_eff))
+                }
+            }
+        }
+        _ => match dir {
+            StepNavDirection::Next => Some(first_stop_of_effect(effect_frame_counts, 0)),
+            StepNavDirection::Prev => Some(last_stop_of_effect(effect_frame_counts, n - 1)),
+        },
+    }
+}
+
+/// Complete resolved destination for a cross-effect Board Playthrough step transition.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct CrossEffectStepTarget {
+    pub tab_idx: Option<usize>,
+    pub effect_span: Option<Span>,
+    /// `Some((start, count))` for a step-bearing effect frame, or `None` when landing on a
+    /// 0-step passive/continuous effect (clearing active step highlight while expanding its tab).
+    pub frame: Option<(usize, usize)>,
+    pub visible_indices: Vec<usize>,
+    pub needs_playback_filter: bool,
+}
+
+/// Zero-allocation check determining whether `◀ Prev` / `Next ▶` (and `←` / `→`) have at least
+/// 2 navigable stops across the card's effects.
+///
+/// - Multi-effect cards (`actionable_tabs.len() >= 2`) always have `>= 2` stops because every
+///   effect (including 0-step passive/continuous effects) contributes at least 1 stop.
+/// - Single-effect (or fallback) cards require `>= 2` visible playback frames so Prev/Next
+///   disable cleanly when there is `<= 1` total stop (0-step or 1-step single-effect cards).
+#[inline]
+pub(crate) fn has_any_navigable_board_step(
+    actionable_tabs: &[ActionableEffectTab],
+    scope: &ResolvedPlaythroughScope,
+) -> bool {
+    actionable_tabs.len() >= 2 || scope.visible_frames.len() >= 2
+}
+
+/// Resolves visible step indices and playback frames for a destination tab in `actionable_tabs`,
+/// preserving the user's stored modal branch choice identically to `resolve_effect_entry_selection`
+/// and `resolve_playthrough_scope`.
+fn resolve_tab_navigation_frames(
+    visual_steps: &[VisualStep],
+    tab: &ActionableEffectTab,
+    modal_group: Option<&ModalBranchGroup>,
+    stored_branch_choice: Option<ModalBranchSelection>,
+    card_id: u32,
+) -> (Vec<usize>, Vec<(usize, usize)>) {
+    let total_steps = visual_steps.len();
+    if tab.step_count == 0 || total_steps == 0 || tab.step_start >= total_steps {
+        return (Vec::new(), Vec::new());
+    }
+
+    let eff_start = tab.step_start;
+    let eff_end = tab
+        .step_start
+        .saturating_add(tab.step_count)
+        .min(total_steps);
+    let eff_len = eff_end.saturating_sub(eff_start);
+
+    let indices: Vec<usize> = match modal_group {
+        Some(group)
+            if group.intersects_range(eff_start, eff_len)
+                || group.block_span == Some(tab.block_span) =>
+        {
+            let preferred_branch = match stored_branch_choice {
+                Some((cid, len, chosen)) if cid == card_id && len == total_steps => chosen,
+                _ => group.default_selected(),
+            };
+            group.scoped_visible_step_indices(preferred_branch, eff_start, eff_end)
+        }
+        _ => (eff_start..eff_end).collect(),
+    };
+    let frames = build_scoped_visible_frames(visual_steps, &indices);
+    (indices, frames)
+}
+
+/// Computes the next/previous Board Playthrough destination, cycling across ALL effects
+/// (including 0-step passive/continuous effects) on multi-effect cards and wrapping cleanly around
+/// from the last stop of the last effect back to Effect 1 (and vice versa).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn resolve_cross_effect_step_target(
+    visual_steps: &[VisualStep],
+    actionable_tabs: &[ActionableEffectTab],
+    modal_group: Option<&ModalBranchGroup>,
+    scope: &ResolvedPlaythroughScope,
+    stored_branch_choice: Option<ModalBranchSelection>,
+    card_id: u32,
+    current_range_start: usize,
+    dir: StepNavDirection,
+) -> Option<CrossEffectStepTarget> {
+    // Single-effect card (or fallback card without `CardGist` tabs): cycle within active scope
+    // only when >= 2 frames exist.
+    if actionable_tabs.len() <= 1 {
+        if scope.visible_frames.len() <= 1 {
+            return None;
+        }
+        let cur_pos = scope
+            .visible_frames
+            .iter()
+            .position(|&(s, c)| current_range_start >= s && current_range_start < s + c)
+            .unwrap_or(0);
+        let (_, next_pos) =
+            step_across_effects(&[scope.visible_frames.len()], Some((0, Some(cur_pos))), dir)?;
+        let next_pos = next_pos?;
+        return Some(CrossEffectStepTarget {
+            tab_idx: scope.active_tab_idx,
+            effect_span: scope
+                .active_tab_idx
+                .and_then(|i| actionable_tabs.get(i))
+                .map(|t| t.block_span),
+            frame: Some(scope.visible_frames[next_pos]),
+            visible_indices: scope.visible_step_indices.clone(),
+            needs_playback_filter: scope.show_modal_tabs,
+        });
+    }
+
+    // Multi-effect card (including all-passive cards with `visual_steps.is_empty()`):
+    // Fast path when advancing within the currently active step-bearing tab avoids allocating
+    // frames for any sibling tab.
+    let n = actionable_tabs.len();
+    if let Some(cur_tab_idx) = scope.active_tab_idx.filter(|&i| i < n) {
+        let cur_len = scope.visible_frames.len();
+        if cur_len > 0 {
+            let cur_pos = scope
+                .visible_frames
+                .iter()
+                .position(|&(s, c)| current_range_start >= s && current_range_start < s + c)
+                .unwrap_or(0);
+            let next_in_tab = match dir {
+                StepNavDirection::Next if cur_pos + 1 < cur_len => Some(cur_pos + 1),
+                StepNavDirection::Prev if cur_pos > 0 => Some(cur_pos - 1),
+                _ => None,
+            };
+            if let Some(target_pos) = next_in_tab {
+                return Some(CrossEffectStepTarget {
+                    tab_idx: Some(cur_tab_idx),
+                    effect_span: Some(actionable_tabs[cur_tab_idx].block_span),
+                    frame: Some(scope.visible_frames[target_pos]),
+                    visible_indices: scope.visible_step_indices.clone(),
+                    needs_playback_filter: true,
+                });
+            }
+        }
+    }
+
+    // Crossing to the adjacent effect tab (wrapping cleanly from last -> first or first -> last):
+    // compute only the single destination tab's frames (O(1) in number of effects).
+    let target_tab_idx = match scope.active_tab_idx.filter(|&i| i < n) {
+        Some(cur_tab_idx) => match dir {
+            StepNavDirection::Next => (cur_tab_idx + 1) % n,
+            StepNavDirection::Prev => (cur_tab_idx + n - 1) % n,
+        },
+        None => match dir {
+            StepNavDirection::Next => 0,
+            StepNavDirection::Prev => n - 1,
+        },
+    };
+    let target_tab = &actionable_tabs[target_tab_idx];
+    let (visible_indices, frames) = resolve_tab_navigation_frames(
+        visual_steps,
+        target_tab,
+        modal_group,
+        stored_branch_choice,
+        card_id,
+    );
+    let target_frame = match dir {
+        StepNavDirection::Next => frames.first().copied(),
+        StepNavDirection::Prev => frames.last().copied(),
+    };
+    let modal_applies = modal_group.is_some_and(|g| {
+        g.intersects_range(
+            target_tab.step_start,
+            target_tab
+                .step_count
+                .min(visual_steps.len().saturating_sub(target_tab.step_start)),
+        )
+    });
+
+    Some(CrossEffectStepTarget {
+        tab_idx: Some(target_tab_idx),
+        effect_span: Some(target_tab.block_span),
+        frame: target_frame,
+        visible_indices,
+        needs_playback_filter: target_frame.is_some() || modal_applies,
+    })
+}
+
+/// Executes a cross-effect `◀ Prev` / `Next ▶` navigation step against live Dioxus signals
+/// (reading via `.peek()` so rapid key repeats never observe stale render-time captures).
+#[allow(clippy::too_many_arguments)]
+fn apply_cross_effect_step_navigation(
+    visual_steps: &[VisualStep],
+    actionable_tabs: &[ActionableEffectTab],
+    modal_group: Option<&ModalBranchGroup>,
+    card_id: u32,
+    dir: StepNavDirection,
+    mut is_playing: Signal<bool>,
+    mut active_effect_span: Option<Signal<Option<Span>>>,
+    mut branch_step_filter: Option<Signal<Option<Rc<[usize]>>>>,
+    user_branch_choice: Signal<Option<ModalBranchSelection>>,
+    mut active_step_idx: Signal<Option<usize>>,
+    mut active_step_range: Signal<(usize, usize)>,
+) -> bool {
+    let total_steps = visual_steps.len();
+    let cur_span = active_effect_span.and_then(|s| *s.peek());
+    let cur_range = *active_step_range.peek();
+    let cur_idx = *active_step_idx.peek();
+    let cur_branch = *user_branch_choice.peek();
+
+    let live_scope = resolve_playthrough_scope(
+        visual_steps,
+        actionable_tabs,
+        modal_group,
+        cur_span,
+        cur_range,
+        cur_idx,
+        cur_branch,
+        card_id,
+    );
+
+    let live_range_start = if total_steps == 0 || live_scope.visible_step_indices.is_empty() {
+        0
+    } else if cur_range.1 > 0
+        && cur_range.0 < total_steps
+        && live_scope
+            .visible_step_indices
+            .binary_search(&cur_range.0)
+            .is_ok()
+    {
+        cur_range.0
+    } else if let Some(idx) = cur_idx
+        .filter(|&i| i < total_steps && live_scope.visible_step_indices.binary_search(&i).is_ok())
+    {
+        idx
+    } else {
+        live_scope
+            .visible_frames
+            .first()
+            .map(|&(s, _)| s)
+            .unwrap_or(live_scope.visible_step_indices[0])
+    };
+
+    let Some(target) = resolve_cross_effect_step_target(
+        visual_steps,
+        actionable_tabs,
+        modal_group,
+        &live_scope,
+        cur_branch,
+        card_id,
+        live_range_start,
+        dir,
+    ) else {
+        return false;
+    };
+
+    is_playing.set(false);
+    if let Some(ref mut esig) = active_effect_span {
+        if target.effect_span.is_some() {
+            esig.set(target.effect_span);
+        }
+    }
+    if let Some(ref mut fsig) = branch_step_filter {
+        fsig.set(if target.needs_playback_filter {
+            Some(Rc::from(target.visible_indices))
+        } else {
+            None
+        });
+    }
+    if let Some(frame) = target.frame {
+        active_step_idx.set(Some(frame.0));
+        active_step_range.set(frame);
+    } else {
+        active_step_idx.set(None);
+        active_step_range.set((0, 0));
+    }
+    true
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct StepsPanelScrollState {
     card_id: u32,
@@ -9936,6 +10306,7 @@ pub fn DuelBoardView(
     let visible_frames_rc: Rc<[(usize, usize)]> = Rc::from(scope.visible_frames.as_slice());
     let visible_indices_rc: Rc<[usize]> = Rc::from(scope.visible_step_indices.as_slice());
     let needs_playback_filter = show_effect_accordion || scope.show_modal_tabs;
+    let has_navigable_steps = has_any_navigable_board_step(&actionable_tabs, &scope);
 
     let mut active_steps_body: Option<Element> = Some(rsx! {
         if scope.show_modal_tabs {
@@ -10236,40 +10607,28 @@ pub fn DuelBoardView(
                             class: "secondary-btn scrubber-btn",
                             id: "step-prev-btn",
                             r#type: "button",
-                            disabled: scope.visible_frames.is_empty(),
+                            disabled: !has_navigable_steps,
                             onclick: {
-                                let frames_prev = Rc::clone(&visible_frames_rc);
-                                let indices_prev = Rc::clone(&visible_indices_rc);
-                                let mut eff_sig = active_effect_span;
-                                let mut filter_sig = branch_step_filter;
+                                let steps_prev = Rc::clone(&visual_steps);
+                                let tabs_prev = Rc::clone(&actionable_tabs);
+                                let modal_prev = modal_group.clone();
+                                let eff_sig = active_effect_span;
+                                let filter_sig = branch_step_filter;
+                                let branch_choice_sig = user_branch_choice;
                                 move |_| {
-                                    if !frames_prev.is_empty() {
-                                        is_playing.set(false);
-                                        let cur_pos = frames_prev
-                                            .iter()
-                                            .position(|&(s, c)| range_start >= s && range_start < s + c)
-                                            .unwrap_or(0);
-                                        let prev_pos = if cur_pos == 0 {
-                                            frames_prev.len() - 1
-                                        } else {
-                                            cur_pos - 1
-                                        };
-                                        let r = frames_prev[prev_pos];
-                                        if let Some(ref mut esig) = eff_sig {
-                                            if active_tab_span.is_some() {
-                                                esig.set(active_tab_span);
-                                            }
-                                        }
-                                        if let Some(ref mut fsig) = filter_sig {
-                                            fsig.set(if needs_playback_filter {
-                                                Some(Rc::clone(&indices_prev))
-                                            } else {
-                                                None
-                                            });
-                                        }
-                                        active_step_idx.set(Some(r.0));
-                                        active_step_range.set(r);
-                                    }
+                                    apply_cross_effect_step_navigation(
+                                        &steps_prev,
+                                        &tabs_prev,
+                                        modal_prev.as_deref(),
+                                        card_id,
+                                        StepNavDirection::Prev,
+                                        is_playing,
+                                        eff_sig,
+                                        filter_sig,
+                                        branch_choice_sig,
+                                        active_step_idx,
+                                        active_step_range,
+                                    );
                                 }
                             },
                             "◀ Prev"
@@ -10318,36 +10677,28 @@ pub fn DuelBoardView(
                             class: "secondary-btn scrubber-btn",
                             id: "step-next-btn",
                             r#type: "button",
-                            disabled: scope.visible_frames.is_empty(),
+                            disabled: !has_navigable_steps,
                             onclick: {
-                                let frames_next = Rc::clone(&visible_frames_rc);
-                                let indices_next = Rc::clone(&visible_indices_rc);
-                                let mut eff_sig = active_effect_span;
-                                let mut filter_sig = branch_step_filter;
+                                let steps_next = Rc::clone(&visual_steps);
+                                let tabs_next = Rc::clone(&actionable_tabs);
+                                let modal_next = modal_group.clone();
+                                let eff_sig = active_effect_span;
+                                let filter_sig = branch_step_filter;
+                                let branch_choice_sig = user_branch_choice;
                                 move |_| {
-                                    if !frames_next.is_empty() {
-                                        is_playing.set(false);
-                                        let cur_pos = frames_next
-                                            .iter()
-                                            .position(|&(s, c)| range_start >= s && range_start < s + c)
-                                            .unwrap_or(0);
-                                        let next_pos = (cur_pos + 1) % frames_next.len();
-                                        let r = frames_next[next_pos];
-                                        if let Some(ref mut esig) = eff_sig {
-                                            if active_tab_span.is_some() {
-                                                esig.set(active_tab_span);
-                                            }
-                                        }
-                                        if let Some(ref mut fsig) = filter_sig {
-                                            fsig.set(if needs_playback_filter {
-                                                Some(Rc::clone(&indices_next))
-                                            } else {
-                                                None
-                                            });
-                                        }
-                                        active_step_idx.set(Some(r.0));
-                                        active_step_range.set(r);
-                                    }
+                                    apply_cross_effect_step_navigation(
+                                        &steps_next,
+                                        &tabs_next,
+                                        modal_next.as_deref(),
+                                        card_id,
+                                        StepNavDirection::Next,
+                                        is_playing,
+                                        eff_sig,
+                                        filter_sig,
+                                        branch_choice_sig,
+                                        active_step_idx,
+                                        active_step_range,
+                                    );
                                 }
                             },
                             "Next ▶"
@@ -40558,5 +40909,1089 @@ mod tests {
         assert_eq!(format_visible_step_count_pill(0), "Passive");
         assert_eq!(format_visible_step_count_pill(1), "1 step");
         assert_eq!(format_visible_step_count_pill(3), "3 steps");
+    }
+
+    #[test]
+    fn mounted_duel_board_renders_modal_branch_and_effect_accordion_tab_dom_contracts() {
+        use crate::components::card_hover_preview::tests::TestDom;
+        use crate::components::duel_board_aura::tests::compile_with_gist;
+        use dioxus::dioxus_core::VirtualDom;
+
+        #[derive(Clone)]
+        struct TabDomHarnessProps {
+            card_id: u32,
+            card_name: String,
+            card_type: CardType,
+            doc: Rc<CardDocument>,
+            gist: Rc<CardGist>,
+            steps: Rc<[VisualStep]>,
+            meta: Rc<CachedBoardMeta>,
+        }
+        impl PartialEq for TabDomHarnessProps {
+            fn eq(&self, other: &Self) -> bool {
+                self.card_id == other.card_id && Rc::ptr_eq(&self.steps, &other.steps)
+            }
+        }
+        #[component]
+        fn TabDomHarness(props: TabDomHarnessProps) -> Element {
+            let active_step_idx = use_signal(|| None::<usize>);
+            let active_step_range = use_signal(|| (0usize, 0usize));
+            let active_query = use_signal(|| None::<ActiveRequirementQuery>);
+            let is_playing = use_signal(|| false);
+            let active_effect_span = use_signal(|| None::<Span>);
+            let branch_step_filter = use_signal(|| None::<Rc<[usize]>>);
+            let modal_branch_choice = use_signal(|| None::<ModalBranchSelection>);
+
+            rsx! {
+                DuelBoardView {
+                    visual_steps: Rc::clone(&props.steps),
+                    active_step_idx,
+                    active_step_range,
+                    active_query,
+                    is_playing,
+                    card_id: props.card_id,
+                    card_name: props.card_name.clone(),
+                    card_type: Some(props.card_type),
+                    document: Some(Rc::clone(&props.doc)),
+                    gist: Some(Rc::clone(&props.gist)),
+                    board_meta: Some(Rc::clone(&props.meta)),
+                    active_effect_span: Some(active_effect_span),
+                    branch_step_filter: Some(branch_step_filter),
+                    modal_branch_choice: Some(modal_branch_choice),
+                    div {}
+                }
+            }
+        }
+
+        let render_board = |card_id: u32, name: &str, card_type: CardType, desc: &str| -> TestDom {
+            let (doc, gist, steps_vec) = compile_with_gist(name, desc, card_type);
+            let doc_rc = Rc::new(doc);
+            let gist_rc = Rc::new(gist);
+            let steps_rc: Rc<[VisualStep]> = Rc::from(steps_vec.into_boxed_slice());
+            let meta_rc = Rc::new(CachedBoardMeta {
+                modal_group: extract_modal_branch_group(Some(&doc_rc), &steps_rc).map(Rc::new),
+                actionable_tabs: Rc::from(
+                    derive_actionable_effect_tabs(Some(&gist_rc), steps_rc.len(), None)
+                        .into_boxed_slice(),
+                ),
+            });
+            let mut vdom = VirtualDom::new_with_props(
+                TabDomHarness,
+                TabDomHarnessProps {
+                    card_id,
+                    card_name: name.to_string(),
+                    card_type,
+                    doc: doc_rc,
+                    gist: gist_rc,
+                    steps: steps_rc,
+                    meta: meta_rc,
+                },
+            );
+            let mut dom = TestDom::new();
+            vdom.rebuild(&mut dom);
+            dom
+        };
+
+        let modal_tab_branch_indices = |dom: &TestDom| -> Vec<String> {
+            let tabs_root = dom
+                .find_by_attr(0, "id", Some("modal-branch-tabs"))
+                .into_iter()
+                .next()
+                .expect("#modal-branch-tabs must be rendered");
+            dom.find_by_attr(tabs_root, "role", Some("tab"))
+                .into_iter()
+                .map(|id| {
+                    dom.attr(id, "data-branch-idx")
+                        .expect("modal tab button must expose data-branch-idx")
+                        .to_string()
+                })
+                .collect()
+        };
+
+        // 1. Triple Tactics Talent (ExclusiveChoice, 3 branches): 3 rendered tabs -> "0", "1", "2"
+        let ttt_dom = render_board(
+            25311006,
+            "Triple Tactics Talent",
+            CardType::SPELL,
+            "If your opponent has activated a monster effect during your Main Phase this turn: Activate 1 of these effects;\n● Draw 2 cards.\n● Take control of 1 monster your opponent controls until the End Phase.\n● Look at your opponent's hand, and choose 1 card from it to shuffle into the Deck.\nYou can only activate 1 \"Triple Tactics Talent\" per turn.",
+        );
+        assert_eq!(modal_tab_branch_indices(&ttt_dom), vec!["0", "1", "2"]);
+
+        // 2. Agave Dragon (SequentialBullets, 4 bullets): 5 rendered tabs -> "all", "0".."3"
+        let agave_dom = render_board(
+            18319762,
+            "Agave Dragon",
+            CardType::MONSTER | CardType::LINK | CardType::EFFECT,
+            "2+ monsters, except Tokens\nIf this card is Link Summoned: You can apply these effects in sequence, depending on the Types of monsters in the GYs (skip over any that do not apply). You can only use this effect of \"Agave Dragon\" once per turn.\n● Inflict 100 damage to your opponent for each Dragon.\n● Gain 200 LP for each Dinosaur.\n● All monsters your opponent currently controls lose 300 ATK for each Sea Serpent.\n● This card gains 400 ATK for each Wyrm.",
+        );
+        assert_eq!(
+            modal_tab_branch_indices(&agave_dom),
+            vec!["all", "0", "1", "2", "3"]
+        );
+
+        // 3. Time Wizard (RngOutcome, 2 outcomes): 2 rendered tabs -> "0", "1"
+        let tw_dom = render_board(
+            71625222,
+            "Time Wizard",
+            CardType::MONSTER | CardType::EFFECT,
+            "Once per turn: You can toss a coin and call it. If you call it right, destroy all monsters your opponent controls. If you call it wrong, destroy as many monsters you control as possible, and if you do, take damage equal to half the total ATK those destroyed monsters had while face-up on the field.",
+        );
+        assert_eq!(modal_tab_branch_indices(&tw_dom), vec!["0", "1"]);
+
+        // 4. Red-Eyes Dark Dragoon (multi-effect non-modal): no #modal-branch-tabs,
+        //    #effect-accordion renders 4 button.effect-accordion-header tabs for Shift+1..4 fallback.
+        let dragoon_dom = render_board(
+            37818794,
+            "Red-Eyes Dark Dragoon",
+            CardType::MONSTER | CardType::FUSION | CardType::EFFECT,
+            "\"Dark Magician\" + \"Red-Eyes Black Dragon\" or 1 Dragon Effect Monster\nCannot be destroyed by card effects. Neither player can target this card with card effects. During your Main Phase: You can destroy 1 monster your opponent controls, and if you do, inflict damage to your opponent equal to that monster's original ATK. You can use this effect a number of times per turn up to the number of Normal Monsters used as Fusion Material for this card. Once per turn, when a card or effect is activated (Quick Effect): You can discard 1 card; negate the activation, and if you do, destroy that card, and if you do that, this card gains 1000 ATK.",
+        );
+        assert!(
+            dragoon_dom
+                .find_by_attr(0, "id", Some("modal-branch-tabs"))
+                .is_empty(),
+            "Non-modal card must not render #modal-branch-tabs"
+        );
+        let accordion_id = dragoon_dom
+            .find_by_attr(0, "id", Some("effect-accordion"))
+            .into_iter()
+            .next()
+            .expect("Multi-effect card must render #effect-accordion");
+        let header_count = dragoon_dom
+            .find_by_attr(accordion_id, "class", None)
+            .into_iter()
+            .filter(|&id| {
+                dragoon_dom.attr(id, "class").is_some_and(|c| {
+                    c.split_whitespace()
+                        .any(|tok| tok == "effect-accordion-header")
+                })
+            })
+            .count();
+        assert_eq!(
+            header_count, 4,
+            "Red-Eyes Dark Dragoon must render 4 .effect-accordion-header buttons inside #effect-accordion"
+        );
+    }
+
+    #[test]
+    fn cross_effect_step_cycling_abstract_traversal_and_roundtrip_invariants() {
+        // 1. Empty effects list never panics and returns None.
+        for dir in [StepNavDirection::Next, StepNavDirection::Prev] {
+            assert_eq!(step_across_effects(&[], None, dir), None);
+            assert_eq!(step_across_effects(&[], Some((0, None)), dir), None);
+            assert_eq!(step_across_effects(&[], Some((0, Some(0))), dir), None);
+        }
+
+        // 2. Full forward traversal, exact reverse backward traversal, and arbitrary-k round-trip
+        // invariants across diverse card effect shapes — including 0-step passive effects.
+        let shapes: &[(&str, &[usize])] = &[
+            ("single effect, 0 steps (passive)", &[0]),
+            ("single effect, 1 step", &[1]),
+            ("single effect, multi-step", &[4]),
+            ("multi-effect, all passive", &[0, 0, 0]),
+            ("multi-effect, all 1-step", &[1, 1, 1]),
+            ("multi-effect, varying step counts", &[2, 3, 1]),
+            ("leading passive effects (Dragoon shape)", &[0, 0, 1, 2]),
+            ("trailing passive effects", &[2, 1, 0, 0]),
+            ("interspersed passive effects", &[0, 2, 0, 1, 0, 3, 0]),
+        ];
+
+        for &(label, counts) in shapes {
+            let expected_forward: Vec<(usize, Option<usize>)> = counts
+                .iter()
+                .enumerate()
+                .flat_map(|(e, &c)| {
+                    if c == 0 {
+                        vec![(e, None)]
+                    } else {
+                        (0..c).map(|f| (e, Some(f))).collect()
+                    }
+                })
+                .collect();
+            let expected_len: usize = counts.iter().map(|&c| c.max(1)).sum();
+            assert_eq!(expected_forward.len(), expected_len);
+            let total = expected_forward.len();
+            let first = expected_forward[0];
+            let last = *expected_forward.last().unwrap();
+
+            // Forward cycle from first visits EVERY effect 0..N in order (including 0-step
+            // passive effects as `(e, None)`) and wraps from last stop of effect N-1 back to first.
+            let mut cur = first;
+            let mut visited_fwd = Vec::with_capacity(total);
+            for _ in 0..total {
+                visited_fwd.push(cur);
+                cur = step_across_effects(counts, Some(cur), StepNavDirection::Next)
+                    .expect("non-empty shape must always produce next stop");
+            }
+            assert_eq!(
+                visited_fwd, expected_forward,
+                "{label}: forward traversal order mismatch"
+            );
+            assert_eq!(
+                cur, first,
+                "{label}: forward traversal must wrap back to Effect 0's first stop after {total} presses"
+            );
+
+            // Backward cycle from first wraps immediately to last and visits every stop in exact reverse.
+            let prev_from_first = step_across_effects(counts, Some(first), StepNavDirection::Prev)
+                .expect("non-empty shape must produce prev stop");
+            assert_eq!(
+                prev_from_first, last,
+                "{label}: Prev from first must wrap to last stop of last effect"
+            );
+            let mut cur_rev = prev_from_first;
+            let mut visited_rev = Vec::with_capacity(total);
+            for _ in 0..total {
+                visited_rev.push(cur_rev);
+                cur_rev = step_across_effects(counts, Some(cur_rev), StepNavDirection::Prev)
+                    .expect("non-empty shape must produce prev stop");
+            }
+            let expected_rev: Vec<(usize, Option<usize>)> =
+                expected_forward.iter().copied().rev().collect();
+            assert_eq!(
+                visited_rev, expected_rev,
+                "{label}: backward traversal must be exact reverse order"
+            );
+            assert_eq!(cur_rev, last);
+
+            // Round-trip invariant: stepping Next `k` times then Prev `k` times always returns
+            // to the exact starting `(effect_idx, frame_idx)` for ALL starting stops (including passives).
+            for &start in &expected_forward {
+                for k in 0..=(total * 2 + 2) {
+                    let mut pos = start;
+                    for _ in 0..k {
+                        pos =
+                            step_across_effects(counts, Some(pos), StepNavDirection::Next).unwrap();
+                    }
+                    for _ in 0..k {
+                        pos =
+                            step_across_effects(counts, Some(pos), StepNavDirection::Prev).unwrap();
+                    }
+                    assert_eq!(
+                        pos, start,
+                        "{label}: Next({k}) + Prev({k}) failed round-trip from {start:?}"
+                    );
+                }
+            }
+
+            // Starting from `None` enters first stop of Effect 0 on Next and last stop of Effect N-1 on Prev.
+            assert_eq!(
+                step_across_effects(counts, None, StepNavDirection::Next),
+                Some(first)
+            );
+            assert_eq!(
+                step_across_effects(counts, None, StepNavDirection::Prev),
+                Some(last)
+            );
+        }
+
+        // 3. Explicit Red-Eyes Dark Dragoon shape trace: [0, 0, 1, 2]
+        let dragoon = &[0, 0, 1, 2];
+        assert_eq!(
+            step_across_effects(dragoon, Some((0, None)), StepNavDirection::Next),
+            Some((1, None))
+        );
+        assert_eq!(
+            step_across_effects(dragoon, Some((1, None)), StepNavDirection::Next),
+            Some((2, Some(0)))
+        );
+        assert_eq!(
+            step_across_effects(dragoon, Some((2, Some(0))), StepNavDirection::Next),
+            Some((3, Some(0)))
+        );
+        assert_eq!(
+            step_across_effects(dragoon, Some((3, Some(0))), StepNavDirection::Next),
+            Some((3, Some(1)))
+        );
+        assert_eq!(
+            step_across_effects(dragoon, Some((3, Some(1))), StepNavDirection::Next),
+            Some((0, None))
+        );
+        assert_eq!(
+            step_across_effects(dragoon, Some((0, None)), StepNavDirection::Prev),
+            Some((3, Some(1)))
+        );
+        assert_eq!(
+            step_across_effects(dragoon, Some((2, Some(0))), StepNavDirection::Prev),
+            Some((1, None))
+        );
+        assert_eq!(
+            step_across_effects(dragoon, Some((1, None)), StepNavDirection::Prev),
+            Some((0, None))
+        );
+
+        // 4. Out-of-bounds frame_idx clamps safely without panicking.
+        assert_eq!(
+            step_across_effects(&[2, 3], Some((0, Some(99))), StepNavDirection::Next),
+            Some((1, Some(0)))
+        );
+        assert_eq!(
+            step_across_effects(&[2, 3], Some((0, Some(99))), StepNavDirection::Prev),
+            Some((0, Some(1)))
+        );
+    }
+
+    #[test]
+    fn cross_effect_step_cycling_compiled_modern_psct_cards_and_vdom_sync() {
+        use crate::components::card_hover_preview::tests::TestDom;
+        use crate::components::duel_board_aura::tests::compile_with_gist;
+        use dioxus::dioxus_core::VirtualDom;
+        use std::cell::RefCell;
+
+        // Helper that simulates repeated cross-effect stepping on a compiled multi-effect card and
+        // verifies ALL effects (including 0-step passives) are visited in order, exact reverse
+        // traversal, and agreement with `step_across_effects`.
+        fn assert_card_cross_effect_cycle(
+            name: &str,
+            desc: &str,
+            card_type: CardType,
+            card_id: u32,
+            forced_branch: Option<Option<usize>>,
+        ) -> Vec<(usize, Option<(usize, usize)>)> {
+            let (doc, gist, steps) = compile_with_gist(name, desc, card_type);
+            let modal_group = extract_modal_branch_group(Some(&doc), &steps);
+            let tabs =
+                derive_actionable_effect_tabs(Some(&gist), steps.len(), modal_group.as_ref());
+            assert!(
+                tabs.len() >= 2,
+                "{name} must produce >= 2 actionable_tabs, got {}",
+                tabs.len()
+            );
+
+            let stored_branch: Option<ModalBranchSelection> =
+                forced_branch.map(|b| (card_id, steps.len(), b));
+
+            // Expected stop count = sum(max(1, frames_in_tab_i)) across ALL tabs.
+            let frame_counts: Vec<usize> = tabs
+                .iter()
+                .map(|tab| {
+                    resolve_tab_navigation_frames(
+                        &steps,
+                        tab,
+                        modal_group.as_ref(),
+                        stored_branch,
+                        card_id,
+                    )
+                    .1
+                    .len()
+                })
+                .collect();
+            let expected_total_stops: usize = frame_counts.iter().map(|&c| c.max(1)).sum();
+
+            // Start on Effect 0 (whether passive or step-bearing).
+            let mut active_span = Some(tabs[0].block_span);
+            let init_scope = resolve_playthrough_scope(
+                &steps,
+                &tabs,
+                modal_group.as_ref(),
+                active_span,
+                (0, 0),
+                None,
+                stored_branch,
+                card_id,
+            );
+            let mut active_frame: Option<(usize, usize)> =
+                init_scope.visible_frames.first().copied();
+            let mut active_idx: Option<usize> = active_frame.map(|(s, _)| s);
+
+            let start_state = (0usize, active_frame);
+            let mut visited = vec![start_state];
+
+            // Advance forward until we wrap back to Effect 0's start_state.
+            for _ in 0..(expected_total_stops + 4) {
+                let scope = resolve_playthrough_scope(
+                    &steps,
+                    &tabs,
+                    modal_group.as_ref(),
+                    active_span,
+                    active_frame.unwrap_or((0, 0)),
+                    active_idx,
+                    stored_branch,
+                    card_id,
+                );
+                assert!(
+                    has_any_navigable_board_step(&tabs, &scope),
+                    "{name}: every stop on a multi-effect card must keep Prev/Next enabled"
+                );
+                let target = resolve_cross_effect_step_target(
+                    &steps,
+                    &tabs,
+                    modal_group.as_ref(),
+                    &scope,
+                    stored_branch,
+                    card_id,
+                    active_frame.map_or(0, |(s, _)| s),
+                    StepNavDirection::Next,
+                )
+                .expect("cross-effect Next must resolve");
+                active_span = target.effect_span;
+                active_frame = target.frame;
+                active_idx = active_frame.map(|(s, _)| s);
+                let state = (target.tab_idx.unwrap(), active_frame);
+                if state == start_state {
+                    break;
+                }
+                visited.push(state);
+            }
+
+            assert_eq!(
+                visited.len(),
+                expected_total_stops,
+                "{name}: forward cycle length must equal sum(max(1, frames_i)), frame_counts={frame_counts:?}, visited={visited:?}"
+            );
+
+            // Must visit EVERY effect tab 0..tabs.len() in non-decreasing order (including 0-step passives).
+            let visited_effect_order: Vec<usize> = {
+                let mut deduped = Vec::new();
+                for &(t, _) in &visited {
+                    if deduped.last().copied() != Some(t) {
+                        deduped.push(t);
+                    }
+                }
+                deduped
+            };
+            let expected_effect_order: Vec<usize> = (0..tabs.len()).collect();
+            assert_eq!(
+                visited_effect_order, expected_effect_order,
+                "{name}: forward cycling must visit every effect tab 0..N in order without skipping passives"
+            );
+
+            // Stepping backward `visited.len()` times from start_state must revisit in exact reverse.
+            let mut rev_visited = Vec::with_capacity(visited.len());
+            for _ in 0..visited.len() {
+                let scope = resolve_playthrough_scope(
+                    &steps,
+                    &tabs,
+                    modal_group.as_ref(),
+                    active_span,
+                    active_frame.unwrap_or((0, 0)),
+                    active_idx,
+                    stored_branch,
+                    card_id,
+                );
+                let target = resolve_cross_effect_step_target(
+                    &steps,
+                    &tabs,
+                    modal_group.as_ref(),
+                    &scope,
+                    stored_branch,
+                    card_id,
+                    active_frame.map_or(0, |(s, _)| s),
+                    StepNavDirection::Prev,
+                )
+                .expect("cross-effect Prev must resolve");
+                active_span = target.effect_span;
+                active_frame = target.frame;
+                active_idx = active_frame.map(|(s, _)| s);
+                rev_visited.push((target.tab_idx.unwrap(), active_frame));
+            }
+            let expected_rev: Vec<(usize, Option<(usize, usize)>)> =
+                visited.iter().copied().rev().collect();
+            assert_eq!(
+                rev_visited, expected_rev,
+                "{name}: backward cross-effect cycle must be exact reverse of forward cycle"
+            );
+
+            visited
+        }
+
+        // A. Red-Eyes Dark Dragoon (Effect ① passive, Effect ② passive, Effect ③ active, Effect ④ active)
+        let dragoon_desc = "\"Dark Magician\" + \"Red-Eyes Black Dragon\" or 1 Dragon Effect Monster\nCannot be destroyed by card effects. Neither player can target this card with card effects. During your Main Phase: You can destroy 1 monster your opponent controls, and if you do, inflict damage to your opponent equal to that monster's original ATK. You can use this effect a number of times per turn up to the number of Normal Monsters used as Fusion Material for this card. Once per turn, when a card or effect is activated (Quick Effect): You can discard 1 card; negate the activation, and if you do, destroy that card, and if you do that, this card gains 1000 ATK.";
+        let dragoon_visited = assert_card_cross_effect_cycle(
+            "Red-Eyes Dark Dragoon",
+            dragoon_desc,
+            CardType::MONSTER | CardType::FUSION | CardType::EFFECT,
+            37818794,
+            None,
+        );
+        assert_eq!(
+            dragoon_visited[0],
+            (0, None),
+            "Dragoon must visit passive Effect ①"
+        );
+        assert_eq!(
+            dragoon_visited[1],
+            (1, None),
+            "Dragoon must visit passive Effect ②"
+        );
+        assert_eq!(dragoon_visited[2].0, 2, "Dragoon must visit Effect ③");
+        assert!(dragoon_visited[2].1.is_some());
+        assert_eq!(
+            dragoon_visited.last().unwrap().0,
+            3,
+            "Dragoon must end cycle on Effect ④ before wrapping to Effect ①"
+        );
+        assert!(dragoon_visited.last().unwrap().1.is_some());
+
+        // B. Dingirsu, the Orcust of the Evening Star (0-step Inherent + modal On Summon + Continuous)
+        let dingirsu_desc = "2 Level 8 monsters\nYou can only Special Summon \"Dingirsu, the Orcust of the Evening Star(s)\" once per turn. You can also Xyz Summon this card by using an \"Orcust\" Link Monster you control as material. If this card is Special Summoned: You can activate 1 of these effects;\n● Send 1 card your opponent controls to the GY.\n● Attach 1 of your banished Machine monsters to this card as material.\nIf a card(s) you control would be destroyed by battle or card effect, you can detach 1 material from this card instead.";
+        let ding_b0 = assert_card_cross_effect_cycle(
+            "Dingirsu (Branch 0)",
+            dingirsu_desc,
+            CardType::MONSTER | CardType::XYZ | CardType::EFFECT,
+            93854893,
+            Some(Some(0)),
+        );
+        let ding_b1 = assert_card_cross_effect_cycle(
+            "Dingirsu (Branch 1)",
+            dingirsu_desc,
+            CardType::MONSTER | CardType::XYZ | CardType::EFFECT,
+            93854893,
+            Some(Some(1)),
+        );
+        assert_ne!(
+            ding_b0, ding_b1,
+            "Switching Dingirsu's modal branch must visit that branch's step during cross-effect cycling"
+        );
+
+        // C. Dragonroid (Effect ① GY + Effect ② modal Search [2 steps] vs Chain Protection [1 step])
+        let dragonroid_desc = "Once per turn, if this card is in your GY: You can make this card become a Dragon monster while in the GY, until the end of this turn. You can discard this card, then activate 1 of these effects;\n● Add 1 non-WIND \"roid\" monster from your Deck to your hand.\n● This turn, the activation of your cards and effects that include an effect that Fusion Summons a Fusion Monster cannot be negated, also your opponent cannot activate cards or effects when a monster is Fusion Summoned this way.\nYou can only use this effect of \"Dragonroid\" once per turn.";
+        let drag_b0 = assert_card_cross_effect_cycle(
+            "Dragonroid (Branch 0)",
+            dragonroid_desc,
+            CardType::MONSTER | CardType::EFFECT,
+            9069157,
+            Some(Some(0)),
+        );
+        let drag_b1 = assert_card_cross_effect_cycle(
+            "Dragonroid (Branch 1)",
+            dragonroid_desc,
+            CardType::MONSTER | CardType::EFFECT,
+            9069157,
+            Some(Some(1)),
+        );
+        assert!(
+            drag_b0.len() > drag_b1.len(),
+            "Dragonroid Branch 0 (Discard + Search) must have more frames than Branch 1 (Discard only)"
+        );
+
+        // D. All-passive multi-effect card (0 visual steps, >= 2 passive effects):
+        // Prev/Next stay enabled and cycle cleanly through every passive effect tab.
+        let field_barrier_desc = "Field Spells on the field cannot be destroyed. Neither player can activate a new Field Spell Card. You can only control 1 \"Field Barrier\".";
+        let (_fb_doc, fb_gist, fb_steps) = compile_with_gist(
+            "Field Barrier",
+            field_barrier_desc,
+            CardType::SPELL | CardType::CONTINUOUS,
+        );
+        assert!(
+            fb_steps.is_empty(),
+            "Field Barrier expected 0 visual steps for all-passive multi-effect test, got {}",
+            fb_steps.len()
+        );
+        let fb_tabs = derive_actionable_effect_tabs(Some(&fb_gist), fb_steps.len(), None);
+        assert!(
+            fb_tabs.len() >= 2,
+            "Field Barrier must have >= 2 passive effect tabs, got {}",
+            fb_tabs.len()
+        );
+        let fb_visited = assert_card_cross_effect_cycle(
+            "Field Barrier",
+            field_barrier_desc,
+            CardType::SPELL | CardType::CONTINUOUS,
+            7153114,
+            None,
+        );
+        assert_eq!(fb_visited.len(), fb_tabs.len());
+        assert!(
+            fb_visited.iter().all(|(_, f)| f.is_none()),
+            "All-passive multi-effect card must cycle cleanly across every passive tab with frame = None"
+        );
+
+        // E. Single-effect boundary contracts: 0-step passive & 1-step disable Prev/Next;
+        // multi-step single-effect enables Prev/Next and cycles all frames.
+        let (_bs_doc, bs_gist, bs_steps) = compile_with_gist(
+            "Barrier Statue of the Stormwinds",
+            "Neither player can Special Summon monsters, except WIND monsters.",
+            CardType::MONSTER | CardType::EFFECT,
+        );
+        let bs_tabs = derive_actionable_effect_tabs(Some(&bs_gist), bs_steps.len(), None);
+        let bs_scope = resolve_playthrough_scope(
+            &bs_steps,
+            &bs_tabs,
+            None,
+            None,
+            (0, 0),
+            None,
+            None,
+            73356503,
+        );
+        assert_eq!(bs_tabs.len(), 1);
+        assert!(bs_steps.is_empty());
+        assert!(
+            !has_any_navigable_board_step(&bs_tabs, &bs_scope),
+            "Single-effect 0-step passive card (<= 1 total stop) must disable Prev/Next"
+        );
+        assert_eq!(
+            resolve_cross_effect_step_target(
+                &bs_steps,
+                &bs_tabs,
+                None,
+                &bs_scope,
+                None,
+                73356503,
+                0,
+                StepNavDirection::Next
+            ),
+            None
+        );
+
+        let (_pg_doc, pg_gist, pg_steps) =
+            compile_with_gist("Pot of Greed", "Draw 2 cards.", CardType::SPELL);
+        let pg_tabs = derive_actionable_effect_tabs(Some(&pg_gist), pg_steps.len(), None);
+        let pg_scope = resolve_playthrough_scope(
+            &pg_steps,
+            &pg_tabs,
+            None,
+            None,
+            (0, 1),
+            Some(0),
+            None,
+            55144522,
+        );
+        assert_eq!(pg_tabs.len(), 1);
+        assert_eq!(pg_scope.visible_frames.len(), 1);
+        assert!(
+            !has_any_navigable_board_step(&pg_tabs, &pg_scope),
+            "Single-effect 1-step card (<= 1 total stop) must disable Prev/Next"
+        );
+        assert_eq!(
+            resolve_cross_effect_step_target(
+                &pg_steps,
+                &pg_tabs,
+                None,
+                &pg_scope,
+                None,
+                55144522,
+                0,
+                StepNavDirection::Next
+            ),
+            None
+        );
+
+        let (_ash_doc, ash_gist, ash_steps) = compile_with_gist(
+            "Ash Blossom & Joyous Spring",
+            "When a card or effect is activated that includes any of these effects (Quick Effect): You can discard this card; negate that effect.\n● Add a card from the Deck to the hand.\n● Special Summon from the Deck.\n● Send a card from the Deck to the GY.\nYou can only use this effect of \"Ash Blossom & Joyous Spring\" once per turn.",
+            CardType::MONSTER | CardType::TUNER | CardType::EFFECT,
+        );
+        let ash_tabs = derive_actionable_effect_tabs(Some(&ash_gist), ash_steps.len(), None);
+        let ash_scope = resolve_playthrough_scope(
+            &ash_steps,
+            &ash_tabs,
+            None,
+            None,
+            (0, 1),
+            Some(0),
+            None,
+            14558127,
+        );
+        assert!(ash_scope.visible_frames.len() >= 2);
+        assert!(
+            has_any_navigable_board_step(&ash_tabs, &ash_scope),
+            "Single-effect multi-step card (Ash Blossom) must keep Prev/Next enabled"
+        );
+        let ash_next = resolve_cross_effect_step_target(
+            &ash_steps,
+            &ash_tabs,
+            None,
+            &ash_scope,
+            None,
+            14558127,
+            ash_scope.visible_frames[0].0,
+            StepNavDirection::Next,
+        )
+        .expect("Ash Blossom Next must advance to frame 1");
+        assert_eq!(ash_next.frame, Some(ash_scope.visible_frames[1]));
+
+        // F. Mounted Dioxus VDOM check: Red-Eyes Dark Dragoon full cycle across ALL 4 effects
+        // Effect ① (passive) -> Effect ② (passive) -> Effect ③ -> Effect ④ frames -> wraps back to
+        // Effect ① (clearing active_step_idx, active_step_range, branch_step_filter cleanly!).
+        let (doc, gist, steps) = compile_with_gist(
+            "Red-Eyes Dark Dragoon",
+            dragoon_desc,
+            CardType::MONSTER | CardType::FUSION | CardType::EFFECT,
+        );
+        let doc_rc = Rc::new(doc);
+        let gist_rc = Rc::new(gist);
+        let steps_rc: Rc<[VisualStep]> = Rc::from(steps.into_boxed_slice());
+        let meta_rc = Rc::new(CachedBoardMeta {
+            modal_group: extract_modal_branch_group(Some(&doc_rc), &steps_rc).map(Rc::new),
+            actionable_tabs: Rc::from(
+                derive_actionable_effect_tabs(Some(&gist_rc), steps_rc.len(), None)
+                    .into_boxed_slice(),
+            ),
+        });
+        let tab_spans: Vec<Span> = meta_rc
+            .actionable_tabs
+            .iter()
+            .map(|t| t.block_span)
+            .collect();
+        assert_eq!(tab_spans.len(), 4);
+
+        type StepTriggerFn = Box<dyn Fn(StepNavDirection) -> bool>;
+        #[derive(Clone)]
+        struct CrossNavHarnessProps {
+            doc: Rc<CardDocument>,
+            gist: Rc<CardGist>,
+            steps: Rc<[VisualStep]>,
+            meta: Rc<CachedBoardMeta>,
+            initial_span: Span,
+            trigger: Rc<RefCell<Option<StepTriggerFn>>>,
+            out_span: Rc<RefCell<Option<Span>>>,
+            out_idx: Rc<RefCell<Option<usize>>>,
+            out_range: Rc<RefCell<(usize, usize)>>,
+            out_filter: Rc<RefCell<Option<Rc<[usize]>>>>,
+        }
+        impl PartialEq for CrossNavHarnessProps {
+            fn eq(&self, other: &Self) -> bool {
+                Rc::ptr_eq(&self.steps, &other.steps) && self.initial_span == other.initial_span
+            }
+        }
+        #[component]
+        fn CrossNavHarness(props: CrossNavHarnessProps) -> Element {
+            let active_step_idx = use_signal(|| None::<usize>);
+            let active_step_range = use_signal(|| (0usize, 0usize));
+            let active_query = use_signal(|| None::<ActiveRequirementQuery>);
+            let is_playing = use_signal(|| true);
+            let active_effect_span = use_signal(|| Some(props.initial_span));
+            let branch_step_filter = use_signal(|| None::<Rc<[usize]>>);
+            let modal_branch_choice = use_signal(|| None::<ModalBranchSelection>);
+
+            *props.out_span.borrow_mut() = active_effect_span();
+            *props.out_idx.borrow_mut() = active_step_idx();
+            *props.out_range.borrow_mut() = active_step_range();
+            *props.out_filter.borrow_mut() = branch_step_filter();
+
+            let steps_cb = Rc::clone(&props.steps);
+            let tabs_cb = Rc::clone(&props.meta.actionable_tabs);
+            let modal_cb = props.meta.modal_group.clone();
+            *props.trigger.borrow_mut() = Some(Box::new(move |dir| {
+                apply_cross_effect_step_navigation(
+                    &steps_cb,
+                    &tabs_cb,
+                    modal_cb.as_deref(),
+                    37818794,
+                    dir,
+                    is_playing,
+                    Some(active_effect_span),
+                    Some(branch_step_filter),
+                    modal_branch_choice,
+                    active_step_idx,
+                    active_step_range,
+                )
+            }));
+
+            rsx! {
+                DuelBoardView {
+                    visual_steps: Rc::clone(&props.steps),
+                    active_step_idx,
+                    active_step_range,
+                    active_query,
+                    is_playing,
+                    card_id: 37818794,
+                    card_name: "Red-Eyes Dark Dragoon".to_string(),
+                    card_type: Some(CardType::MONSTER | CardType::FUSION | CardType::EFFECT),
+                    document: Some(Rc::clone(&props.doc)),
+                    gist: Some(Rc::clone(&props.gist)),
+                    board_meta: Some(Rc::clone(&props.meta)),
+                    active_effect_span: Some(active_effect_span),
+                    branch_step_filter: Some(branch_step_filter),
+                    modal_branch_choice: Some(modal_branch_choice),
+                    div {}
+                }
+            }
+        }
+
+        let trigger: Rc<RefCell<Option<StepTriggerFn>>> = Rc::new(RefCell::new(None));
+        let out_span = Rc::new(RefCell::new(None));
+        let out_idx = Rc::new(RefCell::new(None));
+        let out_range = Rc::new(RefCell::new((0usize, 0usize)));
+        let out_filter = Rc::new(RefCell::new(None));
+        let mut vdom = VirtualDom::new_with_props(
+            CrossNavHarness,
+            CrossNavHarnessProps {
+                doc: doc_rc,
+                gist: gist_rc,
+                steps: steps_rc,
+                meta: meta_rc,
+                initial_span: tab_spans[0],
+                trigger: Rc::clone(&trigger),
+                out_span: Rc::clone(&out_span),
+                out_idx: Rc::clone(&out_idx),
+                out_range: Rc::clone(&out_range),
+                out_filter: Rc::clone(&out_filter),
+            },
+        );
+        let mut dom = TestDom::new();
+        vdom.rebuild(&mut dom);
+
+        let is_disabled = |dom_ref: &TestDom, id: usize| {
+            matches!(dom_ref.attr(id, "disabled"), Some("true" | ""))
+        };
+        let prev_btn = dom.find_by_attr(0, "id", Some("step-prev-btn"))[0];
+        let next_btn = dom.find_by_attr(0, "id", Some("step-next-btn"))[0];
+        let play_btn = dom.find_by_attr(0, "id", Some("play-all-steps-btn"))[0];
+        assert!(!is_disabled(&dom, prev_btn));
+        assert!(!is_disabled(&dom, next_btn));
+        assert!(is_disabled(&dom, play_btn));
+
+        // 1. Next from passive Effect ① -> lands on passive Effect ② (NOT skipping to Effect ③!)
+        assert!((trigger.borrow().as_ref().unwrap())(StepNavDirection::Next));
+        vdom.render_immediate(&mut dom);
+        assert_eq!(*out_span.borrow(), Some(tab_spans[1]));
+        assert_eq!(*out_idx.borrow(), None);
+        assert_eq!(*out_range.borrow(), (0, 0));
+        assert!(out_filter.borrow().is_none());
+        let play_btn_e2 = dom.find_by_attr(0, "id", Some("play-all-steps-btn"))[0];
+        assert!(is_disabled(&dom, play_btn_e2));
+
+        // 2. Next from passive Effect ② -> enters Effect ③ (frame 0), enabling #play-all-steps-btn
+        assert!((trigger.borrow().as_ref().unwrap())(StepNavDirection::Next));
+        vdom.render_immediate(&mut dom);
+        assert_eq!(*out_span.borrow(), Some(tab_spans[2]));
+        assert!(out_idx.borrow().is_some());
+        assert!(out_range.borrow().1 > 0);
+        let play_btn_e3 = dom.find_by_attr(0, "id", Some("play-all-steps-btn"))[0];
+        assert!(!is_disabled(&dom, play_btn_e3));
+
+        // 3. Step Next through the rest of Effect ③ and Effect ④ until wrapping back to Effect ①!
+        let remaining_to_wrap = dragoon_visited.len() - 2;
+        for _ in 0..remaining_to_wrap {
+            assert!((trigger.borrow().as_ref().unwrap())(StepNavDirection::Next));
+            vdom.render_immediate(&mut dom);
+        }
+        assert_eq!(
+            *out_span.borrow(),
+            Some(tab_spans[0]),
+            "Last step of Effect ④ MUST wrap back to Effect ① (not Effect ③!)"
+        );
+        assert_eq!(
+            *out_idx.borrow(),
+            None,
+            "Wrapping onto passive Effect ① must clear active_step_idx"
+        );
+        assert_eq!(
+            *out_range.borrow(),
+            (0, 0),
+            "Wrapping onto passive Effect ① must clear active_step_range"
+        );
+        assert!(
+            out_filter.borrow().is_none(),
+            "Wrapping onto passive Effect ① must clear branch_step_filter"
+        );
+        let play_btn_wrapped = dom.find_by_attr(0, "id", Some("play-all-steps-btn"))[0];
+        assert!(is_disabled(&dom, play_btn_wrapped));
+
+        // 4. Prev from passive Effect ① -> wraps directly back to Effect ④'s last step!
+        assert!((trigger.borrow().as_ref().unwrap())(StepNavDirection::Prev));
+        vdom.render_immediate(&mut dom);
+        assert_eq!(*out_span.borrow(), Some(tab_spans[3]));
+        assert_eq!(
+            *out_range.borrow(),
+            dragoon_visited.last().unwrap().1.unwrap()
+        );
+        assert_eq!(
+            *out_idx.borrow(),
+            Some(dragoon_visited.last().unwrap().1.unwrap().0)
+        );
+    }
+
+    #[test]
+    fn cross_effect_step_navigation_into_zero_step_modal_branch_matches_accordion_and_use_effect() {
+        use crate::components::card_hover_preview::tests::TestDom;
+        use crate::components::duel_board_aura::tests::compile_with_gist;
+        use dioxus::dioxus_core::VirtualDom;
+        use std::cell::RefCell;
+
+        let card_id = 99990001u32;
+        let card_type = CardType::MONSTER | CardType::EFFECT;
+        let desc = "During your Main Phase: You can activate 1 of these effects.\n● Destroy 1 monster your opponent controls.\n● This card cannot be destroyed by battle this turn.\nIf this card is sent to the GY: You can draw 1 card.";
+        let (doc, gist, steps_vec) = compile_with_gist("Modal Passive Test", desc, card_type);
+        let doc_rc = Rc::new(doc);
+        let gist_rc = Rc::new(gist);
+        let steps_rc: Rc<[VisualStep]> = Rc::from(steps_vec.into_boxed_slice());
+        let modal_group = extract_modal_branch_group(Some(&doc_rc), &steps_rc)
+            .map(Rc::new)
+            .expect("Modal Passive Test must extract a ModalBranchGroup");
+        let passive_branch_idx = modal_group
+            .branches
+            .iter()
+            .position(|b| b.step_indices.is_empty())
+            .expect("Must find a 0-step passive modal branch");
+        let tabs = derive_actionable_effect_tabs(Some(&gist_rc), steps_rc.len(), None);
+        assert_eq!(tabs.len(), 2, "Expected modal effect + GY draw effect");
+        let modal_tab_idx = tabs
+            .iter()
+            .position(|t| modal_group.intersects_range(t.step_start, t.step_count))
+            .expect("Must locate modal tab");
+        let other_tab_idx = 1 - modal_tab_idx;
+
+        let persisted_passive_branch: Option<ModalBranchSelection> =
+            Some((card_id, steps_rc.len(), Some(passive_branch_idx)));
+        let other_scope = resolve_playthrough_scope(
+            &steps_rc,
+            &tabs,
+            Some(&modal_group),
+            Some(tabs[other_tab_idx].block_span),
+            (tabs[other_tab_idx].step_start, 1),
+            Some(tabs[other_tab_idx].step_start),
+            persisted_passive_branch,
+            card_id,
+        );
+
+        // Pure resolver contract: crossing into a modal tab whose selected branch has 0 visual
+        // steps must still set `needs_playback_filter = true` with empty `visible_indices` so
+        // `branch_step_filter` receives `Some(Rc::from([]))`, matching `apply_effect_accordion_selection`.
+        for dir in [StepNavDirection::Next, StepNavDirection::Prev] {
+            let target = resolve_cross_effect_step_target(
+                &steps_rc,
+                &tabs,
+                Some(&modal_group),
+                &other_scope,
+                persisted_passive_branch,
+                card_id,
+                tabs[other_tab_idx].step_start,
+                dir,
+            )
+            .expect("Crossing into 0-step modal branch must resolve");
+            assert_eq!(target.tab_idx, Some(modal_tab_idx));
+            assert_eq!(target.frame, None);
+            assert!(target.visible_indices.is_empty());
+            assert!(
+                target.needs_playback_filter,
+                "0-step branch inside a ModalBranchGroup must keep needs_playback_filter = true"
+            );
+        }
+
+        // Mounted DuelBoardView VDOM contract: immediately after `apply_cross_effect_step_navigation`
+        // (before `use_effect` runs) AND after `vdom.render_immediate`, `branch_step_filter` is
+        // `Some([])` — matching `apply_effect_accordion_selection` with zero redundant signal flip.
+        type TriggerAndPeekFn = Box<dyn Fn(StepNavDirection) -> (bool, Option<Rc<[usize]>>)>;
+        #[derive(Clone)]
+        struct ZeroStepModalHarnessProps {
+            card_id: u32,
+            card_type: CardType,
+            doc: Rc<CardDocument>,
+            gist: Rc<CardGist>,
+            steps: Rc<[VisualStep]>,
+            meta: Rc<CachedBoardMeta>,
+            initial_span: Span,
+            initial_step: usize,
+            initial_branch: Option<ModalBranchSelection>,
+            trigger: Rc<RefCell<Option<TriggerAndPeekFn>>>,
+            out_filter: Rc<RefCell<Option<Rc<[usize]>>>>,
+            out_span: Rc<RefCell<Option<Span>>>,
+            out_idx: Rc<RefCell<Option<usize>>>,
+            out_range: Rc<RefCell<(usize, usize)>>,
+        }
+        impl PartialEq for ZeroStepModalHarnessProps {
+            fn eq(&self, other: &Self) -> bool {
+                self.card_id == other.card_id && Rc::ptr_eq(&self.steps, &other.steps)
+            }
+        }
+        #[component]
+        fn ZeroStepModalHarness(props: ZeroStepModalHarnessProps) -> Element {
+            let active_step_idx = use_signal(|| Some(props.initial_step));
+            let active_step_range = use_signal(|| (props.initial_step, 1usize));
+            let active_query = use_signal(|| None::<ActiveRequirementQuery>);
+            let is_playing = use_signal(|| false);
+            let active_effect_span = use_signal(|| Some(props.initial_span));
+            let branch_step_filter = use_signal(|| None::<Rc<[usize]>>);
+            let modal_branch_choice = use_signal(|| props.initial_branch);
+
+            *props.out_filter.borrow_mut() = branch_step_filter();
+            *props.out_span.borrow_mut() = active_effect_span();
+            *props.out_idx.borrow_mut() = active_step_idx();
+            *props.out_range.borrow_mut() = active_step_range();
+
+            let steps_cb = Rc::clone(&props.steps);
+            let tabs_cb = Rc::clone(&props.meta.actionable_tabs);
+            let modal_cb = props.meta.modal_group.clone();
+            let cid = props.card_id;
+            *props.trigger.borrow_mut() = Some(Box::new(move |dir| {
+                let ok = apply_cross_effect_step_navigation(
+                    &steps_cb,
+                    &tabs_cb,
+                    modal_cb.as_deref(),
+                    cid,
+                    dir,
+                    is_playing,
+                    Some(active_effect_span),
+                    Some(branch_step_filter),
+                    modal_branch_choice,
+                    active_step_idx,
+                    active_step_range,
+                );
+                (ok, branch_step_filter.peek().clone())
+            }));
+
+            rsx! {
+                DuelBoardView {
+                    visual_steps: Rc::clone(&props.steps),
+                    active_step_idx,
+                    active_step_range,
+                    active_query,
+                    is_playing,
+                    card_id: props.card_id,
+                    card_name: "Modal Passive Test".to_string(),
+                    card_type: Some(props.card_type),
+                    document: Some(Rc::clone(&props.doc)),
+                    gist: Some(Rc::clone(&props.gist)),
+                    board_meta: Some(Rc::clone(&props.meta)),
+                    active_effect_span: Some(active_effect_span),
+                    branch_step_filter: Some(branch_step_filter),
+                    modal_branch_choice: Some(modal_branch_choice),
+                    div {}
+                }
+            }
+        }
+
+        let meta_rc = Rc::new(CachedBoardMeta {
+            modal_group: Some(modal_group),
+            actionable_tabs: Rc::from(tabs.clone().into_boxed_slice()),
+        });
+        let trigger: Rc<RefCell<Option<TriggerAndPeekFn>>> = Rc::new(RefCell::new(None));
+        let out_filter = Rc::new(RefCell::new(None));
+        let out_span = Rc::new(RefCell::new(None));
+        let out_idx = Rc::new(RefCell::new(None));
+        let out_range = Rc::new(RefCell::new((0usize, 0usize)));
+
+        let mut vdom = VirtualDom::new_with_props(
+            ZeroStepModalHarness,
+            ZeroStepModalHarnessProps {
+                card_id,
+                card_type,
+                doc: doc_rc,
+                gist: gist_rc,
+                steps: steps_rc,
+                meta: meta_rc,
+                initial_span: tabs[other_tab_idx].block_span,
+                initial_step: tabs[other_tab_idx].step_start,
+                initial_branch: persisted_passive_branch,
+                trigger: Rc::clone(&trigger),
+                out_filter: Rc::clone(&out_filter),
+                out_span: Rc::clone(&out_span),
+                out_idx: Rc::clone(&out_idx),
+                out_range: Rc::clone(&out_range),
+            },
+        );
+        let mut dom = TestDom::new();
+        vdom.rebuild(&mut dom);
+
+        let (ok, immediate_filter) = (trigger.borrow().as_ref().unwrap())(StepNavDirection::Next);
+        assert!(ok);
+        assert_eq!(
+            immediate_filter.as_deref(),
+            Some(&[][..]),
+            "apply_cross_effect_step_navigation must immediately write Some([]) for a 0-step modal branch"
+        );
+        vdom.render_immediate(&mut dom);
+        assert_eq!(*out_span.borrow(), Some(tabs[modal_tab_idx].block_span));
+        assert_eq!(*out_idx.borrow(), None);
+        assert_eq!(*out_range.borrow(), (0, 0));
+        assert_eq!(
+            out_filter.borrow().as_deref(),
+            Some(&[][..]),
+            "DuelBoardView use_effect must agree with Some([]) after render (no signal mismatch)"
+        );
     }
 }

@@ -1733,7 +1733,65 @@ describe("installCardHoverController pointerdown dismissal sync", () => {
 
     assert.equal(clickModalBranchTab(1, wsDoc), true);
     assert.equal(clickModalBranchTab(5, wsDoc), false);
+    assert.equal(clickModalBranchTab(-1, wsDoc), false);
     assert.equal(branch1Clicks, 1);
+
+    // When modal branch tabs are visible (2+ tabs), Shift+1..9 targets them exclusively
+    // and out-of-range indices never leak into #effect-accordion.
+    let effectTab0Clicks = 0;
+    let effectTab2Clicks = 0;
+    let modalTabsForDoc: Array<Record<string, unknown>> = [
+      { click: () => {} },
+      { click: () => {} },
+    ];
+    let effectTabsForDoc: Array<Record<string, unknown>> = [
+      { click: () => (effectTab0Clicks += 1) },
+      { click: () => {} },
+      { click: () => (effectTab2Clicks += 1) },
+    ];
+    const branchAccordionDoc = {
+      querySelectorAll: (sel: string) => {
+        if (sel.includes("modal-branch-tabs")) {
+          return modalTabsForDoc;
+        }
+        if (sel.includes("effect-accordion")) {
+          return effectTabsForDoc;
+        }
+        return [];
+      },
+    } as unknown as Document;
+
+    // Out-of-range modal index does NOT fall through to effect tab 2
+    assert.equal(clickModalBranchTab(2, branchAccordionDoc), false);
+    assert.equal(effectTab2Clicks, 0);
+
+    // When no modal branch bar is mounted (0 or 1 modal tabs), Shift+1..9 switches #effect-accordion tabs
+    modalTabsForDoc = [];
+    assert.equal(clickModalBranchTab(2, branchAccordionDoc), true);
+    assert.equal(clickModalBranchTab(0, branchAccordionDoc), true);
+    assert.equal(clickModalBranchTab(3, branchAccordionDoc), false);
+    assert.equal(effectTab2Clicks, 1);
+    assert.equal(effectTab0Clicks, 1);
+
+    // Single-effect (<=1 tab) and hidden/disabled tabs are safe no-ops
+    effectTabsForDoc = [{ click: () => (effectTab0Clicks += 1) }];
+    assert.equal(clickModalBranchTab(0, branchAccordionDoc), false);
+    assert.equal(effectTab0Clicks, 1);
+
+    effectTabsForDoc = [
+      { disabled: true, click: () => (effectTab0Clicks += 1) },
+      {
+        tagName: "BUTTON",
+        getAttribute: () => null,
+        closest: (sel: string) =>
+          sel.includes(".workspace-pane-hidden") ? {} : null,
+        click: () => (effectTab2Clicks += 1),
+      },
+    ];
+    assert.equal(clickModalBranchTab(0, branchAccordionDoc), false);
+    assert.equal(clickModalBranchTab(1, branchAccordionDoc), false);
+    assert.equal(effectTab0Clicks, 1);
+    assert.equal(effectTab2Clicks, 1);
 
     assert.equal(clickActiveExpandSectionBtn(wsDoc), true);
     assert.equal(expandClicks, 1);

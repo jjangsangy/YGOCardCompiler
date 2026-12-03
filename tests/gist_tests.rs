@@ -437,7 +437,7 @@ fn board_breakers_removal_and_advantage_cards_emit_accurate_gist() {
         assert!(cbtg.callouts.contains(&RulingCallout::Targets));
         assert_eq!(
             cbtg.recipes[0].summary,
-            "Target in opponent's GY -> Banish from opponent's GY + Negate monster effects"
+            "Target opp. GY -> Banish + Negate monster effects"
         );
     }
 
@@ -693,12 +693,12 @@ fn board_breakers_removal_and_advantage_cards_emit_accurate_gist() {
         assert!(sp.role_mask.contains(TacticalRoleTag::SelfLock));
         assert_eq!(sp.recipes.len(), 2);
         assert_eq!(sp.recipes[0].window, RecipeWindow::OnSummon);
-        assert_eq!(sp.recipes[0].summary, "Target 1 on field/GY -> Banish 1");
-        assert_eq!(sp.recipes[1].window, RecipeWindow::QuickEffect);
         assert_eq!(
-            sp.recipes[1].summary,
-            "Target 2 on field -> Banish 2 until End Phase"
+            sp.recipes[0].summary,
+            "Target 1 either field/GY -> Banish 1"
         );
+        assert_eq!(sp.recipes[1].window, RecipeWindow::QuickEffect);
+        assert_eq!(sp.recipes[1].summary, "Target 2 field -> Banish 2 until EP");
     }
 
     if idx.lookup_card_id_by_name("Bystial Magnamhut").is_some() {
@@ -711,10 +711,10 @@ fn board_breakers_removal_and_advantage_cards_emit_accurate_gist() {
         assert_eq!(mag.recipes[0].window, RecipeWindow::QuickEffect);
         assert_eq!(
             mag.recipes[0].summary,
-            "Target in either GY -> Banish from either GY + Special Summon self"
+            "Target either GY -> Banish + SS self"
         );
         assert_eq!(mag.recipes[1].window, RecipeWindow::OnSummon);
-        assert_eq!(mag.recipes[1].summary, "Search from Deck / Recover from GY");
+        assert_eq!(mag.recipes[1].summary, "Search / Recover GY");
     }
 
     if idx.lookup_card_id_by_name("Chaos Angel").is_some() {
@@ -729,7 +729,7 @@ fn board_breakers_removal_and_advantage_cards_emit_accurate_gist() {
         );
         assert_eq!(
             ca.recipes[2].summary,
-            "Unaffected by card effects / Cannot be destroyed by battle"
+            "Unaffected / Can't be destroyed by battle"
         );
     }
 
@@ -746,7 +746,7 @@ fn board_breakers_removal_and_advantage_cards_emit_accurate_gist() {
     {
         let (_, _, _, engage) = gist_for_name(&idx, "Sky Striker Mobilize - Engage!");
         assert_eq!(engage.recipes[0].window, RecipeWindow::Activate);
-        assert_eq!(engage.recipes[0].summary, "Search from Deck, then Draw 1");
+        assert_eq!(engage.recipes[0].summary, "Search, then Draw 1");
     }
 
     if idx.lookup_card_id_by_name("Call of the Haunted").is_some() {
@@ -756,10 +756,7 @@ fn board_breakers_removal_and_advantage_cards_emit_accurate_gist() {
         assert!(!coth
             .role_mask
             .contains(TacticalRoleTag::NonTargetingRemoval));
-        assert_eq!(
-            coth.recipes[0].summary,
-            "Target in GY -> Special Summon from GY"
-        );
+        assert_eq!(coth.recipes[0].summary, "Target GY -> Reborn");
     }
 
     if idx
@@ -771,14 +768,11 @@ fn board_breakers_removal_and_advantage_cards_emit_accurate_gist() {
         assert!(wanted
             .role_mask
             .contains(TacticalRoleTag::GraveBanishRecovery));
-        assert_eq!(
-            wanted.recipes[0].summary,
-            "Search from Deck / Recover from GY"
-        );
+        assert_eq!(wanted.recipes[0].summary, "Search / Recover GY");
         assert_eq!(wanted.recipes[1].window, RecipeWindow::GyOrBanishTrigger);
         assert_eq!(
             wanted.recipes[1].summary,
-            "Banish self from GY + Target in GY/banishment -> Place on Deck, then Draw 1"
+            "Banish self from GY + Target GY/banished -> Place on Deck, then Draw 1"
         );
     }
 
@@ -789,7 +783,7 @@ fn board_breakers_removal_and_advantage_cards_emit_accurate_gist() {
         assert_eq!(albaz.recipes[0].window, RecipeWindow::OnSummon);
         assert_eq!(
             albaz.recipes[0].summary,
-            "Discard 1 -> Fusion Summon 1 from Extra Deck (using field/self)"
+            "Discard 1 -> Fusion Summon (field/self)"
         );
         assert!(
                 !albaz.recipes[0].summary.contains("Special Summon self"),
@@ -823,7 +817,7 @@ fn board_breakers_removal_and_advantage_cards_emit_accurate_gist() {
         assert_eq!(spoly.recipes[0].window, RecipeWindow::QuickEffect);
         assert_eq!(
             spoly.recipes[0].summary,
-            "Discard 1 -> Fusion Summon 1 from Extra Deck (using either field)"
+            "Discard 1 -> Fusion Summon (either field)"
         );
         assert!(spoly.role_mask.contains(TacticalRoleTag::QuickExtraSummon));
         assert!(spoly.role_mask.contains(TacticalRoleTag::TributeRemoval));
@@ -848,7 +842,7 @@ fn board_breakers_removal_and_advantage_cards_emit_accurate_gist() {
         assert!(bom.role_mask.contains(TacticalRoleTag::BookOfMoonFlip));
         assert!(bom.callouts.contains(&RulingCallout::Targets));
         assert_eq!(bom.recipes[0].window, RecipeWindow::QuickEffect);
-        assert_eq!(bom.recipes[0].summary, "Target on field -> Flip face-down");
+        assert_eq!(bom.recipes[0].summary, "Target field -> Flip face-down");
         assert!(bom_steps
             .iter()
             .any(|s| s.action == ActionKind::ChangePosition
@@ -868,7 +862,7 @@ fn board_breakers_removal_and_advantage_cards_emit_accurate_gist() {
                 .any(|s| { s.move_reason == Some(MoveReason::Destroy) && s.targets_self }),
             "Alich must emit Destroy self step despite mid-clause 'that is not'"
         );
-        assert_eq!(alich.recipes[0].summary, "Destroy this card");
+        assert_eq!(alich.recipes[0].summary, "Pop self");
     }
 
     // Flash Charge Dragon / Akashic Magician: `monsters this card points to` must NOT set `targets_self = true`
@@ -893,7 +887,7 @@ fn board_breakers_removal_and_advantage_cards_emit_accurate_gist() {
             .find(|s| s.move_reason == Some(MoveReason::Destroy))
             .expect("Absolute Crusader Destroy step");
         assert_eq!(destroy_step.count, CountSpec::Exact(1));
-        assert_eq!(ac.recipes[0].summary, "Tribute this card -> Destroy 1");
+        assert_eq!(ac.recipes[0].summary, "Tribute self -> Pop 1");
     }
 
     // Kuribon: `gains LP equal to the attacking monster's ATK` is RecoverLP, NOT ChangeStat
@@ -932,9 +926,7 @@ fn board_breakers_removal_and_advantage_cards_emit_accurate_gist() {
             .find(|s| s.move_reason == Some(MoveReason::SpecialSummon))
             .expect("Hyper Director SpecialSummon step");
         assert_eq!(ss_step.from_zones, vec![DuelZone::SpellTrapZone]);
-        assert!(hd.recipes[0]
-            .summary
-            .contains("Target in S/T Zone -> Special Summon from S/T Zone"));
+        assert!(hd.recipes[0].summary.contains("Target S/T -> SS from S/T"));
     }
 
     // Abyss Soldier: `<cost> to target` emits both Cost (Discard) and Target steps
@@ -949,7 +941,7 @@ fn board_breakers_removal_and_advantage_cards_emit_accurate_gist() {
         assert!(as_gist.callouts.contains(&RulingCallout::Targets));
         assert_eq!(
             as_gist.recipes[0].summary,
-            "Discard 1 + Target on field -> Return to hand"
+            "Discard 1 + Target field -> Bounce"
         );
     }
 
@@ -958,7 +950,7 @@ fn board_breakers_removal_and_advantage_cards_emit_accurate_gist() {
         let (_, _, _, coh) = gist_for_name(&idx, "Change of Heart");
         assert!(coh.role_mask.contains(TacticalRoleTag::ControlTake));
         assert!(coh.role_mask.contains(TacticalRoleTag::TargetingRemoval));
-        assert_eq!(coh.recipes[0].summary, "Target on field -> Take control");
+        assert_eq!(coh.recipes[0].summary, "Target opp. field -> Take control");
     }
 
     if idx.lookup_card_id_by_name("Relinquished").is_some() {
@@ -970,7 +962,7 @@ fn board_breakers_removal_and_advantage_cards_emit_accurate_gist() {
     if idx.lookup_card_id_by_name("Scapegoat").is_some() {
         let (_, _, _, goat) = gist_for_name(&idx, "Scapegoat");
         assert!(goat.role_mask.contains(TacticalRoleTag::TokenSummon));
-        assert_eq!(goat.recipes[0].summary, "Special Summon Token");
+        assert_eq!(goat.recipes[0].summary, "Summon 4 Tokens");
     }
 
     if idx
@@ -1347,7 +1339,7 @@ fn adversarial_report_dc01_through_dc16_and_all_counterexamples_verified() {
             "Empen must not have TributeRemoval"
         );
         assert!(gist.role_mask.contains(TacticalRoleTag::Floodgate));
-        assert_eq!(gist.recipes[1].summary, "Floodgate restriction");
+        assert_eq!(gist.recipes[1].summary, "Floodgate");
     }
     if idx.lookup_card_id_by_name("Ancient Chant").is_some() {
         let (_, _, steps, gist) = gist_for_name(&idx, "Ancient Chant");
@@ -1809,7 +1801,7 @@ fn defect_classes_dca1_dca2_and_dcb1_through_dcb14_verified() {
     assert!(!envy_gist
         .role_mask
         .contains(TacticalRoleTag::PositionChange));
-    assert_eq!(envy_gist.recipes[0].summary, "Floodgate restriction");
+    assert_eq!(envy_gist.recipes[0].summary, "Floodgate");
 
     let (_, _, asf_steps, asf_gist) = gist_from_card(
             58921041,
@@ -1874,7 +1866,7 @@ fn defect_classes_dca1_dca2_and_dcb1_through_dcb14_verified() {
         .find(|s| s.action == ActionKind::DamageLP)
         .expect("Dark Contract DamageLP step");
     assert_eq!(dmg_step.affected_controller, TargetController::SelfControl);
-    assert_eq!(gate_gist.recipes[1].summary, "Take effect damage");
+    assert_eq!(gate_gist.recipes[1].summary, "Take 1000 dmg");
 
     // DC-B7: LP in condition + `gains ATK` does not emit bogus RecoverLP / LpGain (`Dinomorphia Therizia`, `Ancient Sacred Wyvern`)
     let (_, _, therizia_steps, therizia_gist) = gist_from_card(
@@ -2211,7 +2203,7 @@ fn defect_classes_dcc1_through_dcc14_verified() {
         );
     assert_eq!(
         abc_gist.recipes[0].summary,
-        "Banishing the above cards you control and/or from your GY -> Special Summon self"
+        "Banish from GY/field -> SS self"
     );
 
     let (_, _, _, protos_gist) = gist_from_card(
@@ -2222,9 +2214,9 @@ fn defect_classes_dcc1_through_dcc14_verified() {
             idx,
         );
     assert_eq!(
-            protos_gist.recipes[0].summary,
-            "Banishing 3 monsters with different Attributes from your GY and/or face-up field -> Special Summon self"
-        );
+        protos_gist.recipes[0].summary,
+        "Banish from GY/field -> SS self"
+    );
 
     let (_, _, _, anubis_gist) = gist_from_card(
             60411677,
@@ -2233,10 +2225,7 @@ fn defect_classes_dcc1_through_dcc14_verified() {
             "Cannot be Normal Summoned/Set. Must be Special Summoned (from your hand or GY) while you have 3 or more cards in your GY with different names that are \"Temple of the Kings\" and/or Traps, by placing 2 of them on the bottom of the Deck in any order.",
             idx,
         );
-    assert_eq!(
-        anubis_gist.recipes[0].summary,
-        "Placing 2 of them on the bottom of the Deck in any order -> Special Summon self"
-    );
+    assert_eq!(anubis_gist.recipes[0].summary, "Place on Deck -> SS self");
 
     let (_, _, _, artmage_gist) = gist_from_card(
             74631897,
@@ -2246,9 +2235,9 @@ fn defect_classes_dcc1_through_dcc14_verified() {
             idx,
         );
     assert_eq!(
-            artmage_gist.recipes[0].summary,
-            "Discarding 1 Spell/Trap and Tributing 1 Level 7 or higher \"Artmage\" monster from your hand or field -> Special Summon self"
-        );
+        artmage_gist.recipes[0].summary,
+        "Discard 1 + Tribute 1 -> SS self"
+    );
 
     let (_, _, _, megafleet_gist) = gist_from_card(
             87116928,
@@ -2257,14 +2246,8 @@ fn defect_classes_dcc1_through_dcc14_verified() {
             "1 \"Cyber Dragon\" monster + 1+ monsters in the Extra Monster Zone\nCannot be used as Fusion Material. Must first be Special Summoned (from your Extra Deck) by sending the above cards from either field to the GY.",
             idx,
         );
-    assert_eq!(
-        megafleet_gist.recipes[0].summary,
-        "Material usage restriction"
-    );
-    assert_eq!(
-        megafleet_gist.recipes[1].summary,
-        "Sending the above cards from either field to the GY -> Special Summon self"
-    );
+    assert_eq!(megafleet_gist.recipes[0].summary, "Material lock");
+    assert_eq!(megafleet_gist.recipes[1].summary, "Send to GY -> SS self");
     assert!(megafleet_gist
         .role_mask
         .contains(TacticalRoleTag::TributeRemoval));
@@ -2285,7 +2268,7 @@ fn defect_classes_dcc1_through_dcc14_verified() {
         .contains(TacticalRoleTag::DeckSearch));
     assert_eq!(
         changeover_gist.recipes[0].summary,
-        "Target on field -> Recover to hand + Return to hand"
+        "Target field -> Recover GY + Bounce"
     );
 
     let (_, _, _, navy_gist) = gist_from_card(
@@ -2299,10 +2282,7 @@ fn defect_classes_dcc1_through_dcc14_verified() {
         .role_mask
         .contains(TacticalRoleTag::GraveBanishRecovery));
     assert!(!navy_gist.role_mask.contains(TacticalRoleTag::DeckSearch));
-    assert_eq!(
-        navy_gist.recipes[0].summary,
-        "Target in GY -> Recover to hand"
-    );
+    assert_eq!(navy_gist.recipes[0].summary, "Target GY -> Recover");
 
     let (_, _, _, almace_gist) = gist_from_card(
             98319530,
@@ -2317,7 +2297,7 @@ fn defect_classes_dcc1_through_dcc14_verified() {
     assert!(!almace_gist.role_mask.contains(TacticalRoleTag::DeckSearch));
     assert_eq!(
         almace_gist.recipes[0].summary,
-        "Target in GY/banishment -> Recover to hand"
+        "Target GY/banished -> Recover"
     );
 
     let (_, _, _, alert_gist) = gist_from_card(
@@ -2327,10 +2307,7 @@ fn defect_classes_dcc1_through_dcc14_verified() {
             "Add 1 \"Rescue-ACE\" monster from your GY to your hand, or if you control \"Rescue-ACE Hydrant\", you can add 1 \"Rescue-ACE\" monster from your Deck to your hand instead.",
             idx,
         );
-    assert_eq!(
-        alert_gist.recipes[0].summary,
-        "Recover to hand / Search from Deck"
-    );
+    assert_eq!(alert_gist.recipes[0].summary, "Recover GY / Search");
 
     let (_, _, _, pixiel_gist) = gist_from_card(
             57769391,
@@ -2347,7 +2324,7 @@ fn defect_classes_dcc1_through_dcc14_verified() {
         .contains(TacticalRoleTag::NonTargetingRemoval));
     assert_eq!(
         pixiel_gist.recipes[0].summary,
-        "Tribute this card -> Excavate 3 from Deck + Search from Deck + Send from Deck to GY"
+        "Tribute self -> Excavate 3 + Search + Dump"
     );
 
     // DC-C5: No hallucinated PositionChange on `"change the ATK of all face-up monsters ... to 0"` (`Brave-Eyes Pendulum Dragon`, `Supreme King Dragon Dark Rebellion`)
@@ -2364,7 +2341,7 @@ fn defect_classes_dcc1_through_dcc14_verified() {
     assert!(!brave_gist
         .role_mask
         .contains(TacticalRoleTag::PositionChange));
-    assert_eq!(brave_gist.recipes[0].summary, "Change ATK/DEF to 0");
+    assert_eq!(brave_gist.recipes[0].summary, "ATK to 0");
 
     let (_, _, _, skd_gist) = gist_from_card(
             42160203,
@@ -2376,7 +2353,7 @@ fn defect_classes_dcc1_through_dcc14_verified() {
     assert!(!skd_gist.role_mask.contains(TacticalRoleTag::PositionChange));
     assert_eq!(
         skd_gist.recipes[0].summary,
-        "Detach 1 -> Change ATK/DEF to 0 + Gain ATK/DEF"
+        "Detach 1 -> ATK to 0 + Gain ATK"
     );
 
     // DC-C6: Relative clause `that is/are banished` does not emit Banish step (`Branded Bond`, `Centur-Ion Auxila`, `Avida, Rebuilder of Worlds`)
@@ -2388,10 +2365,7 @@ fn defect_classes_dcc1_through_dcc14_verified() {
             idx,
         );
     assert_eq!(bond_steps.len(), 1);
-    assert_eq!(
-        bond_gist.recipes[0].summary,
-        "Special Summon from hand/GY/banishment"
-    );
+    assert_eq!(bond_gist.recipes[0].summary, "SS hand/GY/banished");
 
     let (_, _, auxila_steps, auxila_gist) = gist_from_card(
             71858682,
@@ -2403,7 +2377,7 @@ fn defect_classes_dcc1_through_dcc14_verified() {
     assert!(!auxila_steps
         .iter()
         .any(|s| s.move_reason == Some(MoveReason::Banish)));
-    assert_eq!(auxila_gist.recipes[0].summary, "Place in S/T Zone");
+    assert_eq!(auxila_gist.recipes[0].summary, "Place in S/T");
 
     let (_, _, _, avida_gist) = gist_from_card(
             17469113,
@@ -2415,8 +2389,8 @@ fn defect_classes_dcc1_through_dcc14_verified() {
     assert!(avida_gist
         .role_mask
         .contains(TacticalRoleTag::Unrespondable));
-    assert_eq!(avida_gist.recipes[0].summary, "Cannot be negated");
-    assert_eq!(avida_gist.recipes[1].summary, "Shuffle all into Deck");
+    assert_eq!(avida_gist.recipes[0].summary, "Can't be negated");
+    assert_eq!(avida_gist.recipes[1].summary, "Spin all");
 
     // DC-C7: No false Removal on GY/own Attach, Tribute, or Equip (`Epurrely Plump`, `Starry Knight Orbitael`, `Autonomous Action Unit`)
     let (_, _, _, plump_gist) = gist_from_card(
@@ -2464,7 +2438,7 @@ fn defect_classes_dcc1_through_dcc14_verified() {
     assert_eq!(aau_gist.recipes.len(), 1);
     assert_eq!(
         aau_gist.recipes[0].summary,
-        "Pay LP + Target in opponent's GY -> Special Summon from opponent's GY + Equip to monster"
+        "Pay 1500 LP + Target opp. GY -> Reborn + Equip"
     );
 
     // DC-C8 & DC-C14: Target-before-Cost & Counter NER (`Apocavities`, `Wollow, Founder of the Drudge Dragons`)
@@ -2484,7 +2458,7 @@ fn defect_classes_dcc1_through_dcc14_verified() {
         .any(|e| matches!(e.entity, ygo_psct_core::types::EntitySpan::Counter { .. })));
     assert_eq!(
         apoc_gist.recipes[0].summary,
-        "Target on field + Remove Counter -> Destroy 1"
+        "Target opp. field + Remove Counter -> Pop 1"
     );
 
     let (_, _, _, wollow_gist) = gist_from_card(
@@ -2499,7 +2473,7 @@ fn defect_classes_dcc1_through_dcc14_verified() {
     }));
     assert_eq!(
         wollow_gist.recipes[0].summary,
-        "Target in opponent's GY + Detach 1 -> Shuffle into Deck / Special Summon from opponent's GY"
+        "Target opp. GY + Detach 1 -> Spin / Reborn"
     );
 
     // DC-C9: Modal/Bullet summarization & no false CopyEffect (`Runick Destruction`, `Daigusto Emeral`, `Branded in Red`)
@@ -2515,7 +2489,7 @@ fn defect_classes_dcc1_through_dcc14_verified() {
         .contains(TacticalRoleTag::EffectCopyOrMod));
     assert_eq!(
         runick_gist.recipes[0].summary,
-        "Target on field -> Destroy 1, then Banish 4 / Special Summon from Extra Deck"
+        "Target opp. field -> Pop 1, then Banish 4 / SS ED"
     );
 
     let (_, _, _, emeral_gist) = gist_from_card(
@@ -2526,9 +2500,9 @@ fn defect_classes_dcc1_through_dcc14_verified() {
             idx,
         );
     assert_eq!(
-            emeral_gist.recipes[0].summary,
-            "Detach 1 -> Target 3 in GY -> Shuffle into Deck, then Draw 1 / Target in GY -> Special Summon from GY"
-        );
+        emeral_gist.recipes[0].summary,
+        "Detach 1 -> Target 3 GY -> Spin, then Draw 1 / Target GY -> Reborn"
+    );
 
     let (_, _, _, bir_gist) = gist_from_card(
             82738008,
@@ -2544,9 +2518,9 @@ fn defect_classes_dcc1_through_dcc14_verified() {
         .role_mask
         .contains(TacticalRoleTag::QuickExtraSummon));
     assert_eq!(
-            bir_gist.recipes[0].summary,
-            "Target in GY -> Recover to hand, then Fusion Summon 1 from Extra Deck (by banishing materials from hand/field/GY)"
-        );
+        bir_gist.recipes[0].summary,
+        "Target GY -> Recover, then Fusion Summon (banish mats)"
+    );
 
     // DC-C10, DC-C12, DC-C14: `E.C. Counter` initialism period, HOPT-sandwiched bullets & `, and` negation window (`Deftero Enneacraft`, `Gunkan Suship Shirauo-class Carrier`, `Voloferniges`)
     let (_, ennea_doc, _, ennea_gist) = gist_from_card(
@@ -2584,10 +2558,10 @@ fn defect_classes_dcc1_through_dcc14_verified() {
         .role_mask
         .contains(TacticalRoleTag::StatBoostOrOtk));
     assert_eq!(suship_gist.recipes.len(), 2);
-    assert_eq!(suship_gist.recipes[0].summary, "Draw 1 + Search from Deck");
+    assert_eq!(suship_gist.recipes[0].summary, "Draw 1 + Search");
     assert_eq!(
         suship_gist.recipes[1].summary,
-        "Cannot be destroyed by effects + Gain ATK/DEF"
+        "Can't be destroyed by effects + Gain ATK"
     );
 
     let (_, _, _, volo_gist) = gist_from_card(
@@ -2603,7 +2577,7 @@ fn defect_classes_dcc1_through_dcc14_verified() {
     assert!(!volo_gist.callouts.contains(&RulingCallout::DamageStepLegal));
     assert_eq!(
         volo_gist.recipes[0].summary,
-        "Detach 2 + Target on field -> Destroy 1 + Gain ATK/DEF"
+        "Detach 2 + Target field -> Pop 1 + Gain ATK"
     );
 
     // DC-C11: Self-summon End Phase cleanup (`Astra Ghouls`) & coordinated `"both it and this card"` (`Archfiend Eccentrick`)
@@ -2614,10 +2588,7 @@ fn defect_classes_dcc1_through_dcc14_verified() {
             "When this card is Normal Summoned: You can target 1 Level 4 or lower monster in your GY; Special Summon it in Defense Position, but its effects are negated, also banish it during the End Phase.",
             idx,
         );
-    assert_eq!(
-        astra_gist.recipes[0].summary,
-        "Target in GY -> Special Summon from GY"
-    );
+    assert_eq!(astra_gist.recipes[0].summary, "Target GY -> Reborn");
 
     let (_, _, _, eccentrick_gist) = gist_from_card(
             57624336,
@@ -2629,10 +2600,7 @@ fn defect_classes_dcc1_through_dcc14_verified() {
     assert!(eccentrick_gist
         .role_mask
         .contains(TacticalRoleTag::TargetingRemoval));
-    assert_eq!(
-        eccentrick_gist.recipes[0].summary,
-        "Target in S/T Zone -> Destroy 2"
-    );
+    assert_eq!(eccentrick_gist.recipes[0].summary, "Target S/T -> Pop 2");
 
     // DC-C12: `is_passive_summon_noun` lookback & possessive `'s` (`Armityle`, `Obelisk the Tormentor`)
     let (_, _, _, armityle_gist) = gist_from_card(
@@ -2642,10 +2610,7 @@ fn defect_classes_dcc1_through_dcc14_verified() {
             "Once per turn, during the End Phase, if this card's control was changed this turn: Banish all cards you control, then the owner of this card can Special Summon 1 \"Armityle the Chaos Phantasm\" from their Extra Deck, ignoring its Summoning conditions.",
             idx,
         );
-    assert_eq!(
-        armityle_gist.recipes[0].summary,
-        "Banish All, then Special Summon from Extra Deck"
-    );
+    assert_eq!(armityle_gist.recipes[0].summary, "Banish all, then SS ED");
 
     let (_, _, _, obelisk_gist) = gist_from_card(
             10000000,
@@ -2660,7 +2625,7 @@ fn defect_classes_dcc1_through_dcc14_verified() {
     assert!(!obelisk_gist
         .role_mask
         .contains(TacticalRoleTag::ExtraNormalSummon));
-    assert_eq!(obelisk_gist.recipes[1].summary, "Cannot be negated");
+    assert_eq!(obelisk_gist.recipes[1].summary, "Can't be negated");
 
     // DC-C13: Illusion battle protection (`Chimera the Illusion Beast`), `treated as a Level` (`Abyss Shark`), `, also <NP>, into` (`Reversible Beetle`)
     let (_, _, _, chimera_gist) = gist_from_card(
@@ -2675,7 +2640,7 @@ fn defect_classes_dcc1_through_dcc14_verified() {
         .contains(TacticalRoleTag::BattleProtection));
     assert_eq!(
         chimera_gist.recipes[0].summary,
-        "Cannot be destroyed by battle"
+        "Can't be destroyed by battle"
     );
 
     let (_, _, _, shark_gist) = gist_from_card(
@@ -2688,7 +2653,7 @@ fn defect_classes_dcc1_through_dcc14_verified() {
     assert!(shark_gist
         .role_mask
         .contains(TacticalRoleTag::LevelRankModulation));
-    assert_eq!(shark_gist.recipes[0].summary, "Modulate Level/Rank/Scale");
+    assert_eq!(shark_gist.recipes[0].summary, "Change Level/Rank");
 
     let (_, _, _, beetle_gist) = gist_from_card(
             45702357,
@@ -2703,7 +2668,7 @@ fn defect_classes_dcc1_through_dcc14_verified() {
     assert!(beetle_gist
         .role_mask
         .contains(TacticalRoleTag::BookOfMoonFlip));
-    assert_eq!(beetle_gist.recipes[0].summary, "Shuffle into Deck");
+    assert_eq!(beetle_gist.recipes[0].summary, "Spin");
     assert_eq!(beetle_gist.recipes[1].summary, "Flip face-down");
 
     // DC-C14: Main-Phase Quick Effect suppresses `DamageStepLegal` (`Despian Quaeritis`)
@@ -2733,7 +2698,7 @@ fn defect_classes_dcd1_through_dcd12_verified() {
         );
     assert_eq!(
         abc_gist.recipes[2].summary,
-        "Tribute this card + Target 3 banished -> Special Summon 3 from banishment"
+        "Tribute self + Target 3 banished -> SS 3 banished"
     );
 
     let (_, _, _, weaver_gist) = gist_from_card(
@@ -2743,10 +2708,7 @@ fn defect_classes_dcd1_through_dcd12_verified() {
             "During your Main Phase: You can Special Summon 1 \"Fairy Tail\" monster from your Deck or banishment.",
             idx,
         );
-    assert_eq!(
-        weaver_gist.recipes[0].summary,
-        "Special Summon from Deck/banishment"
-    );
+    assert_eq!(weaver_gist.recipes[0].summary, "SS Deck/banished");
 
     let (_, _, _, diactorus_gist) = gist_from_card(
             27184601,
@@ -2755,10 +2717,7 @@ fn defect_classes_dcd1_through_dcd12_verified() {
             "If this Fusion Summoned card is destroyed: You can Special Summon 1 \"Medius the Pure\" from your hand, Deck, or banishment.",
             idx,
         );
-    assert_eq!(
-        diactorus_gist.recipes[0].summary,
-        "Special Summon from hand/Deck/banishment"
-    );
+    assert_eq!(diactorus_gist.recipes[0].summary, "SS hand/Deck/banished");
 
     // DC-D2: `TargetingRemoval` on field targets with `, and if you <verb>` / `if ... in your GY` / `Return` (`Voloferniges`, `Three Champions of Swordsoul`, `Dragonmaid Tidying`, `Furtive Techniques Fur Hire`)
     let (_, _, _, volo2_gist) = gist_from_card(
@@ -2776,7 +2735,7 @@ fn defect_classes_dcd1_through_dcd12_verified() {
         .contains(TacticalRoleTag::StatBoostOrOtk));
     assert_eq!(
         volo2_gist.recipes[0].summary,
-        "Detach 2 + Target on field -> Destroy 1 + Gain ATK/DEF"
+        "Detach 2 + Target field -> Pop 1 + Gain ATK"
     );
 
     let (_, _, _, swordsoul_gist) = gist_from_card(
@@ -2898,7 +2857,7 @@ fn defect_classes_dcd1_through_dcd12_verified() {
         .contains(TacticalRoleTag::InherentSummon));
     assert_eq!(
         lucina_gist.recipes[0].summary,
-        "To your center Main Monster Zone -> Special Summon self"
+        "To your center Main Monster Zone -> SS self"
     );
 
     // DC-D5: Flip Face-Up effects classify as `FlipFaceUp` (`PositionChange`), not `BookOfMoonFlip`
@@ -2940,7 +2899,7 @@ fn defect_classes_dcd1_through_dcd12_verified() {
         .role_mask
         .contains(TacticalRoleTag::InherentSummon));
     assert!(trinity_gist.role_mask.contains(TacticalRoleTag::BurnDamage));
-    assert_eq!(trinity_gist.recipes[0].summary, "Halve opponent's LP");
+    assert_eq!(trinity_gist.recipes[0].summary, "Halve opp. LP");
 
     let (_, _, _, nepyrim_gist) = gist_from_card(
             51831560,
@@ -2951,7 +2910,7 @@ fn defect_classes_dcd1_through_dcd12_verified() {
         );
     assert!(nepyrim_gist.role_mask.contains(TacticalRoleTag::DeckSearch));
     assert!(!nepyrim_gist.role_mask.contains(TacticalRoleTag::BurnDamage));
-    assert_eq!(nepyrim_gist.recipes[0].summary, "Search from Deck");
+    assert_eq!(nepyrim_gist.recipes[0].summary, "Search");
 
     let (_, _, _, azamina_gist) = gist_from_card(
             85065943,
@@ -3087,10 +3046,7 @@ fn defect_classes_dce1_through_dce12_verified() {
             "2+ Level 4 \"Exosister\" monsters\nIf this card is Xyz Summoned: You can Set 1 \"Exosister\" Spell/Trap from your Deck, GY, or banishment. When your opponent activates a Monster Card's effect, or Normal/Special Summons a monster(s) (Quick Effect): You can detach all materials from this card, and if you do, the activated effect becomes \"Add 1 card from your opponent's GY to their hand\".",
             idx,
         );
-    assert_eq!(
-        karmael_gist.recipes[0].summary,
-        "Set from Deck/GY/banishment"
-    );
+    assert_eq!(karmael_gist.recipes[0].summary, "Set from Deck/GY/banished");
     let detach_step = karmael_steps
         .iter()
         .find(|s| s.move_reason == Some(MoveReason::Detach))
@@ -3119,7 +3075,7 @@ fn defect_classes_dce1_through_dce12_verified() {
         );
     assert_eq!(
         armory_gist.recipes[0].summary,
-        "Search from Deck, then Equip from hand"
+        "Search, then Equip from hand"
     );
 
     let (_, _, _, armored_xyz_gist) = gist_from_card(
@@ -3142,7 +3098,7 @@ fn defect_classes_dce1_through_dce12_verified() {
         );
     assert_eq!(
         abduction_gist.recipes[0].summary,
-        "Target on field -> Take control + Banish from Deck"
+        "Target opp. field -> Take control + Banish from Deck"
     );
 
     let (_, _, _, alice_gist) = gist_from_card(
@@ -3154,7 +3110,7 @@ fn defect_classes_dce1_through_dce12_verified() {
     );
     assert_eq!(
         alice_gist.recipes[0].summary,
-        "Banish from hand/GY -> Special Summon self"
+        "Banish from hand/GY -> SS self"
     );
 
     let (_, _, _, curtain_gist) = gist_from_card(
@@ -3167,10 +3123,7 @@ fn defect_classes_dce1_through_dce12_verified() {
     assert!(curtain_gist
         .role_mask
         .contains(TacticalRoleTag::GraveBanishRecovery));
-    assert_eq!(
-        curtain_gist.recipes[0].summary,
-        "Send from Deck to GY -> Recover from Extra Deck"
-    );
+    assert_eq!(curtain_gist.recipes[0].summary, "Dump -> Recover ED");
 
     let (_, _, _, dark_elem_gist) = gist_from_card(
             53194323,
@@ -3181,7 +3134,7 @@ fn defect_classes_dce1_through_dce12_verified() {
         );
     assert_eq!(
         dark_elem_gist.recipes[0].summary,
-        "Pay LP -> Search from Deck/banishment / Special Summon from Deck/banishment"
+        "Pay half LP -> Search / Recover / SS Deck/banished"
     );
 
     // DC-E2: `RecipeWindow::Trigger` on Phase & Event Triggers starting with `"Once per turn"`
@@ -3229,7 +3182,7 @@ fn defect_classes_dce1_through_dce12_verified() {
         .contains(TacticalRoleTag::MaterialExtension));
     assert_eq!(
         gate_zero_full_gist.recipes[0].summary,
-        "Target on field -> Destroy 2 + Special Summon from Extra Deck"
+        "Target field -> Pop 2 + SS ED"
     );
 
     let (_, _, _, crane_gist) = gist_from_card(
@@ -3242,10 +3195,7 @@ fn defect_classes_dce1_through_dce12_verified() {
     assert!(!crane_gist
         .role_mask
         .contains(TacticalRoleTag::MonsterNegate));
-    assert_eq!(
-        crane_gist.recipes[0].summary,
-        "Target in GY -> Special Summon from GY"
-    );
+    assert_eq!(crane_gist.recipes[0].summary, "Target GY -> Reborn");
 
     let (_, _, _, thomas_gist) = gist_from_card(
             41546,
@@ -3341,9 +3291,7 @@ fn defect_classes_dce1_through_dce12_verified() {
         .find(|s| s.summon_mechanic == SummonMechanic::Synchro)
         .expect("Citree Synchro Summon step");
     assert_eq!(synchro_step.from_zones, vec![DuelZone::ExtraDeck]);
-    assert!(citree_gist.recipes[0]
-        .summary
-        .contains("Synchro Summon 1 from Extra Deck"));
+    assert!(citree_gist.recipes[0].summary.contains("Synchro Summon"));
 
     let (_, _, _, chrono_gist) = gist_from_card(
             90951921,
@@ -3450,7 +3398,7 @@ fn defect_classes_dce1_through_dce12_verified() {
             "If this card is Special Summoned from the GY: You can banish as many face-up Spells/Traps your opponent controls as possible, and if you do, this card gains 200 ATK/DEF for each card banished.",
             idx,
         );
-    assert!(arkbrave_gist.recipes[0].summary.starts_with("Banish All"));
+    assert!(arkbrave_gist.recipes[0].summary.starts_with("Banish all"));
 
     let (_, _, _, buck_gist) = gist_from_card(
         94937430,
@@ -3459,10 +3407,7 @@ fn defect_classes_dce1_through_dce12_verified() {
         "You can send this card with 3 Spell Counters to the GY; draw 2 cards.",
         idx,
     );
-    assert_eq!(
-        buck_gist.recipes[0].summary,
-        "Send this card to GY -> Draw 2"
-    );
+    assert_eq!(buck_gist.recipes[0].summary, "Send self to GY -> Draw 2");
 
     // DC-E7 & DC-E11: Continuation sentences (`Icejade Creation Kingfisher`), Set-turn allowances (`Angel of Blue Tears`),
     // modal preambles (`Cyber Repair Plant`), and compound inherent summons (`Dark Guardian`, `Cyberdark End Dragon`)
@@ -3476,7 +3421,7 @@ fn defect_classes_dce1_through_dce12_verified() {
     assert_eq!(kingfisher_gist.recipes.len(), 1);
     assert_eq!(
         kingfisher_gist.recipes[0].summary,
-        "Attack in Defense Position (apply DEF)"
+        "Attack in DEF (use DEF)"
     );
 
     let (_, _, _, tears_gist) = gist_from_card(
@@ -3500,10 +3445,7 @@ fn defect_classes_dce1_through_dce12_verified() {
             idx,
         );
     assert_eq!(repair_gist.recipes.len(), 1);
-    assert_eq!(
-        repair_gist.recipes[0].summary,
-        "Search from Deck + Target in GY -> Shuffle into Deck"
-    );
+    assert_eq!(repair_gist.recipes[0].summary, "Search + Target GY -> Spin");
 
     let (_, _, _, guardian_gist) = gist_from_card(
             26746975,
@@ -3529,7 +3471,7 @@ fn defect_classes_dce1_through_dce12_verified() {
         );
     assert_eq!(
         mepsy_gist.recipes[0].summary,
-        "Reveal in hand -> Add to Extra Deck face-up + Special Summon from hand"
+        "Reveal hand -> Add to ED face-up + SS hand"
     );
 
     let (_, _, _, windup_gist) = gist_from_card(
@@ -3559,9 +3501,7 @@ fn defect_classes_dce1_through_dce12_verified() {
     assert!(!bettan_gist
         .role_mask
         .contains(TacticalRoleTag::BookOfMoonFlip));
-    assert!(bettan_gist.recipes[0]
-        .summary
-        .contains("Change battle position"));
+    assert!(bettan_gist.recipes[0].summary.contains("Change position"));
 
     let (_, _, _, gussari_gist) = gist_from_card(
             55762976,
@@ -3573,7 +3513,7 @@ fn defect_classes_dce1_through_dce12_verified() {
     assert!(gussari_gist
         .role_mask
         .contains(TacticalRoleTag::StatBoostOrOtk));
-    assert!(gussari_gist.recipes[0].summary.contains("Modify ATK/DEF"));
+    assert!(gussari_gist.recipes[0].summary.contains("Set ATK"));
 
     let (_, _, _, buster_gist) = gist_from_card(
         11790356,
@@ -3582,7 +3522,7 @@ fn defect_classes_dce1_through_dce12_verified() {
         "All monsters your opponent controls become Dragons.",
         idx,
     );
-    assert_eq!(buster_gist.recipes[0].summary, "Change Attribute/Type");
+    assert_eq!(buster_gist.recipes[0].summary, "Change Type/Attr");
 
     // DC-E9: `CopyEffect` on `"apply that target's effect"` (`Darklord Ixchel`) & non-contiguous `"effect ... becomes"` (`Abyss Playhouse`)
     let (_, _, _, ixchel_gist) = gist_from_card(
@@ -3597,7 +3537,7 @@ fn defect_classes_dce1_through_dce12_verified() {
         .contains(TacticalRoleTag::EffectCopyOrMod));
     assert_eq!(
         ixchel_gist.recipes[0].summary,
-        "Pay LP + Target in GY -> Copy/apply effect, then Shuffle into Deck"
+        "Pay 1000 LP + Target GY -> Copy effect, then Spin"
     );
 
     let (_, _, _, playhouse_gist) = gist_from_card(
@@ -3644,7 +3584,7 @@ fn defect_classes_dce1_through_dce12_verified() {
     assert!(sun_mou_gist
         .role_mask
         .contains(TacticalRoleTag::BattleProtection));
-    assert_eq!(sun_mou_gist.recipes[0].summary, "Attack target protection");
+    assert_eq!(sun_mou_gist.recipes[0].summary, "Can't be attacked");
 
     let (_, _, _, powerforce_gist) = gist_from_card(
             51779204,
@@ -3655,7 +3595,7 @@ fn defect_classes_dce1_through_dce12_verified() {
         );
     assert_eq!(
         powerforce_gist.recipes[0].summary,
-        "Target on field -> Double battle damage"
+        "Target field -> Double battle damage"
     );
 }
 
@@ -3675,11 +3615,11 @@ fn defect_classes_dcf1_through_dcf14_verified() {
     assert!(bts_gist.role_mask.contains(TacticalRoleTag::MonsterNegate));
     assert_eq!(
         bts_gist.recipes[0].summary,
-        "Target on field -> Negate monster effects"
+        "Target opp. field -> Negate monster effects"
     );
     assert_eq!(
         bts_gist.recipes[1].summary,
-        "Banish self from GY + Target on field -> Negate monster effects"
+        "Banish self from GY + Target opp. field -> Negate monster effects"
     );
 
     let (_, _, _, genius_gist) = gist_from_card(
@@ -3692,7 +3632,7 @@ fn defect_classes_dcf1_through_dcf14_verified() {
     assert!(genius_gist.role_mask.contains(TacticalRoleTag::OmniNegate));
     assert_eq!(
         genius_gist.recipes[1].summary,
-        "Target 2 on field -> Negate card/effect"
+        "Target 2 field + Target 2 opp. field -> Negate effect"
     );
 
     let (_, _, _, rosemary_gist) = gist_from_card(
@@ -3707,7 +3647,7 @@ fn defect_classes_dcf1_through_dcf14_verified() {
         .contains(TacticalRoleTag::OmniNegate));
     assert_eq!(
         rosemary_gist.recipes[1].summary,
-        "Target on field -> Negate card/effect"
+        "Target opp. field -> Negate effect"
     );
 
     let (_, _, _, thomas_cdb_gist) = gist_from_card(
@@ -3722,7 +3662,7 @@ fn defect_classes_dcf1_through_dcf14_verified() {
         .contains(TacticalRoleTag::MonsterNegate));
     assert_eq!(
         thomas_cdb_gist.recipes[1].summary,
-        "Target in S/T Zone -> Destroy 1 + Special Summon from Deck"
+        "Target S/T -> Pop 1 + Recruit"
     );
 
     let (_, _, _, chain_hole_gist) = gist_from_card(
@@ -3754,7 +3694,7 @@ fn defect_classes_dcf1_through_dcf14_verified() {
         .contains(TacticalRoleTag::BookOfMoonFlip));
     assert_eq!(
         conbird_gist.recipes[0].summary,
-        "Reveal in hand -> Special Summon from Deck (face-down)"
+        "Reveal hand -> Recruit (FD)"
     );
 
     let (_, _, _, ham_gist) = gist_from_card(
@@ -3766,10 +3706,7 @@ fn defect_classes_dcf1_through_dcf14_verified() {
         );
     assert!(ham_gist.role_mask.contains(TacticalRoleTag::DeckRecruit));
     assert!(!ham_gist.role_mask.contains(TacticalRoleTag::BookOfMoonFlip));
-    assert_eq!(
-        ham_gist.recipes[0].summary,
-        "Special Summon from hand/Deck (face-down)"
-    );
+    assert_eq!(ham_gist.recipes[0].summary, "SS hand/Deck (FD)");
 
     // DC-F3: Noun-phrase filter `●` bullets must not pollute `EffectRecipe.summary` (`Bingo Machine, Go!!!`, `Onomatopaira`)
     let (_, _, _, bingo_gist) = gist_from_card(
@@ -3782,7 +3719,7 @@ fn defect_classes_dcf1_through_dcf14_verified() {
     assert!(!bingo_gist.recipes[0].summary.contains("Blue-Eyes"));
     assert_eq!(
         bingo_gist.recipes[0].summary,
-        "Reveal from Deck + Search from Deck + Shuffle Deck"
+        "Reveal Deck + Search + Shuffle Deck"
     );
 
     let (_, _, _, onomato_gist) = gist_from_card(
@@ -3795,7 +3732,7 @@ fn defect_classes_dcf1_through_dcf14_verified() {
     assert!(!onomato_gist.recipes[0].summary.contains("Zubaba"));
     assert_eq!(
         onomato_gist.recipes[0].summary,
-        "Send from hand to GY -> Search from Deck"
+        "Send from hand to GY -> Search"
     );
 
     // DC-F4: Opponent-perspective `Draw`, `AddToHand`, and `RecoverLP` (`Mimighoul Fork`, `Mimighoul Archfiend`, `Aleirtt, the Ogdoadic Dark`)
@@ -3806,7 +3743,7 @@ fn defect_classes_dcf1_through_dcf14_verified() {
             "Target 1 face-down monster your opponent controls; your opponent chooses 1 of these effects for you to apply.\n● Change it to face-up Attack or Defense Position.\n● Send it to the GY, then its owner draws 2 cards.",
             idx,
         );
-    assert!(fork_f4_gist.recipes[0].summary.contains("Opponent draws 2"));
+    assert!(fork_f4_gist.recipes[0].summary.contains("Opp. draws 2"));
 
     let (_, _, _, aleirtt_gist) = gist_from_card(
             98787535,
@@ -3818,12 +3755,10 @@ fn defect_classes_dcf1_through_dcf14_verified() {
     assert!(!aleirtt_gist
         .role_mask
         .contains(TacticalRoleTag::GraveBanishRecovery));
-    assert!(aleirtt_gist.recipes[0]
-        .summary
-        .contains("Opponent recovers from GY"));
+    assert!(aleirtt_gist.recipes[0].summary.contains("Opp. recovers GY"));
     assert_eq!(
         aleirtt_gist.recipes[1].summary,
-        "Target 2 banished -> Return banished to GY"
+        "Target 2 banished -> Return to GY"
     );
 
     // DC-F5: No false-positive `TargetingRemoval` / `NonTargetingRemoval` on non-field zones (`Millennium Seeker`, `Beginning of Heaven and Earth`, `Cataclysmic Circumpolar Chilblainia`, `Kashtira Unicorn`)
@@ -3853,7 +3788,7 @@ fn defect_classes_dcf1_through_dcf14_verified() {
         .contains(TacticalRoleTag::NonTargetingRemoval));
     assert_eq!(
         heaven_gist.recipes[0].summary,
-        "Reveal from Deck + Search from Deck + Send from Deck to GY"
+        "Reveal Deck + Search + Dump"
     );
 
     let (_, _, _, chilblainia_gist) = gist_from_card(
@@ -3894,7 +3829,7 @@ fn defect_classes_dcf1_through_dcf14_verified() {
         );
     assert_eq!(
         dugares_gist.recipes[0].summary,
-        "Detach 2 -> Draw 2, then Discard 1 / Special Summon from GY / Double ATK/DEF"
+        "Detach 2 -> Draw 2, then Discard 1 / Reborn / Double ATK"
     );
 
     let (_, _, _, shenshen_gist) = gist_from_card(
@@ -3933,7 +3868,7 @@ fn defect_classes_dcf1_through_dcf14_verified() {
         .contains(TacticalRoleTag::DrawPower));
     assert_eq!(
         boss_fight_gist.recipes[0].summary,
-        "Place in Field Zone, then Opponent draws 1"
+        "Place in Field Zone, then Opp. draws 1"
     );
 
     // DC-F7 & DC-F8: Ritual Spell continuation sentences (`Chaos Form`) & contact relative-clause summon verb (`Dogmatikaturgy`),
@@ -3948,7 +3883,7 @@ fn defect_classes_dcf1_through_dcf14_verified() {
     assert_eq!(chaos_form_gist.recipes.len(), 1);
     assert_eq!(
         chaos_form_gist.recipes[0].summary,
-        "Ritual Summon 1 + Tribute 1 / Banish from GY"
+        "Ritual Summon + Tribute 1 / Banish from GY"
     );
 
     let (_, _, _, dogmatikaturgy_gist) = gist_from_card(
@@ -3960,7 +3895,7 @@ fn defect_classes_dcf1_through_dcf14_verified() {
         );
     assert_eq!(
         dogmatikaturgy_gist.recipes[0].summary,
-        "Ritual Summon 1 + Tribute 1"
+        "Ritual Summon + Tribute 1"
     );
 
     let (_, _, _, accel_gist) = gist_from_card(
@@ -3972,7 +3907,7 @@ fn defect_classes_dcf1_through_dcf14_verified() {
         );
     assert_eq!(
         accel_gist.recipes[0].summary,
-        "Send from Deck to GY -> Increase Level/Rank / Reduce Level/Rank"
+        "Dump -> Raise Level/Rank / Lower Level/Rank"
     );
 
     // DC-F9: `MoveReason::Send` & `MoveReason::Return` board-wipe formatting (`Abyss-strom`) and `"both"` count parsing (`Chimera Fusion`, `Duality`)
@@ -3985,7 +3920,7 @@ fn defect_classes_dcf1_through_dcf14_verified() {
         );
     assert_eq!(
         strom_gist.recipes[0].summary,
-        "Send to GY -> Send all on field to GY"
+        "Send to GY -> Send all to GY"
     );
 
     let (_, _, _, chimera_fusion_gist) = gist_from_card(
@@ -3997,7 +3932,7 @@ fn defect_classes_dcf1_through_dcf14_verified() {
         );
     assert!(chimera_fusion_gist.recipes[1]
         .summary
-        .contains("Special Summon 2 from Deck/GY"));
+        .contains("SS 2 Deck/GY"));
 
     let (_, _, duality_steps, _) = gist_from_card(
             39973386,
@@ -4046,9 +3981,7 @@ fn defect_classes_dcf1_through_dcf14_verified() {
             idx,
         );
     assert!(ecole_gist.role_mask.contains(TacticalRoleTag::TokenSummon));
-    assert!(ecole_gist.recipes[0]
-        .summary
-        .contains("Special Summon Token"));
+    assert!(ecole_gist.recipes[0].summary.contains("Summon Token"));
 
     let (_, _, _, virus_gist) = gist_from_card(
             85555787,
@@ -4083,9 +4016,9 @@ fn defect_classes_dcf1_through_dcf14_verified() {
         .role_mask
         .contains(TacticalRoleTag::InherentSummon));
     assert_eq!(
-            crimson_gist.recipes[0].summary,
-            "Revealing 3 other \"Cubic\" cards in your hand with different names -> Special Summon self"
-        );
+        crimson_gist.recipes[0].summary,
+        "Revealing 3 other \"Cubic\" cards in your hand with different names -> SS self"
+    );
 
     let (_, _, _, block_dragon_gist) = gist_from_card(
             94689635,
@@ -4099,7 +4032,7 @@ fn defect_classes_dcf1_through_dcf14_verified() {
         .contains(TacticalRoleTag::InherentSummon));
     assert_eq!(
         block_dragon_gist.recipes[0].summary,
-        "Banishing 3 EARTH monsters from your hand and/or GY -> Special Summon self"
+        "Banish from hand/GY -> SS self"
     );
 
     // DC-F13: Token printed stat definitions must not trigger `StatBoostOrOtk` or `LevelRankModulation`
@@ -4148,10 +4081,7 @@ fn compiler_location_and_controller_semantics_verified_across_modern_psct() {
         TargetController::OpponentControl
     );
     assert_eq!(redoer_attach.to_controller, TargetController::SelfControl);
-    assert_eq!(
-        redoer_gist.recipes[0].summary,
-        "Attach from opponent's Deck as material"
-    );
+    assert_eq!(redoer_gist.recipes[0].summary, "Attach from opp. Deck");
 
     // 2. Sky Striker Mecha - Shark Cannon:
     // Target 1 monster in your opponent's GY -> Banish (Opp GY -> Opp Banished) / Special Summon (Opp GY -> Player MZ)
@@ -4242,7 +4172,7 @@ fn compiler_location_and_controller_semantics_verified_across_modern_psct() {
     );
     assert_eq!(
         unicorn_gist.recipes[0].summary,
-        "Inspect opponent's Extra Deck + Banish face-down"
+        "Look at opp. Extra Deck + Banish opp. ED FD"
     );
 
     // 5. Evenly Matched & Hand Destruction: grammatical actor resolution (`ClauseActor::Opponent` & `ClauseActor::Both`)
@@ -4291,7 +4221,7 @@ fn compiler_location_and_controller_semantics_verified_across_modern_psct() {
     assert!(hd_steps[1].to_controller.is_either_or_both());
     assert_eq!(
         hd_gist.recipes[0].summary,
-        "Send from either hand to GY, then Each player draws 2"
+        "Send from either hand to GY, then Both draw 2"
     );
 
     // 6. Defect 1: Subject-NP recognizer across intervening modifiers ("with a hand") & adverbs ("randomly")
@@ -4393,8 +4323,8 @@ fn compiler_location_and_controller_semantics_verified_across_modern_psct() {
             "{name} must emit TacticalRoleTag::LpGain"
         );
         assert!(
-            !gist.recipes.iter().any(|r| r.summary.contains("Opponent gains LP")),
-            "{name} must not emit 'Opponent gains LP'"
+            !gist.recipes.iter().any(|r| r.summary.contains("Opp. gains")),
+            "{name} must not emit 'Opp. gains'"
         );
     }
 
@@ -4410,9 +4340,7 @@ fn compiler_location_and_controller_semantics_verified_across_modern_psct() {
         .find(|s| s.action == ActionKind::RecoverLP)
         .expect("Amabie RecoverLP step");
     assert!(amabie_lp.affected_controller.is_either_or_both());
-    assert!(amabie_gist.recipes[0]
-        .summary
-        .contains("Each player gains LP"));
+    assert!(amabie_gist.recipes[0].summary.contains("Both gain"));
 
     // 8. Defect 3: `"opponent's Attack Position monsters"` preserves `TargetController::OpponentControl`
     // (`Mirror Force`, `Drowning Mirror Force`, `Storming Mirror Force`, `Quaking Mirror Force`)
@@ -4727,7 +4655,7 @@ fn compiler_location_and_controller_semantics_verified_across_modern_psct() {
     );
     assert_eq!(
         cycle_gist.recipes[0].summary,
-        "Discard this card + Target Up to 2 in opponent's GY -> Banish from opponent's GY"
+        "Discard self + Target ≤2 opp. GY -> Banish"
     );
 
     let (_, _, _, charm_gist) = gist_from_card(
@@ -4737,12 +4665,10 @@ fn compiler_location_and_controller_semantics_verified_across_modern_psct() {
         "Once per Chain, during the Main Phase, if a \"Mimighoul\" monster your opponent controls is flipped face-up: You can randomly choose 1 face-down card in your opponent's Extra Deck, and if it is a monster that can be Special Summoned, Special Summon it to your field, but it cannot activate its effects this turn. If it wasn't, or couldn't be Special Summoned, banish that card.",
         idx,
     );
+    assert!(charm_gist.recipes[0].summary.contains("SS opp. ED"));
     assert!(charm_gist.recipes[0]
         .summary
-        .contains("Special Summon from opponent's Extra Deck"));
-    assert!(charm_gist.recipes[0]
-        .summary
-        .contains("Banish from opponent's Extra Deck"));
+        .contains("Banish from opp. ED"));
 
     let (_, _, _, aussa_gist) = gist_from_card(
         97661969,
@@ -4751,10 +4677,7 @@ fn compiler_location_and_controller_semantics_verified_across_modern_psct() {
         "2 monsters, including an EARTH monster\nYou can target 1 EARTH monster in your opponent's GY; Special Summon it to your zone this card points to.",
         idx,
     );
-    assert_eq!(
-        aussa_gist.recipes[0].summary,
-        "Target in opponent's GY -> Special Summon from opponent's GY"
-    );
+    assert_eq!(aussa_gist.recipes[0].summary, "Target opp. GY -> Reborn");
 
     let (_, _, _, ghq_gist) = gist_from_card(
         62633180,
@@ -4765,7 +4688,7 @@ fn compiler_location_and_controller_semantics_verified_across_modern_psct() {
     );
     assert_eq!(
         ghq_gist.recipes[0].summary,
-        "Target on field -> Destroy 1, then Mill from opponent's Deck to GY"
+        "Target field -> Pop 1, then Mill 2 opp."
     );
 
     let (_, _, _, central_gist) = gist_from_card(
@@ -4777,7 +4700,7 @@ fn compiler_location_and_controller_semantics_verified_across_modern_psct() {
     );
     assert_eq!(
         central_gist.recipes[0].summary,
-        "Inspect either Extra Deck + Send from either Extra Deck to GY"
+        "Look at either Extra Deck + Dump either ED"
     );
 }
 
@@ -4879,7 +4802,7 @@ fn effect_recipe_window_and_location_badges_distinguish_quick_gy_hand_and_field_
     );
     assert_eq!(
         ogre.recipes[0].location_badge(),
-        Some(("Hand / Field", "hand-field"))
+        Some(("Hand/Field", "hand-field"))
     );
 
     // 6. S:P Little Knight: Effect ① On Summon, Effect ② field monster Quick
@@ -5048,7 +4971,7 @@ fn effect_recipe_window_and_location_badges_distinguish_quick_gy_hand_and_field_
     );
     assert_eq!(
         aegirocassis.recipes[1].location_badge(),
-        Some(("Hand / GY", "hand-gy"))
+        Some(("Hand/GY", "hand-gy"))
     );
     assert_eq!(
         aegirocassis.recipes[2].location,
@@ -5086,7 +5009,7 @@ fn effect_recipe_window_and_location_badges_distinguish_quick_gy_hand_and_field_
     );
     assert_eq!(
         vidolium_inherent.location_badge(),
-        Some(("Extra / GY", "extra-gy"))
+        Some(("ED/GY", "extra-gy"))
     );
 
     // 11. Spell Speed 2 Trap GY fast effects vs Trigger-like Trap GY event effects (Defect 5):
@@ -5341,7 +5264,7 @@ fn effect_recipe_window_and_location_badges_distinguish_quick_gy_hand_and_field_
     );
     assert_eq!(
         ghoti_fury.recipes[1].location_badge(),
-        Some(("Field / GY", "field-gy"))
+        Some(("Field/GY", "field-gy"))
     );
     assert_eq!(
         ghoti_fury.recipes[1].primary_window_badge(),
@@ -5444,4 +5367,186 @@ fn destruction_protection_battle_guard_and_board_equalizer_wipe_invariants() {
             card.name
         );
     }
+}
+
+#[test]
+fn look_zone_specificity_and_phase_skip_controller_polarity_invariants() {
+    let idx = load_corpus_index();
+    let compile_by_id = |id: u32| -> (&CardData, CardGist) {
+        let card = idx
+            .get_card(id)
+            .unwrap_or_else(|| panic!("corpus card {id} present"));
+        let doc = compile_card(card, Some(idx));
+        let steps: Vec<VisualStep> = doc.all_visual_steps().into_iter().cloned().collect();
+        let gist = extract_card_gist(card, &doc, &steps);
+        (card, gist)
+    };
+
+    // Self-controlled Deck-only Look effects must emit "Look at Deck" (never "Look at hand/Deck").
+    for (id, expected_name) in [(16768387u32, "Big Eye"), (19959742u32, "Gishki Mollusk")] {
+        let (card, gist) = compile_by_id(id);
+        assert!(
+            gist.recipes
+                .iter()
+                .any(|r| r.summary.contains("Look at Deck")),
+            "{expected_name} ({id}, {}) recipe must emit 'Look at Deck', got {:?}",
+            card.name,
+            gist.recipes
+        );
+        assert!(
+            gist.recipes
+                .iter()
+                .all(|r| !r.summary.contains("Look at hand/Deck")),
+            "{expected_name} ({id}, {}) recipe must never emit 'Look at hand/Deck', got {:?}",
+            card.name,
+            gist.recipes
+        );
+    }
+
+    // SkipPhaseOrTurn and CannotConductPhase must preserve controller polarity concisely.
+    for (id, cname, expected_phrase) in [
+        (18326736u32, "Tellarknight Ptolemaeus", "Skip opp. turn"),
+        (55870497u32, "Burning Bamboo Sword", "Skip opp. MP1"),
+        (54631834u32, "Terminal World", "Both skip MP2"),
+        (45801022u32, "Wattlemur", "Opp. no BP"),
+        (54447022u32, "Soul Charge", "No BP"),
+    ] {
+        let (card, gist) = compile_by_id(id);
+        assert!(
+            gist.recipes
+                .iter()
+                .any(|r| r.summary.contains(expected_phrase)),
+            "{cname} ({id}, {}) recipe must contain {expected_phrase:?}, got {:?}",
+            card.name,
+            gist.recipes
+        );
+        if id == 54447022 {
+            assert!(
+                gist.recipes
+                    .iter()
+                    .all(|r| !r.summary.contains("Opp. no BP") && !r.summary.contains("Both no BP")),
+                "Soul Charge ({id}) self-restriction must remain 'No BP', got {:?}",
+                gist.recipes
+            );
+        }
+    }
+}
+
+#[test]
+fn reveal_or_look_field_and_st_zone_specificity_invariants() {
+    let idx = load_corpus_index();
+    let compile_by_id = |id: u32| -> (&CardData, CardGist) {
+        let card = idx
+            .get_card(id)
+            .unwrap_or_else(|| panic!("corpus card {id} present"));
+        let doc = compile_card(card, Some(idx));
+        let steps: Vec<VisualStep> = doc.all_visual_steps().into_iter().cloned().collect();
+        let gist = extract_card_gist(card, &doc, &steps);
+        (card, gist)
+    };
+
+    // 1. Contact with the Aquamirror (`10925955`): Look at opp. S/T, never hand/Deck
+    let (aquamirror, aquamirror_gist) = compile_by_id(10925955);
+    assert!(
+        aquamirror_gist
+            .recipes
+            .iter()
+            .any(|r| r.summary.contains("Look at opp. S/T")),
+        "{} (10925955) must emit 'Look at opp. S/T', got {:?}",
+        aquamirror.name,
+        aquamirror_gist.recipes
+    );
+    assert!(
+        aquamirror_gist
+            .recipes
+            .iter()
+            .all(|r| !r.summary.contains("hand/Deck")),
+        "{} (10925955) must never emit 'hand/Deck', got {:?}",
+        aquamirror.name,
+        aquamirror_gist.recipes
+    );
+
+    // 2. Mind Scan (`34298391`): Look at ... field, never hand/Deck
+    let (mind_scan, mind_scan_gist) = compile_by_id(34298391);
+    assert!(
+        mind_scan_gist
+            .recipes
+            .iter()
+            .any(|r| r.summary.contains("Look at") && r.summary.contains("field")),
+        "{} (34298391) must emit 'Look at' with 'field', got {:?}",
+        mind_scan.name,
+        mind_scan_gist.recipes
+    );
+    assert!(
+        mind_scan_gist
+            .recipes
+            .iter()
+            .all(|r| !r.summary.contains("hand/Deck")),
+        "{} (34298391) must never emit 'hand/Deck', got {:?}",
+        mind_scan.name,
+        mind_scan_gist.recipes
+    );
+
+    // 3. Jinzo - Jector (`51916032`): Reveal opp. S/T, never Reveal opp. hand
+    let (jector, jector_gist) = compile_by_id(51916032);
+    assert!(
+        jector_gist
+            .recipes
+            .iter()
+            .any(|r| r.summary.contains("Reveal opp. S/T")),
+        "{} (51916032) must emit 'Reveal opp. S/T', got {:?}",
+        jector.name,
+        jector_gist.recipes
+    );
+    assert!(
+        jector_gist
+            .recipes
+            .iter()
+            .all(|r| !r.summary.contains("Reveal opp. hand")),
+        "{} (51916032) must never emit 'Reveal opp. hand', got {:?}",
+        jector.name,
+        jector_gist.recipes
+    );
+
+    // 4. Red Dragon Ninja (`58165765`): Reveal opp. field, never Reveal opp. hand
+    let (rdn, rdn_gist) = compile_by_id(58165765);
+    assert!(
+        rdn_gist
+            .recipes
+            .iter()
+            .any(|r| r.summary.contains("Reveal opp. field")),
+        "{} (58165765) must emit 'Reveal opp. field', got {:?}",
+        rdn.name,
+        rdn_gist.recipes
+    );
+    assert!(
+        rdn_gist
+            .recipes
+            .iter()
+            .all(|r| !r.summary.contains("Reveal opp. hand")),
+        "{} (58165765) must never emit 'Reveal opp. hand', got {:?}",
+        rdn.name,
+        rdn_gist.recipes
+    );
+
+    // 5. The Stern Mystic (`87557188`): Reveal field, never Reveal hand
+    let (mystic, mystic_gist) = compile_by_id(87557188);
+    assert!(
+        mystic_gist
+            .recipes
+            .iter()
+            .any(|r| r.summary.contains("Reveal field")),
+        "{} (87557188) must emit 'Reveal field', got {:?}",
+        mystic.name,
+        mystic_gist.recipes
+    );
+    assert!(
+        mystic_gist
+            .recipes
+            .iter()
+            .all(|r| !r.summary.contains("Reveal hand")),
+        "{} (87557188) must never emit 'Reveal hand', got {:?}",
+        mystic.name,
+        mystic_gist.recipes
+    );
 }

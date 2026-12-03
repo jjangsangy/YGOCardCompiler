@@ -1248,7 +1248,7 @@ impl SummonMechanic {
             Self::Link => "Link Summon",
             Self::Ritual => "Ritual Summon",
             Self::Pendulum => "Pendulum Summon",
-            Self::Token => "Special Summon Token",
+            Self::Token => "Summon Token",
         }
     }
 }

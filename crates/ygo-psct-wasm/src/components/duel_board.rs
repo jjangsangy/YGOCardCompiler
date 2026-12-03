@@ -787,55 +787,61 @@ fn format_lp_delta_pill(step: &VisualStep, kind: LpRailVisualKind, side: BoardSi
     match kind {
         LpRailVisualKind::Reflect => "REFLECT".to_string(),
         LpRailVisualKind::Burn => match step.lp_amount {
-            LpAmountSpec::Exact(n) => format!("-{n} LP"),
+            LpAmountSpec::Exact(n) => format!("-{n}"),
             LpAmountSpec::Split { self_lp, opp_lp } => {
                 let n = if side == BoardSide::Player {
                     self_lp
                 } else {
                     opp_lp
                 };
-                format!("-{n} LP")
+                format!("-{n}")
             }
-            LpAmountSpec::PerItem(n) => format!("-{n}× LP"),
-            LpAmountSpec::HalfLp => "-½ LP".to_string(),
-            LpAmountSpec::EqualAtk => "-ATK LP".to_string(),
-            LpAmountSpec::EqualDef => "-DEF LP".to_string(),
-            LpAmountSpec::EqualStat => "-STAT LP".to_string(),
-            LpAmountSpec::Variable | LpAmountSpec::Unspecified => "-LP".to_string(),
+            LpAmountSpec::PerItem(n) => format!("-{n}×"),
+            LpAmountSpec::HalfLp => "-½".to_string(),
+            LpAmountSpec::EqualAtk => "-ATK".to_string(),
+            LpAmountSpec::EqualDef => "-DEF".to_string(),
+            LpAmountSpec::EqualStat => "-STAT".to_string(),
+            LpAmountSpec::Variable | LpAmountSpec::Unspecified => "-X".to_string(),
         },
         LpRailVisualKind::Heal => match step.lp_amount {
-            LpAmountSpec::Exact(n) => format!("+{n} LP"),
+            LpAmountSpec::Exact(n) => format!("+{n}"),
             LpAmountSpec::Split { self_lp, opp_lp } => {
                 let n = if side == BoardSide::Player {
                     self_lp
                 } else {
                     opp_lp
                 };
-                format!("+{n} LP")
+                format!("+{n}")
             }
-            LpAmountSpec::PerItem(n) => format!("+{n}× LP"),
-            LpAmountSpec::HalfLp => "+½ LP".to_string(),
-            LpAmountSpec::EqualAtk => "+ATK LP".to_string(),
-            LpAmountSpec::EqualDef => "+DEF LP".to_string(),
-            LpAmountSpec::EqualStat => "+STAT LP".to_string(),
-            LpAmountSpec::Variable | LpAmountSpec::Unspecified => "+LP".to_string(),
+            LpAmountSpec::PerItem(n) => format!("+{n}×"),
+            LpAmountSpec::HalfLp => "+½".to_string(),
+            LpAmountSpec::EqualAtk => "+ATK".to_string(),
+            LpAmountSpec::EqualDef => "+DEF".to_string(),
+            LpAmountSpec::EqualStat => "+STAT".to_string(),
+            LpAmountSpec::Variable | LpAmountSpec::Unspecified => "+X".to_string(),
         },
         LpRailVisualKind::PayCost => match step.lp_amount {
-            LpAmountSpec::Exact(n) => format!("-{n} LP"),
+            LpAmountSpec::Exact(n) => format!("-{n}"),
             LpAmountSpec::Split { self_lp, opp_lp } => {
                 let n = if side == BoardSide::Player {
                     self_lp
                 } else {
                     opp_lp
                 };
-                format!("-{n} LP")
+                format!("-{n}")
             }
-            LpAmountSpec::PerItem(n) => format!("-{n}× LP"),
-            LpAmountSpec::HalfLp => "-½ LP".to_string(),
-            LpAmountSpec::EqualAtk => "-ATK LP".to_string(),
-            LpAmountSpec::EqualDef => "-DEF LP".to_string(),
-            LpAmountSpec::EqualStat => "-STAT LP".to_string(),
-            LpAmountSpec::Variable | LpAmountSpec::Unspecified => "PAY LP".to_string(),
+            LpAmountSpec::PerItem(n) => format!("-{n}×"),
+            LpAmountSpec::HalfLp => "-½".to_string(),
+            LpAmountSpec::EqualAtk => "-ATK".to_string(),
+            LpAmountSpec::EqualDef => "-DEF".to_string(),
+            LpAmountSpec::EqualStat => "-STAT".to_string(),
+            LpAmountSpec::Variable | LpAmountSpec::Unspecified => {
+                if step.timing == StepTiming::Cost {
+                    "PAY".to_string()
+                } else {
+                    "-X".to_string()
+                }
+            }
         },
     }
 }
@@ -1212,7 +1218,7 @@ fn format_signed_delta_badge(delta: i32) -> Option<String> {
     } else if delta < 0 {
         Some(format!("{delta}"))
     } else {
-        Some("±1".to_string())
+        Some("±0".to_string())
     }
 }
 
@@ -1226,9 +1232,9 @@ fn format_source_delta(count: CountSpec, signed_accum: &mut Option<i32>) -> Opti
         CountSpec::UpTo(n) => {
             let d = signed_accum.get_or_insert(0);
             *d -= n as i32;
-            Some(format!("Up to -{n}"))
+            Some(format!("-≤{n}"))
         }
-        CountSpec::Variable => Some("-N".to_string()),
+        CountSpec::Variable => Some("-X".to_string()),
         CountSpec::All => Some("All".to_string()),
     }
 }
@@ -1243,19 +1249,19 @@ fn format_destination_delta(count: CountSpec, signed_accum: &mut Option<i32>) ->
         CountSpec::UpTo(n) => {
             let d = signed_accum.get_or_insert(0);
             *d += n as i32;
-            Some(format!("Up to +{n}"))
+            Some(format!("+≤{n}"))
         }
-        CountSpec::Variable => Some("+N".to_string()),
+        CountSpec::Variable => Some("+X".to_string()),
         CountSpec::All => Some("All".to_string()),
     }
 }
 
 fn format_disjunctive_choice_badge(count: CountSpec) -> String {
     match count {
-        CountSpec::Exact(n) => format!("{n}? OR"),
-        CountSpec::UpTo(n) => format!("≤{n}? OR"),
-        CountSpec::Variable => "N? OR".to_string(),
-        CountSpec::All => "All? OR".to_string(),
+        CountSpec::Exact(n) => format!("{n} OR"),
+        CountSpec::UpTo(n) => format!("≤{n} OR"),
+        CountSpec::Variable => "X OR".to_string(),
+        CountSpec::All => "ALL OR".to_string(),
     }
 }
 
@@ -1298,8 +1304,7 @@ fn in_place_role_badge(step: &VisualStep, is_pendulum_scale: bool) -> Option<Str
         });
     }
     let label = match step.action {
-        ActionKind::Target => "TARGET",
-        ActionKind::Negate => "NEGATE",
+        ActionKind::Target | ActionKind::Negate => unreachable!(),
         ActionKind::ChangeStat => match step.sub_detail {
             SubActionDetail::StatGain => match step.stat_axis {
                 StatAxis::Atk => "ATK+",
@@ -1317,8 +1322,13 @@ fn in_place_role_badge(step: &VisualStep, is_pendulum_scale: bool) -> Option<Str
             SubActionDetail::StatDouble => "×2",
             SubActionDetail::StatHalve => "÷2",
             SubActionDetail::StatSwitch => "A⇄D",
-            SubActionDetail::StatBecome => "=VAL",
-            _ => "ATK/DEF",
+            SubActionDetail::StatBecome => match step.stat_axis {
+                StatAxis::Atk => "=ATK",
+                StatAxis::Def => "=DEF",
+                StatAxis::AtkDef => "=A/D",
+                StatAxis::Unknown => "SET",
+            },
+            _ => "STAT",
         },
         ActionKind::ChangeLevelRankScale => {
             if is_pendulum_scale {
@@ -1346,7 +1356,7 @@ fn in_place_role_badge(step: &VisualStep, is_pendulum_scale: bool) -> Option<Str
             SubActionDetail::PlaceCounter => "+◆",
             SubActionDetail::RemoveCounter => "-◆",
             SubActionDetail::DistributeCounters => "◆⋯◆",
-            _ => "COUNTER",
+            _ => "CTR",
         },
         ActionKind::RevealOrLook => match step.sub_detail {
             SubActionDetail::LookAtDeckOrHand => "LOOK",
@@ -1381,7 +1391,12 @@ fn in_place_role_badge(step: &VisualStep, is_pendulum_scale: bool) -> Option<Str
         },
         ActionKind::PayLP | ActionKind::DamageLP | ActionKind::RecoverLP => "LP",
         ActionKind::RollOrCoin => "RNG",
-        ActionKind::ChangeControl => "CTRL",
+        ActionKind::ChangeControl => match step.sub_detail {
+            SubActionDetail::TakeControl => "TAKE",
+            SubActionDetail::GiveControl => "GIVE",
+            SubActionDetail::SwitchControl => "SWAP",
+            _ => "CTRL",
+        },
         ActionKind::Move => {
             if step.move_reason == Some(MoveReason::Excavate) {
                 "EXCAVATE"
@@ -1820,9 +1835,9 @@ const OR_JUNCTION_HUB_H: i32 = 22;
 #[inline]
 fn format_or_junction_hub_label(count: CountSpec) -> String {
     match count {
-        CountSpec::Exact(n) => format!("OR • Pick {n}"),
-        CountSpec::UpTo(n) => format!("OR • Up to {n}"),
-        CountSpec::Variable | CountSpec::All => "OR • Pick".to_string(),
+        CountSpec::Exact(n) => format!("OR ({n})"),
+        CountSpec::UpTo(n) => format!("OR (≤{n})"),
+        CountSpec::Variable | CountSpec::All => "OR".to_string(),
     }
 }
 
@@ -1916,9 +1931,19 @@ const fn causal_gate_prefix(prev: &VisualStep) -> &'static str {
             | ActionKind::ChangeLevelRankScale => "If changed",
             ActionKind::ChangeControl => "If taken",
             ActionKind::DamageLP => "If damaged",
-            ActionKind::RecoverLP => "If gained LP",
-            ActionKind::PayLP => "If paid",
-            ActionKind::RevealOrLook => "If revealed",
+            ActionKind::RecoverLP => "If gained",
+            ActionKind::PayLP => {
+                if matches!(prev.timing, StepTiming::Cost) {
+                    "If paid"
+                } else {
+                    "If lost"
+                }
+            }
+            ActionKind::RevealOrLook => match prev.sub_detail {
+                SubActionDetail::LookAtDeckOrHand => "If looked",
+                SubActionDetail::RevealHandOrDeck => "If revealed",
+                _ => "If resolved",
+            },
             _ => "If resolved",
         },
     }
@@ -1955,13 +1980,14 @@ fn format_step_overlay_badge(
         } else {
             format!("Target: {verb}{or_suffix}")
         }
-    } else {
-        let timing_label = if step.timing == StepTiming::Cost {
-            "Cost"
+    } else if step.timing == StepTiming::Cost {
+        if matches!(verb, "Pay LP" | "Discard" | "Detach" | "Tribute") {
+            format!("{verb}{or_suffix}")
         } else {
-            "Effect"
-        };
-        format!("{timing_label}: {verb}{or_suffix}")
+            format!("Cost: {verb}{or_suffix}")
+        }
+    } else {
+        format!("{verb}{or_suffix}")
     }
 }
 
@@ -2302,7 +2328,7 @@ fn compute_active_zone_states_with_full_context(
     for entry in states.values_mut() {
         if entry.badge_label.as_deref().unwrap_or("").is_empty() {
             entry.badge_label = Some(if entry.is_from && entry.is_to {
-                "±1".to_string()
+                "±0".to_string()
             } else {
                 "ACTIVE".to_string()
             });
@@ -3290,7 +3316,116 @@ pub struct PhaseStripState {
     pub seq_badge: Option<StepSeqBadge>,
 }
 
+fn format_scheduled_phase_variant(
+    spec: ScheduledPhaseSpec,
+    compact_next: bool,
+    include_boundary: bool,
+) -> String {
+    use std::fmt::Write as _;
+    use ygo_psct_core::visualizer::{PhaseBoundary, PhaseTurnOwner};
+    let mut out = String::with_capacity(20);
+    match spec.turn_owner {
+        PhaseTurnOwner::Opponent => out.push_str("OPP "),
+        PhaseTurnOwner::Both => out.push_str("BOTH "),
+        PhaseTurnOwner::Player | PhaseTurnOwner::Unspecified => {}
+    }
+    match spec.turn_offset {
+        TurnOffset::NextTurn => out.push_str(if compact_next { "NXT " } else { "NEXT " }),
+        TurnOffset::Ordinal(n) => {
+            let suffix = match (n % 10, n % 100) {
+                (1, 11) | (2, 12) | (3, 13) => "TH",
+                (1, _) => "ST",
+                (2, _) => "ND",
+                (3, _) => "RD",
+                _ => "TH",
+            };
+            let _ = write!(out, "{n}{suffix} ");
+        }
+        TurnOffset::Unspecified | TurnOffset::CurrentTurn => {}
+    }
+    if spec.phase == DuelPhase::Main1 && spec.is_any_main {
+        out.push_str("MP");
+    } else {
+        out.push_str(spec.phase.short_label());
+    }
+    if include_boundary {
+        match spec.boundary {
+            PhaseBoundary::StartOf => out.push_str(" START"),
+            PhaseBoundary::EndOf => out.push_str(" END"),
+            PhaseBoundary::During => {}
+        }
+    }
+    out
+}
+
+fn compact_scheduled_phase_tag(spec: ScheduledPhaseSpec, max_len: usize) -> String {
+    use ygo_psct_core::visualizer::PhaseTurnOwner;
+    let full = spec.short_tag();
+    if full.chars().count() <= max_len {
+        return full;
+    }
+    for (compact_next, include_boundary) in [(true, true), (false, false), (true, false)] {
+        let cand = format_scheduled_phase_variant(spec, compact_next, include_boundary);
+        if cand.chars().count() <= max_len {
+            return cand;
+        }
+    }
+    let bare_phase = if spec.phase == DuelPhase::Main1 && spec.is_any_main {
+        "MP"
+    } else {
+        spec.phase.short_label()
+    };
+    let owner_prefix = match spec.turn_owner {
+        PhaseTurnOwner::Opponent => "OPP ",
+        PhaseTurnOwner::Both => "BOTH ",
+        PhaseTurnOwner::Player | PhaseTurnOwner::Unspecified => "",
+    };
+    let owner_phase = format!("{owner_prefix}{bare_phase}");
+    if owner_phase.chars().count() <= max_len {
+        owner_phase
+    } else {
+        bare_phase.to_string()
+    }
+}
+
+fn compact_phase_list_for_budget(phases: &[DuelPhase], any_main: bool, max_len: usize) -> String {
+    if any_main {
+        return "MP".to_string();
+    }
+    let full = phases
+        .iter()
+        .map(|p| p.short_label())
+        .collect::<Vec<_>>()
+        .join("/");
+    if full.chars().count() <= max_len {
+        return full;
+    }
+    let total = phases.len();
+    for keep in (1..total).rev() {
+        let mut cand = phases[..keep]
+            .iter()
+            .map(|p| p.short_label())
+            .collect::<Vec<_>>()
+            .join("/");
+        use std::fmt::Write as _;
+        let _ = write!(cand, "+{}", total - keep);
+        if cand.chars().count() <= max_len {
+            return cand;
+        }
+    }
+    let compact = format!("{total} PH");
+    if compact.chars().count() <= max_len {
+        compact
+    } else {
+        phases
+            .first()
+            .map(|p| p.short_label().to_string())
+            .unwrap_or_default()
+    }
+}
+
 fn compute_phase_strip_header(ps: &PhaseStripState) -> String {
+    const MAX_HEADER_CHARS: usize = 18;
     let who = match ps.affected_players {
         Some(PhaseStripTarget::Opponent) => "OPP ",
         Some(PhaseStripTarget::Both) => "BOTH ",
@@ -3304,57 +3439,109 @@ fn compute_phase_strip_header(ps: &PhaseStripState) -> String {
         let count_prefix = ps
             .skip_count
             .filter(|&c| c >= 2)
-            .map(|c| format!("{c} "))
+            .map(|c| format!("{c}×"))
             .unwrap_or_default();
-        if ps.skipped_any_main {
-            parts.push(format!("{who}SKIP: {offset_prefix}{count_prefix}MP"));
-        } else {
-            let phase_list: Vec<&'static str> =
-                ps.skipped_phases.iter().map(|p| p.short_label()).collect();
-            parts.push(format!(
-                "{who}SKIP: {offset_prefix}{count_prefix}{}",
-                phase_list.join("/")
-            ));
+        let full_phases =
+            compact_phase_list_for_budget(&ps.skipped_phases, ps.skipped_any_main, usize::MAX);
+        let mut s = format!("{who}SKIP {offset_prefix}{count_prefix}{full_phases}");
+        if s.chars().count() > MAX_HEADER_CHARS && offset_prefix == "NEXT " {
+            s = format!("{who}SKIP NXT {count_prefix}{full_phases}");
         }
+        if s.chars().count() > MAX_HEADER_CHARS {
+            let prefix = format!("{who}SKIP {count_prefix}");
+            let rem = MAX_HEADER_CHARS.saturating_sub(prefix.chars().count());
+            let phase_str =
+                compact_phase_list_for_budget(&ps.skipped_phases, ps.skipped_any_main, rem);
+            s = format!("{prefix}{phase_str}");
+        }
+        parts.push(s);
     }
     if !ps.cannot_conduct_phases.is_empty() {
         let offset_prefix = ps.cannot_conduct_turn_offset.short_prefix();
-        let phase_list: Vec<&'static str> = ps
-            .cannot_conduct_phases
-            .iter()
-            .map(|p| p.short_label())
-            .collect();
-        parts.push(format!("{who}NO {offset_prefix}{}", phase_list.join("/")));
+        let full_phases =
+            compact_phase_list_for_budget(&ps.cannot_conduct_phases, false, usize::MAX);
+        let mut s = format!("{who}NO {offset_prefix}{full_phases}");
+        if s.chars().count() > MAX_HEADER_CHARS && offset_prefix == "NEXT " {
+            s = format!("{who}NO NXT {full_phases}");
+        }
+        if s.chars().count() > MAX_HEADER_CHARS {
+            let prefix = format!("{who}NO ");
+            let rem = MAX_HEADER_CHARS.saturating_sub(prefix.chars().count());
+            let phase_str = compact_phase_list_for_budget(&ps.cannot_conduct_phases, false, rem);
+            s = format!("{prefix}{phase_str}");
+        }
+        parts.push(s);
     }
     if let Some((adv_p, adv_offset)) = ps.advance_to_phase {
         let offset_prefix = adv_offset.short_prefix();
-        parts.push(format!("JUMP TO: {offset_prefix}{}", adv_p.short_label()));
+        let mut s = format!("→ {offset_prefix}{}", adv_p.short_label());
+        if s.chars().count() > MAX_HEADER_CHARS && offset_prefix == "NEXT " {
+            s = format!("→ NXT {}", adv_p.short_label());
+        }
+        if s.chars().count() > MAX_HEADER_CHARS {
+            s = format!("→ {}", adv_p.short_label());
+        }
+        parts.push(s);
     }
     if ps.ends_battle_phase {
-        if who.is_empty() {
-            parts.push("END BATTLE PHASE".to_string());
-        } else {
-            parts.push(format!("{who}END BP"));
-        }
+        parts.push(format!("{who}END BP"));
     }
     if !ps.delayed_executions.is_empty() {
-        let tags: Vec<String> = ps
-            .delayed_executions
-            .iter()
-            .map(ScheduledPhaseSpec::short_tag)
-            .collect();
-        parts.push(format!("DELAYED: {}", tags.join(" · ")));
+        let mut combined = String::from("⏱ ");
+        for (i, spec) in ps.delayed_executions.iter().enumerate() {
+            if i == 0 {
+                let first = compact_scheduled_phase_tag(*spec, MAX_HEADER_CHARS - 2);
+                combined.push_str(&first);
+            } else {
+                let used = combined.chars().count();
+                if used + 1 < MAX_HEADER_CHARS {
+                    let rem = MAX_HEADER_CHARS - used - 1;
+                    let tag = compact_scheduled_phase_tag(*spec, rem);
+                    if used + 1 + tag.chars().count() <= MAX_HEADER_CHARS {
+                        combined.push('/');
+                        combined.push_str(&tag);
+                    }
+                }
+            }
+        }
+        parts.push(combined);
     }
     if parts.is_empty() {
         if let Some(exp) = ps.duration_expiry {
-            return format!("UNTIL: {}", exp.short_tag());
+            return match exp {
+                DurationExpirySpec::Phase(spec) => {
+                    let full = format!("UNTIL {}", spec.short_tag());
+                    if full.chars().count() <= MAX_HEADER_CHARS {
+                        full
+                    } else {
+                        let c12 = compact_scheduled_phase_tag(spec, MAX_HEADER_CHARS - 6);
+                        let cand = format!("UNTIL {c12}");
+                        if cand.chars().count() <= MAX_HEADER_CHARS {
+                            cand
+                        } else {
+                            let c14 = compact_scheduled_phase_tag(spec, MAX_HEADER_CHARS - 4);
+                            format!("TIL {c14}")
+                        }
+                    }
+                }
+                _ => format!("UNTIL {}", exp.short_tag()),
+            };
         }
         if let Some(win) = ps.activation_window {
-            return format!("WINDOW: {}", win.short_tag());
+            return compact_scheduled_phase_tag(win, MAX_HEADER_CHARS);
         }
         return String::new();
     }
-    parts.join(" · ")
+    let mut joined = String::new();
+    for part in parts {
+        if joined.is_empty() {
+            joined = part;
+        } else if joined.chars().count() + 3 + part.chars().count() <= MAX_HEADER_CHARS {
+            joined.push_str(" · ");
+            joined.push_str(&part);
+        }
+    }
+    joined
 }
 
 #[cfg_attr(test, derive(Debug))]
@@ -4436,9 +4623,7 @@ fn build_board_overlays_with_context_and_flags(
                 CenterStageWidgetKind::CoinToss => {
                     ("COIN TOSS", "HEADS / TAILS".to_string(), "#FBBF24")
                 }
-                CenterStageWidgetKind::DiceRoll => {
-                    ("DICE ROLL", "1D6 RESULT".to_string(), "#818CF8")
-                }
+                CenterStageWidgetKind::DiceRoll => ("DICE ROLL", "1–6".to_string(), "#818CF8"),
                 CenterStageWidgetKind::Declaration(dk) => {
                     ("DECLARE", dk.label().to_string(), "#C084FC")
                 }
@@ -4446,10 +4631,10 @@ fn build_board_overlays_with_context_and_flags(
                     turn_countdown,
                     winner: BoardSide::Opponent,
                 } => (
-                    "OPP VICTORY",
+                    "OPP WIN",
                     match turn_countdown {
-                        Some(n) => format!("{n} TURNS • OPP WIN"),
-                        None => "OPPONENT WINS".to_string(),
+                        Some(n) => format!("{n} TURNS"),
+                        None => "DUEL LOST".to_string(),
                     },
                     "#FB7185",
                 ),
@@ -4457,10 +4642,10 @@ fn build_board_overlays_with_context_and_flags(
                     turn_countdown,
                     winner: BoardSide::Player,
                 } => (
-                    "VICTORY",
+                    "WIN DUEL",
                     match turn_countdown {
-                        Some(n) => format!("{n} TURNS • WIN"),
-                        None => "WIN THE DUEL".to_string(),
+                        Some(n) => format!("{n} TURNS"),
+                        None => "INSTANT WIN".to_string(),
                     },
                     "#FACC15",
                 ),
@@ -7558,7 +7743,7 @@ fn friendly_zone_name(z: DuelZone) -> &'static str {
         DuelZone::Deck => "Deck",
         DuelZone::ExtraDeck => "Extra Deck",
         DuelZone::MonsterZone => "Monster Zone",
-        DuelZone::SpellTrapZone => "Spell/Trap Zone",
+        DuelZone::SpellTrapZone => "S/T Zone",
         DuelZone::Field => "Field",
         DuelZone::GY => "GY",
         DuelZone::Banished => "Banished",
@@ -7569,9 +7754,9 @@ fn friendly_zone_name(z: DuelZone) -> &'static str {
 fn step_action_verb_with_context(step: &VisualStep, is_pend_scale: bool) -> &'static str {
     if is_pend_scale && step.action == ActionKind::ChangeLevelRankScale {
         return match step.sub_detail {
-            SubActionDetail::IncreaseLevel => "Increase Pendulum Scale",
-            SubActionDetail::DecreaseLevel => "Decrease Pendulum Scale",
-            _ => "Modulate Pendulum Scale",
+            SubActionDetail::IncreaseLevel => "Raise Scale",
+            SubActionDetail::DecreaseLevel => "Lower Scale",
+            _ => "Change Scale",
         };
     }
     step_action_verb(step)
@@ -7593,55 +7778,226 @@ fn format_zone_list(zones: &[DuelZone], sep: &str) -> String {
     }
 }
 
-/// Formats the friendly action headline for a `VisualStep` without a `"Step N: "` prefix
-/// so `.visual-steps-list` renders a consistent action headline.
+/// Formats the friendly standalone action headline for a `VisualStep` without a `"Step N: "`
+/// prefix, avoiding tautological zone echoes (e.g., never `"Draw from Deck to Hand"`,
+/// `"Banish ... to Banished"`, or `"Place on Deck from Deck to Deck"`).
 fn format_friendly_step_headline(step: &VisualStep) -> String {
     let verb = step_action_verb(step);
-    let from_str = format_zone_list(&step.from_zones, " or ");
+    let from_str = format_zone_list(&step.from_zones, "/");
 
     match classify_step_visual_channel(step) {
         StepVisualChannel::LpRail(lp_kind) => {
             let sides = resolve_lp_target_sides(step);
-            let who = match sides {
-                [BoardSide::Opponent] => "Opponent LP",
-                [BoardSide::Player] => "Player LP",
-                _ => "Both Players' LP",
+            let amt_word: Cow<'static, str> = match step.lp_amount {
+                LpAmountSpec::HalfLp => Cow::Borrowed("Half "),
+                LpAmountSpec::Exact(n) => Cow::Owned(format!("{n} ")),
+                LpAmountSpec::PerItem(n) => Cow::Owned(format!("{n}× ")),
+                LpAmountSpec::EqualAtk => Cow::Borrowed("ATK "),
+                LpAmountSpec::EqualDef => Cow::Borrowed("DEF "),
+                LpAmountSpec::Split { self_lp, opp_lp } => {
+                    let n = if sides == [BoardSide::Opponent] {
+                        opp_lp
+                    } else {
+                        self_lp
+                    };
+                    Cow::Owned(format!("{n} "))
+                }
+                LpAmountSpec::EqualStat | LpAmountSpec::Variable | LpAmountSpec::Unspecified => {
+                    Cow::Borrowed("")
+                }
             };
             match lp_kind {
-                LpRailVisualKind::PayCost => format!("Pay LP ({who})"),
-                LpRailVisualKind::Heal => format!("Gain LP ({who})"),
-                LpRailVisualKind::Reflect => format!("Reflect Damage → {who}"),
-                LpRailVisualKind::Burn => format!("Burn Damage → {who}"),
+                LpRailVisualKind::PayCost => {
+                    if step.timing == StepTiming::Cost {
+                        match sides {
+                            [BoardSide::Opponent] => format!("Opp Pays {amt_word}LP"),
+                            [BoardSide::Player] => format!("Pay {amt_word}LP"),
+                            _ => format!("Both Pay {amt_word}LP"),
+                        }
+                    } else {
+                        match sides {
+                            [BoardSide::Opponent] => format!("Opp Loses {amt_word}LP"),
+                            [BoardSide::Player] => format!("Lose {amt_word}LP"),
+                            _ => format!("Both Lose {amt_word}LP"),
+                        }
+                    }
+                }
+                LpRailVisualKind::Heal => match sides {
+                    [BoardSide::Opponent] => format!("Opp Gains {amt_word}LP"),
+                    [BoardSide::Player] => format!("Gain {amt_word}LP"),
+                    _ => format!("Both Gain {amt_word}LP"),
+                },
+                LpRailVisualKind::Reflect => "Reflect Damage".to_string(),
+                LpRailVisualKind::Burn => match sides {
+                    [BoardSide::Player] => match step.lp_amount {
+                        LpAmountSpec::Exact(n) => format!("Take {n} Damage"),
+                        LpAmountSpec::PerItem(n) => format!("Take {n}× Damage"),
+                        LpAmountSpec::EqualAtk => "Take ATK Dmg".to_string(),
+                        LpAmountSpec::EqualDef => "Take DEF Dmg".to_string(),
+                        LpAmountSpec::HalfLp => "Halve Your LP".to_string(),
+                        _ => "Take Damage".to_string(),
+                    },
+                    s if s.len() > 1 => match step.lp_amount {
+                        LpAmountSpec::Exact(n) => format!("Both Take {n} Dmg"),
+                        LpAmountSpec::PerItem(n) => format!("Both Take {n}× Dmg"),
+                        LpAmountSpec::EqualAtk => "Both Take ATK Dmg".to_string(),
+                        LpAmountSpec::EqualDef => "Both Take DEF Dmg".to_string(),
+                        LpAmountSpec::HalfLp => "Halve Both LP".to_string(),
+                        _ => "Both Take Damage".to_string(),
+                    },
+                    _ => match step.lp_amount {
+                        LpAmountSpec::Exact(n) => format!("Burn {n}"),
+                        LpAmountSpec::PerItem(n) => format!("Burn {n}×"),
+                        LpAmountSpec::HalfLp => "Halve Opp LP".to_string(),
+                        LpAmountSpec::EqualAtk => "Burn ATK".to_string(),
+                        LpAmountSpec::EqualDef => "Burn DEF".to_string(),
+                        _ => "Inflict Damage".to_string(),
+                    },
+                },
             }
         }
-        StepVisualChannel::CombatToLp(_)
-        | StepVisualChannel::CenterStage(_)
-        | StepVisualChannel::PhaseStrip(_) => verb.to_string(),
+        StepVisualChannel::CombatToLp(_) | StepVisualChannel::CenterStage(_) => verb.to_string(),
+        StepVisualChannel::PhaseStrip(ps) => match ps {
+            PhaseStripVisualKind::EndBattlePhase { .. } => "End Battle Phase".to_string(),
+            PhaseStripVisualKind::CannotConductPhase { target_phase, .. } => {
+                format!("No {}", target_phase.short_label())
+            }
+            PhaseStripVisualKind::AdvanceToPhase { target_phase, .. } => {
+                format!("Jump to {}", target_phase.short_label())
+            }
+            PhaseStripVisualKind::SkipPhase {
+                target_phase,
+                target_phase_is_any_main,
+                skips_whole_turn,
+                ..
+            } => {
+                if skips_whole_turn {
+                    "Skip Turn".to_string()
+                } else if target_phase_is_any_main {
+                    "Skip MP".to_string()
+                } else if let Some(p) = target_phase {
+                    format!("Skip {}", p.short_label())
+                } else {
+                    "Skip Phase".to_string()
+                }
+            }
+        },
         StepVisualChannel::ZoneBoard => {
-            if step.summon_mechanic == SummonMechanic::Token {
+            if step.summon_mechanic == SummonMechanic::Token
+                || matches!(
+                    step.sub_detail,
+                    SubActionDetail::MoveMonsterZone
+                        | SubActionDetail::ShuffleIntoDeck
+                        | SubActionDetail::TemporaryBanishUntilEndPhase
+                        | SubActionDetail::TemporaryBanishReturn
+                )
+                || matches!(
+                    step.move_reason,
+                    Some(
+                        MoveReason::Draw
+                            | MoveReason::Discard
+                            | MoveReason::Detach
+                            | MoveReason::Excavate
+                    )
+                )
+                || step.action == ActionKind::ChangeControl
+            {
                 verb.to_string()
-            } else if step.sub_detail == SubActionDetail::MoveMonsterZone {
-                "Move Monster Zone".to_string()
-            } else if step.sub_detail == SubActionDetail::PlaceInFieldZone {
-                format!("Place in Field Zone from {from_str}")
-            } else if step.sub_detail == SubActionDetail::PlaceInPendulumZone {
-                format!("Place in Pendulum Zone from {from_str}")
-            } else if step.sub_detail == SubActionDetail::AddToExtraDeckFaceUp {
-                format!("Add Face-Up from {from_str} to Extra Deck")
-            } else if step.action == ActionKind::ChangeControl {
-                format!("{verb} on Monster Zone")
+            } else if matches!(
+                step.sub_detail,
+                SubActionDetail::PlaceInFieldZone
+                    | SubActionDetail::PlaceInPendulumZone
+                    | SubActionDetail::PlaceInSpellTrapZone
+                    | SubActionDetail::AddToExtraDeckFaceUp
+            ) {
+                if step.from_zones.is_empty()
+                    || step
+                        .to_zone
+                        .is_some_and(|tz| step.from_zones.as_slice() == [tz])
+                {
+                    verb.to_string()
+                } else {
+                    format!("{verb} from {from_str}")
+                }
+            } else if step.sub_detail == SubActionDetail::PlaceOnTopOrBottomOfDeck {
+                if step.from_zones.is_empty()
+                    || step.from_zones.contains(&DuelZone::Deck)
+                    || step.from_zones.contains(&DuelZone::ExtraDeck)
+                {
+                    verb.to_string()
+                } else {
+                    format!("{verb} from {from_str}")
+                }
             } else if step.move_reason == Some(MoveReason::SpecialSummon) {
-                format!("{verb} from {from_str}")
+                if step.summon_mechanic.is_extra_deck_summon()
+                    || matches!(verb, "Recruit" | "Reborn")
+                    || step.from_zones.is_empty()
+                {
+                    verb.to_string()
+                } else {
+                    format!("{verb} from {from_str}")
+                }
             } else if step.move_reason == Some(MoveReason::NormalSummon) {
-                format!("Normal Summon from {from_str}")
+                if step.from_zones.is_empty() || step.from_zones.as_slice() == [DuelZone::Hand] {
+                    "Normal Summon".to_string()
+                } else {
+                    format!("Normal Summon from {from_str}")
+                }
             } else if step.move_reason == Some(MoveReason::AddToHand) {
-                format!("Add from {from_str} to Hand")
-            } else if step.move_reason == Some(MoveReason::Draw) {
-                "Draw from Deck to Hand".to_string()
+                if matches!(verb, "Search" | "Search / Recover") || step.from_zones.is_empty() {
+                    verb.to_string()
+                } else {
+                    format!("{verb} from {from_str}")
+                }
+            } else if step.move_reason == Some(MoveReason::Return) {
+                if matches!(verb, "Spin" | "Bounce" | "Return to GY" | "Return to ED")
+                    || step.from_zones.is_empty()
+                {
+                    verb.to_string()
+                } else {
+                    format!("{verb} from {from_str}")
+                }
+            } else if step.move_reason == Some(MoveReason::Banish) {
+                if step.from_zones.is_empty() || step.from_zones.as_slice() == [DuelZone::Banished]
+                {
+                    verb.to_string()
+                } else {
+                    format!("{verb} from {from_str}")
+                }
+            } else if step.move_reason == Some(MoveReason::Send) {
+                if verb == "Mill" {
+                    "Mill".to_string()
+                } else if verb == "Dump" {
+                    if step.from_zones.as_slice() == [DuelZone::ExtraDeck] {
+                        "Dump ED".to_string()
+                    } else {
+                        "Dump".to_string()
+                    }
+                } else if let Some(tz) = step.to_zone {
+                    if step.from_zones.as_slice() == [tz] {
+                        verb.to_string()
+                    } else {
+                        format!("{verb} from {from_str} to {}", friendly_zone_name(tz))
+                    }
+                } else {
+                    verb.to_string()
+                }
+            } else if step.move_reason == Some(MoveReason::Destroy) {
+                verb.to_string()
+            } else if step.action == ActionKind::Target {
+                if step.from_zones.is_empty() {
+                    "Target".to_string()
+                } else {
+                    format!("Target {from_str}")
+                }
             } else if let Some(tz) = step.to_zone {
-                format!("{verb} from {from_str} to {}", friendly_zone_name(tz))
+                if step.from_zones.as_slice() == [tz] {
+                    verb.to_string()
+                } else {
+                    format!("{verb} from {from_str} to {}", friendly_zone_name(tz))
+                }
             } else {
-                format!("{verb} on {from_str}")
+                verb.to_string()
             }
         }
     }
@@ -7660,18 +8016,12 @@ fn format_step_zone_tag(step: &VisualStep, is_cl_step: bool) -> String {
         };
     }
     match classify_step_visual_channel(step) {
-        StepVisualChannel::LpRail(lp_kind) => {
+        StepVisualChannel::LpRail(_) => {
             let sides = resolve_lp_target_sides(step);
-            let who = match sides {
-                [BoardSide::Opponent] => "Opponent LP",
-                [BoardSide::Player] => "Player LP",
-                _ => "Both LP",
-            };
-            match lp_kind {
-                LpRailVisualKind::PayCost => format!("{who} → Cost"),
-                LpRailVisualKind::Reflect => format!("Reflect → {who}"),
-                LpRailVisualKind::Heal => format!("Heal → {who}"),
-                LpRailVisualKind::Burn => format!("Burn → {who}"),
+            match sides {
+                [BoardSide::Opponent] => "Opponent LP".to_string(),
+                [BoardSide::Player] => "Your LP".to_string(),
+                _ => "Both LP".to_string(),
             }
         }
         StepVisualChannel::CombatToLp(ck) => {
@@ -7684,29 +8034,29 @@ fn format_step_zone_tag(step: &VisualStep, is_cl_step: bool) -> String {
             match ck {
                 CombatLpVisualKind::DirectAttack => format!("Monster → {who}"),
                 CombatLpVisualKind::PiercingDamage => format!("DEF Monster → {who}"),
-                CombatLpVisualKind::PreventDamage => "LP Shield (0 DMG)".to_string(),
-                CombatLpVisualKind::DoubleDamage => "Combat → LP (×2)".to_string(),
-                CombatLpVisualKind::HalveDamage => "Combat → LP (÷2)".to_string(),
+                CombatLpVisualKind::PreventDamage => format!("{who} (0 DMG)"),
+                CombatLpVisualKind::DoubleDamage => format!("Combat → {who}"),
+                CombatLpVisualKind::HalveDamage => format!("Combat → {who}"),
             }
         }
         StepVisualChannel::CenterStage(kind) => match kind {
-            CenterStageWidgetKind::CoinToss => "Center Stage • Coin Toss".to_string(),
-            CenterStageWidgetKind::DiceRoll => "Center Stage • Dice Roll".to_string(),
-            CenterStageWidgetKind::Declaration(dk) => format!("Center Stage • {}", dk.label()),
+            CenterStageWidgetKind::CoinToss => "Coin".to_string(),
+            CenterStageWidgetKind::DiceRoll => "Die (1d6)".to_string(),
+            CenterStageWidgetKind::Declaration(dk) => dk.label().to_string(),
             CenterStageWidgetKind::WinDuel {
                 winner: BoardSide::Opponent,
                 ..
-            } => "Center Stage • Opponent Wins".to_string(),
+            } => "Opp Win Cond.".to_string(),
             CenterStageWidgetKind::WinDuel {
                 winner: BoardSide::Player,
                 ..
-            } => "Center Stage • Win Duel".to_string(),
+            } => "Win Condition".to_string(),
         },
         StepVisualChannel::PhaseStrip(ps) => match ps {
             PhaseStripVisualKind::EndBattlePhase { affected_players } => match affected_players {
-                Some(PhaseStripTarget::Opponent) => "Phase Strip • Opp End BP".to_string(),
-                Some(PhaseStripTarget::Both) => "Phase Strip • Both End BP".to_string(),
-                _ => "Phase Strip • End BP".to_string(),
+                Some(PhaseStripTarget::Opponent) => "Opponent BP".to_string(),
+                Some(PhaseStripTarget::Both) => "Both BP".to_string(),
+                _ => "Battle Phase".to_string(),
             },
             PhaseStripVisualKind::CannotConductPhase {
                 target_phase,
@@ -7714,12 +8064,12 @@ fn format_step_zone_tag(step: &VisualStep, is_cl_step: bool) -> String {
                 affected_players,
             } => {
                 let who = match affected_players {
-                    PhaseStripTarget::Opponent => "Opp ",
-                    PhaseStripTarget::Both => "Both ",
-                    PhaseStripTarget::Player => "",
+                    PhaseStripTarget::Opponent => "Opp",
+                    PhaseStripTarget::Both => "Both",
+                    PhaseStripTarget::Player => "You",
                 };
                 format!(
-                    "Phase Strip • {who}No {}{}",
+                    "{who}: {}{}",
                     turn_offset.short_prefix(),
                     target_phase.short_label()
                 )
@@ -7727,33 +8077,45 @@ fn format_step_zone_tag(step: &VisualStep, is_cl_step: bool) -> String {
             PhaseStripVisualKind::AdvanceToPhase {
                 target_phase,
                 turn_offset,
-                ..
-            } => format!(
-                "Phase Strip • Jump to {}{}",
-                turn_offset.short_prefix(),
-                target_phase.short_label()
-            ),
+                affected_players,
+            } => {
+                let who = match affected_players {
+                    PhaseStripTarget::Opponent => "Opp",
+                    PhaseStripTarget::Both => "Both",
+                    PhaseStripTarget::Player => "You",
+                };
+                format!(
+                    "{who} → {}{}",
+                    turn_offset.short_prefix(),
+                    target_phase.short_label()
+                )
+            }
             PhaseStripVisualKind::SkipPhase {
                 target_phase,
                 target_phase_is_any_main,
                 skips_whole_turn,
                 skip_count,
                 turn_offset,
-                ..
+                affected_players,
             } => {
+                let who = match affected_players {
+                    PhaseStripTarget::Opponent => "Opp",
+                    PhaseStripTarget::Both => "Both",
+                    PhaseStripTarget::Player => "You",
+                };
                 let offset = turn_offset.short_prefix();
                 let count = skip_count
                     .filter(|&c| c >= 2)
-                    .map(|c| format!("{c} "))
+                    .map(|c| format!("{c}×"))
                     .unwrap_or_default();
                 if skips_whole_turn {
-                    format!("Phase Strip • Skip {offset}Turn")
+                    format!("{who}: {offset}Turn")
                 } else if target_phase_is_any_main {
-                    format!("Phase Strip • Skip {offset}{count}MP")
+                    format!("{who}: {offset}{count}MP")
                 } else if let Some(p) = target_phase {
-                    format!("Phase Strip • Skip {offset}{count}{}", p.short_label())
+                    format!("{who}: {offset}{count}{}", p.short_label())
                 } else {
-                    "Phase Strip • Skip Phase".to_string()
+                    format!("{who}: Phase")
                 }
             }
         },
@@ -7767,16 +8129,16 @@ fn format_step_zone_tag(step: &VisualStep, is_cl_step: bool) -> String {
                 if step.sub_detail == SubActionDetail::PlaceInFieldZone {
                     format!("{from_str} → Field Zone")
                 } else if step.sub_detail == SubActionDetail::PlaceInPendulumZone {
-                    format!("{from_str} → Pendulum Scale (S/T 1 & 5)")
+                    format!("{from_str} → Pend. Zone")
                 } else if step.sub_detail == SubActionDetail::AddToExtraDeckFaceUp {
-                    format!("{from_str} → Extra Deck (Face-Up)")
+                    format!("{from_str} → ED (Face-Up)")
                 } else if step.sub_detail == SubActionDetail::TemporaryBanishUntilEndPhase {
                     format!("{from_str} → Banished (Temp)")
                 } else if step.sub_detail == SubActionDetail::PlaceOnTopOrBottomOfDeck {
                     if step.item_class == AffectedItemClass::TopOfDeck {
                         format!("{from_str} → Deck (Top)")
                     } else {
-                        format!("{from_str} → Deck (Bottom/Order)")
+                        format!("{from_str} → Deck (Bottom)")
                     }
                 } else if step.move_reason == Some(MoveReason::Attach)
                     || step.to_zone == Some(DuelZone::XyzMaterial)
@@ -7785,7 +8147,7 @@ fn format_step_zone_tag(step: &VisualStep, is_cl_step: bool) -> String {
                 } else if step.move_reason == Some(MoveReason::Detach) {
                     "Xyz Overlay → GY".to_string()
                 } else if step.move_reason == Some(MoveReason::Equip) {
-                    format!("{from_str} → Spell/Trap (Equip)")
+                    format!("{from_str} → S/T (Equip)")
                 } else if let Some(tz) = step.to_zone {
                     if tz == DuelZone::MonsterZone
                         && (step.summon_mechanic.is_extra_deck_summon()
@@ -7794,7 +8156,7 @@ fn format_step_zone_tag(step: &VisualStep, is_cl_step: bool) -> String {
                     {
                         format!("{from_str} → EMZ")
                     } else if step.is_face_down && tz == DuelZone::Banished {
-                        format!("{from_str} → Banished (Face-Down)")
+                        format!("{from_str} → Banished (FD)")
                     } else {
                         format!("{from_str} → {}", friendly_zone_name(tz))
                     }
@@ -7852,26 +8214,24 @@ fn format_step_headline_and_zone(
             false
         };
     let headline = if is_cl_step {
-        let verb = step_action_verb(step);
-        if step.is_any_zone_activation {
-            format!("{verb} (Any Zone)")
-        } else if let Some(tz) = step.to_zone {
-            format!("{verb} Activated Card to {}", friendly_zone_name(tz))
-        } else {
-            format!("{verb} Activated Card")
-        }
+        step_action_verb(step).to_string()
     } else if is_pend_scale_row {
         let scale_verb = step_action_verb_with_context(step, true);
-        format!("{scale_verb} on Pendulum Zone")
+        scale_verb.to_string()
     } else if is_col_negate_row {
-        "Negate on Spell/Trap Column".to_string()
+        "Negate Column".to_string()
+    } else if matches!(
+        classify_step_visual_channel(step),
+        StepVisualChannel::ZoneBoard
+    ) {
+        step_action_verb(step).to_string()
     } else {
         format_friendly_step_headline(step)
     };
     let zone_tag = if is_pend_scale_row {
-        "Pendulum Scale (S/T 1 & 5)".to_string()
+        "Pend. Zone".to_string()
     } else if is_col_negate_row {
-        "Spell/Trap Column (Both)".to_string()
+        "S/T Column (Both)".to_string()
     } else {
         format_step_zone_tag(step, is_cl_step)
     };
@@ -8004,9 +8364,9 @@ fn format_step_controller_route(
 #[inline]
 pub(crate) const fn step_timing_badge(timing: StepTiming) -> (&'static str, &'static str) {
     match timing {
-        StepTiming::Condition => ("Condition (:)", "cond"),
-        StepTiming::Cost => ("Cost (;)", "cost"),
-        StepTiming::Target => ("Target (;)", "cost"),
+        StepTiming::Condition => ("Condition", "cond"),
+        StepTiming::Cost => ("Cost", "cost"),
+        StepTiming::Target => ("Target", "cost"),
         StepTiming::Resolution => ("Effect", "effect"),
     }
 }
@@ -8020,22 +8380,20 @@ pub(crate) const fn step_conjunction_badge(
 ) -> Option<(&'static str, &'static str)> {
     if delayed_execution.is_some() {
         return match conjunction {
-            Some(ConjunctionKind::Then) => Some(("then (Delayed • Sequential)", "delayed")),
-            Some(ConjunctionKind::AndIfYouDo) => {
-                Some(("and if you do (Delayed • A Required)", "delayed"))
-            }
-            Some(ConjunctionKind::Also) => Some(("also (Delayed • Independent)", "delayed")),
-            Some(ConjunctionKind::AlsoAfterThat) => Some(("also, after that (Delayed)", "delayed")),
-            Some(ConjunctionKind::And) => Some(("and (Delayed • Both)", "delayed")),
-            None => Some(("Delayed Resolution", "delayed")),
+            Some(ConjunctionKind::Then) => Some(("Delayed (then)", "delayed")),
+            Some(ConjunctionKind::AndIfYouDo) => Some(("Delayed (A→B)", "delayed")),
+            Some(ConjunctionKind::Also) => Some(("Delayed (indep.)", "delayed")),
+            Some(ConjunctionKind::AlsoAfterThat) => Some(("Delayed (seq · indep.)", "delayed")),
+            Some(ConjunctionKind::And) => Some(("Delayed (both)", "delayed")),
+            None => Some(("Delayed", "delayed")),
         };
     }
     match conjunction {
-        Some(ConjunctionKind::Then) => Some(("then (next step)", "seq")),
-        Some(ConjunctionKind::AndIfYouDo) => Some(("and if you do (same time)", "sim")),
-        Some(ConjunctionKind::Also) => Some(("also (same time)", "sim")),
-        Some(ConjunctionKind::AlsoAfterThat) => Some(("also, after that (next step)", "seq")),
-        Some(ConjunctionKind::And) => Some(("and (same time)", "sim")),
+        Some(ConjunctionKind::Then) => Some(("then · A→B", "seq")),
+        Some(ConjunctionKind::AndIfYouDo) => Some(("same time · A→B", "sim")),
+        Some(ConjunctionKind::Also) => Some(("same time · indep.", "sim")),
+        Some(ConjunctionKind::AlsoAfterThat) => Some(("next · indep.", "seq")),
+        Some(ConjunctionKind::And) => Some(("same time · both", "sim")),
         None => None,
     }
 }
@@ -8328,11 +8686,10 @@ fn effect_tab_badge_parts(
     recipe: &EffectRecipe,
 ) -> (&'static str, &'static str, Option<&'static str>) {
     if recipe.is_pendulum {
-        return (
-            "Pendulum",
-            "pendulum",
-            recipe.primary_window_badge().map(|(w_lbl, _)| w_lbl),
-        );
+        return match recipe.primary_window_badge() {
+            Some((w_lbl, _)) => (w_lbl, "pendulum", None),
+            None => ("Pendulum", "pendulum", None),
+        };
     }
     match (recipe.primary_window_badge(), recipe.location_badge()) {
         (Some((w_lbl, w_slug)), Some((l_lbl, _))) => {
@@ -9557,7 +9914,7 @@ pub fn DuelBoardView(
     } else if let Some(recipe) = unmatched_active_recipe {
         format_recipe_role_badge(recipe)
     } else if scope.visible_step_indices.is_empty() && !aura_summary_items.is_empty() {
-        Cow::Borrowed("Active Board Auras")
+        Cow::Borrowed("Board Auras")
     } else {
         Cow::Borrowed("Playthrough Steps")
     };
@@ -9628,7 +9985,7 @@ pub fn DuelBoardView(
                                             active_step_range,
                                         );
                                     },
-                                    "All (In Sequence)"
+                                    "All"
                                 }
                             }
                         }
@@ -9643,6 +10000,21 @@ pub fn DuelBoardView(
                             };
                             let tab_seq_badge =
                                 step_designations.modal_tab_badges.get(b_idx).copied();
+                            let tab_text: Cow<'_, str> = if tab_seq_badge.is_some() {
+                                Cow::Borrowed(branch.label.as_str())
+                            } else {
+                                match group.mode {
+                                    ModalBranchMode::SequentialBullets => {
+                                        Cow::Owned(format!("{}. {}", b_idx + 1, branch.label))
+                                    }
+                                    ModalBranchMode::ExclusiveChoice => {
+                                        Cow::Owned(format!("● {}", branch.label))
+                                    }
+                                    ModalBranchMode::RngOutcome => {
+                                        Cow::Borrowed(branch.label.as_str())
+                                    }
+                                }
+                            };
                             let steps_b = Rc::clone(&visual_steps);
                             let group_b = Rc::clone(group);
                             let eff_start = scope.eff_start;
@@ -9686,7 +10058,7 @@ pub fn DuelBoardView(
                                             "{badge}"
                                         }
                                     }
-                                    "{branch.label}"
+                                    "{tab_text}"
                                 }
                             }
                         }
@@ -9724,7 +10096,6 @@ pub fn DuelBoardView(
                                 div { class: "step-card-top",
                                     span { class: "{item.badge_class}", "{item.badge_label}" }
                                     strong { "{item.title}" }
-                                    span { class: "step-conj-pill step-conj-sim", "Active Board State" }
                                 }
                                 div { class: "step-subject", "{item.detail}" }
                             }
@@ -9733,7 +10104,7 @@ pub fn DuelBoardView(
                     }
                 } else {
                     div { class: "visual-step-card visual-step-empty",
-                        span { "Continuous / Passive Effect (No Zone Transition)" }
+                        span { "Passive Effect" }
                     }
                 }
             } else {
@@ -13303,7 +13674,7 @@ fn render_stat_vfx_svg(pulse: &PulseIndicator, cx: i32) -> Element {
                         fill: "#EDE9FE",
                         "font-size": "8",
                         "font-weight": "900",
-                        "=VAL"
+                        "SET"
                     }
                 },
             }
@@ -17448,6 +17819,7 @@ mod tests {
             targets_field_spell_zone: false,
             is_summon_time_stat_setter: false,
             stat_axis: StatAxis::Unknown,
+            level_rank_scale_target: ygo_psct_core::visualizer::LevelRankScaleTarget::Unknown,
             starts_new_sentence: false,
         }
     }
@@ -17578,13 +17950,13 @@ mod tests {
             up_to_states
                 .get(&BoardZoneKey::new(BoardSide::Player, DuelZone::GY))
                 .and_then(|s| s.badge_label.as_deref()),
-            Some("Up to -2")
+            Some("-≤2")
         );
         assert_eq!(
             up_to_states
                 .get(&BoardZoneKey::new(BoardSide::Player, DuelZone::Hand))
                 .and_then(|s| s.badge_label.as_deref()),
-            Some("Up to +2")
+            Some("+≤2")
         );
 
         let mut wipe_opp = make_step(
@@ -17633,7 +18005,7 @@ mod tests {
             assert!(st.is_from);
             assert!(st.is_disjunctive_choice);
             assert_eq!(st.signed_delta, None);
-            assert_eq!(st.badge_label.as_deref(), Some("1? OR"));
+            assert_eq!(st.badge_label.as_deref(), Some("1 OR"));
         }
         let mz_state = bw_states
             .get(&BoardZoneKey::new(BoardSide::Player, DuelZone::MonsterZone))
@@ -18065,7 +18437,7 @@ mod tests {
                 .expect("disjunctive source active");
             assert!(st.is_disjunctive_choice);
             assert_eq!(st.signed_delta, None);
-            assert_eq!(st.badge_label.as_deref(), Some("1? OR"));
+            assert_eq!(st.badge_label.as_deref(), Some("1 OR"));
         }
         assert_eq!(
             step1_states
@@ -18540,7 +18912,7 @@ mod tests {
             tally_states
                 .get(&BoardZoneKey::new(BoardSide::Player, DuelZone::GY))
                 .and_then(|s| s.badge_label.as_deref()),
-            Some("±1")
+            Some("±0")
         );
 
         // Underworld Goddess of the Closed World (#98127546) Step 1 MaterialExtension -> "MAT" badge
@@ -18580,7 +18952,7 @@ mod tests {
             up_to_disj_states
                 .get(&BoardZoneKey::new(BoardSide::Player, DuelZone::Hand))
                 .and_then(|s| s.badge_label.as_deref()),
-            Some("≤2? OR")
+            Some("≤2 OR")
         );
 
         // Tearlaments Scheiren (#572850) Step 5: disjunctive multi-source step ("hand, field, and/or GY") renders choice badges
@@ -18604,7 +18976,7 @@ mod tests {
                 scheiren_states
                     .get(&BoardZoneKey::new(BoardSide::Player, z))
                     .and_then(|s| s.badge_label.as_deref()),
-                Some("1? OR")
+                Some("1 OR")
             );
         }
         assert_eq!(
@@ -18879,7 +19251,7 @@ mod tests {
                 .find(|p| p.is_chain_link)
                 .expect("Negate pulse anchored on Chain Link node");
             assert_eq!((negate_pulse.cx, negate_pulse.cy), cl_center);
-            assert_eq!(negate_pulse.badge_text, "Effect: Negate Activation");
+            assert_eq!(negate_pulse.badge_text, "Negate Activation");
 
             let destroy_arcs: Vec<&ArcTransition> = overlays
                 .arcs
@@ -18900,14 +19272,14 @@ mod tests {
                 (destroy_arcs[0].dst_x, destroy_arcs[0].dst_y),
                 opp_gy_center
             );
-            assert_eq!(destroy_arcs[0].badge_text, "If negated → Destroy");
+            assert_eq!(destroy_arcs[0].badge_text, "If negated → Pop");
 
             let atk_pulse = overlays
                 .pulses
                 .iter()
                 .find(|p| !p.is_chain_link)
                 .expect("Self ATK gain pulse on Player MonsterZone");
-            assert_eq!(atk_pulse.badge_text, "If destroyed → Gain ATK/DEF");
+            assert_eq!(atk_pulse.badge_text, "If destroyed → Gain ATK");
 
             assert_overlay_badges_collision_free(&overlays);
         }
@@ -18954,7 +19326,7 @@ mod tests {
             ),
             opp_gy_center
         );
-        assert_eq!(baronne_overlays.arcs[0].badge_text, "If negated → Destroy");
+        assert_eq!(baronne_overlays.arcs[0].badge_text, "If negated → Pop");
         assert_overlay_badges_collision_free(&baronne_overlays);
 
         // 1b. Standalone sequential `, then destroy that card` frame inherits Chain Link + causal gate from prior_steps.
@@ -18994,7 +19366,7 @@ mod tests {
             (seq_overlays.arcs[0].dst_x, seq_overlays.arcs[0].dst_y),
             opp_gy_center
         );
-        assert_eq!(seq_overlays.arcs[0].badge_text, "If negated → Destroy");
+        assert_eq!(seq_overlays.arcs[0].badge_text, "If negated → Pop");
         assert_overlay_badges_collision_free(&seq_overlays);
 
         // 2. Generic 3-step zone-targeted chain: Target -> Negate -> Destroy on Opponent MonsterZone
@@ -19061,7 +19433,7 @@ mod tests {
             chain_overlays.arcs[0].src_x, chain_overlays.pulses[1].cx,
             "Anaphoric outgoing transition must still originate from the same card slot"
         );
-        assert_eq!(chain_overlays.arcs[0].badge_text, "If negated → Destroy");
+        assert_eq!(chain_overlays.arcs[0].badge_text, "If negated → Pop");
         assert_overlay_badges_collision_free(&chain_overlays);
 
         // 3. Non-conditional simultaneous conjunctions (`Also` / `And`) must NOT emit `If ... →`.
@@ -19080,7 +19452,7 @@ mod tests {
             .iter()
             .find(|a| a.badge_text.ends_with("Draw"))
             .expect("Also draw arc");
-        assert_eq!(draw_also_arc.badge_text, "Effect: Draw");
+        assert_eq!(draw_also_arc.badge_text, "Draw");
 
         let mut draw_and = make_step(
             StepTiming::Resolution,
@@ -19097,7 +19469,7 @@ mod tests {
             .iter()
             .find(|a| a.badge_text.ends_with("Draw"))
             .expect("And draw arc");
-        assert_eq!(draw_and_arc.badge_text, "Effect: Draw");
+        assert_eq!(draw_and_arc.badge_text, "Draw");
 
         // 4. Generic Target -> Destroy and Negate -> Banish pairs co-locate on center Slot 3
         let td_overlays = build_board_overlays(&[target_step, destroy_anaphoric.clone()]);
@@ -19369,7 +19741,7 @@ mod tests {
         let cryme_overlays = build_board_overlays(&cryme_steps[..2]);
         assert!(cryme_overlays.chain_link_active);
         assert_eq!(cryme_overlays.arcs.len(), 1);
-        assert_eq!(cryme_overlays.arcs[0].badge_text, "If negated → Return");
+        assert_eq!(cryme_overlays.arcs[0].badge_text, "If negated → Spin");
         assert_eq!(
             (cryme_overlays.arcs[0].dst_x, cryme_overlays.arcs[0].dst_y),
             opp_dck
@@ -19409,7 +19781,7 @@ mod tests {
         let apex_destroy_arc = apex_overlays
             .arcs
             .iter()
-            .find(|a| a.badge_text == "If negated → Destroy")
+            .find(|a| a.badge_text == "If negated → Pop")
             .expect("Apex Avian Chain Link destroy arc");
         assert_eq!(
             (apex_destroy_arc.src_x, apex_destroy_arc.src_y),
@@ -19577,10 +19949,7 @@ mod tests {
             ),
             opp_gy_center
         );
-        assert_eq!(
-            reframing_overlays.arcs[0].badge_text,
-            "If negated → Destroy"
-        );
+        assert_eq!(reframing_overlays.arcs[0].badge_text, "If negated → Pop");
         assert_overlay_badges_collision_free(&reframing_overlays);
 
         // Time Thief Retrograde (#76587747): Negate + chained `attach that card to a "Time Thief"
@@ -19684,7 +20053,7 @@ mod tests {
             (retort_overlays.arcs[0].dst_x, retort_overlays.arcs[0].dst_y),
             opp_gy_center
         );
-        assert_eq!(retort_overlays.arcs[0].badge_text, "If negated → Destroy");
+        assert_eq!(retort_overlays.arcs[0].badge_text, "If negated → Pop");
         assert_overlay_badges_collision_free(&retort_overlays);
 
         // Riryoku Field (#70344351) & Graydle Combat (#84442536): passive-voice activation conditions
@@ -19750,7 +20119,7 @@ mod tests {
                 (overlays.arcs[0].dst_x, overlays.arcs[0].dst_y),
                 opp_gy_center
             );
-            assert_eq!(overlays.arcs[0].badge_text, "If negated → Destroy");
+            assert_eq!(overlays.arcs[0].badge_text, "If negated → Pop");
             assert_overlay_badges_collision_free(&overlays);
         }
 
@@ -20082,8 +20451,8 @@ mod tests {
             cl_center
         );
         assert_eq!(
-            recipe_des_overlays.arcs[0].badge_text, "If negated → Destroy",
-            "Chef's Special Recipe Step 2 arc must carry causal gate label `If negated → Destroy`"
+            recipe_des_overlays.arcs[0].badge_text, "If negated → Pop",
+            "Chef's Special Recipe Step 2 arc must carry causal gate label `If negated → Pop`"
         );
         assert_chain_link_arc_clears_labels(
             "Chef's Special Recipe O.GY",
@@ -20429,8 +20798,8 @@ mod tests {
         assert!(
             collect_badges(&dp_destroy_overlays)
                 .iter()
-                .any(|b| b == "If returned → Destroy" || b == "If returned → Destroy (OR)"),
-            "Bystial Dis Pater Destroy branch must emit `If returned → Destroy`, got {:?}",
+                .any(|b| b == "If returned → Pop" || b == "If returned → Pop (OR)"),
+            "Bystial Dis Pater Destroy branch must emit `If returned → Pop`, got {:?}",
             collect_badges(&dp_destroy_overlays)
         );
         let dp_neg_overlays = build_board_overlays_with_context(
@@ -20594,8 +20963,8 @@ mod tests {
         assert!(
             collect_badges(&varudras_destroy_overlays)
                 .iter()
-                .any(|b| b == "If detached → Destroy (OR)"),
-            "Varudras must preserve `If detached → Destroy (OR)`, got {:?}",
+                .any(|b| b == "If detached → Pop (OR)"),
+            "Varudras must preserve `If detached → Pop (OR)`, got {:?}",
             collect_badges(&varudras_destroy_overlays)
         );
 
@@ -20626,8 +20995,8 @@ mod tests {
         assert!(
             collect_badges(&dragoon_overlays)
                 .iter()
-                .any(|b| b == "If destroyed → Gain ATK/DEF"),
-            "Red-Eyes Dark Dragoon must preserve `If destroyed → Gain ATK/DEF`, got {:?}",
+                .any(|b| b == "If destroyed → Gain ATK"),
+            "Red-Eyes Dark Dragoon must preserve `If destroyed → Gain ATK`, got {:?}",
             collect_badges(&dragoon_overlays)
         );
 
@@ -20853,7 +21222,7 @@ mod tests {
         );
         let mut ret_top_step = keep_order_step.clone();
         ret_top_step.item_class = AffectedItemClass::TopOfDeck;
-        assert_eq!(step_action_verb(&ret_top_step), "Return to Top of Deck");
+        assert_eq!(step_action_verb(&ret_top_step), "Return to Top");
         assert_eq!(
             in_place_role_badge(&ret_top_step, false).as_deref(),
             Some("TOP")
@@ -20892,8 +21261,8 @@ mod tests {
         assert!(
             collect_badges(&murakumo_overlays)
                 .iter()
-                .any(|b| b == "Effect: Negate Effect"),
-            "Ame no Murakumo no Mitsurugi Negate step must render `Effect: Negate Effect`, got {:?}",
+                .any(|b| b == "Negate Effect"),
+            "Ame no Murakumo no Mitsurugi Negate step must render `Negate Effect`, got {:?}",
             collect_badges(&murakumo_overlays)
         );
 
@@ -21068,25 +21437,25 @@ mod tests {
                 "Ceasefire",
                 "If a face-down Defense Position monster or an Effect Monster is on the field: Change all face-down Defense Position monsters on the field to face-up Defense Position (Flip monsters' effects are not activated at this time), also inflict 500 damage to your opponent for each Effect Monster on the field.",
                 CardType::TRAP,
-                "-500× LP",
+                "-500×",
             ),
             (
                 "Trickstar Lycoris",
                 "(Quick Effect): You can reveal this card in your hand, then target 1 \"Trickstar\" monster you control, except \"Trickstar Lycoris\"; Special Summon this card, and if you do, return that monster to the hand. Each time a card(s) is added to your opponent's hand, inflict 200 damage to them for each.",
                 CardType::MONSTER | CardType::EFFECT,
-                "-200× LP",
+                "-200×",
             ),
             (
                 "Mound of the Bound Creator",
                 "Level 10 or higher monsters on the field cannot be targeted or destroyed by card effects. If a Level 10 or higher monster destroys a monster by battle and sends it to the GY: The player who controlled the destroyed monster takes 1000 damage.",
                 CardType::SPELL | CardType::FIELD,
-                "-1000 LP",
+                "-1000",
             ),
             (
                 "Magic Cylinder",
                 "When an opponent's monster declares an attack: Target the attacking monster; negate the attack, and if you do, inflict damage to your opponent equal to its ATK.",
                 CardType::TRAP,
-                "-ATK LP",
+                "-ATK",
             ),
         ] {
             let doc = ygo_psct_core::compile_card_text(text, Some(ct), None);
@@ -21172,7 +21541,7 @@ mod tests {
         let dk_ov = build_board_overlays(&dk_steps);
         assert!(compute_active_zone_states(&dk_steps).is_empty());
         assert_eq!(dk_ov.player_lp.mood, LpHudMood::Heal);
-        assert_eq!(dk_ov.player_lp.delta_label.as_deref(), Some("+1000 LP"));
+        assert_eq!(dk_ov.player_lp.delta_label.as_deref(), Some("+1000"));
         assert_eq!(dk_ov.opp_lp.mood, LpHudMood::Idle);
         assert_all_badges_collision_free(&dk_ov);
 
@@ -21189,7 +21558,7 @@ mod tests {
             .collect();
         let snatch_ov = build_board_overlays(&snatch_heal);
         assert_eq!(snatch_ov.opp_lp.mood, LpHudMood::Heal);
-        assert_eq!(snatch_ov.opp_lp.delta_label.as_deref(), Some("+1000 LP"));
+        assert_eq!(snatch_ov.opp_lp.delta_label.as_deref(), Some("+1000"));
         assert_eq!(
             snatch_ov.phase_strip.activation_window.map(|w| w.phase),
             Some(DuelPhase::Standby)
@@ -21213,7 +21582,7 @@ mod tests {
         let sj_ov = build_board_overlays(&sj_pay);
         assert!(compute_active_zone_states(&sj_pay).is_empty());
         assert_eq!(sj_ov.player_lp.mood, LpHudMood::PayCost);
-        assert_eq!(sj_ov.player_lp.delta_label.as_deref(), Some("-½ LP"));
+        assert_eq!(sj_ov.player_lp.delta_label.as_deref(), Some("-½"));
         assert_eq!(sj_ov.lp_trajectories[0].kind, LpOverlayVisualKind::PayCost);
         assert_all_badges_collision_free(&sj_ov);
 
@@ -21359,8 +21728,8 @@ mod tests {
                 winner: BoardSide::Player,
             }
         );
-        assert_eq!(fc_cs.title, "VICTORY");
-        assert_eq!(fc_cs.subtitle, "20 TURNS • WIN");
+        assert_eq!(fc_cs.title, "WIN DUEL");
+        assert_eq!(fc_cs.subtitle, "20 TURNS");
         assert_eq!(fc_cs.accent_color, "#FACC15");
 
         // 8b. Opponent-win alternate victory effects (True Exodia #37984331, Relay Soul #42776960)
@@ -21403,16 +21772,16 @@ mod tests {
                 },
                 "{opp_win_name} must classify winner as BoardSide::Opponent"
             );
-            assert_eq!(cs.title, "OPP VICTORY");
-            assert_eq!(cs.subtitle, "OPPONENT WINS");
+            assert_eq!(cs.title, "OPP WIN");
+            assert_eq!(cs.subtitle, "DUEL LOST");
             assert_eq!(cs.accent_color, "#FB7185");
             assert_eq!(
                 format_friendly_step_title(1, &win_steps[0]),
-                "Step 1: Opponent Wins the Duel"
+                "Step 1: Opp Wins"
             );
             assert_eq!(
                 format_step_zone_tag(&win_steps[0], false),
-                "Center Stage • Opponent Wins"
+                "Opp Win Cond."
             );
         }
 
@@ -21481,7 +21850,7 @@ mod tests {
             tw_skip_ov.phase_strip.affected_players,
             Some(PhaseStripTarget::Both)
         );
-        assert_eq!(tw_skip_ov.phase_strip.header_label, "BOTH SKIP: MP2");
+        assert_eq!(tw_skip_ov.phase_strip.header_label, "BOTH SKIP MP2");
 
         // 9c. Odd-Eyes Pendulum Dragon DoubleBattleDamage routes strictly to Opponent LP (1 trajectory,
         // badge clears ×2 modifier ring), and Player-side PiercingDamage + Reflect mirror cleanly.
@@ -21740,8 +22109,8 @@ mod tests {
         );
         let tf_steps: Vec<VisualStep> = tf_doc.all_visual_steps().into_iter().cloned().collect();
         let tf_ov = build_board_overlays(&tf_steps);
-        assert_eq!(tf_ov.opp_lp.delta_label.as_deref(), Some("-1000 LP"));
-        assert_eq!(tf_ov.player_lp.delta_label.as_deref(), Some("-500 LP"));
+        assert_eq!(tf_ov.opp_lp.delta_label.as_deref(), Some("-1000"));
+        assert_eq!(tf_ov.player_lp.delta_label.as_deref(), Some("-500"));
         assert_all_badges_collision_free(&tf_ov);
 
         // - Cyber Angel Benten: DEF-based burn renders `-DEF LP` (never `-ATK LP`).
@@ -21757,7 +22126,7 @@ mod tests {
             .cloned()
             .collect();
         let benten_ov = build_board_overlays(&benten_burn);
-        assert_eq!(benten_ov.opp_lp.delta_label.as_deref(), Some("-DEF LP"));
+        assert_eq!(benten_ov.opp_lp.delta_label.as_deref(), Some("-DEF"));
 
         // - Barrel Behind the Door & Spell of Pain: purple ReflectDamage with mirror barrier.
         for (rname, rtext, rct) in [
@@ -21795,8 +22164,8 @@ mod tests {
             .cloned()
             .collect();
         let ce_ov = build_board_overlays(&ce_pay);
-        assert_eq!(ce_ov.player_lp.delta_label.as_deref(), Some("-500× LP"));
-        assert_eq!(ce_ov.opp_lp.delta_label.as_deref(), Some("-500× LP"));
+        assert_eq!(ce_ov.player_lp.delta_label.as_deref(), Some("-500×"));
+        assert_eq!(ce_ov.opp_lp.delta_label.as_deref(), Some("-500×"));
         assert_all_badges_collision_free(&ce_ov);
 
         // - Damage Diet: HalveHit on Player LP with zero Burn trajectories.
@@ -21950,8 +22319,8 @@ mod tests {
         let rom_ov = build_board_overlays(&rom_steps);
         assert_eq!(rom_ov.player_lp.mood, LpHudMood::Heal);
         assert_eq!(rom_ov.opp_lp.mood, LpHudMood::Heal);
-        assert_eq!(rom_ov.player_lp.delta_label.as_deref(), Some("+1000 LP"));
-        assert_eq!(rom_ov.opp_lp.delta_label.as_deref(), Some("+1000 LP"));
+        assert_eq!(rom_ov.player_lp.delta_label.as_deref(), Some("+1000"));
+        assert_eq!(rom_ov.opp_lp.delta_label.as_deref(), Some("+1000"));
         assert_eq!(rom_ov.lp_trajectories.len(), 2);
         assert_all_badges_collision_free(&rom_ov);
 
@@ -21969,8 +22338,8 @@ mod tests {
         let dirge_ov = build_board_overlays(&dirge_pay);
         assert_eq!(dirge_ov.player_lp.mood, LpHudMood::PayCost);
         assert_eq!(dirge_ov.opp_lp.mood, LpHudMood::PayCost);
-        assert_eq!(dirge_ov.player_lp.delta_label.as_deref(), Some("-½ LP"));
-        assert_eq!(dirge_ov.opp_lp.delta_label.as_deref(), Some("-½ LP"));
+        assert_eq!(dirge_ov.player_lp.delta_label.as_deref(), Some("-½"));
+        assert_eq!(dirge_ov.opp_lp.delta_label.as_deref(), Some("-½"));
         assert_eq!(dirge_ov.lp_trajectories.len(), 2);
         assert_all_badges_collision_free(&dirge_ov);
 
@@ -21993,7 +22362,7 @@ mod tests {
             mp_ov.phase_strip.affected_players,
             Some(PhaseStripTarget::Opponent)
         );
-        assert_eq!(mp_ov.phase_strip.header_label, "OPP SKIP: NEXT MP");
+        assert_eq!(mp_ov.phase_strip.header_label, "OPP SKIP NEXT MP");
         let (mp_from, mp_to, _) = compute_phase_strip_jump_arc(&mp_ov.phase_strip)
             .expect("Master Peace bare Main Phase skip must emit SP -> BP skip-over arc");
         assert_eq!(
@@ -22686,7 +23055,7 @@ mod tests {
             (
                 SubActionDetail::StatBecome,
                 InSlotVisualKind::StatBecome,
-                "=VAL",
+                "=ATK",
             ),
         ] {
             let mut perm_step = make_step(
@@ -22971,7 +23340,7 @@ mod tests {
         assert_eq!(take_ov.arcs.len(), 1);
         assert_eq!((take_ov.arcs[0].src_x, take_ov.arcs[0].src_y), o_mz);
         assert_eq!((take_ov.arcs[0].dst_x, take_ov.arcs[0].dst_y), p_mz);
-        assert_eq!(take_ov.arcs[0].badge_text, "Effect: Take Control");
+        assert_eq!(take_ov.arcs[0].badge_text, "Take Control");
 
         let mut give = take.clone();
         give.sub_detail = SubActionDetail::GiveControl;
@@ -22979,7 +23348,7 @@ mod tests {
         assert_eq!(give_ov.arcs.len(), 1);
         assert_eq!((give_ov.arcs[0].src_x, give_ov.arcs[0].src_y), p_mz);
         assert_eq!((give_ov.arcs[0].dst_x, give_ov.arcs[0].dst_y), o_mz);
-        assert_eq!(give_ov.arcs[0].badge_text, "Effect: Give Control");
+        assert_eq!(give_ov.arcs[0].badge_text, "Give Control");
 
         let mut swap = take;
         swap.sub_detail = SubActionDetail::SwitchControl;
@@ -22989,7 +23358,7 @@ mod tests {
             2,
             "SwitchControl must emit bidirectional transfer arcs"
         );
-        assert_eq!(swap_ov.arcs[0].badge_text, "Effect: Switch Control");
+        assert_eq!(swap_ov.arcs[0].badge_text, "Switch Control");
         assert!(
             swap_ov.arcs[0].src_y < PLAYMAT_CENTER_Y && swap_ov.arcs[0].dst_y > PLAYMAT_CENTER_Y
         );
@@ -23595,7 +23964,7 @@ mod tests {
             .iter()
             .any(|p| p.kind == InSlotVisualKind::InfoLookScan && p.side == BoardSide::Opponent));
         assert!(
-            ttt_a.iter().any(|a| a.badge_text == "Effect: Take Control"),
+            ttt_a.iter().any(|a| a.badge_text == "Take Control"),
             "Triple Tactics Talent arcs: {ttt_a:#?}"
         );
 
@@ -23651,10 +24020,7 @@ mod tests {
             CardType::SPELL,
         );
         assert!(
-            swap_a.len() >= 2
-                && swap_a
-                    .iter()
-                    .any(|a| a.badge_text == "Effect: Switch Control"),
+            swap_a.len() >= 2 && swap_a.iter().any(|a| a.badge_text == "Switch Control"),
             "Creature Swap arcs: {swap_a:#?}"
         );
     }
@@ -24068,9 +24434,9 @@ mod tests {
             assert!(
                 kepler_p.iter().any(|p| {
                     p.kind == InSlotVisualKind::PendulumScaleDecrease
-                        && p.badge_text == "Effect: Decrease Pendulum Scale"
+                        && p.badge_text == "Lower Scale"
                 }),
-                "D/D Savant Kepler floating badge must read 'Effect: Decrease Pendulum Scale': {:?}",
+                "D/D Savant Kepler floating badge must read 'Lower Scale': {:?}",
                 kepler_p
                     .iter()
                     .map(|p| (&p.kind, &p.badge_text))
@@ -24083,7 +24449,7 @@ mod tests {
             assert!(
                 shift_p.iter().any(|p| {
                     p.kind == InSlotVisualKind::PendulumScaleModulate
-                        && p.badge_text == "Effect: Modulate Pendulum Scale"
+                        && p.badge_text == "Change Scale"
                 }),
                 "Pendulum Shift floating badge must read 'Effect: Modulate Pendulum Scale': {:?}",
                 shift_p
@@ -24098,7 +24464,7 @@ mod tests {
             assert!(
                 tr_p.iter().any(|p| {
                     p.kind == InSlotVisualKind::PendulumScaleIncrease
-                        && p.badge_text == "Effect: Increase Pendulum Scale"
+                        && p.badge_text == "Raise Scale"
                 }),
                 "Performapal Trumpanda floating badge must read 'Effect: Increase Pendulum Scale': {:?}",
                 tr_p.iter()
@@ -24133,12 +24499,12 @@ mod tests {
                 &steps[eff_start..col_idx],
             );
             assert_eq!(
-                heading, "Negate on Spell/Trap Column",
+                heading, "Negate Column",
                 "Step-list heading must reflect Spell/Trap Column negation on Infinite Impermanence"
             );
             assert_eq!(
-                zone_tag, "Spell/Trap Column (Both)",
-                "Step-list zone tag must reflect Spell/Trap Column (Both) on Infinite Impermanence"
+                zone_tag, "S/T Column (Both)",
+                "Step-list zone tag must reflect S/T Column (Both) on Infinite Impermanence"
             );
 
             // Earlier monster target/negate steps must keep Monster Zone tags (no false override).
@@ -24884,10 +25250,7 @@ mod tests {
                 .sub_zone_indicators
                 .iter()
                 .any(|i| i.zone == DuelZone::Banished && i.label == "▼ FD"));
-            assert_eq!(
-                format_step_zone_tag(banish, false),
-                "Deck → Banished (Face-Down)"
-            );
+            assert_eq!(format_step_zone_tag(banish, false), "Deck → Banished (FD)");
             assert_badges_inside_playmat("Pot of Desires", &ov);
         }
 
@@ -25143,10 +25506,7 @@ mod tests {
                 .sub_zone_indicators
                 .iter()
                 .any(|i| i.zone == DuelZone::ExtraDeck && i.label == "▲ FU"));
-            assert_eq!(
-                format_step_zone_tag(fu, false),
-                "Deck → Extra Deck (Face-Up)"
-            );
+            assert_eq!(format_step_zone_tag(fu, false), "Deck → ED (Face-Up)");
             assert_badges_inside_playmat("Heavymetalfoes Electrumite", &ov);
         }
 
@@ -25779,7 +26139,7 @@ mod tests {
             3,
             "AA-ZEUS Step 4 OR junction must emit 3 candidate feeders (Hand, Deck, Extra Deck)"
         );
-        assert_eq!(ov.or_junctions[0].hub_label, "OR • Pick 1");
+        assert_eq!(ov.or_junctions[0].hub_label, "OR (1)");
         assert_eq!(
             ov.arcs.len(),
             1,
@@ -26535,7 +26895,8 @@ mod tests {
             );
             assert!(tabs[0].is_pendulum);
             assert_eq!(tabs[0].num_badge().as_deref(), Some("P①"));
-            assert_eq!(tabs[0].badge_label, "Pendulum");
+            assert_eq!(tabs[0].badge_label, "Ignition");
+            assert_eq!(tabs[0].badge_slug, "pendulum");
             assert!(!tabs[1].is_pendulum);
             assert_eq!(tabs[1].num_badge().as_deref(), Some("①"));
         }
@@ -28630,7 +28991,7 @@ mod tests {
             cdi_items.len() >= 2,
             "Cyberdark Invasion Option 1 must have >= 2 steps"
         );
-        assert_eq!(cdi_items[1].0, "Both → You: GY → Spell/Trap (Equip)");
+        assert_eq!(cdi_items[1].0, "Both → You: GY → S/T (Equip)");
 
         // 6. All four asymmetric `Both` controller combinations + symmetric `Both`
         let make_move_step = |from_ctrl: TargetController, to_ctrl: TargetController| {
@@ -28844,7 +29205,7 @@ mod tests {
         let bw_ov1 = build_board_overlays(&bw_steps[0..1]);
         assert_eq!(bw_ov1.or_junctions.len(), 1);
         assert_eq!(bw_ov1.or_junctions[0].feeders.len(), 3);
-        assert_eq!(bw_ov1.or_junctions[0].hub_label, "OR • Pick 1");
+        assert_eq!(bw_ov1.or_junctions[0].hub_label, "OR (1)");
         let bw_feeder_zones: Vec<DuelZone> = bw_ov1.or_junctions[0]
             .feeders
             .iter()
@@ -28878,7 +29239,7 @@ mod tests {
                 .get(&BoardZoneKey::new(BoardSide::Player, z))
                 .expect("Big Welcome candidate zone active");
             assert!(st.is_disjunctive_choice);
-            assert_eq!(st.badge_label.as_deref(), Some("1? OR"));
+            assert_eq!(st.badge_label.as_deref(), Some("1 OR"));
         }
         assert_eq!(
             bw_states1
@@ -28912,7 +29273,7 @@ mod tests {
         let breath_ov1 = build_board_overlays(std::slice::from_ref(ss_up_to_2));
         assert_eq!(breath_ov1.or_junctions.len(), 1);
         assert_eq!(breath_ov1.or_junctions[0].feeders.len(), 2);
-        assert_eq!(breath_ov1.or_junctions[0].hub_label, "OR • Up to 2");
+        assert_eq!(breath_ov1.or_junctions[0].hub_label, "OR (≤2)");
         assert_eq!(breath_ov1.arcs.len(), 1);
         assert_or_junctions_collision_free("Breath of Resurrection Step 1", &breath_ov1);
 
@@ -28922,7 +29283,7 @@ mod tests {
             .expect("Breath of Resurrection Hand/GY Equip step");
         let breath_ov2 = build_board_overlays(std::slice::from_ref(equip_step));
         assert_eq!(breath_ov2.or_junctions.len(), 1);
-        assert_eq!(breath_ov2.or_junctions[0].hub_label, "OR • Pick 1");
+        assert_eq!(breath_ov2.or_junctions[0].hub_label, "OR (1)");
         assert_eq!(breath_ov2.arcs.len(), 1);
         assert!(
             breath_ov2.arcs[0].equip_tether.is_some(),
@@ -28941,7 +29302,7 @@ mod tests {
         let reborn_ov = build_board_overlays_with_context(&reborn_steps[0..1], &reborn_steps[1..2]);
         assert_eq!(reborn_ov.or_junctions.len(), 1);
         assert_eq!(reborn_ov.or_junctions[0].feeders.len(), 2);
-        assert_eq!(reborn_ov.or_junctions[0].hub_label, "OR • Pick 1");
+        assert_eq!(reborn_ov.or_junctions[0].hub_label, "OR (1)");
         assert!(reborn_ov.or_junctions[0]
             .feeders
             .iter()
@@ -29028,7 +29389,7 @@ mod tests {
         let self_loop_ov = build_board_overlays(&[self_loop_or]);
         assert_eq!(self_loop_ov.or_junctions.len(), 1);
         assert_eq!(self_loop_ov.or_junctions[0].feeders.len(), 2);
-        assert_eq!(self_loop_ov.or_junctions[0].hub_label, "OR • Pick 2");
+        assert_eq!(self_loop_ov.or_junctions[0].hub_label, "OR (2)");
         assert_eq!(
             self_loop_ov.arcs.len(),
             2,
@@ -29040,22 +29401,10 @@ mod tests {
         assert_or_junctions_collision_free("Self-loop + 2-source DeckStackTop OR", &self_loop_ov);
 
         // 6. Hub label formatting for all CountSpec variants
-        assert_eq!(
-            format_or_junction_hub_label(CountSpec::Exact(1)),
-            "OR • Pick 1"
-        );
-        assert_eq!(
-            format_or_junction_hub_label(CountSpec::Exact(2)),
-            "OR • Pick 2"
-        );
-        assert_eq!(
-            format_or_junction_hub_label(CountSpec::UpTo(2)),
-            "OR • Up to 2"
-        );
-        assert_eq!(
-            format_or_junction_hub_label(CountSpec::Variable),
-            "OR • Pick"
-        );
+        assert_eq!(format_or_junction_hub_label(CountSpec::Exact(1)), "OR (1)");
+        assert_eq!(format_or_junction_hub_label(CountSpec::Exact(2)), "OR (2)");
+        assert_eq!(format_or_junction_hub_label(CountSpec::UpTo(2)), "OR (≤2)");
+        assert_eq!(format_or_junction_hub_label(CountSpec::Variable), "OR");
 
         // 7. Non-disjunctive controls MUST NOT collapse into OR junctions:
         //    (a) Branded Fusion (Extra Deck Fusion Summon)
@@ -29116,6 +29465,2328 @@ mod tests {
         let sim_ov = build_board_overlays(&[sim_step]);
         assert!(sim_ov.or_junctions.is_empty());
         assert_eq!(sim_ov.arcs.len(), 2);
+    }
+
+    #[test]
+    fn bucket2_ygo_shorthand_no_tautology_and_conciseness_invariants() {
+        use ygo_psct_core::board_aura::visual_step_action_verb;
+        use ygo_psct_core::gist::extract_card_gist;
+        use ygo_psct_core::types::{Attribute, CardData, Race};
+
+        let compile_card = |name: &str, ct: CardType, desc: &str| {
+            let doc = ygo_psct_core::compile_card_text(desc, Some(ct), None);
+            let steps: Vec<VisualStep> = doc.all_visual_steps().into_iter().cloned().collect();
+            let card = CardData {
+                id: 1,
+                alias: 0,
+                conditional_alias: None,
+                name: name.to_string(),
+                desc: desc.to_string(),
+                card_type: ct,
+                atk: 0,
+                def: 0,
+                level: 4,
+                race: Race::WARRIOR,
+                attribute: Attribute::LIGHT,
+                setcode: 0,
+                art: None,
+                release_date: 0,
+            };
+            let gist = extract_card_gist(&card, &doc, &steps);
+            (doc, gist, steps)
+        };
+
+        // 1. Summary Length Invariant on representative Modern PSCT cards
+        let (_, mr_gist, mr_steps) = compile_card(
+            "Monster Reborn",
+            CardType::SPELL,
+            "Target 1 monster in either GY; Special Summon it.",
+        );
+        assert!(
+            mr_gist.recipes[0].summary.chars().count() < 49,
+            "Monster Reborn summary must be shorter than card text (49c), got {:?}",
+            mr_gist.recipes[0].summary
+        );
+        assert!(
+            mr_gist.recipes[0].summary.contains("Reborn")
+                && mr_gist.recipes[0].summary.contains("either GY"),
+            "Monster Reborn must use Reborn and preserve 'either GY', got {:?}",
+            mr_gist.recipes[0].summary
+        );
+        assert_eq!(visual_step_action_verb(&mr_steps[1]), "Reborn");
+
+        let (_, burial_gist, _) = compile_card(
+            "Burial from a Different Dimension",
+            CardType::SPELL | CardType::QUICKPLAY,
+            "Target up to 3 banished monsters; return them to the GY.",
+        );
+        assert!(
+            burial_gist.recipes[0].summary.chars().count() < 56,
+            "Burial summary must be shorter than card text (56c), got {:?}",
+            burial_gist.recipes[0].summary
+        );
+        assert!(
+            !burial_gist.recipes[0].summary.contains("Up to"),
+            "Must never have mid-sentence 'Up to', got {:?}",
+            burial_gist.recipes[0].summary
+        );
+
+        // 2. No Zone-Echo / Tautology Invariant across MoveReason × SubActionDetail × SummonMechanic
+        let all_reasons = [
+            MoveReason::Destroy,
+            MoveReason::Banish,
+            MoveReason::Send,
+            MoveReason::Discard,
+            MoveReason::Tribute,
+            MoveReason::Draw,
+            MoveReason::AddToHand,
+            MoveReason::Return,
+            MoveReason::SpecialSummon,
+            MoveReason::NormalSummon,
+            MoveReason::Set,
+            MoveReason::Attach,
+            MoveReason::Detach,
+            MoveReason::Equip,
+            MoveReason::Excavate,
+        ];
+        let all_details = [
+            SubActionDetail::None,
+            SubActionDetail::PlaceInFieldZone,
+            SubActionDetail::PlaceInPendulumZone,
+            SubActionDetail::PlaceInSpellTrapZone,
+            SubActionDetail::AddToExtraDeckFaceUp,
+            SubActionDetail::PlaceOnTopOrBottomOfDeck,
+            SubActionDetail::ShuffleIntoDeck,
+            SubActionDetail::TemporaryBanishUntilEndPhase,
+            SubActionDetail::TemporaryBanishReturn,
+            SubActionDetail::ReturnBanishedToGy,
+            SubActionDetail::ReturnToField,
+            SubActionDetail::ByBanishingMaterials,
+            SubActionDetail::ByShufflingMaterials,
+            SubActionDetail::MoveMonsterZone,
+        ];
+        let all_mechanics = [
+            SummonMechanic::Standard,
+            SummonMechanic::Fusion,
+            SummonMechanic::Synchro,
+            SummonMechanic::Xyz,
+            SummonMechanic::Link,
+            SummonMechanic::Ritual,
+            SummonMechanic::Pendulum,
+            SummonMechanic::Token,
+        ];
+
+        let banned_echoes = [
+            "to Banished",
+            "from Deck to Hand",
+            "from Hand to GY",
+            "from Xyz Material to GY",
+            "on Deck",
+            "from Deck to GY",
+            "Mill from Deck",
+        ];
+
+        for &reason in &all_reasons {
+            for &detail in &all_details {
+                for &mech in &all_mechanics {
+                    let (from_zones, to_zone) = match reason {
+                        MoveReason::Draw => (vec![DuelZone::Deck], Some(DuelZone::Hand)),
+                        MoveReason::Discard => (vec![DuelZone::Hand], Some(DuelZone::GY)),
+                        MoveReason::Detach => (vec![DuelZone::XyzMaterial], Some(DuelZone::GY)),
+                        MoveReason::Excavate => (vec![DuelZone::Deck], None),
+                        MoveReason::Banish => (
+                            vec![DuelZone::Field, DuelZone::GY],
+                            Some(DuelZone::Banished),
+                        ),
+                        MoveReason::AddToHand => (vec![DuelZone::Deck], Some(DuelZone::Hand)),
+                        MoveReason::SpecialSummon => (
+                            vec![if mech.is_extra_deck_summon() {
+                                DuelZone::ExtraDeck
+                            } else {
+                                DuelZone::Deck
+                            }],
+                            Some(DuelZone::MonsterZone),
+                        ),
+                        MoveReason::Return => (
+                            vec![DuelZone::Field],
+                            Some(if detail == SubActionDetail::ShuffleIntoDeck {
+                                DuelZone::Deck
+                            } else {
+                                DuelZone::Hand
+                            }),
+                        ),
+                        MoveReason::Send => (
+                            vec![DuelZone::Deck],
+                            Some(if detail == SubActionDetail::PlaceOnTopOrBottomOfDeck {
+                                DuelZone::Deck
+                            } else {
+                                DuelZone::GY
+                            }),
+                        ),
+                        _ => (vec![DuelZone::Field], Some(DuelZone::GY)),
+                    };
+                    let mut st = make_step(
+                        StepTiming::Resolution,
+                        ActionKind::Move,
+                        Some(reason),
+                        from_zones,
+                        to_zone,
+                        CountSpec::Exact(1),
+                    );
+                    st.sub_detail = detail;
+                    st.summon_mechanic = mech;
+
+                    let standalone = format_friendly_step_headline(&st);
+                    for echo in banned_echoes {
+                        assert!(
+                            !(standalone.contains(echo) && !(echo == "on Deck" && standalone.starts_with("Place on Deck"))),
+                            "Tautology {echo:?} leaked into standalone headline {standalone:?} for ({reason:?}, {detail:?}, {mech:?})"
+                        );
+                    }
+                    assert!(
+                        standalone.matches("Deck").count() <= 1,
+                        "Headline repeated 'Deck': {standalone:?} for ({reason:?}, {detail:?}, {mech:?})"
+                    );
+                    if reason == MoveReason::SpecialSummon
+                        && mech.is_extra_deck_summon()
+                        && detail == SubActionDetail::None
+                    {
+                        assert!(
+                            !standalone.contains("from Extra Deck"),
+                            "ED summon headline must not echo 'from Extra Deck': {standalone:?}"
+                        );
+                    }
+                    let (list_heading, _route) =
+                        format_step_list_heading_and_route(&st, false, false, None, &[]);
+                    assert!(
+                        !(list_heading.contains(" from ") && list_heading.contains(" to "))
+                            && !list_heading.contains(" from Deck")
+                            && !list_heading.contains(" from Hand")
+                            && !list_heading.contains(" from Field")
+                            && !list_heading.contains(" from GY")
+                            && !list_heading.contains(" from Extra Deck"),
+                        "ZoneBoard list heading {list_heading:?} must not duplicate from/to route already in route chip"
+                    );
+                }
+            }
+        }
+
+        // 3. Complete Shorthand & Dispatch Coverage Matrix on real Modern PSCT cards
+        let (_, unicorn_gist, unicorn_steps) = compile_card(
+            "Knightmare Unicorn",
+            CardType::MONSTER | CardType::LINK | CardType::EFFECT,
+            "2+ monsters with different names\nIf this card is Link Summoned: You can discard 1 card, then target 1 card on the field; shuffle it into the Deck, then, if this card was co-linked when this effect was activated, you can draw 1 card.",
+        );
+        assert!(unicorn_gist.recipes[0].summary.contains("Spin"));
+        assert!(unicorn_steps
+            .iter()
+            .any(|s| visual_step_action_verb(s) == "Spin"));
+
+        let (_, compulse_gist, compulse_steps) = compile_card(
+            "Compulsory Evacuation Device",
+            CardType::TRAP,
+            "Target 1 monster on the field; return that target to the hand.",
+        );
+        assert_eq!(compulse_gist.recipes[0].summary, "Target field -> Bounce");
+        assert!(compulse_steps
+            .iter()
+            .any(|s| visual_step_action_verb(s) == "Bounce"));
+
+        let (_, foolish_gist, foolish_steps) = compile_card(
+            "Foolish Burial",
+            CardType::SPELL,
+            "Send 1 monster from your Deck to the GY.",
+        );
+        assert_eq!(foolish_gist.recipes[0].summary, "Dump");
+        assert_eq!(visual_step_action_verb(&foolish_steps[0]), "Dump");
+
+        let (_, nadir_gist, _) = compile_card(
+            "Nadir Servant",
+            CardType::SPELL,
+            "Send 1 monster from your Extra Deck to the GY, then add 1 \"Dogmatika\" monster or \"Fallen of Albaz\" from your Deck or GY to your hand that has ATK less than or equal to that sent monster in the GY.",
+        );
+        assert!(
+            nadir_gist.recipes[0].summary.contains("Dump ED")
+                && nadir_gist.recipes[0]
+                    .summary
+                    .contains("Search / Recover GY"),
+            "Nadir Servant summary mismatch: {:?}",
+            nadir_gist.recipes[0].summary
+        );
+
+        let (_, dante_gist, dante_steps) = compile_card(
+            "Dante, Traveler of the Burning Abyss",
+            CardType::MONSTER | CardType::XYZ | CardType::EFFECT,
+            "2 Level 3 monsters\nOnce per turn: You can detach 1 material from this card and choose a number from 1 to 3, then send that many cards from the top of your Deck to the GY; until the end of this turn, this card gains 500 ATK for each card sent to the GY this way.",
+        );
+        assert!(
+            dante_gist.recipes[0].summary.contains("Mill")
+                && !dante_gist.recipes[0].summary.contains("from Deck to GY"),
+            "Dante summary must say Mill without pleonasm, got {:?}",
+            dante_gist.recipes[0].summary
+        );
+        assert!(dante_steps
+            .iter()
+            .any(|s| visual_step_action_verb(s) == "Mill"));
+
+        let (_, rota_gist, rota_steps) = compile_card(
+            "Reinforcement of the Army",
+            CardType::SPELL,
+            "Add 1 Level 4 or lower Warrior monster from your Deck to your hand.",
+        );
+        assert_eq!(rota_gist.recipes[0].summary, "Search");
+        assert_eq!(visual_step_action_verb(&rota_steps[0]), "Search");
+
+        let (_, toad_gist, toad_steps) = compile_card(
+            "Toadally Awesome",
+            CardType::MONSTER | CardType::XYZ | CardType::EFFECT,
+            "2 Level 2 Aqua monsters\nOnce per turn, during the Standby Phase: You can detach 1 material from this card; Special Summon 1 \"Frog\" monster from your Deck.",
+        );
+        assert!(toad_gist.recipes[0].summary.contains("Recruit"));
+        assert!(toad_steps
+            .iter()
+            .any(|s| visual_step_action_verb(s) == "Recruit"));
+
+        let (_, subversion_gist, subversion_steps) = compile_card(
+            "Sinful Spoils of Subversion - Snake-Eye",
+            CardType::SPELL,
+            "Target 1 face-up monster on the field; place it face-up in its owner's Spell & Trap Zone as a Continuous Spell.",
+        );
+        assert!(
+            subversion_steps
+                .iter()
+                .any(|s| visual_step_action_verb(s) == "Place in S/T"),
+            "Sinful Spoils of Subversion must emit 'Place in S/T', got {:?}",
+            subversion_steps
+                .iter()
+                .map(visual_step_action_verb)
+                .collect::<Vec<_>>()
+        );
+        assert!(subversion_gist.recipes[0].summary.contains("Place in S/T"));
+
+        let (_, miracle_gist, _) = compile_card(
+            "Miracle Fusion",
+            CardType::SPELL,
+            "Fusion Summon 1 \"Elemental HERO\" Fusion Monster from your Extra Deck, by banishing Fusion Materials listed on it from your field or GY.",
+        );
+        assert!(
+            !miracle_gist.recipes[0].summary.contains("hand")
+                && !miracle_gist.recipes[0].summary.contains("from Extra Deck")
+                && miracle_gist.recipes[0].summary.contains("banish mats"),
+            "Miracle Fusion must not hallucinate 'hand' or echo 'from Extra Deck', got {:?}",
+            miracle_gist.recipes[0].summary
+        );
+
+        let (_, desires_gist, desires_steps) = compile_card(
+            "Pot of Desires",
+            CardType::SPELL,
+            "Banish 10 cards from the top of your Deck, face-down; draw 2 cards.",
+        );
+        assert!(
+            desires_gist.recipes[0].summary.contains("FD")
+                && desires_gist.recipes[0].summary.contains("10"),
+            "Pot of Desires must preserve count and FD, got {:?}",
+            desires_gist.recipes[0].summary
+        );
+        assert!(desires_steps
+            .iter()
+            .any(|s| visual_step_action_verb(s) == "Banish (FD)"));
+
+        let (_, scape_gist, scape_steps) = compile_card(
+            "Scapegoat",
+            CardType::SPELL | CardType::QUICKPLAY,
+            "Special Summon 4 \"Sheep Tokens\" (Beast/EARTH/Level 1/ATK 0/DEF 0) in Defense Position.",
+        );
+        assert_eq!(scape_gist.recipes[0].summary, "Summon 4 Tokens");
+        assert_eq!(visual_step_action_verb(&scape_steps[0]), "Summon Token");
+
+        // 4. Compact ≤ badges & CountSpec display consistency
+        assert_eq!(CountSpec::UpTo(3).display_label(), "≤3");
+        let mut src_acc = None;
+        let mut dst_acc = None;
+        let src_b = format_source_delta(CountSpec::UpTo(3), &mut src_acc).unwrap();
+        let dst_b = format_destination_delta(CountSpec::UpTo(3), &mut dst_acc).unwrap();
+        assert_eq!(src_b, "-≤3");
+        assert_eq!(dst_b, "+≤3");
+        assert!(src_b.chars().count() <= 5 && dst_b.chars().count() <= 5);
+
+        // 5. Semantic preservation & conciseness across Modern PSCT cards
+        let (_, sp_gist, _) = compile_card(
+            "S:P Little Knight",
+            CardType::MONSTER | CardType::LINK | CardType::EFFECT,
+            "2 Effect Monsters\nWhen your opponent activates a card or effect (Quick Effect): You can target 2 face-up monsters on the field, including a monster you control; banish both until the End Phase.",
+        );
+        assert!(
+            sp_gist.recipes[0].summary.contains("until EP")
+                && sp_gist.recipes[0].summary.contains("Target 2"),
+            "S:P Little Knight must preserve target count and 'until EP', got {:?}",
+            sp_gist.recipes[0].summary
+        );
+
+        let (_, gameciel_gist, _) = compile_card(
+            "Gameciel, the Sea Turtle Kaiju",
+            CardType::MONSTER | CardType::EFFECT,
+            "You can Special Summon this card (from your hand) to your opponent's field in Attack Position, by Tributing 1 monster they control. If your opponent controls a \"Kaiju\" monster, you can Special Summon this card (from your hand) in Attack Position.",
+        );
+        assert!(
+            gameciel_gist.recipes[0].summary.contains("opp.")
+                && gameciel_gist.recipes[0]
+                    .summary
+                    .contains("SS to opp. field")
+                && !gameciel_gist.recipes[0].summary.contains("Special Summon"),
+            "Gameciel #1 must preserve opp. polarity and use concise SS shorthand, got {:?}",
+            gameciel_gist.recipes[0].summary
+        );
+        assert!(
+            gameciel_gist.recipes[1].summary.contains("SS self")
+                && !gameciel_gist.recipes[1]
+                    .summary
+                    .contains("Special Summon self"),
+            "Gameciel #2 condition-only inherent summon must use 'SS self', got {:?}",
+            gameciel_gist.recipes[1].summary
+        );
+
+        let (_, diabell_gist, _) = compile_card(
+            "Diabellstar the Black Witch",
+            CardType::MONSTER | CardType::EFFECT,
+            "You can Special Summon this card (from your hand) by sending 1 card from your hand or field to the GY.",
+        );
+        assert!(
+            diabell_gist.recipes[0].summary.contains("SS self")
+                && diabell_gist.recipes[0].summary.chars().count() < 103,
+            "Diabellstar inherent summon must use concise SS self, got {:?}",
+            diabell_gist.recipes[0].summary
+        );
+
+        let (_, dragoon_gist, _) = compile_card(
+            "Red-Eyes Dark Dragoon",
+            CardType::MONSTER | CardType::FUSION | CardType::EFFECT,
+            "\"Dark Magician\" + \"Red-Eyes Black Dragon\" or 1 Dragon Effect Monster\nDuring your Main Phase: You can destroy 1 monster your opponent controls, and if you do, inflict damage to your opponent equal to that monster's original ATK.",
+        );
+        assert!(
+            dragoon_gist.recipes[0].summary.contains("Pop 1")
+                && dragoon_gist.recipes[0].summary.contains("Burn"),
+            "Red-Eyes Dark Dragoon must emit 'Pop 1' + 'Burn', got {:?}",
+            dragoon_gist.recipes[0].summary
+        );
+
+        let (_, evenly_gist, _) = compile_card(
+            "Evenly Matched",
+            CardType::TRAP,
+            "At the end of the Battle Phase, if your opponent controls more cards than you do: You can make your opponent banish cards from their field face-down so they control the same number of cards as you do.",
+        );
+        assert!(
+            evenly_gist.recipes[0].summary.contains("opp.")
+                && evenly_gist.recipes[0].summary.contains("FD"),
+            "Evenly Matched must preserve opp. controller polarity and FD, got {:?}",
+            evenly_gist.recipes[0].summary
+        );
+
+        let (_, maximus_gist, _) = compile_card(
+            "Dogmatika Maximus",
+            CardType::MONSTER | CardType::EFFECT,
+            "During your Main Phase: You can activate this effect; send 2 monsters with different names from your Extra Deck to the GY, also your opponent sends 2 monsters from their Extra Deck to the GY.",
+        );
+        assert!(
+            maximus_gist.recipes[0].summary.contains("Dump 2 ED")
+                && maximus_gist.recipes[0].summary.contains("Dump 2 opp. ED"),
+            "Dogmatika Maximus must preserve count 2 on both ED dumps, got {:?}",
+            maximus_gist.recipes[0].summary
+        );
+
+        let (_, trish_gist, _) = compile_card(
+            "Trishula, Dragon of the Ice Barrier",
+            CardType::MONSTER | CardType::SYNCHRO | CardType::EFFECT,
+            "1 Tuner + 2+ non-Tuner monsters\nWhen this card is Synchro Summoned: You can banish up to 1 card each from your opponent's hand, field, and GY.",
+        );
+        assert!(
+            trish_gist.recipes[0].summary.contains("opp.")
+                && trish_gist.recipes[0].summary.contains("hand")
+                && trish_gist.recipes[0].summary.contains("GY")
+                && trish_gist.recipes[0].summary.contains("field"),
+            "Trishula must preserve opp. and hand/GY/field zones, got {:?}",
+            trish_gist.recipes[0].summary
+        );
+
+        let (_, alba_gist, _) = compile_card(
+            "The Bystial Alba Los",
+            CardType::MONSTER | CardType::EFFECT,
+            "If this face-up card in its owner's control leaves the field because of an opponent's card: You can banish all face-down cards in both players' Extra Decks, face-up, until your opponent's End Phase.",
+        );
+        assert!(
+            alba_gist.recipes[0].summary.contains("all")
+                && alba_gist.recipes[0].summary.contains("ED")
+                && alba_gist.recipes[0].summary.contains("until EP"),
+            "The Bystial Alba Los must preserve all + ED + until EP, got {:?}",
+            alba_gist.recipes[0].summary
+        );
+
+        let (_, tistina_gist, _) = compile_card(
+            "Discordance of the Tistina",
+            CardType::TRAP,
+            "Activate 1 of these effects;\n● If you control a \"Tistina\" monster: Banish 1 card from your opponent's GY, face-down.\n● If you control a \"Tistina\" monster Special Summoned from the Extra Deck: Banish all cards from your opponent's GY, face-down.",
+        );
+        assert!(
+            tistina_gist.recipes[0].summary.contains("opp. GY FD")
+                && tistina_gist.recipes[0].summary.contains("all opp. GY FD")
+                && !tistina_gist.recipes[0].summary.contains(" All"),
+            "Discordance of the Tistina must preserve GY + lowercase 'all' + FD, got {:?}",
+            tistina_gist.recipes[0].summary
+        );
+
+        let (_, shaver_gist, _) = compile_card(
+            "Life Shaver",
+            CardType::TRAP | CardType::CONTINUOUS,
+            "During the Main or Battle Phase, if this card has a counter(s) on it: You can send this card to the GY, then make your opponent discard as many cards as possible, up to the number of counters that were on this card.",
+        );
+        assert!(
+            !shaver_gist.recipes[0].summary.contains(" All")
+                && !shaver_gist.recipes[0].summary.contains(" Up to"),
+            "Life Shaver must never leak mid-sentence capitalized ' All' or ' Up to', got {:?}",
+            shaver_gist.recipes[0].summary
+        );
+
+        let (_, cydra_gist, _) = compile_card(
+            "Cyber Dragon",
+            CardType::MONSTER | CardType::EFFECT,
+            "If only your opponent controls a monster, you can Special Summon this card (from your hand).",
+        );
+        assert!(
+            cydra_gist.recipes[0].summary.contains("SS self")
+                && cydra_gist.recipes[0].summary.chars().count() < 91,
+            "Cyber Dragon inherent summon must use 'SS self' and stay shorter than card text, got {:?}",
+            cydra_gist.recipes[0].summary
+        );
+
+        // 6. Round 3 Bucket 2 fixes: multi-zone FD banish, opp. Send polarity, Tribute plural, ED Return verb
+        let (_, lgt_gist, _) = compile_card(
+            "Let's Go Together",
+            CardType::SPELL | CardType::QUICKPLAY,
+            "If you have no \"Let's Go Together\" in your face-up field, GY, nor banishment: Banish 7 cards from the top of your Deck, face-down; make your opponent banish 7 cards from their Extra Deck and/or top of their Deck, face-down, and they must declare how many are banished from each beforehand.",
+        );
+        assert!(
+            lgt_gist.recipes[0].summary.contains("Banish 7 Deck FD")
+                && lgt_gist.recipes[0]
+                    .summary
+                    .contains("Banish 7 opp. Deck/ED FD"),
+            "Let's Go Together must preserve multi-zone Deck/ED on opp. FD banish, got {:?}",
+            lgt_gist.recipes[0].summary
+        );
+
+        let (_, eater_gist, _) = compile_card(
+            "Eater of Millions",
+            CardType::MONSTER | CardType::EFFECT | CardType::SPSUMMON,
+            "Cannot be Normal Summoned/Set. Must be Special Summoned (from your hand) by banishing 5 or more cards from your hand, field, and/or Extra Deck, face-down.",
+        );
+        assert!(
+            eater_gist.recipes[0]
+                .summary
+                .contains("Banish hand/ED/field FD")
+                && eater_gist.recipes[0].summary.contains("SS self"),
+            "Eater of Millions must preserve hand/ED/field on FD banish, got {:?}",
+            eater_gist.recipes[0].summary
+        );
+
+        let (_, rage_gist, _) = compile_card(
+            "Rage with Eyes of Blue",
+            CardType::SPELL | CardType::QUICKPLAY,
+            "Banish this card, and as many cards as possible from your hand, field, and GY, face-down, and if you do, Special Summon up to 3 copies of \"Blue-Eyes White Dragon\" from your Deck.",
+        );
+        assert!(
+            rage_gist.recipes[0]
+                .summary
+                .contains("Banish all hand/GY/field FD")
+                && rage_gist.recipes[0].summary.contains("Recruit ≤3"),
+            "Rage with Eyes of Blue must preserve hand/GY/field on FD banish, got {:?}",
+            rage_gist.recipes[0].summary
+        );
+
+        let (_, fenrir_gist, _) = compile_card(
+            "Kashtira Fenrir",
+            CardType::MONSTER | CardType::EFFECT,
+            "When this card declares an attack, or if your opponent activates a monster effect (except during the Damage Step): You can target 1 face-up card your opponent controls; banish it, face-down.",
+        );
+        assert_eq!(
+            fenrir_gist.recipes[0].summary,
+            "Target opp. field -> Banish FD"
+        );
+
+        let (_, towers_gist, _) = compile_card(
+            "Apoqliphort Towers",
+            CardType::MONSTER | CardType::EFFECT,
+            "Once per turn: You can make your opponent send 1 monster from their hand or their side of the field to the GY (their choice).",
+        );
+        assert!(
+            towers_gist.recipes[0]
+                .summary
+                .contains("Send 1 opp. hand/field to GY"),
+            "Apoqliphort Towers must preserve opp. polarity on hand/field send, got {:?}",
+            towers_gist.recipes[0].summary
+        );
+        assert!(
+            diabell_gist.recipes[0]
+                .summary
+                .contains("Send 1 hand/field to GY"),
+            "Diabellstar must keep self hand/field send without opp., got {:?}",
+            diabell_gist.recipes[0].summary
+        );
+
+        let (_, dakini_gist, _) = compile_card(
+            "Cyber Angel Dakini",
+            CardType::MONSTER | CardType::RITUAL | CardType::EFFECT,
+            "If this card is Ritual Summoned: You can make your opponent send 1 monster they control to the GY (their choice).",
+        );
+        assert_eq!(dakini_gist.recipes[0].summary, "Send opp. to GY");
+
+        let (_, abyss_gist, _) = compile_card(
+            "Herald of the Abyss",
+            CardType::SPELL,
+            "Pay 1500 LP and declare 1 Monster Type and 1 Attribute; your opponent must send 1 face-up monster with the declared Type and Attribute from their field to the GY, if possible.",
+        );
+        assert!(
+            abyss_gist.recipes[0].summary.contains("Send opp. to GY"),
+            "Herald of the Abyss must preserve opp. polarity on Send to GY, got {:?}",
+            abyss_gist.recipes[0].summary
+        );
+
+        let (_, targeted_opp_send_gist, _) = compile_card(
+            "Targeted Opp Send",
+            CardType::SPELL,
+            "Target 1 monster your opponent controls; send it to the GY.",
+        );
+        assert_eq!(
+            targeted_opp_send_gist.recipes[0].summary,
+            "Target opp. field -> Send to GY"
+        );
+
+        let (_, lava_gist, _) = compile_card(
+            "Lava Golem",
+            CardType::MONSTER | CardType::EFFECT | CardType::SPSUMMON,
+            "Cannot be Normal Summoned/Set. Must first be Special Summoned (from your hand) to your opponent's field by Tributing 2 monsters they control.",
+        );
+        assert!(
+            lava_gist.recipes[0]
+                .summary
+                .contains("Tribute 2 opp. monsters")
+                && lava_gist.recipes[0].summary.contains("SS to opp. field"),
+            "Lava Golem must pluralize 'opp. monsters', got {:?}",
+            lava_gist.recipes[0].summary
+        );
+        assert!(
+            gameciel_gist.recipes[0]
+                .summary
+                .contains("Tribute 1 opp. monster")
+                && !gameciel_gist.recipes[0]
+                    .summary
+                    .contains("Tribute 1 opp. monsters"),
+            "Gameciel must keep singular 'opp. monster', got {:?}",
+            gameciel_gist.recipes[0].summary
+        );
+
+        let (_, surveyor_gist, _) = compile_card(
+            "D/D Count Surveyor",
+            CardType::MONSTER | CardType::PENDULUM | CardType::EFFECT,
+            "[ Pendulum Effect ]\nOnce per turn, if you Pendulum Summon a \"D/D/D\" monster(s): You can target 3 monsters your opponent controls with the same Type or Attribute as each other; Tribute 2 of those 3 face-up monsters, and if you do, the third gains ATK/DEF equal to the total ATK/DEF the Tributed monsters had on the field.",
+        );
+        assert!(
+            surveyor_gist.recipes[0]
+                .summary
+                .contains("Tribute 2 opp. monsters"),
+            "D/D Count Surveyor must pluralize 'opp. monsters', got {:?}",
+            surveyor_gist.recipes[0].summary
+        );
+
+        let (_, baronne_gist, baronne_steps) = compile_card(
+            "Baronne de Fleur",
+            CardType::MONSTER | CardType::SYNCHRO | CardType::EFFECT,
+            "1 Tuner + 1+ non-Tuner monsters\nOnce per turn, during the Standby Phase: You can target 1 Level 9 or lower monster in your GY; return this card to the Extra Deck, and if you do, Special Summon that monster.",
+        );
+        assert!(
+            baronne_gist.recipes[0].summary.contains("Return to ED"),
+            "Baronne Effect 3 recipe must emit 'Return to ED', got {:?}",
+            baronne_gist.recipes[0].summary
+        );
+        let baronne_ed_step = baronne_steps
+            .iter()
+            .find(|s| s.to_zone == Some(DuelZone::ExtraDeck))
+            .expect("Baronne Effect 3 must have an Extra Deck return step");
+        assert_eq!(visual_step_action_verb(baronne_ed_step), "Return to ED");
+        assert_eq!(
+            format_friendly_step_headline(baronne_ed_step),
+            "Return to ED"
+        );
+
+        let (_, nebula_gist, nebula_steps) = compile_card(
+            "Elemental HERO Nebula Neos",
+            CardType::MONSTER | CardType::FUSION | CardType::EFFECT,
+            "\"Elemental HERO Neos\" + \"Neo-Spacian Grand Mole\" + \"Neo-Spacian Dark Panther\"\nMust first be Special Summoned (from your Extra Deck) by shuffling the above cards you control into the Deck. (You do not use \"Polymerization\".) Once per turn, during the End Phase: Shuffle this card into the Extra Deck, and if you do, banish all cards on the field, face-down.",
+        );
+        assert!(
+            nebula_gist
+                .recipes
+                .iter()
+                .any(|r| r.summary.contains("Banish all FD")),
+            "Nebula Neos End Phase must preserve 'Banish all FD', got {:?}",
+            nebula_gist
+                .recipes
+                .iter()
+                .map(|r| &r.summary)
+                .collect::<Vec<_>>()
+        );
+        let nebula_ed_steps: Vec<_> = nebula_steps
+            .iter()
+            .filter(|s| s.to_zone == Some(DuelZone::ExtraDeck))
+            .collect();
+        assert!(
+            !nebula_ed_steps.is_empty()
+                && nebula_ed_steps
+                    .iter()
+                    .all(|s| visual_step_action_verb(s) == "Return to ED"),
+            "Nebula Neos Extra Deck return steps must emit 'Return to ED', got {:?}",
+            nebula_ed_steps
+                .iter()
+                .map(|s| visual_step_action_verb(s))
+                .collect::<Vec<_>>()
+        );
+        assert!(
+            nebula_steps
+                .iter()
+                .any(|s| s.to_zone == Some(DuelZone::Deck) && visual_step_action_verb(s) == "Spin"),
+            "Nebula Neos Deck shuffle step must remain 'Spin'"
+        );
+    }
+
+    #[test]
+    fn bucket3_disruption_stat_scale_negate_and_no_duplication_invariants() {
+        use ygo_psct_core::board_aura::visual_step_action_verb;
+        use ygo_psct_core::gist::{extract_card_gist, TacticalCategory, TacticalRoleTag};
+        use ygo_psct_core::types::{Attribute, CardData, Race};
+
+        let compile_card = |name: &str, ct: CardType, desc: &str| {
+            let doc = ygo_psct_core::compile_card_text(desc, Some(ct), None);
+            let steps: Vec<VisualStep> = doc.all_visual_steps().into_iter().cloned().collect();
+            let card = CardData {
+                id: 1,
+                alias: 0,
+                conditional_alias: None,
+                name: name.to_string(),
+                desc: desc.to_string(),
+                card_type: ct,
+                atk: 0,
+                def: 0,
+                level: 4,
+                race: Race::WARRIOR,
+                attribute: Attribute::LIGHT,
+                setcode: 0,
+                art: None,
+                release_date: 0,
+            };
+            let gist = extract_card_gist(&card, &doc, &steps);
+            (doc, gist, steps)
+        };
+
+        // 1. Summary-Shorter-Than-Clause Invariant across Bucket 3 cards
+        for (name, ct, desc) in [
+            (
+                "Book of Moon",
+                CardType::SPELL | CardType::QUICKPLAY,
+                "Target 1 face-up monster on the field; change that target to face-down Defense Position.",
+            ),
+            (
+                "Change of Heart",
+                CardType::SPELL,
+                "Target 1 monster your opponent controls; take control of it until the End Phase.",
+            ),
+            (
+                "Stop Defense",
+                CardType::SPELL,
+                "Target 1 Defense Position monster your opponent controls; change it to Attack Position.",
+            ),
+            (
+                "Harmonic Waves",
+                CardType::SPELL,
+                "Target 1 face-up monster on the field; it becomes Level 4 until the End Phase.",
+            ),
+            (
+                "Waboku",
+                CardType::TRAP,
+                "You take no battle damage from your opponent's monsters this turn. Your monsters cannot be destroyed by battle this turn.",
+            ),
+            (
+                "Solemn Judgment",
+                CardType::TRAP | CardType::COUNTER,
+                "When a monster(s) would be Summoned, OR a Spell/Trap Card is activated: Pay half your LP; negate the Summon or activation, and if you do, destroy that card.",
+            ),
+        ] {
+            let (_doc, gist, steps) = compile_card(name, ct, desc);
+            assert!(
+                gist.recipes[0].summary.chars().count() < desc.chars().count(),
+                "{name}: recipe {:?} must be shorter than card text {:?}",
+                gist.recipes[0].summary,
+                desc
+            );
+            for st in &steps {
+                let (heading, _) = format_step_list_heading_and_route(st, false, false, Some(ct), &[]);
+                assert!(
+                    heading.chars().count() <= 24,
+                    "{name}: step heading {heading:?} exceeds 24 chars"
+                );
+            }
+        }
+
+        // 2. StatAxis fidelity across gist.rs and board_aura.rs
+        for detail in [
+            SubActionDetail::StatGain,
+            SubActionDetail::StatLose,
+            SubActionDetail::StatSetZero,
+            SubActionDetail::StatDouble,
+            SubActionDetail::StatHalve,
+            SubActionDetail::StatBecome,
+        ] {
+            let mut atk_st = make_step(
+                StepTiming::Resolution,
+                ActionKind::ChangeStat,
+                None,
+                vec![DuelZone::MonsterZone],
+                None,
+                CountSpec::Exact(1),
+            );
+            atk_st.sub_detail = detail;
+            atk_st.stat_axis = StatAxis::Atk;
+            let atk_verb = visual_step_action_verb(&atk_st);
+            assert!(
+                atk_verb.contains("ATK") && !atk_verb.contains("DEF"),
+                "StatAxis::Atk must emit ATK without DEF for {detail:?}, got {atk_verb:?}"
+            );
+
+            let mut def_st = atk_st.clone();
+            def_st.stat_axis = StatAxis::Def;
+            let def_verb = visual_step_action_verb(&def_st);
+            assert!(
+                def_verb.contains("DEF") && !def_verb.contains("ATK"),
+                "StatAxis::Def must emit DEF without ATK for {detail:?}, got {def_verb:?}"
+            );
+
+            let mut both_st = atk_st.clone();
+            both_st.stat_axis = StatAxis::AtkDef;
+            let both_verb = visual_step_action_verb(&both_st);
+            assert!(
+                both_verb.contains("ATK") && both_verb.contains("DEF"),
+                "StatAxis::AtkDef must emit both ATK and DEF for {detail:?}, got {both_verb:?}"
+            );
+        }
+
+        // Real cards StatAxis check (Dragoon, Droplet, Gorgonic Guardian)
+        let (_, droplet_gist, droplet_steps) = compile_card(
+            "Forbidden Droplet",
+            CardType::SPELL | CardType::QUICKPLAY,
+            "Send any number of other cards from your hand and/or field to the GY; choose that many Effect Monsters your opponent controls, and until the end of this turn, their ATK is halved, also their effects are negated.",
+        );
+        assert!(
+            droplet_gist.recipes[0].summary.contains("Halve ATK")
+                && !droplet_gist.recipes[0].summary.contains("ATK/DEF"),
+            "Forbidden Droplet must say 'Halve ATK', got {:?}",
+            droplet_gist.recipes[0].summary
+        );
+        assert!(droplet_steps
+            .iter()
+            .any(|s| visual_step_action_verb(s) == "Halve ATK"));
+
+        // 3. Pendulum Scale vs Monster Level/Rank distinction
+        let pend_ct = CardType::MONSTER | CardType::PENDULUM | CardType::EFFECT;
+        let (_, galilei_gist, galilei_steps) = compile_card(
+            "D/D Savant Galilei",
+            pend_ct,
+            "[ Pendulum Effect ]\nYou cannot Pendulum Summon monsters, except \"D/D\" monsters. This effect cannot be negated. Once per turn, during your Standby Phase: Increase this card's Pendulum Scale by 2 (max. 10), then destroy all monsters you control with a Level less than or equal to this card's Pendulum Scale, except \"D/D\" monsters.\n----------------------------------------\n[ Monster Effect ]\nDuring either player's turn: You can discard this card, then target 1 \"D/D\" or \"Dark Contract\" card you control; return it to the hand.",
+        );
+        assert!(
+            galilei_gist.recipes.iter().any(|r| r.is_pendulum
+                && r.summary.contains("Scale")
+                && !r.summary.contains("Level")
+                && !r.summary.contains("Rank")),
+            "D/D Savant Galilei Pendulum recipe must say Scale (never Level/Rank), got {:?}",
+            galilei_gist.recipes
+        );
+        let scale_st = galilei_steps
+            .iter()
+            .find(|s| s.action == ActionKind::ChangeLevelRankScale)
+            .expect("Galilei scale step");
+        let (scale_h, _) =
+            format_step_list_heading_and_route(scale_st, false, true, Some(pend_ct), &[]);
+        assert!(scale_h.contains("Scale") && !scale_h.contains("Pendulum"));
+        assert!(!scale_h.contains("Modulate"));
+
+        let (_, uni_gist, uni_steps) = compile_card(
+            "Uni-Zombie",
+            CardType::MONSTER | CardType::TUNER | CardType::EFFECT,
+            "You can target 1 face-up monster on the field; discard 1 card, and if you do, increase that target's Level by 1.",
+        );
+        assert!(
+            !uni_gist.recipes[0].summary.contains("Scale")
+                && !uni_gist.recipes[0].summary.contains("Modulate"),
+            "Uni-Zombie must never mention Scale or Modulate, got {:?}",
+            uni_gist.recipes[0].summary
+        );
+        for st in &uni_steps {
+            let v = visual_step_action_verb(st);
+            assert!(!v.contains("Scale") && !v.contains("Modulate"));
+        }
+
+        // Pendulum Effects that modify a monster's Level MUST emit Level/Rank (never Scale / Pend. Zone)
+        let (_, risebell_gist, risebell_steps) = compile_card(
+            "Risebell the Summoner",
+            CardType::MONSTER | CardType::PENDULUM | CardType::NORMAL,
+            "[ Pendulum Effect ]\nOnce per turn: You can target 1 face-up monster on the field; increase its Level by 1 (even if this card leaves the field).\n----------------------------------------\n[ Flavor Text ]\nA kindly elder brother.",
+        );
+        assert!(
+            risebell_gist.recipes.iter().any(|r| r.is_pendulum
+                && r.summary.contains("Level")
+                && !r.summary.contains("Scale")),
+            "Risebell the Summoner Pendulum Effect must say Level (not Scale), got {:?}",
+            risebell_gist.recipes
+        );
+        let risebell_lv = risebell_steps
+            .iter()
+            .find(|s| s.action == ActionKind::ChangeLevelRankScale)
+            .expect("Risebell level step");
+        let (risebell_h, risebell_r) =
+            format_step_list_heading_and_route(risebell_lv, false, true, Some(pend_ct), &[]);
+        assert!(
+            risebell_h.contains("Lv/Rk") && !risebell_h.contains("Scale") && !risebell_r.contains("Pend"),
+            "Risebell Level step must not be misclassified as Scale/Pend. Zone: heading={risebell_h:?}, route={risebell_r:?}"
+        );
+
+        let (_, wind_gist, wind_steps) = compile_card(
+            "Performage Wind Drainer",
+            pend_ct,
+            "[ Pendulum Effect ]\nOnce per turn: You can target 1 \"Performage\" Pendulum Monster you control, then activate 1 of these effects;\n● Reduce its Level by 1.\n● Increase this card's Pendulum Scale by that monster's.\n----------------------------------------\n[ Monster Effect ]\nIf you control a \"Performage\" monster: You can Special Summon this card from your hand.",
+        );
+        assert!(
+            wind_gist.recipes.iter().any(|r| r.is_pendulum
+                && r.summary.contains("Lower Level/Rank")
+                && r.summary.contains("Raise Scale")),
+            "Performage Wind Drainer must distinguish bullet 1 (Level) from bullet 2 (Scale), got {:?}",
+            wind_gist.recipes
+        );
+        let wind_lv_steps: Vec<&VisualStep> = wind_steps
+            .iter()
+            .filter(|s| s.action == ActionKind::ChangeLevelRankScale)
+            .collect();
+        assert_eq!(wind_lv_steps.len(), 2);
+        let (b1_h, b1_r) =
+            format_step_list_heading_and_route(wind_lv_steps[0], false, true, Some(pend_ct), &[]);
+        let (b2_h, b2_r) =
+            format_step_list_heading_and_route(wind_lv_steps[1], false, true, Some(pend_ct), &[]);
+        assert!(
+            b1_h.contains("Lower Lv/Rk") && !b1_r.contains("Pend"),
+            "Wind Drainer bullet 1 must be Lower Lv/Rk (not Pend. Zone): {b1_h:?} / {b1_r:?}"
+        );
+        assert!(
+            b2_h.contains("Raise Scale") && b2_r.contains("Pend"),
+            "Wind Drainer bullet 2 must be Raise Scale on Pend. Zone: {b2_h:?} / {b2_r:?}"
+        );
+
+        let (_, requiem_gist, requiem_steps) = compile_card(
+            "D/D/D Vice King Requiem",
+            pend_ct,
+            "[ Pendulum Effect ]\nYou can target any number of \"Dark Contract\" cards you control; destroy them, and if you do, Special Summon this card from your Pendulum Zone, then you can increase or decrease its Level by the number destroyed.\n----------------------------------------\n[ Monster Effect ]\nYou cannot Special Summon monsters, except \"D/D/D\" monsters.",
+        );
+        assert!(
+            requiem_gist.recipes.iter().any(|r| r.is_pendulum
+                && r.summary.contains("Level")
+                && !r.summary.contains("Scale")),
+            "D/D/D Vice King Requiem Pendulum Effect must say Level (not Scale), got {:?}",
+            requiem_gist.recipes
+        );
+        let requiem_lv = requiem_steps
+            .iter()
+            .find(|s| s.action == ActionKind::ChangeLevelRankScale)
+            .expect("Requiem level step");
+        let (req_h, req_r) =
+            format_step_list_heading_and_route(requiem_lv, false, true, Some(pend_ct), &[]);
+        assert!(
+            req_h.contains("Lv/Rk") && !req_h.contains("Scale") && !req_r.contains("Pend"),
+            "Requiem Level step must not route to Pend. Zone: {req_h:?} / {req_r:?}"
+        );
+
+        let (_, jade_gist, jade_steps) = compile_card(
+            "Superheavy Samurai General Jade",
+            pend_ct,
+            "[ Pendulum Effect ]\nYou cannot Pendulum Summon monsters, except \"Superheavy Samurai\" monsters. This effect cannot be negated. Once per turn: You can target 1 \"Superheavy Samurai\" monster you control; increase its Level by 1 (even if this card leaves the field).\n----------------------------------------\n[ Monster Effect ]\nYou can Tribute Summon this card by Tributing 1 \"Superheavy Samurai\" monster.",
+        );
+        assert!(
+            jade_gist.recipes.iter().any(|r| r.is_pendulum
+                && r.summary.contains("Level")
+                && !r.summary.contains("Scale")),
+            "Superheavy Samurai General Jade Pendulum Effect must say Level (not Scale), got {:?}",
+            jade_gist.recipes
+        );
+        let jade_lv = jade_steps
+            .iter()
+            .find(|s| s.action == ActionKind::ChangeLevelRankScale)
+            .expect("Jade level step");
+        let (jade_h, jade_r) =
+            format_step_list_heading_and_route(jade_lv, false, true, Some(pend_ct), &[]);
+        assert!(
+            jade_h.contains("Lv/Rk") && !jade_h.contains("Scale") && !jade_r.contains("Pend"),
+            "Jade Level step must not route to Pend. Zone: {jade_h:?} / {jade_r:?}"
+        );
+
+        let (_, svwd_gist, svwd_steps) = compile_card(
+            "Starving Venom Wing Dragon",
+            CardType::MONSTER | CardType::FUSION | CardType::PENDULUM | CardType::EFFECT,
+            "[ Pendulum Effect ]\nEach time a monster(s) is Special Summoned to your opponent's field, place 1 Predator Counter on it, and if it is Level 2 or higher, it becomes Level 1 as long as it has a Predator Counter.\n----------------------------------------\n[ Monster Effect ]\n1 Fusion Monster + 1 \"Clear Wing\" monster\nOnce per turn, when another card or their effect is activated on the field (Quick Effect): You can destroy 1 card on the field.",
+        );
+        assert!(
+            svwd_gist.recipes.iter().any(|r| r.is_pendulum
+                && r.summary.contains("Level")
+                && !r.summary.contains("Scale")),
+            "Starving Venom Wing Dragon Pendulum Effect must say Level (not Scale), got {:?}",
+            svwd_gist.recipes
+        );
+        let svwd_lv = svwd_steps
+            .iter()
+            .find(|s| s.action == ActionKind::ChangeLevelRankScale)
+            .expect("Starving Venom Wing Dragon level step");
+        let (svwd_h, svwd_r) =
+            format_step_list_heading_and_route(svwd_lv, false, true, Some(pend_ct), &[]);
+        assert!(
+            svwd_h.contains("Lv/Rk") && !svwd_h.contains("Scale") && !svwd_r.contains("Pend"),
+            "Starving Venom Wing Dragon Level step must not route to Pend. Zone: {svwd_h:?} / {svwd_r:?}"
+        );
+
+        // Scale-changing cards (D/D Savant Kepler + Pendulum Shift) still emit Scale
+        let (_, kepler_gist, _) = compile_card(
+            "D/D Savant Kepler",
+            pend_ct,
+            "[ Pendulum Effect ]\nYou cannot Pendulum Summon monsters, except \"D/D\" monsters. This effect cannot be negated. Once per turn, during your Standby Phase: Reduce this card's Pendulum Scale by 2 (min. 1), then destroy all monsters you control with a Level greater than or equal to this card's Pendulum Scale, except \"D/D\" monsters.\n----------------------------------------\n[ Monster Effect ]\nIf this card is Normal or Special Summoned: You can add 1 \"Dark Contract\" card from your Deck to your hand.",
+        );
+        assert!(
+            kepler_gist.recipes.iter().any(|r| r.is_pendulum
+                && r.summary.contains("Lower Scale")
+                && !r.summary.contains("Level")),
+            "D/D Savant Kepler must emit Lower Scale, got {:?}",
+            kepler_gist.recipes
+        );
+
+        let (_, pshift_gist, pshift_steps) = compile_card(
+            "Pendulum Shift",
+            CardType::SPELL,
+            "Target 1 card in either player's Pendulum Zone and declare a Pendulum Scale from 1 to 10; this turn, that card becomes that Pendulum Scale.",
+        );
+        assert!(
+            pshift_gist.recipes[0].summary.contains("Scale")
+                && !pshift_gist.recipes[0].summary.contains("Level"),
+            "Pendulum Shift must emit Scale, got {:?}",
+            pshift_gist.recipes[0].summary
+        );
+        let pshift_sc = pshift_steps
+            .iter()
+            .find(|s| s.action == ActionKind::ChangeLevelRankScale)
+            .expect("Pendulum Shift scale step");
+        assert_eq!(visual_step_action_verb(pshift_sc), "Change Scale");
+
+        // 4. No Headline / Route-Chip Redundancy & No "Effect: " prefix on Resolution badges
+        let (_, sj_gist, sj_steps) = compile_card(
+            "Solemn Judgment",
+            CardType::TRAP | CardType::COUNTER,
+            "When a monster(s) would be Summoned, OR a Spell/Trap Card is activated: Pay half your LP; negate the Summon or activation, and if you do, destroy that card.",
+        );
+        assert!(
+            sj_gist.recipes[0]
+                .summary
+                .contains("Negate Summon/activation"),
+            "Solemn Judgment must preserve both Summon and activation negation, got {:?}",
+            sj_gist.recipes[0].summary
+        );
+        let sj_cl = resolve_chain_link_step_flags(&[], &sj_steps);
+        for (i, st) in sj_steps.iter().enumerate() {
+            let (h, _r) = format_step_list_heading_and_route(
+                st,
+                sj_cl[i],
+                false,
+                Some(CardType::TRAP | CardType::COUNTER),
+                &sj_steps[..i],
+            );
+            assert!(!h.contains("(Any Zone)") && !h.contains("Activated Card"));
+            let badge = format_step_overlay_badge(st, None, false, false);
+            if st.timing == StepTiming::Cost {
+                assert_eq!(badge, "Pay LP");
+            } else if st.timing == StepTiming::Resolution {
+                assert!(
+                    !badge.starts_with("Effect: "),
+                    "Resolution overlay badge must not start with 'Effect: ', got {badge:?}"
+                );
+            }
+        }
+
+        // 5. Distinct gameplay semantics + CombatToLp controller side preservation
+        for (detail, expected_sub) in [
+            (SubActionDetail::DirectAttack, "Opponent LP"),
+            (SubActionDetail::PiercingDamage, "Opponent LP"),
+            (SubActionDetail::PreventDamage, "Player LP"),
+            (SubActionDetail::DoubleBattleDamage, "Opponent LP"),
+            (SubActionDetail::HalveBattleDamage, "Opponent LP"),
+        ] {
+            let mut st = make_step(
+                StepTiming::Resolution,
+                ActionKind::BattleModifier,
+                None,
+                vec![DuelZone::MonsterZone],
+                None,
+                CountSpec::Exact(1),
+            );
+            st.sub_detail = detail;
+            st.affected_controller = if detail == SubActionDetail::PreventDamage {
+                TargetController::SelfControl
+            } else {
+                TargetController::OpponentControl
+            };
+            let ztag = format_step_zone_tag(&st, false);
+            assert!(
+                ztag.contains(expected_sub),
+                "CombatToLp {detail:?} zone tag must preserve controller side {expected_sub:?}, got {ztag:?}"
+            );
+        }
+
+        // 6. Disruption Role Tag & Delta Badge invariants
+        for tag in [
+            TacticalRoleTag::OmniNegate,
+            TacticalRoleTag::MonsterNegate,
+            TacticalRoleTag::SpellTrapNegate,
+            TacticalRoleTag::HandTrap,
+            TacticalRoleTag::HandRip,
+            TacticalRoleTag::BookOfMoonFlip,
+            TacticalRoleTag::PositionChange,
+            TacticalRoleTag::StatReduction,
+            TacticalRoleTag::BurnDamage,
+            TacticalRoleTag::AttackNegateOrRedirect,
+        ] {
+            assert_eq!(tag.category(), TacticalCategory::Disruption);
+            assert!(
+                !tag.label().contains("Disruption") && !tag.label().contains("Control"),
+                "Disruption tag {tag:?} label {:?} must not contain 'Disruption' or 'Control'",
+                tag.label()
+            );
+        }
+        assert_ne!(format_signed_delta_badge(0).as_deref(), Some("±1"));
+
+        // 7. Forbidden Droplet (#24299458): OmniNegate hides redundant MonsterNegate/SpellTrapNegate
+        // in UI display (both CardDossierView and CardHoverPreview) without mutating gist.role_mask.
+        let (_, droplet_full_gist, _) = compile_card(
+            "Forbidden Droplet",
+            CardType::SPELL | CardType::QUICKPLAY,
+            "Send any number of other cards from your hand and/or field to the GY; choose that many Effect Monsters your opponent controls, and until the end of this turn, their ATK is halved, also their effects are negated. In response to this card's activation, your opponent cannot activate cards, or the effects of cards, with the same original type (Monster/Spell/Trap) as the cards sent to the GY to activate this card. You can only activate 1 \"Forbidden Droplet\" per turn.",
+        );
+        assert!(
+            droplet_full_gist
+                .role_mask
+                .contains(TacticalRoleTag::OmniNegate),
+            "Forbidden Droplet raw role_mask must contain OmniNegate, got {:?}",
+            droplet_full_gist.role_mask.iter().collect::<Vec<_>>()
+        );
+        let visible_droplet_tags: Vec<TacticalRoleTag> = droplet_full_gist
+            .role_mask
+            .iter()
+            .filter(|&t| {
+                crate::components::card_dossier::is_role_tag_visible_in_ui(
+                    droplet_full_gist.role_mask,
+                    t,
+                )
+            })
+            .collect();
+        assert!(
+            visible_droplet_tags.contains(&TacticalRoleTag::OmniNegate)
+                && !visible_droplet_tags.contains(&TacticalRoleTag::MonsterNegate)
+                && !visible_droplet_tags.contains(&TacticalRoleTag::SpellTrapNegate),
+            "UI display filter must hide MonsterNegate/SpellTrapNegate under OmniNegate on Forbidden Droplet, got {visible_droplet_tags:?}"
+        );
+    }
+
+    #[test]
+    fn bucket4_lp_timing_declare_modal_tab_and_callout_invariants() {
+        use crate::components::psct_inspector::{
+            cost_clause_badge_label, restriction_kind_badge, short_conjunction_ruling_tag,
+        };
+        use std::collections::HashSet;
+        use std::sync::OnceLock;
+        use ygo_psct_core::board_aura::{extract_modal_branch_group, visual_step_action_verb};
+        use ygo_psct_core::gist::{extract_card_gist, RecipeLocation, RecipeWindow, RulingCallout};
+        use ygo_psct_core::types::{ConjunctionKind, RestrictionKind};
+        use ygo_psct_core::visualizer::{
+            describe_conjunction_badge, DeclarationKind, DuelPhase, DurationExpirySpec,
+            PhaseBoundary, PhaseTurnOwner, ScheduledPhaseSpec, TurnOffset,
+        };
+
+        static CARD_INDEX: OnceLock<CardIndex> = OnceLock::new();
+        let index = CARD_INDEX.get_or_init(|| {
+            let bin_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../../web/public/data/cards-index.bin");
+            let bytes = std::fs::read(&bin_path)
+                .unwrap_or_else(|e| panic!("failed to read {}: {e}", bin_path.display()));
+            CardIndex::from_bincode_bytes(&bytes).expect("valid cards-index.bin")
+        });
+
+        // 1. Summary-Shorter-Than-Clause Length Invariant (20 Modern PSCT Bucket 4 benchmark cards)
+        let benchmark_ids: &[(u32, &str)] = &[
+            (41420027, "Solemn Judgment"),
+            (37818794, "Red-Eyes Dark Dragoon"),
+            (65681983, "Crossout Designator"),
+            (43711255, "Prohibition"),
+            (64964750, "Sales Ban"),
+            (25311006, "Triple Tactics Talent"),
+            (29301450, "S:P Little Knight"),
+            (66011101, "Number 60: Dugares the Timeless"),
+            (2411269, "Agave Dragon"),
+            (71625222, "Time Wizard"),
+            (70368879, "Upstart Goblin"),
+            (54447022, "Soul Charge"),
+            (49238328, "Pot of Extravagance"),
+            (84211599, "Pot of Prosperity"),
+            (54631834, "Terminal World"),
+            (91800273, "Dimension Shifter"),
+            (75500286, "Gold Sarcophagus"),
+            (84815190, "Baronne de Fleur"),
+            (38179121, "Double Evolution Pill"),
+            (23893227, "Cyber Dragon Core"),
+        ];
+
+        let banned_tautologies = [
+            "Burn Damage",
+            "burn damage",
+            "LP (Player LP)",
+            "for Cost (;)",
+        ];
+        let banned_jargon = [
+            "Center Stage",
+            "Phase Strip",
+            "Modal Choice",
+            "Bullet Sequence",
+            "RNG Outcome",
+        ];
+
+        for &(card_id, expected_name) in benchmark_ids {
+            let card = index
+                .get_card(card_id)
+                .unwrap_or_else(|| panic!("missing benchmark card {card_id} ({expected_name})"));
+            let doc =
+                ygo_psct_core::compile_card_text(&card.desc, Some(card.card_type), Some(index));
+            let steps: Vec<VisualStep> = doc.all_visual_steps().into_iter().cloned().collect();
+            let gist = extract_card_gist(card, &doc, &steps);
+
+            for recipe in &gist.recipes {
+                let block_raw = recipe.block_span.slice(&doc.raw_text).trim();
+                if !block_raw.is_empty() {
+                    assert!(
+                        recipe.summary.len() <= block_raw.len(),
+                        "{expected_name}: EffectRecipe.summary {:?} ({} chars) must not exceed source block {:?} ({} chars)",
+                        recipe.summary,
+                        recipe.summary.len(),
+                        block_raw,
+                        block_raw.len()
+                    );
+                }
+                for bad in banned_tautologies {
+                    assert!(
+                        !recipe.summary.contains(bad),
+                        "{expected_name}: recipe summary {:?} contains tautology {bad:?}",
+                        recipe.summary
+                    );
+                }
+            }
+
+            let cl_flags = resolve_chain_link_step_flags(&[], &steps);
+            for (i, step) in steps.iter().enumerate() {
+                let headline = format_friendly_step_headline(step);
+                let route_chip = format_step_zone_tag(step, cl_flags[i]);
+                for bad in banned_tautologies {
+                    assert!(
+                        !headline.contains(bad) && !route_chip.contains(bad),
+                        "{expected_name} step {i}: tautology {bad:?} in headline={headline:?} / route={route_chip:?}"
+                    );
+                }
+                assert!(
+                    !(headline.contains("Banish") && headline.contains("to Banished")),
+                    "{expected_name} step {i}: banish tautology in headline={headline:?}"
+                );
+                for jargon in banned_jargon {
+                    assert!(
+                        !headline.contains(jargon) && !route_chip.contains(jargon),
+                        "{expected_name} step {i}: internal jargon {jargon:?} in headline={headline:?} / route={route_chip:?}"
+                    );
+                }
+
+                // Invariant 6: Zero Headline <-> Route-Chip Verbatim Duplication on non-zone channels
+                match classify_step_visual_channel(step) {
+                    StepVisualChannel::LpRail(_)
+                    | StepVisualChannel::CenterStage(_)
+                    | StepVisualChannel::PhaseStrip(_) => {
+                        assert_ne!(
+                            headline, route_chip,
+                            "{expected_name} step {i}: headline and route_chip must not be identical ({headline:?})"
+                        );
+                        assert!(
+                            !headline.contains("Cost") && !route_chip.contains("Cost"),
+                            "{expected_name} step {i}: non-zone headline/route must not duplicate timing badge 'Cost' (headline={headline:?}, route={route_chip:?})"
+                        );
+                    }
+                    _ => {}
+                }
+
+                // Short-clause headline budget on key short clauses
+                let subj = step.subject_label.trim();
+                if !subj.is_empty()
+                    && (subj.eq_ignore_ascii_case("Pay half your LP")
+                        || subj.eq_ignore_ascii_case("Declare 1 card name")
+                        || subj.eq_ignore_ascii_case("Draw 2 cards")
+                        || subj.eq_ignore_ascii_case("banish both until the End Phase"))
+                {
+                    assert!(
+                        headline.len() <= subj.len() + 4,
+                        "{expected_name}: headline {headline:?} ({}) exceeds short clause {subj:?} ({}) + 4",
+                        headline.len(),
+                        subj.len()
+                    );
+                }
+            }
+
+            if let Some(group) = extract_modal_branch_group(Some(&doc), &steps) {
+                for jargon in banned_jargon {
+                    assert!(
+                        !group.header_label.contains(jargon),
+                        "{expected_name}: modal header_label {:?} leaks jargon {jargon:?}",
+                        group.header_label
+                    );
+                }
+            }
+        }
+
+        // 2. Zero Tautology & Zero Internal-Jargon across all enum label methods
+        let all_callouts = [
+            RulingCallout::HoptUse,
+            RulingCallout::HoptActivate,
+            RulingCallout::OncePerDuel,
+            RulingCallout::OncePerChain,
+            RulingCallout::OnceWhileFaceUp,
+            RulingCallout::SoftOpt,
+            RulingCallout::Targets,
+            RulingCallout::NonTargeting,
+            RulingCallout::MissTimingOptionalWhen,
+            RulingCallout::CostAction {
+                reason: MoveReason::Discard,
+            },
+            RulingCallout::CostAction {
+                reason: MoveReason::Send,
+            },
+            RulingCallout::CostAction {
+                reason: MoveReason::Tribute,
+            },
+            RulingCallout::CostAction {
+                reason: MoveReason::Banish,
+            },
+            RulingCallout::CostAction {
+                reason: MoveReason::Detach,
+            },
+            RulingCallout::CostAction {
+                reason: MoveReason::Return,
+            },
+            RulingCallout::CostAction {
+                reason: MoveReason::Destroy,
+            },
+            RulingCallout::CostAction {
+                reason: MoveReason::Draw,
+            },
+            RulingCallout::EffectAction {
+                reason: MoveReason::Discard,
+            },
+            RulingCallout::EffectAction {
+                reason: MoveReason::Send,
+            },
+            RulingCallout::EffectAction {
+                reason: MoveReason::Tribute,
+            },
+            RulingCallout::EffectAction {
+                reason: MoveReason::Banish,
+            },
+            RulingCallout::EffectAction {
+                reason: MoveReason::Draw,
+            },
+            RulingCallout::AlwaysTreatedAs { target_id: 0 },
+            RulingCallout::ConditionalAlias { target_id: 0 },
+            RulingCallout::DamageStepLegal,
+            RulingCallout::PayLpCost,
+            RulingCallout::RevealForCost,
+            RulingCallout::IgnoresSummoningConditions,
+        ];
+        for c in all_callouts {
+            let lbl = c.badge_label();
+            assert!(
+                !lbl.contains("for Cost (;)") && !lbl.contains("Burn Damage"),
+                "RulingCallout::{c:?} badge_label {:?} has forbidden wording",
+                lbl
+            );
+        }
+        for w in [
+            RecipeWindow::Inherent,
+            RecipeWindow::QuickEffect,
+            RecipeWindow::OnSummon,
+            RecipeWindow::GyOrBanishTrigger,
+            RecipeWindow::Trigger,
+            RecipeWindow::Ignition,
+            RecipeWindow::Continuous,
+            RecipeWindow::Activate,
+            RecipeWindow::Restriction,
+        ] {
+            assert!(!w.label().contains(" / "));
+        }
+        for loc in [
+            RecipeLocation::FieldOrDefault,
+            RecipeLocation::Hand,
+            RecipeLocation::Gy,
+            RecipeLocation::Banished,
+            RecipeLocation::HandOrGy,
+            RecipeLocation::HandOrField,
+            RecipeLocation::FieldOrGy,
+            RecipeLocation::GyOrBanished,
+            RecipeLocation::ExtraDeckOrGy,
+        ] {
+            if let Some(lbl) = loc.label() {
+                assert!(
+                    !lbl.contains(" / "),
+                    "RecipeLocation::{loc:?} has spaces around '/': {lbl:?}"
+                );
+            }
+        }
+        for a in [
+            ActionKind::Move,
+            ActionKind::Target,
+            ActionKind::Negate,
+            ActionKind::ChangeStat,
+            ActionKind::PayLP,
+            ActionKind::RollOrCoin,
+            ActionKind::DamageLP,
+            ActionKind::RecoverLP,
+            ActionKind::ChangeLevelRankScale,
+            ActionKind::ChangePosition,
+            ActionKind::ChangeControl,
+            ActionKind::CounterAction,
+            ActionKind::BattleModifier,
+            ActionKind::RevealOrLook,
+            ActionKind::CopyOrChangeProperty,
+            ActionKind::DeclareOrRule,
+        ] {
+            let s = a.as_str();
+            assert!(
+                !s.contains("Burn Damage")
+                    && !s.contains("Inspect")
+                    && !s.contains("Dice / Coin Effect")
+            );
+        }
+        for rk in [
+            RestrictionKind::HardOncePerTurnUse,
+            RestrictionKind::HardOncePerTurnActivate,
+            RestrictionKind::OncePerDuel,
+            RestrictionKind::OncePerChain,
+            RestrictionKind::SoftOncePerTurn,
+            RestrictionKind::OtherRestriction,
+        ] {
+            let (lbl, _) = restriction_kind_badge(rk);
+            assert!(!lbl.is_empty());
+        }
+
+        // 3. Specificity Preservation Invariant (DeclarationKind, DurationExpirySpec, RulingCallout, ConjunctionKind)
+        // 3a. DeclarationKind pairwise distinct in label() and visual_step_action_verb() + Crossout Designator specificity
+        let all_decl_kinds = [
+            DeclarationKind::Unspecified,
+            DeclarationKind::CardName,
+            DeclarationKind::MonsterType,
+            DeclarationKind::Attribute,
+            DeclarationKind::LevelOrNumber,
+            DeclarationKind::CardCategory,
+        ];
+        let mut decl_labels = HashSet::new();
+        let mut decl_verbs = HashSet::new();
+        for dk in all_decl_kinds {
+            assert!(
+                decl_labels.insert(dk.label()),
+                "Duplicate DeclarationKind::label() for {dk:?}: {:?}",
+                dk.label()
+            );
+            let mut st = make_step(
+                StepTiming::Cost,
+                ActionKind::DeclareOrRule,
+                None,
+                vec![],
+                None,
+                CountSpec::Exact(1),
+            );
+            st.sub_detail = SubActionDetail::DeclareCardOrType;
+            st.declaration_kind = dk;
+            let verb = visual_step_action_verb(&st);
+            assert!(
+                decl_verbs.insert(verb),
+                "Duplicate visual_step_action_verb for DeclarationKind::{dk:?}: {verb:?}"
+            );
+        }
+        let crossout = index.get_card(65681983).expect("Crossout Designator");
+        let crossout_doc =
+            ygo_psct_core::compile_card_text(&crossout.desc, Some(crossout.card_type), Some(index));
+        let crossout_steps: Vec<VisualStep> = crossout_doc
+            .all_visual_steps()
+            .into_iter()
+            .cloned()
+            .collect();
+        let crossout_gist = extract_card_gist(crossout, &crossout_doc, &crossout_steps);
+        assert!(
+            crossout_gist.recipes[0].summary.contains("Declare name"),
+            "Crossout Designator recipe must preserve name-specific declaration, got {:?}",
+            crossout_gist.recipes[0].summary
+        );
+        let crossout_decl = crossout_steps
+            .iter()
+            .find(|s| s.sub_detail == SubActionDetail::DeclareCardOrType)
+            .expect("Crossout Declare step");
+        assert_eq!(format_friendly_step_headline(crossout_decl), "Declare Name");
+
+        // 3b. DurationExpirySpec pairwise distinct in short_tag()
+        let expiry_variants = [
+            DurationExpirySpec::EndOfCurrentTurn,
+            DurationExpirySpec::EndOfNextTurn,
+            DurationExpirySpec::Phase(ScheduledPhaseSpec {
+                phase: DuelPhase::End,
+                is_any_main: false,
+                boundary: PhaseBoundary::During,
+                turn_owner: PhaseTurnOwner::Unspecified,
+                turn_offset: TurnOffset::CurrentTurn,
+                is_recurring: false,
+            }),
+            DurationExpirySpec::DamageStep,
+            DurationExpirySpec::SingleBattle,
+            DurationExpirySpec::RestOfDuel,
+        ];
+        let expiry_tags: HashSet<String> = expiry_variants.iter().map(|d| d.short_tag()).collect();
+        assert_eq!(
+            expiry_tags.len(),
+            expiry_variants.len(),
+            "DurationExpirySpec::short_tag() must stay pairwise distinct: {expiry_tags:?}"
+        );
+
+        // 3c. RulingCallout pairwise distinctness (OPT/limit variants & CostAction vs EffectAction)
+        let opt_callouts = [
+            RulingCallout::HoptUse,
+            RulingCallout::HoptActivate,
+            RulingCallout::SoftOpt,
+            RulingCallout::OncePerDuel,
+            RulingCallout::OncePerChain,
+            RulingCallout::OnceWhileFaceUp,
+        ];
+        let opt_labels: HashSet<&str> = opt_callouts.iter().map(|c| c.badge_label()).collect();
+        assert_eq!(opt_labels.len(), opt_callouts.len());
+
+        let cost_vs_eff_callouts = [
+            RulingCallout::CostAction {
+                reason: MoveReason::Discard,
+            },
+            RulingCallout::CostAction {
+                reason: MoveReason::Send,
+            },
+            RulingCallout::CostAction {
+                reason: MoveReason::Tribute,
+            },
+            RulingCallout::CostAction {
+                reason: MoveReason::Banish,
+            },
+            RulingCallout::EffectAction {
+                reason: MoveReason::Discard,
+            },
+            RulingCallout::EffectAction {
+                reason: MoveReason::Send,
+            },
+            RulingCallout::EffectAction {
+                reason: MoveReason::Tribute,
+            },
+            RulingCallout::EffectAction {
+                reason: MoveReason::Banish,
+            },
+        ];
+        let cve_labels: HashSet<&str> = cost_vs_eff_callouts
+            .iter()
+            .map(|c| c.badge_label())
+            .collect();
+        assert_eq!(cve_labels.len(), cost_vs_eff_callouts.len());
+
+        // 3d. ConjunctionKind pairwise distinct across all 3 formatters + no literal word echo
+        let all_conjs = [
+            ConjunctionKind::AndIfYouDo,
+            ConjunctionKind::Then,
+            ConjunctionKind::Also,
+            ConjunctionKind::AlsoAfterThat,
+            ConjunctionKind::And,
+        ];
+        let desc_set: HashSet<&str> = all_conjs
+            .iter()
+            .map(|&c| describe_conjunction_badge(Some(c)))
+            .collect();
+        assert_eq!(desc_set.len(), 5);
+        let step_set: HashSet<&str> = all_conjs
+            .iter()
+            .map(|&c| step_conjunction_badge(Some(c), None).unwrap().0)
+            .collect();
+        assert_eq!(step_set.len(), 5);
+        let mut insp_set = HashSet::new();
+        for c in all_conjs {
+            let tag = short_conjunction_ruling_tag(c, None);
+            assert!(
+                !tag.contains("Then") && !tag.contains("After that"),
+                "short_conjunction_ruling_tag({c:?}) must not repeat literal conjunction word: {tag:?}"
+            );
+            assert!(insp_set.insert(tag));
+        }
+
+        // 4. Modal Branch Uniqueness (Dugares) & Non-Redundant Indexing (Triple Tactics Talent)
+        let dugares = index
+            .get_card(66011101)
+            .expect("Number 60: Dugares the Timeless");
+        let dugares_doc =
+            ygo_psct_core::compile_card_text(&dugares.desc, Some(dugares.card_type), Some(index));
+        let dugares_steps: Vec<VisualStep> = dugares_doc
+            .all_visual_steps()
+            .into_iter()
+            .cloned()
+            .collect();
+        let dugares_modal = extract_modal_branch_group(Some(&dugares_doc), &dugares_steps)
+            .expect("Dugares modal group");
+        assert_eq!(dugares_modal.branches.len(), 3);
+        let dugares_labels: HashSet<&str> = dugares_modal
+            .branches
+            .iter()
+            .map(|b| b.label.as_str())
+            .collect();
+        assert_eq!(
+            dugares_labels.len(),
+            3,
+            "Dugares 3 modal branch labels must be pairwise distinct, got {:?}",
+            dugares_modal.branches
+        );
+        for b in &dugares_modal.branches {
+            assert!(
+                !b.label.contains("Skip Phase"),
+                "Dugares modal branch label must reflect payoff rather than phase-skip drawback: {:?}",
+                b.label
+            );
+        }
+
+        let ttt = index.get_card(25311006).expect("Triple Tactics Talent");
+        let ttt_doc = ygo_psct_core::compile_card_text(&ttt.desc, Some(ttt.card_type), Some(index));
+        let ttt_steps: Vec<VisualStep> = ttt_doc.all_visual_steps().into_iter().cloned().collect();
+        let ttt_modal =
+            extract_modal_branch_group(Some(&ttt_doc), &ttt_steps).expect("TTT modal group");
+        assert_eq!(ttt_modal.header_label, "Choose 1:");
+        for b in &ttt_modal.branches {
+            assert!(
+                !b.label.contains("Option ") && !b.label.contains('●'),
+                "TTT modal branch label must not stack '●' or 'Option N:' alongside StepSeqLabel: {:?}",
+                b.label
+            );
+        }
+
+        // 5. Phase Strip Header Width Budget Invariant (<= 18 chars across all combinations)
+        let phase_strip_cases: Vec<PhaseStripState> = vec![
+            // Dimension Shifter: EndOfNextTurn
+            PhaseStripState {
+                active: true,
+                duration_expiry: Some(DurationExpirySpec::EndOfNextTurn),
+                ..PhaseStripState::default()
+            },
+            // Sales Ban: RestOfDuel
+            PhaseStripState {
+                active: true,
+                duration_expiry: Some(DurationExpirySpec::RestOfDuel),
+                ..PhaseStripState::default()
+            },
+            // DamageStep & EndOfCurrentTurn
+            PhaseStripState {
+                active: true,
+                duration_expiry: Some(DurationExpirySpec::DamageStep),
+                ..PhaseStripState::default()
+            },
+            PhaseStripState {
+                active: true,
+                duration_expiry: Some(DurationExpirySpec::EndOfCurrentTurn),
+                ..PhaseStripState::default()
+            },
+            // Gold Sarcophagus: 2nd Standby Phase
+            PhaseStripState {
+                active: true,
+                delayed_executions: vec![ScheduledPhaseSpec {
+                    phase: DuelPhase::Standby,
+                    is_any_main: false,
+                    boundary: PhaseBoundary::During,
+                    turn_owner: PhaseTurnOwner::Player,
+                    turn_offset: TurnOffset::Ordinal(2),
+                    is_recurring: false,
+                }],
+                ..PhaseStripState::default()
+            },
+            // Raider's Knight: Opp Next End Phase
+            PhaseStripState {
+                active: true,
+                delayed_executions: vec![ScheduledPhaseSpec {
+                    phase: DuelPhase::End,
+                    is_any_main: false,
+                    boundary: PhaseBoundary::During,
+                    turn_owner: PhaseTurnOwner::Opponent,
+                    turn_offset: TurnOffset::NextTurn,
+                    is_recurring: false,
+                }],
+                ..PhaseStripState::default()
+            },
+            // Terminal World: Both Skip MP2
+            PhaseStripState {
+                active: true,
+                skipped_phases: vec![DuelPhase::Main2],
+                affected_players: Some(PhaseStripTarget::Both),
+                ..PhaseStripState::default()
+            },
+            // Opp Skip Next 2 DP
+            PhaseStripState {
+                active: true,
+                skipped_phases: vec![DuelPhase::Draw],
+                skip_count: Some(2),
+                skip_turn_offset: TurnOffset::NextTurn,
+                affected_players: Some(PhaseStripTarget::Opponent),
+                ..PhaseStripState::default()
+            },
+            // Both Skip Next 2 MP2
+            PhaseStripState {
+                active: true,
+                skipped_phases: vec![DuelPhase::Main2],
+                skip_count: Some(2),
+                skip_turn_offset: TurnOffset::NextTurn,
+                affected_players: Some(PhaseStripTarget::Both),
+                ..PhaseStripState::default()
+            },
+            // Whole turn skip, No BP, Advance to EP, End BP, Window Opp MP
+            PhaseStripState {
+                active: true,
+                skips_whole_turn: true,
+                affected_players: Some(PhaseStripTarget::Both),
+                ..PhaseStripState::default()
+            },
+            PhaseStripState {
+                active: true,
+                cannot_conduct_phases: vec![DuelPhase::Battle],
+                cannot_conduct_turn_offset: TurnOffset::NextTurn,
+                affected_players: Some(PhaseStripTarget::Both),
+                ..PhaseStripState::default()
+            },
+            PhaseStripState {
+                active: true,
+                advance_to_phase: Some((DuelPhase::End, TurnOffset::NextTurn)),
+                ..PhaseStripState::default()
+            },
+            PhaseStripState {
+                active: true,
+                ends_battle_phase: true,
+                affected_players: Some(PhaseStripTarget::Both),
+                ..PhaseStripState::default()
+            },
+            PhaseStripState {
+                active: true,
+                activation_window: Some(ScheduledPhaseSpec {
+                    phase: DuelPhase::Main1,
+                    is_any_main: true,
+                    boundary: PhaseBoundary::During,
+                    turn_owner: PhaseTurnOwner::Opponent,
+                    turn_offset: TurnOffset::CurrentTurn,
+                    is_recurring: false,
+                }),
+                ..PhaseStripState::default()
+            },
+        ];
+        for ps in &phase_strip_cases {
+            let hdr = compute_phase_strip_header(ps);
+            assert!(
+                !hdr.is_empty() && hdr.chars().count() <= 18,
+                "Phase strip header {hdr:?} ({} chars) must be non-empty and <= 18 chars",
+                hdr.chars().count()
+            );
+        }
+
+        // Exhaustive sweep over PhaseTurnOwner × TurnOffset × DuelPhase × PhaseBoundary
+        let all_owners = [
+            PhaseTurnOwner::Unspecified,
+            PhaseTurnOwner::Player,
+            PhaseTurnOwner::Opponent,
+            PhaseTurnOwner::Both,
+        ];
+        let all_offsets = [
+            TurnOffset::Unspecified,
+            TurnOffset::CurrentTurn,
+            TurnOffset::NextTurn,
+            TurnOffset::Ordinal(2),
+            TurnOffset::Ordinal(20),
+        ];
+        let all_phases = [
+            DuelPhase::Draw,
+            DuelPhase::Standby,
+            DuelPhase::Main1,
+            DuelPhase::Battle,
+            DuelPhase::Main2,
+            DuelPhase::End,
+        ];
+        let all_boundaries = [
+            PhaseBoundary::During,
+            PhaseBoundary::StartOf,
+            PhaseBoundary::EndOf,
+        ];
+        for &turn_owner in &all_owners {
+            for &turn_offset in &all_offsets {
+                for &phase in &all_phases {
+                    for &boundary in &all_boundaries {
+                        let spec = ScheduledPhaseSpec {
+                            phase,
+                            is_any_main: false,
+                            boundary,
+                            turn_owner,
+                            turn_offset,
+                            is_recurring: false,
+                        };
+                        for (label, ps) in [
+                            (
+                                "duration_expiry",
+                                PhaseStripState {
+                                    active: true,
+                                    duration_expiry: Some(DurationExpirySpec::Phase(spec)),
+                                    ..PhaseStripState::default()
+                                },
+                            ),
+                            (
+                                "delayed_executions",
+                                PhaseStripState {
+                                    active: true,
+                                    delayed_executions: vec![spec],
+                                    ..PhaseStripState::default()
+                                },
+                            ),
+                            (
+                                "activation_window",
+                                PhaseStripState {
+                                    active: true,
+                                    activation_window: Some(spec),
+                                    ..PhaseStripState::default()
+                                },
+                            ),
+                        ] {
+                            let hdr = compute_phase_strip_header(&ps);
+                            assert!(
+                                !hdr.is_empty() && hdr.chars().count() <= 18,
+                                "{label} for {spec:?} produced {hdr:?} ({} chars > 18)",
+                                hdr.chars().count()
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        for affected_players in [
+            None,
+            Some(PhaseStripTarget::Player),
+            Some(PhaseStripTarget::Opponent),
+            Some(PhaseStripTarget::Both),
+        ] {
+            for &offset in &all_offsets {
+                for phases in [
+                    vec![DuelPhase::Main1, DuelPhase::Battle],
+                    vec![DuelPhase::Main1, DuelPhase::Battle, DuelPhase::Main2],
+                    vec![
+                        DuelPhase::Draw,
+                        DuelPhase::Standby,
+                        DuelPhase::Main1,
+                        DuelPhase::Battle,
+                    ],
+                ] {
+                    let skip_ps = PhaseStripState {
+                        active: true,
+                        skipped_phases: phases.clone(),
+                        skip_count: Some(2),
+                        skip_turn_offset: offset,
+                        affected_players,
+                        ..PhaseStripState::default()
+                    };
+                    let skip_hdr = compute_phase_strip_header(&skip_ps);
+                    assert!(
+                        !skip_hdr.is_empty() && skip_hdr.chars().count() <= 18,
+                        "skipped_phases {skip_hdr:?} ({} chars > 18)",
+                        skip_hdr.chars().count()
+                    );
+                    let no_ps = PhaseStripState {
+                        active: true,
+                        cannot_conduct_phases: phases,
+                        cannot_conduct_turn_offset: offset,
+                        affected_players,
+                        ..PhaseStripState::default()
+                    };
+                    let no_hdr = compute_phase_strip_header(&no_ps);
+                    assert!(
+                        !no_hdr.is_empty() && no_hdr.chars().count() <= 18,
+                        "cannot_conduct_phases {no_hdr:?} ({} chars > 18)",
+                        no_hdr.chars().count()
+                    );
+                }
+            }
+        }
+
+        // 6. Resolution LP Loss vs Cost PayLP (Soul Charge #54447022 & Time-Space Trap Hole #2055403)
+        for (cid, cname) in [
+            (54447022u32, "Soul Charge"),
+            (2055403u32, "Time-Space Trap Hole"),
+        ] {
+            let card = index
+                .get_card(cid)
+                .unwrap_or_else(|| panic!("missing {cname} ({cid})"));
+            let doc =
+                ygo_psct_core::compile_card_text(&card.desc, Some(card.card_type), Some(index));
+            let steps: Vec<VisualStep> = doc.all_visual_steps().into_iter().cloned().collect();
+            let loss_step = steps
+                .iter()
+                .find(|s| s.action == ActionKind::PayLP && s.timing == StepTiming::Resolution)
+                .unwrap_or_else(|| panic!("{cname} should have Resolution PayLP step"));
+            assert_eq!(
+                visual_step_action_verb(loss_step),
+                "Lose LP",
+                "{cname} Resolution PayLP verb must be 'Lose LP'"
+            );
+            let hl = format_friendly_step_headline(loss_step);
+            assert!(
+                hl.starts_with("Lose ") && !hl.contains("Pay"),
+                "{cname} Resolution LP loss headline must say 'Lose ...' (not Pay), got {hl:?}"
+            );
+            let badge = format_step_overlay_badge(loss_step, None, false, false);
+            assert!(
+                badge.contains("Lose LP") && !badge.contains("Pay LP"),
+                "{cname} Resolution LP loss SVG badge must say 'Lose LP', got {badge:?}"
+            );
+        }
+        let mut cost_var_lp = make_step(
+            StepTiming::Cost,
+            ActionKind::PayLP,
+            None,
+            vec![],
+            None,
+            CountSpec::Exact(1),
+        );
+        cost_var_lp.lp_amount = LpAmountSpec::Variable;
+        assert_eq!(
+            format_lp_delta_pill(&cost_var_lp, LpRailVisualKind::PayCost, BoardSide::Player),
+            "PAY"
+        );
+        let mut res_var_lp = cost_var_lp.clone();
+        res_var_lp.timing = StepTiming::Resolution;
+        assert_eq!(
+            format_lp_delta_pill(&res_var_lp, LpRailVisualKind::PayCost, BoardSide::Player),
+            "-X"
+        );
+
+        // 7. DamageLP PerItem, ReflectDamage, and Both-Player Damage (Agave Dragon #2411269 & Dynatag #37780349)
+        let agave = index.get_card(2411269).expect("Agave Dragon");
+        let agave_doc =
+            ygo_psct_core::compile_card_text(&agave.desc, Some(agave.card_type), Some(index));
+        let agave_steps: Vec<VisualStep> =
+            agave_doc.all_visual_steps().into_iter().cloned().collect();
+        let agave_gist = extract_card_gist(agave, &agave_doc, &agave_steps);
+        assert!(
+            agave_gist.recipes[0].summary.contains("Burn 100×")
+                && agave_gist.recipes[0].summary.contains("Gain 400× LP"),
+            "Agave Dragon recipe must preserve both 'Burn 100×' and 'Gain 400× LP', got {:?}",
+            agave_gist.recipes[0].summary
+        );
+
+        let dynatag = index.get_card(37780349).expect("Destiny HERO - Dynatag");
+        let dynatag_doc =
+            ygo_psct_core::compile_card_text(&dynatag.desc, Some(dynatag.card_type), Some(index));
+        let dynatag_steps: Vec<VisualStep> = dynatag_doc
+            .all_visual_steps()
+            .into_iter()
+            .cloned()
+            .collect();
+        let dynatag_gist = extract_card_gist(dynatag, &dynatag_doc, &dynatag_steps);
+        assert!(
+            dynatag_gist
+                .recipes
+                .iter()
+                .any(|r| r.summary.contains("Both take 1000 dmg")),
+            "Destiny HERO - Dynatag must emit 'Both take 1000 dmg', got {:?}",
+            dynatag_gist.recipes
+        );
+        let dynatag_dmg = dynatag_steps
+            .iter()
+            .find(|s| s.action == ActionKind::DamageLP)
+            .expect("Dynatag DamageLP step");
+        assert_eq!(
+            visual_step_action_verb(dynatag_dmg),
+            "Both Take Dmg",
+            "Dynatag both-player damage verb must not say 'Burn'"
+        );
+        let dynatag_badge = format_step_overlay_badge(dynatag_dmg, None, false, false);
+        assert!(
+            dynatag_badge.contains("Both Take Dmg") && !dynatag_badge.contains("Burn"),
+            "Dynatag playmat trajectory badge must say 'Both Take Dmg' (not 'Burn'), got {dynatag_badge:?}"
+        );
+        assert_eq!(
+            format_friendly_step_headline(dynatag_dmg),
+            "Both Take 1000 Dmg"
+        );
+
+        // Ring of Destruction (#83555666): self-damage preserves ATK and never emits "Burn" on playmat badge
+        let rod = index.get_card(83555666).expect("Ring of Destruction");
+        let rod_doc = ygo_psct_core::compile_card_text(&rod.desc, Some(rod.card_type), Some(index));
+        let rod_steps: Vec<VisualStep> = rod_doc.all_visual_steps().into_iter().cloned().collect();
+        let rod_self_dmg = rod_steps
+            .iter()
+            .find(|s| {
+                s.action == ActionKind::DamageLP
+                    && s.affected_controller == TargetController::SelfControl
+            })
+            .expect("Ring of Destruction self-damage step");
+        assert_eq!(visual_step_action_verb(rod_self_dmg), "Take Damage");
+        let rod_self_badge = format_step_overlay_badge(rod_self_dmg, None, false, false);
+        assert!(
+            rod_self_badge.contains("Take Damage") && !rod_self_badge.contains("Burn"),
+            "Ring of Destruction self-damage playmat badge must say 'Take Damage' (not 'Burn'), got {rod_self_badge:?}"
+        );
+        assert_eq!(
+            format_friendly_step_headline(rod_self_dmg),
+            "Take ATK Dmg",
+            "Ring of Destruction self-damage headline must preserve ATK"
+        );
+
+        // Trick Clown (#67696066) & Zephyros (#14785765): self-damage playmat badge never says "Burn"
+        for (cid, cname) in [
+            (67696066u32, "Performage Trick Clown"),
+            (14785765u32, "Blackwing - Zephyros the Elite"),
+        ] {
+            let card = index
+                .get_card(cid)
+                .unwrap_or_else(|| panic!("missing {cname} ({cid})"));
+            let doc =
+                ygo_psct_core::compile_card_text(&card.desc, Some(card.card_type), Some(index));
+            let steps: Vec<VisualStep> = doc.all_visual_steps().into_iter().cloned().collect();
+            let self_dmg = steps
+                .iter()
+                .find(|s| {
+                    s.action == ActionKind::DamageLP
+                        && s.affected_controller == TargetController::SelfControl
+                })
+                .unwrap_or_else(|| panic!("{cname} should have self DamageLP step"));
+            assert_eq!(visual_step_action_verb(self_dmg), "Take Damage");
+            let badge = format_step_overlay_badge(self_dmg, None, false, false);
+            assert!(
+                badge.contains("Take Damage") && !badge.contains("Burn"),
+                "{cname} self-damage playmat badge must not say 'Burn', got {badge:?}"
+            );
+        }
+
+        // Amount parity across EqualAtk / EqualDef / HalfLp on Player and Both LP DamageLP arms
+        for (ctrl, expected_atk, expected_def, expected_half) in [
+            (
+                TargetController::SelfControl,
+                "Take ATK Dmg",
+                "Take DEF Dmg",
+                "Halve Your LP",
+            ),
+            (
+                TargetController::Both,
+                "Both Take ATK Dmg",
+                "Both Take DEF Dmg",
+                "Halve Both LP",
+            ),
+        ] {
+            for (amt, expected) in [
+                (LpAmountSpec::EqualAtk, expected_atk),
+                (LpAmountSpec::EqualDef, expected_def),
+                (LpAmountSpec::HalfLp, expected_half),
+            ] {
+                let mut st = make_step(
+                    StepTiming::Resolution,
+                    ActionKind::DamageLP,
+                    None,
+                    vec![],
+                    None,
+                    CountSpec::Exact(1),
+                );
+                st.affected_controller = ctrl;
+                st.lp_amount = amt;
+                assert_eq!(format_friendly_step_headline(&st), expected);
+                if amt == LpAmountSpec::HalfLp {
+                    assert_eq!(visual_step_action_verb(&st), "Halve LP");
+                }
+            }
+        }
+
+        // LP-halving cards (Michion #7733560, Machina Ruinforce #46033517, Constellar Tempest #4820694, Riryoku Guardian #96661780):
+        // Halving LP is not effect damage (Burn); playmat verb & badge must emit "Halve LP".
+        for (cid, cname) in [
+            (7733560u32, "Michion, the Timelord"),
+            (46033517u32, "Machina Ruinforce"),
+            (4820694u32, "Constellar Tempest"),
+            (96661780u32, "Riryoku Guardian"),
+        ] {
+            let card = index
+                .get_card(cid)
+                .unwrap_or_else(|| panic!("missing {cname} ({cid})"));
+            let doc =
+                ygo_psct_core::compile_card_text(&card.desc, Some(card.card_type), Some(index));
+            let steps: Vec<VisualStep> = doc.all_visual_steps().into_iter().cloned().collect();
+            let halve_idx = steps
+                .iter()
+                .position(|s| {
+                    s.action == ActionKind::DamageLP
+                        && (s.lp_amount == LpAmountSpec::HalfLp
+                            || s.sub_detail == SubActionDetail::StatHalve)
+                })
+                .unwrap_or_else(|| panic!("{cname} should have LP-halving DamageLP step"));
+            let halve_step = &steps[halve_idx];
+            let prev_step = halve_idx.checked_sub(1).map(|i| &steps[i]);
+            assert_eq!(
+                visual_step_action_verb(halve_step),
+                "Halve LP",
+                "{cname} LP-halving verb must be 'Halve LP'"
+            );
+            let badge = format_step_overlay_badge(halve_step, prev_step, false, false);
+            assert!(
+                badge.contains("Halve LP") && !badge.contains("Burn"),
+                "{cname} LP-halving playmat badge must say 'Halve LP' (never 'Burn'), got {badge:?}"
+            );
+            let gist = extract_card_gist(card, &doc, &steps);
+            assert!(
+                gist.recipes
+                    .iter()
+                    .any(|r| r.summary.contains("Halve opp. LP")),
+                "{cname} recipe must include 'Halve opp. LP', got {:?}",
+                gist.recipes
+            );
+        }
+
+        // Gist recipe polarity for DamageLP + HalfLp across Opponent / Self / Both
+        let michion = index.get_card(7733560).expect("Michion, the Timelord");
+        for (ctrl, expected_recipe) in [
+            (TargetController::OpponentControl, "Halve opp. LP"),
+            (TargetController::SelfControl, "Halve your LP"),
+            (TargetController::Both, "Halve both LP"),
+        ] {
+            let mut synth_doc = ygo_psct_core::compile_card_text(
+                "Halve your opponent's LP.",
+                Some(michion.card_type),
+                Some(index),
+            );
+            for block in &mut synth_doc.monster_blocks {
+                if let ygo_psct_core::types::Block::NumberedEffect { sentences, .. } = block {
+                    for sent in sentences {
+                        for sub in &mut sent.resolution.sub_clauses {
+                            for st in &mut sub.visual_steps {
+                                if st.action == ActionKind::DamageLP {
+                                    st.affected_controller = ctrl;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            let synth_steps: Vec<VisualStep> =
+                synth_doc.all_visual_steps().into_iter().cloned().collect();
+            let synth_gist = extract_card_gist(michion, &synth_doc, &synth_steps);
+            assert_eq!(
+                synth_gist.recipes[0].summary, expected_recipe,
+                "DamageLP + HalfLp recipe for {ctrl:?} must be {expected_recipe:?}"
+            );
+        }
+
+        // 8. PsctSentenceView pure modal/activation preamble badge (Triple Tactics Talent #25311006)
+        let ttt_cost = ttt_doc
+            .monster_blocks
+            .iter()
+            .find_map(|b| match b {
+                ygo_psct_core::types::Block::NumberedEffect { sentences, .. } => {
+                    sentences.iter().find_map(|s| s.cost_or_target.as_ref())
+                }
+                _ => None,
+            })
+            .expect("Triple Tactics Talent modal preamble clause");
+        assert_eq!(
+            cost_clause_badge_label(ttt_cost),
+            "Choose 1",
+            "Triple Tactics Talent 'Activate 1 of these effects;' must not be labeled 'Cost/Target'"
+        );
+        let maximus = index.get_card(95679145).expect("Dogmatika Maximus");
+        let maximus_doc =
+            ygo_psct_core::compile_card_text(&maximus.desc, Some(maximus.card_type), Some(index));
+        let maximus_eff2_cost = maximus_doc
+            .monster_blocks
+            .iter()
+            .filter_map(|b| match b {
+                ygo_psct_core::types::Block::NumberedEffect { sentences, .. } => {
+                    sentences.iter().find_map(|s| s.cost_or_target.as_ref())
+                }
+                _ => None,
+            })
+            .nth(1)
+            .expect("Dogmatika Maximus Effect 2 activation clause");
+        assert_eq!(
+            cost_clause_badge_label(maximus_eff2_cost),
+            "Activation",
+            "Dogmatika Maximus 'You can activate this effect;' must be labeled 'Activation'"
+        );
+
+        // 9. ActionKind::PayLP controller polarity in gist recipes & causal_gate_prefix Cost vs Resolution
+        for (cid, cname, expected_substring) in [
+            (
+                86762958u32,
+                "Assist★Yummy!",
+                "Gain 100 LP + Opp. loses 100 LP",
+            ),
+            (
+                56673480u32,
+                "Contract with Don Thousand",
+                "Both lose 1000 LP + Both draw 1",
+            ),
+            (80764541u32, "Number 44: Sky Pegasus", "Opp. loses 1000 LP"),
+            (
+                61944066u32,
+                "Nouvelles Recipe Book \"Recettes de Nouvellez\"",
+                "Opp. loses 850 LP",
+            ),
+        ] {
+            let card = index
+                .get_card(cid)
+                .unwrap_or_else(|| panic!("missing {cname} ({cid})"));
+            let doc =
+                ygo_psct_core::compile_card_text(&card.desc, Some(card.card_type), Some(index));
+            let steps: Vec<VisualStep> = doc.all_visual_steps().into_iter().cloned().collect();
+            let gist = extract_card_gist(card, &doc, &steps);
+            assert!(
+                gist.recipes
+                    .iter()
+                    .any(|r| r.summary.contains(expected_substring)),
+                "{cname} ({cid}) recipe must contain {expected_substring:?}, got {:?}",
+                gist.recipes
+            );
+        }
+
+        // Contract with Don Thousand (#56673480): Resolution LP loss followed by causal draw
+        // must render "If lost → Draw" (never "If paid") on Step 2's playmat overlay badge.
+        let don_thousand = index
+            .get_card(56673480)
+            .expect("Contract with Don Thousand");
+        let don_doc = ygo_psct_core::compile_card_text(
+            &don_thousand.desc,
+            Some(don_thousand.card_type),
+            Some(index),
+        );
+        let don_steps: Vec<VisualStep> = don_doc.all_visual_steps().into_iter().cloned().collect();
+        let don_loss_idx = don_steps
+            .iter()
+            .position(|s| s.action == ActionKind::PayLP && s.timing == StepTiming::Resolution)
+            .expect("Contract with Don Thousand Resolution LP loss step");
+        let don_draw_step = don_steps
+            .get(don_loss_idx + 1)
+            .expect("Contract with Don Thousand Step 2 Draw");
+        let don_step2_badge =
+            format_step_overlay_badge(don_draw_step, Some(&don_steps[don_loss_idx]), false, false);
+        assert_eq!(
+            don_step2_badge, "If lost → Draw",
+            "Contract with Don Thousand Step 2 overlay badge must emit 'If lost → Draw' (never 'If paid'), got {don_step2_badge:?}"
+        );
+        assert_eq!(
+            causal_gate_prefix(&cost_var_lp),
+            "If paid",
+            "Cost PayLP causal gate must remain 'If paid'"
+        );
+        assert_eq!(
+            causal_gate_prefix(&res_var_lp),
+            "If lost",
+            "Resolution PayLP causal gate must emit 'If lost'"
+        );
+
+        // 10. ActionKind::RevealOrLook causal gate polarity (`LookAtDeckOrHand` vs `RevealHandOrDeck` vs other)
+        let mut template_look_step: Option<VisualStep> = None;
+        for (cid, cname) in [
+            (4474060u32, "SPYRAL GEAR - Drone"),
+            (21639276u32, "Kashtira Preparations"),
+        ] {
+            let card = index
+                .get_card(cid)
+                .unwrap_or_else(|| panic!("missing {cname} ({cid})"));
+            let doc =
+                ygo_psct_core::compile_card_text(&card.desc, Some(card.card_type), Some(index));
+            let steps: Vec<VisualStep> = doc.all_visual_steps().into_iter().cloned().collect();
+            let look_idx = steps
+                .iter()
+                .position(|s| {
+                    s.action == ActionKind::RevealOrLook
+                        && s.sub_detail == SubActionDetail::LookAtDeckOrHand
+                })
+                .unwrap_or_else(|| panic!("{cname} ({cid}) must have a LookAtDeckOrHand step"));
+            if template_look_step.is_none() {
+                template_look_step = Some(steps[look_idx].clone());
+            }
+            let next_idx = look_idx + 1;
+            let next_step = steps
+                .get(next_idx)
+                .unwrap_or_else(|| panic!("{cname} ({cid}) must have a follow-up causal step"));
+            let badge = format_step_overlay_badge(next_step, Some(&steps[look_idx]), false, false);
+            assert!(
+                badge.starts_with("If looked → "),
+                "{cname} ({cid}) causal playmat badge must emit 'If looked → ...' (never 'If revealed'), got {badge:?}"
+            );
+            assert!(
+                !badge.contains("If revealed"),
+                "{cname} ({cid}) causal playmat badge must never emit 'If revealed', got {badge:?}"
+            );
+
+            // Also verify end-to-end board overlays for the follow-up causal step
+            let overlays =
+                build_board_overlays_with_context(&steps[..next_idx], &steps[next_idx..=next_idx]);
+            let all_badges: Vec<&str> = overlays
+                .arcs
+                .iter()
+                .filter(|a| a.show_badge && !a.badge_text.is_empty())
+                .map(|a| a.badge_text.as_str())
+                .chain(
+                    overlays
+                        .pulses
+                        .iter()
+                        .filter(|p| !p.badge_text.is_empty())
+                        .map(|p| p.badge_text.as_str()),
+                )
+                .collect();
+            assert!(
+                all_badges.iter().any(|b| b.starts_with("If looked → ")),
+                "{cname} ({cid}) board overlays must contain an 'If looked → ...' badge, got {all_badges:?}"
+            );
+            assert!(
+                all_badges.iter().all(|b| !b.contains("If revealed")),
+                "{cname} ({cid}) board overlays must never contain 'If revealed', got {all_badges:?}"
+            );
+        }
+
+        let mut reveal_step = template_look_step
+            .clone()
+            .expect("template LookAtDeckOrHand step");
+        reveal_step.sub_detail = SubActionDetail::RevealHandOrDeck;
+        assert_eq!(
+            causal_gate_prefix(&reveal_step),
+            "If revealed",
+            "RevealHandOrDeck causal gate must remain 'If revealed'"
+        );
+
+        let mut keep_order_step = template_look_step.expect("template LookAtDeckOrHand step");
+        keep_order_step.sub_detail = SubActionDetail::KeepDeckOrder;
+        assert_eq!(
+            causal_gate_prefix(&keep_order_step),
+            "If resolved",
+            "Other RevealOrLook sub-details must fall back to 'If resolved'"
+        );
     }
 
     #[test]
@@ -29224,7 +31895,7 @@ mod tests {
             1,
             "Big Welcome Labrynth Step 1 must render exactly 1 .duel-or-junction-hub pill"
         );
-        assert_eq!(dom.attr(hubs[0], "data-or-label"), Some("OR • Pick 1"));
+        assert_eq!(dom.attr(hubs[0], "data-or-label"), Some("OR (1)"));
         assert_eq!(dom.attr(hubs[0], "data-or-sources"), Some("3"));
 
         let kinetic_tokens = dom.find_by_class(svg_id, "duel-kinetic-layer");
@@ -30271,7 +32942,7 @@ mod tests {
         assert!(crazy_states.len() >= 2);
         for st in crazy_states.values() {
             assert!(st.is_disjunctive_choice);
-            assert_eq!(st.badge_label.as_deref(), Some("1? OR"));
+            assert_eq!(st.badge_label.as_deref(), Some("1 OR"));
         }
 
         // D4.2 & D4.3: Target steps emit "Target" / "Target ×5" / "Target ≤2" (never "Cost: Target"),
@@ -30357,7 +33028,7 @@ mod tests {
                 .get(&BoardZoneKey::new(BoardSide::Player, z))
                 .expect("Scrap Dragon candidate zone");
             assert!(st.is_disjunctive_choice);
-            assert_eq!(st.badge_label.as_deref(), Some("1? OR"));
+            assert_eq!(st.badge_label.as_deref(), Some("1 OR"));
         }
 
         // D4.4: PSY-Framelord Omega Tab 1 `.visual-steps-list` filters hidden TemporaryBanishReturn
@@ -33765,10 +36436,7 @@ mod tests {
         });
         let multi_ov = build_board_overlays(&[s_sp, s_ep]);
         assert_eq!(multi_ov.phase_strip.delayed_executions.len(), 2);
-        assert_eq!(
-            multi_ov.phase_strip.header_label,
-            "DELAYED: SP · OPP NEXT EP"
-        );
+        assert_eq!(multi_ov.phase_strip.header_label, "⏱ SP/OPP NEXT EP");
 
         // B1-10: is_temporary driven by duration_expiry, NOT delayed_execution or activation_window.
         let veiler = ygo_psct_core::compile_card_text(
@@ -33785,11 +36453,11 @@ mod tests {
         let veiler_ov = build_board_overlays(&veiler_neg);
         assert!(veiler_ov.pulses.iter().all(|p| p.is_temporary));
         assert!(
-            !veiler_ov.phase_strip.header_label.starts_with("DELAYED:"),
-            "Effect Veiler must not show DELAYED header: {:?}",
+            !veiler_ov.phase_strip.header_label.starts_with("⏱"),
+            "Effect Veiler must not show delayed clock header: {:?}",
             veiler_ov.phase_strip.header_label
         );
-        assert_eq!(veiler_ov.phase_strip.header_label, "UNTIL: TURN END");
+        assert_eq!(veiler_ov.phase_strip.header_label, "UNTIL EOT");
 
         let d_tactics = ygo_psct_core::compile_card_text(
             "During the Standby Phase: You can have all \"HERO\" monsters you control gain 400 ATK (even if this card leaves the field).",
@@ -33802,7 +36470,7 @@ mod tests {
             dt_ov.pulses.iter().all(|p| !p.is_temporary),
             "D - Tactics permanent Standby ATK gain must NOT be marked is_temporary"
         );
-        assert_eq!(dt_ov.phase_strip.header_label, "WINDOW: SP");
+        assert_eq!(dt_ov.phase_strip.header_label, "SP");
 
         // B1-11: Raider's Knight & The Gaze of Timaeus immediate frames stay clean; delayed frames show turn offset/owner.
         let rk = ygo_psct_core::compile_card_text(
@@ -33835,7 +36503,7 @@ mod tests {
             })
             .expect("Raider's Knight Destroy frame");
         let rk_des_ov = build_board_overlays(&rk_des_frame.steps);
-        assert_eq!(rk_des_ov.phase_strip.header_label, "DELAYED: OPP NEXT EP");
+        assert_eq!(rk_des_ov.phase_strip.header_label, "⏱ OPP NEXT EP");
         assert!(
             rk_des_ov
                 .arcs
@@ -33878,7 +36546,7 @@ mod tests {
             })
             .expect("Gaze of Timaeus Banish frame");
         let gaze_banish_ov = build_board_overlays(&gaze_banish_frame.steps);
-        assert_eq!(gaze_banish_ov.phase_strip.header_label, "DELAYED: NEXT EP");
+        assert_eq!(gaze_banish_ov.phase_strip.header_label, "⏱ NEXT EP");
 
         // B1-11: PSY-Framelord Omega temporary banish shows "NEXT SP ↩" sub-zone return pill.
         let omega = ygo_psct_core::compile_card_text(
@@ -33931,7 +36599,7 @@ mod tests {
             .cloned()
             .collect();
         let mis_ov = build_board_overlays(&mis_adv);
-        assert_eq!(mis_ov.phase_strip.header_label, "JUMP TO: NEXT BP");
+        assert_eq!(mis_ov.phase_strip.header_label, "→ NEXT BP");
         assert!(mis_ov.phase_strip.skipped_phases.is_empty());
         let (_, adv_to, _) =
             compute_phase_strip_jump_arc(&mis_ov.phase_strip).expect("advance to phase arc");
@@ -34032,18 +36700,18 @@ mod tests {
         let blazar_frames =
             ygo_psct_core::visualizer::build_conjunction_playback_frames(&blazar_steps);
         let blazar_f0 = build_board_overlays(&blazar_frames[0].steps);
-        assert_eq!(blazar_f0.phase_strip.header_label, "UNTIL: EP");
+        assert_eq!(blazar_f0.phase_strip.header_label, "UNTIL EP");
         assert!(blazar_f0.phase_strip.delayed_executions.is_empty());
 
         let wlc_doc = ygo_psct_core::compile_card_text(
-            "Banish 1 face-up monster you control (until the End Phase), then target 1 face-up monster your opponent controls; that target loses ATK/DEF equal to the original ATK/DEF of that banished monster.",
+            "Banish 1 face-up monster you control (until the End Phase), then target 1 face-up monster your opponent controls; that target loses ATK/DEF equal to the banished monster's original ATK/DEF.",
             Some(CardType::SPELL | CardType::QUICKPLAY),
             None,
         );
         let wlc_steps: Vec<VisualStep> = wlc_doc.all_visual_steps().into_iter().cloned().collect();
         let wlc_frames = ygo_psct_core::visualizer::build_conjunction_playback_frames(&wlc_steps);
         let wlc_f0 = build_board_overlays(&wlc_frames[0].steps);
-        assert_eq!(wlc_f0.phase_strip.header_label, "UNTIL: EP");
+        assert_eq!(wlc_f0.phase_strip.header_label, "UNTIL EP");
         assert!(wlc_f0.phase_strip.delayed_executions.is_empty());
     }
 
@@ -34298,7 +36966,7 @@ mod tests {
             ygo_psct_core::visualizer::build_conjunction_playback_frames(&blazar_steps);
         let blazar_ov = build_board_overlays(&blazar_frames[0].steps);
         assert!(blazar_ov.phase_strip.delayed_executions.is_empty());
-        assert_eq!(blazar_ov.phase_strip.header_label, "UNTIL: EP");
+        assert_eq!(blazar_ov.phase_strip.header_label, "UNTIL EP");
 
         let sp_lk_steps: Vec<VisualStep> = sp_lk.all_visual_steps().into_iter().cloned().collect();
         let sp_lk_frames =
@@ -34313,7 +36981,7 @@ mod tests {
             .expect("S:P Little Knight banish frame");
         let sp_lk_ov = build_board_overlays(&sp_banish_frame.steps);
         assert!(sp_lk_ov.phase_strip.delayed_executions.is_empty());
-        assert_eq!(sp_lk_ov.phase_strip.header_label, "UNTIL: EP");
+        assert_eq!(sp_lk_ov.phase_strip.header_label, "UNTIL EP");
 
         // yoj.10 #2 (B2-10 / B2-12): Temporary lock clock pip center is >= 16px from padlock center
         // and strictly inside its lock bounding box across all sides, zones, scopes, and EMZ placements.
@@ -34390,12 +37058,11 @@ mod tests {
             .find(|r| r.is_pendulum)
             .expect("Pendulum recipe");
         let (primary, slug, secondary) = effect_tab_badge_parts(pen_recipe);
-        assert_eq!(primary, "Pendulum");
+        assert_eq!(primary, "Ignition");
         assert_eq!(slug, "pendulum");
         assert_eq!(
-            secondary,
-            Some("Ignition"),
-            "Pendulum effect tab must preserve primary_window_badge() instead of dropping it"
+            secondary, None,
+            "Pendulum effect tab avoids duplicating 'Pendulum' alongside P① while preserving primary_window_badge()"
         );
     }
 
@@ -34422,11 +37089,11 @@ mod tests {
         );
         assert_eq!(
             restriction_kind_badge(RestrictionKind::OncePerDuel).0,
-            "Once Per Duel"
+            "1/Duel"
         );
         assert_eq!(
             restriction_kind_badge(RestrictionKind::OncePerChain).0,
-            "Once Per Chain"
+            "1/Chain"
         );
         assert_eq!(
             restriction_kind_badge(RestrictionKind::SoftOncePerTurn).0,
@@ -34485,8 +37152,8 @@ mod tests {
         );
         let insp_tag = short_conjunction_ruling_tag(ConjunctionKind::Also, Some(ep_spec));
         assert!(
-            insp_tag.starts_with("Delayed (EP)"),
-            "Delayed inspector conjunction tag must start with 'Delayed (EP)', got {insp_tag:?}"
+            insp_tag.starts_with("⏱ EP"),
+            "Delayed inspector conjunction tag must start with '⏱ EP', got {insp_tag:?}"
         );
     }
 

@@ -2572,7 +2572,7 @@ pub(crate) fn parse_inherent_summon_semantics(
     {
         "Normal Summon self"
     } else {
-        "Special Summon self"
+        "SS self"
     };
 
     let base_offset = sent_tokens.first().map(|t| t.span.start).unwrap_or(0);
@@ -2654,9 +2654,9 @@ pub(crate) fn parse_inherent_summon_semantics(
 
     let procedure_summary = if tributes_opponent_monsters && summons_to_opponent_field {
         if sent_tokens.first().is_some_and(|t| t.is_word("requires")) {
-            "Tribute opponent's monsters -> Normal Summon to their field".to_string()
+            "Tribute opp. monsters -> Normal Summon to opp. field".to_string()
         } else {
-            "Tribute opponent's monster -> Special Summon to their field".to_string()
+            "Tribute opp. monster -> SS to opp. field".to_string()
         }
     } else if let Some(by_tok) = post_summon_by_tok {
         let rel_end = by_tok
@@ -2760,7 +2760,7 @@ pub(crate) fn parse_inherent_summon_semantics(
             format_clause_summary_label(sent_str, 64)
         }
     } else if tributes_opponent_monsters {
-        format!("Tribute opponent's monster -> {summon_self_label}")
+        format!("Tribute opp. monster -> {summon_self_label}")
     } else if you_can_idx == Some(0) {
         summon_self_label.to_string()
     } else {

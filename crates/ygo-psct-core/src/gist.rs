@@ -193,48 +193,48 @@ impl TacticalRoleTag {
     #[inline]
     pub const fn label(self) -> &'static str {
         match self {
-            Self::NonTargetingRemoval => "Non-Targeting Removal",
-            Self::TargetingRemoval => "Targeting Removal",
+            Self::NonTargetingRemoval => "Non-Target Removal",
+            Self::TargetingRemoval => "Target Removal",
             Self::FaceDownBanish => "Face-Down Banish",
             Self::BoardWipe => "Board Wipe",
             Self::TributeRemoval => "Tribute Removal",
             Self::ControlTake => "Control Take",
             Self::EquipAsRemoval => "Equip Removal",
-            Self::DeckSearch => "Deck Search",
-            Self::DrawPower => "Draw Power",
-            Self::Mill => "Deck Mill",
-            Self::FoolishDump => "Foolish Dump",
-            Self::ExtraDeckDump => "Extra Deck Dump",
+            Self::DeckSearch => "Search",
+            Self::DrawPower => "Draw",
+            Self::Mill => "Mill",
+            Self::FoolishDump => "Deck Dump",
+            Self::ExtraDeckDump => "ED Dump",
             Self::DirectSpellTrapSet => "Direct S/T Set",
-            Self::GraveBanishRecovery => "GY / Banish Recovery",
+            Self::GraveBanishRecovery => "GY/Banish Recovery",
             Self::Excavate => "Excavate",
-            Self::EquipFromDeckOrGy => "Equip from Deck/GY",
+            Self::EquipFromDeckOrGy => "Deck/GY Equip",
             Self::CounterEngine => "Counter Engine",
-            Self::LpGain => "LP Gain / Heal",
+            Self::LpGain => "LP Gain",
             Self::OmniNegate => "Omni-Negate",
             Self::MonsterNegate => "Monster Negate",
-            Self::SpellTrapNegate => "Spell/Trap Negate",
+            Self::SpellTrapNegate => "S/T Negate",
             Self::HandTrap => "Hand Trap",
-            Self::HandRip => "Hand Disruption",
+            Self::HandRip => "Hand Rip",
             Self::BookOfMoonFlip => "Flip Face-Down",
             Self::PositionChange => "Position Change",
-            Self::StatReduction => "ATK/DEF Reduction",
-            Self::BurnDamage => "Burn Damage",
-            Self::AttackNegateOrRedirect => "Attack Negate / Control",
-            Self::Unaffected => "Unaffected (Towers)",
+            Self::StatReduction => "Stat Reduction",
+            Self::BurnDamage => "Burn",
+            Self::AttackNegateOrRedirect => "Attack Stop / Redirect",
+            Self::Unaffected => "Unaffected",
             Self::TargetImmune => "Untargetable",
             Self::DestructionProtection => "Destruction Immunity",
             Self::DestructionReplacement => "Destruction Replacement",
             Self::BattleProtection => "Battle Immunity",
             Self::DamagePrevention => "Damage Prevention",
             Self::InherentSummon => "Inherent Summon",
-            Self::DeckRecruit => "Deck Recruit",
-            Self::GraveBanishReborn => "GY / Banish Reborn",
-            Self::QuickExtraSummon => "Quick Extra Summon",
-            Self::TokenSummon => "Token Generation",
+            Self::DeckRecruit => "Recruit",
+            Self::GraveBanishReborn => "GY/Banish Reborn",
+            Self::QuickExtraSummon => "Quick ED Summon",
+            Self::TokenSummon => "Token Summon",
             Self::ExtraNormalSummon => "Extra Normal Summon",
-            Self::LevelRankModulation => "Level/Rank/Scale Mod",
-            Self::MaterialExtension => "Material / Fusion Mod",
+            Self::LevelRankModulation => "Lv/Rk/Scale Mod",
+            Self::MaterialExtension => "Material Mod",
             Self::Floodgate => "Floodgate",
             Self::SelfLock => "Self-Lock",
             Self::Unrespondable => "Unrespondable",
@@ -328,36 +328,36 @@ impl RulingCallout {
         match self {
             Self::HoptUse => "HOPT (Use)",
             Self::HoptActivate => "HOPT (Activate)",
-            Self::OncePerDuel => "Once Per Duel",
-            Self::OncePerChain => "Once Per Chain",
-            Self::OnceWhileFaceUp => "Once While Face-Up",
+            Self::OncePerDuel => "1/Duel",
+            Self::OncePerChain => "1/Chain",
+            Self::OnceWhileFaceUp => "Once Face-Up",
             Self::SoftOpt => "Soft OPT",
             Self::Targets => "Targets",
             Self::NonTargeting => "Non-Targeting",
-            Self::MissTimingOptionalWhen => "When... You can (Misses Timing)",
+            Self::MissTimingOptionalWhen => "Can Miss Timing",
             Self::CostAction { reason } => match reason {
-                MoveReason::Discard => "Discards for Cost (;)",
-                MoveReason::Send => "Sends for Cost (;)",
-                MoveReason::Tribute => "Tributes for Cost (;)",
-                MoveReason::Banish => "Banishes for Cost (;)",
-                MoveReason::Detach => "Detaches for Cost (;)",
-                MoveReason::Return => "Returns for Cost (;)",
-                MoveReason::Destroy => "Destroys for Cost (;)",
-                _ => "Pays Cost (;)",
+                MoveReason::Discard => "Discard Cost",
+                MoveReason::Send => "Send Cost",
+                MoveReason::Tribute => "Tribute Cost",
+                MoveReason::Banish => "Banish Cost",
+                MoveReason::Detach => "Detach Cost",
+                MoveReason::Return => "Return Cost",
+                MoveReason::Destroy => "Destroy Cost",
+                _ => "Cost",
             },
             Self::EffectAction { reason } => match reason {
-                MoveReason::Discard => "Discards by Effect",
-                MoveReason::Send => "Sends by Effect",
-                MoveReason::Tribute => "Tributes by Effect",
-                MoveReason::Banish => "Banishes by Effect",
-                _ => "Moves by Effect",
+                MoveReason::Discard => "Effect Discard",
+                MoveReason::Send => "Effect Send",
+                MoveReason::Tribute => "Effect Tribute",
+                MoveReason::Banish => "Effect Banish",
+                _ => "Effect Move",
             },
-            Self::AlwaysTreatedAs { .. } => "Deckbuilding Alias (Max 3)",
-            Self::ConditionalAlias { .. } => "Field/GY Name Change",
+            Self::AlwaysTreatedAs { .. } => "Name Alias (Max 3)",
+            Self::ConditionalAlias { .. } => "Field/GY Alias",
             Self::DamageStepLegal => "Damage Step Legal",
-            Self::PayLpCost => "Pays LP for Cost (;)",
-            Self::RevealForCost => "Reveals for Cost (;)",
-            Self::IgnoresSummoningConditions => "Ignores Summon Conditions",
+            Self::PayLpCost => "LP Cost",
+            Self::RevealForCost => "Reveal Cost",
+            Self::IgnoresSummoningConditions => "Ignores Summon Cond.",
         }
     }
 
@@ -464,7 +464,7 @@ impl RecipeWindow {
             Self::Inherent => "Inherent",
             Self::QuickEffect => "Quick",
             Self::OnSummon => "On Summon",
-            Self::GyOrBanishTrigger => "GY / Banish",
+            Self::GyOrBanishTrigger => "GY/Banish",
             Self::Trigger => "Trigger",
             Self::Ignition => "Ignition",
             Self::Continuous => "Continuous",
@@ -513,11 +513,11 @@ impl RecipeLocation {
             Self::Hand => Some("Hand"),
             Self::Gy => Some("GY"),
             Self::Banished => Some("Banished"),
-            Self::HandOrGy => Some("Hand / GY"),
-            Self::HandOrField => Some("Hand / Field"),
-            Self::FieldOrGy => Some("Field / GY"),
-            Self::GyOrBanished => Some("GY / Banish"),
-            Self::ExtraDeckOrGy => Some("Extra / GY"),
+            Self::HandOrGy => Some("Hand/GY"),
+            Self::HandOrField => Some("Hand/Field"),
+            Self::FieldOrGy => Some("Field/GY"),
+            Self::GyOrBanished => Some("GY/Banish"),
+            Self::ExtraDeckOrGy => Some("ED/GY"),
         }
     }
 
@@ -562,7 +562,7 @@ impl EffectRecipe {
                 if self.is_trap_gy_quick {
                     Some(("Quick", "quick"))
                 } else if matches!(self.location, RecipeLocation::FieldOrDefault) {
-                    Some(("GY / Banish", "gy-trigger"))
+                    Some(("GY/Banish", "gy-trigger"))
                 } else if matches!(self.location, RecipeLocation::HandOrGy) {
                     Some(("Trigger", "trigger"))
                 } else {
@@ -975,6 +975,7 @@ pub fn extract_card_gist(
                         bullets,
                         trailing_sentences,
                         is_umbrella_negator,
+                        is_pendulum,
                     );
 
                     recipes.push(EffectRecipe {
@@ -2017,15 +2018,30 @@ fn classify_numbered_effect_location_ast(
 }
 
 fn summarize_inherent_summon_ast(procedure_summary: &str, steps: &[VisualStep]) -> String {
-    if steps.len() >= 2
-        && (procedure_summary.is_empty() || procedure_summary == "Special Summon self")
-    {
-        let mut out = String::with_capacity(64);
-        write_step_phrase_ast(&mut out, &steps[0]);
-        out.push_str(" -> ");
-        write_step_phrase_ast(&mut out, &steps[1]);
-        if !out.is_empty() {
-            return out;
+    if steps.len() >= 2 {
+        let last_idx = steps.len() - 1;
+        let mut cost_out = String::with_capacity(48);
+        let mut phrase_buf = String::with_capacity(32);
+        let mut last_phrase = String::with_capacity(32);
+        for st in steps[..last_idx].iter().take(2) {
+            phrase_buf.clear();
+            write_step_phrase_ast(&mut phrase_buf, st);
+            if phrase_buf.is_empty() || phrase_buf == last_phrase {
+                continue;
+            }
+            if !cost_out.is_empty() {
+                cost_out.push_str(" + ");
+            }
+            cost_out.push_str(&phrase_buf);
+            last_phrase.clear();
+            last_phrase.push_str(&phrase_buf);
+        }
+        let mut summon_out = String::with_capacity(24);
+        write_step_phrase_ast(&mut summon_out, &steps[last_idx]);
+        if !cost_out.is_empty() && !summon_out.is_empty() {
+            cost_out.push_str(" -> ");
+            cost_out.push_str(&summon_out);
+            return cost_out;
         }
     }
     if !procedure_summary.is_empty() {
@@ -2038,7 +2054,7 @@ fn summarize_inherent_summon_ast(procedure_summary: &str, steps: &[VisualStep]) 
             return out;
         }
     }
-    "Special Summon self".to_string()
+    "SS self".to_string()
 }
 
 fn summarize_restriction_block_ast(
@@ -2059,30 +2075,28 @@ fn summarize_restriction_block_ast(
     let extra_deck_bit = crate::types::duel_zone_mask_bit(DuelZone::ExtraDeck);
     let label_for = |kind: crate::types::SelfLockKind| -> &'static str {
         match kind {
-            crate::types::SelfLockKind::AttackOrBattlePhaseLock => {
-                "Attack / Battle Phase restriction"
-            }
-            crate::types::SelfLockKind::MaterialLock => "Material usage restriction",
-            crate::types::SelfLockKind::ActivationLock => "Activation restriction",
+            crate::types::SelfLockKind::AttackOrBattlePhaseLock => "Attack/BP lock",
+            crate::types::SelfLockKind::MaterialLock => "Material lock",
+            crate::types::SelfLockKind::ActivationLock => "Activation lock",
             crate::types::SelfLockKind::SummonLock => {
                 if (zones_mask & extra_deck_bit) != 0 {
-                    "Extra Deck Summon restriction"
+                    "ED Summon lock"
                 } else {
-                    "Summon restriction"
+                    "Summon lock"
                 }
             }
-            crate::types::SelfLockKind::DrawLock => "Draw restriction",
-            crate::types::SelfLockKind::SetLock => "Set restriction",
-            crate::types::SelfLockKind::GenericLock => "Self-restriction",
+            crate::types::SelfLockKind::DrawLock => "Draw lock",
+            crate::types::SelfLockKind::SetLock => "Set lock",
+            crate::types::SelfLockKind::GenericLock => "Self-lock",
             crate::types::SelfLockKind::None => {
                 if is_attack_restriction {
-                    "Attack / Battle Phase restriction"
+                    "Attack/BP lock"
                 } else if is_material_restriction {
-                    "Material usage restriction"
+                    "Material lock"
                 } else if (zones_mask & extra_deck_bit) != 0 {
-                    "Extra Deck Summon restriction"
+                    "ED Summon lock"
                 } else {
-                    "Summon restriction"
+                    "Summon lock"
                 }
             }
         }
@@ -2101,61 +2115,144 @@ fn write_passive_sub_clause_phrase_ast(
     sub: &ResolutionSubClause,
 ) -> bool {
     let before_len = out.len();
+    let has_banish_immune = sub.is_banish_immune && !sub.is_floodgate;
+    let has_protection = sub.is_target_immune
+        || sub.is_destruction_immune
+        || sub.is_battle_indestructible
+        || sub.is_attack_target_immune
+        || has_banish_immune
+        || sub.is_unreleasable;
     if sent.is_destruction_replacement {
         out.push_str("Destruction replacement");
     } else if sub.is_unaffected {
-        out.push_str("Unaffected by card effects");
-    } else if sub.is_target_immune && sub.is_destruction_immune {
-        out.push_str("Untargetable + Destruction immunity");
-    } else if sub.is_target_immune {
-        out.push_str("Cannot be targeted");
-    } else if sub.is_destruction_immune {
-        out.push_str("Cannot be destroyed by effects");
-    } else if sub.is_battle_indestructible {
-        out.push_str("Cannot be destroyed by battle");
-    } else if sub.is_attack_target_immune {
-        out.push_str("Attack target protection");
-    } else if sub.is_banish_immune && !sub.is_floodgate {
-        out.push_str("Cannot be banished");
-    } else if sub.is_unreleasable {
-        out.push_str("Cannot be Tributed");
+        out.push_str("Unaffected");
+    } else if has_protection {
+        let mut parts: [&'static str; 6] = [""; 6];
+        let mut len = 0usize;
+        if sub.is_target_immune {
+            parts[len] = "targeted";
+            len += 1;
+        }
+        if sub.is_destruction_immune && sub.is_battle_indestructible {
+            parts[len] = "destroyed by battle/effects";
+            len += 1;
+        } else if sub.is_destruction_immune {
+            parts[len] = if sub.is_target_immune {
+                "destroyed"
+            } else {
+                "destroyed by effects"
+            };
+            len += 1;
+        } else if sub.is_battle_indestructible {
+            parts[len] = "destroyed by battle";
+            len += 1;
+        }
+        if sub.is_attack_target_immune {
+            parts[len] = "attacked";
+            len += 1;
+        }
+        if has_banish_immune {
+            parts[len] = "banished";
+            len += 1;
+        }
+        if sub.is_unreleasable {
+            parts[len] = "Tributed";
+            len += 1;
+        }
+        out.push_str("Can't be ");
+        match len {
+            1 => out.push_str(parts[0]),
+            2 => {
+                out.push_str(parts[0]);
+                out.push_str(" or ");
+                out.push_str(parts[1]);
+            }
+            _ => {
+                for (i, part) in parts[..len].iter().enumerate() {
+                    if i > 0 {
+                        if i + 1 == len {
+                            out.push_str(", or ");
+                        } else {
+                            out.push_str(", ");
+                        }
+                    }
+                    out.push_str(part);
+                }
+            }
+        }
     } else if sub.is_damage_prevention {
-        out.push_str("Prevent battle/effect damage");
+        out.push_str("Prevent damage");
     } else if sub.passive_negate_scope != NegateScope::None
         && sub.polarity != ClausePolarity::SelfSummonDrawback
     {
         match sub.passive_negate_scope {
-            NegateScope::OmniCardOrEffect | NegateScope::BoardCardEffects => {
-                out.push_str("Negate card/effect")
-            }
+            NegateScope::BoardCardEffects => out.push_str("Negate effects"),
+            NegateScope::OmniCardOrEffect => out.push_str("Negate effect"),
             NegateScope::MonsterEffect => out.push_str("Negate monster effects"),
-            NegateScope::SpellTrapCardOrEffect => out.push_str("Negate Spell/Trap effects"),
+            NegateScope::SpellTrapCardOrEffect => out.push_str("Negate S/T effects"),
             NegateScope::Attack => out.push_str("Negate attack"),
             NegateScope::Summon => out.push_str("Negate Summon"),
             _ => out.push_str("Negate effect"),
         }
-    } else if sub.is_floodgate {
-        out.push_str("Floodgate restriction");
+    } else if sub.is_gy_replacement_redirect
+        || sub.is_floodgate
+        || (!sent.is_activated()
+            && sub.location_semantics.has_restricted_sent_from_source
+            && sub.visual_steps.iter().any(|st| {
+                st.action == ActionKind::Move
+                    && ((st.move_reason == Some(MoveReason::Banish)
+                        && st.to_zone == Some(DuelZone::Banished))
+                        || (st.to_zone == Some(DuelZone::Deck)
+                            && (st.sub_detail == SubActionDetail::PlaceOnTopOrBottomOfDeck
+                                || st.move_reason == Some(MoveReason::Return))
+                            && st.from_zones.contains(&DuelZone::GY)))
+            }))
+    {
+        let to_banish = sub.visual_steps.iter().any(|st| {
+            st.action == ActionKind::Move
+                && st.move_reason == Some(MoveReason::Banish)
+                && st.to_zone == Some(DuelZone::Banished)
+        }) || (sub.is_gy_replacement_redirect
+            && (sub.location_semantics.explicit_dest_zones_mask
+                & crate::types::duel_zone_mask_bit(DuelZone::Banished))
+                != 0);
+        let to_deck = sub.visual_steps.iter().any(|st| {
+            st.action == ActionKind::Move
+                && st.to_zone == Some(DuelZone::Deck)
+                && (st.sub_detail == SubActionDetail::PlaceOnTopOrBottomOfDeck
+                    || st.move_reason == Some(MoveReason::Return))
+                && (sub.is_gy_replacement_redirect || st.from_zones.contains(&DuelZone::GY))
+        }) || (sub.is_gy_replacement_redirect
+            && (sub.location_semantics.explicit_dest_zones_mask
+                & crate::types::duel_zone_mask_bit(DuelZone::Deck))
+                != 0);
+        if to_banish {
+            out.push_str("GY → Banish");
+        } else if to_deck {
+            out.push_str("GY → Deck");
+        } else {
+            out.push_str("Floodgate");
+        }
     } else if sub.is_unrespondable && sub.is_negation_immune {
-        out.push_str("Cannot be responded to / negated");
+        out.push_str("No response / negate");
     } else if sub.is_unrespondable {
-        out.push_str("Cannot be responded to");
+        out.push_str("Unrespondable");
     } else if sub.is_negation_immune {
-        out.push_str("Cannot be negated");
+        out.push_str("Can't be negated");
     } else if sub.is_extra_normal_summon {
-        out.push_str("Additional Normal Summon");
+        out.push_str("+1 Normal Summon");
     } else if sub.is_hand_reveal_aura {
         out.push_str("Keep hand revealed");
     } else if sub.is_material_extension {
-        out.push_str("Summon material modifier");
+        out.push_str("Material rule");
     } else if sub.is_piercing {
-        out.push_str("Inflict piercing damage");
+        out.push_str("Piercing damage");
     } else if sub.is_direct_attack {
         out.push_str("Attack directly");
     } else if sub.is_multi_attack {
         out.push_str("Multi-attack");
     } else if sent.is_conditional_name_alias {
-        out.push_str("Change card name on field/GY");
+        out.push_str("Name alias (field/GY)");
     }
     out.len() > before_len
 }
@@ -2165,6 +2262,7 @@ fn summarize_numbered_effect_ast(
     bullets: &[ModalBullet],
     trailing_sentences: &[ParsedSentence],
     is_umbrella_negator: bool,
+    in_pendulum_block: bool,
 ) -> String {
     let mut cost_buf = String::with_capacity(48);
     let mut outcome_buf = String::with_capacity(72);
@@ -2185,6 +2283,7 @@ fn summarize_numbered_effect_ast(
             || s.resolution.is_sequential_bullet_preamble
     });
 
+    let mut cost_target_ctx: Option<(&[DuelZone], TargetController)> = None;
     if let Some(first_sent) = primary_sent {
         if let Some(cost) = &first_sent.cost_or_target {
             if !cost.visual_steps.is_empty() {
@@ -2198,6 +2297,9 @@ fn summarize_numbered_effect_ast(
                 {
                     if st.action == ActionKind::Target && st.is_subclause_sibling {
                         continue;
+                    }
+                    if st.action == ActionKind::Target && cost_target_ctx.is_none() {
+                        cost_target_ctx = Some((&st.from_zones, st.from_controller));
                     }
                     phrase_buf.clear();
                     write_step_phrase_ast(&mut phrase_buf, st);
@@ -2255,13 +2357,20 @@ fn summarize_numbered_effect_ast(
             let mut sent_wrote_send_to_gy = false;
             for sub in &sent.resolution.sub_clauses {
                 let mut wrote_sub_active = false;
-                let is_floodgate_only_banish = sub.is_floodgate
+                let is_floodgate_only_redirect = (sub.is_floodgate
+                    || sub.is_gy_replacement_redirect
+                    || (!sent.is_activated()
+                        && sub.location_semantics.has_restricted_sent_from_source))
                     && !sub.visual_steps.is_empty()
-                    && sub
-                        .visual_steps
-                        .iter()
-                        .all(|st| st.move_reason == Some(MoveReason::Banish));
-                if is_floodgate_only_banish {
+                    && sub.visual_steps.iter().all(|st| {
+                        st.move_reason == Some(MoveReason::Banish)
+                            || ((sub.is_gy_replacement_redirect
+                                || (!sent.is_activated()
+                                    && sub.location_semantics.has_restricted_sent_from_source
+                                    && st.from_zones.contains(&DuelZone::GY)))
+                                && st.to_zone == Some(DuelZone::Deck))
+                    });
+                if is_floodgate_only_redirect {
                     if step_idx == 0
                         && write_passive_sub_clause_phrase_ast(&mut outcome_buf, sent, sub)
                     {
@@ -2318,7 +2427,12 @@ fn summarize_numbered_effect_ast(
                         continue;
                     }
                     step_phrase_buf.clear();
-                    write_step_phrase_ast(&mut step_phrase_buf, st);
+                    write_step_phrase_ast_with_context(
+                        &mut step_phrase_buf,
+                        st,
+                        cost_target_ctx,
+                        in_pendulum_block,
+                    );
                     if step_phrase_buf.is_empty() || step_phrase_buf == last_step_phrase {
                         continue;
                     }
@@ -2375,11 +2489,10 @@ fn summarize_numbered_effect_ast(
                             outcome_buf.push_str("Negate monster effects")
                         }
                         NegateScope::SpellTrapCardOrEffect => {
-                            outcome_buf.push_str("Negate Spell/Trap effects")
+                            outcome_buf.push_str("Negate S/T effects")
                         }
-                        NegateScope::OmniCardOrEffect | NegateScope::BoardCardEffects => {
-                            outcome_buf.push_str("Negate card/effect")
-                        }
+                        NegateScope::BoardCardEffects => outcome_buf.push_str("Negate effects"),
+                        NegateScope::OmniCardOrEffect => outcome_buf.push_str("Negate effect"),
                         _ => outcome_buf.push_str("Negate effect"),
                     }
                     step_idx += 1;
@@ -2390,7 +2503,7 @@ fn summarize_numbered_effect_ast(
             }
         }
         if has_replacement_step && !outcome_buf.is_empty() {
-            outcome_buf.push_str(" (Destruction replacement)");
+            outcome_buf.push_str(" (replace destroy)");
         }
     }
 
@@ -2401,6 +2514,7 @@ fn summarize_numbered_effect_ast(
         for bullet in bullets {
             let b_sent = &bullet.sentence;
             let mut b_cost = String::new();
+            let mut b_cost_target_ctx: Option<(&[DuelZone], TargetController)> = cost_target_ctx;
             if let Some(cost) = &b_sent.cost_or_target {
                 let mut phrase_buf = String::with_capacity(32);
                 let mut last_phrase = String::with_capacity(32);
@@ -2412,6 +2526,9 @@ fn summarize_numbered_effect_ast(
                 {
                     if st.action == ActionKind::Target && st.is_subclause_sibling {
                         continue;
+                    }
+                    if st.action == ActionKind::Target {
+                        b_cost_target_ctx = Some((&st.from_zones, st.from_controller));
                     }
                     phrase_buf.clear();
                     write_step_phrase_ast(&mut phrase_buf, st);
@@ -2482,7 +2599,12 @@ fn summarize_numbered_effect_ast(
                                 }
                             }
                         }
-                        write_step_phrase_ast(&mut b_part, st);
+                        write_step_phrase_ast_with_context(
+                            &mut b_part,
+                            st,
+                            b_cost_target_ctx,
+                            in_pendulum_block,
+                        );
                         wrote_sub_in_bullet = true;
                         b_steps += 1;
                     }
@@ -2582,7 +2704,7 @@ fn summarize_numbered_effect_ast(
         if let Some(first_sent) = primary_sent {
             for sub in &first_sent.resolution.sub_clauses {
                 if sub.is_self_lock {
-                    outcome_buf.push_str("Summon / attack restriction");
+                    outcome_buf.push_str("Summon/attack lock");
                     break;
                 }
             }
@@ -2613,13 +2735,39 @@ fn summarize_numbered_effect_ast(
 #[inline]
 fn controller_zone_prefix(ctrl: TargetController) -> &'static str {
     match ctrl {
-        TargetController::OpponentControl => "opponent's ",
+        TargetController::OpponentControl => "opp. ",
         TargetController::Either => "either ",
         _ => "",
     }
 }
 
+#[inline]
+fn push_inline_count(out: &mut String, count: CountSpec) {
+    match count {
+        CountSpec::All => out.push_str("all"),
+        _ => out.push_str(&count.display_label()),
+    }
+}
+
+#[inline]
+const fn stat_axis_label(axis: crate::visualizer::StatAxis) -> &'static str {
+    match axis {
+        crate::visualizer::StatAxis::Atk => "ATK",
+        crate::visualizer::StatAxis::Def => "DEF",
+        crate::visualizer::StatAxis::AtkDef | crate::visualizer::StatAxis::Unknown => "ATK/DEF",
+    }
+}
+
 fn write_step_phrase_ast(out: &mut String, step: &VisualStep) {
+    write_step_phrase_ast_with_context(out, step, None, false);
+}
+
+fn write_step_phrase_ast_with_context(
+    out: &mut String,
+    step: &VisualStep,
+    prior_target: Option<(&[DuelZone], TargetController)>,
+    in_pendulum_block: bool,
+) {
     match step.action {
         ActionKind::Target => {
             let has_mon_or_field = slice_has_zone(&step.from_zones, DuelZone::Field)
@@ -2638,41 +2786,32 @@ fn write_step_phrase_ast(out: &mut String, step: &VisualStep) {
                 _ => false,
             };
             if show_count {
-                out.push_str(&step.count.display_label());
+                push_inline_count(out, step.count);
                 out.push(' ');
             }
+            out.push_str(ctrl_prefix);
             if has_field && has_gy && has_banish {
-                out.push_str("on field/GY/banishment");
+                out.push_str("field/GY/banished");
             } else if has_field && has_gy {
-                out.push_str("on field/GY");
+                out.push_str("field/GY");
             } else if has_field && has_banish {
-                out.push_str("on field/banishment");
+                out.push_str("field/banished");
             } else if has_gy && has_banish {
-                out.push_str("in ");
-                out.push_str(ctrl_prefix);
-                out.push_str("GY/banishment");
+                out.push_str("GY/banished");
             } else if has_gy {
-                out.push_str("in ");
-                out.push_str(ctrl_prefix);
                 out.push_str("GY");
             } else if has_banish {
-                if !ctrl_prefix.is_empty() {
-                    out.push_str("in ");
-                    out.push_str(ctrl_prefix);
-                    out.push_str("banishment");
-                } else {
-                    out.push_str("banished");
-                }
+                out.push_str("banished");
             } else if has_st && !has_field {
-                out.push_str("in ");
-                out.push_str(ctrl_prefix);
-                out.push_str("S/T Zone");
+                out.push_str("S/T");
             } else {
-                out.push_str("on field");
+                out.push_str("field");
             }
         }
         ActionKind::Negate => {
-            if step.negates_summon || step.negate_scope == NegateScope::Summon {
+            if step.negates_summon && step.negates_activation {
+                out.push_str("Negate Summon/activation");
+            } else if step.negates_summon || step.negate_scope == NegateScope::Summon {
                 out.push_str("Negate Summon");
             } else if step.negates_activation {
                 out.push_str("Negate activation");
@@ -2680,59 +2819,184 @@ fn write_step_phrase_ast(out: &mut String, step: &VisualStep) {
                 match step.negate_scope {
                     NegateScope::Attack => out.push_str("Negate attack"),
                     NegateScope::MonsterEffect => out.push_str("Negate monster effects"),
-                    NegateScope::SpellTrapCardOrEffect => out.push_str("Negate Spell/Trap effects"),
-                    NegateScope::OmniCardOrEffect | NegateScope::BoardCardEffects => {
-                        out.push_str("Negate card/effect")
-                    }
+                    NegateScope::SpellTrapCardOrEffect => out.push_str("Negate S/T effects"),
+                    NegateScope::BoardCardEffects => out.push_str("Negate effects"),
                     _ => out.push_str("Negate effect"),
                 }
             }
         }
         ActionKind::PayLP => {
-            if step.timing == StepTiming::Cost {
-                out.push_str("Pay LP");
+            use std::fmt::Write as _;
+            let is_cost = step.timing == StepTiming::Cost;
+            let prefix = if step.affected_controller == TargetController::OpponentControl {
+                if is_cost {
+                    "Opp. pays"
+                } else {
+                    "Opp. loses"
+                }
+            } else if step.affected_controller.is_either_or_both() {
+                if is_cost {
+                    "Both pay"
+                } else {
+                    "Both lose"
+                }
+            } else if is_cost {
+                "Pay"
             } else {
-                out.push_str("Lose / Pay LP");
+                "Lose"
+            };
+            match step.lp_amount {
+                crate::visualizer::LpAmountSpec::HalfLp => {
+                    let _ = write!(out, "{prefix} half LP");
+                }
+                crate::visualizer::LpAmountSpec::Exact(n) => {
+                    let _ = write!(out, "{prefix} {n} LP");
+                }
+                crate::visualizer::LpAmountSpec::PerItem(n) => {
+                    let _ = write!(out, "{prefix} {n}× LP");
+                }
+                _ => {
+                    let _ = write!(out, "{prefix} LP");
+                }
             }
         }
         ActionKind::DamageLP => {
-            if step.affected_controller == TargetController::SelfControl {
-                out.push_str("Take effect damage");
-            } else if step.sub_detail == SubActionDetail::StatHalve {
-                out.push_str("Halve opponent's LP");
+            use std::fmt::Write as _;
+            if step.sub_detail == SubActionDetail::ReflectDamage {
+                out.push_str("Reflect damage");
+            } else if step.sub_detail == SubActionDetail::StatHalve
+                || step.lp_amount == crate::visualizer::LpAmountSpec::HalfLp
+            {
+                if step.affected_controller.is_either_or_both() {
+                    out.push_str("Halve both LP");
+                } else if step.affected_controller == TargetController::SelfControl {
+                    out.push_str("Halve your LP");
+                } else {
+                    out.push_str("Halve opp. LP");
+                }
+            } else if step.affected_controller.is_either_or_both() {
+                match step.lp_amount {
+                    crate::visualizer::LpAmountSpec::Exact(n) => {
+                        let _ = write!(out, "Both take {n} dmg");
+                    }
+                    crate::visualizer::LpAmountSpec::PerItem(n) => {
+                        let _ = write!(out, "Both take {n}× dmg");
+                    }
+                    _ => out.push_str("Both take damage"),
+                }
+            } else if step.affected_controller == TargetController::SelfControl {
+                match step.lp_amount {
+                    crate::visualizer::LpAmountSpec::Exact(n) => {
+                        let _ = write!(out, "Take {n} dmg");
+                    }
+                    crate::visualizer::LpAmountSpec::PerItem(n) => {
+                        let _ = write!(out, "Take {n}× dmg");
+                    }
+                    _ => out.push_str("Take damage"),
+                }
             } else {
-                out.push_str("Inflict burn damage");
+                match step.lp_amount {
+                    crate::visualizer::LpAmountSpec::Exact(n) => {
+                        let _ = write!(out, "Burn {n}");
+                    }
+                    crate::visualizer::LpAmountSpec::PerItem(n) => {
+                        let _ = write!(out, "Burn {n}×");
+                    }
+                    _ => out.push_str("Burn"),
+                }
             }
         }
         ActionKind::RecoverLP => {
-            if step.affected_controller == TargetController::OpponentControl {
-                out.push_str("Opponent gains LP");
+            use std::fmt::Write as _;
+            let prefix = if step.affected_controller == TargetController::OpponentControl {
+                "Opp. gains "
             } else if step.affected_controller.is_either_or_both() {
-                out.push_str("Each player gains LP");
+                "Both gain "
             } else {
-                out.push_str("Gain LP");
+                "Gain "
+            };
+            match step.lp_amount {
+                crate::visualizer::LpAmountSpec::Exact(n) => {
+                    let _ = write!(out, "{prefix}{n} LP");
+                }
+                crate::visualizer::LpAmountSpec::PerItem(n) => {
+                    let _ = write!(out, "{prefix}{n}× LP");
+                }
+                _ => {
+                    let _ = write!(out, "{prefix}LP");
+                }
             }
         }
-        ActionKind::ChangeStat => match step.sub_detail {
-            SubActionDetail::StatGain => out.push_str("Gain ATK/DEF"),
-            SubActionDetail::StatLose => out.push_str("Reduce ATK/DEF"),
-            SubActionDetail::StatSetZero => out.push_str("Change ATK/DEF to 0"),
-            SubActionDetail::StatDouble => out.push_str("Double ATK/DEF"),
-            SubActionDetail::StatHalve => out.push_str("Halve ATK/DEF"),
-            SubActionDetail::StatSwitch => out.push_str("Switch ATK/DEF"),
-            _ => out.push_str("Modify ATK/DEF"),
-        },
-        ActionKind::ChangeLevelRankScale => match step.sub_detail {
-            SubActionDetail::IncreaseLevel => out.push_str("Increase Level/Rank"),
-            SubActionDetail::DecreaseLevel => out.push_str("Reduce Level/Rank"),
-            _ => out.push_str("Modulate Level/Rank/Scale"),
-        },
+        ActionKind::ChangeStat => {
+            let axis = stat_axis_label(step.stat_axis);
+            match step.sub_detail {
+                SubActionDetail::StatGain => {
+                    out.push_str("Gain ");
+                    out.push_str(axis);
+                }
+                SubActionDetail::StatLose => {
+                    out.push_str("Lose ");
+                    out.push_str(axis);
+                }
+                SubActionDetail::StatSetZero => {
+                    out.push_str(axis);
+                    out.push_str(" to 0");
+                }
+                SubActionDetail::StatDouble => {
+                    out.push_str("Double ");
+                    out.push_str(axis);
+                }
+                SubActionDetail::StatHalve => {
+                    out.push_str("Halve ");
+                    out.push_str(axis);
+                }
+                SubActionDetail::StatSwitch => out.push_str("Switch ATK/DEF"),
+                SubActionDetail::StatBecome => {
+                    out.push_str("Set ");
+                    out.push_str(axis);
+                }
+                _ => {
+                    out.push_str("Change ");
+                    out.push_str(axis);
+                }
+            }
+        }
+        ActionKind::ChangeLevelRankScale => {
+            let is_scale = match step.level_rank_scale_target {
+                crate::visualizer::LevelRankScaleTarget::PendulumScale => true,
+                crate::visualizer::LevelRankScaleTarget::Level
+                | crate::visualizer::LevelRankScaleTarget::Rank => false,
+                crate::visualizer::LevelRankScaleTarget::Unknown => {
+                    slice_has_zone(&step.from_zones, DuelZone::SpellTrapZone)
+                        || step.item_class == AffectedItemClass::SpellTrap
+                        || (step.summon_mechanic == SummonMechanic::Pendulum
+                            && step.item_class != AffectedItemClass::Monster)
+                        || (in_pendulum_block && step.item_class != AffectedItemClass::Monster)
+                        || (step.is_anaphoric
+                            && prior_target
+                                .is_some_and(|(z, _)| slice_has_zone(z, DuelZone::SpellTrapZone)))
+                }
+            };
+            if is_scale {
+                match step.sub_detail {
+                    SubActionDetail::IncreaseLevel => out.push_str("Raise Scale"),
+                    SubActionDetail::DecreaseLevel => out.push_str("Lower Scale"),
+                    _ => out.push_str("Change Scale"),
+                }
+            } else {
+                match step.sub_detail {
+                    SubActionDetail::IncreaseLevel => out.push_str("Raise Level/Rank"),
+                    SubActionDetail::DecreaseLevel => out.push_str("Lower Level/Rank"),
+                    _ => out.push_str("Change Level/Rank"),
+                }
+            }
+        }
         ActionKind::ChangePosition => match step.sub_detail {
             SubActionDetail::FlipFaceDown => out.push_str("Flip face-down"),
             SubActionDetail::FlipFaceUp => out.push_str("Flip face-up"),
-            SubActionDetail::ToDefensePosition => out.push_str("Change to Defense Position"),
-            SubActionDetail::ToAttackPosition => out.push_str("Change to Attack Position"),
-            _ => out.push_str("Change battle position"),
+            SubActionDetail::ToDefensePosition => out.push_str("Change to DEF"),
+            SubActionDetail::ToAttackPosition => out.push_str("Change to ATK"),
+            _ => out.push_str("Change position"),
         },
         ActionKind::ChangeControl => match step.sub_detail {
             SubActionDetail::TakeControl => out.push_str("Take control"),
@@ -2748,38 +3012,40 @@ fn write_step_phrase_ast(out: &mut String, step: &VisualStep) {
         ActionKind::BattleModifier => match step.sub_detail {
             SubActionDetail::DirectAttack => out.push_str("Attack directly"),
             SubActionDetail::MultiAttack => out.push_str("Multi-attack"),
-            SubActionDetail::PiercingDamage => out.push_str("Inflict piercing damage"),
-            SubActionDetail::PreventDamage => out.push_str("Prevent battle/effect damage"),
+            SubActionDetail::PiercingDamage => out.push_str("Piercing damage"),
+            SubActionDetail::PreventDamage => out.push_str("Prevent damage"),
             SubActionDetail::EndBattlePhase => out.push_str("End Battle Phase"),
             SubActionDetail::DoubleBattleDamage => out.push_str("Double battle damage"),
-            SubActionDetail::HalveBattleDamage => out.push_str("Halve battle damage"),
-            SubActionDetail::DefensePositionAttack => out.push_str("Attack in Defense Position"),
+            SubActionDetail::HalveBattleDamage => out.push_str("Halve damage"),
+            SubActionDetail::DefensePositionAttack => out.push_str("Attack in DEF"),
             SubActionDetail::DefensePositionAttackApplyDef => {
-                out.push_str("Attack in Defense Position (apply DEF)")
+                out.push_str("Attack in DEF (use DEF)")
             }
-            _ => out.push_str("Redirect / force attack"),
+            _ => out.push_str("Redirect/force attack"),
         },
         ActionKind::RevealOrLook => match step.sub_detail {
             SubActionDetail::LookAtDeckOrHand => {
                 let ctrl_prefix = controller_zone_prefix(step.from_controller);
-                if slice_has_zone(&step.from_zones, DuelZone::ExtraDeck) {
-                    out.push_str("Inspect ");
-                    out.push_str(ctrl_prefix);
+                let has_ed = slice_has_zone(&step.from_zones, DuelZone::ExtraDeck);
+                let has_hand = slice_has_zone(&step.from_zones, DuelZone::Hand);
+                let has_deck = slice_has_zone(&step.from_zones, DuelZone::Deck);
+                let has_st = slice_has_zone(&step.from_zones, DuelZone::SpellTrapZone);
+                let has_field_or_mz = slice_has_zone(&step.from_zones, DuelZone::Field)
+                    || slice_has_zone(&step.from_zones, DuelZone::MonsterZone);
+                out.push_str("Look at ");
+                out.push_str(ctrl_prefix);
+                if has_ed {
                     out.push_str("Extra Deck");
-                } else if !ctrl_prefix.is_empty() {
-                    let has_hand = slice_has_zone(&step.from_zones, DuelZone::Hand);
-                    let has_deck = slice_has_zone(&step.from_zones, DuelZone::Deck);
-                    out.push_str("Inspect ");
-                    out.push_str(ctrl_prefix);
-                    if has_hand && !has_deck {
-                        out.push_str("hand");
-                    } else if has_deck && !has_hand {
-                        out.push_str("Deck");
-                    } else {
-                        out.push_str("Deck/hand");
-                    }
+                } else if has_hand && !has_deck {
+                    out.push_str("hand");
+                } else if has_deck && !has_hand {
+                    out.push_str("Deck");
+                } else if !has_hand && !has_deck && has_st && !has_field_or_mz {
+                    out.push_str("S/T");
+                } else if !has_hand && !has_deck && has_field_or_mz {
+                    out.push_str("field");
                 } else {
-                    out.push_str("Inspect Deck/hand");
+                    out.push_str("hand/Deck");
                 }
             }
             SubActionDetail::KeepDeckOrder => {
@@ -2797,81 +3063,137 @@ fn write_step_phrase_ast(out: &mut String, step: &VisualStep) {
             _ => {
                 let ctrl_prefix = controller_zone_prefix(step.from_controller);
                 let has_hand = slice_has_zone(&step.from_zones, DuelZone::Hand);
+                let has_deck = slice_has_zone(&step.from_zones, DuelZone::Deck);
                 let has_ed = slice_has_zone(&step.from_zones, DuelZone::ExtraDeck);
+                let has_st = slice_has_zone(&step.from_zones, DuelZone::SpellTrapZone);
+                let has_field_or_mz = slice_has_zone(&step.from_zones, DuelZone::Field)
+                    || slice_has_zone(&step.from_zones, DuelZone::MonsterZone);
+                out.push_str("Reveal ");
+                out.push_str(ctrl_prefix);
                 if has_hand && has_ed {
-                    out.push_str("Reveal in ");
-                    out.push_str(ctrl_prefix);
-                    out.push_str("hand/Extra Deck");
-                } else if slice_has_zone(&step.from_zones, DuelZone::Deck) {
-                    out.push_str("Reveal from ");
-                    out.push_str(ctrl_prefix);
+                    out.push_str("hand/ED");
+                } else if has_deck {
                     out.push_str("Deck");
                 } else if has_ed {
-                    out.push_str("Reveal from ");
-                    out.push_str(ctrl_prefix);
                     out.push_str("Extra Deck");
+                } else if !has_hand && has_st && !has_field_or_mz {
+                    out.push_str("S/T");
+                } else if !has_hand && has_field_or_mz {
+                    out.push_str("field");
                 } else {
-                    out.push_str("Reveal in ");
-                    out.push_str(ctrl_prefix);
                     out.push_str("hand");
                 }
             }
         },
         ActionKind::RollOrCoin => match step.sub_detail {
-            SubActionDetail::CoinToss => out.push_str("Toss a coin"),
-            SubActionDetail::DiceRoll => out.push_str("Roll a die"),
-            _ => out.push_str("Coin / Dice effect"),
+            SubActionDetail::CoinToss => out.push_str("Coin toss"),
+            SubActionDetail::DiceRoll => out.push_str("Dice roll"),
+            _ => out.push_str("Coin/Die"),
         },
         ActionKind::CopyOrChangeProperty => match step.sub_detail {
-            SubActionDetail::CopyEffect => out.push_str("Copy/apply effect"),
-            SubActionDetail::BecomeName => out.push_str("Change card name"),
+            SubActionDetail::CopyEffect => out.push_str("Copy effect"),
+            SubActionDetail::BecomeName => out.push_str("Change name"),
             SubActionDetail::TreatAsTuner => out.push_str("Treat as Tuner"),
             SubActionDetail::TreatAsNonTuner => out.push_str("Treat as Non-Tuner"),
-            SubActionDetail::MaterialExtension => out.push_str("Summon material modifier"),
-            _ => out.push_str("Change Attribute/Type"),
+            SubActionDetail::MaterialExtension => out.push_str("Material rule"),
+            _ => out.push_str("Change Type/Attr"),
         },
         ActionKind::DeclareOrRule => match step.sub_detail {
-            SubActionDetail::WinDuel => out.push_str("Win the Duel"),
-            SubActionDetail::MoveMonsterZone => out.push_str("Move Monster Zone"),
-            SubActionDetail::SkipPhaseOrTurn => out.push_str("Skip Phase/turn"),
-            SubActionDetail::CannotConductPhase => out.push_str("Cannot conduct Phase"),
-            SubActionDetail::AdvanceToPhase => out.push_str("Advance to Phase"),
-            SubActionDetail::ActivateFromHandRule => {
-                out.push_str("Activate Spells/Traps from hand")
+            SubActionDetail::WinDuel => {
+                if step.affected_controller == TargetController::OpponentControl {
+                    out.push_str("Opp. wins Duel");
+                } else {
+                    out.push_str("Win Duel");
+                }
             }
+            SubActionDetail::MoveMonsterZone => out.push_str("Move Zone"),
+            SubActionDetail::SkipPhaseOrTurn => {
+                let prefix = if step.affected_controller == TargetController::OpponentControl {
+                    "Skip opp. "
+                } else if step.affected_controller.is_either_or_both() {
+                    "Both skip "
+                } else {
+                    "Skip "
+                };
+                out.push_str(prefix);
+                if step.phase_timing.skips_whole_turn {
+                    out.push_str("turn");
+                } else if step.phase_timing.target_phase_is_any_main {
+                    out.push_str("MP");
+                } else if let Some(p) = step.phase_timing.target_phase {
+                    out.push_str(p.short_label());
+                } else {
+                    out.push_str("phase");
+                }
+            }
+            SubActionDetail::CannotConductPhase => {
+                if let Some(p) = step.phase_timing.target_phase {
+                    let prefix = if step.affected_controller == TargetController::OpponentControl {
+                        "Opp. no "
+                    } else if step.affected_controller.is_either_or_both() {
+                        "Both no "
+                    } else {
+                        "No "
+                    };
+                    out.push_str(prefix);
+                    out.push_str(p.short_label());
+                } else if step.affected_controller == TargetController::OpponentControl {
+                    out.push_str("Opp. phase lock");
+                } else {
+                    out.push_str("Phase lock");
+                }
+            }
+            SubActionDetail::AdvanceToPhase => {
+                if let Some(p) = step.phase_timing.target_phase {
+                    out.push_str("Jump to ");
+                    out.push_str(p.short_label());
+                } else {
+                    out.push_str("Jump to phase");
+                }
+            }
+            SubActionDetail::ActivateFromHandRule => out.push_str("Activate from hand"),
             SubActionDetail::ShuffleDeck => out.push_str("Shuffle Deck"),
-            _ => out.push_str("Declare card/type"),
+            _ => match step.declaration_kind {
+                crate::visualizer::DeclarationKind::CardName => out.push_str("Declare name"),
+                crate::visualizer::DeclarationKind::MonsterType => out.push_str("Declare Type"),
+                crate::visualizer::DeclarationKind::Attribute => out.push_str("Declare Attr"),
+                crate::visualizer::DeclarationKind::LevelOrNumber => out.push_str("Declare Lv/Num"),
+                crate::visualizer::DeclarationKind::CardCategory => {
+                    out.push_str("Declare card type")
+                }
+                crate::visualizer::DeclarationKind::Unspecified => out.push_str("Declare"),
+            },
         },
         ActionKind::Move => match step.move_reason {
             Some(MoveReason::Discard) => {
                 if step.targets_self {
-                    out.push_str("Discard this card");
+                    out.push_str("Discard self");
                 } else if step.from_controller == TargetController::OpponentControl {
-                    out.push_str("Opponent discards ");
-                    out.push_str(&step.count.display_label());
+                    out.push_str("Opp. discards ");
+                    push_inline_count(out, step.count);
                 } else if step.from_controller.is_either_or_both()
                     && step.timing == StepTiming::Resolution
                 {
-                    out.push_str("Each player discards ");
-                    out.push_str(&step.count.display_label());
+                    out.push_str("Both discard ");
+                    push_inline_count(out, step.count);
                 } else {
                     out.push_str("Discard ");
-                    out.push_str(&step.count.display_label());
+                    push_inline_count(out, step.count);
                 }
             }
             Some(MoveReason::Draw) => {
                 if step.to_controller == TargetController::OpponentControl
                     || step.affected_controller == TargetController::OpponentControl
                 {
-                    out.push_str("Opponent draws ");
+                    out.push_str("Opp. draws ");
                 } else if step.to_controller.is_either_or_both()
                     || step.affected_controller.is_either_or_both()
                 {
-                    out.push_str("Each player draws ");
+                    out.push_str("Both draw ");
                 } else {
                     out.push_str("Draw ");
                 }
-                out.push_str(&step.count.display_label());
+                push_inline_count(out, step.count);
             }
             Some(MoveReason::Detach) => {
                 if step.count == CountSpec::All {
@@ -2883,21 +3205,28 @@ fn write_step_phrase_ast(out: &mut String, step: &VisualStep) {
             }
             Some(MoveReason::Tribute) => {
                 if step.targets_self {
-                    out.push_str("Tribute this card");
+                    out.push_str("Tribute self");
                 } else if step.is_board_wipe || step.count == CountSpec::All {
                     if step.from_controller == TargetController::OpponentControl {
-                        out.push_str("Tribute opponent's monsters");
+                        out.push_str("Tribute opp. monsters");
                     } else {
-                        out.push_str("Tribute field monsters");
+                        out.push_str("Tribute field");
                     }
                 } else if step.from_controller == TargetController::OpponentControl {
                     out.push_str("Tribute ");
-                    out.push_str(&step.count.display_label());
-                    out.push_str(" opponent's monster");
+                    push_inline_count(out, step.count);
+                    if matches!(step.count, CountSpec::Exact(n) if n >= 2)
+                        || matches!(step.count, CountSpec::UpTo(n) if n >= 2)
+                        || matches!(step.count, CountSpec::Variable)
+                    {
+                        out.push_str(" opp. monsters");
+                    } else {
+                        out.push_str(" opp. monster");
+                    }
                 } else if step.from_controller == TargetController::Either {
                     out.push_str("Tribute ");
                     out.push_str(&step.count.display_label());
-                    out.push_str(" from either field");
+                    out.push_str(" either field");
                 } else {
                     out.push_str("Tribute ");
                     out.push_str(&step.count.display_label());
@@ -2905,13 +3234,17 @@ fn write_step_phrase_ast(out: &mut String, step: &VisualStep) {
             }
             Some(MoveReason::Destroy) => {
                 if step.is_board_wipe || step.count == CountSpec::All {
-                    out.push_str("Destroy all on field");
+                    if step.from_controller == TargetController::OpponentControl {
+                        out.push_str("Pop all opp.");
+                    } else {
+                        out.push_str("Pop all");
+                    }
                 } else if step.targets_self {
-                    out.push_str("Destroy this card");
+                    out.push_str("Pop self");
                 } else if step.is_plural_anaphora && step.count == CountSpec::Exact(1) {
-                    out.push_str("Destroy targets");
+                    out.push_str("Pop targets");
                 } else {
-                    out.push_str("Destroy ");
+                    out.push_str("Pop ");
                     out.push_str(&step.count.display_label());
                 }
             }
@@ -2925,66 +3258,145 @@ fn write_step_phrase_ast(out: &mut String, step: &VisualStep) {
                 let has_banish = slice_has_zone(&step.from_zones, DuelZone::Banished);
                 let has_non_field = has_hand || has_deck || has_ed || has_gy || has_banish;
                 let temp_banish_until_phrase = match step.phase_timing.duration_expiry {
-                    Some(crate::visualizer::DurationExpirySpec::DamageStep) => "until Damage Step",
-                    Some(crate::visualizer::DurationExpirySpec::SingleBattle) => "for that battle",
+                    Some(crate::visualizer::DurationExpirySpec::DamageStep) => "until DS",
+                    Some(crate::visualizer::DurationExpirySpec::SingleBattle) => "for battle",
                     Some(crate::visualizer::DurationExpirySpec::Phase(spec)) => match spec.phase {
-                        crate::visualizer::DuelPhase::Standby => "until Standby Phase",
-                        crate::visualizer::DuelPhase::Battle => "until Battle Phase",
-                        crate::visualizer::DuelPhase::Draw => "until Draw Phase",
+                        crate::visualizer::DuelPhase::Standby => "until SP",
+                        crate::visualizer::DuelPhase::Battle => "until BP",
+                        crate::visualizer::DuelPhase::Draw => "until DP",
                         crate::visualizer::DuelPhase::Main1
-                        | crate::visualizer::DuelPhase::Main2 => "until Main Phase",
-                        crate::visualizer::DuelPhase::End => "until End Phase",
+                        | crate::visualizer::DuelPhase::Main2 => "until MP",
+                        crate::visualizer::DuelPhase::End => "until EP",
                     },
-                    _ => "until End Phase",
+                    _ => "until EP",
                 };
                 if step.targets_self
                     && step.sub_detail == SubActionDetail::TemporaryBanishUntilEndPhase
                 {
-                    out.push_str("Banish this card ");
+                    out.push_str("Banish self ");
                     out.push_str(temp_banish_until_phrase);
                 } else if step.targets_self && has_field && has_gy {
-                    out.push_str("Banish self from field/GY");
+                    out.push_str("Banish self (field/GY)");
                 } else if step.targets_self && has_gy {
                     out.push_str("Banish self from GY");
                 } else if step.targets_self {
-                    out.push_str("Banish this card");
+                    out.push_str("Banish self");
                 } else if step.is_face_down {
-                    out.push_str("Banish face-down");
-                } else if step.sub_detail == SubActionDetail::TemporaryBanishUntilEndPhase {
-                    if let CountSpec::Exact(n) = step.count {
-                        if n >= 2 {
-                            out.push_str("Banish ");
-                            out.push_str(&step.count.display_label());
-                            out.push(' ');
-                            out.push_str(temp_banish_until_phrase);
-                        } else {
-                            out.push_str("Banish ");
-                            out.push_str(temp_banish_until_phrase);
-                        }
-                    } else {
-                        out.push_str("Banish ");
-                        out.push_str(temp_banish_until_phrase);
+                    let prior_matches = prior_target.is_some_and(|(z, c)| {
+                        c == step.from_controller
+                            && !step.from_zones.is_empty()
+                            && step.from_zones.iter().all(|fz| slice_has_zone(z, *fz))
+                    });
+                    out.push_str("Banish ");
+                    if step.is_board_wipe || step.count == CountSpec::All {
+                        out.push_str("all ");
+                    } else if matches!(step.count, CountSpec::Exact(n) if n >= 2)
+                        || matches!(step.count, CountSpec::UpTo(_))
+                    {
+                        push_inline_count(out, step.count);
+                        out.push(' ');
                     }
+                    if !prior_matches {
+                        let ctrl = controller_zone_prefix(step.from_controller);
+                        if push_compact_zone_list(
+                            out,
+                            &step.from_zones,
+                            has_non_field || !ctrl.is_empty(),
+                            step.from_controller,
+                        ) {
+                            out.push(' ');
+                        } else if !ctrl.is_empty() {
+                            out.push_str(ctrl);
+                        }
+                    }
+                    out.push_str("FD");
+                } else if step.sub_detail == SubActionDetail::TemporaryBanishUntilEndPhase {
+                    let prior_matches = prior_target.is_some_and(|(z, c)| {
+                        c == step.from_controller
+                            && !step.from_zones.is_empty()
+                            && step.from_zones.iter().all(|fz| slice_has_zone(z, *fz))
+                    });
+                    out.push_str("Banish ");
+                    if step.is_board_wipe || step.count == CountSpec::All {
+                        out.push_str("all ");
+                    } else if matches!(step.count, CountSpec::Exact(n) if n >= 2)
+                        || matches!(step.count, CountSpec::UpTo(_))
+                    {
+                        push_inline_count(out, step.count);
+                        out.push(' ');
+                    }
+                    if !prior_matches && has_non_field {
+                        if has_ed && !has_deck && !has_hand && !has_gy && !has_field {
+                            let ctrl = controller_zone_prefix(step.from_controller);
+                            if !ctrl.is_empty() {
+                                out.push_str(ctrl);
+                            }
+                            out.push_str("ED ");
+                        } else {
+                            let before = out.len();
+                            push_compact_zone_list(
+                                out,
+                                &step.from_zones,
+                                has_field,
+                                step.from_controller,
+                            );
+                            if out.len() > before {
+                                out.push(' ');
+                            }
+                        }
+                    }
+                    out.push_str(temp_banish_until_phrase);
                 } else if step.is_board_wipe || step.count == CountSpec::All {
-                    out.push_str("Banish All");
+                    if step.from_controller == TargetController::OpponentControl {
+                        out.push_str("Banish all opp.");
+                    } else {
+                        out.push_str("Banish all");
+                    }
                 } else if has_non_field
-                    && !(step.is_removal && has_field)
                     && !(has_deck
                         && !has_gy
                         && !has_hand
                         && !has_ed
                         && matches!(step.count, CountSpec::Exact(n) if n >= 2))
                 {
-                    out.push_str("Banish");
-                    push_joined_source_zones(
-                        out,
-                        &step.from_zones,
-                        has_field,
-                        step.from_controller,
-                    );
+                    let prior_matches = prior_target.is_some_and(|(z, c)| {
+                        c == step.from_controller
+                            && !step.from_zones.is_empty()
+                            && step.from_zones.iter().all(|fz| slice_has_zone(z, *fz))
+                    });
+                    if step.is_removal && has_field {
+                        if prior_matches {
+                            out.push_str("Banish ");
+                            push_inline_count(out, step.count);
+                        } else {
+                            out.push_str("Banish");
+                            if matches!(step.count, CountSpec::Exact(n) if n >= 2)
+                                || matches!(step.count, CountSpec::UpTo(_))
+                            {
+                                out.push(' ');
+                                push_inline_count(out, step.count);
+                            }
+                            push_joined_source_zones(
+                                out,
+                                &step.from_zones,
+                                has_field,
+                                step.from_controller,
+                            );
+                        }
+                    } else {
+                        out.push_str("Banish");
+                        if !prior_matches {
+                            push_joined_source_zones(
+                                out,
+                                &step.from_zones,
+                                has_field,
+                                step.from_controller,
+                            );
+                        }
+                    }
                 } else {
                     out.push_str("Banish ");
-                    out.push_str(&step.count.display_label());
+                    push_inline_count(out, step.count);
                 }
             }
             Some(MoveReason::Send) => {
@@ -2993,21 +3405,23 @@ fn write_step_phrase_ast(out: &mut String, step: &VisualStep) {
                 let has_hand = slice_has_zone(&step.from_zones, DuelZone::Hand);
                 let has_field = slice_has_zone(&step.from_zones, DuelZone::Field)
                     || slice_has_zone(&step.from_zones, DuelZone::MonsterZone);
+                let has_gy = slice_has_zone(&step.from_zones, DuelZone::GY);
+                let has_banish = slice_has_zone(&step.from_zones, DuelZone::Banished);
                 if step.to_zone == Some(DuelZone::Deck) {
                     if step.to_controller == TargetController::OpponentControl
                         && step.from_controller != TargetController::OpponentControl
                     {
-                        out.push_str("Place on opponent's Deck");
+                        out.push_str("Place on opp. Deck");
                     } else {
                         out.push_str("Place on Deck");
                     }
                 } else if step.sub_detail == SubActionDetail::PlaceInPendulumZone {
-                    out.push_str("Place in Pendulum Zone");
+                    out.push_str("Place in Pend. Zone");
                 } else if step.sub_detail == SubActionDetail::PlaceInFieldZone
                     || step.to_zone == Some(DuelZone::Field)
                 {
                     if step.to_controller == TargetController::OpponentControl {
-                        out.push_str("Place in opponent's Field Zone");
+                        out.push_str("Place in opp. Field Zone");
                     } else if step.to_controller == TargetController::Either {
                         out.push_str("Place in either Field Zone");
                     } else {
@@ -3017,38 +3431,91 @@ fn write_step_phrase_ast(out: &mut String, step: &VisualStep) {
                     || step.to_zone == Some(DuelZone::SpellTrapZone)
                 {
                     if step.to_controller == TargetController::OpponentControl {
-                        out.push_str("Place in opponent's S/T Zone");
+                        out.push_str("Place in opp. S/T");
                     } else {
-                        out.push_str("Place in S/T Zone");
+                        out.push_str("Place in S/T");
                     }
                 } else if step.targets_self && has_hand && !has_field {
                     out.push_str("Send self from hand");
                 } else if step.targets_self {
-                    out.push_str("Send this card to GY");
+                    out.push_str("Send self to GY");
                 } else if has_deck
                     && step.item_class == AffectedItemClass::TopOfDeck
                     && !has_ed
                     && !has_hand
+                    && !has_field
                 {
-                    out.push_str("Mill from ");
+                    out.push_str("Mill");
+                    if matches!(step.count, CountSpec::Exact(n) if n >= 2)
+                        || matches!(step.count, CountSpec::UpTo(_))
+                    {
+                        out.push(' ');
+                        out.push_str(&step.count.display_label());
+                    }
+                    if step.from_controller == TargetController::OpponentControl {
+                        out.push_str(" opp.");
+                    }
+                } else if has_deck && !has_ed && !has_hand && !has_field && !has_gy && !has_banish {
+                    out.push_str("Dump");
+                    if matches!(step.count, CountSpec::Exact(n) if n >= 2)
+                        || matches!(step.count, CountSpec::UpTo(_))
+                    {
+                        out.push(' ');
+                        out.push_str(&step.count.display_label());
+                    }
+                    if step.from_controller == TargetController::OpponentControl {
+                        out.push_str(" opp.");
+                    }
+                } else if has_ed && !has_deck && !has_hand && !has_field && !has_gy && !has_banish {
+                    out.push_str("Dump ");
+                    if matches!(step.count, CountSpec::Exact(n) if n >= 2)
+                        || matches!(step.count, CountSpec::UpTo(_))
+                    {
+                        push_inline_count(out, step.count);
+                        out.push(' ');
+                    }
                     out.push_str(controller_zone_prefix(step.from_controller));
-                    out.push_str("Deck to GY");
-                } else if has_deck || has_ed || (has_hand && !has_field) {
+                    out.push_str("ED");
+                } else if (has_deck || has_ed) && !has_field {
+                    out.push_str("Dump ");
+                    push_compact_zone_list(out, &step.from_zones, false, step.from_controller);
+                } else if has_hand && has_field {
+                    out.push_str("Send ");
+                    if matches!(step.count, CountSpec::Exact(n) if n >= 1)
+                        || matches!(step.count, CountSpec::UpTo(_))
+                    {
+                        out.push_str(&step.count.display_label());
+                        out.push(' ');
+                    }
+                    out.push_str(controller_zone_prefix(step.from_controller));
+                    out.push_str("hand/field to GY");
+                } else if has_hand && !has_field {
                     out.push_str("Send");
                     push_joined_source_zones(out, &step.from_zones, false, step.from_controller);
                     out.push_str(" to GY");
                 } else if step.is_board_wipe || step.count == CountSpec::All {
-                    if has_field {
-                        out.push_str("Send all on field to GY");
+                    if step.from_controller == TargetController::OpponentControl {
+                        out.push_str("Send all opp. to GY");
                     } else {
                         out.push_str("Send all to GY");
                     }
-                } else if matches!(step.count, CountSpec::Exact(n) if n >= 2) {
-                    out.push_str("Send ");
-                    out.push_str(&step.count.display_label());
-                    out.push_str(" to GY");
                 } else {
-                    out.push_str("Send to GY");
+                    let send_opp = step.from_controller == TargetController::OpponentControl
+                        && !prior_target
+                            .is_some_and(|(_, c)| c == TargetController::OpponentControl);
+                    if matches!(step.count, CountSpec::Exact(n) if n >= 2) {
+                        out.push_str("Send ");
+                        out.push_str(&step.count.display_label());
+                        if send_opp {
+                            out.push_str(" opp. to GY");
+                        } else {
+                            out.push_str(" to GY");
+                        }
+                    } else if send_opp {
+                        out.push_str("Send opp. to GY");
+                    } else {
+                        out.push_str("Send to GY");
+                    }
                 }
             }
             Some(MoveReason::AddToHand) => {
@@ -3057,126 +3524,186 @@ fn write_step_phrase_ast(out: &mut String, step: &VisualStep) {
                 let has_gy = slice_has_zone(&step.from_zones, DuelZone::GY);
                 let has_banish = slice_has_zone(&step.from_zones, DuelZone::Banished);
                 let has_gy_ban = has_gy || has_banish;
+                let prior_has_gy_ban = prior_target.is_some_and(|(z, _)| {
+                    slice_has_zone(z, DuelZone::GY) || slice_has_zone(z, DuelZone::Banished)
+                });
                 if step.affected_controller == TargetController::OpponentControl {
                     if has_gy_ban {
-                        out.push_str("Opponent recovers from GY");
+                        out.push_str("Opp. recovers GY");
                     } else {
-                        out.push_str("Opponent adds to hand");
+                        out.push_str("Opp. adds to hand");
                     }
                 } else if step.sub_detail == SubActionDetail::AddToExtraDeckFaceUp
                     || step.to_zone == Some(DuelZone::ExtraDeck)
                 {
-                    out.push_str("Add to Extra Deck face-up");
+                    out.push_str("Add to ED face-up");
                 } else if has_deck && has_gy && !has_banish && !has_ed {
-                    out.push_str("Search from Deck / Recover from GY");
-                } else if has_deck {
+                    out.push_str("Search / Recover GY");
+                } else if has_deck && !has_gy_ban && !has_ed {
                     out.push_str("Search");
-                    push_joined_source_zones(out, &step.from_zones, false, step.from_controller);
+                } else if has_deck {
+                    out.push_str("Search / Recover");
                 } else if has_ed && !has_gy_ban {
-                    out.push_str("Recover from Extra Deck");
+                    out.push_str("Recover ED");
                 } else if has_ed && has_gy_ban {
-                    out.push_str("Recover");
-                    push_joined_source_zones(out, &step.from_zones, false, step.from_controller);
+                    out.push_str("Recover ");
+                    push_compact_zone_list(out, &step.from_zones, false, step.from_controller);
                 } else if has_gy_ban {
-                    out.push_str("Recover to hand");
+                    if prior_has_gy_ban {
+                        out.push_str("Recover");
+                    } else if has_gy && has_banish {
+                        out.push_str("Recover GY/banished");
+                    } else if has_banish {
+                        out.push_str("Recover banished");
+                    } else {
+                        out.push_str("Recover GY");
+                    }
                 } else {
                     out.push_str("Add to hand");
                 }
             }
             Some(MoveReason::Return) => match (step.sub_detail, step.to_zone) {
                 (SubActionDetail::ReturnBanishedToGy, _) | (_, Some(DuelZone::GY)) => {
-                    out.push_str("Return banished to GY")
+                    let prior_has_banish =
+                        prior_target.is_some_and(|(z, _)| slice_has_zone(z, DuelZone::Banished));
+                    if prior_has_banish {
+                        out.push_str("Return to GY");
+                    } else {
+                        out.push_str("Return banished to GY");
+                    }
                 }
                 (SubActionDetail::ReturnToField, _) | (_, Some(DuelZone::MonsterZone)) => {
                     out.push_str("Return to field")
                 }
-                (_, Some(DuelZone::ExtraDeck)) => out.push_str("Return to Extra Deck"),
+                (_, Some(DuelZone::ExtraDeck)) => out.push_str("Return to ED"),
                 (_, Some(DuelZone::Hand)) => {
                     if step.is_board_wipe || step.count == CountSpec::All {
-                        out.push_str("Return all on field to hand");
+                        out.push_str("Bounce all");
                     } else {
-                        out.push_str("Return to hand");
-                    }
-                }
-                (SubActionDetail::ShuffleIntoDeck, _) => {
-                    let has_field = slice_has_zone(&step.from_zones, DuelZone::Field)
-                        || slice_has_zone(&step.from_zones, DuelZone::MonsterZone);
-                    let has_gy_or_ban = slice_has_gy_or_banished(&step.from_zones);
-                    if step.is_board_wipe
-                        || (step.count == CountSpec::All && (has_field || has_gy_or_ban))
-                    {
-                        if has_field && !has_gy_or_ban {
-                            out.push_str("Shuffle all on field into Deck");
-                        } else {
-                            out.push_str("Shuffle all into Deck");
-                        }
-                    } else {
-                        out.push_str("Shuffle into Deck");
+                        out.push_str("Bounce");
                     }
                 }
                 _ => {
                     if step.is_board_wipe || step.count == CountSpec::All {
-                        out.push_str("Return all to Deck");
+                        out.push_str("Spin all");
                     } else {
-                        out.push_str("Return to Deck");
+                        out.push_str("Spin");
                     }
                 }
             },
             Some(MoveReason::SpecialSummon) => {
+                let has_deck = slice_has_zone(&step.from_zones, DuelZone::Deck);
+                let has_gy = slice_has_zone(&step.from_zones, DuelZone::GY);
+                let has_hand = slice_has_zone(&step.from_zones, DuelZone::Hand);
+                let has_banish = slice_has_zone(&step.from_zones, DuelZone::Banished);
                 let has_ed = slice_has_zone(&step.from_zones, DuelZone::ExtraDeck);
 
                 if step.targets_self {
                     if step.to_controller == TargetController::OpponentControl {
-                        out.push_str("Special Summon self to opponent's field");
+                        out.push_str("SS to opp. field");
                     } else {
-                        out.push_str("Special Summon self");
+                        out.push_str("SS self");
                     }
                 } else if step.summon_mechanic.is_extra_deck_summon()
                     || step.summon_mechanic == SummonMechanic::Ritual
                 {
                     out.push_str(step.summon_mechanic.verb_label());
-                    out.push(' ');
-                    out.push_str(&step.count.display_label());
-                    if has_ed {
-                        out.push_str(" from Extra Deck");
+                    if matches!(step.count, CountSpec::Exact(n) if n >= 2)
+                        || matches!(step.count, CountSpec::UpTo(_))
+                    {
+                        out.push(' ');
+                        out.push_str(&step.count.display_label());
                     }
                     if step.uses_opponent_field_as_material && step.uses_self_as_material {
-                        out.push_str(" (using field/self)");
+                        out.push_str(" (field/self)");
                     } else if step.uses_opponent_field_as_material {
-                        out.push_str(" (using either field)");
+                        out.push_str(" (either field)");
                     } else if step.sub_detail == SubActionDetail::ByBanishingMaterials {
-                        out.push_str(" (by banishing materials from hand/field/GY)");
+                        out.push_str(" (banish mats)");
                     } else if step.sub_detail == SubActionDetail::ByShufflingMaterials {
-                        out.push_str(" (by shuffling materials into Deck)");
+                        out.push_str(" (spin mats)");
                     } else if step.uses_self_as_material {
                         out.push_str(" (using self)");
                     }
                 } else if step.summon_mechanic == SummonMechanic::Token {
-                    if step.to_controller == TargetController::OpponentControl {
-                        out.push_str("Special Summon Token to opponent's field");
-                    } else if step.to_controller.is_either_or_both() {
-                        out.push_str("Special Summon Token to both fields");
-                    } else {
-                        out.push_str("Special Summon Token");
+                    out.push_str("Summon ");
+                    match step.count {
+                        CountSpec::Exact(n) if n >= 2 => {
+                            out.push_str(&step.count.display_label());
+                            out.push_str(" Tokens");
+                        }
+                        CountSpec::UpTo(_) => {
+                            out.push_str(&step.count.display_label());
+                            out.push_str(" Tokens");
+                        }
+                        _ => out.push_str("Token"),
                     }
-                } else {
-                    out.push_str("Special Summon");
-                    if matches!(step.count, CountSpec::Exact(n) if n >= 2) {
+                    if step.to_controller == TargetController::OpponentControl {
+                        out.push_str(" to opp. field");
+                    } else if step.to_controller.is_either_or_both() {
+                        out.push_str(" to both fields");
+                    }
+                } else if has_deck && !has_gy && !has_hand && !has_banish && !has_ed {
+                    out.push_str("Recruit");
+                    if matches!(step.count, CountSpec::Exact(n) if n >= 2)
+                        || matches!(step.count, CountSpec::UpTo(_))
+                    {
                         out.push(' ');
                         out.push_str(&step.count.display_label());
                     }
-                    if !push_joined_source_zones(out, &step.from_zones, false, step.from_controller)
-                        && slice_has_zone(&step.from_zones, DuelZone::SpellTrapZone)
-                    {
-                        out.push_str(" from ");
-                        out.push_str(controller_zone_prefix(step.from_controller));
-                        out.push_str("S/T Zone");
-                    }
                     if step.to_controller == TargetController::OpponentControl {
-                        out.push_str(" to opponent's field");
+                        out.push_str(" to opp. field");
                     }
                     if step.is_face_down {
-                        out.push_str(" (face-down)");
+                        out.push_str(" (FD)");
+                    }
+                } else if has_gy && !has_deck && !has_hand && !has_banish && !has_ed {
+                    out.push_str("Reborn");
+                    if matches!(step.count, CountSpec::Exact(n) if n >= 2)
+                        || matches!(step.count, CountSpec::UpTo(_))
+                    {
+                        out.push(' ');
+                        out.push_str(&step.count.display_label());
+                    }
+                    let prior_matches_gy = prior_target.is_some_and(|(z, c)| {
+                        slice_has_zone(z, DuelZone::GY) && c == step.from_controller
+                    });
+                    if !prior_matches_gy {
+                        match step.from_controller {
+                            TargetController::OpponentControl => out.push_str(" (opp. GY)"),
+                            TargetController::Either => out.push_str(" (either GY)"),
+                            _ => {}
+                        }
+                    }
+                    if step.to_controller == TargetController::OpponentControl {
+                        out.push_str(" to opp. field");
+                    }
+                    if step.is_face_down {
+                        out.push_str(" (FD)");
+                    }
+                } else {
+                    out.push_str("SS");
+                    if matches!(step.count, CountSpec::Exact(n) if n >= 2)
+                        || matches!(step.count, CountSpec::UpTo(_))
+                    {
+                        out.push(' ');
+                        out.push_str(&step.count.display_label());
+                    }
+                    let prev_len = out.len();
+                    out.push(' ');
+                    if !push_compact_zone_list(out, &step.from_zones, false, step.from_controller) {
+                        out.truncate(prev_len);
+                        if slice_has_zone(&step.from_zones, DuelZone::SpellTrapZone) {
+                            out.push_str(" from ");
+                            out.push_str(controller_zone_prefix(step.from_controller));
+                            out.push_str("S/T");
+                        }
+                    }
+                    if step.to_controller == TargetController::OpponentControl {
+                        out.push_str(" to opp. field");
+                    }
+                    if step.is_face_down {
+                        out.push_str(" (FD)");
                     }
                 }
             }
@@ -3192,10 +3719,10 @@ fn write_step_phrase_ast(out: &mut String, step: &VisualStep) {
                     if !push_joined_source_zones(out, &step.from_zones, false, step.from_controller)
                     {
                         out.truncate(prev_len);
-                        out.push_str("Set to field");
+                        out.push_str("Set");
                     }
                 } else {
-                    out.push_str("Set to field");
+                    out.push_str("Set");
                 }
             }
             Some(MoveReason::Attach) => {
@@ -3203,24 +3730,24 @@ fn write_step_phrase_ast(out: &mut String, step: &VisualStep) {
                     && slice_has_zone(&step.from_zones, DuelZone::Deck)
                     && slice_has_zone(&step.from_zones, DuelZone::ExtraDeck)
                 {
-                    out.push_str("Attach from hand/Deck/Extra Deck as material");
+                    out.push_str("Attach from hand/Deck/ED");
                 } else if step.from_controller == TargetController::OpponentControl {
                     if step.from_zones.as_slice() == [DuelZone::Deck] {
-                        out.push_str("Attach from opponent's Deck as material");
+                        out.push_str("Attach from opp. Deck");
                     } else if step.from_zones.as_slice() == [DuelZone::GY] {
-                        out.push_str("Attach from opponent's GY as material");
+                        out.push_str("Attach from opp. GY");
                     } else if step.from_zones.as_slice() == [DuelZone::ExtraDeck] {
-                        out.push_str("Attach from opponent's Extra Deck as material");
+                        out.push_str("Attach from opp. ED");
                     } else {
-                        out.push_str("Attach as material");
+                        out.push_str("Attach");
                     }
                 } else {
-                    out.push_str("Attach as material");
+                    out.push_str("Attach");
                 }
             }
             Some(MoveReason::Equip) => {
                 if step.is_removal {
-                    out.push_str("Equip opponent's monster");
+                    out.push_str("Equip opp. monster");
                 } else {
                     let has_non_field = step.from_zones.iter().any(|z| {
                         matches!(
@@ -3239,28 +3766,25 @@ fn write_step_phrase_ast(out: &mut String, step: &VisualStep) {
                                 DuelZone::Field | DuelZone::MonsterZone | DuelZone::SpellTrapZone
                             )
                         });
-                    let prev_len = out.len();
                     out.push_str("Equip");
-                    if !has_non_field
-                        || !push_joined_source_zones(
+                    if has_non_field {
+                        let _ = push_joined_source_zones(
                             out,
                             &step.from_zones,
                             include_field,
                             step.from_controller,
-                        )
-                    {
-                        out.truncate(prev_len);
-                        out.push_str("Equip to monster");
+                        );
                     }
                 }
             }
             Some(MoveReason::Excavate) => {
-                out.push_str("Excavate ");
-                if matches!(step.count, CountSpec::Exact(n) if n >= 2) {
-                    out.push_str(&step.count.display_label());
+                out.push_str("Excavate");
+                if matches!(step.count, CountSpec::Exact(n) if n >= 2)
+                    || matches!(step.count, CountSpec::UpTo(_))
+                {
                     out.push(' ');
+                    out.push_str(&step.count.display_label());
                 }
-                out.push_str("from Deck");
             }
             None => {
                 out.push_str("Move card");
@@ -3269,7 +3793,7 @@ fn write_step_phrase_ast(out: &mut String, step: &VisualStep) {
     }
 }
 
-fn push_joined_source_zones(
+fn push_compact_zone_list(
     out: &mut String,
     zones: &[DuelZone],
     include_field: bool,
@@ -3280,12 +3804,12 @@ fn push_joined_source_zones(
     for (zone, label) in [
         (DuelZone::Hand, "hand"),
         (DuelZone::Deck, "Deck"),
-        (DuelZone::ExtraDeck, "Extra Deck"),
+        (DuelZone::ExtraDeck, "ED"),
         (DuelZone::GY, "GY"),
-        (DuelZone::Banished, "banishment"),
+        (DuelZone::Banished, "banished"),
         (DuelZone::Field, "field"),
         (DuelZone::MonsterZone, "Monster Zone"),
-        (DuelZone::SpellTrapZone, "S/T Zone"),
+        (DuelZone::SpellTrapZone, "S/T"),
     ] {
         if !include_field
             && matches!(
@@ -3299,7 +3823,6 @@ fn push_joined_source_zones(
             if wrote_any {
                 out.push('/');
             } else {
-                out.push_str(" from ");
                 out.push_str(ctrl_prefix);
             }
             out.push_str(label);
@@ -3307,4 +3830,20 @@ fn push_joined_source_zones(
         }
     }
     wrote_any
+}
+
+fn push_joined_source_zones(
+    out: &mut String,
+    zones: &[DuelZone],
+    include_field: bool,
+    from_controller: TargetController,
+) -> bool {
+    let start = out.len();
+    out.push_str(" from ");
+    if push_compact_zone_list(out, zones, include_field, from_controller) {
+        true
+    } else {
+        out.truncate(start);
+        false
+    }
 }

@@ -1674,13 +1674,13 @@ fn tier1_cdb_engine_oracle_and_psct_cohort_invariants() {
     let shifter_gist = extract_card_gist(shifter, &shifter_doc, &shifter_steps);
     assert_eq!(
         shifter_gist.recipes[0].summary,
-        "Send self from hand -> Floodgate restriction"
+        "Send self from hand -> GY → Banish"
     );
     let retaliating = index.get_card(46502744).expect("Retaliating C");
     let ret_doc = compile_card(retaliating, Some(index));
     let ret_steps: Vec<_> = ret_doc.all_visual_steps().into_iter().cloned().collect();
     let ret_gist = extract_card_gist(retaliating, &ret_doc, &ret_steps);
-    assert_eq!(ret_gist.recipes[0].summary, "Special Summon self");
+    assert_eq!(ret_gist.recipes[0].summary, "SS self");
     let fantasy_magic = index
         .get_card(87390798)
         .expect("Abyss Script - Fantasy Magic");

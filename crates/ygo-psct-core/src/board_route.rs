@@ -157,6 +157,12 @@ pub fn is_pendulum_scale_step_with_prefix(
     if step.action != ActionKind::ChangeLevelRankScale {
         return false;
     }
+    match step.level_rank_scale_target {
+        crate::visualizer::LevelRankScaleTarget::PendulumScale => return true,
+        crate::visualizer::LevelRankScaleTarget::Level
+        | crate::visualizer::LevelRankScaleTarget::Rank => return false,
+        crate::visualizer::LevelRankScaleTarget::Unknown => {}
+    }
     if step.from_zones.contains(&DuelZone::SpellTrapZone)
         || step.item_class == AffectedItemClass::SpellTrap
         || (step.summon_mechanic == SummonMechanic::Pendulum
@@ -1357,6 +1363,7 @@ mod tests {
             targets_field_spell_zone: false,
             is_summon_time_stat_setter: false,
             stat_axis: crate::visualizer::StatAxis::Unknown,
+            level_rank_scale_target: crate::visualizer::LevelRankScaleTarget::Unknown,
             starts_new_sentence: false,
         }
     }

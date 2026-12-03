@@ -568,72 +568,195 @@ impl ModalBranchGroup {
 /// Concise action verb describing a `VisualStep` purely from its structured IR fields.
 pub fn visual_step_action_verb(step: &VisualStep) -> &'static str {
     match step.sub_detail {
-        SubActionDetail::MoveMonsterZone => return "Move Monster Zone",
+        SubActionDetail::MoveMonsterZone => return "Move Zone",
         SubActionDetail::PlaceInFieldZone => return "Place in Field Zone",
-        SubActionDetail::PlaceInPendulumZone => return "Place in Pendulum Zone",
-        SubActionDetail::AddToExtraDeckFaceUp => return "Add Face-Up to Extra Deck",
+        SubActionDetail::PlaceInPendulumZone => return "Place in Pend. Zone",
+        SubActionDetail::PlaceInSpellTrapZone => return "Place in S/T",
+        SubActionDetail::AddToExtraDeckFaceUp => return "Add Face-Up to ED",
         SubActionDetail::TemporaryBanishUntilEndPhase => return "Temp. Banish",
-        SubActionDetail::TemporaryBanishReturn => return "Temp. Banish Return",
+        SubActionDetail::TemporaryBanishReturn => return "Return",
         SubActionDetail::PlaceOnTopOrBottomOfDeck => {
             return if step.item_class == AffectedItemClass::TopOfDeck {
-                "Place on Top of Deck"
+                "Stack Top"
             } else {
                 "Place on Deck"
             };
         }
-        SubActionDetail::ShuffleIntoDeck if step.move_reason != Some(MoveReason::Return) => {
-            return "Shuffle into Deck";
+        SubActionDetail::ShuffleIntoDeck if step.to_zone != Some(DuelZone::ExtraDeck) => {
+            return "Spin";
         }
         _ => {}
     }
     match step.move_reason {
-        Some(MoveReason::SpecialSummon) => step.summon_mechanic.verb_label(),
+        Some(MoveReason::SpecialSummon) => {
+            if step.summon_mechanic == crate::types::SummonMechanic::Standard && !step.targets_self
+            {
+                if step.from_zones.as_slice() == [DuelZone::Deck] {
+                    "Recruit"
+                } else if step.from_zones.as_slice() == [DuelZone::GY] {
+                    "Reborn"
+                } else {
+                    "Special Summon"
+                }
+            } else {
+                step.summon_mechanic.verb_label()
+            }
+        }
         Some(MoveReason::NormalSummon) => "Normal Summon",
-        Some(MoveReason::AddToHand) => "Add to Hand",
+        Some(MoveReason::AddToHand) => {
+            let has_deck = step.from_zones.contains(&DuelZone::Deck);
+            let has_rec = step
+                .from_zones
+                .iter()
+                .any(|z| matches!(z, DuelZone::GY | DuelZone::Banished | DuelZone::ExtraDeck));
+            if has_deck && has_rec {
+                "Search / Recover"
+            } else if has_deck {
+                "Search"
+            } else if has_rec {
+                "Recover"
+            } else {
+                "Add to Hand"
+            }
+        }
+        Some(MoveReason::Send) => {
+            if step.to_zone == Some(DuelZone::GY) {
+                let has_deck = step.from_zones.contains(&DuelZone::Deck);
+                let has_ed = step.from_zones.contains(&DuelZone::ExtraDeck);
+                let has_other = step
+                    .from_zones
+                    .iter()
+                    .any(|z| !matches!(z, DuelZone::Deck | DuelZone::ExtraDeck));
+                if has_deck
+                    && step.item_class == AffectedItemClass::TopOfDeck
+                    && !has_ed
+                    && !has_other
+                {
+                    "Mill"
+                } else if (has_deck || has_ed) && !has_other {
+                    "Dump"
+                } else {
+                    "Send"
+                }
+            } else {
+                "Send"
+            }
+        }
+        Some(MoveReason::Return) => {
+            if step.sub_detail == SubActionDetail::ReturnBanishedToGy
+                || step.to_zone == Some(DuelZone::GY)
+            {
+                "Return to GY"
+            } else if step.to_zone == Some(DuelZone::Hand) {
+                "Bounce"
+            } else if step.to_zone == Some(DuelZone::Deck) {
+                "Spin"
+            } else if step.to_zone == Some(DuelZone::ExtraDeck) {
+                "Return to ED"
+            } else {
+                "Return"
+            }
+        }
+        Some(MoveReason::Destroy) => "Pop",
+        Some(MoveReason::Banish) => {
+            if step.is_face_down {
+                "Banish (FD)"
+            } else {
+                "Banish"
+            }
+        }
         Some(MoveReason::Equip) => "Equip",
         Some(MoveReason::Excavate) => "Excavate",
         Some(r) => r.as_str(),
         None => match step.action {
             ActionKind::Negate => {
-                if step.is_any_zone_activation {
-                    if step.negates_summon && step.negates_activation {
-                        "Negate Summon/Act."
-                    } else if step.negates_activation {
-                        "Negate Activation"
-                    } else {
-                        "Negate Effect"
-                    }
+                if step.negates_summon && step.negates_activation {
+                    "Negate Summon/Act"
+                } else if step.negates_activation {
+                    "Negate Activation"
                 } else if step.negate_scope == NegateScope::Attack {
                     "Negate Attack"
                 } else if step.negates_summon || step.negate_scope == NegateScope::Summon {
                     "Negate Summon"
+                } else if step.is_any_zone_activation {
+                    "Negate Effect"
                 } else {
                     "Negate"
                 }
             }
-            ActionKind::PayLP => "Pay LP",
+            ActionKind::PayLP => {
+                if step.timing == StepTiming::Cost {
+                    "Pay LP"
+                } else {
+                    "Lose LP"
+                }
+            }
             ActionKind::DamageLP => {
                 if step.sub_detail == SubActionDetail::ReflectDamage {
                     "Reflect Damage"
+                } else if step.sub_detail == SubActionDetail::StatHalve
+                    || step.lp_amount == crate::visualizer::LpAmountSpec::HalfLp
+                {
+                    "Halve LP"
+                } else if step.affected_controller.is_either_or_both() {
+                    "Both Take Dmg"
+                } else if step.affected_controller == TargetController::SelfControl {
+                    "Take Damage"
                 } else {
-                    "Burn Damage"
+                    "Burn"
                 }
             }
             ActionKind::RecoverLP => "Gain LP",
-            ActionKind::ChangeStat => match step.sub_detail {
-                SubActionDetail::StatGain => "Gain ATK/DEF",
-                SubActionDetail::StatLose => "Lose ATK/DEF",
-                SubActionDetail::StatSetZero => "ATK/DEF to 0",
-                SubActionDetail::StatDouble => "Double ATK/DEF",
-                SubActionDetail::StatHalve => "Halve ATK/DEF",
-                SubActionDetail::StatSwitch => "Switch ATK/DEF",
-                _ => "Change ATK/DEF",
+            ActionKind::ChangeStat => match (step.sub_detail, step.stat_axis) {
+                (SubActionDetail::StatGain, crate::visualizer::StatAxis::Atk) => "Gain ATK",
+                (SubActionDetail::StatGain, crate::visualizer::StatAxis::Def) => "Gain DEF",
+                (SubActionDetail::StatGain, _) => "Gain ATK/DEF",
+                (SubActionDetail::StatLose, crate::visualizer::StatAxis::Atk) => "Lose ATK",
+                (SubActionDetail::StatLose, crate::visualizer::StatAxis::Def) => "Lose DEF",
+                (SubActionDetail::StatLose, _) => "Lose ATK/DEF",
+                (SubActionDetail::StatSetZero, crate::visualizer::StatAxis::Atk) => "ATK to 0",
+                (SubActionDetail::StatSetZero, crate::visualizer::StatAxis::Def) => "DEF to 0",
+                (SubActionDetail::StatSetZero, _) => "ATK/DEF to 0",
+                (SubActionDetail::StatDouble, crate::visualizer::StatAxis::Atk) => "Double ATK",
+                (SubActionDetail::StatDouble, crate::visualizer::StatAxis::Def) => "Double DEF",
+                (SubActionDetail::StatDouble, _) => "Double ATK/DEF",
+                (SubActionDetail::StatHalve, crate::visualizer::StatAxis::Atk) => "Halve ATK",
+                (SubActionDetail::StatHalve, crate::visualizer::StatAxis::Def) => "Halve DEF",
+                (SubActionDetail::StatHalve, _) => "Halve ATK/DEF",
+                (SubActionDetail::StatSwitch, _) => "Switch ATK/DEF",
+                (SubActionDetail::StatBecome, crate::visualizer::StatAxis::Atk) => "Set ATK",
+                (SubActionDetail::StatBecome, crate::visualizer::StatAxis::Def) => "Set DEF",
+                (SubActionDetail::StatBecome, _) => "Set ATK/DEF",
+                (_, crate::visualizer::StatAxis::Atk) => "Change ATK",
+                (_, crate::visualizer::StatAxis::Def) => "Change DEF",
+                (_, _) => "Change ATK/DEF",
             },
-            ActionKind::ChangeLevelRankScale => match step.sub_detail {
-                SubActionDetail::IncreaseLevel => "Increase Lv/Rk/Scale",
-                SubActionDetail::DecreaseLevel => "Decrease Lv/Rk/Scale",
-                _ => "Modulate Lv/Rk/Scale",
-            },
+            ActionKind::ChangeLevelRankScale => {
+                let is_scale = match step.level_rank_scale_target {
+                    crate::visualizer::LevelRankScaleTarget::PendulumScale => true,
+                    crate::visualizer::LevelRankScaleTarget::Level
+                    | crate::visualizer::LevelRankScaleTarget::Rank => false,
+                    crate::visualizer::LevelRankScaleTarget::Unknown => {
+                        step.from_zones.contains(&DuelZone::SpellTrapZone)
+                            || step.item_class == AffectedItemClass::SpellTrap
+                            || (step.summon_mechanic == crate::types::SummonMechanic::Pendulum
+                                && step.item_class != AffectedItemClass::Monster)
+                    }
+                };
+                if is_scale {
+                    match step.sub_detail {
+                        SubActionDetail::IncreaseLevel => "Raise Scale",
+                        SubActionDetail::DecreaseLevel => "Lower Scale",
+                        _ => "Change Scale",
+                    }
+                } else {
+                    match step.sub_detail {
+                        SubActionDetail::IncreaseLevel => "Raise Lv/Rk",
+                        SubActionDetail::DecreaseLevel => "Lower Lv/Rk",
+                        _ => "Change Lv/Rk",
+                    }
+                }
+            }
             ActionKind::ChangePosition => match step.sub_detail {
                 SubActionDetail::FlipFaceDown => "Flip Face-Down",
                 SubActionDetail::FlipFaceUp => "Flip Face-Up",
@@ -651,61 +774,75 @@ pub fn visual_step_action_verb(step: &VisualStep) -> &'static str {
                 SubActionDetail::PlaceCounter => "Place Counter",
                 SubActionDetail::RemoveCounter => "Remove Counter",
                 SubActionDetail::DistributeCounters => "Distribute Counters",
-                _ => "Counter Action",
+                _ => "Counters",
             },
             ActionKind::BattleModifier => match step.sub_detail {
                 SubActionDetail::DirectAttack => "Direct Attack",
-                SubActionDetail::PiercingDamage => "Piercing Damage",
+                SubActionDetail::PiercingDamage => "Piercing",
                 SubActionDetail::PreventDamage => "Prevent Damage",
-                SubActionDetail::DoubleBattleDamage => "Double Battle Damage",
-                SubActionDetail::HalveBattleDamage => "Halve Battle Damage",
+                SubActionDetail::DoubleBattleDamage => "2× Battle Damage",
+                SubActionDetail::HalveBattleDamage => "Halve Damage",
                 SubActionDetail::EndBattlePhase => "End Battle Phase",
                 SubActionDetail::MultiAttack => "Multi-Attack",
-                SubActionDetail::RedirectOrForceAttack => "Redirect / Lock Attack",
-                SubActionDetail::DefensePositionAttack => "DEF-Position Attack",
-                SubActionDetail::DefensePositionAttackApplyDef => "DEF Attack (Apply DEF)",
-                _ => "Battle Modifier",
+                SubActionDetail::RedirectOrForceAttack => "Redirect/Lock Attack",
+                SubActionDetail::DefensePositionAttack => "Attack in DEF",
+                SubActionDetail::DefensePositionAttackApplyDef => "Attack Using DEF",
+                _ => "Battle Effect",
             },
             ActionKind::RevealOrLook => match step.sub_detail {
-                SubActionDetail::LookAtDeckOrHand => "Look at Cards",
-                SubActionDetail::RevealHandOrDeck => "Reveal Cards",
+                SubActionDetail::LookAtDeckOrHand => "Look",
+                SubActionDetail::RevealHandOrDeck => "Reveal",
                 SubActionDetail::KeepDeckOrder => {
                     if step.item_class == AffectedItemClass::TopOfDeck {
-                        "Return to Top of Deck"
+                        "Return to Top"
                     } else {
                         "Keep Deck Order"
                     }
                 }
-                _ => "Reveal / Inspect",
+                _ => "Reveal / Look",
             },
             ActionKind::RollOrCoin => match step.sub_detail {
-                SubActionDetail::CoinToss => "Toss a Coin",
-                SubActionDetail::DiceRoll => "Roll a Die",
-                _ => "Dice / Coin Effect",
+                SubActionDetail::CoinToss => "Coin Toss",
+                SubActionDetail::DiceRoll => "Dice Roll",
+                _ => "Coin / Die",
             },
             ActionKind::CopyOrChangeProperty => match step.sub_detail {
                 SubActionDetail::CopyEffect => "Copy Effect",
-                SubActionDetail::BecomeName => "Become Name",
+                SubActionDetail::BecomeName => "Change Name",
                 SubActionDetail::TreatAsTuner => "Treat as Tuner",
                 SubActionDetail::TreatAsNonTuner => "Treat as Non-Tuner",
                 SubActionDetail::ChangeAttributeOrRace => "Change Type/Attr",
-                SubActionDetail::MaterialExtension => "Material Extension",
-                _ => "Modify Property / Copy",
+                SubActionDetail::MaterialExtension => "Material Rule",
+                _ => "Copy / Modify",
             },
             ActionKind::DeclareOrRule => match step.sub_detail {
-                SubActionDetail::DeclareCardOrType => "Declare Card / Property",
+                SubActionDetail::DeclareCardOrType => match step.declaration_kind {
+                    crate::visualizer::DeclarationKind::CardName => "Declare Name",
+                    crate::visualizer::DeclarationKind::MonsterType => "Declare Type",
+                    crate::visualizer::DeclarationKind::Attribute => "Declare Attr.",
+                    crate::visualizer::DeclarationKind::LevelOrNumber => "Declare Lv/Num",
+                    crate::visualizer::DeclarationKind::CardCategory => "Declare Card Type",
+                    crate::visualizer::DeclarationKind::Unspecified => "Declare",
+                },
+                SubActionDetail::ActivateFromHandRule => "Activate from Hand",
                 SubActionDetail::ShuffleDeck => "Shuffle Deck",
                 SubActionDetail::WinDuel => {
                     if step.affected_controller == TargetController::OpponentControl {
-                        "Opponent Wins the Duel"
+                        "Opp Wins"
                     } else {
-                        "Win the Duel"
+                        "Win Duel"
                     }
                 }
-                SubActionDetail::SkipPhaseOrTurn => "Skip Phase / Turn",
-                SubActionDetail::CannotConductPhase => "Cannot Conduct Phase",
+                SubActionDetail::SkipPhaseOrTurn => {
+                    if step.phase_timing.skips_whole_turn {
+                        "Skip Turn"
+                    } else {
+                        "Skip Phase"
+                    }
+                }
+                SubActionDetail::CannotConductPhase => "No Phase",
                 SubActionDetail::AdvanceToPhase => "Jump to Phase",
-                _ => "Declare / Rule Effect",
+                _ => "Declare / Rule",
             },
             a => a.as_str(),
         },
@@ -7961,11 +8098,11 @@ fn classify_passive_bullet_label(bullet: &crate::types::ModalBullet) -> Option<&
     } else if has_protection {
         Some("Protection")
     } else if has_lock {
-        Some("Lock / Floodgate")
+        Some("Floodgate")
     } else if has_redirect {
         Some("GY Redirect")
     } else if has_rule {
-        Some("Rule Modifier")
+        Some("Rule")
     } else {
         None
     }
@@ -8030,18 +8167,77 @@ pub fn extract_modal_branch_group(
                             }
                             step_cursor += n;
                         }
-                        let prefix = if is_sequential { "Effect" } else { "Option" };
                         if !b_indices.is_empty() {
-                            let first_step = &visual_steps[b_indices[0]];
-                            let short_action = visual_step_action_verb(first_step);
+                            // Prefer the first non-skip `Resolution` payoff step inside a modal
+                            // bullet (skipping leading `Target`/`Cost` setup steps as well as
+                            // leading phase-skip drawbacks such as Number 60: Dugares the
+                            // Timeless), falling back to any `Resolution` step, then any
+                            // non-`Target` step, and finally `b_indices[0]`.
+                            let primary_idx = b_indices
+                                .iter()
+                                .copied()
+                                .find(|&i| {
+                                    visual_steps[i].timing == StepTiming::Resolution
+                                        && !matches!(
+                                            visual_steps[i].sub_detail,
+                                            SubActionDetail::SkipPhaseOrTurn
+                                                | SubActionDetail::CannotConductPhase
+                                        )
+                                })
+                                .or_else(|| {
+                                    b_indices
+                                        .iter()
+                                        .copied()
+                                        .find(|&i| visual_steps[i].timing == StepTiming::Resolution)
+                                })
+                                .or_else(|| {
+                                    b_indices.iter().copied().find(|&i| {
+                                        visual_steps[i].action != ActionKind::Target
+                                            && visual_steps[i].timing != StepTiming::Target
+                                    })
+                                })
+                                .unwrap_or(b_indices[0]);
+                            let primary_step = &visual_steps[primary_idx];
+                            let label = match primary_step.move_reason {
+                                Some(MoveReason::Draw) => match primary_step.count {
+                                    crate::visualizer::CountSpec::Exact(n) if n >= 2 => {
+                                        format!("Draw {n}")
+                                    }
+                                    _ => "Draw".to_string(),
+                                },
+                                _ => match primary_step.sub_detail {
+                                    SubActionDetail::SkipPhaseOrTurn => {
+                                        if primary_step.phase_timing.skips_whole_turn {
+                                            "Skip Turn".to_string()
+                                        } else if primary_step.phase_timing.target_phase_is_any_main
+                                        {
+                                            "Skip MP".to_string()
+                                        } else if let Some(p) =
+                                            primary_step.phase_timing.target_phase
+                                        {
+                                            format!("Skip {}", p.short_label())
+                                        } else {
+                                            "Skip Phase".to_string()
+                                        }
+                                    }
+                                    SubActionDetail::CannotConductPhase => {
+                                        if let Some(p) = primary_step.phase_timing.target_phase {
+                                            format!("No {}", p.short_label())
+                                        } else {
+                                            "No Phase".to_string()
+                                        }
+                                    }
+                                    _ => visual_step_action_verb(primary_step).to_string(),
+                                },
+                            };
                             branches.push(ModalBranchOption {
-                                label: format!("● {prefix} {}: {short_action}", b_idx + 1),
+                                label,
                                 step_indices: b_indices,
                                 bullet_index: Some(b_idx),
                             });
                         } else if let Some(passive_label) = classify_passive_bullet_label(bullet) {
                             branches.push(ModalBranchOption {
-                                label: format!("● {prefix} {}: {passive_label}", b_idx + 1),
+                                label: passive_label.to_string(),
                                 step_indices: Vec::new(),
                                 bullet_index: Some(b_idx),
                             });
@@ -8067,9 +8263,9 @@ pub fn extract_modal_branch_group(
                                 ModalBranchMode::ExclusiveChoice
                             },
                             header_label: if is_sequential {
-                                "Bullet Sequence:"
+                                "In Order:"
                             } else {
-                                "Modal Choice:"
+                                "Choose 1:"
                             },
                             block_span: Some(*eff_span),
                             shared_prefix_indices: preamble_indices,
@@ -8189,11 +8385,11 @@ pub fn extract_modal_branch_group(
             for (o_idx, (s, e)) in outcomes.into_iter().enumerate() {
                 let short_action = visual_step_action_verb(&visual_steps[s]);
                 let label = if is_coin && o_idx == 0 {
-                    format!("Right / Heads: {short_action}")
+                    format!("Heads: {short_action}")
                 } else if is_coin && o_idx == 1 {
-                    format!("Wrong / Tails: {short_action}")
+                    format!("Tails: {short_action}")
                 } else {
-                    format!("Outcome {}: {short_action}", o_idx + 1)
+                    format!("Result {}: {short_action}", o_idx + 1)
                 };
                 branches.push(ModalBranchOption {
                     label,
@@ -8203,11 +8399,7 @@ pub fn extract_modal_branch_group(
             }
             return Some(ModalBranchGroup {
                 mode: ModalBranchMode::RngOutcome,
-                header_label: if is_coin {
-                    "Coin Outcome:"
-                } else {
-                    "RNG Outcome:"
-                },
+                header_label: if is_coin { "Coin:" } else { "Dice:" },
                 block_span: None,
                 shared_prefix_indices: (rng_start..rng_end).collect(),
                 leading_outer_indices: (0..rng_start).collect(),
@@ -14506,7 +14698,7 @@ mod tests {
             let prot_recipe = gist
                 .recipes
                 .iter()
-                .find(|r| r.summary.contains("Cannot be destroyed"))
+                .find(|r| r.summary.contains("Can't be destroyed"))
                 .expect("Dinoster Power protection recipe");
             let aura = extract_board_aura_state_for_effect(
                 Some(&doc),
@@ -14538,7 +14730,7 @@ mod tests {
             let prot_recipe = gist
                 .recipes
                 .iter()
-                .find(|r| r.summary.contains("Cannot be destroyed"))
+                .find(|r| r.summary.contains("Can't be destroyed"))
                 .expect("Gravekeeper's Supernaturalist protection recipe");
             let aura = extract_board_aura_state_for_effect(
                 Some(&doc),
@@ -14605,7 +14797,7 @@ mod tests {
             let prot_recipe = gist
                 .recipes
                 .iter()
-                .find(|r| r.summary.contains("Cannot be destroyed"))
+                .find(|r| r.summary.contains("Can't be destroyed"))
                 .expect("Malefic Stardust Dragon protection recipe");
             let aura = extract_board_aura_state_for_effect(
                 Some(&doc),
@@ -17819,5 +18011,58 @@ mod tests {
             "Five-Rainbow Magician P2 Option 2 affected_controller must be Both/AllOnField, got {:?}",
             stat_step.affected_controller
         );
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn modal_branch_labels_prefer_resolution_payoff_over_target_and_cost_steps() {
+        let index = crate::db::CardIndex::cached_corpus_index();
+        let branch_labels = |id: u32| -> Vec<String> {
+            let card = index
+                .get_card(id)
+                .unwrap_or_else(|| panic!("corpus card {id} present"));
+            let doc = crate::compile_card(card, Some(index));
+            let steps: Vec<VisualStep> = doc.all_visual_steps().into_iter().cloned().collect();
+            let group = extract_modal_branch_group(Some(&doc), &steps)
+                .unwrap_or_else(|| panic!("{} ({id}) must emit ModalBranchGroup", card.name));
+            group.branches.into_iter().map(|b| b.label).collect()
+        };
+
+        // Daigusto Emeral (`581014`): Spin vs. Reborn (never duplicate Target)
+        assert_eq!(branch_labels(581014), vec!["Spin", "Reborn"]);
+
+        // Tackle Crusader (`12467005`): Flip Face-Down vs. Bounce (never duplicate Target)
+        assert_eq!(branch_labels(12467005), vec!["Flip Face-Down", "Bounce"]);
+
+        // Six Strike - Thunder Blast (`23212990`): Pop vs. Bounce (never duplicate Target)
+        assert_eq!(branch_labels(23212990), vec!["Pop", "Bounce"]);
+
+        // Cyber Valley (`3657444`): bullet 1 Draw, never duplicate Target on bullets 2 & 3
+        let cv_labels = branch_labels(3657444);
+        assert_eq!(cv_labels.len(), 3, "Cyber Valley labels: {cv_labels:?}");
+        assert_eq!(cv_labels[0], "Draw", "Cyber Valley labels: {cv_labels:?}");
+        assert!(
+            cv_labels.iter().all(|l| l != "Target"),
+            "Cyber Valley must never emit Target tab labels, got {cv_labels:?}"
+        );
+
+        // Preserve Number 60: Dugares the Timeless (`66011101`) & Triple Tactics Talent (`25311006`)
+        assert_eq!(
+            branch_labels(66011101),
+            vec!["Draw 2", "Reborn", "Double ATK"]
+        );
+        assert_eq!(
+            branch_labels(25311006),
+            vec!["Draw 2", "Take Control", "Look"]
+        );
+
+        // Additional unseen Modern PSCT modal cards with leading Target steps must never emit "Target"
+        for id in [10000030u32, 12079734, 22339232, 26931058] {
+            let labels = branch_labels(id);
+            assert!(
+                labels.len() >= 2 && labels.iter().all(|l| l != "Target"),
+                "Card {id} modal branches must not collapse to Target, got {labels:?}"
+            );
+        }
     }
 }

@@ -647,11 +647,24 @@ fn build_hover_layout_metrics(
     let role_pill_px: f32 = gist
         .role_mask
         .iter()
+        .filter(|&t| crate::components::card_dossier::is_role_tag_visible_in_ui(gist.role_mask, t))
         .map(|t| (t.label().len() as f32) * 6.1 + 16.0)
         .sum();
+    let has_always_alias = card.alias != 0 && card.alias != card.id;
+    let has_cond_alias = card
+        .conditional_alias
+        .is_some_and(|id| id != 0 && id != card.id);
     let ruling_pill_px: f32 = gist
         .callouts
         .iter()
+        .copied()
+        .filter(|&c| {
+            crate::components::card_dossier::is_callout_visible_in_ui(
+                c,
+                has_always_alias,
+                has_cond_alias,
+            )
+        })
         .map(|c| (compact_hover_badge_label(c.badge_label()).len() as f32) * 6.1 + 16.0)
         .sum();
 
@@ -763,7 +776,13 @@ pub fn compute_hover_dossier_split(
     let has_ledger =
         !bundle.archetypes.is_empty() || has_always_alias || has_cond_alias || has_pendulum_note;
     let has_roles = !gist.role_mask.is_empty();
-    let has_rulings = !gist.callouts.is_empty();
+    let has_rulings = gist.callouts.iter().copied().any(|c| {
+        crate::components::card_dossier::is_callout_visible_in_ui(
+            c,
+            has_always_alias,
+            has_cond_alias,
+        )
+    });
 
     let mut present = [HoverDossierSection::Telemetry; 4];
     let mut n = 1usize;
@@ -1037,7 +1056,9 @@ pub fn compute_hover_dossier_split(
 
     let sim_roles_h = |avail_w: f64| -> f64 {
         let mut sim = FlexWrapSim::new(avail_w, pill_gap_x);
-        for tag in gist.role_mask.iter() {
+        for tag in gist.role_mask.iter().filter(|&t| {
+            crate::components::card_dossier::is_role_tag_visible_in_ui(gist.role_mask, t)
+        }) {
             sim.push_pill(((tag.label().len() as f64) * 6.0 + 16.0) * pill_font_scale);
         }
         sim.height(sec_chrome_h, pill_row_h)
@@ -1045,7 +1066,13 @@ pub fn compute_hover_dossier_split(
 
     let sim_rulings_h = |avail_w: f64| -> f64 {
         let mut sim = FlexWrapSim::new(avail_w, pill_gap_x);
-        for &c in gist.callouts.iter() {
+        for c in gist.callouts.iter().copied().filter(|&c| {
+            crate::components::card_dossier::is_callout_visible_in_ui(
+                c,
+                has_always_alias,
+                has_cond_alias,
+            )
+        }) {
             let chars = match c {
                 RulingCallout::AlwaysTreatedAs { target_id }
                     if target_id != 0 && m.alias_callout_chars > 0 =>
@@ -2075,13 +2102,13 @@ fn render_hover_ledger_section(ctx: &HoverDossierContext<'_>) -> Element {
                 if let Some(alias_name) = alias_target_name {
                     span {
                         class: "hover-identity-note identity-always-alias",
-                        "Always treated as \"{alias_name}\""
+                        "Alias: \"{alias_name}\" (Always)"
                     }
                 }
                 if let Some(cond_name) = cond_alias_target_name {
                     span {
                         class: "hover-identity-note identity-cond-alias",
-                        "Treated as \"{cond_name}\" on field/GY"
+                        "Alias: \"{cond_name}\" (Field/GY)"
                     }
                 }
                 if let Some(p_note) = pendulum_note {
@@ -2109,7 +2136,12 @@ fn render_hover_roles_section(gist: &CardGist) -> Element {
             div {
                 class: "hover-section-body hover-role-tags",
                 for cat in TacticalCategory::ALL {
-                    for tag in gist.role_mask.iter_category(cat) {
+                    for tag in gist.role_mask.iter_category(cat).filter(|&t| {
+                        crate::components::card_dossier::is_role_tag_visible_in_ui(
+                            gist.role_mask,
+                            t,
+                        )
+                    }) {
                         {
                             let cat_slug = cat.css_slug();
                             let tag_label = tag.label();
@@ -2130,7 +2162,27 @@ fn render_hover_roles_section(gist: &CardGist) -> Element {
     }
 }
 
-fn render_hover_rulings_section(gist: &CardGist, index: &CardIndex) -> Element {
+fn render_hover_rulings_section(
+    gist: &CardGist,
+    index: &CardIndex,
+    has_always_alias: bool,
+    has_cond_alias: bool,
+) -> Element {
+    let visible_callouts: Vec<RulingCallout> = gist
+        .callouts
+        .iter()
+        .copied()
+        .filter(|&c| {
+            crate::components::card_dossier::is_callout_visible_in_ui(
+                c,
+                has_always_alias,
+                has_cond_alias,
+            )
+        })
+        .collect();
+    if visible_callouts.is_empty() {
+        return rsx! {};
+    }
     rsx! {
         div {
             class: "hover-section-card hover-rulings-section",
@@ -2143,7 +2195,7 @@ fn render_hover_rulings_section(gist: &CardGist, index: &CardIndex) -> Element {
             }
             div {
                 class: "hover-section-body hover-ruling-badges",
-                for (c_idx, callout) in gist.callouts.iter().copied().enumerate() {
+                for (c_idx, callout) in visible_callouts.into_iter().enumerate() {
                     {
                         let slug = callout.css_slug();
                         let badge_label: Cow<'_, str> = match callout {
@@ -2195,7 +2247,17 @@ fn render_hover_dossier_subset(
             HoverDossierSection::Rulings => has_rulings = true,
         }
     }
-    let split_row_cls = if allow_dual_split_row && has_roles && has_rulings {
+    let has_always_alias = ctx.alias_target_name.is_some();
+    let has_cond_alias = ctx.cond_alias_target_name.is_some();
+    let has_visible_rulings = has_rulings
+        && ctx.bundle.gist.callouts.iter().copied().any(|c| {
+            crate::components::card_dossier::is_callout_visible_in_ui(
+                c,
+                has_always_alias,
+                has_cond_alias,
+            )
+        });
+    let split_row_cls = if allow_dual_split_row && has_roles && has_visible_rulings {
         "hover-dossier-split-row is-dual"
     } else {
         "hover-dossier-split-row"
@@ -2208,14 +2270,19 @@ fn render_hover_dossier_subset(
         if has_ledger {
             {render_hover_ledger_section(ctx)}
         }
-        if has_roles || has_rulings {
+        if has_roles || has_visible_rulings {
             div {
                 class: "{split_row_cls}",
                 if has_roles {
                     {render_hover_roles_section(&ctx.bundle.gist)}
                 }
-                if has_rulings {
-                    {render_hover_rulings_section(&ctx.bundle.gist, ctx.index)}
+                if has_visible_rulings {
+                    {render_hover_rulings_section(
+                        &ctx.bundle.gist,
+                        ctx.index,
+                        has_always_alias,
+                        has_cond_alias,
+                    )}
                 }
             }
         }
@@ -4865,6 +4932,98 @@ pub(crate) mod tests {
         assert!(
             mobile_hide,
             "mobile/compact media queries must suppress .card-hover-preview.visible"
+        );
+    }
+
+    #[test]
+    fn hover_preview_deduplicates_alias_callout_already_shown_in_identity_row() {
+        use std::sync::OnceLock;
+        static CARD_INDEX: OnceLock<CardIndex> = OnceLock::new();
+        let index = CARD_INDEX.get_or_init(|| {
+            let bin_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../../web/public/data/cards-index.bin");
+            let bytes = std::fs::read(&bin_path)
+                .unwrap_or_else(|e| panic!("failed to read {}: {e}", bin_path.display()));
+            CardIndex::from_bincode_bytes(&bytes).expect("valid cards-index.bin")
+        });
+        // Cyber Dragon Core (#23893227) has conditional_alias = Cyber Dragon (#70095154)
+        let core_card = index
+            .get_card(23893227)
+            .expect("Cyber Dragon Core (#23893227) in cards-index.bin");
+        let bundle = resolve_cached_hover_bundle(core_card, index);
+        assert!(
+            bundle
+                .gist
+                .callouts
+                .iter()
+                .any(|c| matches!(c, RulingCallout::ConditionalAlias { target_id } if *target_id != 0)),
+            "Cyber Dragon Core raw gist.callouts must retain ConditionalAlias for oracle/API integrity"
+        );
+
+        let ctx = HoverDossierContext::new(core_card, &bundle, index);
+        assert!(
+            ctx.cond_alias_target_name.is_some(),
+            "Cyber Dragon Core must display its Field/GY alias in the Identity section"
+        );
+        let visible_callouts: Vec<RulingCallout> = bundle
+            .gist
+            .callouts
+            .iter()
+            .copied()
+            .filter(|&c| {
+                crate::components::card_dossier::is_callout_visible_in_ui(
+                    c,
+                    ctx.alias_target_name.is_some(),
+                    ctx.cond_alias_target_name.is_some(),
+                )
+            })
+            .collect();
+        assert!(
+            !visible_callouts
+                .iter()
+                .any(|c| matches!(c, RulingCallout::ConditionalAlias { .. })),
+            "Hover preview Rulings section must not duplicate Cyber Dragon Core's Field/GY alias callout: {visible_callouts:?}"
+        );
+
+        // VDOM render verification: Identity note appears, Rulings does not duplicate conditional-alias
+        #[derive(Props, Clone)]
+        struct HoverAliasHarnessProps {
+            card: CardData,
+            index: &'static CardIndex,
+        }
+        impl PartialEq for HoverAliasHarnessProps {
+            fn eq(&self, other: &Self) -> bool {
+                self.card.id == other.card.id
+            }
+        }
+        #[component]
+        fn HoverAliasHarness(props: HoverAliasHarnessProps) -> Element {
+            let bundle = resolve_cached_hover_bundle(&props.card, props.index);
+            let ctx = HoverDossierContext::new(&props.card, &bundle, props.index);
+            let secs = [
+                HoverDossierSection::Ledger,
+                HoverDossierSection::Roles,
+                HoverDossierSection::Rulings,
+            ];
+            render_hover_dossier_subset(&ctx, &secs, true)
+        }
+        let mut vdom = VirtualDom::new_with_props(
+            HoverAliasHarness,
+            HoverAliasHarnessProps {
+                card: core_card.clone(),
+                index,
+            },
+        );
+        let mut dom = TestDom::new();
+        vdom.rebuild(&mut dom);
+        assert!(
+            !dom.find_by_class(0, "identity-cond-alias").is_empty(),
+            "Cyber Dragon Core hover preview must render .identity-cond-alias in Identity"
+        );
+        assert!(
+            dom.find_by_attr(0, "data-ruling-callout", Some("conditional-alias"))
+                .is_empty(),
+            "Cyber Dragon Core hover preview must not duplicate conditional-alias in Rulings"
         );
     }
 }

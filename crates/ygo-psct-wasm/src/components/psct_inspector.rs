@@ -288,8 +288,8 @@ pub(crate) const fn restriction_kind_badge(kind: RestrictionKind) -> (&'static s
     match kind {
         RestrictionKind::HardOncePerTurnUse => ("HOPT (Use)", "psct-badge-opt"),
         RestrictionKind::HardOncePerTurnActivate => ("HOPT (Activate)", "psct-badge-opt"),
-        RestrictionKind::OncePerDuel => ("Once Per Duel", "psct-badge-opd"),
-        RestrictionKind::OncePerChain => ("Once Per Chain", "psct-badge-opc"),
+        RestrictionKind::OncePerDuel => ("1/Duel", "psct-badge-opd"),
+        RestrictionKind::OncePerChain => ("1/Chain", "psct-badge-opc"),
         RestrictionKind::SoftOncePerTurn => ("Soft OPT", "psct-badge-opt"),
         RestrictionKind::OtherRestriction => ("Restriction", "psct-badge-restriction"),
     }
@@ -302,21 +302,19 @@ pub(crate) fn short_conjunction_ruling_tag(
     if let Some(sched) = delayed {
         let tag = sched.short_tag();
         return std::borrow::Cow::Owned(match kind {
-            ConjunctionKind::AndIfYouDo | ConjunctionKind::Then => {
-                format!("Delayed ({tag}) • A required")
-            }
-            ConjunctionKind::Also | ConjunctionKind::AlsoAfterThat => {
-                format!("Delayed ({tag}) • Independent")
-            }
-            ConjunctionKind::And => format!("Delayed ({tag}) • Both"),
+            ConjunctionKind::AndIfYouDo => format!("⏱ {tag} · A→B"),
+            ConjunctionKind::Then => format!("⏱ {tag} · seq · A→B"),
+            ConjunctionKind::Also => format!("⏱ {tag} · indep"),
+            ConjunctionKind::AlsoAfterThat => format!("⏱ {tag} · seq · indep"),
+            ConjunctionKind::And => format!("⏱ {tag} · both"),
         });
     }
     std::borrow::Cow::Borrowed(match kind {
-        ConjunctionKind::AndIfYouDo => "Same time • A required",
-        ConjunctionKind::Then => "Then • A required",
-        ConjunctionKind::Also => "Same time • Independent",
-        ConjunctionKind::AlsoAfterThat => "After that • Independent",
-        ConjunctionKind::And => "Same time • Both",
+        ConjunctionKind::AndIfYouDo => "same · A→B",
+        ConjunctionKind::Then => "seq · A→B",
+        ConjunctionKind::Also => "same · indep",
+        ConjunctionKind::AlsoAfterThat => "seq · indep",
+        ConjunctionKind::And => "same · both",
     })
 }
 
@@ -713,7 +711,7 @@ pub fn PsctBlocksView(
                                 }
                             },
                             if show_clause_badges {
-                                span { class: "psct-badge psct-badge-summon", "Summon Condition" }
+                                span { class: "psct-badge psct-badge-summon", "Summon Cond." }
                                 " "
                             }
                             PsctLeavesView {
@@ -787,7 +785,7 @@ pub fn PsctBlocksView(
                                 );
                             },
                             if show_clause_badges {
-                                span { class: "psct-badge psct-badge-inherent", "Summon Procedure" }
+                                span { class: "psct-badge psct-badge-inherent", "Inherent Summon" }
                                 " "
                             }
                             PsctLeavesView {
@@ -1149,8 +1147,39 @@ pub fn PsctBlocksView(
     }
 }
 
+#[inline]
+pub(crate) fn cost_clause_badge_label(
+    cost: &ygo_psct_core::types::CostOrTargetClause,
+) -> &'static str {
+    let has_cost_action = cost.pays_lp_for_cost
+        || cost.reveals_for_cost
+        || cost.removes_counter_for_cost
+        || cost.declares_card_name
+        || cost.banishes_self_from_gy
+        || cost
+            .visual_steps
+            .iter()
+            .any(|s| s.timing == ygo_psct_core::visualizer::StepTiming::Cost);
+    match (has_cost_action, cost.targets) {
+        (true, true) => "Cost/Target",
+        (false, true) => "Target",
+        (true, false) => "Cost",
+        (false, false) => {
+            if cost.is_modal_preamble {
+                "Choose 1"
+            } else if cost.is_sequential_bullet_preamble {
+                "In Order"
+            } else if cost.selected_zone_count > 0 || cost.activates_from_hand_self {
+                "Cost"
+            } else {
+                "Activation"
+            }
+        }
+    }
+}
+
 #[component]
-pub fn PsctSentenceView(
+fn PsctSentenceView(
     raw_text: String,
     indexed_sent: IndexedSentence,
     visual_steps: Rc<[VisualStep]>,
@@ -1259,6 +1288,7 @@ pub fn PsctSentenceView(
                     let raw = raw_text.clone();
                     let cname = card_name.clone();
                     let leaves = cost.leaves.clone();
+                    let cost_badge_label = cost_clause_badge_label(cost);
                     rsx! {
                         span {
                             class: "{cls}",
@@ -1291,7 +1321,7 @@ pub fn PsctSentenceView(
                                 );
                             },
                             if show_clause_badges {
-                                span { class: "psct-clause-tag tag-cost", "Cost / Target" }
+                                span { class: "psct-clause-tag tag-cost", "{cost_badge_label}" }
                             }
                             PsctLeavesView {
                                 raw_text: raw,

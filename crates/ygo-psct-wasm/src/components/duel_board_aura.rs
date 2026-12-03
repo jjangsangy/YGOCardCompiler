@@ -42,7 +42,7 @@ pub struct AuraSummaryItem {
     pub detail: std::borrow::Cow<'static, str>,
     pub zone_tag: String,
     /// Concise scope-aware chip copy rendered in `#board-aura-status-bar` (e.g.
-    /// `"This Card: No Target • Destroy"`, `"Rule: +1 Normal Summon"`, `"LP Shield: 0 DMG (Your LP)"`).
+    /// `"Can't Target • Destroy"`, `"+1 Normal Summon"`, `"0 Damage (Your LP)"`).
     pub chip_label: String,
 }
 
@@ -164,11 +164,11 @@ impl BoardAuraGeometry {
 const fn protection_short_badge(kind: AuraProtectionKind) -> &'static str {
     match kind {
         AuraProtectionKind::Unaffected => "UNAFFECTED",
-        AuraProtectionKind::TargetImmune => "UNTARGETABLE",
-        AuraProtectionKind::DestructionImmune => "INDESTRUCTIBLE",
-        AuraProtectionKind::BattleIndestructible => "BATTLE SHIELD",
+        AuraProtectionKind::TargetImmune => "NO TARGET",
+        AuraProtectionKind::DestructionImmune => "NO EFFECT DESTROY",
+        AuraProtectionKind::BattleIndestructible => "NO BATTLE DESTROY",
         AuraProtectionKind::AttackTargetImmune => "NO ATK TARGET",
-        AuraProtectionKind::BanishImmune => "BANISH IMMUNE",
+        AuraProtectionKind::BanishImmune => "NO BANISH",
         AuraProtectionKind::TributeImmune => "NO TRIBUTE",
         AuraProtectionKind::ControlSwitchImmune => "NO CTRL SWITCH",
         AuraProtectionKind::DestructionReplacement => "DESTROY REPLACE",
@@ -193,11 +193,7 @@ const fn protection_accent_color(kind: AuraProtectionKind) -> &'static str {
 }
 
 #[inline]
-const fn combined_protection_badge(
-    primary: AuraProtectionKind,
-    mask: u16,
-    scope: AuraScope,
-) -> &'static str {
+const fn combined_protection_badge(primary: AuraProtectionKind, mask: u16) -> &'static str {
     let has_target = (mask & protection_bit(AuraProtectionKind::TargetImmune)) != 0;
     let has_destroy = (mask & protection_bit(AuraProtectionKind::DestructionImmune)) != 0;
     let has_battle = (mask & protection_bit(AuraProtectionKind::BattleIndestructible)) != 0;
@@ -208,69 +204,12 @@ const fn combined_protection_badge(
     let has_unaffected = (mask & protection_bit(AuraProtectionKind::Unaffected)) != 0;
     let has_replace = (mask & protection_bit(AuraProtectionKind::DestructionReplacement)) != 0;
 
-    if matches!(scope, AuraScope::SingleCard) {
-        if has_unaffected {
-            "THIS CARD: UNAFFECTED"
-        } else if has_target && has_destroy && (has_battle || has_atk_target) {
-            "THIS CARD: FULL AEGIS"
-        } else if has_target && has_destroy {
-            "THIS CARD: NO TARGET • DESTROY"
-        } else if has_target && has_tribute {
-            "THIS CARD: NO TARGET • TRIBUTE"
-        } else if has_destroy && has_tribute {
-            "THIS CARD: NO DESTROY • TRIBUTE"
-        } else if has_destroy && has_banish {
-            "THIS CARD: NO DESTROY • BANISH"
-        } else if has_target && has_banish {
-            "THIS CARD: NO TARGET • BANISH"
-        } else if has_target && has_atk_target {
-            "THIS CARD: NO TARGET • ATK"
-        } else if has_destroy && has_atk_target {
-            "THIS CARD: NO DESTROY • ATK"
-        } else if has_battle && has_atk_target {
-            "THIS CARD: NO BATTLE • ATK"
-        } else if has_target && has_battle {
-            "THIS CARD: NO TARGET • BATTLE"
-        } else if has_destroy && has_battle {
-            "THIS CARD: NO BATTLE • EFFECT"
-        } else if has_battle && has_tribute {
-            "THIS CARD: NO BATTLE • TRIBUTE"
-        } else if has_tribute && has_banish {
-            "THIS CARD: NO TRIBUTE • BANISH"
-        } else if has_battle && has_banish {
-            "THIS CARD: NO BATTLE • BANISH"
-        } else if has_target && has_ctrl {
-            "THIS CARD: NO TARGET • CTRL"
-        } else if has_destroy && has_ctrl {
-            "THIS CARD: NO DESTROY • CTRL"
-        } else if has_battle && has_ctrl {
-            "THIS CARD: NO BATTLE • CTRL"
-        } else if has_tribute && has_ctrl {
-            "THIS CARD: NO TRIBUTE • CTRL"
-        } else if has_banish && has_ctrl {
-            "THIS CARD: NO BANISH • CTRL"
-        } else if has_atk_target && has_ctrl {
-            "THIS CARD: NO ATK • CTRL"
-        } else if has_replace {
-            "THIS CARD: DESTROY REPLACE"
-        } else {
-            match primary {
-                AuraProtectionKind::Unaffected => "THIS CARD: UNAFFECTED",
-                AuraProtectionKind::TargetImmune => "THIS CARD: UNTARGETABLE",
-                AuraProtectionKind::DestructionImmune => "THIS CARD: INDESTRUCTIBLE",
-                AuraProtectionKind::BattleIndestructible => "THIS CARD: BATTLE SHIELD",
-                AuraProtectionKind::AttackTargetImmune => "THIS CARD: NO ATK TARGET",
-                AuraProtectionKind::BanishImmune => "THIS CARD: NO BANISH",
-                AuraProtectionKind::TributeImmune => "THIS CARD: NO TRIBUTE",
-                AuraProtectionKind::ControlSwitchImmune => "THIS CARD: LOCKED CTRL",
-                AuraProtectionKind::DestructionReplacement => "THIS CARD: DESTROY REPLACE",
-                AuraProtectionKind::DamagePrevention => "0 DMG",
-            }
-        }
-    } else if has_unaffected {
+    if has_unaffected {
         "UNAFFECTED"
-    } else if has_target && has_destroy && (has_battle || has_atk_target) {
-        "FULL AEGIS"
+    } else if has_target && has_destroy && has_battle {
+        "NO TARGET • DESTROY • BATTLE"
+    } else if has_target && has_destroy && has_atk_target {
+        "NO TARGET • DESTROY • ATK"
     } else if has_target && has_destroy {
         "NO TARGET • DESTROY"
     } else if has_target && has_tribute {
@@ -318,7 +257,7 @@ const fn combined_protection_badge(
 
 #[inline]
 pub const fn shield_badge_label(sh: &AuraShieldSpec) -> &'static str {
-    combined_protection_badge(sh.primary_kind, sh.flags_mask, sh.scope)
+    combined_protection_badge(sh.primary_kind, sh.flags_mask)
 }
 
 #[inline]
@@ -340,15 +279,13 @@ pub const fn lock_badge_label(lk: &AuraLockSpec) -> &'static str {
     if lk.is_self_lock {
         if matches!(lk.scope, AuraScope::SingleCard) {
             match lk.kind {
-                AuraFloodgateKind::AttackLock => "THIS CARD: NO ATTACK",
-                AuraFloodgateKind::MaterialLock => "THIS CARD: NO MATERIAL",
-                AuraFloodgateKind::SummonLock => "THIS CARD: NO SUMMON",
-                AuraFloodgateKind::ActivationLock => "THIS CARD: NO ACTIVATE",
-                AuraFloodgateKind::EffectNegate => "THIS CARD: NEGATED",
-                AuraFloodgateKind::BanishLock => "THIS CARD: NO BANISH",
-                AuraFloodgateKind::ZoneLock | AuraFloodgateKind::GenericFloodgate => {
-                    "THIS CARD: LOCKED"
-                }
+                AuraFloodgateKind::AttackLock => "NO ATTACK",
+                AuraFloodgateKind::MaterialLock => "NO MATERIAL",
+                AuraFloodgateKind::SummonLock => "NO SUMMON",
+                AuraFloodgateKind::ActivationLock => "NO ACTIVATE",
+                AuraFloodgateKind::EffectNegate => "NEGATED",
+                AuraFloodgateKind::BanishLock => "NO BANISH",
+                AuraFloodgateKind::ZoneLock | AuraFloodgateKind::GenericFloodgate => "LOCKED",
             }
         } else {
             match lk.kind {
@@ -391,12 +328,12 @@ const fn redirect_accent_color(dest: AuraRedirectDest) -> &'static str {
 #[inline]
 const fn origin_badge_label(origin: SelfOriginKind) -> &'static str {
     match origin {
-        SelfOriginKind::Hand => "ORIGIN: HAND",
-        SelfOriginKind::Gy => "ORIGIN: GY",
-        SelfOriginKind::Banished => "ORIGIN: BANISH",
-        SelfOriginKind::Deck => "ORIGIN: DECK",
-        SelfOriginKind::ExtraDeck => "ORIGIN: EXTRA",
-        SelfOriginKind::Field => "ORIGIN: FIELD",
+        SelfOriginKind::Hand => "FROM HAND",
+        SelfOriginKind::Gy => "FROM GY",
+        SelfOriginKind::Banished => "FROM BANISH",
+        SelfOriginKind::Deck => "FROM DECK",
+        SelfOriginKind::ExtraDeck => "FROM EXTRA",
+        SelfOriginKind::Field => "FROM FIELD",
     }
 }
 
@@ -434,6 +371,90 @@ fn format_zone_tag_for_sides(sides: &[BoardSide], zone: DuelZone) -> String {
     } else {
         format!("Your {z}")
     }
+}
+
+fn format_chip_zone_tag_for_sides(sides: &[BoardSide], zone: DuelZone) -> String {
+    let z = match zone {
+        DuelZone::MonsterZone | DuelZone::XyzMaterial => "Monster Zone",
+        DuelZone::SpellTrapZone => "S/T Zone",
+        DuelZone::Field => "Field Zone",
+        DuelZone::Hand => "Hand",
+        DuelZone::Deck => "Deck",
+        DuelZone::ExtraDeck => "Extra Deck",
+        DuelZone::GY => "GY",
+        DuelZone::Banished => "Banished",
+    };
+    if sides.len() == 2 {
+        if zone == DuelZone::Banished {
+            "Both Banished Zones".to_string()
+        } else {
+            format!("Both {z}s")
+        }
+    } else if sides.first() == Some(&BoardSide::Opponent) {
+        format!("Opp {z}")
+    } else {
+        format!("Your {z}")
+    }
+}
+
+fn protection_chip_kind(primary: AuraProtectionKind, mask: u16) -> Cow<'static, str> {
+    if mask.count_ones() > 1 {
+        let has_unaffected = (mask & protection_bit(AuraProtectionKind::Unaffected)) != 0;
+        if has_unaffected {
+            return Cow::Borrowed("Unaffected");
+        }
+        let target_destroy_mask = protection_bit(AuraProtectionKind::TargetImmune)
+            | protection_bit(AuraProtectionKind::DestructionImmune);
+        if mask == target_destroy_mask {
+            return Cow::Borrowed("Can't Target • Destroy");
+        }
+        let has_fx_destroy = (mask & protection_bit(AuraProtectionKind::DestructionImmune)) != 0;
+        let has_btl_destroy =
+            (mask & protection_bit(AuraProtectionKind::BattleIndestructible)) != 0;
+        let mut names: Vec<&'static str> = Vec::with_capacity(4);
+        let ordered = [
+            (
+                AuraProtectionKind::DestructionReplacement,
+                "Destroy Replace",
+            ),
+            (AuraProtectionKind::TargetImmune, "Can't Target"),
+            (AuraProtectionKind::DestructionImmune, "No Effect Destroy"),
+            (
+                AuraProtectionKind::BattleIndestructible,
+                "No Battle Destroy",
+            ),
+            (AuraProtectionKind::AttackTargetImmune, "Can't Be Attacked"),
+            (AuraProtectionKind::BanishImmune, "No Banish"),
+            (AuraProtectionKind::TributeImmune, "No Tribute"),
+            (AuraProtectionKind::ControlSwitchImmune, "No Ctrl Switch"),
+            (AuraProtectionKind::DamagePrevention, "0 Damage"),
+        ];
+        for (kind, name) in ordered {
+            if (mask & protection_bit(kind)) != 0 {
+                if kind == AuraProtectionKind::DestructionImmune && has_btl_destroy {
+                    names.push("No Effect/Battle Destroy");
+                    continue;
+                }
+                if kind == AuraProtectionKind::BattleIndestructible && has_fx_destroy {
+                    continue;
+                }
+                names.push(name);
+            }
+        }
+        return Cow::Owned(names.join(" • "));
+    }
+    Cow::Borrowed(match primary {
+        AuraProtectionKind::Unaffected => "Unaffected",
+        AuraProtectionKind::TargetImmune => "Can't Target",
+        AuraProtectionKind::DestructionImmune => "No Effect Destroy",
+        AuraProtectionKind::BattleIndestructible => "No Battle Destroy",
+        AuraProtectionKind::AttackTargetImmune => "Can't Be Attacked",
+        AuraProtectionKind::BanishImmune => "No Banish",
+        AuraProtectionKind::TributeImmune => "No Tribute",
+        AuraProtectionKind::ControlSwitchImmune => "No Ctrl Switch",
+        AuraProtectionKind::DestructionReplacement => "Destroy Replace",
+        AuraProtectionKind::DamagePrevention => "0 Damage",
+    })
 }
 
 fn format_lp_tag_for_sides(sides: &[BoardSide]) -> String {
@@ -493,33 +514,40 @@ pub fn build_aura_summary_items(state: &BoardAuraState) -> Vec<AuraSummaryItem> 
         }
         let sides = &sides_buf[..sides_len];
         if !sides.is_empty() {
-            let label = redirect_badge_label(dest);
-            let base_zone_tag = if sides.len() == 2 {
-                format!("Both {label}")
-            } else if sides[0] == BoardSide::Opponent {
-                format!("Opp {label}")
-            } else {
-                format!("Your {label}")
-            };
-            let (title, detail) = match dest {
+            let (title, detail, chip_target) = match dest {
                 AuraRedirectDest::Banished => (
-                    "GY Replacement Redirect",
-                    "Cards sent to the GY are intercepted and banished instead.",
+                    "GY → Banish",
+                    "Sent to GY → banished instead.",
+                    "GY → Banish",
                 ),
                 AuraRedirectDest::Deck => (
-                    "GY-to-Deck Redirect",
-                    "Cards leaving the field are shunted into the Deck instead of the GY.",
+                    "GY → Deck",
+                    "Sent to GY → shuffled into Deck instead.",
+                    "GY → Deck",
                 ),
             };
+            let side_prefix = if sides.len() == 2 {
+                "Both"
+            } else if sides[0] == BoardSide::Opponent {
+                "Opp"
+            } else {
+                "Your"
+            };
+            let base_zone_tag = if sides.len() == 2 {
+                "Both GYs".to_string()
+            } else {
+                format!("{side_prefix} GY")
+            };
+            let base_chip = format!("{side_prefix} {chip_target}");
             let (zone_tag, chip_label) = match temp_expiry {
                 Some(exp) => {
                     let dur = format_aura_duration_label(exp);
                     (
                         format!("{base_zone_tag} • {dur}"),
-                        format!("Redirect: {base_zone_tag} • {dur}"),
+                        format!("{base_chip} • {dur}"),
                     )
                 }
-                None => (base_zone_tag.clone(), format!("Redirect: {base_zone_tag}")),
+                None => (base_zone_tag, base_chip),
             };
             items.push(AuraSummaryItem {
                 badge_label: "Redirect",
@@ -560,15 +588,11 @@ pub fn build_aura_summary_items(state: &BoardAuraState) -> Vec<AuraSummaryItem> 
                 total_locked_slots = total_locked_slots.saturating_add(l.locked_slot_count);
             }
         }
-        let mut zone_tag = if lock.scope == AuraScope::SingleCard {
-            if lock.on_emz && lock.zone == DuelZone::MonsterZone {
-                "1 Card (Extra Monster Zone)".to_string()
-            } else {
-                format!(
-                    "1 Card ({})",
-                    format_zone_tag_for_sides(&sides_buf[..sides_len], lock.zone)
-                )
-            }
+        let mut zone_tag = if lock.scope == AuraScope::SingleCard
+            && lock.on_emz
+            && lock.zone == DuelZone::MonsterZone
+        {
+            "Your EMZ".to_string()
         } else {
             format_zone_tag_for_sides(&sides_buf[..sides_len], lock.zone)
         };
@@ -577,99 +601,109 @@ pub fn build_aura_summary_items(state: &BoardAuraState) -> Vec<AuraSummaryItem> 
             zone_tag.push(char::from(b'0' + total_locked_slots.min(5)));
             zone_tag.push(')');
         }
+        let chip_zone_base = if lock.scope == AuraScope::SingleCard
+            && lock.on_emz
+            && lock.zone == DuelZone::MonsterZone
+        {
+            "Your EMZ".to_string()
+        } else {
+            format_chip_zone_tag_for_sides(&sides_buf[..sides_len], lock.zone)
+        };
         let (badge_label, badge_class, title, detail, mut chip_label) = if lock.is_self_lock {
             let (t, d) = if lock.scope == AuraScope::SingleCard {
                 match lock.kind {
-                    AuraFloodgateKind::AttackLock => (
-                        "Single-Card Attack Restriction",
-                        "This card cannot attack (or cannot attack directly) while active.",
-                    ),
-                    AuraFloodgateKind::MaterialLock => (
-                        "Single-Card Material Restriction",
-                        "This card cannot be used as Summon Material under its restriction.",
-                    ),
-                    _ => (
-                        "Single-Card Self-Restriction",
-                        "Restricts this card's actions while active.",
-                    ),
+                    AuraFloodgateKind::AttackLock => {
+                        ("Can't Attack", "Cannot attack (or attack directly).")
+                    }
+                    AuraFloodgateKind::MaterialLock => {
+                        ("Can't Be Material", "Cannot be used as Summon Material.")
+                    }
+                    AuraFloodgateKind::SummonLock => ("Can't Summon", "Restricts your Summons."),
+                    AuraFloodgateKind::ActivationLock => {
+                        ("Can't Activate", "Cannot activate here.")
+                    }
+                    _ => ("Self-Lock", "Restricts this card's actions."),
                 }
             } else {
                 match lock.kind {
-                    AuraFloodgateKind::SummonLock => (
-                        "Self Summon Restriction",
-                        "Restricts your own Summons while active.",
-                    ),
-                    AuraFloodgateKind::ActivationLock => (
-                        "Self Activation Restriction",
-                        "Prevents you from activating cards or effects in this zone.",
-                    ),
-                    AuraFloodgateKind::AttackLock => (
-                        "Self Attack Restriction",
-                        "Prevents your monsters from declaring attacks while active.",
-                    ),
-                    _ => (
-                        "Self-Imposed Restriction",
-                        "Restricts your own summons, activations, or attacks while active.",
-                    ),
+                    AuraFloodgateKind::SummonLock => ("Summon Lock", "Restricts your Summons."),
+                    AuraFloodgateKind::ActivationLock => {
+                        ("Activation Lock", "Blocks your activations here.")
+                    }
+                    AuraFloodgateKind::AttackLock => ("Attack Lock", "Your monsters can't attack."),
+                    AuraFloodgateKind::MaterialLock => {
+                        ("Material Lock", "Can't be used as Summon Material.")
+                    }
+                    _ => ("Self-Lock", "Restricts your actions."),
                 }
             };
             let chip = if lock.scope == AuraScope::SingleCard {
                 match lock.kind {
-                    AuraFloodgateKind::AttackLock => "This Card: Cannot Attack".to_string(),
-                    AuraFloodgateKind::MaterialLock => "This Card: No Material".to_string(),
-                    _ => format!("{}: {zone_tag}", lock_badge_label(lock)),
+                    AuraFloodgateKind::AttackLock => "Self: Can't Attack".to_string(),
+                    AuraFloodgateKind::MaterialLock => "Self: No Material".to_string(),
+                    AuraFloodgateKind::SummonLock => "Self: Can't Summon".to_string(),
+                    AuraFloodgateKind::ActivationLock => "Self: Can't Activate".to_string(),
+                    AuraFloodgateKind::EffectNegate => "Self: Effects Negated".to_string(),
+                    AuraFloodgateKind::BanishLock => "Self: Can't Banish".to_string(),
+                    AuraFloodgateKind::ZoneLock | AuraFloodgateKind::GenericFloodgate => {
+                        "Self: Locked".to_string()
+                    }
                 }
             } else {
-                format!("{}: {zone_tag}", lock_badge_label(lock))
+                let kind_label = match lock.kind {
+                    AuraFloodgateKind::SummonLock => "Summon Lock",
+                    AuraFloodgateKind::AttackLock => "Attack Lock",
+                    AuraFloodgateKind::ActivationLock => "Activation Lock",
+                    AuraFloodgateKind::EffectNegate => "Effects Negated",
+                    AuraFloodgateKind::BanishLock => "Banish Lock",
+                    AuraFloodgateKind::MaterialLock => "Material Lock",
+                    AuraFloodgateKind::ZoneLock | AuraFloodgateKind::GenericFloodgate => "Lock",
+                };
+                format!("Self: {kind_label} ({chip_zone_base})")
             };
             ("Self-Lock", "step-badge-aura-selflock", t, d, chip)
         } else {
             let (bl, t, d) = match lock.kind {
-                AuraFloodgateKind::ZoneLock => (
-                    "Zone Lock",
-                    "Unusable Card Zones",
-                    "Selected board slots are sealed and cannot be used.",
-                ),
-                AuraFloodgateKind::SummonLock => (
-                    "Floodgate",
-                    "Summon Restriction Barrier",
-                    "Restricts Special or Normal Summons across the affected zones.",
-                ),
+                AuraFloodgateKind::ZoneLock => {
+                    ("Zone Lock", "Zones Locked", "Locked slots can't be used.")
+                }
+                AuraFloodgateKind::SummonLock => ("Floodgate", "Summon Lock", "Restricts Summons."),
                 AuraFloodgateKind::ActivationLock => (
                     "Floodgate",
-                    "Activation Lock Barrier",
-                    "Prevents activating cards or effects across the locked zones.",
+                    "Activation Lock",
+                    "Cards/effects here can't activate.",
                 ),
                 AuraFloodgateKind::EffectNegate => (
                     "Floodgate",
-                    "Continuous Effect Negation",
-                    "Negates face-up card effects across the affected zone (cards can still activate).",
+                    "Effects Negated",
+                    "Face-up effects negated (can still activate).",
                 ),
-                AuraFloodgateKind::BanishLock => (
-                    "Floodgate",
-                    "Banish / GY Lockdown",
-                    "Prevents banishing or moving cards out of the affected zone.",
-                ),
-                AuraFloodgateKind::AttackLock => (
-                    "Floodgate",
-                    "Attack Restriction Barrier",
-                    "Prevents monsters in the affected zone from declaring attacks.",
-                ),
+                AuraFloodgateKind::BanishLock => {
+                    ("Floodgate", "Banish Lock", "Cards can't be banished.")
+                }
+                AuraFloodgateKind::AttackLock => {
+                    ("Floodgate", "Attack Lock", "Monsters can't attack.")
+                }
                 AuraFloodgateKind::MaterialLock => (
                     "Floodgate",
-                    "Material Usage Restriction",
-                    "Prevents affected cards from being used as Summon Material.",
+                    "Material Lock",
+                    "Can't be used as Summon Material.",
                 ),
                 AuraFloodgateKind::GenericFloodgate => (
                     "Floodgate",
-                    "Continuous Floodgate Lock",
-                    "Enforces an active board-wide restriction while face-up.",
+                    "Floodgate",
+                    "Active restriction while face-up.",
                 ),
             };
             let chip = if lock.kind == AuraFloodgateKind::ZoneLock {
-                format!("Zone Lock: {zone_tag}")
+                if total_locked_slots > 0 {
+                    let count = total_locked_slots.min(5);
+                    format!("Zone Lock ({chip_zone_base} ×{count})")
+                } else {
+                    format!("Zone Lock ({chip_zone_base})")
+                }
             } else {
-                format!("{}: {zone_tag}", floodgate_short_badge(lock.kind))
+                format!("{t} ({chip_zone_base})")
             };
             (bl, "step-badge-aura-lock", t, d, chip)
         };
@@ -713,18 +747,21 @@ pub fn build_aura_summary_items(state: &BoardAuraState) -> Vec<AuraSummaryItem> 
             }
         }
         let is_single = shield.scope == AuraScope::SingleCard;
-        let zone_tag = match shield.target {
+        let is_linked = matches!(shield.scope, AuraScope::LinkedSlots(_));
+        let mut zone_tag = match shield.target {
             AuraShieldTarget::PlayerLp => format_lp_tag_for_sides(&sides_buf[..sides_len]),
             AuraShieldTarget::Zone(z) => {
-                if is_single {
-                    if shield.on_emz && z == DuelZone::MonsterZone {
-                        "1 Card (Extra Monster Zone)".to_string()
+                if is_linked {
+                    let linked_sides = &sides_buf[..sides_len];
+                    if linked_sides.len() == 2 {
+                        "Both Linked Zones".to_string()
+                    } else if linked_sides.first() == Some(&BoardSide::Opponent) {
+                        "Opp Linked Zones".to_string()
                     } else {
-                        format!(
-                            "1 Card ({})",
-                            format_zone_tag_for_sides(&sides_buf[..sides_len], z)
-                        )
+                        "Your Linked Zones".to_string()
                     }
+                } else if is_single && shield.on_emz && z == DuelZone::MonsterZone {
+                    "Your EMZ".to_string()
                 } else {
                     format_zone_tag_for_sides(&sides_buf[..sides_len], z)
                 }
@@ -736,88 +773,87 @@ pub fn build_aura_summary_items(state: &BoardAuraState) -> Vec<AuraSummaryItem> 
         ) = if shield.flags_mask.count_ones() > 1 {
             let mut names: Vec<&'static str> = Vec::with_capacity(4);
             let mut clauses: Vec<&'static str> = Vec::with_capacity(4);
+            let has_fx_destroy =
+                (shield.flags_mask & protection_bit(AuraProtectionKind::DestructionImmune)) != 0;
+            let has_btl_destroy =
+                (shield.flags_mask & protection_bit(AuraProtectionKind::BattleIndestructible)) != 0;
             let ordered = [
                 (
                     AuraProtectionKind::Unaffected,
                     "Unaffected",
-                    if is_single {
-                        "is unaffected by other card effects"
-                    } else {
-                        "are unaffected by other card effects"
-                    },
+                    "unaffected by other effects",
                 ),
                 (
                     AuraProtectionKind::DestructionReplacement,
-                    "Destruction Replacement",
-                    "intercepts destruction with a replacement action",
+                    "Destroy Replace",
+                    "replaces destruction",
                 ),
                 (
                     AuraProtectionKind::TargetImmune,
-                    "Targeting",
-                    "cannot be targeted by card effects",
+                    "Untargetable",
+                    "can't be targeted",
                 ),
                 (
                     AuraProtectionKind::DestructionImmune,
-                    "Effect Destruction",
-                    "cannot be destroyed by card effects",
+                    "No Effect Destroy",
+                    "can't be destroyed by effects",
                 ),
                 (
                     AuraProtectionKind::BattleIndestructible,
-                    "Battle",
-                    "cannot be destroyed by battle",
+                    "No Battle Destroy",
+                    "can't be destroyed by battle",
                 ),
                 (
                     AuraProtectionKind::AttackTargetImmune,
-                    "Attack-Target",
-                    "cannot be targeted for attacks",
+                    "Can't Be Attacked",
+                    "can't be attacked",
                 ),
                 (
                     AuraProtectionKind::BanishImmune,
-                    "Banish",
-                    "cannot be banished by card effects",
+                    "No Banish",
+                    "can't be banished",
                 ),
                 (
                     AuraProtectionKind::TributeImmune,
-                    "Tribute",
-                    "cannot be Tributed",
+                    "No Tribute",
+                    "can't be Tributed",
                 ),
                 (
                     AuraProtectionKind::ControlSwitchImmune,
-                    "Control Lock",
-                    "cannot switch control",
+                    "No Ctrl Switch",
+                    "control can't switch",
                 ),
                 (
                     AuraProtectionKind::DamagePrevention,
-                    "LP Damage",
-                    "prevents incoming LP damage",
+                    "0 Damage",
+                    "prevents LP damage",
                 ),
             ];
             for (kind, name, clause) in ordered {
                 if (shield.flags_mask & protection_bit(kind)) != 0 {
+                    if kind == AuraProtectionKind::DestructionImmune && has_btl_destroy {
+                        names.push("No Effect/Battle Destroy");
+                        clauses.push("can't be destroyed by battle/effects");
+                        continue;
+                    }
+                    if kind == AuraProtectionKind::BattleIndestructible && has_fx_destroy {
+                        continue;
+                    }
                     names.push(name);
                     clauses.push(clause);
                 }
             }
-            let joined_names = names.join(" • ");
-            let subject = if is_single {
-                "This card"
-            } else {
-                "Protected cards"
-            };
-            let joined_clauses = match clauses.len() {
-                0 => String::new(),
-                1 => format!("{subject} {}.", clauses[0]),
-                2 => format!("{subject} {} and {}.", clauses[0], clauses[1]),
-                _ => {
-                    let last = clauses.pop().unwrap_or("");
-                    format!("{subject} {}, and {last}.", clauses.join(", "))
+            let title = names.join(" • ");
+            let mut joined_clauses = clauses.join("; ");
+            if let Some(first_byte) = joined_clauses.as_bytes().first().copied() {
+                if first_byte.is_ascii_lowercase() {
+                    // Safe because we checked ASCII lowercase on byte 0.
+                    unsafe {
+                        joined_clauses.as_bytes_mut()[0] = first_byte.to_ascii_uppercase();
+                    }
                 }
-            };
-            let title = if is_single {
-                format!("Single-Card Combined Protection ({joined_names})")
-            } else {
-                format!("Combined Protection Aegis ({joined_names})")
-            };
+                joined_clauses.push('.');
+            }
             (
                 std::borrow::Cow::Owned(title),
                 std::borrow::Cow::Owned(joined_clauses),
@@ -825,160 +861,53 @@ pub fn build_aura_summary_items(state: &BoardAuraState) -> Vec<AuraSummaryItem> 
         } else {
             let (t, d) = match shield.primary_kind {
                 AuraProtectionKind::Unaffected => {
-                    if is_single {
-                        (
-                            "Single-Card Immunity Aura",
-                            "This card is unaffected by other card effects.",
-                        )
-                    } else {
-                        (
-                            "Unaffected Immunity Aura",
-                            "Protected cards are unaffected by other card effects.",
-                        )
-                    }
+                    ("Unaffected", "Unaffected by other card effects.")
                 }
-                AuraProtectionKind::DestructionReplacement => {
-                    if is_single {
-                        (
-                            "Single-Card Destruction Replacement",
-                            "Intercepts this card's destruction by applying an alternative action.",
-                        )
-                    } else {
-                        (
-                            "Destruction Replacement Shield",
-                            "Intercepts destruction by applying an alternative replacement action.",
-                        )
-                    }
-                }
+                AuraProtectionKind::DestructionReplacement => (
+                    "Destruction Replacement",
+                    "Replaces destruction with another action.",
+                ),
                 AuraProtectionKind::TargetImmune => {
-                    if is_single {
-                        (
-                            "Single-Card Targeting Protection",
-                            "This card cannot be targeted by card effects.",
-                        )
-                    } else {
-                        (
-                            "Targeting Protection Aegis",
-                            "Protected cards cannot be targeted by card effects.",
-                        )
-                    }
+                    ("Can't Be Targeted", "Can't be targeted by card effects.")
                 }
-                AuraProtectionKind::DestructionImmune => {
-                    if is_single {
-                        (
-                            "Single-Card Destruction Shield",
-                            "This card cannot be destroyed by card effects.",
-                        )
-                    } else {
-                        (
-                            "Effect Destruction Shield",
-                            "Protected cards cannot be destroyed by card effects.",
-                        )
-                    }
-                }
-                AuraProtectionKind::BattleIndestructible => {
-                    if is_single {
-                        (
-                            "Single-Card Battle Immunity",
-                            "This monster cannot be destroyed by battle.",
-                        )
-                    } else {
-                        (
-                            "Battle Immunity Shield",
-                            "Protected monsters cannot be destroyed by battle.",
-                        )
-                    }
-                }
+                AuraProtectionKind::DestructionImmune => (
+                    "Can't Be Destroyed (Effects)",
+                    "Can't be destroyed by card effects.",
+                ),
+                AuraProtectionKind::BattleIndestructible => (
+                    "Can't Be Destroyed (Battle)",
+                    "Can't be destroyed by battle.",
+                ),
                 AuraProtectionKind::AttackTargetImmune => {
-                    if is_single {
-                        (
-                            "Single-Card Attack-Target Shield",
-                            "Monsters cannot target this card for attacks.",
-                        )
-                    } else {
-                        (
-                            "Attack-Target Protection",
-                            "Opponent's monsters cannot target protected monsters for attacks.",
-                        )
-                    }
+                    ("Can't Be Attacked", "Can't be targeted for attacks.")
                 }
                 AuraProtectionKind::BanishImmune => {
-                    if is_single {
-                        (
-                            "Single-Card Banish Immunity",
-                            "This card cannot be banished by card effects.",
-                        )
-                    } else {
-                        (
-                            "Banish Immunity Shield",
-                            "Protected cards cannot be banished by card effects.",
-                        )
-                    }
+                    ("Can't Be Banished", "Can't be banished by card effects.")
                 }
-                AuraProtectionKind::TributeImmune => {
-                    if is_single {
-                        (
-                            "Single-Card Tribute Immunity",
-                            "This card cannot be Tributed.",
-                        )
-                    } else {
-                        (
-                            "Tribute Immunity Shield",
-                            "Protected monsters cannot be Tributed.",
-                        )
-                    }
-                }
+                AuraProtectionKind::TributeImmune => ("Can't Be Tributed", "Can't be Tributed."),
                 AuraProtectionKind::ControlSwitchImmune => {
-                    if is_single {
-                        (
-                            "Single-Card Control Lock",
-                            "Control of this card cannot switch.",
-                        )
-                    } else {
-                        (
-                            "Control-Switch Immunity",
-                            "Control of protected monsters cannot switch.",
-                        )
-                    }
+                    ("Can't Switch Control", "Control can't switch.")
                 }
-                AuraProtectionKind::DamagePrevention => (
-                    "LP Damage Prevention Barrier",
-                    "Prevents incoming battle or effect damage to Life Points.",
-                ),
+                AuraProtectionKind::DamagePrevention => {
+                    ("0 Damage", "Prevents battle/effect LP damage.")
+                }
             };
             (std::borrow::Cow::Borrowed(t), std::borrow::Cow::Borrowed(d))
         };
-        let is_linked = matches!(shield.scope, AuraScope::LinkedSlots(_));
-        let short_kind = combined_protection_badge(
-            shield.primary_kind,
-            shield.flags_mask,
-            AuraScope::EntireZone,
-        );
-        let zone_tag = if is_linked {
-            let linked_sides = &sides_buf[..sides_len];
-            if linked_sides.len() == 2 {
-                "Both Linked Monster Zones".to_string()
-            } else if linked_sides.first() == Some(&BoardSide::Opponent) {
-                "Opp Linked Monster Zones".to_string()
-            } else {
-                "Your Linked Monster Zones".to_string()
-            }
-        } else {
-            zone_tag
-        };
+        let chip_kind = protection_chip_kind(shield.primary_kind, shield.flags_mask);
         let mut chip_label = match shield.target {
-            AuraShieldTarget::PlayerLp => format!("LP Shield: 0 DMG ({zone_tag})"),
-            AuraShieldTarget::Zone(_) => {
+            AuraShieldTarget::PlayerLp => format!("0 Damage ({zone_tag})"),
+            AuraShieldTarget::Zone(z) => {
                 if is_single {
-                    format!("This Card: {short_kind}")
+                    chip_kind.into_owned()
                 } else if is_linked {
-                    format!("Linked: {short_kind}")
+                    format!("Linked: {chip_kind}")
                 } else {
-                    format!("{short_kind}: {zone_tag}")
+                    let chip_zone = format_chip_zone_tag_for_sides(&sides_buf[..sides_len], z);
+                    format!("{chip_kind} ({chip_zone})")
                 }
             }
         };
-        let mut zone_tag = zone_tag;
         if let Some(exp) = shield.duration_expiry.filter(|d| d.is_temporary()) {
             let dur = format_aura_duration_label(exp);
             zone_tag.push_str(" • ");
@@ -989,10 +918,8 @@ pub fn build_aura_summary_items(state: &BoardAuraState) -> Vec<AuraSummaryItem> 
         items.push(AuraSummaryItem {
             badge_label: if shield.target == AuraShieldTarget::PlayerLp {
                 "LP Shield"
-            } else if is_single {
-                "1-Card Shield"
             } else if is_linked {
-                "Linked Shield"
+                "Linked"
             } else {
                 "Protection"
             },
@@ -1008,58 +935,58 @@ pub fn build_aura_summary_items(state: &BoardAuraState) -> Vec<AuraSummaryItem> 
     for &rule in &state.rule_modifiers {
         let (title, detail, zone_tag, chip_label) = match rule {
             AuraRuleModifierKind::Unrespondable => (
-                "Unrespondable Chain Lock",
-                "Cards or effects cannot be activated in response to this activation.",
-                "Center Stage • Chain",
-                "Rule: Unrespondable",
+                "Unrespondable",
+                "Opponent can't chain in response.",
+                "Chain",
+                "Unrespondable",
             ),
             AuraRuleModifierKind::NegationImmune => (
-                "Negation Immunity",
-                "Activation or effect cannot be negated.",
-                "Center Stage • Chain",
-                "Rule: Cannot Be Negated",
+                "Can't Be Negated",
+                "Activation/effect can't be negated.",
+                "Chain",
+                "Can't Be Negated",
             ),
             AuraRuleModifierKind::ExtraNormalSummon => (
-                "Extra Normal Summon (+1 NS)",
-                "Grants an additional Normal Summon/Set this turn.",
+                "+1 Normal Summon",
+                "Extra Normal Summon/Set.",
                 "Your Monster Zone",
-                "Rule: +1 Normal Summon",
+                "+1 Normal Summon",
             ),
             AuraRuleModifierKind::TrapFromHand => (
-                "Fast-Track Hand Trap Activation",
-                "Can be activated directly from your hand under its condition.",
-                "Your Hand → S/T Zone",
-                "Rule: Activate Trap from Hand",
+                "Trap from Hand",
+                "Activate from hand.",
+                "Hand → S/T",
+                "Trap from Hand",
             ),
             AuraRuleModifierKind::SpellFromHand => (
-                "Fast-Track Hand Spell Activation",
-                "Can activate Spell Cards directly from your hand under its condition.",
-                "Your Hand → S/T Zone",
-                "Rule: Activate Spell from Hand",
+                "Spell from Hand",
+                "Activate Spells from hand.",
+                "Hand → S/T",
+                "Spell from Hand",
             ),
             AuraRuleModifierKind::TrapSetTurn => (
-                "Same-Turn Set Trap Activation",
-                "Allows activating a Trap Card the same turn it was Set.",
-                "Your Spell & Trap Zone",
-                "Rule: Set-Turn Trap Activation",
+                "Set-Turn Trap",
+                "Activate Trap the turn it's Set.",
+                "Your S/T Zone",
+                "Set-Turn Trap",
             ),
             AuraRuleModifierKind::HandReveal(BoardSide::Opponent) => (
-                "Revealed Hand Aura",
-                "Your opponent must keep their hand revealed.",
+                "Opp Hand Revealed",
+                "Plays with hand revealed.",
                 "Opp Hand",
-                "Rule: Opp Hand Revealed",
+                "Opp Hand Revealed",
             ),
             AuraRuleModifierKind::HandReveal(BoardSide::Player) => (
-                "Revealed Hand Aura",
-                "You must keep your hand revealed.",
+                "Your Hand Revealed",
+                "Plays with hand revealed.",
                 "Your Hand",
-                "Rule: Your Hand Revealed",
+                "Your Hand Revealed",
             ),
             AuraRuleModifierKind::CostExemption => (
-                "Activation Cost Exemption",
-                "Activations do not require paying LP or discarding costs.",
-                "Your Spell & Trap Zone",
-                "Rule: Cost Exempt",
+                "No Activation Cost",
+                "No cost required to activate.",
+                "Your S/T Zone",
+                "No Cost",
             ),
         };
         let (zone_tag, chip_label) = match state
@@ -1091,17 +1018,22 @@ pub fn build_aura_summary_items(state: &BoardAuraState) -> Vec<AuraSummaryItem> 
 
     // 5. Self-Activation Origin Beacons
     for &origin in &state.origin_beacons {
+        let (title, chip_label) = match origin {
+            SelfOriginKind::Hand => ("Activates from Hand", "From Hand"),
+            SelfOriginKind::Gy => ("Activates from GY", "From GY"),
+            SelfOriginKind::Banished => ("Activates from Banished", "From Banished"),
+            SelfOriginKind::Deck => ("Activates from Deck", "From Deck"),
+            SelfOriginKind::ExtraDeck => ("Activates from Extra", "From Extra"),
+            SelfOriginKind::Field => ("Activates from Field", "From Field"),
+        };
         let zone_tag = format_zone_tag_for_sides(&[BoardSide::Player], origin.duel_zone());
-        let chip_label = format!("Origin: {zone_tag}");
         items.push(AuraSummaryItem {
             badge_label: "Origin",
             badge_class: "step-badge-aura-origin",
-            title: std::borrow::Cow::Borrowed("Self-Activation Origin Zone"),
-            detail: std::borrow::Cow::Borrowed(
-                "This card activates or triggers directly from this zone.",
-            ),
+            title: std::borrow::Cow::Borrowed(title),
+            detail: std::borrow::Cow::Borrowed("Triggers or activates here."),
             zone_tag,
-            chip_label,
+            chip_label: chip_label.to_string(),
         });
     }
 
@@ -2519,7 +2451,7 @@ pub fn layout_board_aura_overlays_with_pulses(
             AuraRuleModifierKind::Unrespondable => {
                 let (ux, uy, r) =
                     unrespondable_layout(chain_link_active, center_stage, emz_aura_active);
-                (ux, uy, r, "UNRESPONDABLE", "NO CHAIN RESPONSE", "#FB7185")
+                (ux, uy, r, "UNRESPONDABLE", "NO RESPONSE", "#FB7185")
             }
             AuraRuleModifierKind::NegationImmune => {
                 let (ux, uy, r) = negation_immune_layout(
@@ -2528,7 +2460,7 @@ pub fn layout_board_aura_overlays_with_pulses(
                     emz_aura_active,
                     has_unrespondable,
                 );
-                (ux, uy, r, "NO NEGATE", "CANNOT BE NEGATED", "#38BDF8")
+                (ux, uy, r, "NO NEGATE", "ACTIVATION / EFFECT", "#38BDF8")
             }
             AuraRuleModifierKind::ExtraNormalSummon => {
                 let mz = board_zone_spec(BoardSide::Player, DuelZone::MonsterZone);
@@ -2540,14 +2472,7 @@ pub fn layout_board_aura_overlays_with_pulses(
                 );
                 let uy = mz.slot_cy;
                 let r = BadgeRect::from_center(ux, uy, 62, 54);
-                (
-                    ux,
-                    uy,
-                    r,
-                    "NS +1 • EXTRA SUMMON",
-                    "+1 NORMAL SUMMON",
-                    "#FBBF24",
-                )
+                (ux, uy, r, "+1 NORMAL SUMMON", "EXTRA SUMMON/SET", "#FBBF24")
             }
             AuraRuleModifierKind::TrapFromHand => {
                 let st = board_zone_spec(BoardSide::Player, DuelZone::SpellTrapZone);
@@ -2564,14 +2489,7 @@ pub fn layout_board_aura_overlays_with_pulses(
                 );
                 let uy = st.slot_cy;
                 let r = BadgeRect::from_center(ux, uy, 58, 52);
-                (
-                    ux,
-                    uy,
-                    r,
-                    "ACTIVATE FROM HAND",
-                    "FAST-TRACK TRAP",
-                    "#EC4899",
-                )
+                (ux, uy, r, "TRAP FROM HAND", "ACTIVATE FROM HAND", "#EC4899")
             }
             AuraRuleModifierKind::SpellFromHand => {
                 let st = board_zone_spec(BoardSide::Player, DuelZone::SpellTrapZone);
@@ -2592,8 +2510,8 @@ pub fn layout_board_aura_overlays_with_pulses(
                     ux,
                     uy,
                     r,
-                    "FAST-TRACK SPELL",
-                    "ACTIVATE SPELL FROM HAND",
+                    "SPELL FROM HAND",
+                    "ACTIVATE FROM HAND",
                     "#10B981",
                 )
             }
@@ -2618,7 +2536,7 @@ pub fn layout_board_aura_overlays_with_pulses(
                     BoardSide::Opponent => "OPP HAND REVEALED",
                     BoardSide::Player => "YOUR HAND REVEALED",
                 };
-                (ux, uy, r, badge, "KEEP HAND REVEALED", "#38BDF8")
+                (ux, uy, r, badge, "KEEP REVEALED", "#38BDF8")
             }
             AuraRuleModifierKind::CostExemption => {
                 let st = board_zone_spec(BoardSide::Player, DuelZone::SpellTrapZone);
@@ -4856,7 +4774,7 @@ pub(crate) mod tests {
                 .find(|s| s.side == BoardSide::Player && s.zone == DuelZone::MonsterZone)
                 .expect("Number F0 Step 2 must lay out Player MonsterZone SingleCard shield");
             assert_eq!(player_sh.scope, AuraScope::SingleCard);
-            assert_eq!(player_sh.badge_text, "THIS CARD: DESTROY REPLACE");
+            assert_eq!(player_sh.badge_text, "DESTROY REPLACE");
             assert!(player_sh.show_badge);
             assert!(
                 geom.shields.iter().all(|s| s.side != BoardSide::Opponent),
@@ -5357,7 +5275,7 @@ pub(crate) mod tests {
 
             assert_eq!(geom.shields.len(), 1);
             assert_eq!(geom.shields[0].scope, AuraScope::SingleCard);
-            assert_eq!(geom.shields[0].badge_text, "THIS CARD: NO TARGET • DESTROY");
+            assert_eq!(geom.shields[0].badge_text, "NO TARGET • DESTROY");
             assert_eq!(
                 geom.zone_moods[zone_mood_index(BoardSide::Player, DuelZone::MonsterZone)],
                 AuraZoneMood::None,
@@ -5367,8 +5285,8 @@ pub(crate) mod tests {
             assert!(
                 summaries
                     .iter()
-                    .any(|it| it.chip_label == "This Card: NO TARGET • DESTROY"),
-                "Dragoon status chip must specify single-card target+destroy, got {summaries:?}"
+                    .any(|it| it.chip_label == "Can't Target • Destroy"),
+                "Dragoon status chip must specify target+destroy, got {summaries:?}"
             );
         }
 
@@ -5387,7 +5305,7 @@ pub(crate) mod tests {
 
             assert_eq!(geom.locks.len(), 1);
             assert_eq!(geom.locks[0].scope, AuraScope::SingleCard);
-            assert_eq!(geom.locks[0].badge_text, "THIS CARD: NO ATTACK");
+            assert_eq!(geom.locks[0].badge_text, "NO ATTACK");
             assert_eq!(
                 geom.zone_moods[zone_mood_index(BoardSide::Player, DuelZone::MonsterZone)],
                 AuraZoneMood::None,
@@ -5432,7 +5350,7 @@ pub(crate) mod tests {
             assert!(
                 summaries
                     .iter()
-                    .any(|it| it.chip_label == "LP Shield: 0 DMG (Your LP) • This Battle"),
+                    .any(|it| it.chip_label == "0 Damage (Your LP) • This Battle"),
                 "Kuriboh LP shield chip must include '• This Battle' duration tag, got {summaries:?}"
             );
         }
@@ -5512,19 +5430,19 @@ pub(crate) mod tests {
                 "Double Summon",
                 CardType::SPELL,
                 "You can conduct 2 Normal Summons/Sets this turn, not just 1.",
-                "Rule: +1 Normal Summon • This Turn",
+                "+1 Normal Summon • This Turn",
             ),
             (
                 "Temple of the Kings",
                 CardType::SPELL | CardType::CONTINUOUS,
                 "You can activate 1 Trap Card the turn it was Set.",
-                "Rule: Set-Turn Trap Activation",
+                "Set-Turn Trap",
             ),
             (
                 "Super Polymerization",
                 CardType::SPELL | CardType::QUICKPLAY,
                 "Discard 1 card; Fusion Summon 1 Fusion Monster from your Extra Deck, using monsters from either field as material. Neither player can activate cards or effects in response to this card's activation.",
-                "Rule: Unrespondable",
+                "Unrespondable",
             ),
         ] {
             let (doc, gist, steps) = compile_with_gist(name, desc, ct);
@@ -5551,8 +5469,8 @@ pub(crate) mod tests {
             assert!(
                 summaries
                     .iter()
-                    .any(|it| it.chip_label == "NO BANISH: Both Banished Zones"),
-                "Symmetric Banish lock must say 'Both Banished Zones', got {summaries:?}"
+                    .any(|it| it.chip_label == "Banish Lock (Both Banished Zones)"),
+                "Symmetric Banish lock must say 'Banish Lock (Both Banished Zones)', got {summaries:?}"
             );
         }
 
@@ -5569,8 +5487,8 @@ pub(crate) mod tests {
             assert!(
                 summaries
                     .iter()
-                    .any(|it| it.chip_label == "Rule: Activate Spell from Hand"),
-                "Runick Fountain must render 'Rule: Activate Spell from Hand', got {summaries:?}"
+                    .any(|it| it.chip_label == "Spell from Hand"),
+                "Runick Fountain must render 'Spell from Hand', got {summaries:?}"
             );
             let mut placed = Vec::new();
             pre_reserve_aura_vfx_obstacles(&aura, false, None, &mut placed);
@@ -5579,8 +5497,8 @@ pub(crate) mod tests {
                 geom.rule_modifiers
                     .iter()
                     .any(|r| r.kind == AuraRuleModifierKind::SpellFromHand
-                        && r.badge_text == "FAST-TRACK SPELL"),
-                "Runick Fountain must lay out FAST-TRACK SPELL rule modifier, got {:?}",
+                        && r.badge_text == "SPELL FROM HAND"),
+                "Runick Fountain must lay out SPELL FROM HAND rule modifier, got {:?}",
                 geom.rule_modifiers
             );
         }
@@ -5617,7 +5535,7 @@ pub(crate) mod tests {
             assert!(geom
                 .locks
                 .iter()
-                .any(|l| l.on_emz && l.badge_text == "THIS CARD: NO MATERIAL"));
+                .any(|l| l.on_emz && l.badge_text == "NO MATERIAL"));
             assert!(geom.shields.iter().any(|s| {
                 s.zone == DuelZone::MonsterZone
                     && s.scope == AuraScope::LinkedSlots((1 << 0) | (1 << 2))
@@ -5823,11 +5741,11 @@ pub(crate) mod tests {
             );
             let linked_chips = build_aura_summary_items(&aura)
                 .into_iter()
-                .filter(|it| it.chip_label == "Linked: INDESTRUCTIBLE")
+                .filter(|it| it.chip_label == "Linked: No Effect Destroy")
                 .count();
             assert_eq!(
                 linked_chips, 1,
-                "Must emit exactly 1 Linked: INDESTRUCTIBLE chip"
+                "Must emit exactly 1 Linked: No Effect Destroy chip"
             );
         }
 
@@ -6423,16 +6341,16 @@ pub(crate) mod tests {
             pre_reserve_aura_vfx_obstacles(&aura, false, None, &mut placed);
             let geom = layout_board_aura_overlays(&aura, false, None, &obstacles, &mut placed);
             assert!(
-                geom.shields.iter().any(|s| s.badge_text == "BANISH IMMUNE"),
-                "BanishImmune shield must label 'BANISH IMMUNE', got {:?}",
+                geom.shields.iter().any(|s| s.badge_text == "NO BANISH"),
+                "BanishImmune shield must label 'NO BANISH', got {:?}",
                 geom.shields
             );
             let summaries = build_aura_summary_items(&aura);
             assert!(
                 summaries
                     .iter()
-                    .any(|s| s.chip_label == "BANISH IMMUNE: Your Monster Zone"),
-                "BanishImmune summary must emit 'BANISH IMMUNE: Your Monster Zone', got {summaries:?}"
+                    .any(|s| s.chip_label == "No Banish (Your Monster Zone)"),
+                "BanishImmune summary must emit 'No Banish (Your Monster Zone)', got {summaries:?}"
             );
         }
 
@@ -6450,7 +6368,7 @@ pub(crate) mod tests {
             assert!(
                 geom.shields
                     .iter()
-                    .any(|s| s.badge_text == "THIS CARD: NO TARGET • TRIBUTE"),
+                    .any(|s| s.badge_text == "NO TARGET • TRIBUTE"),
                 "Darkest Diabolos must combine Target+Tribute badge, got {:?}",
                 geom.shields
             );
@@ -6471,9 +6389,9 @@ pub(crate) mod tests {
                 geom.rule_modifiers.iter().any(|r| {
                     r.kind == AuraRuleModifierKind::NegationImmune
                         && r.badge_text == "NO NEGATE"
-                        && r.subtitle == "CANNOT BE NEGATED"
+                        && r.subtitle == "ACTIVATION / EFFECT"
                 }),
-                "Avida must lay out NO NEGATE / CANNOT BE NEGATED medallion, got {:?}",
+                "Avida must lay out NO NEGATE / ACTIVATION / EFFECT medallion, got {:?}",
                 geom.rule_modifiers
             );
             assert!(
@@ -6486,10 +6404,8 @@ pub(crate) mod tests {
             );
             let summaries = build_aura_summary_items(&aura);
             assert!(
-                summaries
-                    .iter()
-                    .any(|s| s.chip_label == "Rule: Cannot Be Negated"),
-                "Avida summary must emit 'Rule: Cannot Be Negated', got {summaries:?}"
+                summaries.iter().any(|s| s.chip_label == "Can't Be Negated"),
+                "Avida summary must emit 'Can't Be Negated', got {summaries:?}"
             );
         }
 
@@ -6522,7 +6438,7 @@ pub(crate) mod tests {
             assert!(
                 summaries
                     .iter()
-                    .any(|s| s.chip_label == "Rule: Opp Hand Revealed"),
+                    .any(|s| s.chip_label == "Opp Hand Revealed"),
                 "The Eye of Truth summary must emit 'Rule: Opp Hand Revealed', got {summaries:?}"
             );
         }
@@ -6551,7 +6467,7 @@ pub(crate) mod tests {
             assert!(
                 summaries
                     .iter()
-                    .any(|s| s.chip_label == "Rule: +1 Normal Summon • This Turn"),
+                    .any(|s| s.chip_label == "+1 Normal Summon • This Turn"),
                 "Double Summon summary must append '• This Turn', got {summaries:?}"
             );
         }
@@ -6668,12 +6584,12 @@ pub(crate) mod tests {
             let items = build_aura_summary_items(&aura);
             assert!(
                 items.iter().any(|it| {
-                    it.title.contains("Targeting")
-                        && it.title.contains("Effect Destruction")
+                    it.title.contains("Untargetable")
+                        && it.title.contains("Effect")
                         && it.title.contains("Battle")
-                        && it.zone_tag.contains("Extra Monster Zone")
+                        && it.zone_tag.contains("EMZ")
                 }),
-                "Borrelend Dragon HUD summary must list all 3 immunities and Extra Monster Zone, got {items:?}"
+                "Borrelend Dragon HUD summary must list all 3 immunities and EMZ, got {items:?}"
             );
         }
         {
@@ -6685,10 +6601,7 @@ pub(crate) mod tests {
             );
             let aura = extract_board_aura_state(Some(&doc), Some(&gist), &steps, Some(ct), (0, 0));
             assert_eq!(aura.shields.len(), 1);
-            assert_eq!(
-                shield_badge_label(&aura.shields[0]),
-                "THIS CARD: NO BATTLE • TRIBUTE"
-            );
+            assert_eq!(shield_badge_label(&aura.shields[0]), "NO BATTLE • TRIBUTE");
             let items = build_aura_summary_items(&aura);
             assert!(
                 items
@@ -6783,30 +6696,14 @@ pub(crate) mod tests {
             let battle_ctrl = protection_bit(AuraProtectionKind::BattleIndestructible)
                 | protection_bit(AuraProtectionKind::ControlSwitchImmune);
             assert_eq!(
-                combined_protection_badge(
-                    AuraProtectionKind::BattleIndestructible,
-                    battle_ctrl,
-                    AuraScope::SingleCard
-                ),
-                "THIS CARD: NO BATTLE • CTRL"
-            );
-            assert_eq!(
-                combined_protection_badge(
-                    AuraProtectionKind::BattleIndestructible,
-                    battle_ctrl,
-                    AuraScope::EntireZone
-                ),
+                combined_protection_badge(AuraProtectionKind::BattleIndestructible, battle_ctrl),
                 "NO BATTLE • CTRL"
             );
             let trib_ctrl = protection_bit(AuraProtectionKind::TributeImmune)
                 | protection_bit(AuraProtectionKind::ControlSwitchImmune);
             assert_eq!(
-                combined_protection_badge(
-                    AuraProtectionKind::TributeImmune,
-                    trib_ctrl,
-                    AuraScope::SingleCard
-                ),
-                "THIS CARD: NO TRIBUTE • CTRL"
+                combined_protection_badge(AuraProtectionKind::TributeImmune, trib_ctrl),
+                "NO TRIBUTE • CTRL"
             );
             let ct = CardType::MONSTER | CardType::EFFECT;
             let (doc, gist, steps) = compile_with_gist(
@@ -6830,8 +6727,8 @@ pub(crate) mod tests {
             assert!(
                 geom.shields
                     .iter()
-                    .any(|s| s.badge_text == "THIS CARD: NO BATTLE • CTRL"),
-                "Armed Dragon Thunder LV10 cumulative shield must label 'THIS CARD: NO BATTLE • CTRL', got {:?}",
+                    .any(|s| s.badge_text == "NO BATTLE • CTRL"),
+                "Armed Dragon Thunder LV10 cumulative shield must label 'NO BATTLE • CTRL', got {:?}",
                 geom.shields
             );
         }
@@ -7100,31 +6997,31 @@ pub(crate) mod tests {
                 "Bujinki Ahashima",
                 "2 monsters with the same Level\nCannot be used as Link Material. You can only use each of the following effects of \"Bujinki Ahashima\" once per turn.\n● If this card is Link Summoned: You can Special Summon 2 monsters with the same Level, 1 from your hand and 1 from your GY, but negate their effects, and immediately after this effect resolves, Xyz Summon 1 Xyz Monster using those 2 monsters only.\n● If an Xyz Monster this card points to activates an effect by detaching material(s) (except during the Damage Step): You can target 1 Spell/Trap your opponent controls; destroy it.",
                 0,
-                "1 Card (Extra Monster Zone)",
+                "Your EMZ",
             ),
             (
                 "Platinum Gadget",
                 "2 Machine monsters\nCannot be used as Link Material the turn it is Link Summoned. During your Main Phase: You can Special Summon 1 Level 4 or lower Machine monster from your hand to your zone this card points to. If this card is destroyed by battle or card effect: You can Special Summon 1 Level 4 \"Gadget\" monster from your Deck. You can only use each effect of \"Platinum Gadget\" once per turn.",
                 0,
-                "1 Card (Extra Monster Zone) • This Turn",
+                "Your EMZ • This Turn",
             ),
             (
                 "Gravity Controller",
                 "1 non-Link Monster in an Extra Monster Zone\nCannot be used as Link Material the turn it is Link Summoned. This card in the Extra Monster Zone cannot be destroyed by battle with a monster in the Main Monster Zone. At the start of the Damage Step, if this card battles an opponent's monster in the Extra Monster Zone: You can return both that opponent's monster and this card to the Deck.",
                 0,
-                "1 Card (Extra Monster Zone) • This Turn",
+                "Your EMZ • This Turn",
             ),
             (
                 "Raidraptor - Wise Strix",
                 "2 DARK Winged Beast monsters\nIf this card is Link Summoned: You can Special Summon 1 Level 4 DARK Winged Beast monster from your Deck in Defense Position, but negate its effects, also it cannot be used as Link Material. If your \"Raidraptor\" Xyz Monster's effect is activated: Set 1 \"Rank-Up-Magic\" Spell directly from your Deck, and if it is a Quick-Play Spell, it can be activated this turn. You can only use each effect of \"Raidraptor - Wise Strix\" once per turn.",
                 0,
-                "1 Card (Your Monster Zone)",
+                "Your Monster Zone",
             ),
             (
                 "Dragunity Knight - Romulus",
                 "2 Dragon and/or Winged Beast monsters, except Tokens\nIf this card is Link Summoned: You can add 1 \"Dragunity\" Spell/Trap or 1 \"Dragon Ravine\" from your Deck to your hand. If a Dragon monster(s) is Special Summoned from the Extra Deck to a zone this card points to (except during the Damage Step): You can Special Summon 1 Dragon or Winged Beast monster from your hand in Defense Position, but for the rest of this turn, its effects (if any) are negated and it cannot be used as Link Material. You can only use each effect of \"Dragunity Knight - Romulus\" once per turn.",
                 1,
-                "1 Card (Your Monster Zone) • This Turn",
+                "Your Monster Zone • This Turn",
             ),
         ] {
             let (doc, gist, steps) = compile_with_gist(name, desc, link_ct);
@@ -7150,6 +7047,515 @@ pub(crate) mod tests {
                 "{name} lock summary zone_tag mismatch, got {:?}",
                 mat_item.zone_tag
             );
+        }
+    }
+
+    #[test]
+    fn bucket1_concise_aura_summaries_and_semantics_invariants() {
+        const BANNED: &[&str] = &[
+            "Single-Card",
+            "Aegis",
+            "AEGIS",
+            "Fast-Track",
+            "FAST-TRACK",
+            "Lockdown",
+            "Restriction Barrier",
+            "Immunity Aura",
+            "Chain Lock",
+            "Life Points",
+            "shunted",
+            "1 Card (",
+            "THIS CARD: ",
+        ];
+        let obstacles = test_playmat_obstacles(false);
+
+        let check_no_banned = |ctx: &str, text: &str| {
+            for term in BANNED {
+                assert!(
+                    !text.contains(term),
+                    "Bucket 1 banned term {term:?} found in {ctx}: {text:?}"
+                );
+            }
+        };
+        const BANNED_CHIP_ALLCAPS: &[&str] = &[
+            "SELF:",
+            "NO TARGET",
+            "NO SUMMON",
+            "NO BANISH",
+            "NO ATTACK",
+            "NO MATERIAL",
+            "NO ACTIVATE",
+            "NO TRIBUTE",
+            "NO EFFECT",
+            "NO BATTLE",
+            "NO ATK",
+            "NO CTRL",
+            "EFFECTS NEGATED",
+            "DESTROY REPLACE",
+            "ZONE LOCKED",
+            "FLOODGATE",
+            "UNAFFECTED",
+            "LOCKED",
+            "NEGATED",
+        ];
+        let check_chip_style = |ctx: &str, chip: &str| {
+            assert!(
+                chip.matches(':').count() <= 1,
+                "HTML chip_label in {ctx} must never contain double colons: {chip:?}"
+            );
+            for term in BANNED_CHIP_ALLCAPS {
+                assert!(
+                    !chip.contains(term),
+                    "HTML chip_label in {ctx} must not leak ALL-CAPS SVG badge {term:?}: {chip:?}"
+                );
+            }
+        };
+
+        // 1. Exhaustive sweep over all 10 Protection, 8 Floodgate/Self-Lock, 2 Redirect, 9 RuleModifier, 6 Origin variants × all AuraScope variants
+        let scopes = [
+            AuraScope::SingleCard,
+            AuraScope::EntireZone,
+            AuraScope::LinkedSlots((1 << 0) | (1 << 2)),
+        ];
+        let all_protections = [
+            AuraProtectionKind::Unaffected,
+            AuraProtectionKind::TargetImmune,
+            AuraProtectionKind::DestructionImmune,
+            AuraProtectionKind::BattleIndestructible,
+            AuraProtectionKind::AttackTargetImmune,
+            AuraProtectionKind::BanishImmune,
+            AuraProtectionKind::TributeImmune,
+            AuraProtectionKind::ControlSwitchImmune,
+            AuraProtectionKind::DestructionReplacement,
+            AuraProtectionKind::DamagePrevention,
+        ];
+        for &kind in &all_protections {
+            for &scope in &scopes {
+                let mut st = BoardAuraState::default();
+                let target = if kind == AuraProtectionKind::DamagePrevention {
+                    AuraShieldTarget::PlayerLp
+                } else {
+                    AuraShieldTarget::Zone(DuelZone::MonsterZone)
+                };
+                st.upsert_shield(kind, BoardSide::Player, target, scope);
+                let items = build_aura_summary_items(&st);
+                assert_eq!(items.len(), 1);
+                let it = &items[0];
+                check_no_banned("protection badge_label", it.badge_label);
+                check_no_banned("protection title", &it.title);
+                check_no_banned("protection detail", &it.detail);
+                check_no_banned("protection zone_tag", &it.zone_tag);
+                check_no_banned("protection chip_label", &it.chip_label);
+                check_chip_style("protection", &it.chip_label);
+                assert!(
+                    it.title.chars().count() <= 28,
+                    "Single-kind protection title too long ({}): {:?}",
+                    it.title.chars().count(),
+                    it.title
+                );
+                let mut placed = Vec::new();
+                pre_reserve_aura_vfx_obstacles(&st, false, None, &mut placed);
+                let geom = layout_board_aura_overlays(&st, false, None, &obstacles, &mut placed);
+                for s in &geom.shields {
+                    check_no_banned("shield svg badge", s.badge_text);
+                    assert!(
+                        s.badge_text.chars().count() <= 24,
+                        "Single-kind shield SVG badge too wide: {:?}",
+                        s.badge_text
+                    );
+                }
+            }
+        }
+
+        let all_locks = [
+            AuraFloodgateKind::ZoneLock,
+            AuraFloodgateKind::SummonLock,
+            AuraFloodgateKind::ActivationLock,
+            AuraFloodgateKind::EffectNegate,
+            AuraFloodgateKind::BanishLock,
+            AuraFloodgateKind::AttackLock,
+            AuraFloodgateKind::MaterialLock,
+            AuraFloodgateKind::GenericFloodgate,
+        ];
+        for &kind in &all_locks {
+            for is_self_lock in [false, true] {
+                for &scope in &scopes {
+                    let mut st = BoardAuraState::default();
+                    st.upsert_lock(
+                        kind,
+                        BoardSide::Player,
+                        DuelZone::MonsterZone,
+                        is_self_lock,
+                        if kind == AuraFloodgateKind::ZoneLock {
+                            2
+                        } else {
+                            0
+                        },
+                        scope,
+                    );
+                    let items = build_aura_summary_items(&st);
+                    assert_eq!(items.len(), 1);
+                    let it = &items[0];
+                    check_no_banned("lock badge_label", it.badge_label);
+                    check_no_banned("lock title", &it.title);
+                    check_no_banned("lock detail", &it.detail);
+                    check_no_banned("lock zone_tag", &it.zone_tag);
+                    check_no_banned("lock chip_label", &it.chip_label);
+                    check_chip_style("lock", &it.chip_label);
+                    assert!(it.title.chars().count() <= 28);
+                    if is_self_lock {
+                        assert_eq!(it.badge_label, "Self-Lock");
+                    } else {
+                        assert!(matches!(it.badge_label, "Floodgate" | "Zone Lock"));
+                    }
+                    let mut placed = Vec::new();
+                    pre_reserve_aura_vfx_obstacles(&st, false, None, &mut placed);
+                    let geom =
+                        layout_board_aura_overlays(&st, false, None, &obstacles, &mut placed);
+                    for l in &geom.locks {
+                        check_no_banned("lock svg badge", l.badge_text);
+                        assert!(l.badge_text.chars().count() <= 24);
+                    }
+                }
+            }
+        }
+
+        for dest in [AuraRedirectDest::Banished, AuraRedirectDest::Deck] {
+            let mut st = BoardAuraState::default();
+            st.push_redirect(BoardSide::Player, dest);
+            st.push_redirect(BoardSide::Opponent, dest);
+            let items = build_aura_summary_items(&st);
+            assert_eq!(items.len(), 1);
+            let it = &items[0];
+            check_no_banned("redirect title", &it.title);
+            check_no_banned("redirect detail", &it.detail);
+            check_no_banned("redirect zone_tag", &it.zone_tag);
+            check_no_banned("redirect chip_label", &it.chip_label);
+            check_chip_style("redirect", &it.chip_label);
+            assert!(it.title.chars().count() <= 28);
+            match dest {
+                AuraRedirectDest::Banished => {
+                    assert!(it.title.contains("Banish") && it.chip_label.contains("Banish"));
+                }
+                AuraRedirectDest::Deck => {
+                    assert!(it.title.contains("Deck") && it.chip_label.contains("Deck"));
+                }
+            }
+        }
+
+        let all_rules = [
+            AuraRuleModifierKind::Unrespondable,
+            AuraRuleModifierKind::NegationImmune,
+            AuraRuleModifierKind::ExtraNormalSummon,
+            AuraRuleModifierKind::TrapFromHand,
+            AuraRuleModifierKind::SpellFromHand,
+            AuraRuleModifierKind::TrapSetTurn,
+            AuraRuleModifierKind::HandReveal(BoardSide::Opponent),
+            AuraRuleModifierKind::HandReveal(BoardSide::Player),
+            AuraRuleModifierKind::CostExemption,
+        ];
+        for rule in all_rules {
+            let mut st = BoardAuraState::default();
+            st.push_rule_modifier(rule);
+            let items = build_aura_summary_items(&st);
+            assert_eq!(items.len(), 1);
+            let it = &items[0];
+            check_no_banned("rule title", &it.title);
+            check_no_banned("rule detail", &it.detail);
+            check_no_banned("rule zone_tag", &it.zone_tag);
+            check_no_banned("rule chip_label", &it.chip_label);
+            check_chip_style("rule", &it.chip_label);
+            assert!(it.title.chars().count() <= 28);
+            let mut placed = Vec::new();
+            pre_reserve_aura_vfx_obstacles(&st, false, None, &mut placed);
+            let geom = layout_board_aura_overlays(&st, false, None, &obstacles, &mut placed);
+            for r in &geom.rule_modifiers {
+                check_no_banned("rule svg badge", r.badge_text);
+                check_no_banned("rule svg subtitle", r.subtitle);
+                assert!(r.badge_text.chars().count() <= 24);
+            }
+        }
+
+        let all_origins = [
+            SelfOriginKind::Hand,
+            SelfOriginKind::Gy,
+            SelfOriginKind::Banished,
+            SelfOriginKind::Deck,
+            SelfOriginKind::ExtraDeck,
+            SelfOriginKind::Field,
+        ];
+        for origin in all_origins {
+            let mut st = BoardAuraState::default();
+            st.push_origin_beacon(origin);
+            let items = build_aura_summary_items(&st);
+            assert_eq!(items.len(), 1);
+            let it = &items[0];
+            check_no_banned("origin title", &it.title);
+            check_no_banned("origin detail", &it.detail);
+            check_no_banned("origin zone_tag", &it.zone_tag);
+            check_no_banned("origin chip_label", &it.chip_label);
+            check_chip_style("origin", &it.chip_label);
+            assert!(it.title.chars().count() <= 28);
+        }
+
+        // 2. Conciseness budget against real Modern PSCT short clauses
+        for (name, ct, clause) in [
+            (
+                "Red-Eyes Dark Dragoon (Effect 1)",
+                CardType::MONSTER | CardType::FUSION | CardType::EFFECT,
+                "Cannot be destroyed by card effects.",
+            ),
+            (
+                "Red-Eyes Dark Dragoon (Effect 2)",
+                CardType::MONSTER | CardType::FUSION | CardType::EFFECT,
+                "Neither player can target this card with card effects.",
+            ),
+            (
+                "The Arrival Cyberse @Ignister",
+                CardType::MONSTER | CardType::LINK | CardType::EFFECT,
+                "Unaffected by other cards' effects.",
+            ),
+            (
+                "Imperial Iron Wall",
+                CardType::TRAP | CardType::CONTINUOUS,
+                "Neither player can banish cards.",
+            ),
+            (
+                "Summon Limit",
+                CardType::TRAP | CardType::CONTINUOUS,
+                "Neither player can Summon more than two times per turn.",
+            ),
+            (
+                "Dimensional Fissure",
+                CardType::SPELL | CardType::CONTINUOUS,
+                "Any monster sent to the GY is banished instead.",
+            ),
+            (
+                "Temple of the Kings",
+                CardType::SPELL | CardType::CONTINUOUS,
+                "You can activate 1 Trap Card the turn it was Set.",
+            ),
+            (
+                "Darkest Diabolos (Tribute)",
+                CardType::MONSTER | CardType::EFFECT,
+                "Cannot be Tributed.",
+            ),
+        ] {
+            let (doc, gist, steps) = compile_with_gist(name, clause, ct);
+            let aura = extract_board_aura_state(Some(&doc), Some(&gist), &steps, Some(ct), (0, 0));
+            let items = build_aura_summary_items(&aura);
+            assert!(!items.is_empty(), "{name} should emit aura summary");
+            for it in &items {
+                assert!(
+                    it.title.chars().count() <= clause.chars().count(),
+                    "{name}: title {:?} ({}) exceeds clause {:?} ({})",
+                    it.title,
+                    it.title.chars().count(),
+                    clause,
+                    clause.chars().count()
+                );
+                assert!(
+                    it.detail.chars().count() <= clause.chars().count() + 8,
+                    "{name}: detail {:?} ({}) bloats past clause {:?} ({})",
+                    it.detail,
+                    it.detail.chars().count(),
+                    clause,
+                    clause.chars().count()
+                );
+            }
+            for r in &gist.recipes {
+                assert!(
+                    r.summary.chars().count() <= clause.chars().count(),
+                    "{name}: gist summary {:?} ({}) exceeds clause {:?} ({})",
+                    r.summary,
+                    r.summary.chars().count(),
+                    clause,
+                    clause.chars().count()
+                );
+            }
+        }
+
+        // Chaos MAX combined title budget <= 42 chars
+        {
+            let ct = CardType::MONSTER | CardType::RITUAL | CardType::EFFECT;
+            let (doc, gist, steps) = compile_with_gist(
+                "Blue-Eyes Chaos MAX Dragon",
+                "Your opponent cannot target this card with card effects, also it cannot be destroyed by your opponent's card effects.",
+                ct,
+            );
+            let aura = extract_board_aura_state(Some(&doc), Some(&gist), &steps, Some(ct), (0, 0));
+            let items = build_aura_summary_items(&aura);
+            assert_eq!(items.len(), 1);
+            assert!(
+                items[0].title.chars().count() <= 42,
+                "Chaos MAX combined title too long: {:?}",
+                items[0].title
+            );
+        }
+
+        // 3 & 4. Semantic preservation invariants
+        {
+            let mut fx = BoardAuraState::default();
+            fx.upsert_shield(
+                AuraProtectionKind::DestructionImmune,
+                BoardSide::Player,
+                AuraShieldTarget::Zone(DuelZone::MonsterZone),
+                AuraScope::SingleCard,
+            );
+            let mut btl = BoardAuraState::default();
+            btl.upsert_shield(
+                AuraProtectionKind::BattleIndestructible,
+                BoardSide::Player,
+                AuraShieldTarget::Zone(DuelZone::MonsterZone),
+                AuraScope::SingleCard,
+            );
+            let fx_it = &build_aura_summary_items(&fx)[0];
+            let btl_it = &build_aura_summary_items(&btl)[0];
+            assert_ne!(fx_it.title, btl_it.title);
+            assert_ne!(fx_it.detail, btl_it.detail);
+            assert_ne!(
+                shield_badge_label(&fx.shields[0]),
+                shield_badge_label(&btl.shields[0])
+            );
+
+            let mut tgt = BoardAuraState::default();
+            tgt.upsert_shield(
+                AuraProtectionKind::TargetImmune,
+                BoardSide::Player,
+                AuraShieldTarget::Zone(DuelZone::MonsterZone),
+                AuraScope::SingleCard,
+            );
+            let mut atk = BoardAuraState::default();
+            atk.upsert_shield(
+                AuraProtectionKind::AttackTargetImmune,
+                BoardSide::Player,
+                AuraShieldTarget::Zone(DuelZone::MonsterZone),
+                AuraScope::SingleCard,
+            );
+            let tgt_it = &build_aura_summary_items(&tgt)[0];
+            let atk_it = &build_aura_summary_items(&atk)[0];
+            assert_ne!(tgt_it.title, atk_it.title);
+            assert_ne!(tgt_it.detail, atk_it.detail);
+            assert_ne!(
+                shield_badge_label(&tgt.shields[0]),
+                shield_badge_label(&atk.shields[0])
+            );
+
+            let mut linked = BoardAuraState::default();
+            linked.upsert_shield(
+                AuraProtectionKind::TargetImmune,
+                BoardSide::Player,
+                AuraShieldTarget::Zone(DuelZone::MonsterZone),
+                AuraScope::LinkedSlots(1 << 0),
+            );
+            let linked_it = &build_aura_summary_items(&linked)[0];
+            assert!(linked_it.zone_tag.contains("Linked"));
+            assert!(linked_it.chip_label.contains("Linked"));
+
+            let mut unresp = BoardAuraState::default();
+            unresp.push_rule_modifier(AuraRuleModifierKind::Unrespondable);
+            let mut no_neg = BoardAuraState::default();
+            no_neg.push_rule_modifier(AuraRuleModifierKind::NegationImmune);
+            assert_ne!(
+                build_aura_summary_items(&unresp)[0].title,
+                build_aura_summary_items(&no_neg)[0].title
+            );
+
+            // Dimensional Fissure vs Grave Protector in gist.rs preserve destination
+            let (_, df_gist, _) = compile_with_gist(
+                "Dimensional Fissure",
+                "Any monster sent to the GY is banished instead.",
+                CardType::SPELL | CardType::CONTINUOUS,
+            );
+            assert_eq!(df_gist.recipes[0].summary, "GY → Banish");
+
+            let (_, gp_gist, _) = compile_with_gist(
+                "Grave Protector",
+                "Any monster destroyed by battle is shuffled into the Deck instead of going to the GY.",
+                CardType::MONSTER | CardType::EFFECT,
+            );
+            assert_eq!(gp_gist.recipes[0].summary, "GY → Deck");
+
+            // Herald of the Arc Light Effect ①: restricted-source GY redirect must emit "GY → Banish"
+            let (_, herald_gist, _) = compile_with_gist(
+                "Herald of the Arc Light",
+                "1 Tuner + 1+ non-Tuner monsters\nAny monster sent from the hand or Main Deck to the GY is banished instead. When a Spell/Trap Card, or monster effect, is activated (Quick Effect): You can Tribute this card; negate the activation, and if you do, destroy that card.",
+                CardType::MONSTER | CardType::SYNCHRO | CardType::EFFECT,
+            );
+            assert_eq!(
+                herald_gist.recipes[0].summary, "GY → Banish",
+                "Herald of the Arc Light Effect ① must emit GY → Banish, got {:?}",
+                herald_gist.recipes
+            );
+
+            // Multi-flag passive protections must preserve every protection flag without silent loss
+            let (_, beelze_gist, _) = compile_with_gist(
+                "Beelze of the Diabolic Dragons",
+                "1 DARK Tuner + 1+ non-Tuner monsters\nCannot be destroyed by battle or card effects. If you take damage from an attack involving this card, or from an opponent's card effect: This card gains ATK equal to the damage you took.",
+                CardType::MONSTER | CardType::SYNCHRO | CardType::EFFECT,
+            );
+            assert_eq!(
+                beelze_gist.recipes[0].summary, "Can't be destroyed by battle/effects",
+                "Beelze must preserve both battle & effect destruction immunity, got {:?}",
+                beelze_gist.recipes
+            );
+
+            let (_, origin_gist, _) = compile_with_gist(
+                "Steelswarm Origin",
+                "2 \"lswarm\" monsters\nWhile this card is in the Extra Monster Zone, if a monster would be Special Summoned from the Extra Deck to the Main Monster Zone, it must be Summoned in the zone this card points to. While this card points to a monster, neither player can target it with card effects, also it cannot be destroyed by battle or card effects.",
+                CardType::MONSTER | CardType::LINK | CardType::EFFECT,
+            );
+            assert!(
+                origin_gist.recipes.iter().any(|r| {
+                    r.summary.contains("targeted") && r.summary.contains("battle/effects")
+                }),
+                "Steelswarm Origin Effect ② must preserve target + battle/effect immunity, got {:?}",
+                origin_gist.recipes
+            );
+
+            let (_, diabolos_gist, _) = compile_with_gist(
+                "Darkest Diabolos, Lord of the Lair",
+                "Your opponent cannot Tribute this face-up card on the field, and cannot target it with card effects.",
+                CardType::MONSTER | CardType::EFFECT,
+            );
+            assert_eq!(
+                diabolos_gist.recipes[0].summary, "Can't be targeted or Tributed",
+                "Darkest Diabolos Effect ① must preserve both target and Tribute immunity, got {:?}",
+                diabolos_gist.recipes
+            );
+
+            // Real-card HTML chip_label audit (no double colons, no ALL-CAPS SVG pill leaks)
+            for (name, ct, desc) in [
+                (
+                    "Splash Mage",
+                    CardType::MONSTER | CardType::LINK | CardType::EFFECT,
+                    "2 Cyberse monsters\nYou can target 1 Cyberse monster in your GY; Special Summon it in Defense Position, but negate its effects, also you cannot Special Summon monsters for the rest of this turn, except Cyberse monsters.",
+                ),
+                (
+                    "Accesscode Talker",
+                    CardType::MONSTER | CardType::LINK | CardType::EFFECT,
+                    "2+ Effect Monsters\nYour opponent cannot activate cards or effects in response to this card's effect activations. If this card is Link Summoned: You can target 1 Link Monster that was used as material for its Link Summon; this card gains ATK equal to that monster's Link Rating x 1000. You can banish 1 Link Monster from your field or GY; destroy 1 card your opponent controls, also for the rest of this turn, you cannot banish monsters with that same Attribute to activate this effect of \"Accesscode Talker\".",
+                ),
+                (
+                    "Imperial Order",
+                    CardType::TRAP | CardType::CONTINUOUS,
+                    "Negate all Spell effects on the field.",
+                ),
+                (
+                    "Dingirsu, the Orcust of the Evening Star",
+                    CardType::MONSTER | CardType::XYZ | CardType::EFFECT,
+                    "2 Level 8 monsters\nIf a card(s) you control would be destroyed by battle or card effect, you can detach 1 material from this card instead.",
+                ),
+            ] {
+                let (doc, gist, steps) = compile_with_gist(name, desc, ct);
+                let aura =
+                    extract_board_aura_state(Some(&doc), Some(&gist), &steps, Some(ct), (0, 0));
+                let items = build_aura_summary_items(&aura);
+                assert!(!items.is_empty(), "{name} should produce aura summary items");
+                for it in &items {
+                    check_chip_style(name, &it.chip_label);
+                }
+            }
         }
     }
 }

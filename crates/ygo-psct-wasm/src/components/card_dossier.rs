@@ -48,16 +48,13 @@ pub fn format_pendulum_scale_note(left_scale: u8, right_scale: u8) -> String {
     let eff_scale = left_scale.max(right_scale);
     if left_scale == right_scale {
         if eff_scale > 1 {
-            format!(
-                "Scale {left_scale} • Pendulum Summons Lv 1–{}",
-                eff_scale - 1
-            )
+            format!("Scale {left_scale} • Summons Lv 1–{}", eff_scale - 1)
         } else {
             format!("Scale {left_scale}")
         }
     } else if eff_scale > 1 {
         format!(
-            "Scale {left_scale}/{right_scale} • Pendulum Summons Lv 1–{}",
+            "Scale {left_scale}/{right_scale} • Summons Lv 1–{}",
             eff_scale - 1
         )
     } else {
@@ -120,6 +117,38 @@ pub(crate) fn apply_recipe_row_selection(
 
 /// Left-column Card Dossier & Tactical Gist Summary Board rendered directly beneath `CardSvgView`.
 /// Emits zero artwork network requests, preserving 100% of `rate_limiter.rs` budgets for the right-hand workspace panes.
+/// Display-layer role-tag visibility filter: hides redundant `MonsterNegate` / `SpellTrapNegate`
+/// badges when `OmniNegate` is already present on the card, without mutating `gist.role_mask`.
+#[inline]
+pub(crate) fn is_role_tag_visible_in_ui(
+    role_mask: ygo_psct_core::gist::RoleTagMask,
+    tag: ygo_psct_core::gist::TacticalRoleTag,
+) -> bool {
+    !(role_mask.contains(ygo_psct_core::gist::TacticalRoleTag::OmniNegate)
+        && matches!(
+            tag,
+            ygo_psct_core::gist::TacticalRoleTag::MonsterNegate
+                | ygo_psct_core::gist::TacticalRoleTag::SpellTrapNegate
+        ))
+}
+
+/// Display-layer ruling-callout visibility filter: hides alias callout badges already displayed
+/// in the Identity note row without mutating `gist.callouts`.
+#[inline]
+pub(crate) fn is_callout_visible_in_ui(
+    callout: RulingCallout,
+    has_always_alias_note: bool,
+    has_cond_alias_note: bool,
+) -> bool {
+    !matches!(
+        callout,
+        RulingCallout::AlwaysTreatedAs { target_id } if target_id != 0 && has_always_alias_note
+    ) && !matches!(
+        callout,
+        RulingCallout::ConditionalAlias { target_id } if target_id != 0 && has_cond_alias_note
+    )
+}
+
 #[component]
 pub fn CardDossierView(
     card: CardData,
@@ -184,8 +213,16 @@ pub fn CardDossierView(
     };
 
     let has_role_tags = !gist.role_mask.is_empty();
+    let has_always_alias_note = alias_target_name.is_some();
+    let has_cond_alias_note = cond_alias_target_name.is_some();
+    let visible_callouts: Vec<RulingCallout> = gist
+        .callouts
+        .iter()
+        .copied()
+        .filter(|&c| is_callout_visible_in_ui(c, has_always_alias_note, has_cond_alias_note))
+        .collect();
     let has_identity_notes =
-        alias_target_name.is_some() || cond_alias_target_name.is_some() || pendulum_note.is_some();
+        has_always_alias_note || has_cond_alias_note || pendulum_note.is_some();
     let has_ledger = !archetype_sections.is_empty() || has_identity_notes;
     let pre_psct_warning = pre_psct_warning_notice(&card);
     let identity_label = if alias_target_name.is_none()
@@ -404,13 +441,13 @@ pub fn CardDossierView(
                                     if let Some(alias_name) = alias_target_name {
                                         span {
                                             class: "dossier-identity-note identity-always-alias",
-                                            "Always treated as \"{alias_name}\""
+                                            "Alias: \"{alias_name}\" (Always)"
                                         }
                                     }
                                     if let Some(cond_name) = cond_alias_target_name {
                                         span {
                                             class: "dossier-identity-note identity-cond-alias",
-                                            "Treated as \"{cond_name}\" on field/GY"
+                                            "Alias: \"{cond_name}\" (Field/GY)"
                                         }
                                     }
                                     if let Some(p_note) = pendulum_note {
@@ -427,7 +464,7 @@ pub fn CardDossierView(
             }
 
             // Section 3: Tactical Mechanics & Rulings Matrix
-            if has_role_tags || !gist.callouts.is_empty() {
+            if has_role_tags || !visible_callouts.is_empty() {
                 div {
                     class: "dossier-tactical-board",
                     div {
@@ -455,7 +492,9 @@ pub fn CardDossierView(
                                                 }
                                                 div {
                                                     class: "dossier-role-cat-tags",
-                                                    for tag in cat_iter {
+                                                    for tag in cat_iter.filter(|&t| {
+                                                        is_role_tag_visible_in_ui(gist.role_mask, t)
+                                                    }) {
                                                         {
                                                             let tag_label = tag.label();
                                                             rsx! {
@@ -481,14 +520,14 @@ pub fn CardDossierView(
                         }
                     }
 
-                    if !gist.callouts.is_empty() {
+                    if !visible_callouts.is_empty() {
                         div {
                             class: "dossier-ruling-row dossier-ruling-badges",
                             id: "dossier-ruling-badges",
                             span { class: "dossier-ruling-label", "RULINGS" }
                             div {
                                 class: "dossier-ruling-list",
-                                for (c_idx, callout) in gist.callouts.iter().copied().enumerate() {
+                                for (c_idx, callout) in visible_callouts.iter().copied().enumerate() {
                                     {
                                         let slug = callout.css_slug();
                                         let tooltip = callout.ruling_tooltip();
@@ -766,13 +805,10 @@ mod tests {
 
     #[test]
     fn format_pendulum_scale_note_handles_symmetric_asymmetric_and_low_scales() {
-        assert_eq!(
-            format_pendulum_scale_note(8, 8),
-            "Scale 8 • Pendulum Summons Lv 1–7"
-        );
+        assert_eq!(format_pendulum_scale_note(8, 8), "Scale 8 • Summons Lv 1–7");
         assert_eq!(
             format_pendulum_scale_note(1, 8),
-            "Scale 1/8 • Pendulum Summons Lv 1–7"
+            "Scale 1/8 • Summons Lv 1–7"
         );
         assert_eq!(format_pendulum_scale_note(1, 1), "Scale 1");
         assert_eq!(format_pendulum_scale_note(0, 1), "Scale 0/1");

@@ -5690,8 +5690,8 @@ pub mod workstream_ast_and_cluster_tests {
                 .any(|s| s.sub_detail == SubActionDetail::CompanionMaterialMove),
             "Red-Eyes Fusion frame 0 must contain CompanionMaterialMove"
         );
-        assert!(
-            ref_frames[0].timeline_label.contains("and if you do"),
+        assert_eq!(
+            ref_frames[0].timeline_label, "Same time • A→B",
             "Red-Eyes Fusion frame 0 must preserve simultaneous `and if you do` timeline label, got {}",
             ref_frames[0].timeline_label
         );
@@ -7714,7 +7714,7 @@ pub mod workstream_ast_and_cluster_tests {
             assert_eq!(ret_top.to_zone, None);
             assert_eq!(
                 ygo_psct_core::board_aura::visual_step_action_verb(ret_top),
-                "Return to Top of Deck"
+                "Return to Top"
             );
         }
 

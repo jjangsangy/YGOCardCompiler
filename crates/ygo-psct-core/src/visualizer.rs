@@ -367,20 +367,20 @@ impl DurationExpirySpec {
 
     pub fn short_tag(self) -> String {
         match self {
-            DurationExpirySpec::EndOfCurrentTurn => "TURN END".to_string(),
-            DurationExpirySpec::EndOfNextTurn => "NEXT TURN END".to_string(),
+            DurationExpirySpec::EndOfCurrentTurn => "EOT".to_string(),
+            DurationExpirySpec::EndOfNextTurn => "NEXT EOT".to_string(),
             DurationExpirySpec::Phase(spec) => spec.short_tag(),
             DurationExpirySpec::DamageStep => "DMG STEP".to_string(),
             DurationExpirySpec::SingleBattle => "BATTLE".to_string(),
-            DurationExpirySpec::RestOfDuel => "REST OF DUEL".to_string(),
+            DurationExpirySpec::RestOfDuel => "DUEL".to_string(),
         }
     }
 
     pub fn return_pill_label(self) -> String {
         match self {
             DurationExpirySpec::Phase(spec) => format!("{} ↩", spec.short_tag()),
-            DurationExpirySpec::EndOfCurrentTurn => "EP ↩".to_string(),
-            DurationExpirySpec::EndOfNextTurn => "NEXT EP ↩".to_string(),
+            DurationExpirySpec::EndOfCurrentTurn => "EOT ↩".to_string(),
+            DurationExpirySpec::EndOfNextTurn => "NEXT EOT ↩".to_string(),
             DurationExpirySpec::DamageStep => "DS ↩".to_string(),
             DurationExpirySpec::SingleBattle => "BATTLE ↩".to_string(),
             DurationExpirySpec::RestOfDuel => "DUEL".to_string(),
@@ -441,11 +441,11 @@ impl DeclarationKind {
     #[inline]
     pub const fn label(self) -> &'static str {
         match self {
-            DeclarationKind::Unspecified => "CARD / PROP",
+            DeclarationKind::Unspecified => "ANY",
             DeclarationKind::CardName => "CARD NAME",
-            DeclarationKind::MonsterType => "MONSTER TYPE",
+            DeclarationKind::MonsterType => "TYPE",
             DeclarationKind::Attribute => "ATTRIBUTE",
-            DeclarationKind::LevelOrNumber => "LEVEL / NUM",
+            DeclarationKind::LevelOrNumber => "LV / NUM",
             DeclarationKind::CardCategory => "CARD TYPE",
         }
     }
@@ -524,7 +524,7 @@ impl StepTiming {
             StepTiming::Condition => "CONDITION",
             StepTiming::Cost => "COST",
             StepTiming::Target => "TARGET",
-            StepTiming::Resolution => "RESOLUTION",
+            StepTiming::Resolution => "EFFECT",
         }
     }
 }
@@ -537,17 +537,17 @@ impl ActionKind {
             ActionKind::Negate => "Negate",
             ActionKind::ChangeStat => "Change ATK/DEF",
             ActionKind::PayLP => "Pay LP",
-            ActionKind::RollOrCoin => "Dice / Coin Effect",
-            ActionKind::DamageLP => "Burn Damage",
+            ActionKind::RollOrCoin => "Coin / Die",
+            ActionKind::DamageLP => "Burn",
             ActionKind::RecoverLP => "Gain LP",
-            ActionKind::ChangeLevelRankScale => "Modulate Level/Rank/Scale",
+            ActionKind::ChangeLevelRankScale => "Change Lv/Rk/Scale",
             ActionKind::ChangePosition => "Change Position",
             ActionKind::ChangeControl => "Change Control",
-            ActionKind::CounterAction => "Counter Effect",
-            ActionKind::BattleModifier => "Battle Modifier",
-            ActionKind::RevealOrLook => "Reveal / Inspect",
-            ActionKind::CopyOrChangeProperty => "Modify Property / Copy",
-            ActionKind::DeclareOrRule => "Declare / Rule Effect",
+            ActionKind::CounterAction => "Counter",
+            ActionKind::BattleModifier => "Battle Effect",
+            ActionKind::RevealOrLook => "Reveal / Look",
+            ActionKind::CopyOrChangeProperty => "Copy / Modify",
+            ActionKind::DeclareOrRule => "Declare / Rule",
         }
     }
 }
@@ -578,8 +578,8 @@ impl CountSpec {
     pub fn display_label(self) -> String {
         match self {
             CountSpec::Exact(n) => n.to_string(),
-            CountSpec::UpTo(n) => format!("Up to {n}"),
-            CountSpec::Variable => "Up to N".to_string(),
+            CountSpec::UpTo(n) => format!("≤{n}"),
+            CountSpec::Variable => "X".to_string(),
             CountSpec::All => "All".to_string(),
         }
     }
@@ -610,11 +610,11 @@ pub const fn is_simultaneous_conjunction(conj: Option<ConjunctionKind>) -> bool 
 
 pub const fn describe_conjunction_badge(conj: Option<ConjunctionKind>) -> &'static str {
     match conj {
-        Some(ConjunctionKind::AndIfYouDo) => ", and if you do, • Simultaneous (A → B)",
-        Some(ConjunctionKind::Then) => ", then • Sequential (A → B)",
-        Some(ConjunctionKind::Also) => ", also • Simultaneous (Independent)",
-        Some(ConjunctionKind::AlsoAfterThat) => ", also, after that, • Sequential (Independent)",
-        Some(ConjunctionKind::And) => "and • Simultaneous (All Required)",
+        Some(ConjunctionKind::AndIfYouDo) => "Same time • A→B",
+        Some(ConjunctionKind::Then) => "Sequential • A→B",
+        Some(ConjunctionKind::Also) => "Same time • Indep.",
+        Some(ConjunctionKind::AlsoAfterThat) => "Sequential • Indep.",
+        Some(ConjunctionKind::And) => "Same time • Both",
         None => "",
     }
 }
@@ -687,17 +687,12 @@ pub fn build_conjunction_playback_frames(steps: &[VisualStep]) -> Vec<PlaybackFr
                     prev.steps.push(step.clone());
                     if let Some(conj) = step.conjunction {
                         if let Some(sched) = prev.steps[0].phase_timing.delayed_execution {
-                            prev.timeline_label =
-                                format!("DELAYED • {} • Simultaneous", sched.short_tag());
+                            prev.timeline_label = format!("Delayed ({})", sched.short_tag());
                         } else {
                             prev.timeline_label = match conj {
-                                ConjunctionKind::AndIfYouDo => {
-                                    "SIMULTANEOUS (, and if you do, • A Required for B)".to_string()
-                                }
-                                ConjunctionKind::And => {
-                                    "SIMULTANEOUS (and • Both Required)".to_string()
-                                }
-                                _ => "SIMULTANEOUS (, also • Independent)".to_string(),
+                                ConjunctionKind::AndIfYouDo => "Same time • A→B".to_string(),
+                                ConjunctionKind::And => "Same time • Both".to_string(),
+                                _ => "Same time • Indep.".to_string(),
                             };
                         }
                     }
@@ -705,15 +700,11 @@ pub fn build_conjunction_playback_frames(steps: &[VisualStep]) -> Vec<PlaybackFr
             }
             false => {
                 let timeline_label = if let Some(sched) = step.phase_timing.delayed_execution {
-                    format!("DELAYED • {}", sched.short_tag())
+                    format!("Delayed ({})", sched.short_tag())
                 } else {
                     match step.conjunction {
-                        Some(ConjunctionKind::Then) => {
-                            "SEQUENTIAL (, then • A Required for B)".to_string()
-                        }
-                        Some(ConjunctionKind::AlsoAfterThat) => {
-                            "SEQUENTIAL (, also, after that, • Independent)".to_string()
-                        }
+                        Some(ConjunctionKind::Then) => "Sequential • A→B".to_string(),
+                        Some(ConjunctionKind::AlsoAfterThat) => "Sequential • Indep.".to_string(),
                         _ => format!("{} STEP", step.timing.upper_label()),
                     }
                 };
@@ -737,6 +728,17 @@ pub enum StatAxis {
     Atk,
     Def,
     AtkDef,
+}
+
+/// Which numeric card property a `ChangeLevelRankScale` step modifies, derived strictly
+/// from lexed property tokens (`level`/`levels`, `rank`/`ranks`, `scale`/`scales`) during Pass 3B.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum LevelRankScaleTarget {
+    #[default]
+    Unknown,
+    Level,
+    Rank,
+    PendulumScale,
 }
 
 /// A semantic mechanic transition extracted from a PSCT clause or sub-clause.
@@ -813,6 +815,10 @@ pub struct VisualStep {
     /// Structured stat axis (`Atk`, `Def`, `AtkDef`, or `Unknown`) for `ChangeStat` steps.
     #[serde(default)]
     pub stat_axis: StatAxis,
+    /// Structured property discriminator (`Level`, `Rank`, `PendulumScale`, or `Unknown`) for
+    /// `ChangeLevelRankScale` steps.
+    #[serde(default)]
+    pub level_rank_scale_target: LevelRankScaleTarget,
     /// `true` when this step is the first `VisualStep` emitted by a `ParsedSentence` or standalone
     /// `Block` (`SummonCondition` / `InherentSummon` / `RestrictionBlock`), establishing a hard
     /// sentence/effect boundary so `build_conjunction_playback_frames` never merges across sentences (`B4-03`).
@@ -2503,6 +2509,7 @@ fn extract_inherent_summon_steps(
             targets_field_spell_zone: false,
             is_summon_time_stat_setter: false,
             stat_axis: StatAxis::Unknown,
+            level_rank_scale_target: LevelRankScaleTarget::Unknown,
             starts_new_sentence: false,
         });
     }
@@ -12656,6 +12663,7 @@ fn make_implicit_target_step(
         targets_field_spell_zone: false,
         is_summon_time_stat_setter: false,
         stat_axis: StatAxis::Unknown,
+        level_rank_scale_target: LevelRankScaleTarget::Unknown,
         starts_new_sentence: false,
     }
 }
@@ -12710,6 +12718,7 @@ fn make_companion_material_step(
         targets_field_spell_zone: false,
         is_summon_time_stat_setter: false,
         stat_axis: StatAxis::Unknown,
+        level_rank_scale_target: LevelRankScaleTarget::Unknown,
         starts_new_sentence: false,
     }
 }
@@ -14173,6 +14182,7 @@ enum ClauseActionSpec {
     },
     ChangeLevelRankScale {
         sub_detail: SubActionDetail,
+        target_kind: LevelRankScaleTarget,
     },
     ChangePosition {
         sub_detail: SubActionDetail,
@@ -14294,7 +14304,7 @@ impl ClauseActionSpec {
             | Self::PlaceInZone { sub_detail, .. }
             | Self::DamageLp { sub_detail }
             | Self::ChangeStat { sub_detail, .. }
-            | Self::ChangeLevelRankScale { sub_detail }
+            | Self::ChangeLevelRankScale { sub_detail, .. }
             | Self::ChangePosition { sub_detail }
             | Self::ChangeControl { sub_detail }
             | Self::CounterAction { sub_detail }
@@ -15894,6 +15904,10 @@ impl ClauseActionSpec {
             Self::ChangeStat { stat_axis, .. } => stat_axis,
             _ => StatAxis::Unknown,
         };
+        let level_rank_scale_target = match self {
+            Self::ChangeLevelRankScale { target_kind, .. } => target_kind,
+            _ => LevelRankScaleTarget::Unknown,
+        };
         (
             VisualStep {
                 timing: effective_timing,
@@ -15933,6 +15947,7 @@ impl ClauseActionSpec {
                 targets_field_spell_zone,
                 is_summon_time_stat_setter,
                 stat_axis,
+                level_rank_scale_target,
                 starts_new_sentence: false,
             },
             has_implicit_from_zones,
@@ -16975,6 +16990,7 @@ fn extract_cannot_conduct_phase_step_from_tokens(
         declaration_kind: DeclarationKind::Unspecified,
         targets_field_spell_zone: false,
         stat_axis: StatAxis::Unknown,
+        level_rank_scale_target: LevelRankScaleTarget::Unknown,
         starts_new_sentence: false,
     })
 }
@@ -22266,7 +22282,22 @@ fn extract_steps_and_spans_from_clause_with_tokens(
             } else {
                 SubActionDetail::None
             };
-            specs.push((pos, ClauseActionSpec::ChangeLevelRankScale { sub_detail }));
+            let target_kind = if tokens[pos].is_any_word(&["scale", "scales"]) {
+                LevelRankScaleTarget::PendulumScale
+            } else if tokens[pos].is_any_word(&["rank", "ranks"]) {
+                LevelRankScaleTarget::Rank
+            } else if tokens[pos].is_any_word(&["level", "levels"]) {
+                LevelRankScaleTarget::Level
+            } else {
+                LevelRankScaleTarget::Unknown
+            };
+            specs.push((
+                pos,
+                ClauseActionSpec::ChangeLevelRankScale {
+                    sub_detail,
+                    target_kind,
+                },
+            ));
         }
     }
 
@@ -30680,8 +30711,8 @@ mod tests {
             &om_steps,
         );
         assert!(
-            om_gist.recipes[0].summary.contains("until Standby Phase"),
-            "PSY-Framelord Omega recipe summary must say 'until Standby Phase', got {:?}",
+            om_gist.recipes[0].summary.contains("until SP"),
+            "PSY-Framelord Omega recipe summary must say 'until SP', got {:?}",
             om_gist.recipes[0].summary
         );
     }
@@ -31218,8 +31249,8 @@ mod tests {
                     .any(|s| s.move_reason == Some(MoveReason::SpecialSummon))
             })
             .expect("Abyss Shark SpecialSummon frame");
-        assert!(
-            ss_frame.timeline_label.contains("and if you do"),
+        assert_eq!(
+            ss_frame.timeline_label, "Same time • A→B",
             "Abyss Shark Sentence 1 AndIfYouDo frame must not be overwritten by Sentence 2 Also: {:?}",
             ss_frame.timeline_label
         );
@@ -31324,9 +31355,14 @@ mod tests {
             .any(|s| s.conjunction == Some(ConjunctionKind::And))
         {
             assert!(
-                ag_frames.iter().any(|f| f.timeline_label == "SIMULTANEOUS (and • Both Required)"),
-                "ConjunctionKind::And frame must be labeled 'SIMULTANEOUS (and • Both Required)': {:?}",
-                ag_frames.iter().map(|f| &f.timeline_label).collect::<Vec<_>>()
+                ag_frames
+                    .iter()
+                    .any(|f| f.timeline_label == "Same time • Both"),
+                "ConjunctionKind::And frame must be labeled 'Same time • Both': {:?}",
+                ag_frames
+                    .iter()
+                    .map(|f| &f.timeline_label)
+                    .collect::<Vec<_>>()
             );
         }
 

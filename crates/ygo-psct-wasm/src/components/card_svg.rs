@@ -1,5 +1,8 @@
 use crate::bridge::resolve_cached_artwork_url;
-use crate::components::psct_inspector::{index_blocks_with_offset, PsctBlocksView};
+use crate::components::duel_board::{CachedBoardMeta, ModalBranchSelection};
+use crate::components::psct_inspector::{
+    compute_default_passive_span, index_blocks_with_offset, PsctBlocksView,
+};
 use crate::components::{resolve_card_placeholder_url, ActiveRequirementQuery};
 use dioxus::prelude::*;
 use std::rc::Rc;
@@ -350,6 +353,10 @@ pub fn CardSvgView(
     is_playing: Signal<bool>,
     on_toggle_link_marker: EventHandler<LinkMarkers>,
     #[props(default)] active_effect_span: Option<Signal<Option<Span>>>,
+    #[props(default)] timing_guide_open: Option<Signal<bool>>,
+    #[props(default)] board_meta: Option<Rc<CachedBoardMeta>>,
+    #[props(default)] branch_step_filter: Option<Signal<Option<Rc<[usize]>>>>,
+    #[props(default)] modal_branch_choice: Option<Signal<Option<ModalBranchSelection>>>,
     #[props(default = "")] svg_id_prefix: &'static str,
     #[props(default = false)] is_hover_preview: bool,
 ) -> Element {
@@ -372,6 +379,11 @@ pub fn CardSvgView(
         let p = index_blocks_with_offset(&document.pendulum_blocks, &mut step_cursor);
         let m = index_blocks_with_offset(&document.monster_blocks, &mut step_cursor);
         (p, m)
+    };
+    let default_passive_span = if is_hover_preview {
+        None
+    } else {
+        compute_default_passive_span(&pend_indexed, &monster_indexed, &visual_steps)
     };
 
     let is_light_title = style.title_hex == "#FFFFFF";
@@ -827,9 +839,14 @@ pub fn CardSvgView(
                                     active_step_idx,
                                     active_step_range,
                                     active_conjunction,
+                                    timing_guide_open,
                                     active_query,
                                     is_playing,
                                     active_effect_span,
+                                    default_passive_span,
+                                    board_meta: board_meta.clone(),
+                                    branch_step_filter,
+                                    modal_branch_choice,
                                     card_id: card.id,
                                     card_name: card.name.clone(),
                                 }
@@ -885,9 +902,14 @@ pub fn CardSvgView(
                                 active_step_idx,
                                 active_step_range,
                                 active_conjunction,
+                                timing_guide_open,
                                 active_query,
                                 is_playing,
                                 active_effect_span,
+                                default_passive_span,
+                                board_meta: board_meta.clone(),
+                                branch_step_filter,
+                                modal_branch_choice,
                                 card_id: card.id,
                                 card_name: card.name.clone(),
                             }

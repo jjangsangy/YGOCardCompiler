@@ -9,7 +9,7 @@ use crate::bridge::{
     register_grid_resize_callback, register_hover_callbacks, register_spa_navigate_callback,
     restore_expanded_section_dialog_focus, restore_shortcuts_trigger_focus,
     save_browse_session_state, schedule_idle_callback, sleep_ms, start_local_popularity_fetch,
-    sync_home_landing_visibility, toggle_timing_words_guide_dom,
+    sync_home_landing_visibility,
 };
 use crate::components::card_dossier::CardDossierView;
 use crate::components::card_hover_preview::{
@@ -39,8 +39,8 @@ use crate::search_debounce::{SearchDebounceState, SEARCH_DEBOUNCE_MS};
 use crate::shortcuts::{
     is_type_to_search_char, resolve_shortcut, step_grid_focus, ActiveWorkspaceView, GridDirection,
     GridFocusStep, KeyInput, ShortcutCommand, ShortcutUiState, DOM_FLAG_ACTIVE_EDITABLE,
-    DOM_FLAG_EXPANDED_SECTION_OPEN, DOM_FLAG_HOVER_PREVIEW_VISIBLE, DOM_FLAG_IN_MODAL_SEARCH,
-    DOM_FLAG_IS_CARD_TILE,
+    DOM_FLAG_ACTIVE_INTERACTIVE_CONTROL, DOM_FLAG_EXPANDED_SECTION_OPEN,
+    DOM_FLAG_HOVER_PREVIEW_VISIBLE, DOM_FLAG_IN_MODAL_SEARCH, DOM_FLAG_IS_CARD_TILE,
 };
 use crate::{build_resolved_requirements, CardSummary};
 use dioxus::prelude::*;
@@ -554,6 +554,7 @@ pub(crate) struct AppContext {
     modal_branch_choice: Signal<Option<ModalBranchSelection>>,
     active_effect_span: Signal<Option<Span>>,
     active_conjunction: Signal<Option<ConjunctionKind>>,
+    timing_guide_open: Signal<bool>,
     active_query: Signal<Option<ActiveRequirementQuery>>,
     is_playing: Signal<bool>,
     drawer_cols: Signal<usize>,
@@ -687,6 +688,7 @@ pub fn AppShell() -> Element {
     let modal_branch_choice = use_signal(|| None::<ModalBranchSelection>);
     let active_effect_span = use_signal(|| None::<Span>);
     let active_conjunction = use_signal(|| None::<ConjunctionKind>);
+    let timing_guide_open = use_signal(|| false);
     let active_query = use_signal(|| None::<ActiveRequirementQuery>);
     let is_playing = use_signal(|| false);
     let hovered_card = use_signal(|| None::<HoveredCardState>);
@@ -784,6 +786,7 @@ pub fn AppShell() -> Element {
         modal_branch_choice,
         active_effect_span,
         active_conjunction,
+        timing_guide_open,
         active_query,
         is_playing,
         drawer_cols: drawer_cols_sig,
@@ -854,6 +857,7 @@ pub fn AppShell() -> Element {
 
         let mut active_query_for_key = ctx.active_query;
         let mut active_conj_for_key = ctx.active_conjunction;
+        let mut timing_guide_open_for_key = ctx.timing_guide_open;
         let editor_card_for_key = ctx.editor_card;
         let global_shortcut_cb = wasm_bindgen::closure::Closure::wrap(Box::new(
             move |key_str: String, code_str: String, mods_bits: u32, dom_flags: u32| -> bool {
@@ -870,6 +874,9 @@ pub fn AppShell() -> Element {
                     active_element_editable: (dom_flags & DOM_FLAG_ACTIVE_EDITABLE) != 0,
                     active_element_in_modal_search: (dom_flags & DOM_FLAG_IN_MODAL_SEARCH) != 0,
                     active_element_is_card_tile: (dom_flags & DOM_FLAG_IS_CARD_TILE) != 0,
+                    active_element_interactive_control: (dom_flags
+                        & DOM_FLAG_ACTIVE_INTERACTIVE_CONTROL)
+                        != 0,
                     view: snap.view,
                 };
                 let input = KeyInput::from_bits(&key_str, &code_str, mods_bits);
@@ -1064,15 +1071,12 @@ pub fn AppShell() -> Element {
                         true
                     }
                     ShortcutCommand::ToggleTimingWordsGuide => {
-                        match toggle_timing_words_guide_dom() {
-                            Some(is_now_open) => {
-                                if !is_now_open && active_conj_for_key.peek().is_some() {
-                                    active_conj_for_key.set(None);
-                                }
-                                true
-                            }
-                            None => false,
+                        let next_open = !*timing_guide_open_for_key.peek();
+                        timing_guide_open_for_key.set(next_open);
+                        if !next_open && active_conj_for_key.peek().is_some() {
+                            active_conj_for_key.set(None);
                         }
+                        true
                     }
                     ShortcutCommand::OpenCardMentions => {
                         click_element_by_id("dossier-mentions-pill")
@@ -2546,6 +2550,13 @@ fn WorkspaceRouteContent(
     let mut pending_step_sync_start: Option<usize> = None;
 
     if *ctx.last_synced_target.peek() != Some(target_key) {
+        let same_card_mode_transition = is_same_card_mode_transition(
+            *ctx.last_synced_target.peek(),
+            mode,
+            sandbox_preset,
+            card_id,
+            ctx.editor_card.peek().id,
+        );
         let preserve_inline_query = sandbox_preset.is_none()
             && req_preset.is_none()
             && ctx.editor_card.peek().id == card_id
@@ -2553,8 +2564,10 @@ fn WorkspaceRouteContent(
             && ctx.active_query.peek().is_some();
 
         ctx.last_synced_target.set(Some(target_key));
-        ctx.is_playing.set(false);
-        pending_step_sync_start = Some(0);
+        if !same_card_mode_transition {
+            ctx.is_playing.set(false);
+            pending_step_sync_start = Some(0);
+        }
 
         if let Some(preset_key) = sandbox_preset {
             if let Some(preset_def) = SANDBOX_PRESETS.iter().find(|p| p.key == preset_key) {
@@ -2622,28 +2635,10 @@ fn WorkspaceRouteContent(
     let effect_step_starts = collect_effect_step_starts(&compiled_doc);
 
     if let Some(preferred_start) = pending_step_sync_start {
-        ctx.is_playing.set(false);
-        ctx.active_effect_span.set(None);
-        ctx.branch_step_filter.set(None);
-        ctx.modal_branch_choice.set(None);
-        sync_step_signals_from_visual_steps(
-            &visual_steps,
-            preferred_start,
-            &mut ctx.active_step_idx,
-            &mut ctx.active_step_range,
-        );
+        reset_card_selection_signals(&visual_steps, preferred_start, true, &mut ctx);
     } else if desc_changed {
-        ctx.is_playing.set(false);
-        ctx.active_effect_span.set(None);
-        ctx.branch_step_filter.set(None);
-        ctx.modal_branch_choice.set(None);
         let cur = (*ctx.active_step_idx.peek()).unwrap_or(0);
-        sync_step_signals_from_visual_steps(
-            &visual_steps,
-            cur,
-            &mut ctx.active_step_idx,
-            &mut ctx.active_step_range,
-        );
+        reset_card_selection_signals(&visual_steps, cur, false, &mut ctx);
     }
 
     // Automated step-by-step playback loop (strictly scoped to the active effect and modal branch,
@@ -2656,7 +2651,6 @@ fn WorkspaceRouteContent(
         &visual_steps,
     );
     let playback_ctx_for_effect = Rc::clone(&latest_playback_ctx);
-    let steps_for_compile_btn = Rc::clone(&visual_steps);
     let mut is_playing_sig = ctx.is_playing;
     let mut active_step_idx_sig = ctx.active_step_idx;
     let mut active_step_range_sig = ctx.active_step_range;
@@ -2770,9 +2764,13 @@ fn WorkspaceRouteContent(
                             active_step_idx: ctx.active_step_idx,
                             active_step_range: ctx.active_step_range,
                             active_conjunction: ctx.active_conjunction,
+                            timing_guide_open: Some(ctx.timing_guide_open),
                             active_query: ctx.active_query,
                             is_playing: ctx.is_playing,
                             active_effect_span: Some(ctx.active_effect_span),
+                            board_meta: Some(Rc::clone(&board_meta)),
+                            branch_step_filter: Some(ctx.branch_step_filter),
+                            modal_branch_choice: Some(ctx.modal_branch_choice),
                             on_toggle_link_marker: move |marker: LinkMarkers| {
                                 let mut card = editor_card_sig.write();
                                 toggle_card_link_marker(&mut card, marker, false);
@@ -2858,9 +2856,13 @@ fn WorkspaceRouteContent(
                         active_step_idx: ctx.active_step_idx,
                         active_step_range: ctx.active_step_range,
                         active_conjunction: ctx.active_conjunction,
+                        timing_guide_open: Some(ctx.timing_guide_open),
                         active_query: ctx.active_query,
                         is_playing: ctx.is_playing,
                         active_effect_span: Some(ctx.active_effect_span),
+                        board_meta: Some(Rc::clone(&board_meta)),
+                        branch_step_filter: Some(ctx.branch_step_filter),
+                        modal_branch_choice: Some(ctx.modal_branch_choice),
                     }
                 }
 
@@ -3301,15 +3303,6 @@ fn WorkspaceRouteContent(
                                     id: "compile-custom-btn",
                                     onclick: move |_| {
                                         ctx.is_playing.set(false);
-                                        ctx.active_effect_span.set(None);
-                                        ctx.branch_step_filter.set(None);
-                                        ctx.modal_branch_choice.set(None);
-                                        sync_step_signals_from_visual_steps(
-                                            &steps_for_compile_btn,
-                                            0,
-                                            &mut ctx.active_step_idx,
-                                            &mut ctx.active_step_range,
-                                        );
                                     },
                                     "View Related Cards →"
                                 }
@@ -3569,6 +3562,76 @@ fn sync_step_signals_from_visual_steps(
     let (next_idx, next_range) = compute_initial_step_selection(steps, preferred_start);
     active_step_idx.set(next_idx);
     active_step_range.set(next_range);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn reset_selection_signals_for_card_change(
+    steps: &[VisualStep],
+    preferred_start: usize,
+    close_timing_guide: bool,
+    is_playing: &mut Signal<bool>,
+    active_effect_span: &mut Signal<Option<Span>>,
+    active_conjunction: &mut Signal<Option<ConjunctionKind>>,
+    timing_guide_open: &mut Signal<bool>,
+    branch_step_filter: &mut Signal<Option<Rc<[usize]>>>,
+    modal_branch_choice: &mut Signal<Option<ModalBranchSelection>>,
+    active_step_idx: &mut Signal<Option<usize>>,
+    active_step_range: &mut Signal<(usize, usize)>,
+) {
+    is_playing.set(false);
+    active_effect_span.set(None);
+    active_conjunction.set(None);
+    if close_timing_guide {
+        timing_guide_open.set(false);
+    }
+    branch_step_filter.set(None);
+    modal_branch_choice.set(None);
+    sync_step_signals_from_visual_steps(steps, preferred_start, active_step_idx, active_step_range);
+}
+
+/// Returns `true` when `WorkspaceRouteContent`'s `(mode, card_id, sandbox_preset)` target
+/// changes only because the user switched modes/tabs on the already-loaded card (such as
+/// `/studio` or `/studio/:preset` <-> `/card/99999999/{matches,archetype,board}`, or forking a
+/// loaded corpus card into custom ID `99999999` in `/studio` and staying in `/studio` or switching
+/// to `/card/99999999/{matches,archetype,board}`), rather than switching to a different card or
+/// loading a Sandbox preset.
+#[inline]
+fn is_same_card_mode_transition(
+    last_synced_target: Option<(ActiveMode, u32, Option<SandboxPresetKey>)>,
+    _mode: ActiveMode,
+    sandbox_preset: Option<SandboxPresetKey>,
+    card_id: u32,
+    editor_card_id: u32,
+) -> bool {
+    if sandbox_preset.is_some() || editor_card_id != card_id {
+        return false;
+    }
+    match last_synced_target {
+        Some((_, prev_id, _)) if prev_id == card_id => true,
+        Some((ActiveMode::Sandbox, _, None)) if card_id == 99999999 => true,
+        _ => false,
+    }
+}
+
+fn reset_card_selection_signals(
+    steps: &[VisualStep],
+    preferred_start: usize,
+    close_timing_guide: bool,
+    ctx: &mut AppContext,
+) {
+    reset_selection_signals_for_card_change(
+        steps,
+        preferred_start,
+        close_timing_guide,
+        &mut ctx.is_playing,
+        &mut ctx.active_effect_span,
+        &mut ctx.active_conjunction,
+        &mut ctx.timing_guide_open,
+        &mut ctx.branch_step_filter,
+        &mut ctx.modal_branch_choice,
+        &mut ctx.active_step_idx,
+        &mut ctx.active_step_range,
+    );
 }
 
 fn mark_as_custom_studio_card(card: &mut CardData) {
@@ -5077,5 +5140,261 @@ mod tests {
         let steps_b: Rc<[VisualStep]> = Rc::from([]);
         state.sync_steps(true, &steps_b);
         assert!(!state.is_epoch_current(epoch_2));
+    }
+
+    #[test]
+    fn card_switch_reset_clears_pinned_conjunction_effect_span_and_stale_step_state() {
+        use crate::components::card_hover_preview::tests::TestDom;
+        use dioxus::dioxus_core::VirtualDom;
+
+        let new_doc = ygo_psct_core::compile_card_text(
+            "During your Main Phase: You can draw 1 card.",
+            Some(CardType::SPELL),
+            None,
+        );
+        let new_steps: Rc<[VisualStep]> = Rc::from(
+            new_doc
+                .all_visual_steps()
+                .into_iter()
+                .cloned()
+                .collect::<Vec<_>>(),
+        );
+
+        let verified = Rc::new(std::cell::Cell::new(false));
+        let verified_in = Rc::clone(&verified);
+        let steps_in = Rc::clone(&new_steps);
+
+        #[derive(Props, Clone)]
+        struct ResetHarnessProps {
+            steps: Rc<[VisualStep]>,
+            verified: Rc<std::cell::Cell<bool>>,
+        }
+        impl PartialEq for ResetHarnessProps {
+            fn eq(&self, other: &Self) -> bool {
+                Rc::ptr_eq(&self.steps, &other.steps)
+            }
+        }
+
+        #[component]
+        fn ResetHarness(props: ResetHarnessProps) -> Element {
+            let mut is_playing = use_signal(|| true);
+            let mut active_effect_span = use_signal(|| Some(Span::new(10, 42)));
+            let mut active_conjunction = use_signal(|| Some(ConjunctionKind::Then));
+            let mut timing_guide_open = use_signal(|| true);
+            let mut branch_step_filter = use_signal(|| Some(Rc::<[usize]>::from([0usize, 1usize])));
+            let mut modal_branch_choice = use_signal(|| Some((1234u32, 3usize, Some(1usize))));
+            let mut active_step_idx = use_signal(|| Some(5usize));
+            let mut active_step_range = use_signal(|| (5usize, 2usize));
+
+            // 1. Card switch (`close_timing_guide = true`) clears all selection signals AND closes Timing Words Guide.
+            reset_selection_signals_for_card_change(
+                &props.steps,
+                0,
+                true,
+                &mut is_playing,
+                &mut active_effect_span,
+                &mut active_conjunction,
+                &mut timing_guide_open,
+                &mut branch_step_filter,
+                &mut modal_branch_choice,
+                &mut active_step_idx,
+                &mut active_step_range,
+            );
+
+            assert!(!*is_playing.peek());
+            assert_eq!(*active_effect_span.peek(), None);
+            assert_eq!(*active_conjunction.peek(), None);
+            assert!(!*timing_guide_open.peek());
+            assert!(branch_step_filter.peek().is_none());
+            assert_eq!(*modal_branch_choice.peek(), None);
+            assert_eq!(*active_step_idx.peek(), Some(0));
+            assert_eq!(active_step_range.peek().0, 0);
+            assert!(active_step_range.peek().1 >= 1);
+
+            // 2. Live Studio description edit (`close_timing_guide = false`) clears stale conjunction/effect state
+            //    and re-syncs steps while preserving an open Timing Words Guide for reference while authoring.
+            is_playing.set(true);
+            active_effect_span.set(Some(Span::new(0, 12)));
+            active_conjunction.set(Some(ConjunctionKind::AndIfYouDo));
+            timing_guide_open.set(true);
+            reset_selection_signals_for_card_change(
+                &props.steps,
+                0,
+                false,
+                &mut is_playing,
+                &mut active_effect_span,
+                &mut active_conjunction,
+                &mut timing_guide_open,
+                &mut branch_step_filter,
+                &mut modal_branch_choice,
+                &mut active_step_idx,
+                &mut active_step_range,
+            );
+            assert!(!*is_playing.peek());
+            assert_eq!(*active_effect_span.peek(), None);
+            assert_eq!(*active_conjunction.peek(), None);
+            assert!(
+                *timing_guide_open.peek(),
+                "Studio live text edits must not collapse an open Timing Words Guide"
+            );
+            assert_eq!(*active_step_idx.peek(), Some(0));
+
+            // 3. Switching to a 0-step passive/normal card (`close_timing_guide = true`) leaves step indices
+            //    cleanly cleared and closes any manually opened Timing Words Guide.
+            timing_guide_open.set(true);
+            reset_selection_signals_for_card_change(
+                &[],
+                0,
+                true,
+                &mut is_playing,
+                &mut active_effect_span,
+                &mut active_conjunction,
+                &mut timing_guide_open,
+                &mut branch_step_filter,
+                &mut modal_branch_choice,
+                &mut active_step_idx,
+                &mut active_step_range,
+            );
+            assert!(!*timing_guide_open.peek());
+            assert_eq!(*active_step_idx.peek(), None);
+            assert_eq!(*active_step_range.peek(), (0, 0));
+
+            props.verified.set(true);
+            rsx! { div {} }
+        }
+
+        let mut vdom = VirtualDom::new_with_props(
+            ResetHarness,
+            ResetHarnessProps {
+                steps: steps_in,
+                verified: verified_in,
+            },
+        );
+        let mut dom = TestDom::new();
+        vdom.rebuild(&mut dom);
+        assert!(verified.get());
+    }
+
+    #[test]
+    fn studio_and_custom_card_tab_transitions_preserve_selection_and_timing_guide_while_card_switches_and_presets_reset(
+    ) {
+        // 1. Navigating between `/studio` (or `/studio/:preset`) and `/card/99999999/{matches,archetype,board}`
+        //    on the already-loaded Custom Card (99999999) is a same-card mode transition and must NOT
+        //    collapse the Timing Words Guide or wipe effect/step selection.
+        assert!(is_same_card_mode_transition(
+            Some((ActiveMode::Sandbox, 99999999, None)),
+            ActiveMode::Corpus,
+            None,
+            99999999,
+            99999999,
+        ));
+        assert!(is_same_card_mode_transition(
+            Some((
+                ActiveMode::Sandbox,
+                99999999,
+                Some(SandboxPresetKey::Modals),
+            )),
+            ActiveMode::Corpus,
+            None,
+            99999999,
+            99999999,
+        ));
+        assert!(is_same_card_mode_transition(
+            Some((ActiveMode::Corpus, 99999999, None)),
+            ActiveMode::Sandbox,
+            None,
+            99999999,
+            99999999,
+        ));
+        // Forking a loaded corpus card in `/studio` into custom ID `99999999` on first edit
+        // (without loading a Sandbox preset) preserves the Timing Words Guide and active
+        // selection both while staying in `/studio` and when switching directly to
+        // `/card/99999999/{board,matches,archetype}` (where `last_synced_target` still holds the
+        // pre-fork corpus card ID from entering `/studio`).
+        assert!(is_same_card_mode_transition(
+            Some((ActiveMode::Sandbox, 572850, None)),
+            ActiveMode::Sandbox,
+            None,
+            99999999,
+            99999999,
+        ));
+        assert!(is_same_card_mode_transition(
+            Some((ActiveMode::Sandbox, 572850, None)),
+            ActiveMode::Corpus,
+            None,
+            99999999,
+            99999999,
+        ));
+
+        // 2. Loading a Sandbox preset (`sandbox_preset.is_some()`), initial boot (`None`),
+        //    leaving `/studio` without forking (`editor_card_id != card_id`), or switching to a
+        //    different card MUST trigger a full reset (`close_timing_guide = true`).
+        assert!(!is_same_card_mode_transition(
+            Some((ActiveMode::Sandbox, 572850, None)),
+            ActiveMode::Corpus,
+            None,
+            99999999,
+            572850,
+        ));
+        assert!(!is_same_card_mode_transition(
+            Some((ActiveMode::Sandbox, 572850, None)),
+            ActiveMode::Corpus,
+            None,
+            37818794,
+            99999999,
+        ));
+        assert!(!is_same_card_mode_transition(
+            Some((ActiveMode::Sandbox, 572850, None)),
+            ActiveMode::Corpus,
+            None,
+            572850,
+            99999999,
+        ));
+        assert!(!is_same_card_mode_transition(
+            Some((ActiveMode::Sandbox, 99999999, None)),
+            ActiveMode::Sandbox,
+            Some(SandboxPresetKey::Modals),
+            99999999,
+            99999999,
+        ));
+        assert!(!is_same_card_mode_transition(
+            Some((
+                ActiveMode::Sandbox,
+                99999999,
+                Some(SandboxPresetKey::Modals),
+            )),
+            ActiveMode::Sandbox,
+            Some(SandboxPresetKey::Conjunctions),
+            99999999,
+            99999999,
+        ));
+        assert!(!is_same_card_mode_transition(
+            None,
+            ActiveMode::Sandbox,
+            None,
+            99999999,
+            99999999,
+        ));
+        assert!(!is_same_card_mode_transition(
+            Some((ActiveMode::Corpus, 99999999, None)),
+            ActiveMode::Corpus,
+            None,
+            572850,
+            99999999,
+        ));
+        assert!(!is_same_card_mode_transition(
+            Some((ActiveMode::Corpus, 572850, None)),
+            ActiveMode::Corpus,
+            None,
+            37818794,
+            572850,
+        ));
+        assert!(!is_same_card_mode_transition(
+            Some((ActiveMode::Corpus, 572850, None)),
+            ActiveMode::Sandbox,
+            None,
+            99999999,
+            572850,
+        ));
     }
 }

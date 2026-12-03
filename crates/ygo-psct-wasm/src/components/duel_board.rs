@@ -27543,7 +27543,7 @@ mod tests {
             ),
             Some(2)
         );
-        // 2. When PsctInspectorView clears active_effect_span on clause click/hover, step range/idx resolves tab
+        // 2. When PsctInspectorView clears active_effect_span on clause click, step range/idx resolves tab
         assert_eq!(
             resolve_active_effect_tab_index(
                 &tabs,

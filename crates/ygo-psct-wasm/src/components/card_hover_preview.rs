@@ -2627,6 +2627,14 @@ pub(crate) mod tests {
             }
         }
 
+        pub(crate) fn all_element_ids(&self, root: usize) -> Vec<usize> {
+            let mut all = Vec::new();
+            self.collect_subtree_ids(root, &mut all);
+            all.into_iter()
+                .filter(|&id| matches!(&self.nodes[id], TestNode::Element { .. }))
+                .collect()
+        }
+
         pub(crate) fn find_by_class(&self, root: usize, cls: &str) -> Vec<usize> {
             let mut all = Vec::new();
             self.collect_subtree_ids(root, &mut all);
@@ -2669,6 +2677,22 @@ pub(crate) mod tests {
                     }
                 })
                 .collect()
+        }
+
+        pub(crate) fn tag(&self, id: usize) -> Option<&str> {
+            if let TestNode::Element { tag, .. } = &self.nodes[id] {
+                Some(tag.as_str())
+            } else {
+                None
+            }
+        }
+
+        pub(crate) fn children(&self, id: usize) -> &[usize] {
+            if let TestNode::Element { children, .. } = &self.nodes[id] {
+                children.as_slice()
+            } else {
+                &[]
+            }
         }
 
         pub(crate) fn attr(&self, id: usize, key: &str) -> Option<&str> {

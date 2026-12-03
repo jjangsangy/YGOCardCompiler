@@ -17,6 +17,7 @@ pub const DOM_FLAG_IN_MODAL_SEARCH: u32 = 1 << 1;
 pub const DOM_FLAG_IS_CARD_TILE: u32 = 1 << 2;
 pub const DOM_FLAG_EXPANDED_SECTION_OPEN: u32 = 1 << 3;
 pub const DOM_FLAG_HOVER_PREVIEW_VISIBLE: u32 = 1 << 4;
+pub const DOM_FLAG_ACTIVE_INTERACTIVE_CONTROL: u32 = 1 << 5;
 
 /// Context groups displayed inside the Keyboard Shortcuts modal.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -489,6 +490,7 @@ pub struct ShortcutUiState {
     pub active_element_editable: bool,
     pub active_element_in_modal_search: bool,
     pub active_element_is_card_tile: bool,
+    pub active_element_interactive_control: bool,
     pub view: ActiveWorkspaceView,
 }
 
@@ -799,7 +801,9 @@ pub fn resolve_shortcut(input: &KeyInput<'_>, state: &ShortcutUiState) -> Shortc
         {
             ShortcutCommand::ExpandActiveSection
         }
-        " " if state.view == ActiveWorkspaceView::CardBoard => {
+        " " if state.view == ActiveWorkspaceView::CardBoard
+            && !state.active_element_interactive_control =>
+        {
             ShortcutCommand::BoardTogglePlayPause
         }
         "ArrowLeft" if state.view == ActiveWorkspaceView::CardBoard => {
@@ -811,7 +815,10 @@ pub fn resolve_shortcut(input: &KeyInput<'_>, state: &ShortcutUiState) -> Shortc
         "Home" if state.view == ActiveWorkspaceView::CardBoard => ShortcutCommand::BoardFirstStep,
         "End" if state.view == ActiveWorkspaceView::CardBoard => ShortcutCommand::BoardLastStep,
         _ => {
-            if input.code == "Space" && state.view == ActiveWorkspaceView::CardBoard {
+            if input.code == "Space"
+                && state.view == ActiveWorkspaceView::CardBoard
+                && !state.active_element_interactive_control
+            {
                 ShortcutCommand::BoardTogglePlayPause
             } else {
                 ShortcutCommand::None
@@ -835,6 +842,7 @@ mod tests {
             active_element_editable: false,
             active_element_in_modal_search: false,
             active_element_is_card_tile: false,
+            active_element_interactive_control: false,
             view,
         }
     }
@@ -1087,6 +1095,7 @@ mod tests {
             active_element_editable: true,
             active_element_in_modal_search: false,
             active_element_is_card_tile: false,
+            active_element_interactive_control: false,
             view: ActiveWorkspaceView::CardMatches,
         };
         assert_eq!(
@@ -1644,5 +1653,67 @@ mod tests {
                 ShortcutCommand::None
             );
         }
+    }
+
+    #[test]
+    fn space_shortcut_yields_to_focused_interactive_controls_on_board_playthrough() {
+        let mut board_idle = base_state(ActiveWorkspaceView::CardBoard);
+        assert_eq!(
+            resolve_shortcut(&key(" "), &board_idle),
+            ShortcutCommand::BoardTogglePlayPause
+        );
+        let space_code_only = KeyInput {
+            key: "",
+            code: "Space",
+            ctrl: false,
+            meta: false,
+            alt: false,
+            shift: false,
+        };
+        assert_eq!(
+            resolve_shortcut(&space_code_only, &board_idle),
+            ShortcutCommand::BoardTogglePlayPause
+        );
+
+        // When a <button>, <summary>, <a>, [role="button"], or [role="tab"] is focused,
+        // Space must NEVER be hijacked by global BoardTogglePlayPause so native/ARIA activation works.
+        board_idle.active_element_interactive_control = true;
+        assert_eq!(
+            resolve_shortcut(&key(" "), &board_idle),
+            ShortcutCommand::None,
+            "Space key must yield to focused interactive controls (e.g., Timing Words Guide summary/rows)"
+        );
+        assert_eq!(
+            resolve_shortcut(
+                &KeyInput {
+                    key: " ",
+                    code: "Space",
+                    ctrl: false,
+                    meta: false,
+                    alt: false,
+                    shift: false,
+                },
+                &board_idle,
+            ),
+            ShortcutCommand::None
+        );
+        assert_eq!(
+            resolve_shortcut(&space_code_only, &board_idle),
+            ShortcutCommand::None
+        );
+
+        // Non-Space board & workspace shortcuts remain active while a button/summary is focused.
+        assert_eq!(
+            resolve_shortcut(&key("t"), &board_idle),
+            ShortcutCommand::ToggleTimingWordsGuide
+        );
+        assert_eq!(
+            resolve_shortcut(&key("ArrowRight"), &board_idle),
+            ShortcutCommand::BoardNextStep
+        );
+        assert_eq!(
+            resolve_shortcut(&key("1"), &board_idle),
+            ShortcutCommand::SwitchWorkspaceTab(WorkspaceTab::Matches)
+        );
     }
 }

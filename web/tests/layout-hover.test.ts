@@ -1,5 +1,7 @@
 import assert from "node:assert/strict";
+import fs from "node:fs";
 import { describe, it } from "node:test";
+import { fileURLToPath } from "node:url";
 import {
   resolveStaticHomeShortcut,
 } from "../src/home-bridge.ts";
@@ -35,7 +37,6 @@ import {
   readShortcutDomFlags,
   registerHoverCallbacks,
   resolveHoverHorizontalBounds,
-  toggleTimingWordsGuideDom,
 } from "../src/storage-cache.ts";
 
 function makeRect(
@@ -1628,13 +1629,52 @@ describe("installCardHoverController pointerdown dismissal sync", () => {
     const flagsHiddenStudioInput = readShortcutDomFlags(mockDoc);
     assert.equal(Boolean(flagsHiddenStudioInput & (1 << 0)), false);
 
-    // 4. Workspace DOM action helpers (mentions span vs button, timing guide, board scrubber, branch tabs, expand btn)
+    // Interactive controls (<button>, <summary>, <a>, [role="button"], [role="tab"]) set bit 5
+    // so global Space -> BoardTogglePlayPause never hijacks native/ARIA button or disclosure activation.
+    for (const interactiveEl of [
+      { tagName: "BUTTON", getAttribute: () => null, closest: () => null },
+      { tagName: "SUMMARY", getAttribute: () => null, closest: () => null },
+      { tagName: "A", getAttribute: () => null, closest: () => null },
+      {
+        tagName: "SPAN",
+        getAttribute: (k: string) => (k === "role" ? "button" : null),
+        closest: () => null,
+      },
+      {
+        tagName: "DIV",
+        getAttribute: (k: string) => (k === "role" ? "tab" : null),
+        closest: () => null,
+      },
+    ]) {
+      currentActive = interactiveEl;
+      assert.equal(
+        Boolean(readShortcutDomFlags(mockDoc) & (1 << 5)),
+        true,
+        `expected DOM_FLAG_ACTIVE_INTERACTIVE_CONTROL for ${interactiveEl.tagName}`,
+      );
+    }
+
+    // Plain non-interactive containers and hidden buttons must NOT set bit 5.
+    currentActive = {
+      tagName: "DIV",
+      getAttribute: () => null,
+      closest: () => null,
+    };
+    assert.equal(Boolean(readShortcutDomFlags(mockDoc) & (1 << 5)), false);
+    currentActive = {
+      tagName: "BUTTON",
+      getAttribute: () => null,
+      closest: (sel: string) =>
+        sel.includes(".workspace-pane-hidden") ? {} : null,
+    };
+    assert.equal(Boolean(readShortcutDomFlags(mockDoc) & (1 << 5)), false);
+
+    // 4. Workspace DOM action helpers (mentions span vs button, board scrubber, branch tabs, expand btn)
     let mentionsClicks = 0;
     let firstFrameClicks = 0;
     let lastFrameClicks = 0;
     let branch1Clicks = 0;
     let expandClicks = 0;
-    const detailsEl = { open: false };
     const mentionsSpan = { tagName: "SPAN", click: () => (mentionsClicks += 1) };
     const mentionsBtn = {
       tagName: "BUTTON",
@@ -1652,7 +1692,6 @@ describe("installCardHoverController pointerdown dismissal sync", () => {
             : mentionsSpan
           : null,
       querySelector: (sel: string) => {
-        if (sel === "details.conjunction-matrix") return detailsEl;
         if (sel === ".workspace-pane:not(.workspace-pane-hidden)") {
           return {
             querySelector: () => ({
@@ -1686,11 +1725,6 @@ describe("installCardHoverController pointerdown dismissal sync", () => {
     useMentionsBtn = true;
     assert.equal(clickElementById("dossier-mentions-pill", wsDoc), true);
     assert.equal(mentionsClicks, 1);
-
-    assert.equal(toggleTimingWordsGuideDom(wsDoc), true);
-    assert.equal(detailsEl.open, true);
-    assert.equal(toggleTimingWordsGuideDom(wsDoc), false);
-    assert.equal(detailsEl.open, false);
 
     assert.equal(clickBoardScrubberEndpoint(false, wsDoc), true);
     assert.equal(clickBoardScrubberEndpoint(true, wsDoc), true);
@@ -2249,5 +2283,377 @@ describe("duel board unified Step Panel card-pill hover preview delegation", () 
       (globalThis as { document?: Document }).document = prevDocument;
       (globalThis as { window?: Window }).window = prevWindow;
     }
+  });
+});
+
+describe("PSCT card-effect & SVG lore box CSS hover/active cascade invariants", () => {
+  interface ParsedCssRule {
+    selector: string;
+    body: string;
+    index: number;
+  }
+
+  function parseFlatRules(cssText: string): ParsedCssRule[] {
+    const stripped = cssText.replace(/\/\*[\s\S]*?\*\//g, "");
+    const rules: ParsedCssRule[] = [];
+    const stack: Array<{ prelude: string; isAtRule: boolean }> = [];
+    let cursor = 0;
+    let i = 0;
+    while (i < stripped.length) {
+      const ch = stripped[i];
+      if (ch === "{") {
+        const prelude = stripped.slice(cursor, i).trim();
+        const isAtRule = prelude.startsWith("@");
+        stack.push({ prelude, isAtRule });
+        cursor = i + 1;
+      } else if (ch === "}") {
+        const top = stack.pop();
+        const content = stripped.slice(cursor, i).trim();
+        if (top && !top.isAtRule && content.length > 0) {
+          for (const rawSel of top.prelude.split(",")) {
+            const selector = rawSel
+              .replace(/\s+/g, " ")
+              .replace(/\(\s+/g, "(")
+              .replace(/\s+\)/g, ")")
+              .trim();
+            if (selector.length > 0) {
+              rules.push({ selector, body: content, index: rules.length });
+            }
+          }
+        }
+        cursor = i + 1;
+      }
+      i += 1;
+    }
+    return rules;
+  }
+
+  function declarationValue(body: string, prop: string): string | null {
+    for (const part of body.split(";")) {
+      const colonIdx = part.indexOf(":");
+      if (colonIdx === -1) continue;
+      if (part.slice(0, colonIdx).trim().toLowerCase() === prop) {
+        return part.slice(colonIdx + 1).trim();
+      }
+    }
+    return null;
+  }
+
+  it("preserves SVG lore hover tint, block-only active amber highlight without double-stacking, and inspector active bullet hover contrast", () => {
+    const cssPath = fileURLToPath(new URL("../styles.css", import.meta.url));
+    const rules = parseFlatRules(fs.readFileSync(cssPath, "utf8"));
+
+    // 1. Base .ygo-lore-box block/bullet resets must NOT lock background with !important
+    for (const baseSel of [
+      ".ygo-lore-box .psct-block",
+      ".ygo-lore-box .psct-material",
+      ".ygo-lore-box .psct-summon-cond",
+      ".ygo-lore-box .psct-bullet-item",
+    ]) {
+      const matching = rules.filter((r) => r.selector === baseSel);
+      assert.ok(matching.length > 0, `expected base rule for ${baseSel}`);
+      for (const rule of matching) {
+        const bg = declarationValue(rule.body, "background");
+        assert.ok(
+          !bg?.includes("!important"),
+          `${baseSel} must not set !important on background (got: ${bg})`,
+        );
+      }
+    }
+
+    // 2. Step-bearing active block/bullet containers in .ygo-lore-box stay transparent
+    //    so inner active clause spans are not double-stacked with amber or inspector blue.
+    for (const activeContainerSel of [
+      ".ygo-lore-box .psct-block.clause-step-active",
+      ".ygo-lore-box .psct-bullet-item.clause-step-active",
+    ]) {
+      const rule = rules.find((r) => r.selector === activeContainerSel);
+      assert.ok(rule, `expected transparent container rule for ${activeContainerSel}`);
+      assert.equal(declarationValue(rule.body, "background"), "transparent");
+    }
+
+    // 3. .ygo-lore-box hover rules visibly tint only inactive selectable targets without stacking
+    //    on active blocks/bullets or parent blocks whose inner bullet is hovered.
+    const hoverBlock = rules.find(
+      (r) =>
+        r.selector ===
+        ".ygo-lore-box .psct-block.psct-block-selectable:not(.clause-step-active):not(:has(.psct-bullet-selectable:hover)):hover",
+    );
+    const hoverBullet = rules.find(
+      (r) =>
+        r.selector ===
+        ".ygo-lore-box .psct-bullet-item.psct-bullet-selectable:not(.clause-step-active):hover",
+    );
+    assert.ok(
+      hoverBlock,
+      "expected guarded .ygo-lore-box block hover rule excluding active blocks and hovered child bullets",
+    );
+    assert.ok(
+      hoverBullet,
+      "expected guarded .ygo-lore-box bullet hover rule excluding active bullets",
+    );
+    assert.equal(
+      declarationValue(hoverBlock.body, "background"),
+      "rgba(245, 158, 11, 0.14)",
+    );
+    assert.equal(
+      declarationValue(hoverBullet.body, "background"),
+      "rgba(245, 158, 11, 0.14)",
+    );
+    assert.equal(
+      rules.some(
+        (r) =>
+          r.selector === ".ygo-lore-box .psct-block.psct-block-selectable:hover" ||
+          r.selector ===
+            ".ygo-lore-box .psct-bullet-item.psct-bullet-selectable:hover",
+      ),
+      false,
+      "unguarded .ygo-lore-box hover rules double-stack amber highlights on active effects and modal bullets",
+    );
+
+    // 4. Active clauses inside .ygo-lore-box clear inspector cyan box-shadows and preserve warm
+    //    parchment underlines at (0,3,0) specificity; pinned conjunctions keep dark ink contrast.
+    const loreActiveClause = rules.find(
+      (r) => r.selector === ".ygo-lore-box .clause-step-active",
+    );
+    assert.ok(loreActiveClause, "expected .ygo-lore-box .clause-step-active rule");
+    assert.equal(declarationValue(loreActiveClause.body, "box-shadow"), "none");
+
+    const loreActiveCond = rules.find(
+      (r) => r.selector === ".ygo-lore-box .psct-condition.clause-step-active",
+    );
+    const loreActiveCost = rules.find(
+      (r) => r.selector === ".ygo-lore-box .psct-cost.clause-step-active",
+    );
+    assert.ok(
+      loreActiveCond,
+      "expected (0,3,0) .ygo-lore-box .psct-condition.clause-step-active override",
+    );
+    assert.ok(
+      loreActiveCost,
+      "expected (0,3,0) .ygo-lore-box .psct-cost.clause-step-active override",
+    );
+    assert.equal(
+      declarationValue(loreActiveCond.body, "box-shadow"),
+      "inset 0 -1.2px 0 rgba(180, 83, 9, 0.65)",
+    );
+    assert.equal(
+      declarationValue(loreActiveCost.body, "box-shadow"),
+      "inset 0 -1.2px 0 rgba(190, 18, 60, 0.65)",
+    );
+
+    const loreActiveConj = rules.find(
+      (r) => r.selector === ".ygo-lore-box .psct-conjunction.conj-active",
+    );
+    assert.ok(
+      loreActiveConj,
+      "expected .ygo-lore-box .psct-conjunction.conj-active rule",
+    );
+    assert.equal(
+      declarationValue(loreActiveConj.body, "color"),
+      "#1e1b4b",
+      ".ygo-lore-box .psct-conjunction.conj-active must declare dark ink contrast to override dark-mode #f8fafc",
+    );
+
+    // 5. Block-only active selections in .ygo-lore-box apply full amber AFTER hover
+    for (const blockOnlySel of [
+      '.ygo-lore-box .psct-block.clause-step-active[data-step-count="0"]',
+      ".ygo-lore-box .psct-block.psct-inherent-summon.clause-step-active",
+      ".ygo-lore-box .psct-block.psct-summon-cond.clause-step-active",
+      ".ygo-lore-box .psct-block.psct-restriction.clause-step-active",
+    ]) {
+      const rule = rules.find((r) => r.selector === blockOnlySel);
+      assert.ok(rule, `expected block-only active highlight rule for ${blockOnlySel}`);
+      assert.equal(
+        declarationValue(rule.body, "background"),
+        "rgba(245, 158, 11, 0.3)",
+      );
+      assert.equal(declarationValue(rule.body, "border-radius"), "2px");
+      assert.ok(
+        rule.index > hoverBlock.index,
+        `${blockOnlySel} must appear after .ygo-lore-box hover rule so active blocks keep full amber on hover`,
+      );
+    }
+
+    // 6. Dark-mode inspector hover and focus-visible rules must be scoped strictly to
+    //    .psct-inspector-body so cyan tints never bleed into .ygo-lore-box, and must exclude
+    //    .clause-step-active (plus hovered inner bullets on selectable blocks).
+    const inspectorBlockRoleHover = rules.find(
+      (r) =>
+        r.selector ===
+        '.psct-inspector-body .psct-block[role="button"]:not(.clause-step-active):hover',
+    );
+    const inspectorBlockHover = rules.find(
+      (r) =>
+        r.selector ===
+        ".psct-inspector-body .psct-block-selectable:not(.clause-step-active):not(:has(.psct-bullet-selectable:hover)):hover",
+    );
+    const inspectorBlockEffectNumFocus = rules.find(
+      (r) =>
+        r.selector ===
+        ".psct-inspector-body .psct-block-selectable:has(> .psct-effect-num:focus-visible)",
+    );
+    const inspectorBlockBadgeFocus = rules.find(
+      (r) =>
+        r.selector ===
+        ".psct-inspector-body .psct-block-selectable:has(> .psct-badge:focus-visible)",
+    );
+    const inspectorBulletRoleHover = rules.find(
+      (r) =>
+        r.selector ===
+        '.psct-inspector-body .psct-bullet-item[role="button"]:not(.clause-step-active):hover',
+    );
+    const inspectorBulletHover = rules.find(
+      (r) =>
+        r.selector ===
+        ".psct-inspector-body .psct-bullet-selectable:not(.clause-step-active):hover",
+    );
+    const inspectorBulletFocus = rules.find(
+      (r) =>
+        r.selector ===
+        ".psct-inspector-body .psct-bullet-selectable:not(.clause-step-active):has(> .psct-bullet-marker:focus-visible)",
+    );
+    assert.ok(
+      inspectorBlockRoleHover,
+      'inspector .psct-block[role="button"] hover rule must be scoped to .psct-inspector-body and exclude .clause-step-active',
+    );
+    assert.ok(
+      inspectorBlockHover,
+      "inspector .psct-block-selectable hover rule must be scoped to .psct-inspector-body, exclude .clause-step-active, and skip hovered child bullets",
+    );
+    assert.ok(
+      inspectorBlockEffectNumFocus && inspectorBlockBadgeFocus,
+      "inspector .psct-block-selectable focus-visible border rules must be scoped to .psct-inspector-body",
+    );
+    assert.ok(
+      inspectorBulletRoleHover,
+      'inspector .psct-bullet-item[role="button"] hover rule must be scoped to .psct-inspector-body and exclude .clause-step-active',
+    );
+    assert.ok(
+      inspectorBulletHover,
+      "inspector .psct-bullet-selectable hover rule must be scoped to .psct-inspector-body and exclude .clause-step-active",
+    );
+    assert.ok(
+      inspectorBulletFocus,
+      "inspector .psct-bullet-selectable focus-visible rule must be scoped to .psct-inspector-body",
+    );
+
+    // No unscoped dark-mode hover/focus rules on selectable blocks or bullets may exist,
+    // otherwise they bleed cyan-blue into .ygo-lore-box parchment cards.
+    const leakedUnscopedRules = rules.filter((r) => {
+      if (
+        r.selector.startsWith(".psct-inspector-body ") ||
+        r.selector.startsWith(".ygo-lore-box ")
+      ) {
+        return false;
+      }
+      return (
+        /(?:\.psct-block(?:\[role="button"\]|-selectable)|\.psct-bullet-(?:item\[role="button"\]|selectable))/.test(
+          r.selector,
+        ) &&
+        (r.selector.includes(":hover") || r.selector.includes(":focus-visible")) &&
+        (declarationValue(r.body, "background") !== null ||
+          declarationValue(r.body, "border-color") !== null)
+      );
+    });
+    assert.deepEqual(
+      leakedUnscopedRules.map((r) => r.selector),
+      [],
+      "unscoped dark-mode hover/focus-visible background or border rules on PSCT blocks/bullets bleed into .ygo-lore-box",
+    );
+
+    // 7. .ygo-lore-box inactive block/bullet focus-visible uses warm parchment amber highlight
+    //    (never cyan), and all .ygo-lore-box interactive controls override dark-mode sky-blue
+    //    focus outlines with high-contrast indigo ink and tight offset inside the foreignObject.
+    const loreBlockFocus = rules.find(
+      (r) =>
+        r.selector ===
+        ".ygo-lore-box .psct-block.psct-block-selectable:not(.clause-step-active):has(> .psct-effect-num:focus-visible)",
+    );
+    const loreBulletFocus = rules.find(
+      (r) =>
+        r.selector ===
+        ".ygo-lore-box .psct-bullet-item.psct-bullet-selectable:not(.clause-step-active):has(> .psct-bullet-marker:focus-visible)",
+    );
+    assert.ok(
+      loreBlockFocus,
+      "expected warm-parchment focus-visible rule for inactive effect blocks in .ygo-lore-box",
+    );
+    assert.equal(
+      declarationValue(loreBlockFocus.body, "background"),
+      "rgba(245, 158, 11, 0.16)",
+    );
+    assert.equal(declarationValue(loreBlockFocus.body, "border-radius"), "2px");
+    assert.ok(
+      loreBulletFocus,
+      "expected warm-parchment focus-visible rule for inactive bullets in .ygo-lore-box",
+    );
+    assert.equal(
+      declarationValue(loreBulletFocus.body, "background"),
+      "rgba(245, 158, 11, 0.16)",
+    );
+    assert.equal(declarationValue(loreBulletFocus.body, "border-radius"), "2px");
+
+    for (const loreFocusSel of [
+      '.ygo-lore-box .psct-block[role="button"]:focus-visible',
+      '.ygo-lore-box .psct-badge[role="button"]:focus-visible',
+      ".ygo-lore-box .psct-effect-num:focus-visible",
+      '.ygo-lore-box .psct-bullet-marker[role="button"]:focus-visible',
+      ".ygo-lore-box .psct-conjunction:focus-visible",
+      '.ygo-lore-box .psct-entity[role="button"]:focus-visible',
+    ]) {
+      const rule = rules.find((r) => r.selector === loreFocusSel);
+      assert.ok(
+        rule,
+        `expected high-contrast .ygo-lore-box :focus-visible override for ${loreFocusSel}`,
+      );
+      assert.equal(
+        declarationValue(rule.body, "outline"),
+        "1.5px solid #4338ca",
+      );
+      assert.equal(declarationValue(rule.body, "outline-offset"), "0.5px");
+    }
+
+    // 8. Timing Words Guide hover rule must be guarded to inactive rows so hovering an active
+    //    or pinned row (.timing-guide-item.conj-row-active) never dims its highlight.
+    const timingGuideHover = rules.find(
+      (r) => r.selector === ".timing-guide-item:not(.conj-row-active):hover",
+    );
+    assert.ok(
+      timingGuideHover,
+      "expected guarded .timing-guide-item:not(.conj-row-active):hover rule",
+    );
+    assert.equal(
+      declarationValue(timingGuideHover.body, "background"),
+      "rgba(56, 189, 248, 0.12)",
+    );
+    assert.equal(
+      declarationValue(timingGuideHover.body, "border-color"),
+      "rgba(56, 189, 248, 0.42)",
+    );
+    assert.equal(
+      rules.some((r) => r.selector === ".timing-guide-item:hover"),
+      false,
+      "unguarded .timing-guide-item:hover overrides and dims active .conj-row-active rows",
+    );
+    const timingGuideActive = rules.find(
+      (r) => r.selector === ".timing-guide-item.conj-row-active",
+    );
+    assert.ok(
+      timingGuideActive,
+      "expected qualified .timing-guide-item.conj-row-active rule",
+    );
+    assert.equal(
+      declarationValue(timingGuideActive.body, "background"),
+      "rgba(56, 189, 248, 0.22)",
+    );
+    assert.equal(
+      declarationValue(timingGuideActive.body, "border-color"),
+      "rgba(56, 189, 248, 0.55)",
+    );
+    assert.ok(
+      timingGuideActive.index > timingGuideHover.index,
+      ".timing-guide-item.conj-row-active must appear after the hover rule",
+    );
   });
 });

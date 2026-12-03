@@ -121,9 +121,6 @@ extern "C" {
     #[wasm_bindgen(js_namespace = ["window", "__YGO_STORAGE__"], js_name = blurActiveElement, catch)]
     fn blur_active_element_js() -> Result<bool, JsValue>;
 
-    #[wasm_bindgen(js_namespace = ["window", "__YGO_STORAGE__"], js_name = toggleTimingWordsGuideDom, catch)]
-    fn toggle_timing_words_guide_dom_js() -> Result<JsValue, JsValue>;
-
     #[wasm_bindgen(js_namespace = ["window", "__YGO_STORAGE__"], js_name = clickElementById, catch)]
     fn click_element_by_id_js(id: &str) -> Result<bool, JsValue>;
 
@@ -424,17 +421,6 @@ pub fn is_active_element_editable() -> bool {
     {
         false
     }
-}
-
-/// Toggles `details.conjunction-matrix` and returns `Some(is_now_open)`, or `None` if absent.
-#[cfg(target_arch = "wasm32")]
-pub fn toggle_timing_words_guide_dom() -> Option<bool> {
-    toggle_timing_words_guide_dom_js().ok()?.as_bool()
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-pub fn toggle_timing_words_guide_dom() -> Option<bool> {
-    None
 }
 
 #[cfg(target_arch = "wasm32")]

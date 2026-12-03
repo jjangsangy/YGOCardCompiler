@@ -1321,20 +1321,6 @@ export function blurActiveElement(doc: Document = document): boolean {
   return false;
 }
 
-export function toggleTimingWordsGuideDom(
-  doc: Document = document,
-): boolean | null {
-  const details = doc?.querySelector("details.conjunction-matrix") as
-    | (HTMLElement & { open: boolean })
-    | null;
-  if (!details) {
-    return null;
-  }
-  const nextOpen = !details.open;
-  details.open = nextOpen;
-  return nextOpen;
-}
-
 export function clickElementById(
   id: string,
   doc: Document = document,
@@ -2446,6 +2432,31 @@ export function isEditableActiveElement(active: Element | null): boolean {
   return Boolean((active as HTMLElement).isContentEditable);
 }
 
+export function isInteractiveControlActiveElement(
+  active: Element | null,
+): boolean {
+  if (!active || isElementHiddenForShortcuts(active)) {
+    return false;
+  }
+  const tag =
+    typeof active.tagName === "string" ? active.tagName.toUpperCase() : "";
+  if (tag === "BUTTON" || tag === "SUMMARY" || tag === "A") {
+    return true;
+  }
+  if (typeof active.getAttribute === "function") {
+    const role = active.getAttribute("role");
+    if (role === "button" || role === "tab") {
+      return true;
+    }
+  }
+  if (isDomElementLike(active) && typeof active.closest === "function") {
+    return Boolean(
+      active.closest('button, summary, a[href], [role="button"], [role="tab"]'),
+    );
+  }
+  return false;
+}
+
 const MOD_BIT_CTRL = 1 << 0;
 const MOD_BIT_META = 1 << 1;
 const MOD_BIT_ALT = 1 << 2;
@@ -2456,6 +2467,7 @@ const DOM_FLAG_IN_MODAL_SEARCH = 1 << 1;
 const DOM_FLAG_IS_CARD_TILE = 1 << 2;
 const DOM_FLAG_EXPANDED_SECTION_OPEN = 1 << 3;
 const DOM_FLAG_HOVER_PREVIEW_VISIBLE = 1 << 4;
+const DOM_FLAG_ACTIVE_INTERACTIVE_CONTROL = 1 << 5;
 
 let wasmGlobalShortcutCallback:
   | ((
@@ -2521,6 +2533,9 @@ export function readShortcutDomFlags(doc: Document = document): number {
   const hoverPreview = doc.getElementById("card-hover-preview");
   if (hoverPreview?.classList.contains("visible")) {
     flags |= DOM_FLAG_HOVER_PREVIEW_VISIBLE;
+  }
+  if (activeVisible && isInteractiveControlActiveElement(active)) {
+    flags |= DOM_FLAG_ACTIVE_INTERACTIVE_CONTROL;
   }
   return flags;
 }
@@ -3709,7 +3724,6 @@ declare global {
       setPendingOpenShortcutsModal: typeof setPendingOpenShortcutsModal;
       consumePendingOpenShortcutsModal: typeof consumePendingOpenShortcutsModal;
       blurActiveElement: typeof blurActiveElement;
-      toggleTimingWordsGuideDom: typeof toggleTimingWordsGuideDom;
       clickElementById: typeof clickElementById;
       clickBoardScrubberEndpoint: typeof clickBoardScrubberEndpoint;
       clickModalBranchTab: typeof clickModalBranchTab;
@@ -3769,7 +3783,6 @@ export function registerYgoStorageBridge(): void {
     setPendingOpenShortcutsModal,
     consumePendingOpenShortcutsModal,
     blurActiveElement,
-    toggleTimingWordsGuideDom,
     clickElementById,
     clickBoardScrubberEndpoint,
     clickModalBranchTab,

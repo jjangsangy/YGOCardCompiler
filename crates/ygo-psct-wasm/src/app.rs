@@ -19,8 +19,7 @@ use crate::components::card_svg::CardSvgView;
 use crate::components::card_tile::{CardListLoadingView, CardTileVariant, CardTileView};
 use crate::components::duel_board::{
     collect_effect_step_starts, count_pendulum_visual_steps, resolve_or_compute_board_meta_cached,
-    split_contiguous_index_runs, visible_step_count, BoardMetaCacheEntry, DuelBoardView,
-    ModalBranchSelection,
+    visible_step_count, BoardMetaCacheEntry, DuelBoardView, PassiveBulletSelection,
 };
 use crate::components::expanded_section_modal::ExpandedPageJump;
 use crate::components::filter_panel::CardFilterPanelView;
@@ -63,7 +62,7 @@ use ygo_psct_core::rate_limiter::{
 use ygo_psct_core::types::{
     Attribute, CardData, CardType, ConjunctionKind, LinkMarkers, Race, Span,
 };
-use ygo_psct_core::visualizer::{build_conjunction_playback_frames, VisualStep};
+use ygo_psct_core::visualizer::VisualStep;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ActiveMode {
@@ -551,7 +550,7 @@ pub(crate) struct AppContext {
     active_step_idx: Signal<Option<usize>>,
     active_step_range: Signal<(usize, usize)>,
     branch_step_filter: Signal<Option<Rc<[usize]>>>,
-    modal_branch_choice: Signal<Option<ModalBranchSelection>>,
+    active_passive_bullet: Signal<Option<PassiveBulletSelection>>,
     active_effect_span: Signal<Option<Span>>,
     active_conjunction: Signal<Option<ConjunctionKind>>,
     timing_guide_open: Signal<bool>,
@@ -685,7 +684,7 @@ pub fn AppShell() -> Element {
     let active_step_idx = use_signal(|| Some(0usize));
     let active_step_range = use_signal(|| (0usize, 1usize));
     let branch_step_filter = use_signal(|| None::<Rc<[usize]>>);
-    let modal_branch_choice = use_signal(|| None::<ModalBranchSelection>);
+    let active_passive_bullet = use_signal(|| None::<PassiveBulletSelection>);
     let active_effect_span = use_signal(|| None::<Span>);
     let active_conjunction = use_signal(|| None::<ConjunctionKind>);
     let timing_guide_open = use_signal(|| false);
@@ -783,7 +782,7 @@ pub fn AppShell() -> Element {
         active_step_idx,
         active_step_range,
         branch_step_filter,
-        modal_branch_choice,
+        active_passive_bullet,
         active_effect_span,
         active_conjunction,
         timing_guide_open,
@@ -2635,62 +2634,87 @@ fn WorkspaceRouteContent(
     let effect_step_starts = collect_effect_step_starts(&compiled_doc);
 
     if let Some(preferred_start) = pending_step_sync_start {
-        reset_card_selection_signals(&visual_steps, preferred_start, true, &mut ctx);
+        reset_card_selection_signals(
+            current_card.id,
+            &visual_steps,
+            Some(&board_meta),
+            preferred_start,
+            true,
+            &mut ctx,
+        );
     } else if desc_changed {
         let cur = (*ctx.active_step_idx.peek()).unwrap_or(0);
-        reset_card_selection_signals(&visual_steps, cur, false, &mut ctx);
+        reset_card_selection_signals(
+            current_card.id,
+            &visual_steps,
+            Some(&board_meta),
+            cur,
+            false,
+            &mut ctx,
+        );
     }
 
-    // Automated step-by-step playback loop (strictly scoped to the active effect and modal branch,
-    // reading live `visual_steps` via a hook cell so card switches, `/studio` edits, and rapid
-    // effect switches never let a sleeping task play stale steps or cancel a newer playback run).
+    // Automated step-by-step playback loop driven by the active effect's ordered `PlaythroughStop`
+    // sequence (visiting both step-bearing conjunction frames and 0-step passive modal branches in
+    // layout order, reading live context via a hook cell so card switches, `/studio` edits, and
+    // rapid effect switches never let a sleeping task play stale stops or cancel a newer run).
     let latest_playback_ctx =
         use_hook(|| Rc::new(std::cell::RefCell::new(PlaybackRunState::new())));
-    latest_playback_ctx.borrow_mut().sync_steps(
+    latest_playback_ctx.borrow_mut().sync_context(
         pending_step_sync_start.is_some() || desc_changed,
+        current_card.id,
         &visual_steps,
+        &board_meta,
     );
     let playback_ctx_for_effect = Rc::clone(&latest_playback_ctx);
     let mut is_playing_sig = ctx.is_playing;
-    let mut active_step_idx_sig = ctx.active_step_idx;
-    let mut active_step_range_sig = ctx.active_step_range;
+    let active_step_idx_sig = ctx.active_step_idx;
+    let active_step_range_sig = ctx.active_step_range;
+    let active_effect_span_sig = ctx.active_effect_span;
+    let active_passive_bullet_sig = ctx.active_passive_bullet;
     let branch_filter_sig = ctx.branch_step_filter;
     use_effect(move || {
         let playing = is_playing_sig();
-        let (play_epoch, steps) = playback_ctx_for_effect.borrow_mut().transition_run();
+        let (play_epoch, play_card_id, steps, meta) =
+            playback_ctx_for_effect.borrow_mut().transition_run();
         let active_filter = branch_filter_sig.peek().clone();
+        let cur_effect_span = *active_effect_span_sig.peek();
+        let cur_step_range = *active_step_range_sig.peek();
+        let cur_step_idx = *active_step_idx_sig.peek();
         let playback_ctx_task = Rc::clone(&playback_ctx_for_effect);
-        if playing && !steps.is_empty() {
-            spawn(async move {
-                let frames = build_conjunction_playback_frames(&steps);
-                for frame in frames {
-                    if !is_playing_sig() || !playback_ctx_task.borrow().is_epoch_current(play_epoch)
-                    {
-                        break;
-                    }
-                    let kept_indices: Vec<usize> = match &active_filter {
-                        Some(allowed) => frame
-                            .indices
-                            .into_iter()
-                            .filter(|i| *i < steps.len() && allowed.contains(i))
-                            .collect(),
-                        None => frame.indices,
-                    };
-                    for (first, count) in split_contiguous_index_runs(&kept_indices) {
+        if playing {
+            let autoplay_stops = crate::components::duel_board::resolve_autoplay_stops(
+                &steps,
+                meta.as_deref(),
+                cur_effect_span,
+                cur_step_range,
+                cur_step_idx,
+                active_filter.as_deref(),
+            );
+            if !autoplay_stops.is_empty() {
+                spawn(async move {
+                    for stop in autoplay_stops {
                         if !is_playing_sig()
                             || !playback_ctx_task.borrow().is_epoch_current(play_epoch)
                         {
                             break;
                         }
-                        active_step_idx_sig.set(Some(first));
-                        active_step_range_sig.set((first, count));
+                        crate::components::duel_board::apply_playthrough_stop_to_signals(
+                            stop,
+                            play_card_id,
+                            active_passive_bullet_sig,
+                            active_step_idx_sig,
+                            active_step_range_sig,
+                        );
                         sleep_ms(1200).await;
                     }
-                }
-                if playback_ctx_task.borrow().is_epoch_current(play_epoch) {
-                    is_playing_sig.set(false);
-                }
-            });
+                    if playback_ctx_task.borrow().is_epoch_current(play_epoch) {
+                        is_playing_sig.set(false);
+                    }
+                });
+            } else {
+                is_playing_sig.set(false);
+            }
         }
     });
 
@@ -2770,7 +2794,7 @@ fn WorkspaceRouteContent(
                             active_effect_span: Some(ctx.active_effect_span),
                             board_meta: Some(Rc::clone(&board_meta)),
                             branch_step_filter: Some(ctx.branch_step_filter),
-                            modal_branch_choice: Some(ctx.modal_branch_choice),
+                            active_passive_bullet: Some(ctx.active_passive_bullet),
                             on_toggle_link_marker: move |marker: LinkMarkers| {
                                 let mut card = editor_card_sig.write();
                                 toggle_card_link_marker(&mut card, marker, false);
@@ -2793,7 +2817,7 @@ fn WorkspaceRouteContent(
                     document: Some(Rc::clone(&compiled_doc)),
                     board_meta: Some(Rc::clone(&board_meta)),
                     branch_step_filter: Some(ctx.branch_step_filter),
-                    modal_branch_choice: Some(ctx.modal_branch_choice),
+                    active_passive_bullet: Some(ctx.active_passive_bullet),
                 }
             }
 
@@ -2862,7 +2886,7 @@ fn WorkspaceRouteContent(
                         active_effect_span: Some(ctx.active_effect_span),
                         board_meta: Some(Rc::clone(&board_meta)),
                         branch_step_filter: Some(ctx.branch_step_filter),
-                        modal_branch_choice: Some(ctx.modal_branch_choice),
+                        active_passive_bullet: Some(ctx.active_passive_bullet),
                     }
                 }
 
@@ -3005,7 +3029,7 @@ fn WorkspaceRouteContent(
                             board_meta: Some(Rc::clone(&board_meta)),
                             active_effect_span: Some(ctx.active_effect_span),
                             branch_step_filter: Some(ctx.branch_step_filter),
-                            modal_branch_choice: Some(ctx.modal_branch_choice),
+                            active_passive_bullet: Some(ctx.active_passive_bullet),
                             div {}
                         }
                     }
@@ -3566,7 +3590,9 @@ fn sync_step_signals_from_visual_steps(
 
 #[allow(clippy::too_many_arguments)]
 fn reset_selection_signals_for_card_change(
+    card_id: u32,
     steps: &[VisualStep],
+    board_meta: Option<&crate::components::duel_board::CachedBoardMeta>,
     preferred_start: usize,
     close_timing_guide: bool,
     is_playing: &mut Signal<bool>,
@@ -3574,19 +3600,41 @@ fn reset_selection_signals_for_card_change(
     active_conjunction: &mut Signal<Option<ConjunctionKind>>,
     timing_guide_open: &mut Signal<bool>,
     branch_step_filter: &mut Signal<Option<Rc<[usize]>>>,
-    modal_branch_choice: &mut Signal<Option<ModalBranchSelection>>,
+    active_passive_bullet: &mut Signal<Option<PassiveBulletSelection>>,
     active_step_idx: &mut Signal<Option<usize>>,
     active_step_range: &mut Signal<(usize, usize)>,
 ) {
     is_playing.set(false);
-    active_effect_span.set(None);
     active_conjunction.set(None);
     if close_timing_guide {
         timing_guide_open.set(false);
     }
-    branch_step_filter.set(None);
-    modal_branch_choice.set(None);
-    sync_step_signals_from_visual_steps(steps, preferred_start, active_step_idx, active_step_range);
+    if let Some(meta) =
+        board_meta.filter(|_| preferred_start == 0 || preferred_start >= steps.len())
+    {
+        let (pin_span, entry, needs_filter) =
+            crate::components::duel_board::resolve_initial_card_entry_selection(steps, meta);
+        active_effect_span.set(pin_span);
+        crate::components::duel_board::apply_effect_entry_stop_to_signals(
+            entry,
+            card_id,
+            needs_filter,
+            Some(*branch_step_filter),
+            Some(*active_passive_bullet),
+            *active_step_idx,
+            *active_step_range,
+        );
+    } else {
+        active_effect_span.set(None);
+        branch_step_filter.set(None);
+        active_passive_bullet.set(None);
+        sync_step_signals_from_visual_steps(
+            steps,
+            preferred_start,
+            active_step_idx,
+            active_step_range,
+        );
+    }
 }
 
 /// Returns `true` when `WorkspaceRouteContent`'s `(mode, card_id, sandbox_preset)` target
@@ -3614,13 +3662,17 @@ fn is_same_card_mode_transition(
 }
 
 fn reset_card_selection_signals(
+    card_id: u32,
     steps: &[VisualStep],
+    board_meta: Option<&crate::components::duel_board::CachedBoardMeta>,
     preferred_start: usize,
     close_timing_guide: bool,
     ctx: &mut AppContext,
 ) {
     reset_selection_signals_for_card_change(
+        card_id,
         steps,
+        board_meta,
         preferred_start,
         close_timing_guide,
         &mut ctx.is_playing,
@@ -3628,7 +3680,7 @@ fn reset_card_selection_signals(
         &mut ctx.active_conjunction,
         &mut ctx.timing_guide_open,
         &mut ctx.branch_step_filter,
-        &mut ctx.modal_branch_choice,
+        &mut ctx.active_passive_bullet,
         &mut ctx.active_step_idx,
         &mut ctx.active_step_range,
     );
@@ -3901,30 +3953,59 @@ fn resolve_workspace_route_query_and_page(
     cache.clone()
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 struct PlaybackRunState {
     epoch: u64,
+    card_id: u32,
     steps: Rc<[VisualStep]>,
+    board_meta: Option<Rc<crate::components::duel_board::CachedBoardMeta>>,
 }
 
 impl PlaybackRunState {
     fn new() -> Self {
         Self {
             epoch: 0,
+            card_id: 0,
             steps: Rc::from([]),
+            board_meta: None,
         }
     }
 
-    fn sync_steps(&mut self, force_bump: bool, steps: &Rc<[VisualStep]>) {
-        if force_bump || !Rc::ptr_eq(&self.steps, steps) {
+    fn sync_context(
+        &mut self,
+        force_bump: bool,
+        card_id: u32,
+        steps: &Rc<[VisualStep]>,
+        board_meta: &Rc<crate::components::duel_board::CachedBoardMeta>,
+    ) {
+        let meta_changed = self
+            .board_meta
+            .as_ref()
+            .is_none_or(|m| !Rc::ptr_eq(m, board_meta));
+        if force_bump || self.card_id != card_id || !Rc::ptr_eq(&self.steps, steps) || meta_changed
+        {
             self.epoch = self.epoch.wrapping_add(1);
+            self.card_id = card_id;
             self.steps = Rc::clone(steps);
+            self.board_meta = Some(Rc::clone(board_meta));
         }
     }
 
-    fn transition_run(&mut self) -> (u64, Rc<[VisualStep]>) {
+    fn transition_run(
+        &mut self,
+    ) -> (
+        u64,
+        u32,
+        Rc<[VisualStep]>,
+        Option<Rc<crate::components::duel_board::CachedBoardMeta>>,
+    ) {
         self.epoch = self.epoch.wrapping_add(1);
-        (self.epoch, Rc::clone(&self.steps))
+        (
+            self.epoch,
+            self.card_id,
+            Rc::clone(&self.steps),
+            self.board_meta.clone(),
+        )
     }
 
     #[inline]
@@ -5118,27 +5199,32 @@ mod tests {
     fn playback_run_state_invalidates_prior_epoch_on_rapid_restart_and_step_change() {
         let mut state = PlaybackRunState::new();
         let steps_a: Rc<[VisualStep]> = Rc::from([]);
-        state.sync_steps(false, &steps_a);
+        let meta_a = Rc::new(crate::components::duel_board::CachedBoardMeta {
+            modal_groups: Rc::from([]),
+            actionable_tabs: Rc::from([]),
+            passive_branch_auras: Rc::from([]),
+        });
+        state.sync_context(false, 1001, &steps_a, &meta_a);
 
         // Starting playback on Effect 1 allocates epoch_1.
-        let (epoch_1, _) = state.transition_run();
+        let (epoch_1, _, _, _) = state.transition_run();
         assert!(state.is_epoch_current(epoch_1));
 
         // Stopping playback (e.g. clicking Effect 2) and immediately restarting Play Steps on
         // the SAME card MUST bump the epoch so Effect 1's sleeping task exits cleanly without
         // advancing stale steps or clearing `is_playing` prematurely.
-        let (epoch_stop, _) = state.transition_run();
+        let (epoch_stop, _, _, _) = state.transition_run();
         assert!(!state.is_epoch_current(epoch_1));
         assert!(state.is_epoch_current(epoch_stop));
 
-        let (epoch_2, _) = state.transition_run();
+        let (epoch_2, _, _, _) = state.transition_run();
         assert!(!state.is_epoch_current(epoch_1));
         assert!(!state.is_epoch_current(epoch_stop));
         assert!(state.is_epoch_current(epoch_2));
 
         // Recompiling / switching cards invalidates the in-flight playback epoch too.
         let steps_b: Rc<[VisualStep]> = Rc::from([]);
-        state.sync_steps(true, &steps_b);
+        state.sync_context(true, 1002, &steps_b, &meta_a);
         assert!(!state.is_epoch_current(epoch_2));
     }
 
@@ -5182,13 +5268,16 @@ mod tests {
             let mut active_conjunction = use_signal(|| Some(ConjunctionKind::Then));
             let mut timing_guide_open = use_signal(|| true);
             let mut branch_step_filter = use_signal(|| Some(Rc::<[usize]>::from([0usize, 1usize])));
-            let mut modal_branch_choice = use_signal(|| Some((1234u32, 3usize, Some(1usize))));
+            let mut active_passive_bullet =
+                use_signal(|| Some((1234u32, Span::new(10, 42), 0usize)));
             let mut active_step_idx = use_signal(|| Some(5usize));
             let mut active_step_range = use_signal(|| (5usize, 2usize));
 
             // 1. Card switch (`close_timing_guide = true`) clears all selection signals AND closes Timing Words Guide.
             reset_selection_signals_for_card_change(
+                99999999,
                 &props.steps,
+                None,
                 0,
                 true,
                 &mut is_playing,
@@ -5196,7 +5285,7 @@ mod tests {
                 &mut active_conjunction,
                 &mut timing_guide_open,
                 &mut branch_step_filter,
-                &mut modal_branch_choice,
+                &mut active_passive_bullet,
                 &mut active_step_idx,
                 &mut active_step_range,
             );
@@ -5206,7 +5295,7 @@ mod tests {
             assert_eq!(*active_conjunction.peek(), None);
             assert!(!*timing_guide_open.peek());
             assert!(branch_step_filter.peek().is_none());
-            assert_eq!(*modal_branch_choice.peek(), None);
+            assert_eq!(*active_passive_bullet.peek(), None);
             assert_eq!(*active_step_idx.peek(), Some(0));
             assert_eq!(active_step_range.peek().0, 0);
             assert!(active_step_range.peek().1 >= 1);
@@ -5218,7 +5307,9 @@ mod tests {
             active_conjunction.set(Some(ConjunctionKind::AndIfYouDo));
             timing_guide_open.set(true);
             reset_selection_signals_for_card_change(
+                99999999,
                 &props.steps,
+                None,
                 0,
                 false,
                 &mut is_playing,
@@ -5226,7 +5317,7 @@ mod tests {
                 &mut active_conjunction,
                 &mut timing_guide_open,
                 &mut branch_step_filter,
-                &mut modal_branch_choice,
+                &mut active_passive_bullet,
                 &mut active_step_idx,
                 &mut active_step_range,
             );
@@ -5243,7 +5334,9 @@ mod tests {
             //    cleanly cleared and closes any manually opened Timing Words Guide.
             timing_guide_open.set(true);
             reset_selection_signals_for_card_change(
+                99999999,
                 &[],
+                None,
                 0,
                 true,
                 &mut is_playing,
@@ -5251,13 +5344,105 @@ mod tests {
                 &mut active_conjunction,
                 &mut timing_guide_open,
                 &mut branch_step_filter,
-                &mut modal_branch_choice,
+                &mut active_passive_bullet,
                 &mut active_step_idx,
                 &mut active_step_range,
             );
             assert!(!*timing_guide_open.peek());
             assert_eq!(*active_step_idx.peek(), None);
             assert_eq!(*active_step_range.peek(), (0, 0));
+
+            // 4. Switching to a card whose initial effect begins with a 0-step passive modal branch
+            //    (Crusadia Testament, Penalty Game!, Performapal Five-Rainbow Magician) selects that
+            //    leading passive branch immediately instead of skipping to a later step-bearing branch.
+            for (cid, name, ct, desc, expect_filter) in [
+                (
+                    87497553u32,
+                    "Crusadia Testament",
+                    CardType::SPELL | CardType::QUICKPLAY,
+                    "Activate 1 of these effects.\n● Your opponent cannot activate cards or effects in response to the activation of your \"Crusadia\" monster effects this turn.\n● After damage calculation, if your \"Crusadia\" Link Monster destroys an opponent's monster by battle: Draw cards equal to your monster's Link Rating.\nYou can only activate 1 \"Crusadia Testament\" per turn.",
+                    false,
+                ),
+                (
+                    967928u32,
+                    "Penalty Game!",
+                    CardType::TRAP,
+                    "When your opponent has 4 cards in their hand: Activate 1 of these effects.\n● Your opponent cannot draw during their next Draw Phase.\n● Your opponent cannot activate Spell/Trap Cards this turn.",
+                    false,
+                ),
+                (
+                    19619755u32,
+                    "Performapal Five-Rainbow Magician",
+                    CardType::MONSTER | CardType::EFFECT | CardType::PENDULUM,
+                    "[ Pendulum Effect ]\nYou cannot Pendulum Summon, except from the Extra Deck. This effect cannot be negated. Each player applies 1 of these effects based on the number of Set cards in their Spell & Trap Zones.\n● 0: All monsters they control cannot attack or activate their effects.\n● 4 or more: The ATK of all monsters they control become double their original ATK.\n----------------------------------------\n[ Monster Effect ]\nIf either player Sets a Spell/Trap on your field while this card is in your GY (except during the Damage Step): You can place this card in your Pendulum Zone.",
+                    true,
+                ),
+            ] {
+                let card = CardData {
+                    id: cid,
+                    alias: 0,
+                    conditional_alias: None,
+                    name: name.to_string(),
+                    card_type: ct,
+                    atk: 0,
+                    def: 0,
+                    level: 0,
+                    race: Race::empty(),
+                    attribute: Attribute::empty(),
+                    setcode: 0,
+                    desc: desc.to_string(),
+                    art: None,
+                    release_date: 0,
+                };
+                let doc = Rc::new(compile_card(&card, None));
+                let steps: Rc<[VisualStep]> =
+                    Rc::from(doc.all_visual_steps().into_iter().cloned().collect::<Vec<_>>());
+                let gist = Rc::new(extract_card_gist(&card, &doc, &steps));
+                let cache = std::cell::RefCell::new(None::<BoardMetaCacheEntry>);
+                let meta = resolve_or_compute_board_meta_cached(
+                    &cache,
+                    Some(&doc),
+                    Some(&gist),
+                    &steps,
+                    Some(ct),
+                    None,
+                );
+                reset_selection_signals_for_card_change(
+                    cid,
+                    &steps,
+                    Some(&meta),
+                    0,
+                    true,
+                    &mut is_playing,
+                    &mut active_effect_span,
+                    &mut active_conjunction,
+                    &mut timing_guide_open,
+                    &mut branch_step_filter,
+                    &mut active_passive_bullet,
+                    &mut active_step_idx,
+                    &mut active_step_range,
+                );
+                let expected_span = meta.modal_groups[0]
+                    .block_span
+                    .expect("modal group must have block_span");
+                assert_eq!(
+                    *active_effect_span.peek(),
+                    Some(expected_span),
+                    "{name}: initial load must pin the modal effect span"
+                );
+                assert_eq!(
+                    *active_passive_bullet.peek(),
+                    Some((cid, expected_span, 0)),
+                    "{name}: initial load must select leading passive branch bullet 0"
+                );
+                assert_eq!(*active_step_idx.peek(), None);
+                assert_eq!(*active_step_range.peek(), (0, 0));
+                assert_eq!(
+                    branch_step_filter.peek().is_some(),
+                    expect_filter,
+                    "{name}: branch_step_filter expectation mismatch"
+                );
+            }
 
             props.verified.set(true);
             rsx! { div {} }

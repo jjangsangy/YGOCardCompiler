@@ -1704,16 +1704,16 @@ describe("installCardHoverController pointerdown dismissal sync", () => {
         return null;
       },
       querySelectorAll: (sel: string) => {
+        if (sel.includes("data-branch-entry")) {
+          return [
+            { click: () => {} },
+            { click: () => (branch1Clicks += 1) },
+          ];
+        }
         if (sel.includes("visual-steps-list")) {
           return [
             { click: () => (firstFrameClicks += 1) },
             { click: () => (lastFrameClicks += 1) },
-          ];
-        }
-        if (sel.includes("modal-branch-tabs")) {
-          return [
-            { click: () => {} },
-            { click: () => (branch1Clicks += 1) },
           ];
         }
         return [];
@@ -1736,11 +1736,11 @@ describe("installCardHoverController pointerdown dismissal sync", () => {
     assert.equal(clickModalBranchTab(-1, wsDoc), false);
     assert.equal(branch1Clicks, 1);
 
-    // When modal branch tabs are visible (2+ tabs), Shift+1..9 targets them exclusively
-    // and out-of-range indices never leak into #effect-accordion.
+    // When laid-out branch entries are present (2+ entries), Shift+1..9 jumps directly to them
+    // without hiding any sibling branches, and out-of-range indices never leak into #effect-accordion.
     let effectTab0Clicks = 0;
     let effectTab2Clicks = 0;
-    let modalTabsForDoc: Array<Record<string, unknown>> = [
+    let branchEntriesForDoc: Array<Record<string, unknown>> = [
       { click: () => {} },
       { click: () => {} },
     ];
@@ -1751,8 +1751,8 @@ describe("installCardHoverController pointerdown dismissal sync", () => {
     ];
     const branchAccordionDoc = {
       querySelectorAll: (sel: string) => {
-        if (sel.includes("modal-branch-tabs")) {
-          return modalTabsForDoc;
+        if (sel.includes("data-branch-entry")) {
+          return branchEntriesForDoc;
         }
         if (sel.includes("effect-accordion")) {
           return effectTabsForDoc;
@@ -1761,12 +1761,12 @@ describe("installCardHoverController pointerdown dismissal sync", () => {
       },
     } as unknown as Document;
 
-    // Out-of-range modal index does NOT fall through to effect tab 2
+    // Out-of-range branch index does NOT fall through to effect tab 2
     assert.equal(clickModalBranchTab(2, branchAccordionDoc), false);
     assert.equal(effectTab2Clicks, 0);
 
-    // When no modal branch bar is mounted (0 or 1 modal tabs), Shift+1..9 switches #effect-accordion tabs
-    modalTabsForDoc = [];
+    // When no laid-out modal branches are mounted (0 or 1 branch entries), Shift+1..9 switches #effect-accordion headers
+    branchEntriesForDoc = [];
     assert.equal(clickModalBranchTab(2, branchAccordionDoc), true);
     assert.equal(clickModalBranchTab(0, branchAccordionDoc), true);
     assert.equal(clickModalBranchTab(3, branchAccordionDoc), false);

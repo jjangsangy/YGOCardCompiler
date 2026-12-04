@@ -2,10 +2,11 @@
 use crate::components::duel_board_aura::extract_board_aura_state;
 use crate::components::duel_board_aura::{
     build_aura_summary_items, extract_board_aura_state_for_effect_with_bullet,
-    extract_modal_branch_group, layout_board_aura_overlays_with_pulses,
+    extract_modal_branch_groups, layout_board_aura_overlays_with_pulses,
     pre_reserve_aura_vfx_obstacles, render_aura_foreground_svg, render_aura_underlay_svg,
-    AuraFloodgateKind, AuraScope, AuraShieldTarget, AuraZoneMood, BoardAuraGeometry,
-    BoardAuraState, ModalBranchGroup, ModalBranchMode, SelfOriginKind,
+    AuraFloodgateKind, AuraScope, AuraShieldTarget, AuraSummaryItem, AuraZoneMood,
+    BoardAuraGeometry, BoardAuraState, ModalBranchGroup, ModalBranchMode, ModalBranchOption,
+    SelfOriginKind,
 };
 use crate::components::psct_inspector::{deck_zone_scope_for_visual_step, AnnotatedTextSliceView};
 use crate::components::{resolve_highlighted_step_range, ActiveRequirementQuery};
@@ -1544,14 +1545,17 @@ pub(crate) struct StepDesignationEntry {
 }
 
 /// Pure, compiler-IR-derived sequence & exclusive-branch designation table for the active effect
-/// scope, shared 1:1 across `#duel-board-svg`, `#visual-steps-list`, and `#modal-branch-tabs`.
+/// scope, shared 1:1 across `#duel-board-svg`, `#visual-steps-list`, and laid-out branch headers.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub(crate) struct ResolvedStepDesignations {
     pub entries: Vec<(usize, StepDesignationEntry)>,
-    /// For `ModalBranchMode::ExclusiveChoice` tabs: `<N>A`, `<N>B`, `<N>C` for each branch button.
-    pub modal_tab_badges: Vec<StepSeqLabel>,
+    /// Per-branch badges (`1A`/`1B`/`1C` for `ExclusiveChoice` / `RngOutcome`, or `1`/`2`/`3`
+    /// for `SequentialBullets`) aligned 1:1 with `ModalBranchGroup.branches`, including 0-step
+    /// passive branches.
+    pub branch_header_badges: Vec<StepSeqLabel>,
     /// True when `#duel-board-svg` should display step sequence/branch badges on active visuals
-    /// (`>1` displayable steps, `ExclusiveChoice` modal effect, or disjunctive sibling group).
+    /// (`>1` displayable steps, `ExclusiveChoice`/`RngOutcome` modal effect, mixed passive+active
+    /// modal effect, or disjunctive sibling group).
     /// Note: a 1-step disjunctive OR junction or multi-zone OR target STILL renders `1A`/`1B`/`1C`
     /// and `1` on the board; only single-step non-branching effects omit redundant `'1'` badges.
     pub show_board_seq_badges: bool,
@@ -1594,7 +1598,7 @@ const fn is_disjunctive_sibling_pair(prev: &VisualStep, cur: &VisualStep) -> boo
         && (prev.is_disjunctive || cur.from_zones.len() <= 1)
 }
 
-/// Pure, deterministic derivation of step-sequence numbers (`1`, `2`, `3`, ...) and exclusive
+/// Pure, deterministic derivation of step-sequence numbers (`1`, `2`, `3`, ...) and exclusive/RNG
 /// branch designations (`1A`, `1B`, `1C`, `2A`, `2B`, ...) strictly from structured compiler IR.
 pub(crate) fn resolve_step_designations(
     visual_steps: &[VisualStep],
@@ -1611,15 +1615,21 @@ pub(crate) fn resolve_step_designations(
         })
         .collect();
 
-    let exclusive_modal = if scope.show_modal_tabs {
-        modal_group.filter(|g| g.mode == ModalBranchMode::ExclusiveChoice && !g.branches.is_empty())
+    let active_modal = if scope.has_active_modal_group() {
+        modal_group.filter(|g| !g.branches.is_empty())
     } else {
         None
     };
+    let lettered_modal = active_modal.filter(|g| {
+        matches!(
+            g.mode,
+            ModalBranchMode::ExclusiveChoice | ModalBranchMode::RngOutcome
+        )
+    });
 
-    let mut modal_tab_badges = Vec::new();
+    let mut branch_header_badges = Vec::new();
     let mut branch_start_num = 1usize;
-    if let Some(group) = exclusive_modal {
+    if let Some(group) = lettered_modal {
         let mut pre_branch_indices: Vec<usize> = group
             .leading_outer_indices
             .iter()
@@ -1635,16 +1645,16 @@ pub(crate) fn resolve_step_designations(
         pre_branch_indices.sort_unstable();
         pre_branch_indices.dedup();
         branch_start_num = pre_branch_indices.len() + 1;
-        modal_tab_badges.reserve(group.branches.len());
+        branch_header_badges.reserve(group.branches.len());
         for b_idx in 0..group.branches.len() {
-            modal_tab_badges.push(StepSeqLabel::from_num_branch(branch_start_num, b_idx));
+            branch_header_badges.push(StepSeqLabel::from_num_branch(branch_start_num, b_idx));
         }
     }
 
     let mut entries = Vec::with_capacity(display_indices.len());
     let mut has_disjunctive_sibling_group = false;
 
-    if let Some(group) = exclusive_modal {
+    if let Some(group) = lettered_modal {
         let mut branch_next_seq = vec![branch_start_num; group.branches.len()];
         let mut next_non_branch_seq = 1usize;
         for &abs_idx in &display_indices {
@@ -1684,6 +1694,102 @@ pub(crate) fn resolve_step_designations(
                     badge,
                 },
             ));
+        }
+    } else if let Some(group) = active_modal {
+        // `ModalBranchMode::SequentialBullets`: number sequentially in layout order across
+        // preamble steps, each bullet (advancing past 0-step passive bullets so badges stay
+        // unique across mixed passive+active cards like Rhongomyniad), and trailing steps.
+        let mut push_sequential_slice =
+            |slice: &[usize], next_seq_num: &mut usize| -> Option<StepSeqLabel> {
+                let first_seq = *next_seq_num;
+                let mut cursor = 0usize;
+                while cursor < slice.len() {
+                    let mut run_end = cursor + 1;
+                    while run_end < slice.len() {
+                        let prev_step = &visual_steps[slice[run_end - 1]];
+                        let cur_step = &visual_steps[slice[run_end]];
+                        if is_disjunctive_sibling_pair(prev_step, cur_step) {
+                            run_end += 1;
+                        } else {
+                            break;
+                        }
+                    }
+                    let run_len = run_end - cursor;
+                    if run_len >= 2 {
+                        has_disjunctive_sibling_group = true;
+                        for (b_idx, &abs_idx) in slice[cursor..run_end].iter().enumerate() {
+                            entries.push((
+                                abs_idx,
+                                StepDesignationEntry {
+                                    seq_num: *next_seq_num,
+                                    branch_idx: Some(b_idx),
+                                    badge: StepSeqBadge {
+                                        label: StepSeqLabel::from_num_branch(*next_seq_num, b_idx),
+                                        tone: SeqBadgeTone::ExclusiveBranch,
+                                    },
+                                },
+                            ));
+                        }
+                    } else {
+                        let abs_idx = slice[cursor];
+                        entries.push((
+                            abs_idx,
+                            StepDesignationEntry {
+                                seq_num: *next_seq_num,
+                                branch_idx: None,
+                                badge: StepSeqBadge {
+                                    label: StepSeqLabel::from_num(*next_seq_num),
+                                    tone: SeqBadgeTone::from_timing(visual_steps[abs_idx].timing),
+                                },
+                            },
+                        ));
+                    }
+                    *next_seq_num += 1;
+                    cursor = run_end;
+                }
+                (!slice.is_empty()).then(|| StepSeqLabel::from_num(first_seq))
+            };
+
+        let first_branch_step = group
+            .branches
+            .iter()
+            .flat_map(|b| b.step_indices.iter().copied())
+            .min();
+        let preamble_slice: Vec<usize> = display_indices
+            .iter()
+            .copied()
+            .filter(|&i| {
+                group.branch_owning_step(i).is_none()
+                    && first_branch_step.is_none_or(|first_b| i < first_b)
+            })
+            .collect();
+        let mut next_seq_num = 1usize;
+        push_sequential_slice(&preamble_slice, &mut next_seq_num);
+
+        branch_header_badges.reserve(group.branches.len());
+        for (b_idx, branch) in group.branches.iter().enumerate() {
+            if branch.step_indices.is_empty() {
+                branch_header_badges.push(StepSeqLabel::from_num(next_seq_num));
+                next_seq_num += 1;
+            } else {
+                let branch_slice: Vec<usize> = display_indices
+                    .iter()
+                    .copied()
+                    .filter(|&i| group.branch_owning_step(i) == Some(b_idx))
+                    .collect();
+                let badge = push_sequential_slice(&branch_slice, &mut next_seq_num)
+                    .unwrap_or_else(|| StepSeqLabel::from_num(next_seq_num));
+                branch_header_badges.push(badge);
+            }
+        }
+
+        if let Some(first_b) = first_branch_step {
+            let trailing_slice: Vec<usize> = display_indices
+                .iter()
+                .copied()
+                .filter(|&i| group.branch_owning_step(i).is_none() && i >= first_b)
+                .collect();
+            push_sequential_slice(&trailing_slice, &mut next_seq_num);
         }
     } else {
         let mut cursor = 0usize;
@@ -1734,12 +1840,14 @@ pub(crate) fn resolve_step_designations(
         }
     }
 
-    let show_board_seq_badges =
-        display_indices.len() > 1 || exclusive_modal.is_some() || has_disjunctive_sibling_group;
+    let show_board_seq_badges = display_indices.len() > 1
+        || lettered_modal.is_some()
+        || has_disjunctive_sibling_group
+        || active_modal.is_some_and(ModalBranchGroup::has_passive_branch);
 
     ResolvedStepDesignations {
         entries,
-        modal_tab_badges,
+        branch_header_badges,
         show_board_seq_badges,
     }
 }
@@ -8480,46 +8588,245 @@ pub(crate) fn format_visible_step_count_pill(visible_steps: usize) -> Cow<'stati
     }
 }
 
-/// Computes the exact `(scoped_visible_indices, entry_frame)` when selecting an effect by
-/// `(step_start, step_count)`, respecting any owning `ModalBranchGroup` and stored branch choice.
-/// Shared by `CardDossierView` (`.dossier-recipe-row`) and `DuelBoardView` (`#effect-accordion`)
-/// so clicking either surface yields identical playmat and step-panel state.
-pub(crate) fn resolve_effect_entry_selection(
-    visual_steps: &[VisualStep],
-    modal_group: Option<&ModalBranchGroup>,
-    current_branch_choice: Option<ModalBranchSelection>,
-    card_id: u32,
-    step_start: usize,
-    step_count: usize,
-) -> (Vec<usize>, Option<(usize, usize)>) {
-    let total_steps = visual_steps.len();
-    if step_count == 0 || total_steps == 0 || step_start >= total_steps {
-        return (Vec::new(), None);
-    }
-    let tab_end = step_start.saturating_add(step_count).min(total_steps);
-    let tab_indices: Vec<usize> = match modal_group {
-        Some(group) if group.intersects_range(step_start, tab_end.saturating_sub(step_start)) => {
-            let eff_branch = match current_branch_choice {
-                Some((cid, len, chosen)) if cid == card_id && len == total_steps => chosen,
-                _ => group.default_selected(),
-            };
-            group.scoped_visible_step_indices(eff_branch, step_start, tab_end)
-        }
-        _ => (step_start..tab_end).collect(),
-    };
-    if tab_indices.is_empty() {
-        return (tab_indices, None);
-    }
-    let tab_frames = build_scoped_visible_frames(visual_steps, &tab_indices);
-    let entry_frame = tab_frames
-        .first()
-        .copied()
-        .or_else(|| tab_indices.first().copied().map(|first| (first, 1)));
-    (tab_indices, entry_frame)
+/// Resolved initial selection when entering an effect (via initial card load, effect accordion
+/// header click, Card Dossier recipe click, or PSCT Inspector effect click).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct EffectEntrySelection {
+    /// Full visible step indices for the effect (`eff_start..eff_end`, empty for 0-step passive effects).
+    pub visible_indices: Vec<usize>,
+    /// First `PlaythroughStop` in visual layout order (`Frame` or `PassiveBranch`), or `None` for
+    /// non-modal 0-step passive effects.
+    pub entry_stop: Option<PlaythroughStop>,
 }
 
-/// Splits a sorted slice of visible step indices into maximal contiguous `(start, count)` runs
-/// so playback frames never span across hidden steps from an inactive modal branch.
+impl EffectEntrySelection {
+    #[cfg(test)]
+    #[inline]
+    pub fn entry_frame(&self) -> Option<(usize, usize)> {
+        match self.entry_stop {
+            Some(PlaythroughStop::Frame(s, c)) => Some((s, c)),
+            _ => None,
+        }
+    }
+
+    #[inline]
+    pub fn entry_passive_bullet(&self) -> Option<(Span, usize)> {
+        match self.entry_stop {
+            Some(PlaythroughStop::PassiveBranch {
+                block_span,
+                bullet_index,
+                ..
+            }) => Some((block_span, bullet_index)),
+            _ => None,
+        }
+    }
+}
+
+/// Resolves the effect's full `visible_indices` and first layout-order `PlaythroughStop` via
+/// `build_visible_stops` (matching `resolve_tab_navigation_stops` / `resolve_cross_effect_step_target`).
+/// Always includes ALL steps in `step_start..tab_end` (never hiding sibling modal/sequential/RNG
+/// branches) and selects a leading 0-step passive modal branch instead of skipping to a later
+/// step-bearing branch. Shared by card load, `CardDossierView`, `PsctBlocksView`, and `DuelBoardView`.
+pub(crate) fn resolve_effect_entry_selection(
+    visual_steps: &[VisualStep],
+    modal_groups: &[ModalBranchGroup],
+    effect_span: Option<Span>,
+    step_start: usize,
+    step_count: usize,
+) -> EffectEntrySelection {
+    let total_steps = visual_steps.len();
+    let (eff_start, eff_end) = if step_count == 0 || total_steps == 0 || step_start >= total_steps {
+        (0, 0)
+    } else {
+        (
+            step_start,
+            step_start.saturating_add(step_count).min(total_steps),
+        )
+    };
+    let visible_indices: Vec<usize> = (eff_start..eff_end).collect();
+    let visible_frames = build_scoped_visible_frames(visual_steps, &visible_indices);
+    let owning_group = modal_groups
+        .iter()
+        .find(|g| g.applies_to_effect(eff_start, eff_end, effect_span))
+        .or_else(|| {
+            (effect_span.is_none() && eff_start == 0 && eff_end == 0 && modal_groups.len() == 1)
+                .then(|| &modal_groups[0])
+        });
+    let stops = build_visible_stops(&visible_frames, owning_group);
+    let entry_stop = stops.first().copied().or_else(|| {
+        visible_indices
+            .first()
+            .copied()
+            .map(|first| PlaythroughStop::Frame(first, 1))
+    });
+    EffectEntrySelection {
+        visible_indices,
+        entry_stop,
+    }
+}
+
+/// Applies a single `PlaythroughStop` (`Frame` or `PassiveBranch`) to the live Board Playthrough
+/// selection signals.
+pub(crate) fn apply_playthrough_stop_to_signals(
+    stop: PlaythroughStop,
+    card_id: u32,
+    mut active_passive_bullet: Signal<Option<PassiveBulletSelection>>,
+    mut active_step_idx: Signal<Option<usize>>,
+    mut active_step_range: Signal<(usize, usize)>,
+) {
+    match stop {
+        PlaythroughStop::Frame(first, count) => {
+            active_passive_bullet.set(None);
+            active_step_idx.set(Some(first));
+            active_step_range.set((first, count));
+        }
+        PlaythroughStop::PassiveBranch {
+            block_span,
+            bullet_index,
+            ..
+        } => {
+            active_step_idx.set(None);
+            active_step_range.set((0, 0));
+            active_passive_bullet.set(Some((card_id, block_span, bullet_index)));
+        }
+    }
+}
+
+/// Applies an `EffectEntrySelection` to live playback/selection signals so card load, effect
+/// accordion clicks, Card Dossier recipe clicks, and PSCT Inspector effect clicks always produce
+/// identical state (preserving full-effect `branch_step_filter` on multi-effect cards and selecting
+/// leading 0-step passive modal branches when present).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn apply_effect_entry_stop_to_signals(
+    entry: EffectEntrySelection,
+    card_id: u32,
+    needs_playback_filter: bool,
+    mut branch_step_filter: Option<Signal<Option<Rc<[usize]>>>>,
+    mut active_passive_bullet: Option<Signal<Option<PassiveBulletSelection>>>,
+    mut active_step_idx: Signal<Option<usize>>,
+    mut active_step_range: Signal<(usize, usize)>,
+) {
+    let next_filter = (needs_playback_filter && !entry.visible_indices.is_empty())
+        .then(|| Rc::from(entry.visible_indices));
+    if let Some(ref mut fsig) = branch_step_filter {
+        fsig.set(next_filter);
+    }
+    match entry.entry_stop {
+        Some(PlaythroughStop::Frame(first, count)) => {
+            if let Some(ref mut psig) = active_passive_bullet {
+                psig.set(None);
+            }
+            active_step_idx.set(Some(first));
+            active_step_range.set((first, count));
+        }
+        Some(PlaythroughStop::PassiveBranch {
+            block_span,
+            bullet_index,
+            ..
+        }) => {
+            active_step_idx.set(None);
+            active_step_range.set((0, 0));
+            if let Some(ref mut psig) = active_passive_bullet {
+                psig.set(Some((card_id, block_span, bullet_index)));
+            }
+        }
+        None => {
+            if let Some(ref mut psig) = active_passive_bullet {
+                psig.set(None);
+            }
+            active_step_idx.set(None);
+            active_step_range.set((0, 0));
+        }
+    }
+}
+
+/// Resolves the initial card selection `(pinned_effect_span, entry_selection, needs_playback_filter)`
+/// on card load so cards/effects beginning with a 0-step passive modal branch select that leading
+/// passive branch immediately instead of skipping to a later step-bearing branch or leaving all
+/// branches unselected.
+pub(crate) fn resolve_initial_card_entry_selection(
+    visual_steps: &[VisualStep],
+    board_meta: &CachedBoardMeta,
+) -> (Option<Span>, EffectEntrySelection, bool) {
+    let total_steps = visual_steps.len();
+    let initial_tab_idx = if total_steps > 0 {
+        resolve_active_effect_tab_index(
+            &board_meta.actionable_tabs,
+            None,
+            (0, 1),
+            Some(0),
+            total_steps,
+        )
+    } else {
+        resolve_active_effect_tab_index(&board_meta.actionable_tabs, None, (0, 0), None, 0)
+    };
+    let needs_filter = board_meta.actionable_tabs.len() >= 2;
+    if let Some(tab) = initial_tab_idx.and_then(|i| board_meta.actionable_tabs.get(i)) {
+        let entry = resolve_effect_entry_selection(
+            visual_steps,
+            &board_meta.modal_groups,
+            Some(tab.block_span),
+            tab.step_start,
+            tab.step_count,
+        );
+        let pin_span = entry.entry_passive_bullet().map(|_| tab.block_span);
+        (pin_span, entry, needs_filter)
+    } else {
+        let entry = resolve_effect_entry_selection(
+            visual_steps,
+            &board_meta.modal_groups,
+            None,
+            0,
+            total_steps,
+        );
+        let pin_span = entry.entry_passive_bullet().map(|(sp, _)| sp);
+        (pin_span, entry, needs_filter)
+    }
+}
+
+/// Resolves the ordered `PlaythroughStop` sequence traversed by `▶ Play Steps` auto-play for the
+/// active effect, visiting every laid-out step frame and 0-step passive modal branch in order.
+pub(crate) fn resolve_autoplay_stops(
+    visual_steps: &[VisualStep],
+    board_meta: Option<&CachedBoardMeta>,
+    active_effect_span: Option<Span>,
+    active_step_range: (usize, usize),
+    active_step_idx: Option<usize>,
+    branch_step_filter: Option<&[usize]>,
+) -> Vec<PlaythroughStop> {
+    if let Some(meta) = board_meta {
+        let scope = resolve_playthrough_scope(
+            visual_steps,
+            &meta.actionable_tabs,
+            &meta.modal_groups,
+            active_effect_span,
+            active_step_range,
+            active_step_idx,
+        );
+        if !scope.visible_stops.is_empty() {
+            return scope.visible_stops;
+        }
+    }
+    let indices: Vec<usize> = match branch_step_filter {
+        Some(allowed) => {
+            let mut v: Vec<usize> = allowed
+                .iter()
+                .copied()
+                .filter(|&i| i < visual_steps.len())
+                .collect();
+            v.sort_unstable();
+            v.dedup();
+            v
+        }
+        None => (0..visual_steps.len()).collect(),
+    };
+    build_scoped_visible_frames(visual_steps, &indices)
+        .into_iter()
+        .map(|(s, c)| PlaythroughStop::Frame(s, c))
+        .collect()
+}
+
+/// Splits a sorted slice of visible step indices into maximal contiguous `(start, count)` runs.
 pub(crate) fn split_contiguous_index_runs(indices: &[usize]) -> Vec<(usize, usize)> {
     let mut runs = Vec::new();
     let mut iter = indices.iter().copied();
@@ -8540,60 +8847,22 @@ pub(crate) fn split_contiguous_index_runs(indices: &[usize]) -> Vec<(usize, usiz
     runs
 }
 
-/// Persisted modal branch choice scoped to `(card_id, total_steps, selected_branch)`.
-pub(crate) type ModalBranchSelection = (u32, usize, Option<usize>);
+/// Non-filtering selection identifying a clicked 0-step passive modal bullet
+/// `(card_id, block_span, bullet_index)` so `#duel-board-svg` can isolate that bullet's board aura
+/// without ever hiding or filtering sibling branches in `#board-steps-panel`.
+pub(crate) type PassiveBulletSelection = (u32, Span, usize);
 
-/// Pure derivation of the active modal branch index for the current render.
-pub(crate) fn resolve_effective_modal_branch(
-    group: &ModalBranchGroup,
-    stored_choice: Option<ModalBranchSelection>,
-    card_id: u32,
-    total_steps: usize,
-    active_step_start: usize,
-) -> Option<usize> {
-    let base_choice = match stored_choice {
-        Some((cid, len, chosen)) if cid == card_id && len == total_steps => chosen,
-        _ => group.default_selected(),
-    };
-    if total_steps > 0 {
-        if let Some(owner) = group.branch_owning_step(active_step_start) {
-            if base_choice.is_some() && base_choice != Some(owner) {
-                return Some(owner);
-            }
-        }
-    }
-    base_choice
-}
-
-/// Computes an updated `user_branch_choice` value when an external step selection (e.g., clicking
-/// an inline clause in `PsctInspectorView`) moves to a step owned by a different branch, or when
-/// stale card state needs to be cleared. Returns `Some(next_value)` only when a write is required.
-pub(crate) fn synced_modal_branch_choice_update(
-    group: Option<&ModalBranchGroup>,
-    stored_choice: Option<ModalBranchSelection>,
-    card_id: u32,
-    total_steps: usize,
-    active_step_start: usize,
-) -> Option<Option<ModalBranchSelection>> {
-    if let Some((cid, len, _)) = stored_choice {
-        if cid != card_id || len != total_steps {
-            return Some(None);
-        }
-    }
-    let group = group?;
-    if total_steps == 0 {
-        return None;
-    }
-    if let Some(owner) = group.branch_owning_step(active_step_start) {
-        let base_choice = match stored_choice {
-            Some((cid, len, chosen)) if cid == card_id && len == total_steps => chosen,
-            _ => group.default_selected(),
-        };
-        if base_choice.is_some() && base_choice != Some(owner) {
-            return Some(Some((card_id, total_steps, Some(owner))));
-        }
-    }
-    None
+/// A single navigable stop in the active effect's Board Playthrough sequence (`◀ Prev` / `Next ▶`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PlaythroughStop {
+    /// Step-bearing conjunction playback frame `(start, count)`.
+    Frame(usize, usize),
+    /// 0-step passive/aura modal branch stop inside an owning `ModalBranchGroup`.
+    PassiveBranch {
+        block_span: Span,
+        branch_idx: usize,
+        bullet_index: usize,
+    },
 }
 
 /// A single actionable (step-bearing) effect tab derived strictly from structured `CardGist.recipes`
@@ -8716,10 +8985,10 @@ pub(crate) fn derive_actionable_effect_tabs_with_auras(
     visual_steps: &[VisualStep],
     card_type: Option<CardType>,
     link_markers: Option<LinkMarkers>,
-    modal_group: Option<&ModalBranchGroup>,
+    modal_groups: &[ModalBranchGroup],
 ) -> Vec<ActionableEffectTab> {
     let total_steps = visual_steps.len();
-    let tabs = derive_actionable_effect_tabs(gist, total_steps, modal_group);
+    let tabs = derive_actionable_effect_tabs(gist, total_steps, modal_groups);
     let (Some(doc), Some(gist)) = (document, gist) else {
         return tabs;
     };
@@ -8750,23 +9019,49 @@ pub(crate) fn derive_actionable_effect_tabs_with_auras(
     }
 }
 
-/// Memoized per-card modal branch group and actionable effect tabs shared across
-/// `CardDossierView` and `DuelBoardView` so step clicks and 1200ms playback ticks never
-/// re-run modal or aura extraction.
+type PassiveBranchAuraList = Box<[AuraSummaryItem]>;
+type PassiveBranchAuraGroups = Rc<[Box<[PassiveBranchAuraList]>]>;
+
+/// Memoized per-card modal branch groups, actionable effect tabs, and per-passive-branch aura
+/// summary items shared across `CardDossierView`, `PsctInspectorView`, and `DuelBoardView` so step
+/// clicks and 1200ms playback ticks never re-run modal or aura extraction.
 #[derive(Clone)]
 pub struct CachedBoardMeta {
-    pub(crate) modal_group: Option<Rc<ModalBranchGroup>>,
+    pub(crate) modal_groups: Rc<[ModalBranchGroup]>,
     pub(crate) actionable_tabs: Rc<[ActionableEffectTab]>,
+    pub(crate) passive_branch_auras: PassiveBranchAuraGroups,
+}
+
+impl CachedBoardMeta {
+    #[inline]
+    pub(crate) fn has_passive_modal_bullet(&self, block_span: Span, bullet_idx: usize) -> bool {
+        self.modal_groups.iter().any(|g| {
+            g.block_span == Some(block_span)
+                && g.branches
+                    .iter()
+                    .any(|b| b.step_indices.is_empty() && b.bullet_index == Some(bullet_idx))
+        })
+    }
+
+    #[inline]
+    pub(crate) fn passive_branch_auras_for(
+        &self,
+        group_idx: usize,
+        branch_idx: usize,
+    ) -> &[AuraSummaryItem] {
+        self.passive_branch_auras
+            .get(group_idx)
+            .and_then(|branches| branches.get(branch_idx))
+            .map(Box::as_ref)
+            .unwrap_or(&[])
+    }
 }
 
 impl PartialEq for CachedBoardMeta {
     fn eq(&self, other: &Self) -> bool {
-        let modal_eq = match (&self.modal_group, &other.modal_group) {
-            (Some(a), Some(b)) => Rc::ptr_eq(a, b),
-            (None, None) => true,
-            _ => false,
-        };
-        modal_eq && Rc::ptr_eq(&self.actionable_tabs, &other.actionable_tabs)
+        Rc::ptr_eq(&self.modal_groups, &other.modal_groups)
+            && Rc::ptr_eq(&self.actionable_tabs, &other.actionable_tabs)
+            && Rc::ptr_eq(&self.passive_branch_auras, &other.passive_branch_auras)
     }
 }
 
@@ -8809,8 +9104,10 @@ pub(crate) fn resolve_or_compute_board_meta_cached(
         }
     }
 
-    let modal_group =
-        extract_modal_branch_group(document.map(Rc::as_ref), visual_steps).map(Rc::new);
+    let modal_groups: Rc<[ModalBranchGroup]> = Rc::from(extract_modal_branch_groups(
+        document.map(Rc::as_ref),
+        visual_steps,
+    ));
     let actionable_tabs: Rc<[ActionableEffectTab]> =
         Rc::from(derive_actionable_effect_tabs_with_auras(
             document.map(Rc::as_ref),
@@ -8818,11 +9115,53 @@ pub(crate) fn resolve_or_compute_board_meta_cached(
             visual_steps,
             card_type,
             link_markers,
-            modal_group.as_deref(),
+            &modal_groups,
         ));
+    let passive_branch_auras: PassiveBranchAuraGroups = Rc::from(
+        modal_groups
+            .iter()
+            .map(|group| {
+                let fallback_tab_span = group.block_span.or_else(|| {
+                    actionable_tabs
+                        .iter()
+                        .find(|t| {
+                            let eff_end = t
+                                .step_start
+                                .saturating_add(t.step_count)
+                                .min(visual_steps.len());
+                            group.applies_to_effect(t.step_start, eff_end, Some(t.block_span))
+                        })
+                        .map(|t| t.block_span)
+                });
+                group
+                    .branches
+                    .iter()
+                    .map(|branch| {
+                        if branch.step_indices.is_empty() {
+                            let bullet_state = extract_board_aura_state_for_effect_with_bullet(
+                                document.map(Rc::as_ref),
+                                gist.map(Rc::as_ref),
+                                visual_steps,
+                                card_type,
+                                (0, 0),
+                                link_markers,
+                                fallback_tab_span,
+                                branch.bullet_index,
+                            );
+                            build_aura_summary_items(&bullet_state).into_boxed_slice()
+                        } else {
+                            Box::default()
+                        }
+                    })
+                    .collect::<Vec<_>>()
+                    .into_boxed_slice()
+            })
+            .collect::<Vec<_>>(),
+    );
     let meta = Rc::new(CachedBoardMeta {
-        modal_group,
+        modal_groups,
         actionable_tabs,
+        passive_branch_auras,
     });
     *slot = Some(BoardMetaCacheEntry {
         doc: document.cloned(),
@@ -8843,7 +9182,7 @@ pub(crate) fn resolve_or_compute_board_meta_cached(
 pub(crate) fn derive_actionable_effect_tabs(
     gist: Option<&CardGist>,
     total_steps: usize,
-    modal_group: Option<&ModalBranchGroup>,
+    modal_groups: &[ModalBranchGroup],
 ) -> Vec<ActionableEffectTab> {
     let Some(gist) = gist else {
         return Vec::new();
@@ -8882,8 +9221,8 @@ pub(crate) fn derive_actionable_effect_tabs(
         });
     }
 
-    // Coalesce consecutive step-bearing recipes spanned by a single Coin/Die RngOutcome modal group.
-    if let Some(group) = modal_group {
+    // Coalesce consecutive step-bearing recipes spanned by any Coin/Die RngOutcome modal group.
+    for group in modal_groups {
         if group.mode == ModalBranchMode::RngOutcome {
             if let Some((rng_start, rng_end)) = group.own_step_bounds() {
                 let rng_end = rng_end.min(total_steps);
@@ -8971,31 +9310,101 @@ pub(crate) fn resolve_active_effect_tab_index(
     Some(0)
 }
 
-/// Complete resolved playback scope for `DuelBoardView` composing active effect scoping with
-/// any owning `ModalBranchGroup`.
+/// Builds the ordered list of navigable `PlaythroughStop`s for the active effect, interleaving
+/// shared preamble frames, each modal branch's frames or 0-step passive aura stop in visual layout
+/// order, and any trailing frames.
+pub(crate) fn build_visible_stops(
+    visible_frames: &[(usize, usize)],
+    active_modal_group: Option<&ModalBranchGroup>,
+) -> Vec<PlaythroughStop> {
+    let Some(group) = active_modal_group.filter(|g| !g.branches.is_empty()) else {
+        return visible_frames
+            .iter()
+            .copied()
+            .map(|(s, c)| PlaythroughStop::Frame(s, c))
+            .collect();
+    };
+
+    let first_branch_step = group
+        .branches
+        .iter()
+        .flat_map(|b| b.step_indices.iter().copied())
+        .min();
+
+    let mut stops = Vec::with_capacity(visible_frames.len() + group.branches.len());
+
+    // 1. Shared preamble / leading frames before the modal branches.
+    for &(s, c) in visible_frames {
+        if group.branch_owning_step(s).is_none()
+            && first_branch_step.is_none_or(|first_b| s < first_b)
+        {
+            stops.push(PlaythroughStop::Frame(s, c));
+        }
+    }
+
+    // 2. All branches in declared order (step-bearing frames OR 0-step passive branch stop).
+    for (b_idx, branch) in group.branches.iter().enumerate() {
+        if branch.step_indices.is_empty() {
+            if let (Some(block_span), Some(bullet_index)) = (group.block_span, branch.bullet_index)
+            {
+                stops.push(PlaythroughStop::PassiveBranch {
+                    block_span,
+                    branch_idx: b_idx,
+                    bullet_index,
+                });
+            }
+        } else {
+            for &(s, c) in visible_frames {
+                if group.branch_owning_step(s) == Some(b_idx) {
+                    stops.push(PlaythroughStop::Frame(s, c));
+                }
+            }
+        }
+    }
+
+    // 3. Trailing frames after the modal branches.
+    if let Some(first_b) = first_branch_step {
+        for &(s, c) in visible_frames {
+            if group.branch_owning_step(s).is_none() && s >= first_b {
+                stops.push(PlaythroughStop::Frame(s, c));
+            }
+        }
+    }
+
+    stops
+}
+
+/// Complete resolved playback scope for `DuelBoardView` scoped strictly to the active effect
+/// range (`eff_start..eff_end`), with non-filtering metadata for any owning `ModalBranchGroup`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ResolvedPlaythroughScope {
     pub active_tab_idx: Option<usize>,
     pub eff_start: usize,
     pub eff_end: usize,
-    pub show_modal_tabs: bool,
-    pub effective_branch: Option<usize>,
+    /// Index into `modal_groups` when a `ModalBranchGroup` applies to the active effect (for
+    /// visual grouping, badges, and passive-branch stops; never hides sibling branches).
+    pub active_modal_group_idx: Option<usize>,
     pub visible_step_indices: Vec<usize>,
     pub visible_frames: Vec<(usize, usize)>,
+    pub visible_stops: Vec<PlaythroughStop>,
 }
 
-/// Purely computes the scoped visible steps, playback frames, active effect tab, and modal
-/// branch visibility without mutating any signals.
-#[allow(clippy::too_many_arguments)]
+impl ResolvedPlaythroughScope {
+    #[inline]
+    pub fn has_active_modal_group(&self) -> bool {
+        self.active_modal_group_idx.is_some()
+    }
+}
+
+/// Purely computes the active effect's full visible steps, playback frames, navigable stops, and
+/// non-filtering modal grouping metadata without mutating any signals.
 pub(crate) fn resolve_playthrough_scope(
     visual_steps: &[VisualStep],
     actionable_tabs: &[ActionableEffectTab],
-    modal_group: Option<&ModalBranchGroup>,
+    modal_groups: &[ModalBranchGroup],
     active_effect_span: Option<Span>,
     active_step_range: (usize, usize),
     active_step_idx: Option<usize>,
-    stored_branch_choice: Option<ModalBranchSelection>,
-    card_id: u32,
 ) -> ResolvedPlaythroughScope {
     let total_steps = visual_steps.len();
     let active_tab_idx = resolve_active_effect_tab_index(
@@ -9017,27 +9426,26 @@ pub(crate) fn resolve_playthrough_scope(
         .and_then(|i| actionable_tabs.get(i))
         .map(|t| t.block_span);
     if total_steps == 0 || active_is_passive || unmatched_passive_span {
-        let show_passive_modal = !unmatched_passive_span
-            && modal_group.is_some_and(|group| {
+        let active_modal_group_idx = if unmatched_passive_span {
+            None
+        } else {
+            modal_groups.iter().position(|group| {
                 group.block_span.is_some()
                     && (group.block_span == active_tab_span || actionable_tabs.len() <= 1)
-            });
-        let effective_branch = if show_passive_modal {
-            modal_group.and_then(|group| match stored_branch_choice {
-                Some((cid, len, chosen)) if cid == card_id && len == total_steps => chosen,
-                _ => group.default_selected(),
             })
-        } else {
-            None
         };
+        let visible_stops = build_visible_stops(
+            &[],
+            active_modal_group_idx.and_then(|i| modal_groups.get(i)),
+        );
         return ResolvedPlaythroughScope {
             active_tab_idx,
             eff_start: 0,
             eff_end: 0,
-            show_modal_tabs: show_passive_modal,
-            effective_branch,
+            active_modal_group_idx,
             visible_step_indices: Vec::new(),
             visible_frames: Vec::new(),
+            visible_stops,
         };
     }
 
@@ -9055,61 +9463,27 @@ pub(crate) fn resolve_playthrough_scope(
         (0, total_steps)
     };
 
-    let show_modal_tabs = modal_group.is_some_and(|group| {
-        group.intersects_range(eff_start, eff_end.saturating_sub(eff_start))
-            || (active_tab_span.is_some() && group.block_span == active_tab_span)
-    });
+    let active_modal_group_idx = modal_groups
+        .iter()
+        .position(|group| group.applies_to_effect(eff_start, eff_end, active_tab_span));
 
-    let eff_len = eff_end.saturating_sub(eff_start);
-    let is_whole_effect_range =
-        active_step_range.0 == eff_start && active_step_range.1 >= eff_len && eff_len > 1;
-    let raw_step_in_effect: Option<usize> = if !is_whole_effect_range
-        && active_step_range.1 > 0
-        && active_step_range.0 >= eff_start
-        && active_step_range.0 < eff_end
-    {
-        Some(active_step_range.0)
-    } else if !is_whole_effect_range {
-        active_step_idx.filter(|&idx| idx >= eff_start && idx < eff_end)
-    } else {
-        None
-    };
-
-    let effective_branch = if show_modal_tabs {
-        modal_group.and_then(|group| match raw_step_in_effect {
-            Some(step_in_eff) => resolve_effective_modal_branch(
-                group,
-                stored_branch_choice,
-                card_id,
-                total_steps,
-                step_in_eff,
-            ),
-            None => match stored_branch_choice {
-                Some((cid, len, chosen)) if cid == card_id && len == total_steps => chosen,
-                _ => group.default_selected(),
-            },
-        })
-    } else {
-        None
-    };
-
-    let visible_step_indices: Vec<usize> = match (show_modal_tabs, modal_group) {
-        (true, Some(group)) => {
-            group.scoped_visible_step_indices(effective_branch, eff_start, eff_end)
-        }
-        _ => (eff_start..eff_end).collect(),
-    };
-
+    // Never filter out sibling modal/sequential/RNG branches: every step in the active effect
+    // remains laid out visibly in `#visual-steps-list`.
+    let visible_step_indices: Vec<usize> = (eff_start..eff_end).collect();
     let visible_frames = build_scoped_visible_frames(visual_steps, &visible_step_indices);
+    let visible_stops = build_visible_stops(
+        &visible_frames,
+        active_modal_group_idx.and_then(|i| modal_groups.get(i)),
+    );
 
     ResolvedPlaythroughScope {
         active_tab_idx,
         eff_start,
         eff_end,
-        show_modal_tabs,
-        effective_branch,
+        active_modal_group_idx,
         visible_step_indices,
         visible_frames,
+        visible_stops,
     }
 }
 
@@ -9148,59 +9522,6 @@ pub(crate) fn find_containing_visible_frame(
         .or_else(|| visible_frames.first().copied())
 }
 
-/// Applies a modal branch tab click (`None` for `"All (In Sequence)"`, `Some(b_idx)` for a
-/// specific branch) consistently, guarding empty/0-step selections so `active_step_idx` and
-/// `active_step_range` are cleared instead of pointing at step 0.
-#[allow(clippy::too_many_arguments)]
-fn apply_modal_branch_tab_selection(
-    visual_steps: &[VisualStep],
-    group: &ModalBranchGroup,
-    selected_branch: Option<usize>,
-    card_id: u32,
-    total_steps: usize,
-    eff_start: usize,
-    eff_end: usize,
-    active_tab_span: Option<Span>,
-    mut is_playing: Signal<bool>,
-    mut user_branch_choice: Signal<Option<ModalBranchSelection>>,
-    mut active_effect_span: Option<Signal<Option<Span>>>,
-    mut branch_step_filter: Option<Signal<Option<Rc<[usize]>>>>,
-    mut active_step_idx: Signal<Option<usize>>,
-    mut active_step_range: Signal<(usize, usize)>,
-) {
-    is_playing.set(false);
-    user_branch_choice.set(Some((card_id, total_steps, selected_branch)));
-    if let Some(ref mut esig) = active_effect_span {
-        if active_tab_span.is_some() {
-            esig.set(active_tab_span);
-        }
-    }
-    let visible_vec = group.scoped_visible_step_indices(selected_branch, eff_start, eff_end);
-    let visible_frames = build_scoped_visible_frames(visual_steps, &visible_vec);
-    let entry_idx = group
-        .scoped_entry_step_for_selection(selected_branch, eff_start, eff_end)
-        .unwrap_or(eff_start);
-    let entry_frame =
-        find_containing_visible_frame(&visible_frames, entry_idx).unwrap_or((entry_idx, 1));
-    let is_empty = visible_vec.is_empty();
-    let modal_applies =
-        total_steps > 0 && group.intersects_range(eff_start, eff_end.saturating_sub(eff_start));
-    if let Some(ref mut fsig) = branch_step_filter {
-        fsig.set(if !is_empty || modal_applies {
-            Some(Rc::from(visible_vec))
-        } else {
-            None
-        });
-    }
-    if is_empty {
-        active_step_idx.set(None);
-        active_step_range.set((0, 0));
-    } else {
-        active_step_idx.set(Some(entry_frame.0));
-        active_step_range.set(entry_frame);
-    }
-}
-
 /// Borrows the compiler-generated meaningful effect summary for `tab` directly from `CardGist`
 /// without allocating or re-parsing raw card text.
 #[inline]
@@ -9219,48 +9540,38 @@ pub(crate) fn effect_tab_summary<'a>(
 #[allow(clippy::too_many_arguments)]
 fn apply_effect_accordion_selection(
     visual_steps: &[VisualStep],
-    modal_group: Option<&ModalBranchGroup>,
+    modal_groups: &[ModalBranchGroup],
     card_id: u32,
     tab_span: Span,
     tab_start: usize,
     tab_count: usize,
     mut is_playing: Signal<bool>,
     mut active_effect_span: Option<Signal<Option<Span>>>,
-    mut branch_step_filter: Option<Signal<Option<Rc<[usize]>>>>,
-    user_branch_choice: Signal<Option<ModalBranchSelection>>,
-    mut active_step_idx: Signal<Option<usize>>,
-    mut active_step_range: Signal<(usize, usize)>,
+    branch_step_filter: Option<Signal<Option<Rc<[usize]>>>>,
+    active_passive_bullet: Signal<Option<PassiveBulletSelection>>,
+    active_step_idx: Signal<Option<usize>>,
+    active_step_range: Signal<(usize, usize)>,
 ) {
     is_playing.set(false);
     if let Some(ref mut esig) = active_effect_span {
         esig.set(Some(tab_span));
     }
-    let (indices, entry_frame) = resolve_effect_entry_selection(
+    let entry = resolve_effect_entry_selection(
         visual_steps,
-        modal_group,
-        *user_branch_choice.peek(),
-        card_id,
+        modal_groups,
+        Some(tab_span),
         tab_start,
         tab_count,
     );
-    let modal_applies = modal_group.is_some_and(|g| g.intersects_range(tab_start, tab_count));
-    if let Some(frame) = entry_frame {
-        if let Some(ref mut fsig) = branch_step_filter {
-            fsig.set(Some(Rc::from(indices)));
-        }
-        active_step_idx.set(Some(frame.0));
-        active_step_range.set(frame);
-    } else {
-        if let Some(ref mut fsig) = branch_step_filter {
-            fsig.set(if modal_applies {
-                Some(Rc::from(indices))
-            } else {
-                None
-            });
-        }
-        active_step_idx.set(None);
-        active_step_range.set((0, 0));
-    }
+    apply_effect_entry_stop_to_signals(
+        entry,
+        card_id,
+        true,
+        branch_step_filter,
+        Some(active_passive_bullet),
+        active_step_idx,
+        active_step_range,
+    );
 }
 
 /// Step direction for Board Playthrough `←` / `◀ Prev` and `→` / `Next ▶` controls.
@@ -9371,137 +9682,171 @@ pub(crate) struct CrossEffectStepTarget {
     pub tab_idx: Option<usize>,
     pub effect_span: Option<Span>,
     /// `Some((start, count))` for a step-bearing effect frame, or `None` when landing on a
-    /// 0-step passive/continuous effect (clearing active step highlight while expanding its tab).
+    /// 0-step passive/continuous effect or 0-step passive modal branch.
     pub frame: Option<(usize, usize)>,
+    /// `Some((block_span, bullet_index))` when landing on a 0-step passive modal branch stop.
+    pub passive_bullet: Option<(Span, usize)>,
     pub visible_indices: Vec<usize>,
     pub needs_playback_filter: bool,
 }
 
 /// Zero-allocation check determining whether `◀ Prev` / `Next ▶` (and `←` / `→`) have at least
-/// 2 navigable stops across the card's effects.
-///
-/// - Multi-effect cards (`actionable_tabs.len() >= 2`) always have `>= 2` stops because every
-///   effect (including 0-step passive/continuous effects) contributes at least 1 stop.
-/// - Single-effect (or fallback) cards require `>= 2` visible playback frames so Prev/Next
-///   disable cleanly when there is `<= 1` total stop (0-step or 1-step single-effect cards).
+/// 2 navigable stops across the card's effects (including all laid-out branch steps and 0-step
+/// passive modal branch stops).
 #[inline]
 pub(crate) fn has_any_navigable_board_step(
     actionable_tabs: &[ActionableEffectTab],
     scope: &ResolvedPlaythroughScope,
 ) -> bool {
-    actionable_tabs.len() >= 2 || scope.visible_frames.len() >= 2
+    actionable_tabs.len() >= 2 || scope.visible_stops.len() >= 2
 }
 
-/// Resolves visible step indices and playback frames for a destination tab in `actionable_tabs`,
-/// preserving the user's stored modal branch choice identically to `resolve_effect_entry_selection`
-/// and `resolve_playthrough_scope`.
-fn resolve_tab_navigation_frames(
+/// Resolves visible step indices and ordered `PlaythroughStop`s for a destination tab in
+/// `actionable_tabs`, always spanning the tab's full effect range (never hiding sibling branches).
+fn resolve_tab_navigation_stops(
     visual_steps: &[VisualStep],
     tab: &ActionableEffectTab,
-    modal_group: Option<&ModalBranchGroup>,
-    stored_branch_choice: Option<ModalBranchSelection>,
-    card_id: u32,
-) -> (Vec<usize>, Vec<(usize, usize)>) {
+    modal_groups: &[ModalBranchGroup],
+) -> (Vec<usize>, Vec<PlaythroughStop>) {
     let total_steps = visual_steps.len();
-    if tab.step_count == 0 || total_steps == 0 || tab.step_start >= total_steps {
-        return (Vec::new(), Vec::new());
-    }
-
-    let eff_start = tab.step_start;
-    let eff_end = tab
-        .step_start
-        .saturating_add(tab.step_count)
-        .min(total_steps);
-    let eff_len = eff_end.saturating_sub(eff_start);
-
-    let indices: Vec<usize> = match modal_group {
-        Some(group)
-            if group.intersects_range(eff_start, eff_len)
-                || group.block_span == Some(tab.block_span) =>
-        {
-            let preferred_branch = match stored_branch_choice {
-                Some((cid, len, chosen)) if cid == card_id && len == total_steps => chosen,
-                _ => group.default_selected(),
-            };
-            group.scoped_visible_step_indices(preferred_branch, eff_start, eff_end)
-        }
-        _ => (eff_start..eff_end).collect(),
-    };
+    let (eff_start, eff_end) =
+        if tab.step_count == 0 || total_steps == 0 || tab.step_start >= total_steps {
+            (0, 0)
+        } else {
+            (
+                tab.step_start,
+                tab.step_start
+                    .saturating_add(tab.step_count)
+                    .min(total_steps),
+            )
+        };
+    let indices: Vec<usize> = (eff_start..eff_end).collect();
     let frames = build_scoped_visible_frames(visual_steps, &indices);
-    (indices, frames)
+    let owning_group = modal_groups
+        .iter()
+        .find(|g| g.applies_to_effect(eff_start, eff_end, Some(tab.block_span)));
+    let stops = build_visible_stops(&frames, owning_group);
+    (indices, stops)
 }
 
-/// Computes the next/previous Board Playthrough destination, cycling across ALL effects
-/// (including 0-step passive/continuous effects) on multi-effect cards and wrapping cleanly around
-/// from the last stop of the last effect back to Effect 1 (and vice versa).
+#[inline]
+fn find_current_stop_pos(
+    stops: &[PlaythroughStop],
+    current_range_start: Option<usize>,
+    current_passive_bullet: Option<(Span, usize)>,
+) -> Option<usize> {
+    if let Some((p_span, p_bullet)) = current_passive_bullet {
+        if let Some(pos) = stops.iter().position(|stop| {
+            matches!(
+                *stop,
+                PlaythroughStop::PassiveBranch {
+                    block_span,
+                    bullet_index,
+                    ..
+                } if block_span == p_span && bullet_index == p_bullet
+            )
+        }) {
+            return Some(pos);
+        }
+    }
+    if let Some(start) = current_range_start {
+        return stops.iter().position(
+            |stop| matches!(*stop, PlaythroughStop::Frame(s, c) if start >= s && start < s + c),
+        );
+    }
+    None
+}
+
+type StopSelection = (Option<(usize, usize)>, Option<(Span, usize)>);
+
+#[inline]
+fn stop_to_selection(stop: PlaythroughStop) -> StopSelection {
+    match stop {
+        PlaythroughStop::Frame(s, c) => (Some((s, c)), None),
+        PlaythroughStop::PassiveBranch {
+            block_span,
+            bullet_index,
+            ..
+        } => (None, Some((block_span, bullet_index))),
+    }
+}
+
+/// Computes the next/previous Board Playthrough destination, cycling across ALL laid-out branch
+/// stops (both step frames and 0-step passive branch stops) and ALL effects on multi-effect cards,
+/// wrapping cleanly from the last stop of the last effect back to Effect 1 (and vice versa).
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn resolve_cross_effect_step_target(
     visual_steps: &[VisualStep],
     actionable_tabs: &[ActionableEffectTab],
-    modal_group: Option<&ModalBranchGroup>,
+    modal_groups: &[ModalBranchGroup],
     scope: &ResolvedPlaythroughScope,
-    stored_branch_choice: Option<ModalBranchSelection>,
-    card_id: u32,
-    current_range_start: usize,
+    current_range_start: Option<usize>,
+    current_passive_bullet: Option<(Span, usize)>,
     dir: StepNavDirection,
 ) -> Option<CrossEffectStepTarget> {
-    // Single-effect card (or fallback card without `CardGist` tabs): cycle within active scope
-    // only when >= 2 frames exist.
+    // Single-effect card (or fallback card without `CardGist` tabs): cycle across all laid-out
+    // stops (including all branch steps and passive branch stops) when >= 2 stops exist.
     if actionable_tabs.len() <= 1 {
-        if scope.visible_frames.len() <= 1 {
+        if scope.visible_stops.len() <= 1 {
             return None;
         }
-        let cur_pos = scope
-            .visible_frames
-            .iter()
-            .position(|&(s, c)| current_range_start >= s && current_range_start < s + c)
-            .unwrap_or(0);
+        let cur_pos = find_current_stop_pos(
+            &scope.visible_stops,
+            current_range_start,
+            current_passive_bullet,
+        );
         let (_, next_pos) =
-            step_across_effects(&[scope.visible_frames.len()], Some((0, Some(cur_pos))), dir)?;
+            step_across_effects(&[scope.visible_stops.len()], Some((0, cur_pos)), dir)?;
         let next_pos = next_pos?;
+        let (frame, passive_bullet) = stop_to_selection(scope.visible_stops[next_pos]);
         return Some(CrossEffectStepTarget {
             tab_idx: scope.active_tab_idx,
             effect_span: scope
                 .active_tab_idx
                 .and_then(|i| actionable_tabs.get(i))
                 .map(|t| t.block_span),
-            frame: Some(scope.visible_frames[next_pos]),
+            frame,
+            passive_bullet,
             visible_indices: scope.visible_step_indices.clone(),
-            needs_playback_filter: scope.show_modal_tabs,
+            needs_playback_filter: false,
         });
     }
 
     // Multi-effect card (including all-passive cards with `visual_steps.is_empty()`):
-    // Fast path when advancing within the currently active step-bearing tab avoids allocating
-    // frames for any sibling tab.
+    // Fast path when advancing within the currently active tab avoids allocating frames for
+    // sibling tabs.
     let n = actionable_tabs.len();
     if let Some(cur_tab_idx) = scope.active_tab_idx.filter(|&i| i < n) {
-        let cur_len = scope.visible_frames.len();
+        let cur_len = scope.visible_stops.len();
         if cur_len > 0 {
-            let cur_pos = scope
-                .visible_frames
-                .iter()
-                .position(|&(s, c)| current_range_start >= s && current_range_start < s + c)
-                .unwrap_or(0);
-            let next_in_tab = match dir {
-                StepNavDirection::Next if cur_pos + 1 < cur_len => Some(cur_pos + 1),
-                StepNavDirection::Prev if cur_pos > 0 => Some(cur_pos - 1),
+            let cur_pos = find_current_stop_pos(
+                &scope.visible_stops,
+                current_range_start,
+                current_passive_bullet,
+            );
+            let next_in_tab = match (cur_pos, dir) {
+                (None, StepNavDirection::Next) => Some(0),
+                (None, StepNavDirection::Prev) => Some(cur_len - 1),
+                (Some(pos), StepNavDirection::Next) if pos + 1 < cur_len => Some(pos + 1),
+                (Some(pos), StepNavDirection::Prev) if pos > 0 => Some(pos - 1),
                 _ => None,
             };
             if let Some(target_pos) = next_in_tab {
+                let (frame, passive_bullet) = stop_to_selection(scope.visible_stops[target_pos]);
                 return Some(CrossEffectStepTarget {
                     tab_idx: Some(cur_tab_idx),
                     effect_span: Some(actionable_tabs[cur_tab_idx].block_span),
-                    frame: Some(scope.visible_frames[target_pos]),
+                    frame,
+                    passive_bullet,
                     visible_indices: scope.visible_step_indices.clone(),
-                    needs_playback_filter: true,
+                    needs_playback_filter: !scope.visible_step_indices.is_empty(),
                 });
             }
         }
     }
 
     // Crossing to the adjacent effect tab (wrapping cleanly from last -> first or first -> last):
-    // compute only the single destination tab's frames (O(1) in number of effects).
+    // compute only the single destination tab's stops (O(1) in number of effects).
     let target_tab_idx = match scope.active_tab_idx.filter(|&i| i < n) {
         Some(cur_tab_idx) => match dir {
             StepNavDirection::Next => (cur_tab_idx + 1) % n,
@@ -9513,32 +9858,21 @@ pub(crate) fn resolve_cross_effect_step_target(
         },
     };
     let target_tab = &actionable_tabs[target_tab_idx];
-    let (visible_indices, frames) = resolve_tab_navigation_frames(
-        visual_steps,
-        target_tab,
-        modal_group,
-        stored_branch_choice,
-        card_id,
-    );
-    let target_frame = match dir {
-        StepNavDirection::Next => frames.first().copied(),
-        StepNavDirection::Prev => frames.last().copied(),
+    let (visible_indices, stops) =
+        resolve_tab_navigation_stops(visual_steps, target_tab, modal_groups);
+    let target_stop = match dir {
+        StepNavDirection::Next => stops.first().copied(),
+        StepNavDirection::Prev => stops.last().copied(),
     };
-    let modal_applies = modal_group.is_some_and(|g| {
-        g.intersects_range(
-            target_tab.step_start,
-            target_tab
-                .step_count
-                .min(visual_steps.len().saturating_sub(target_tab.step_start)),
-        )
-    });
+    let (frame, passive_bullet) = target_stop.map_or((None, None), stop_to_selection);
 
     Some(CrossEffectStepTarget {
         tab_idx: Some(target_tab_idx),
         effect_span: Some(target_tab.block_span),
-        frame: target_frame,
+        frame,
+        passive_bullet,
+        needs_playback_filter: !visible_indices.is_empty(),
         visible_indices,
-        needs_playback_filter: target_frame.is_some() || modal_applies,
     })
 }
 
@@ -9548,13 +9882,13 @@ pub(crate) fn resolve_cross_effect_step_target(
 fn apply_cross_effect_step_navigation(
     visual_steps: &[VisualStep],
     actionable_tabs: &[ActionableEffectTab],
-    modal_group: Option<&ModalBranchGroup>,
+    modal_groups: &[ModalBranchGroup],
     card_id: u32,
     dir: StepNavDirection,
     mut is_playing: Signal<bool>,
     mut active_effect_span: Option<Signal<Option<Span>>>,
     mut branch_step_filter: Option<Signal<Option<Rc<[usize]>>>>,
-    user_branch_choice: Signal<Option<ModalBranchSelection>>,
+    mut active_passive_bullet: Signal<Option<PassiveBulletSelection>>,
     mut active_step_idx: Signal<Option<usize>>,
     mut active_step_range: Signal<(usize, usize)>,
 ) -> bool {
@@ -9562,21 +9896,25 @@ fn apply_cross_effect_step_navigation(
     let cur_span = active_effect_span.and_then(|s| *s.peek());
     let cur_range = *active_step_range.peek();
     let cur_idx = *active_step_idx.peek();
-    let cur_branch = *user_branch_choice.peek();
+    let cur_passive = active_passive_bullet.peek().and_then(|(cid, sp, bi)| {
+        (cid == card_id && cur_idx.is_none() && cur_range.1 == 0).then_some((sp, bi))
+    });
 
     let live_scope = resolve_playthrough_scope(
         visual_steps,
         actionable_tabs,
-        modal_group,
+        modal_groups,
         cur_span,
         cur_range,
         cur_idx,
-        cur_branch,
-        card_id,
     );
 
-    let live_range_start = if total_steps == 0 || live_scope.visible_step_indices.is_empty() {
-        0
+    let live_range_start = if cur_passive.is_some()
+        || (cur_idx.is_none() && cur_range.1 == 0)
+        || total_steps == 0
+        || live_scope.visible_step_indices.is_empty()
+    {
+        None
     } else if cur_range.1 > 0
         && cur_range.0 < total_steps
         && live_scope
@@ -9584,33 +9922,33 @@ fn apply_cross_effect_step_navigation(
             .binary_search(&cur_range.0)
             .is_ok()
     {
-        cur_range.0
+        Some(cur_range.0)
     } else if let Some(idx) = cur_idx
         .filter(|&i| i < total_steps && live_scope.visible_step_indices.binary_search(&i).is_ok())
     {
-        idx
+        Some(idx)
     } else {
         live_scope
             .visible_frames
             .first()
             .map(|&(s, _)| s)
-            .unwrap_or(live_scope.visible_step_indices[0])
+            .or_else(|| live_scope.visible_step_indices.first().copied())
     };
 
     let Some(target) = resolve_cross_effect_step_target(
         visual_steps,
         actionable_tabs,
-        modal_group,
+        modal_groups,
         &live_scope,
-        cur_branch,
-        card_id,
         live_range_start,
+        cur_passive,
         dir,
     ) else {
         return false;
     };
 
     is_playing.set(false);
+    active_passive_bullet.set(target.passive_bullet.map(|(sp, bi)| (card_id, sp, bi)));
     if let Some(ref mut esig) = active_effect_span {
         if target.effect_span.is_some() {
             esig.set(target.effect_span);
@@ -9639,7 +9977,7 @@ struct StepsPanelScrollState {
     is_visible: bool,
     active_tab_idx: Option<usize>,
     effect_span: Option<Span>,
-    branch_choice: Option<ModalBranchSelection>,
+    passive_bullet: Option<PassiveBulletSelection>,
     step_range: (usize, usize),
     step_idx: Option<usize>,
 }
@@ -9662,10 +10000,12 @@ impl StepsPanelScrollState {
                 || became_visible
                 || p.active_tab_idx != next.active_tab_idx
                 || p.effect_span != next.effect_span
-                || p.branch_choice != next.branch_choice
         });
-        let step_changed =
-            prev.is_none_or(|p| p.step_range != next.step_range || p.step_idx != next.step_idx);
+        let step_changed = prev.is_none_or(|p| {
+            p.step_range != next.step_range
+                || p.step_idx != next.step_idx
+                || p.passive_bullet != next.passive_bullet
+        });
         (effect_changed || step_changed).then_some((effect_changed, card_changed))
     }
 }
@@ -9892,6 +10232,279 @@ fn sync_steps_panel_scroll(effect_changed: bool, reset_to_top: bool) {
     }
 }
 
+#[inline]
+fn is_step_activation_key(evt: &Event<KeyboardData>) -> bool {
+    let mods = evt.modifiers();
+    if mods.ctrl() || mods.meta() || mods.alt() {
+        return false;
+    }
+    match evt.key() {
+        Key::Enter => true,
+        Key::Character(ref s) => s == " ",
+        _ => false,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_visual_step_card(
+    idx: usize,
+    local_pos: usize,
+    desig_entry: StepDesignationEntry,
+    branch_entry_idx: Option<usize>,
+    visual_steps: &[VisualStep],
+    all_chain_link_flags: &[bool],
+    effect_step_starts: &[usize],
+    visible_frames: &[(usize, usize)],
+    range_start: usize,
+    range_end: usize,
+    pendulum_step_count: usize,
+    card_type: Option<CardType>,
+    card_index: Option<Signal<Rc<CardIndex>>>,
+    active_query: Signal<Option<ActiveRequirementQuery>>,
+    card_id: u32,
+    card_name: &str,
+    visible_indices_rc: &Rc<[usize]>,
+    needs_playback_filter: bool,
+    active_tab_span: Option<Span>,
+    mut is_playing: Signal<bool>,
+    active_effect_span: Option<Signal<Option<Span>>>,
+    branch_step_filter: Option<Signal<Option<Rc<[usize]>>>>,
+    mut active_passive_bullet: Signal<Option<PassiveBulletSelection>>,
+    mut active_step_idx: Signal<Option<usize>>,
+    mut active_step_range: Signal<(usize, usize)>,
+) -> Element {
+    let step = &visual_steps[idx];
+    let is_active = range_end > range_start && idx >= range_start && idx < range_end;
+    let (badge_txt, timing_slug) = step_timing_badge(step.timing);
+    let badge_cls = match timing_slug {
+        "cond" => "step-badge-cond",
+        "cost" => "step-badge-cost",
+        _ => "step-badge-effect",
+    };
+    let card_cls = if is_active {
+        "visual-step-card active"
+    } else {
+        "visual-step-card"
+    };
+    let is_cl_step = all_chain_link_flags.get(idx).copied().unwrap_or(false);
+    let row_eff_start = if effect_step_starts.is_empty() {
+        0
+    } else {
+        effect_start_for(effect_step_starts, idx)
+    };
+    let (step_heading, zone_str) = format_step_list_heading_and_route(
+        step,
+        is_cl_step,
+        idx < pendulum_step_count,
+        card_type,
+        &visual_steps[row_eff_start..idx],
+    );
+    let step_seq_badge = desig_entry.badge;
+    let seq_tone_slug = step_seq_badge.tone.css_slug();
+    let conj_badge = step_conjunction_badge(step.conjunction, step.phase_timing.delayed_execution);
+    let card_frame = find_containing_visible_frame(visible_frames, idx).unwrap_or((idx, 1));
+    let indices_card = Rc::clone(visible_indices_rc);
+    let mut eff_sig = active_effect_span;
+    let mut filter_sig = branch_step_filter;
+    let branch_entry_attr = branch_entry_idx.is_some().then_some("true");
+    let branch_idx_attr = branch_entry_idx.map(|b| b.to_string());
+    let card_name_owned = if card_index.is_some() && !step.subject_label.is_empty() {
+        Some(card_name.to_string())
+    } else {
+        None
+    };
+
+    rsx! {
+        div {
+            key: "step-card-{idx}",
+            class: "{card_cls}",
+            "data-step-idx": "{idx}",
+            "data-local-step": "{local_pos + 1}",
+            "data-step-seq": "{step_seq_badge.label}",
+            "data-timing": "{timing_slug}",
+            "data-branch-entry": branch_entry_attr,
+            "data-branch-idx": branch_idx_attr,
+            onclick: move |_| {
+                is_playing.set(false);
+                active_passive_bullet.set(None);
+                if let Some(ref mut esig) = eff_sig {
+                    if active_tab_span.is_some() {
+                        esig.set(active_tab_span);
+                    }
+                }
+                if let Some(ref mut fsig) = filter_sig {
+                    fsig.set(if needs_playback_filter {
+                        Some(Rc::clone(&indices_card))
+                    } else {
+                        None
+                    });
+                }
+                active_step_idx.set(Some(card_frame.0));
+                active_step_range.set(card_frame);
+            },
+            div { class: "step-card-main",
+                div { class: "step-card-top",
+                    span {
+                        class: "step-seq-pill step-seq-{seq_tone_slug}",
+                        "data-step-seq-badge": "{step_seq_badge.label}",
+                        "{step_seq_badge.label}"
+                    }
+                    span { class: "{badge_cls}", "{badge_txt}" }
+                    strong { "{step_heading}" }
+                    if let Some((conj_lbl, conj_slug)) = conj_badge {
+                        span { class: "step-conj-pill step-conj-{conj_slug}", "{conj_lbl}" }
+                    }
+                }
+                if !step.subject_label.is_empty() {
+                    div { class: "step-subject",
+                        if let Some(idx_sig) = card_index {
+                            AnnotatedTextSliceView {
+                                text: step.subject_label.clone(),
+                                card_index: idx_sig,
+                                active_query,
+                                card_id,
+                                card_name: card_name_owned.unwrap_or_default(),
+                                step_zone_scope: deck_zone_scope_for_visual_step(step),
+                                step_is_cost_to_hand: ygo_psct_core::visualizer::is_visual_step_cost_to_hand(step),
+                                step_query: step.query.clone(),
+                            }
+                        } else {
+                            "{step.subject_label}"
+                        }
+                    }
+                }
+            }
+            code { class: "step-zone-code", "{zone_str}" }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_passive_modal_branch_card(
+    b_idx: usize,
+    branch: &ModalBranchOption,
+    branch_badge: Option<StepSeqLabel>,
+    is_lettered: bool,
+    is_active: bool,
+    bullet_auras: &[AuraSummaryItem],
+    block_span: Option<Span>,
+    active_tab_span: Option<Span>,
+    card_id: u32,
+    visible_indices_rc: &Rc<[usize]>,
+    needs_playback_filter: bool,
+    mut is_playing: Signal<bool>,
+    active_effect_span: Option<Signal<Option<Span>>>,
+    branch_step_filter: Option<Signal<Option<Rc<[usize]>>>>,
+    mut active_passive_bullet: Signal<Option<PassiveBulletSelection>>,
+    mut active_step_idx: Signal<Option<usize>>,
+    mut active_step_range: Signal<(usize, usize)>,
+) -> Element {
+    let primary = bullet_auras.first();
+    let badge_class = primary.map_or("step-badge-cond", |a| a.badge_class);
+    let badge_label = primary.map_or("Passive", |a| a.badge_label);
+    let title: Cow<'_, str> = match primary {
+        Some(a) => Cow::Borrowed(a.title.as_ref()),
+        None => Cow::Borrowed(branch.label.as_str()),
+    };
+    let detail: &str = primary.map_or("", |a| a.detail.as_ref());
+    let zone_tag: &str = primary.map_or("", |a| a.zone_tag.as_str());
+    let seq_tone_slug = if is_lettered { "branch" } else { "cond" };
+    let card_cls = if is_active {
+        "visual-step-card visual-step-aura visual-step-passive-branch active"
+    } else {
+        "visual-step-card visual-step-aura visual-step-passive-branch"
+    };
+    let bullet_idx = branch.bullet_index;
+    let bullet_idx_attr = bullet_idx.map(|bi| bi.to_string());
+    let seq_attr = branch_badge.map(|b| b.as_str().to_string());
+    let target_span = block_span.or(active_tab_span);
+    let indices_click = Rc::clone(visible_indices_rc);
+    let indices_key = Rc::clone(visible_indices_rc);
+    let mut eff_sig_click = active_effect_span;
+    let mut eff_sig_key = active_effect_span;
+    let mut filter_sig_click = branch_step_filter;
+    let mut filter_sig_key = branch_step_filter;
+
+    let mut select_passive =
+        move |indices: &Rc<[usize]>,
+              eff_sig: &mut Option<Signal<Option<Span>>>,
+              filter_sig: &mut Option<Signal<Option<Rc<[usize]>>>>| {
+            is_playing.set(false);
+            if let Some(ref mut esig) = eff_sig {
+                if target_span.is_some() {
+                    esig.set(target_span);
+                }
+            }
+            if let Some(ref mut fsig) = filter_sig {
+                fsig.set(if needs_playback_filter && !indices.is_empty() {
+                    Some(Rc::clone(indices))
+                } else {
+                    None
+                });
+            }
+            if let (Some(sp), Some(bi)) = (target_span, bullet_idx) {
+                active_passive_bullet.set(Some((card_id, sp, bi)));
+            }
+            active_step_idx.set(None);
+            active_step_range.set((0, 0));
+        };
+
+    rsx! {
+        div {
+            key: "passive-branch-{b_idx}",
+            class: "{card_cls}",
+            role: "button",
+            tabindex: "0",
+            "aria-pressed": "{is_active}",
+            "data-passive-branch-idx": "{b_idx}",
+            "data-branch-entry": "true",
+            "data-branch-idx": "{b_idx}",
+            "data-bullet-idx": bullet_idx_attr,
+            "data-step-seq": seq_attr,
+            onclick: move |_| {
+                select_passive(&indices_click, &mut eff_sig_click, &mut filter_sig_click);
+            },
+            onkeydown: move |evt: Event<KeyboardData>| {
+                if is_step_activation_key(&evt) {
+                    evt.prevent_default();
+                    select_passive(&indices_key, &mut eff_sig_key, &mut filter_sig_key);
+                }
+            },
+            div { class: "step-card-main",
+                div { class: "step-card-top",
+                    if let Some(badge) = branch_badge {
+                        span {
+                            class: "step-seq-pill step-seq-{seq_tone_slug}",
+                            "data-step-seq-badge": "{badge}",
+                            "{badge}"
+                        }
+                    }
+                    span { class: "{badge_class}", "{badge_label}" }
+                    strong { "{title}" }
+                }
+                if !detail.is_empty() {
+                    div { class: "step-subject", "{detail}" }
+                }
+                if bullet_auras.len() > 1 {
+                    div { class: "step-passive-extra-chips",
+                        for (extra_idx , extra) in bullet_auras[1..].iter().enumerate() {
+                            span {
+                                key: "extra-aura-{b_idx}-{extra_idx}",
+                                class: "aura-status-chip {extra.badge_class}",
+                                title: "{extra.detail}",
+                                "{extra.chip_label}"
+                            }
+                        }
+                    }
+                }
+            }
+            if !zone_tag.is_empty() {
+                code { class: "step-zone-code", "{zone_tag}" }
+            }
+        }
+    }
+}
+
 #[component]
 pub fn DuelBoardView(
     visual_steps: Rc<[VisualStep]>,
@@ -9912,12 +10525,12 @@ pub fn DuelBoardView(
     #[props(default)] board_meta: Option<Rc<CachedBoardMeta>>,
     #[props(default)] active_effect_span: Option<Signal<Option<Span>>>,
     #[props(default)] branch_step_filter: Option<Signal<Option<Rc<[usize]>>>>,
-    #[props(default)] modal_branch_choice: Option<Signal<Option<ModalBranchSelection>>>,
+    #[props(default)] active_passive_bullet: Option<Signal<Option<PassiveBulletSelection>>>,
     children: Element,
 ) -> Element {
     // Always invoke hooks unconditionally before any early return.
-    let local_branch_choice = use_signal(|| None::<ModalBranchSelection>);
-    let user_branch_choice = modal_branch_choice.unwrap_or(local_branch_choice);
+    let local_passive_bullet = use_signal(|| None::<PassiveBulletSelection>);
+    let user_passive_bullet = active_passive_bullet.unwrap_or(local_passive_bullet);
     let local_board_meta_cache =
         use_hook(|| Rc::new(std::cell::RefCell::new(None::<BoardMetaCacheEntry>)));
 
@@ -9933,37 +10546,37 @@ pub fn DuelBoardView(
             link_markers,
         ),
     };
-    let modal_group = resolved_board_meta.modal_group.clone();
+    let modal_groups = Rc::clone(&resolved_board_meta.modal_groups);
     let actionable_tabs = Rc::clone(&resolved_board_meta.actionable_tabs);
 
-    let latest_branch_ctx = use_hook(|| {
+    let latest_effect_ctx = use_hook(|| {
         Rc::new(std::cell::RefCell::new((
             0u32,
             0usize,
-            None::<Rc<ModalBranchGroup>>,
             Rc::<[ActionableEffectTab]>::from(Vec::new()),
         )))
     });
-    *latest_branch_ctx.borrow_mut() = (
-        card_id,
-        total_steps,
-        modal_group.clone(),
-        Rc::clone(&actionable_tabs),
-    );
+    *latest_effect_ctx.borrow_mut() = (card_id, total_steps, Rc::clone(&actionable_tabs));
 
-    // Keep persisted modal branch choice and playback step filter in sync whenever external UI
-    // (such as CardDossierView or PsctInspectorView) selects a different effect or clause, so
-    // stepping Prev/Next or pressing Play Steps always stays strictly scoped to the active effect
-    // (and active modal branch if inside a modal effect).
-    let branch_ctx_for_effect = Rc::clone(&latest_branch_ctx);
-    let mut branch_choice_for_effect = user_branch_choice;
-    let mut branch_filter_for_effect = branch_step_filter;
-    let effect_span_for_effect = active_effect_span;
+    // Keep playback step filter scoped strictly to the active effect's full range on multi-effect
+    // cards (and `None` on single-effect cards) so Play Steps always traverses every laid-out
+    // branch step without ever skipping sibling modal/sequential/RNG branches.
+    let effect_ctx_for_sync = Rc::clone(&latest_effect_ctx);
+    let mut passive_bullet_for_sync = user_passive_bullet;
+    let mut branch_filter_for_sync = branch_step_filter;
+    let effect_span_for_sync = active_effect_span;
     use_effect(move || {
         let range = active_step_range();
         let idx = active_step_idx();
-        let cur_span = effect_span_for_effect.and_then(|s| s());
-        let (cur_card_id, cur_total, cur_group, cur_tabs) = branch_ctx_for_effect.borrow().clone();
+        let cur_span = effect_span_for_sync.and_then(|s| s());
+        let (cur_card_id, cur_total, cur_tabs) = effect_ctx_for_sync.borrow().clone();
+
+        let current_passive = *passive_bullet_for_sync.peek();
+        if let Some((cid, _, _)) = current_passive {
+            if cid != cur_card_id || idx.is_some() || range.1 > 0 {
+                passive_bullet_for_sync.set(None);
+            }
+        }
 
         let active_tab_idx =
             resolve_active_effect_tab_index(&cur_tabs, cur_span, range, idx, cur_total);
@@ -9987,69 +10600,14 @@ pub fn DuelBoardView(
         } else {
             (0, cur_total)
         };
-        let group_applies = cur_group
-            .as_ref()
-            .is_some_and(|g| g.intersects_range(eff_start, eff_end.saturating_sub(eff_start)));
-        let active_group = if group_applies {
-            cur_group.as_deref()
-        } else {
-            None
-        };
 
-        let eff_len = eff_end.saturating_sub(eff_start);
-        let is_whole_effect_range = range.0 == eff_start && range.1 >= eff_len && eff_len > 1;
-        let step_in_effect: Option<usize> = if cur_total == 0 || is_whole_effect_range {
-            None
-        } else if range.1 > 0 && range.0 >= eff_start && range.0 < eff_end {
-            Some(range.0)
-        } else {
-            idx.filter(|&i| i >= eff_start && i < eff_end)
-        };
-
-        let mut stored = *branch_choice_for_effect.peek();
-        if let Some(step_start) = step_in_effect {
-            if let Some(next_choice) = synced_modal_branch_choice_update(
-                active_group,
-                stored,
-                cur_card_id,
-                cur_total,
-                step_start,
-            ) {
-                branch_choice_for_effect.set(next_choice);
-                stored = next_choice;
-            }
-        } else if let Some((cid, len, _)) = stored {
-            if cid != cur_card_id || len != cur_total {
-                branch_choice_for_effect.set(None);
-                stored = None;
-            }
-        }
-
-        if let Some(ref mut fsig) = branch_filter_for_effect {
-            let next_filter: Option<Vec<usize>> = if cur_total == 0 {
-                None
-            } else if let Some(group) = active_group {
-                let eff_branch = match step_in_effect {
-                    Some(step_start) => resolve_effective_modal_branch(
-                        group,
-                        stored,
-                        cur_card_id,
-                        cur_total,
-                        step_start,
-                    ),
-                    None => match stored {
-                        Some((cid, len, chosen)) if cid == cur_card_id && len == cur_total => {
-                            chosen
-                        }
-                        _ => group.default_selected(),
-                    },
+        if let Some(ref mut fsig) = branch_filter_for_sync {
+            let next_filter: Option<Vec<usize>> =
+                if cur_total > 0 && cur_tabs.len() >= 2 && eff_start < eff_end {
+                    Some((eff_start..eff_end).collect())
+                } else {
+                    None
                 };
-                Some(group.scoped_visible_step_indices(eff_branch, eff_start, eff_end))
-            } else if cur_tabs.len() >= 2 && eff_start < eff_end {
-                Some((eff_start..eff_end).collect())
-            } else {
-                None
-            };
 
             let current_matches = match (fsig.peek().as_deref(), next_filter.as_deref()) {
                 (Some(a), Some(b)) => a == b,
@@ -10063,12 +10621,12 @@ pub fn DuelBoardView(
     });
 
     // Keep `.board-steps-panel-scroll`'s internal scrollTop aligned with the active accordion
-    // effect and active step card without ever calling `scroll_into_view()` (preserving 0px
-    // outer window scroll shift).
+    // effect and active step/passive card without ever calling `scroll_into_view()` (preserving
+    // 0px outer window scroll shift).
     let prev_scroll_state =
         use_hook(|| Rc::new(std::cell::RefCell::new(None::<StepsPanelScrollState>)));
-    let scroll_ctx_for_effect = Rc::clone(&latest_branch_ctx);
-    let scroll_branch_choice = user_branch_choice;
+    let scroll_ctx_for_effect = Rc::clone(&latest_effect_ctx);
+    let scroll_passive_bullet = user_passive_bullet;
     let scroll_effect_span = active_effect_span;
     use_effect(use_reactive!(|(card_id, is_visible)| {
         if !is_visible {
@@ -10078,17 +10636,17 @@ pub fn DuelBoardView(
         let range = active_step_range();
         let idx = active_step_idx();
         let cur_span = scroll_effect_span.and_then(|s| s());
-        let cur_branch = scroll_branch_choice();
+        let cur_passive = scroll_passive_bullet();
         let active_tab_idx = {
             let ctx = scroll_ctx_for_effect.borrow();
-            resolve_active_effect_tab_index(&ctx.3, cur_span, range, idx, ctx.1)
+            resolve_active_effect_tab_index(&ctx.2, cur_span, range, idx, ctx.1)
         };
         let next_state = StepsPanelScrollState {
             card_id,
             is_visible: true,
             active_tab_idx,
             effect_span: cur_span,
-            branch_choice: cur_branch,
+            passive_bullet: cur_passive,
             step_range: range,
             step_idx: idx,
         };
@@ -10111,19 +10669,20 @@ pub fn DuelBoardView(
     let current_effect_span = active_effect_span.and_then(|s| s());
     let current_step_range = active_step_range();
     let current_step_idx = active_step_idx();
-    let current_branch_choice = user_branch_choice();
+    let current_passive_bullet = user_passive_bullet();
 
-    // Purely derive effect-scoped playthrough + modal composition without mutating signals during render.
+    // Purely derive effect-scoped playthrough + non-filtering modal grouping without mutating signals.
     let scope = resolve_playthrough_scope(
         &visual_steps,
         &actionable_tabs,
-        modal_group.as_deref(),
+        &modal_groups,
         current_effect_span,
         current_step_range,
         current_step_idx,
-        current_branch_choice,
-        card_id,
     );
+    let active_modal_group: Option<&ModalBranchGroup> = scope
+        .active_modal_group_idx
+        .and_then(|i| modal_groups.get(i));
     let active_tab_span: Option<Span> = scope
         .active_tab_idx
         .and_then(|i| actionable_tabs.get(i))
@@ -10137,21 +10696,42 @@ pub fn DuelBoardView(
         });
     let show_effect_accordion = actionable_tabs.len() >= 2;
 
-    let (raw_range_start, raw_range_count) = if total_steps == 0 {
-        (0, 0)
-    } else if current_step_range.1 > 0 && current_step_range.0 < total_steps {
-        (
-            current_step_range.0,
-            current_step_range.1.min(total_steps - current_step_range.0),
-        )
-    } else if let Some(idx) = current_step_idx {
-        resolve_highlighted_step_range(&visual_steps, idx, 1)
-    } else {
-        resolve_highlighted_step_range(&visual_steps, scope.eff_start, 1)
-    };
+    // A 0-step passive modal bullet is active only when it belongs to this card & active modal
+    // group and no step frame is currently selected.
+    let active_passive_branch_info: Option<(usize, usize)> = active_modal_group.and_then(|group| {
+        if current_step_idx.is_some() || current_step_range.1 > 0 {
+            return None;
+        }
+        let (cid, sel_span, sel_bullet_idx) = current_passive_bullet?;
+        if cid != card_id || group.block_span != Some(sel_span) {
+            return None;
+        }
+        let b_idx = group
+            .branches
+            .iter()
+            .position(|b| b.step_indices.is_empty() && b.bullet_index == Some(sel_bullet_idx))?;
+        Some((b_idx, sel_bullet_idx))
+    });
 
-    // Ensure the active step range stays inside the currently selected effect (and modal branch).
-    let (range_start, range_count) = if total_steps == 0 || scope.visible_step_indices.is_empty() {
+    let (raw_range_start, raw_range_count) =
+        if active_passive_branch_info.is_some() || total_steps == 0 {
+            (0, 0)
+        } else if current_step_range.1 > 0 && current_step_range.0 < total_steps {
+            (
+                current_step_range.0,
+                current_step_range.1.min(total_steps - current_step_range.0),
+            )
+        } else if let Some(idx) = current_step_idx {
+            resolve_highlighted_step_range(&visual_steps, idx, 1)
+        } else {
+            resolve_highlighted_step_range(&visual_steps, scope.eff_start, 1)
+        };
+
+    // Ensure the active step range stays inside the currently selected effect.
+    let (range_start, range_count) = if active_passive_branch_info.is_some()
+        || total_steps == 0
+        || scope.visible_step_indices.is_empty()
+    {
         (0, 0)
     } else if scope
         .visible_step_indices
@@ -10190,17 +10770,24 @@ pub fn DuelBoardView(
         &[]
     };
 
-    let active_bullet_idx: Option<usize> = if scope.show_modal_tabs {
-        modal_group
-            .as_deref()
-            .and_then(|g| scope.effective_branch.and_then(|b| g.branches.get(b)))
-            .and_then(|b| b.bullet_index)
-    } else {
-        None
-    };
+    // Derive `active_bullet_idx` from the clicked 0-step passive branch OR the active step's
+    // owning modal branch so `#duel-board-svg` isolates that branch's aura without hiding siblings.
+    let active_branch_idx: Option<usize> = active_passive_branch_info
+        .map(|(b_idx, _)| b_idx)
+        .or_else(|| {
+            (range_count > 0)
+                .then(|| active_modal_group.and_then(|g| g.branch_owning_step(range_start)))
+                .flatten()
+        });
+    let active_bullet_idx: Option<usize> = active_passive_branch_info
+        .map(|(_, bullet_idx)| bullet_idx)
+        .or_else(|| {
+            active_branch_idx
+                .and_then(|b_idx| active_modal_group.and_then(|g| g.branches.get(b_idx)))
+                .and_then(|b| b.bullet_index)
+        });
 
-    let step_designations =
-        resolve_step_designations(&visual_steps, &scope, modal_group.as_deref());
+    let step_designations = resolve_step_designations(&visual_steps, &scope, active_modal_group);
     let aura_state = extract_board_aura_state_for_effect_with_bullet(
         document.as_deref(),
         gist.as_deref(),
@@ -10258,6 +10845,14 @@ pub fn DuelBoardView(
     let aura_summary_items = build_aura_summary_items(&aura_state);
     let show_docked_aura_bar = !aura_summary_items.is_empty() && !active_slice.is_empty();
     let visible_step_count = step_designations.entries.len();
+    let passive_branch_count = active_modal_group
+        .map(|g| {
+            g.branches
+                .iter()
+                .filter(|b| b.step_indices.is_empty())
+                .count()
+        })
+        .unwrap_or(0);
     let active_visible_count = if active_slice.is_empty() {
         0
     } else {
@@ -10292,10 +10887,21 @@ pub fn DuelBoardView(
         Cow::Borrowed("Same Time")
     } else if show_effect_accordion {
         Cow::Owned(format!("{} effects", actionable_tabs.len()))
+    } else if visible_step_count > 0 && passive_branch_count > 0 {
+        let step_word = if visible_step_count == 1 {
+            "step"
+        } else {
+            "steps"
+        };
+        Cow::Owned(format!(
+            "{visible_step_count} {step_word} · {passive_branch_count} passive"
+        ))
     } else if visible_step_count == 1 {
         Cow::Borrowed("1 step")
     } else if visible_step_count > 1 {
         Cow::Owned(format!("{visible_step_count} steps"))
+    } else if passive_branch_count > 0 {
+        Cow::Owned(format!("{passive_branch_count} passive"))
     } else if aura_summary_items.len() == 1 {
         Cow::Borrowed("1 aura")
     } else if aura_summary_items.len() > 1 {
@@ -10303,140 +10909,12 @@ pub fn DuelBoardView(
     } else {
         Cow::Borrowed("Passive")
     };
-    let visible_frames_rc: Rc<[(usize, usize)]> = Rc::from(scope.visible_frames.as_slice());
+    let visible_stops_rc: Rc<[PlaythroughStop]> = Rc::from(scope.visible_stops.as_slice());
     let visible_indices_rc: Rc<[usize]> = Rc::from(scope.visible_step_indices.as_slice());
-    let needs_playback_filter = show_effect_accordion || scope.show_modal_tabs;
+    let needs_playback_filter = show_effect_accordion;
     let has_navigable_steps = has_any_navigable_board_step(&actionable_tabs, &scope);
 
     let mut active_steps_body: Option<Element> = Some(rsx! {
-        if scope.show_modal_tabs {
-            if let Some(ref group) = modal_group {
-                div {
-                    class: "modal-branch-bar",
-                    id: "modal-branch-tabs",
-                    role: "tablist",
-                    "aria-label": "{group.header_label}",
-                    span { class: "preset-label", "{group.header_label}" }
-                    if group.mode == ModalBranchMode::SequentialBullets {
-                        {
-                            let is_all_active = scope.effective_branch.is_none();
-                            let all_cls = if is_all_active {
-                                "filter-chip branch-tab-btn active"
-                            } else {
-                                "filter-chip branch-tab-btn"
-                            };
-                            let steps_all = Rc::clone(&visual_steps);
-                            let group_all = Rc::clone(group);
-                            let eff_start = scope.eff_start;
-                            let eff_end = scope.eff_end;
-                            let eff_sig = active_effect_span;
-                            let filter_sig = branch_step_filter;
-                            rsx! {
-                                button {
-                                    r#type: "button",
-                                    role: "tab",
-                                    "aria-selected": "{is_all_active}",
-                                    "data-branch-idx": "all",
-                                    class: "{all_cls}",
-                                    onclick: move |_| {
-                                        apply_modal_branch_tab_selection(
-                                            &steps_all,
-                                            &group_all,
-                                            None,
-                                            card_id,
-                                            total_steps,
-                                            eff_start,
-                                            eff_end,
-                                            active_tab_span,
-                                            is_playing,
-                                            user_branch_choice,
-                                            eff_sig,
-                                            filter_sig,
-                                            active_step_idx,
-                                            active_step_range,
-                                        );
-                                    },
-                                    "All"
-                                }
-                            }
-                        }
-                    }
-                    for (b_idx , branch) in group.branches.iter().enumerate() {
-                        {
-                            let is_active_branch = scope.effective_branch == Some(b_idx);
-                            let tab_cls = if is_active_branch {
-                                "filter-chip branch-tab-btn active"
-                            } else {
-                                "filter-chip branch-tab-btn"
-                            };
-                            let tab_seq_badge =
-                                step_designations.modal_tab_badges.get(b_idx).copied();
-                            let tab_text: Cow<'_, str> = if tab_seq_badge.is_some() {
-                                Cow::Borrowed(branch.label.as_str())
-                            } else {
-                                match group.mode {
-                                    ModalBranchMode::SequentialBullets => {
-                                        Cow::Owned(format!("{}. {}", b_idx + 1, branch.label))
-                                    }
-                                    ModalBranchMode::ExclusiveChoice => {
-                                        Cow::Owned(format!("● {}", branch.label))
-                                    }
-                                    ModalBranchMode::RngOutcome => {
-                                        Cow::Borrowed(branch.label.as_str())
-                                    }
-                                }
-                            };
-                            let steps_b = Rc::clone(&visual_steps);
-                            let group_b = Rc::clone(group);
-                            let eff_start = scope.eff_start;
-                            let eff_end = scope.eff_end;
-                            let eff_sig = active_effect_span;
-                            let filter_sig = branch_step_filter;
-                            rsx! {
-                                button {
-                                    key: "branch-tab-{b_idx}",
-                                    r#type: "button",
-                                    role: "tab",
-                                    "aria-selected": "{is_active_branch}",
-                                    "data-branch-idx": "{b_idx}",
-                                    "data-branch-badge": tab_seq_badge
-                                        .as_ref()
-                                        .map(StepSeqLabel::as_str)
-                                        .unwrap_or(""),
-                                    class: "{tab_cls}",
-                                    onclick: move |_| {
-                                        apply_modal_branch_tab_selection(
-                                            &steps_b,
-                                            &group_b,
-                                            Some(b_idx),
-                                            card_id,
-                                            total_steps,
-                                            eff_start,
-                                            eff_end,
-                                            active_tab_span,
-                                            is_playing,
-                                            user_branch_choice,
-                                            eff_sig,
-                                            filter_sig,
-                                            active_step_idx,
-                                            active_step_range,
-                                        );
-                                    },
-                                    if let Some(badge) = tab_seq_badge {
-                                        span {
-                                            class: "branch-seq-badge",
-                                            "data-step-seq-badge": "{badge}",
-                                            "{badge}"
-                                        }
-                                    }
-                                    "{tab_text}"
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
         if show_docked_aura_bar {
             div {
                 class: "board-aura-bar",
@@ -10456,7 +10934,253 @@ pub fn DuelBoardView(
         }
 
         div { class: "visual-steps-list", id: "visual-steps-list",
-            if step_designations.entries.is_empty() {
+            if let Some(group) = active_modal_group {
+                {
+                    let first_branch_step = group
+                        .branches
+                        .iter()
+                        .flat_map(|b| b.step_indices.iter().copied())
+                        .min();
+                    let mode_slug = match group.mode {
+                        ModalBranchMode::ExclusiveChoice => "exclusive",
+                        ModalBranchMode::SequentialBullets => "sequential",
+                        ModalBranchMode::RngOutcome => "rng",
+                    };
+                    let mode_label = group.header_label.trim_end_matches(':');
+                    let count_text = match group.mode {
+                        ModalBranchMode::ExclusiveChoice => {
+                            format!("{} options", group.branches.len())
+                        }
+                        ModalBranchMode::SequentialBullets => {
+                            format!("{} in order", group.branches.len())
+                        }
+                        ModalBranchMode::RngOutcome => {
+                            format!("{} outcomes", group.branches.len())
+                        }
+                    };
+                    let is_lettered = matches!(
+                        group.mode,
+                        ModalBranchMode::ExclusiveChoice | ModalBranchMode::RngOutcome
+                    );
+                    let preamble_entries: Vec<(usize, usize, StepDesignationEntry)> =
+                        step_designations
+                            .entries
+                            .iter()
+                            .enumerate()
+                            .filter(|(_, &(idx, _))| {
+                                group.branch_owning_step(idx).is_none()
+                                    && first_branch_step.is_none_or(|first_b| idx < first_b)
+                            })
+                            .map(|(local_pos, &(idx, entry))| (local_pos, idx, entry))
+                            .collect();
+                    let trailing_entries: Vec<(usize, usize, StepDesignationEntry)> =
+                        if let Some(first_b) = first_branch_step {
+                            step_designations
+                                .entries
+                                .iter()
+                                .enumerate()
+                                .filter(|(_, &(idx, _))| {
+                                    group.branch_owning_step(idx).is_none() && idx >= first_b
+                                })
+                                .map(|(local_pos, &(idx, entry))| (local_pos, idx, entry))
+                                .collect()
+                        } else {
+                            Vec::new()
+                        };
+
+                    rsx! {
+                        // 1. Shared preamble steps (conditions, costs, coin toss / dice roll)
+                        for (local_pos , idx , desig_entry) in preamble_entries {
+                            {render_visual_step_card(
+                                idx,
+                                local_pos,
+                                desig_entry,
+                                None,
+                                &visual_steps,
+                                &all_chain_link_flags,
+                                &effect_step_starts,
+                                &scope.visible_frames,
+                                range_start,
+                                range_end,
+                                pendulum_step_count,
+                                card_type,
+                                card_index,
+                                active_query,
+                                card_id,
+                                &card_name,
+                                &visible_indices_rc,
+                                needs_playback_filter,
+                                active_tab_span,
+                                is_playing,
+                                active_effect_span,
+                                branch_step_filter,
+                                user_passive_bullet,
+                                active_step_idx,
+                                active_step_range,
+                            )}
+                        }
+
+                        // 2. All laid-out branch sections (never hidden behind tabs)
+                        div {
+                            class: "modal-branches-group modal-branches-{mode_slug}",
+                            id: "modal-branches-group",
+                            "data-branch-mode": "{mode_slug}",
+                            div { class: "modal-branches-header",
+                                span { class: "modal-branches-mode-pill", "{mode_label}" }
+                                span { class: "modal-branches-count", "{count_text}" }
+                            }
+                            div { class: "modal-branches-list",
+                                for (b_idx , branch) in group.branches.iter().enumerate() {
+                                    {
+                                        let is_branch_active = active_branch_idx == Some(b_idx);
+                                        let section_cls = if is_branch_active {
+                                            "modal-branch-section active"
+                                        } else {
+                                            "modal-branch-section"
+                                        };
+                                        let branch_badge = step_designations
+                                            .branch_header_badges
+                                            .get(b_idx)
+                                            .copied();
+                                        let owned_entries: Vec<(usize, usize, StepDesignationEntry)> =
+                                            step_designations
+                                                .entries
+                                                .iter()
+                                                .enumerate()
+                                                .filter(|(_, &(idx, _))| {
+                                                    group.branch_owning_step(idx) == Some(b_idx)
+                                                })
+                                                .map(|(local_pos, &(idx, entry))| {
+                                                    (local_pos, idx, entry)
+                                                })
+                                                .collect();
+                                        let passive_auras: &[AuraSummaryItem] =
+                                            if owned_entries.is_empty() {
+                                                scope
+                                                    .active_modal_group_idx
+                                                    .map(|g_idx| {
+                                                        resolved_board_meta
+                                                            .passive_branch_auras_for(g_idx, b_idx)
+                                                    })
+                                                    .unwrap_or(&[])
+                                            } else {
+                                                &[]
+                                            };
+                                        let is_passive_active = active_passive_branch_info
+                                            .is_some_and(|(active_b, _)| active_b == b_idx);
+
+                                        rsx! {
+                                            div {
+                                                key: "branch-section-{b_idx}",
+                                                class: "{section_cls}",
+                                                "data-branch-section": "{b_idx}",
+                                                "data-branch-badge": branch_badge
+                                                    .as_ref()
+                                                    .map(StepSeqLabel::as_str)
+                                                    .unwrap_or(""),
+                                                div { class: "modal-branch-heading",
+                                                    if let Some(badge) = branch_badge {
+                                                        span {
+                                                            class: "branch-seq-badge",
+                                                            "data-step-seq-badge": "{badge}",
+                                                            "{badge}"
+                                                        }
+                                                    }
+                                                    span { class: "modal-branch-label", "{branch.label}" }
+                                                }
+                                                div { class: "modal-branch-cards",
+                                                    if owned_entries.is_empty() {
+                                                        {render_passive_modal_branch_card(
+                                                            b_idx,
+                                                            branch,
+                                                            branch_badge,
+                                                            is_lettered,
+                                                            is_passive_active,
+                                                            passive_auras,
+                                                            group.block_span,
+                                                            active_tab_span,
+                                                            card_id,
+                                                            &visible_indices_rc,
+                                                            needs_playback_filter,
+                                                            is_playing,
+                                                            active_effect_span,
+                                                            branch_step_filter,
+                                                            user_passive_bullet,
+                                                            active_step_idx,
+                                                            active_step_range,
+                                                        )}
+                                                    } else {
+                                                        for (entry_pos , (local_pos , idx , desig_entry)) in owned_entries.into_iter().enumerate() {
+                                                            {render_visual_step_card(
+                                                                idx,
+                                                                local_pos,
+                                                                desig_entry,
+                                                                (entry_pos == 0).then_some(b_idx),
+                                                                &visual_steps,
+                                                                &all_chain_link_flags,
+                                                                &effect_step_starts,
+                                                                &scope.visible_frames,
+                                                                range_start,
+                                                                range_end,
+                                                                pendulum_step_count,
+                                                                card_type,
+                                                                card_index,
+                                                                active_query,
+                                                                card_id,
+                                                                &card_name,
+                                                                &visible_indices_rc,
+                                                                needs_playback_filter,
+                                                                active_tab_span,
+                                                                is_playing,
+                                                                active_effect_span,
+                                                                branch_step_filter,
+                                                                user_passive_bullet,
+                                                                active_step_idx,
+                                                                active_step_range,
+                                                            )}
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        // 3. Trailing steps belonging to the same effect after the modal branches
+                        for (local_pos , idx , desig_entry) in trailing_entries {
+                            {render_visual_step_card(
+                                idx,
+                                local_pos,
+                                desig_entry,
+                                None,
+                                &visual_steps,
+                                &all_chain_link_flags,
+                                &effect_step_starts,
+                                &scope.visible_frames,
+                                range_start,
+                                range_end,
+                                pendulum_step_count,
+                                card_type,
+                                card_index,
+                                active_query,
+                                card_id,
+                                &card_name,
+                                &visible_indices_rc,
+                                needs_playback_filter,
+                                active_tab_span,
+                                is_playing,
+                                active_effect_span,
+                                branch_step_filter,
+                                user_passive_bullet,
+                                active_step_idx,
+                                active_step_range,
+                            )}
+                        }
+                    }
+                }
+            } else if step_designations.entries.is_empty() {
                 if !aura_summary_items.is_empty() {
                     for (a_idx , item) in aura_summary_items.iter().enumerate() {
                         div {
@@ -10480,105 +11204,33 @@ pub fn DuelBoardView(
                 }
             } else {
                 for (local_pos , &(idx , desig_entry)) in step_designations.entries.iter().enumerate() {
-                    {
-                        let step = &visual_steps[idx];
-                        let is_active = idx >= range_start && idx < range_end;
-                        let (badge_txt, timing_slug) = step_timing_badge(step.timing);
-                        let badge_cls = match timing_slug {
-                            "cond" => "step-badge-cond",
-                            "cost" => "step-badge-cost",
-                            _ => "step-badge-effect",
-                        };
-                        let card_cls = if is_active {
-                            "visual-step-card active"
-                        } else {
-                            "visual-step-card"
-                        };
-                        let is_cl_step = all_chain_link_flags.get(idx).copied().unwrap_or(false);
-                        let row_eff_start = if effect_step_starts.is_empty() {
-                            0
-                        } else {
-                            effect_start_for(&effect_step_starts, idx)
-                        };
-                        let (step_heading, zone_str) = format_step_list_heading_and_route(
-                            step,
-                            is_cl_step,
-                            idx < pendulum_step_count,
-                            card_type,
-                            &visual_steps[row_eff_start..idx],
-                        );
-                        let step_seq_badge = desig_entry.badge;
-                        let seq_tone_slug = step_seq_badge.tone.css_slug();
-                        let conj_badge = step_conjunction_badge(
-                            step.conjunction,
-                            step.phase_timing.delayed_execution,
-                        );
-                        let card_frame = find_containing_visible_frame(&scope.visible_frames, idx)
-                            .unwrap_or((idx, 1));
-                        let indices_card = Rc::clone(&visible_indices_rc);
-                        let mut eff_sig = active_effect_span;
-                        let mut filter_sig = branch_step_filter;
-                        rsx! {
-                            div {
-                                key: "step-card-{idx}",
-                                class: "{card_cls}",
-                                "data-step-idx": "{idx}",
-                                "data-local-step": "{local_pos + 1}",
-                                "data-step-seq": "{step_seq_badge.label}",
-                                "data-timing": "{timing_slug}",
-                                onclick: move |_| {
-                                    is_playing.set(false);
-                                    if let Some(ref mut esig) = eff_sig {
-                                        if active_tab_span.is_some() {
-                                            esig.set(active_tab_span);
-                                        }
-                                    }
-                                    if let Some(ref mut fsig) = filter_sig {
-                                        fsig.set(if needs_playback_filter {
-                                            Some(Rc::clone(&indices_card))
-                                        } else {
-                                            None
-                                        });
-                                    }
-                                    active_step_idx.set(Some(card_frame.0));
-                                    active_step_range.set(card_frame);
-                                },
-                                div { class: "step-card-main",
-                                    div { class: "step-card-top",
-                                        span {
-                                            class: "step-seq-pill step-seq-{seq_tone_slug}",
-                                            "data-step-seq-badge": "{step_seq_badge.label}",
-                                            "{step_seq_badge.label}"
-                                        }
-                                        span { class: "{badge_cls}", "{badge_txt}" }
-                                        strong { "{step_heading}" }
-                                        if let Some((conj_lbl, conj_slug)) = conj_badge {
-                                            span { class: "step-conj-pill step-conj-{conj_slug}", "{conj_lbl}" }
-                                        }
-                                    }
-                                    if !step.subject_label.is_empty() {
-                                        div { class: "step-subject",
-                                            if let Some(idx_sig) = card_index {
-                                                AnnotatedTextSliceView {
-                                                    text: step.subject_label.clone(),
-                                                    card_index: idx_sig,
-                                                    active_query,
-                                                    card_id,
-                                                    card_name: card_name.clone(),
-                                                    step_zone_scope: deck_zone_scope_for_visual_step(step),
-                                                    step_is_cost_to_hand: ygo_psct_core::visualizer::is_visual_step_cost_to_hand(step),
-                                                    step_query: step.query.clone(),
-                                                }
-                                            } else {
-                                                "{step.subject_label}"
-                                            }
-                                        }
-                                    }
-                                }
-                                code { class: "step-zone-code", "{zone_str}" }
-                            }
-                        }
-                    }
+                    {render_visual_step_card(
+                        idx,
+                        local_pos,
+                        desig_entry,
+                        None,
+                        &visual_steps,
+                        &all_chain_link_flags,
+                        &effect_step_starts,
+                        &scope.visible_frames,
+                        range_start,
+                        range_end,
+                        pendulum_step_count,
+                        card_type,
+                        card_index,
+                        active_query,
+                        card_id,
+                        &card_name,
+                        &visible_indices_rc,
+                        needs_playback_filter,
+                        active_tab_span,
+                        is_playing,
+                        active_effect_span,
+                        branch_step_filter,
+                        user_passive_bullet,
+                        active_step_idx,
+                        active_step_range,
+                    )}
                 }
             }
         }
@@ -10611,21 +11263,21 @@ pub fn DuelBoardView(
                             onclick: {
                                 let steps_prev = Rc::clone(&visual_steps);
                                 let tabs_prev = Rc::clone(&actionable_tabs);
-                                let modal_prev = modal_group.clone();
+                                let modals_prev = Rc::clone(&modal_groups);
                                 let eff_sig = active_effect_span;
                                 let filter_sig = branch_step_filter;
-                                let branch_choice_sig = user_branch_choice;
+                                let passive_sig = user_passive_bullet;
                                 move |_| {
                                     apply_cross_effect_step_navigation(
                                         &steps_prev,
                                         &tabs_prev,
-                                        modal_prev.as_deref(),
+                                        &modals_prev,
                                         card_id,
                                         StepNavDirection::Prev,
                                         is_playing,
                                         eff_sig,
                                         filter_sig,
-                                        branch_choice_sig,
+                                        passive_sig,
                                         active_step_idx,
                                         active_step_range,
                                     );
@@ -10637,14 +11289,15 @@ pub fn DuelBoardView(
                             class: "secondary-btn",
                             id: "play-all-steps-btn",
                             r#type: "button",
-                            disabled: scope.visible_frames.is_empty(),
+                            disabled: scope.visible_stops.is_empty(),
                             onclick: {
-                                let frames_play = Rc::clone(&visible_frames_rc);
+                                let stops_play = Rc::clone(&visible_stops_rc);
                                 let indices_play = Rc::clone(&visible_indices_rc);
                                 let mut eff_sig = active_effect_span;
                                 let mut filter_sig = branch_step_filter;
+                                let passive_sig = user_passive_bullet;
                                 move |_| {
-                                    if !frames_play.is_empty() {
+                                    if !stops_play.is_empty() {
                                         let next_play = !is_playing();
                                         if let Some(ref mut esig) = eff_sig {
                                             if active_tab_span.is_some() {
@@ -10652,16 +11305,23 @@ pub fn DuelBoardView(
                                             }
                                         }
                                         if let Some(ref mut fsig) = filter_sig {
-                                            fsig.set(if needs_playback_filter {
-                                                Some(Rc::clone(&indices_play))
-                                            } else {
-                                                None
-                                            });
+                                            fsig.set(
+                                                if needs_playback_filter && !indices_play.is_empty()
+                                                {
+                                                    Some(Rc::clone(&indices_play))
+                                                } else {
+                                                    None
+                                                },
+                                            );
                                         }
                                         if next_play {
-                                            let r = frames_play[0];
-                                            active_step_idx.set(Some(r.0));
-                                            active_step_range.set(r);
+                                            apply_playthrough_stop_to_signals(
+                                                stops_play[0],
+                                                card_id,
+                                                passive_sig,
+                                                active_step_idx,
+                                                active_step_range,
+                                            );
                                         }
                                         is_playing.set(next_play);
                                     }
@@ -10681,21 +11341,21 @@ pub fn DuelBoardView(
                             onclick: {
                                 let steps_next = Rc::clone(&visual_steps);
                                 let tabs_next = Rc::clone(&actionable_tabs);
-                                let modal_next = modal_group.clone();
+                                let modals_next = Rc::clone(&modal_groups);
                                 let eff_sig = active_effect_span;
                                 let filter_sig = branch_step_filter;
-                                let branch_choice_sig = user_branch_choice;
+                                let passive_sig = user_passive_bullet;
                                 move |_| {
                                     apply_cross_effect_step_navigation(
                                         &steps_next,
                                         &tabs_next,
-                                        modal_next.as_deref(),
+                                        &modals_next,
                                         card_id,
                                         StepNavDirection::Next,
                                         is_playing,
                                         eff_sig,
                                         filter_sig,
-                                        branch_choice_sig,
+                                        passive_sig,
                                         active_step_idx,
                                         active_step_range,
                                     );
@@ -11741,8 +12401,8 @@ pub fn DuelBoardView(
                                             let tab_start = tab.step_start;
                                             let tab_count = tab.step_count;
                                             let steps_for_tab = Rc::clone(&visual_steps);
-                                            let modal_for_tab = modal_group.clone();
-                                            let branch_choice_for_tab = user_branch_choice;
+                                            let modals_for_tab = Rc::clone(&modal_groups);
+                                            let passive_for_tab = user_passive_bullet;
                                             let eff_sig = active_effect_span;
                                             let filter_sig = branch_step_filter;
                                             let body_slot = if is_active_tab {
@@ -11769,7 +12429,7 @@ pub fn DuelBoardView(
                                                         onclick: move |_| {
                                                             apply_effect_accordion_selection(
                                                                 &steps_for_tab,
-                                                                modal_for_tab.as_deref(),
+                                                                &modals_for_tab,
                                                                 card_id,
                                                                 tab_span,
                                                                 tab_start,
@@ -11777,7 +12437,7 @@ pub fn DuelBoardView(
                                                                 is_playing,
                                                                 eff_sig,
                                                                 filter_sig,
-                                                                branch_choice_for_tab,
+                                                                passive_for_tab,
                                                                 active_step_idx,
                                                                 active_step_range,
                                                             );
@@ -18188,10 +18848,8 @@ mod tests {
             vec![(0, 2), (3, 1), (5, 2)]
         );
 
-        // 2. Time Wizard modal branch sync:
-        //    (a) SPA navigation away to another card clears stale branch choice
-        //    (b) Clicking Branch 1's resolution step while Branch 2 is stored persists Branch 1,
-        //        so clicking Prev onto shared Step 0 stays on Branch 1 instead of snapping back.
+        // 2. Time Wizard RNG modal branch group: all outcomes stay laid out visibly (never filtered
+        //    behind tabs) while shared Coin Toss preamble and both Heads/Tails branches remain linked.
         let desc = "Once per turn: You can toss a coin and call it. If you call it right, destroy all monsters your opponent controls. If you call it wrong, destroy as many monsters you control as possible, and if you do, take damage equal to half the total ATK those destroyed monsters had while face-up on the field.";
         let doc = ygo_psct_core::compile_card_text(
             desc,
@@ -18199,48 +18857,24 @@ mod tests {
             None,
         );
         let steps: Vec<VisualStep> = doc.all_visual_steps().into_iter().cloned().collect();
-        let group = extract_modal_branch_group(Some(&doc), &steps)
+        let groups = extract_modal_branch_groups(Some(&doc), &steps);
+        let group = groups
+            .first()
             .expect("Time Wizard must emit ModalBranchGroup");
-        let tw_id = 71625222u32;
-        let ash_id = 14558127u32;
-        let total = steps.len();
         let shared_step = group.shared_prefix_indices[0];
         let branch0_step = group.branches[0].step_indices[0];
+        let branch1_step = group.branches[1].step_indices[0];
 
-        // User selects Branch 2 (Wrong / Tails)
-        let mut stored = Some((tw_id, total, Some(1usize)));
-        assert_eq!(
-            resolve_effective_modal_branch(&group, stored, tw_id, total, shared_step),
-            Some(1)
-        );
-
-        // Navigating to another card clears stale choice
-        if let Some(next) = synced_modal_branch_choice_update(None, stored, ash_id, 2, 0) {
-            stored = next;
-        }
-        assert_eq!(stored, None);
-        // Returning to Time Wizard at Step 0 resolves to default Branch 1 (Some(0))
-        assert_eq!(
-            resolve_effective_modal_branch(&group, stored, tw_id, total, shared_step),
-            Some(0)
-        );
-
-        // Re-select Branch 2, then click Branch 1's resolution step in PsctInspectorView
-        stored = Some((tw_id, total, Some(1usize)));
-        assert_eq!(
-            resolve_effective_modal_branch(&group, stored, tw_id, total, branch0_step),
-            Some(0)
-        );
-        let synced =
-            synced_modal_branch_choice_update(Some(&group), stored, tw_id, total, branch0_step);
-        assert_eq!(synced, Some(Some((tw_id, total, Some(0)))));
-        stored = synced.unwrap();
-
-        // Stepping Prev back to shared preamble Step 0 must stay on Branch 1 (Some(0)), NOT snap back to Branch 2!
         assert_eq!(group.branch_owning_step(shared_step), None);
+        assert_eq!(group.branch_owning_step(branch0_step), Some(0));
+        assert_eq!(group.branch_owning_step(branch1_step), Some(1));
+
+        let scope = resolve_playthrough_scope(&steps, &[], &groups, None, (0, 1), Some(0));
+        assert!(scope.has_active_modal_group());
         assert_eq!(
-            resolve_effective_modal_branch(&group, stored, tw_id, total, shared_step),
-            Some(0)
+            scope.visible_step_indices,
+            (0..steps.len()).collect::<Vec<_>>(),
+            "Time Wizard must expose Coin Toss, Heads, and Tails steps simultaneously"
         );
     }
 
@@ -27149,19 +27783,19 @@ mod tests {
                 release_date: 0,
             };
             let gist = extract_card_gist(&card, &doc, &steps);
-            let modal = extract_modal_branch_group(Some(&doc), &steps);
-            (doc, gist, steps, modal)
+            let modals = extract_modal_branch_groups(Some(&doc), &steps);
+            (doc, gist, steps, modals)
         };
 
         // 1. Big Welcome Labrynth: 2 actionable effects with disjoint clamped ranges
         {
-            let (_doc, gist, steps, modal) = compile_card_fixture(
+            let (_doc, gist, steps, modals) = compile_card_fixture(
                 1225009,
                 "Big Welcome Labrynth",
                 CardType::TRAP,
                 "Special Summon 1 \"Labrynth\" monster from your hand, Deck, or GY, then return 1 monster you control to the hand. You can banish this card from your GY, then target 1 Fiend monster you control; return that card to the hand. You can only use 1 \"Big Welcome Labrynth\" effect per turn, and only once that turn.",
             );
-            let tabs = derive_actionable_effect_tabs(Some(&gist), steps.len(), modal.as_ref());
+            let tabs = derive_actionable_effect_tabs(Some(&gist), steps.len(), &modals);
             assert_eq!(
                 tabs.len(),
                 2,
@@ -27180,15 +27814,13 @@ mod tests {
             let scope_eff2 = resolve_playthrough_scope(
                 &steps,
                 &tabs,
-                modal.as_ref(),
+                &modals,
                 Some(tabs[1].block_span),
                 (0, 1),
                 Some(0),
-                None,
-                1225009,
             );
             assert_eq!(scope_eff2.active_tab_idx, Some(1));
-            assert!(!scope_eff2.show_modal_tabs);
+            assert!(!scope_eff2.has_active_modal_group());
             assert!(
                 scope_eff2
                     .visible_step_indices
@@ -27201,7 +27833,7 @@ mod tests {
 
         // 2. Red-Eyes Dark Dragoon: 0-step passive protection recipe excluded, 2 actionable effects kept
         {
-            let (_doc, gist, steps, modal) = compile_card_fixture(
+            let (_doc, gist, steps, modals) = compile_card_fixture(
                 37818794,
                 "Red-Eyes Dark Dragoon",
                 CardType::MONSTER | CardType::FUSION | CardType::EFFECT,
@@ -27211,7 +27843,7 @@ mod tests {
                 gist.recipes.iter().any(|r| r.step_count == 0),
                 "Dragoon fixture must include at least one 0-step passive protection recipe"
             );
-            let tabs = derive_actionable_effect_tabs(Some(&gist), steps.len(), modal.as_ref());
+            let tabs = derive_actionable_effect_tabs(Some(&gist), steps.len(), &modals);
             assert_eq!(
                 tabs.len(),
                 4,
@@ -27233,13 +27865,13 @@ mod tests {
 
         // 3. Pendulum card with Pendulum + Monster actionable effects
         {
-            let (_doc, gist, steps, modal) = compile_card_fixture(
+            let (_doc, gist, steps, modals) = compile_card_fixture(
                 10000001,
                 "Performapal Trumpanda",
                 CardType::MONSTER | CardType::PENDULUM | CardType::EFFECT,
                 "[ Pendulum Effect ]\nOnce per turn: You can increase this card's Pendulum Scale by 1 (max. 12).\n----------------------------------------\n[ Monster Effect ]\nWhen your Pendulum Monster is targeted for an attack: You can negate the attack. You can only use this effect of \"Performapal Trumpanda\" once per turn.",
             );
-            let tabs = derive_actionable_effect_tabs(Some(&gist), steps.len(), modal.as_ref());
+            let tabs = derive_actionable_effect_tabs(Some(&gist), steps.len(), &modals);
             assert!(
                 tabs.len() >= 2,
                 "Pendulum card with both Pendulum and Monster effects must produce >= 2 tabs: {tabs:?}"
@@ -27254,24 +27886,15 @@ mod tests {
 
         // 4. Single-effect card (Pot of Desires): 1 actionable tab, no multi-effect tab bar needed
         {
-            let (_doc, gist, steps, modal) = compile_card_fixture(
+            let (_doc, gist, steps, modals) = compile_card_fixture(
                 35261759,
                 "Pot of Desires",
                 CardType::SPELL,
                 "Banish 10 cards from the top of your Deck, face-down; draw 2 cards. You can only activate 1 \"Pot of Desires\" per turn.",
             );
-            let tabs = derive_actionable_effect_tabs(Some(&gist), steps.len(), modal.as_ref());
+            let tabs = derive_actionable_effect_tabs(Some(&gist), steps.len(), &modals);
             assert_eq!(tabs.len(), 1);
-            let scope = resolve_playthrough_scope(
-                &steps,
-                &tabs,
-                modal.as_ref(),
-                None,
-                (0, 1),
-                Some(0),
-                None,
-                35261759,
-            );
+            let scope = resolve_playthrough_scope(&steps, &tabs, &modals, None, (0, 1), Some(0));
             assert_eq!(
                 scope.visible_step_indices,
                 (0..steps.len()).collect::<Vec<_>>()
@@ -27280,29 +27903,20 @@ mod tests {
 
         // 5. 0-step passive card (Aria the Melodious Diva)
         {
-            let (_doc, gist, steps, modal) = compile_card_fixture(
+            let (_doc, gist, steps, modals) = compile_card_fixture(
                 40502912,
                 "Aria the Melodious Diva",
                 CardType::MONSTER | CardType::EFFECT,
                 "While this Special Summoned card is on the field, \"Melodious\" monsters you control cannot be targeted by card effects, or be destroyed by battle.",
             );
             assert!(steps.is_empty());
-            let tabs = derive_actionable_effect_tabs(Some(&gist), steps.len(), modal.as_ref());
+            let tabs = derive_actionable_effect_tabs(Some(&gist), steps.len(), &modals);
             assert_eq!(tabs.len(), 1);
             assert_eq!(tabs[0].step_count, 0);
-            let scope = resolve_playthrough_scope(
-                &steps,
-                &tabs,
-                modal.as_ref(),
-                None,
-                (0, 0),
-                None,
-                None,
-                40502912,
-            );
+            let scope = resolve_playthrough_scope(&steps, &tabs, &modals, None, (0, 0), None);
             assert!(scope.visible_step_indices.is_empty());
             assert!(scope.visible_frames.is_empty());
-            assert!(!scope.show_modal_tabs);
+            assert!(!scope.has_active_modal_group());
         }
 
         // 6. Graceful fallback when gist is None & clamping when recipes exceed visual_steps.len()
@@ -27325,17 +27939,15 @@ mod tests {
                     CountSpec::Exact(1),
                 ),
             ];
-            let no_gist_tabs = derive_actionable_effect_tabs(None, synthetic_steps.len(), None);
+            let no_gist_tabs = derive_actionable_effect_tabs(None, synthetic_steps.len(), &[]);
             assert!(no_gist_tabs.is_empty());
             let fallback_scope = resolve_playthrough_scope(
                 &synthetic_steps,
                 &no_gist_tabs,
-                None,
+                &[],
                 None,
                 (0, 1),
                 Some(0),
-                None,
-                1,
             );
             assert_eq!(fallback_scope.visible_step_indices, vec![0, 1]);
 
@@ -27368,7 +27980,7 @@ mod tests {
                 ],
             };
             let clamped =
-                derive_actionable_effect_tabs(Some(&oversized_gist), synthetic_steps.len(), None);
+                derive_actionable_effect_tabs(Some(&oversized_gist), synthetic_steps.len(), &[]);
             assert_eq!(clamped.len(), 1);
             assert_eq!(clamped[0].step_start, 0);
             assert_eq!(clamped[0].step_count, 2);
@@ -27402,265 +28014,179 @@ mod tests {
                 release_date: 0,
             };
             let gist = extract_card_gist(&card, &doc, &steps);
-            let modal = extract_modal_branch_group(Some(&doc), &steps);
-            (doc, gist, steps, modal)
+            let modals = extract_modal_branch_groups(Some(&doc), &steps);
+            (doc, gist, steps, modals)
         };
 
-        // 1. Arrive in Light: Effect 1 is non-modal placement; modal effect owns 2 exclusive bullets.
+        // 1. Arrive in Light: Effect 1 is non-modal placement; Effect 3 owns 2 exclusive bullets
+        //    which are BOTH visible simultaneously (never hidden behind tabs) and never leak Effect 1.
         {
             let id = 86016245u32;
-            let (_doc, gist, steps, modal) = compile_modal_fixture(
+            let (_doc, gist, steps, modals) = compile_modal_fixture(
                 id,
                 "Arrive in Light",
                 CardType::SPELL | CardType::CONTINUOUS,
                 "When this card is activated: Place 1 Level 1 Dragon monster from your hand or Deck on top of the Deck. Neither player can return \"Stardust Dragon\", or a Synchro Monster that lists \"Stardust Dragon\" in its text, from the field to the Extra Deck. If a Synchro Monster(s) is Special Summoned (except during the Damage Step): You can apply 1 of these effects, but you cannot apply that same effect of \"Arrive in Light\" again this turn.\n● Draw 1 card.\n● Special Summon 1 Tuner from your hand.",
             );
-            let group = modal
-                .as_ref()
-                .expect("Arrive in Light must emit ModalBranchGroup");
-            let tabs = derive_actionable_effect_tabs(Some(&gist), steps.len(), Some(group));
+            assert!(
+                !modals.is_empty(),
+                "Arrive in Light must emit ModalBranchGroup"
+            );
+            let group = &modals[0];
+            let tabs = derive_actionable_effect_tabs(Some(&gist), steps.len(), &modals);
             assert_eq!(
                 tabs.len(),
                 3,
                 "Arrive in Light must have 3 tabs (activation placement + passive continuous + modal trigger): {tabs:?}"
             );
 
-            // Selecting Effect 1 (non-modal): modal tabs hidden, strictly Effect 1 steps visible.
+            // Selecting Effect 1 (non-modal): no active modal group, strictly Effect 1 steps visible.
             let scope_eff1 = resolve_playthrough_scope(
                 &steps,
                 &tabs,
-                Some(group),
+                &modals,
                 Some(tabs[0].block_span),
                 (tabs[0].step_start, 1),
                 Some(tabs[0].step_start),
-                None,
-                id,
             );
             assert_eq!(scope_eff1.active_tab_idx, Some(0));
             assert!(
-                !scope_eff1.show_modal_tabs,
-                "Arrive in Light Effect 1 must NOT show Effect 3's modal branch tabs"
+                !scope_eff1.has_active_modal_group(),
+                "Arrive in Light Effect 1 must NOT activate Effect 3's modal branch group"
             );
             assert!(scope_eff1
                 .visible_step_indices
                 .iter()
                 .all(|&i| tabs[0].contains_step(i)));
 
-            // Selecting Effect 2 (0-step passive Continuous): modal tabs hidden, 0 visible steps.
+            // Selecting Effect 2 (0-step passive Continuous): no modal group, 0 visible steps.
             let scope_passive = resolve_playthrough_scope(
                 &steps,
                 &tabs,
-                Some(group),
+                &modals,
                 Some(tabs[1].block_span),
                 (0, 0),
                 None,
-                None,
-                id,
             );
             assert_eq!(scope_passive.active_tab_idx, Some(1));
-            assert!(!scope_passive.show_modal_tabs);
+            assert!(!scope_passive.has_active_modal_group());
             assert!(scope_passive.visible_step_indices.is_empty());
 
-            // Selecting Effect 3 (modal) from Effect 1 (or via whole-effect recipe click):
-            // modal tabs shown, Option 1 and Option 2 stay inside Effect 3 and NEVER leak Effect 1!
-            let scope_opt0 = resolve_playthrough_scope(
+            // Selecting Effect 3 (modal): active_modal_group applies and ALL branch steps of Effect 3
+            // are visible simultaneously without ever leaking Effect 1.
+            let scope_eff3 = resolve_playthrough_scope(
                 &steps,
                 &tabs,
-                Some(group),
+                &modals,
                 Some(tabs[2].block_span),
-                (tabs[0].step_start, 1),
-                Some(tabs[0].step_start),
-                Some((id, steps.len(), Some(0))),
-                id,
-            );
-            let scope_opt1 = resolve_playthrough_scope(
-                &steps,
-                &tabs,
-                Some(group),
-                Some(tabs[2].block_span),
-                (tabs[0].step_start, 1),
-                Some(tabs[0].step_start),
-                Some((id, steps.len(), Some(1))),
-                id,
-            );
-            // Also verify whole-effect range from CardDossierView (`(step_start, step_count)`) preserves stored Option 2
-            let scope_opt1_whole = resolve_playthrough_scope(
-                &steps,
-                &tabs,
-                Some(group),
-                Some(tabs[2].block_span),
-                (tabs[2].step_start, tabs[2].step_count),
+                (tabs[2].step_start, 1),
                 Some(tabs[2].step_start),
-                Some((id, steps.len(), Some(1))),
-                id,
             );
-            assert_eq!(
-                scope_opt1_whole.visible_step_indices,
-                scope_opt1.visible_step_indices
-            );
-            assert_eq!(scope_opt0.active_tab_idx, Some(2));
-            assert!(scope_opt0.show_modal_tabs);
-            assert!(scope_opt1.show_modal_tabs);
-            assert_ne!(
-                scope_opt0.visible_step_indices,
-                scope_opt1.visible_step_indices
-            );
-            for &i in &scope_opt0.visible_step_indices {
-                assert!(
-                    tabs[2].contains_step(i),
-                    "Option 1 leaked step {i} outside modal effect {:?}",
-                    tabs[2]
-                );
-                assert!(!tabs[0].contains_step(i));
+            assert_eq!(scope_eff3.active_tab_idx, Some(2));
+            assert!(scope_eff3.has_active_modal_group());
+            for branch in &group.branches {
+                for &idx in &branch.step_indices {
+                    assert!(
+                        scope_eff3.visible_step_indices.contains(&idx),
+                        "Arrive in Light Effect 3 must expose ALL branch steps simultaneously (missing {idx})"
+                    );
+                }
             }
-            for &i in &scope_opt1.visible_step_indices {
+            for &i in &scope_eff3.visible_step_indices {
                 assert!(
                     tabs[2].contains_step(i),
-                    "Option 2 leaked step {i} outside modal effect {:?}",
+                    "Effect 3 leaked step {i} outside modal effect {:?}",
                     tabs[2]
                 );
                 assert!(!tabs[0].contains_step(i));
             }
         }
 
-        // 2. Triple Tactics Talent: pure exclusive modal card
+        // 2. Triple Tactics Talent: pure exclusive modal card lays out ALL 3 branches simultaneously
+        //    and enables Prev/Next navigation across all branches.
         {
             let id = 25311006u32;
-            let (_doc, gist, steps, modal) = compile_modal_fixture(
+            let (_doc, gist, steps, modals) = compile_modal_fixture(
                 id,
                 "Triple Tactics Talent",
                 CardType::SPELL,
                 "If your opponent has activated a monster effect during your Main Phase this turn: Activate 1 of these effects;\n● Draw 2 cards.\n● Take control of 1 monster your opponent controls until the End Phase.\n● Look at your opponent's hand, and choose 1 card from it to shuffle into the Deck.\nYou can only activate 1 \"Triple Tactics Talent\" per turn.",
             );
-            let group = modal.as_ref().expect("Triple Tactics Talent modal group");
-            let tabs = derive_actionable_effect_tabs(Some(&gist), steps.len(), Some(group));
+            let group = modals.first().expect("Triple Tactics Talent modal group");
+            let tabs = derive_actionable_effect_tabs(Some(&gist), steps.len(), &modals);
             assert_eq!(tabs.len(), 1);
-            let b0_step = group.branches[0].step_indices[0];
-            let b2_step = group.branches[2].step_indices[0];
-            let s0 = resolve_playthrough_scope(
-                &steps,
-                &tabs,
-                Some(group),
-                None,
-                (b0_step, 1),
-                Some(b0_step),
-                Some((id, steps.len(), Some(0))),
-                id,
+            let scope = resolve_playthrough_scope(&steps, &tabs, &modals, None, (0, 1), Some(0));
+            assert!(scope.has_active_modal_group());
+            assert_eq!(
+                scope.visible_step_indices,
+                (0..steps.len()).collect::<Vec<_>>(),
+                "Triple Tactics Talent must never hide any branch steps"
             );
-            let s2 = resolve_playthrough_scope(
-                &steps,
-                &tabs,
-                Some(group),
-                None,
-                (b2_step, 1),
-                Some(b2_step),
-                Some((id, steps.len(), Some(2))),
-                id,
+            for (b_idx, branch) in group.branches.iter().enumerate() {
+                for &idx in &branch.step_indices {
+                    assert!(
+                        scope.visible_step_indices.contains(&idx),
+                        "Triple Tactics Talent branch {b_idx} step {idx} must be visible"
+                    );
+                }
+            }
+            assert!(
+                has_any_navigable_board_step(&tabs, &scope),
+                "Triple Tactics Talent must keep Prev/Next enabled across all 3 laid-out branches"
             );
-            assert!(s0.show_modal_tabs && s2.show_modal_tabs);
-            assert!(!s0.visible_step_indices.is_empty() && !s2.visible_step_indices.is_empty());
-            assert!(s0
-                .visible_step_indices
-                .iter()
-                .all(|i| !s2.visible_step_indices.contains(i)));
-            // External clause click on Branch 0 step while Branch 2 is stored auto-switches to Branch 0
-            let s_ext = resolve_playthrough_scope(
-                &steps,
-                &tabs,
-                Some(group),
-                None,
-                (b0_step, 1),
-                Some(b0_step),
-                Some((id, steps.len(), Some(2))),
-                id,
-            );
-            assert_eq!(s_ext.effective_branch, Some(0));
         }
 
-        // 3. Agave Dragon: sequential bullets default to All (`None`) + per-bullet isolation
+        // 3. Agave Dragon: sequential bullets lay out ALL 4 bullets simultaneously.
         {
             let id = 11302671u32;
-            let (_doc, gist, steps, modal) = compile_modal_fixture(
+            let (_doc, gist, steps, modals) = compile_modal_fixture(
                 id,
                 "Agave Dragon",
                 CardType::MONSTER | CardType::LINK | CardType::EFFECT,
                 "2+ monsters, except Tokens\nIf this card is Link Summoned: You can apply these effects in sequence, depending on the Types of monsters in the GYs (skip over any that do not apply). You can only use this effect of \"Agave Dragon\" once per turn.\n● Inflict 100 damage to your opponent for each Dragon.\n● Gain 200 LP for each Dinosaur.\n● All monsters your opponent currently controls lose 300 ATK for each Sea Serpent.\n● This card gains 400 ATK for each Wyrm.",
             );
-            let group = modal.as_ref().expect("Agave Dragon sequential modal group");
-            let tabs = derive_actionable_effect_tabs(Some(&gist), steps.len(), Some(group));
-            let s_all = resolve_playthrough_scope(
-                &steps,
-                &tabs,
-                Some(group),
-                None,
-                (0, 1),
-                Some(0),
-                None,
-                id,
+            let tabs = derive_actionable_effect_tabs(Some(&gist), steps.len(), &modals);
+            let scope = resolve_playthrough_scope(&steps, &tabs, &modals, None, (0, 1), Some(0));
+            assert!(scope.has_active_modal_group());
+            assert_eq!(
+                scope.visible_step_indices,
+                (0..steps.len()).collect::<Vec<_>>(),
+                "Agave Dragon must show all 4 sequential bullet steps simultaneously"
             );
-            let b1_step = group.branches[1].step_indices[0];
-            let s_b1 = resolve_playthrough_scope(
-                &steps,
-                &tabs,
-                Some(group),
-                None,
-                (b1_step, 1),
-                Some(b1_step),
-                Some((id, steps.len(), Some(1))),
-                id,
-            );
-            assert!(s_all.show_modal_tabs && s_b1.show_modal_tabs);
-            assert_eq!(s_all.effective_branch, None);
-            assert_eq!(s_b1.effective_branch, Some(1));
-            assert!(s_b1.visible_step_indices.len() < s_all.visible_step_indices.len());
+            assert!(has_any_navigable_board_step(&tabs, &scope));
         }
 
-        // 4. Time Wizard: Coin Toss RNG outcomes remain unified under one playthrough with both branches intact
+        // 4. Time Wizard: Coin Toss RNG outcomes remain unified under one playthrough with Coin Toss,
+        //    Heads, and Tails ALL visible simultaneously.
         {
             let id = 71625222u32;
-            let (_doc, gist, steps, modal) = compile_modal_fixture(
+            let (_doc, gist, steps, modals) = compile_modal_fixture(
                 id,
                 "Time Wizard",
                 CardType::MONSTER | CardType::EFFECT,
                 "Once per turn: You can toss a coin and call it. If you call it right, destroy all monsters your opponent controls. If you call it wrong, destroy as many monsters you control as possible, and if you do, take damage equal to half the total ATK those destroyed monsters had while face-up on the field.",
             );
-            let group = modal.as_ref().expect("Time Wizard RNG modal group");
-            let tabs = derive_actionable_effect_tabs(Some(&gist), steps.len(), Some(group));
+            let group = modals.first().expect("Time Wizard RNG modal group");
+            let tabs = derive_actionable_effect_tabs(Some(&gist), steps.len(), &modals);
             assert_eq!(
                 tabs.len(),
                 1,
                 "Time Wizard RNG outcomes must coalesce into 1 unified playthrough tab: {tabs:?}"
             );
-            let heads = resolve_playthrough_scope(
-                &steps,
-                &tabs,
-                Some(group),
-                None,
-                (0, 1),
-                Some(0),
-                Some((id, steps.len(), Some(0))),
-                id,
+            let scope = resolve_playthrough_scope(&steps, &tabs, &modals, None, (0, 1), Some(0));
+            assert!(scope.has_active_modal_group());
+            assert_eq!(
+                scope.visible_step_indices,
+                (0..steps.len()).collect::<Vec<_>>(),
+                "Time Wizard must show Coin Toss, Heads, and Tails simultaneously without hiding Tails"
             );
-            let tails = resolve_playthrough_scope(
-                &steps,
-                &tabs,
-                Some(group),
-                None,
-                (0, 1),
-                Some(0),
-                Some((id, steps.len(), Some(1))),
-                id,
-            );
-            assert!(heads.show_modal_tabs && tails.show_modal_tabs);
             let coin_step = group.shared_prefix_indices[0];
-            assert!(heads.visible_step_indices.contains(&coin_step));
-            assert!(tails.visible_step_indices.contains(&coin_step));
-            assert_ne!(heads.visible_step_indices, tails.visible_step_indices);
-            assert!(
-                !tails.visible_frames.is_empty()
-                    && tails.visible_step_indices.contains(&tails.visible_frames[0].0),
-                "Tails modal branch must expose an entry frame belonging to its visible step indices"
-            );
+            assert!(scope.visible_step_indices.contains(&coin_step));
+            for branch in &group.branches {
+                for &idx in &branch.step_indices {
+                    assert!(scope.visible_step_indices.contains(&idx));
+                }
+            }
         }
     }
 
@@ -27696,31 +28222,31 @@ mod tests {
         let bw_doc = ygo_psct_core::compile_card_text(&bw_card.desc, Some(bw_card.card_type), None);
         let bw_steps: Vec<VisualStep> = bw_doc.all_visual_steps().into_iter().cloned().collect();
         let bw_gist = extract_card_gist(&bw_card, &bw_doc, &bw_steps);
-        let bw_tabs = derive_actionable_effect_tabs(Some(&bw_gist), bw_steps.len(), None);
+        let bw_tabs = derive_actionable_effect_tabs(Some(&bw_gist), bw_steps.len(), &[]);
         assert_eq!(bw_tabs.len(), 2);
         assert!(bw_tabs[1].step_start > 0);
 
-        let (eff2_indices, eff2_entry) = resolve_effect_entry_selection(
+        let eff2_sel = resolve_effect_entry_selection(
             &bw_steps,
-            None,
-            None,
-            bw_card.id,
+            &[],
+            Some(bw_tabs[1].block_span),
             bw_tabs[1].step_start,
             bw_tabs[1].step_count,
         );
-        let eff2_entry = eff2_entry.expect("Effect 2 must yield an entry frame");
+        let eff2_entry = eff2_sel
+            .entry_frame()
+            .expect("Effect 2 must yield an entry frame");
+        let eff2_indices = eff2_sel.visible_indices;
         assert_eq!(eff2_entry.0, bw_tabs[1].step_start);
         assert_eq!(eff2_indices[0], bw_tabs[1].step_start);
 
         let eff2_scope = resolve_playthrough_scope(
             &bw_steps,
             &bw_tabs,
-            None,
+            &[],
             Some(bw_tabs[1].block_span),
             eff2_entry,
             Some(eff2_entry.0),
-            None,
-            bw_card.id,
         );
         assert_eq!(
             eff2_scope.visible_frames.first().copied(),
@@ -27754,31 +28280,28 @@ mod tests {
             &dragoon_steps,
             Some(dragoon.card_type),
             None,
-            None,
+            &[],
         );
         let passive_tab = dragoon_tabs
             .iter()
             .find(|t| t.is_passive())
             .expect("Dragoon must include a passive continuous aura tab");
-        let (p_indices, p_entry) = resolve_effect_entry_selection(
+        let p_sel = resolve_effect_entry_selection(
             &dragoon_steps,
-            None,
-            None,
-            dragoon.id,
+            &[],
+            Some(passive_tab.block_span),
             passive_tab.step_start,
             passive_tab.step_count,
         );
-        assert!(p_indices.is_empty());
-        assert_eq!(p_entry, None);
+        assert!(p_sel.visible_indices.is_empty());
+        assert_eq!(p_sel.entry_stop, None);
         let passive_scope = resolve_playthrough_scope(
             &dragoon_steps,
             &dragoon_tabs,
-            None,
+            &[],
             Some(passive_tab.block_span),
             (0, 0),
             None,
-            None,
-            dragoon.id,
         );
         assert!(
             passive_scope.visible_step_indices.is_empty()
@@ -27792,12 +28315,10 @@ mod tests {
         let quick_scope = resolve_playthrough_scope(
             &dragoon_steps,
             &dragoon_tabs,
-            None,
+            &[],
             Some(quick_tab.block_span),
             (0, 0),
             None,
-            None,
-            dragoon.id,
         );
         let sim_frame = quick_scope
             .visible_frames
@@ -27810,7 +28331,7 @@ mod tests {
             "Simultaneous frame must cover multiple steps (got {sim_frame:?})"
         );
 
-        // 3. Modal effect (Triple Tactics Talent): resolve_effect_entry_selection respects stored branch choice
+        // 3. Modal effect (Triple Tactics Talent): resolve_effect_entry_selection spans ALL branch steps
         let ttt = make_card(
             25311006,
             "Triple Tactics Talent",
@@ -27819,29 +28340,14 @@ mod tests {
         );
         let ttt_doc = ygo_psct_core::compile_card_text(&ttt.desc, Some(ttt.card_type), None);
         let ttt_steps: Vec<VisualStep> = ttt_doc.all_visual_steps().into_iter().cloned().collect();
-        let ttt_modal = extract_modal_branch_group(Some(&ttt_doc), &ttt_steps)
-            .expect("Triple Tactics Talent must have a modal branch group");
-        let (_, b0_entry) = resolve_effect_entry_selection(
-            &ttt_steps,
-            Some(&ttt_modal),
-            Some((ttt.id, ttt_steps.len(), Some(0))),
-            ttt.id,
-            0,
-            ttt_steps.len(),
+        let ttt_modals = extract_modal_branch_groups(Some(&ttt_doc), &ttt_steps);
+        let ttt_sel =
+            resolve_effect_entry_selection(&ttt_steps, &ttt_modals, None, 0, ttt_steps.len());
+        assert_eq!(
+            ttt_sel.visible_indices,
+            (0..ttt_steps.len()).collect::<Vec<_>>()
         );
-        let (_, b2_entry) = resolve_effect_entry_selection(
-            &ttt_steps,
-            Some(&ttt_modal),
-            Some((ttt.id, ttt_steps.len(), Some(2))),
-            ttt.id,
-            0,
-            ttt_steps.len(),
-        );
-        assert!(b0_entry.is_some() && b2_entry.is_some());
-        assert_ne!(
-            b0_entry, b2_entry,
-            "Different modal branch selections must resolve distinct entry frames"
-        );
+        assert_eq!(ttt_sel.entry_frame().map(|(s, _)| s), Some(0));
     }
 
     #[test]
@@ -27872,8 +28378,8 @@ mod tests {
             release_date: 0,
         };
         let gist = extract_card_gist(&card, &doc, &steps);
-        let modal = extract_modal_branch_group(Some(&doc), &steps);
-        let tabs = derive_actionable_effect_tabs(Some(&gist), steps.len(), modal.as_ref());
+        let modals = extract_modal_branch_groups(Some(&doc), &steps);
+        let tabs = derive_actionable_effect_tabs(Some(&gist), steps.len(), &modals);
         assert_eq!(tabs.len(), 3);
 
         let passive_span = gist
@@ -27922,8 +28428,9 @@ mod tests {
             Some(1)
         );
 
-        // 5. VirtualDom render verification: switching active_effect_span toggles #modal-branch-tabs
-        //    inside the active #effect-accordion body and keeps #board-player-bar free of effect tabs.
+        // 5. VirtualDom render verification: switching active_effect_span lays out modal branches
+        //    inside the active #effect-accordion body without #modal-branch-tabs and keeps
+        //    #board-player-bar free of effect tabs.
         #[derive(Props, Clone)]
         struct EffectSyncHarnessProps {
             visual_steps: Rc<[VisualStep]>,
@@ -28023,8 +28530,8 @@ mod tests {
             "Arrive in Light Effect 1 must NOT render #modal-branch-tabs"
         );
 
-        // Render with Effect 3 (modal) active -> #modal-branch-tabs and #visual-steps-list
-        // live directly inside Effect 3's expanded .effect-accordion-body.
+        // Render with Effect 3 (modal) active -> #modal-branches-group and #visual-steps-list
+        // live directly inside Effect 3's expanded .effect-accordion-body (with no #modal-branch-tabs).
         let mut vdom_eff2 = VirtualDom::new_with_props(
             EffectSyncHarness,
             EffectSyncHarnessProps {
@@ -28067,27 +28574,31 @@ mod tests {
             .find_by_class(eff2_items[2], "effect-accordion-body")
             .first()
             .expect("Active Effect 3 item must expand .effect-accordion-body");
-        let eff2_body_ids: Vec<&str> = dom_eff2
-            .find_by_attr(eff2_body, "id", None)
-            .into_iter()
-            .filter_map(|nid| dom_eff2.attr(nid, "id"))
-            .collect();
-        let modal_pos = eff2_body_ids
-            .iter()
-            .position(|&id| id == "modal-branch-tabs")
-            .expect("#modal-branch-tabs must be nested inside active .effect-accordion-body");
-        let list_pos = eff2_body_ids
-            .iter()
-            .position(|&id| id == "visual-steps-list")
-            .expect("#visual-steps-list must live inside active .effect-accordion-body");
         assert!(
-            modal_pos < list_pos,
-            "#modal-branch-tabs ({modal_pos}) must appear before #visual-steps-list ({list_pos}) inside .effect-accordion-body"
+            dom_eff2
+                .find_by_attr(0, "id", Some("modal-branch-tabs"))
+                .is_empty(),
+            "#modal-branch-tabs must NEVER render anywhere (all branches are laid out visibly)"
+        );
+        let list_id = *dom_eff2
+            .find_by_attr(eff2_body, "id", Some("visual-steps-list"))
+            .first()
+            .expect("#visual-steps-list must live inside active .effect-accordion-body");
+        let branch_sections = dom_eff2.find_by_class(list_id, "modal-branch-section");
+        assert_eq!(
+            branch_sections.len(),
+            2,
+            "Arrive in Light Effect 3 must lay out BOTH modal branches simultaneously inside #visual-steps-list"
+        );
+        let step_cards = dom_eff2.find_by_class(list_id, "visual-step-card");
+        assert!(
+            step_cards.len() >= 2,
+            "Arrive in Light Effect 3 must display step cards for BOTH branches simultaneously"
         );
     }
 
     #[test]
-    fn resolve_effect_entry_selection_preserves_empty_passive_modal_branch_and_caches_board_meta() {
+    fn resolve_effect_entry_selection_includes_all_effect_steps_and_caches_board_meta() {
         use ygo_psct_core::gist::extract_card_gist;
         use ygo_psct_core::types::{Attribute, CardData, Race};
 
@@ -28140,53 +28651,48 @@ mod tests {
         );
 
         let group = meta1
-            .modal_group
-            .as_deref()
+            .modal_groups
+            .first()
             .expect("Modal Passive Test must extract a ModalBranchGroup");
-        let passive_branch_idx = group
-            .branches
-            .iter()
-            .position(|b| b.step_indices.is_empty())
-            .expect("Must find a 0-step passive modal branch");
+        assert!(
+            group.has_passive_branch(),
+            "Must find a 0-step passive modal branch"
+        );
         let modal_tab = meta1
             .actionable_tabs
             .iter()
             .find(|t| group.intersects_range(t.step_start, t.step_count))
             .expect("Must find the modal effect tab");
 
-        let (indices, entry_frame) = resolve_effect_entry_selection(
+        let modal_sel = resolve_effect_entry_selection(
             &steps,
-            Some(group),
-            Some((card.id, steps.len(), Some(passive_branch_idx))),
-            card.id,
+            &meta1.modal_groups,
+            Some(modal_tab.block_span),
             modal_tab.step_start,
             modal_tab.step_count,
-        );
-        assert!(
-            indices.is_empty(),
-            "Passive modal branch must yield empty visible step indices"
         );
         assert_eq!(
-            entry_frame, None,
-            "resolve_effect_entry_selection must return None entry_frame when the persisted modal branch is 0-step passive"
+            modal_sel.visible_indices,
+            (modal_tab.step_start..modal_tab.step_start + modal_tab.step_count).collect::<Vec<_>>(),
+            "resolve_effect_entry_selection must always include the full effect step range"
         );
+        assert!(modal_sel.entry_stop.is_some());
 
-        // Selecting a step-bearing branch still yields non-empty indices and entry_frame
-        let active_branch_idx = group
-            .branches
-            .iter()
-            .position(|b| !b.step_indices.is_empty())
-            .expect("Must find a step-bearing modal branch");
-        let (active_indices, active_entry) = resolve_effect_entry_selection(
+        let scope = resolve_playthrough_scope(
             &steps,
-            Some(group),
-            Some((card.id, steps.len(), Some(active_branch_idx))),
-            card.id,
-            modal_tab.step_start,
-            modal_tab.step_count,
+            &meta1.actionable_tabs,
+            &meta1.modal_groups,
+            Some(modal_tab.block_span),
+            (modal_tab.step_start, 1),
+            Some(modal_tab.step_start),
         );
-        assert!(!active_indices.is_empty());
-        assert!(active_entry.is_some());
+        assert!(
+            scope
+                .visible_stops
+                .iter()
+                .any(|s| matches!(s, PlaythroughStop::PassiveBranch { .. })),
+            "Mixed modal effect scope must include a navigable PassiveBranch stop alongside step frames"
+        );
     }
 
     #[test]
@@ -28444,7 +28950,7 @@ mod tests {
             &dragoon_steps,
             Some(dragoon.card_type),
             None,
-            None,
+            &[],
         );
         assert!(
             dragoon_tabs.len() >= 4,
@@ -28496,12 +29002,10 @@ mod tests {
         let dragoon_quick_scope = resolve_playthrough_scope(
             &dragoon_steps,
             &dragoon_tabs,
-            None,
+            &[],
             Some(dragoon_quick_tab.block_span),
             (0, 0),
             None,
-            None,
-            dragoon.id,
         );
         let sim_frame = dragoon_quick_scope
             .visible_frames
@@ -28562,11 +29066,10 @@ mod tests {
                 &steps,
                 Some(card.card_type),
                 None,
-                None,
+                &[],
             );
             let span = tabs.get(tab_idx).map(|t| t.block_span);
-            let scope =
-                resolve_playthrough_scope(&steps, &tabs, None, span, (0, 0), None, None, card.id);
+            let scope = resolve_playthrough_scope(&steps, &tabs, &[], span, (0, 0), None);
             let dom = render_card(card, scope.visible_frames[0], span);
             assert_consolidated_structure(&dom, label);
             if tabs.len() <= 1 {
@@ -29039,7 +29542,7 @@ mod tests {
         for sel in [
             ".board-controls .scrubber-btn",
             "#play-all-steps-btn",
-            ".branch-tab-btn",
+            ".modal-branches-mode-pill",
             ".effect-accordion-header",
             ".effect-accordion-summary",
         ] {
@@ -29048,6 +29551,14 @@ mod tests {
                 "@media (max-width: 680px) must not hardcode a cliff font-size override on {sel}"
             );
         }
+        assert!(
+            find_rule_prop(&rules, None, ".modal-branch-bar", "display").is_none(),
+            "dead .modal-branch-bar CSS must be removed"
+        );
+        assert!(
+            find_rule_prop(&rules, None, ".branch-tab-btn", "display").is_none(),
+            "dead .branch-tab-btn CSS must be removed"
+        );
 
         // Accordion active visual anchoring & container-responsive header grid invariants
         assert!(
@@ -29172,27 +29683,18 @@ mod tests {
 
         let step_routes_for_card = |card: &CardData,
                                     effect_tab_idx: Option<usize>,
-                                    branch_choice: Option<usize>|
+                                    _branch_choice: Option<usize>|
          -> Vec<(String, VisualStep, StepZoneRoute)> {
             let doc = ygo_psct_core::compile_card_text(&card.desc, Some(card.card_type), None);
             let steps: Vec<VisualStep> = doc.all_visual_steps().into_iter().cloned().collect();
             let gist = extract_card_gist(card, &doc, &steps);
-            let modal = extract_modal_branch_group(Some(&doc), &steps);
-            let tabs = derive_actionable_effect_tabs(Some(&gist), steps.len(), modal.as_ref());
+            let modals = extract_modal_branch_groups(Some(&doc), &steps);
+            let tabs = derive_actionable_effect_tabs(Some(&gist), steps.len(), &modals);
             let selected_span = effect_tab_idx
                 .and_then(|i| tabs.get(i))
                 .map(|t| t.block_span);
-            let stored_branch = branch_choice.map(|b| (card.id, steps.len(), Some(b)));
-            let scope = resolve_playthrough_scope(
-                &steps,
-                &tabs,
-                modal.as_ref(),
-                selected_span,
-                (0, 0),
-                None,
-                stored_branch,
-                card.id,
-            );
+            let scope =
+                resolve_playthrough_scope(&steps, &tabs, &modals, selected_span, (0, 0), None);
             let flags = resolve_chain_link_step_flags(&[], &steps);
             let pend_count = count_pendulum_visual_steps(&doc);
             let eff_starts = collect_effect_step_starts(&doc);
@@ -32413,19 +32915,11 @@ mod tests {
                 release_date: 0,
             };
             let gist = ygo_psct_core::gist::extract_card_gist(&card, &doc, &steps);
-            let modal = extract_modal_branch_group(Some(&doc), &steps);
-            let tabs = derive_actionable_effect_tabs(Some(&gist), steps.len(), modal.as_ref());
+            let modals = extract_modal_branch_groups(Some(&doc), &steps);
+            let tabs = derive_actionable_effect_tabs(Some(&gist), steps.len(), &modals);
             let selected_span = tabs.first().map(|t| t.block_span);
-            let scope = resolve_playthrough_scope(
-                &steps,
-                &tabs,
-                modal.as_ref(),
-                selected_span,
-                (0, 0),
-                None,
-                None,
-                card.id,
-            );
+            let scope =
+                resolve_playthrough_scope(&steps, &tabs, &modals, selected_span, (0, 0), None);
             let mut out = Vec::new();
             for &(range_start, range_count) in &scope.visible_frames {
                 let range_end = (range_start + range_count).min(steps.len());
@@ -37523,7 +38017,7 @@ mod tests {
             &steps,
             Some(ct),
             None,
-            None,
+            &[],
         );
         assert_eq!(
             tabs.len(),
@@ -37541,20 +38035,11 @@ mod tests {
             "Unmatched explicit passive recipe span must return None instead of falling back to Tab 0"
         );
 
-        let scope = resolve_playthrough_scope(
-            &steps,
-            &tabs,
-            None,
-            Some(recipe2_span),
-            (0, 0),
-            None,
-            None,
-            88581108,
-        );
+        let scope = resolve_playthrough_scope(&steps, &tabs, &[], Some(recipe2_span), (0, 0), None);
         assert_eq!(scope.active_tab_idx, None);
         assert!(scope.visible_step_indices.is_empty());
         assert!(scope.visible_frames.is_empty());
-        assert!(!scope.show_modal_tabs);
+        assert!(!scope.has_active_modal_group());
 
         // And passing recipe2_span to board aura extraction must emit ZERO Effect 1 floodgates!
         let aura = ygo_psct_core::board_aura::extract_board_aura_state_for_effect(
@@ -37730,7 +38215,7 @@ mod tests {
             let active_query = use_signal(|| None::<ActiveRequirementQuery>);
             let is_playing = use_signal(|| false);
             let branch_step_filter = use_signal(|| None::<Rc<[usize]>>);
-            let modal_branch_choice = use_signal(|| None::<ModalBranchSelection>);
+            let active_passive_bullet = use_signal(|| None::<PassiveBulletSelection>);
 
             *props.snapshot.borrow_mut() = BoardEffectSnap {
                 active_step_idx: active_step_idx(),
@@ -37742,14 +38227,13 @@ mod tests {
             let steps_cb = Rc::clone(&props.visual_steps);
             let gist_cb = Rc::clone(&props.gist);
             let meta_cb = Rc::clone(&props.board_meta);
-            let card_id = props.card.id;
+            let card_id_cb = props.card.id;
             *props.selector.borrow_mut() = Some(Box::new(move |recipe_idx: usize| {
                 let recipe = &gist_cb.recipes[recipe_idx];
                 apply_recipe_row_selection(
                     &steps_cb,
-                    meta_cb.modal_group.as_deref(),
-                    meta_cb.actionable_tabs.len() >= 2,
-                    card_id,
+                    &meta_cb,
+                    card_id_cb,
                     recipe.block_span,
                     recipe.step_start,
                     recipe.step_count,
@@ -37758,7 +38242,7 @@ mod tests {
                     active_step_idx,
                     active_step_range,
                     Some(branch_step_filter),
-                    Some(modal_branch_choice),
+                    Some(active_passive_bullet),
                 );
             }));
 
@@ -37777,7 +38261,7 @@ mod tests {
                     board_meta: Some(props.board_meta),
                     active_effect_span: Some(active_effect_span),
                     branch_step_filter: Some(branch_step_filter),
-                    modal_branch_choice: Some(modal_branch_choice),
+                    active_passive_bullet: Some(active_passive_bullet),
                 }
             }
         }
@@ -37956,7 +38440,7 @@ mod tests {
                 None,
             );
             assert!(
-                meta.modal_group.is_some(),
+                !meta.modal_groups.is_empty(),
                 "Modal Equip test card must extract a ModalBranchGroup"
             );
             let unmatched_passive_idx = gist
@@ -37994,9 +38478,10 @@ mod tests {
             vdom.rebuild(&mut dom);
             flush_vdom(&mut vdom, &mut dom);
 
-            assert!(
-                snap.borrow().branch_step_filter.is_some(),
-                "DuelBoardView use_effect must populate branch_step_filter for active modal effect"
+            assert_eq!(
+                snap.borrow().branch_step_filter,
+                None,
+                "Single-effect modal card must keep branch_step_filter == None so Play Steps traverses all branches"
             );
 
             trigger_recipe(&mut vdom, &mut dom, &selector, unmatched_passive_idx);
@@ -38064,7 +38549,7 @@ mod tests {
             let steps: Rc<[VisualStep]> = Rc::from(vec![dummy_step]);
             let gist = Rc::new(extract_card_gist(&card, &doc, &[]));
             let passive_span = gist.recipes[0].block_span;
-            let synthetic_modal = Rc::new(ModalBranchGroup {
+            let synthetic_modal = ModalBranchGroup {
                 mode: ModalBranchMode::ExclusiveChoice,
                 header_label: "Choose 1",
                 block_span: Some(passive_span),
@@ -38076,7 +38561,7 @@ mod tests {
                     step_indices: vec![0],
                     bullet_index: Some(0),
                 }],
-            });
+            };
             let passive_tab = ActionableEffectTab {
                 recipe_index: 0,
                 effect_index: Some(0),
@@ -38090,8 +38575,9 @@ mod tests {
                 location_label: None,
             };
             let meta = Rc::new(CachedBoardMeta {
-                modal_group: Some(synthetic_modal),
+                modal_groups: Rc::from(vec![synthetic_modal]),
                 actionable_tabs: Rc::from(vec![passive_tab]),
+                passive_branch_auras: Rc::from([]),
             });
 
             let snap = Rc::new(RefCell::new(BoardEffectSnap::default()));
@@ -38123,290 +38609,335 @@ mod tests {
     }
 
     #[test]
-    fn sequential_bullets_all_tab_empty_scope_clears_active_step_selection() {
+    fn laid_out_branches_render_all_step_and_passive_options_simultaneously_without_tabs() {
         use crate::components::card_hover_preview::tests::TestDom;
+        use crate::components::duel_board_aura::tests::compile_with_gist;
         use dioxus::dioxus_core::VirtualDom;
-        use std::cell::RefCell;
-
-        #[derive(Clone, Debug, Default, PartialEq, Eq)]
-        struct ModalClickSnap {
-            is_playing: bool,
-            active_step_idx: Option<usize>,
-            active_step_range: (usize, usize),
-            active_effect_span: Option<Span>,
-            branch_step_filter: Option<Vec<usize>>,
-            user_branch_choice: Option<ModalBranchSelection>,
-        }
-
-        type TriggerClickFn = Box<dyn FnMut(Option<usize>, usize, usize)>;
 
         #[derive(Props, Clone)]
-        struct SeqBulletHarnessProps {
-            visual_steps: Rc<[VisualStep]>,
-            group: Rc<ModalBranchGroup>,
+        struct BranchLayoutHarnessProps {
             card_id: u32,
-            active_tab_span: Option<Span>,
-            snapshot: Rc<RefCell<ModalClickSnap>>,
-            trigger: Rc<RefCell<Option<TriggerClickFn>>>,
+            card_name: String,
+            card_type: CardType,
+            doc: Rc<CardDocument>,
+            gist: Rc<CardGist>,
+            steps: Rc<[VisualStep]>,
+            meta: Rc<CachedBoardMeta>,
+            initial_span: Option<Span>,
+            initial_step: Option<usize>,
+            initial_range: (usize, usize),
+            initial_passive: Option<PassiveBulletSelection>,
         }
-        impl PartialEq for SeqBulletHarnessProps {
+        impl PartialEq for BranchLayoutHarnessProps {
             fn eq(&self, other: &Self) -> bool {
                 self.card_id == other.card_id
-                    && Rc::ptr_eq(&self.visual_steps, &other.visual_steps)
-                    && self.active_tab_span == other.active_tab_span
+                    && self.initial_span == other.initial_span
+                    && self.initial_step == other.initial_step
+                    && self.initial_passive == other.initial_passive
+            }
+        }
+        #[component]
+        fn BranchLayoutHarness(props: BranchLayoutHarnessProps) -> Element {
+            let active_step_idx = use_signal(|| props.initial_step);
+            let active_step_range = use_signal(|| props.initial_range);
+            let active_query = use_signal(|| None::<ActiveRequirementQuery>);
+            let is_playing = use_signal(|| false);
+            let active_effect_span = use_signal(|| props.initial_span);
+            let branch_step_filter = use_signal(|| None::<Rc<[usize]>>);
+            let active_passive_bullet = use_signal(|| props.initial_passive);
+
+            rsx! {
+                DuelBoardView {
+                    visual_steps: Rc::clone(&props.steps),
+                    active_step_idx,
+                    active_step_range,
+                    active_query,
+                    is_playing,
+                    card_id: props.card_id,
+                    card_name: props.card_name.clone(),
+                    card_type: Some(props.card_type),
+                    document: Some(Rc::clone(&props.doc)),
+                    gist: Some(Rc::clone(&props.gist)),
+                    board_meta: Some(Rc::clone(&props.meta)),
+                    active_effect_span: Some(active_effect_span),
+                    branch_step_filter: Some(branch_step_filter),
+                    active_passive_bullet: Some(active_passive_bullet),
+                    div {}
+                }
             }
         }
 
-        #[component]
-        fn SeqBulletHarness(props: SeqBulletHarnessProps) -> Element {
-            let is_playing = use_signal(|| true);
-            let active_step_idx = use_signal(|| Some(0usize));
-            let active_step_range = use_signal(|| (0usize, 1usize));
-            let active_effect_span = use_signal(|| None::<Span>);
-            let branch_step_filter = use_signal(|| None::<Rc<[usize]>>);
-            let user_branch_choice = use_signal(|| None::<ModalBranchSelection>);
-
-            *props.snapshot.borrow_mut() = ModalClickSnap {
-                is_playing: is_playing(),
-                active_step_idx: active_step_idx(),
-                active_step_range: active_step_range(),
-                active_effect_span: active_effect_span(),
-                branch_step_filter: branch_step_filter().map(|f| f.to_vec()),
-                user_branch_choice: user_branch_choice(),
-            };
-
-            let steps_cb = Rc::clone(&props.visual_steps);
-            let group_cb = Rc::clone(&props.group);
-            let card_id = props.card_id;
-            let tab_span = props.active_tab_span;
-            *props.trigger.borrow_mut() = Some(Box::new(
-                move |selected_branch: Option<usize>, eff_start: usize, eff_end: usize| {
-                    apply_modal_branch_tab_selection(
-                        &steps_cb,
-                        &group_cb,
-                        selected_branch,
-                        card_id,
-                        steps_cb.len(),
-                        eff_start,
-                        eff_end,
-                        tab_span,
-                        is_playing,
-                        user_branch_choice,
-                        Some(active_effect_span),
-                        Some(branch_step_filter),
-                        active_step_idx,
-                        active_step_range,
-                    );
-                },
-            ));
-
-            rsx! { div {} }
-        }
-
-        let passive_seq_group = Rc::new(ModalBranchGroup {
-            mode: ModalBranchMode::SequentialBullets,
-            header_label: "Apply in Sequence",
-            block_span: Some(Span { start: 10, end: 80 }),
-            shared_prefix_indices: Vec::new(),
-            leading_outer_indices: Vec::new(),
-            trailing_outer_indices: Vec::new(),
-            branches: vec![
-                ygo_psct_core::board_aura::ModalBranchOption {
-                    label: "Bullet 1".to_string(),
-                    step_indices: Vec::new(),
-                    bullet_index: Some(0),
-                },
-                ygo_psct_core::board_aura::ModalBranchOption {
-                    label: "Bullet 2".to_string(),
-                    step_indices: Vec::new(),
-                    bullet_index: Some(1),
-                },
-            ],
-        });
-
-        // 1. 0-step SequentialBullets card (visual_steps empty) + multi-effect card where another effect owns step 0:
-        //    clicking "All (In Sequence)" (selected_branch = None) with eff_start=0, eff_end=0 must set
-        //    active_step_idx = None and active_step_range = (0, 0), never Some(0) / (0, 1).
-        let other_effect_step = make_step(
-            StepTiming::Resolution,
-            ActionKind::Move,
-            Some(MoveReason::Draw),
-            vec![DuelZone::Deck],
-            Some(DuelZone::Hand),
-            CountSpec::Exact(1),
-        );
-        for (label, steps_vec) in [
-            ("0-step card", Vec::new()),
-            (
-                "multi-effect card with step 0 owned by another effect",
-                vec![other_effect_step],
-            ),
-        ] {
-            let steps_rc: Rc<[VisualStep]> = Rc::from(steps_vec);
-            let total = steps_rc.len();
-            let snap = Rc::new(RefCell::new(ModalClickSnap::default()));
-            let trigger: Rc<RefCell<Option<TriggerClickFn>>> = Rc::new(RefCell::new(None));
-            let mut vdom = VirtualDom::new_with_props(
-                SeqBulletHarness,
-                SeqBulletHarnessProps {
-                    visual_steps: steps_rc,
-                    group: Rc::clone(&passive_seq_group),
-                    card_id: 99002001,
-                    active_tab_span: passive_seq_group.block_span,
-                    snapshot: Rc::clone(&snap),
-                    trigger: Rc::clone(&trigger),
-                },
-            );
-            let mut dom = TestDom::new();
-            vdom.rebuild(&mut dom);
-
-            vdom.in_scope(dioxus::dioxus_core::ScopeId::ROOT, || {
-                if let Some(cb) = trigger.borrow_mut().as_mut() {
-                    cb(None, 0, 0);
-                }
-            });
-            vdom.render_immediate(&mut dom);
-
-            let st = snap.borrow().clone();
-            assert!(
-                !st.is_playing,
-                "{label}: clicking modal tab must stop playback"
-            );
-            assert_eq!(
-                st.active_step_idx, None,
-                "{label}: empty SequentialBullets 'All (In Sequence)' must set active_step_idx = None"
-            );
-            assert_eq!(
-                st.active_step_range,
-                (0, 0),
-                "{label}: empty SequentialBullets 'All (In Sequence)' must set active_step_range = (0, 0)"
-            );
-            assert_eq!(
-                st.branch_step_filter, None,
-                "{label}: passive modal with eff_start == eff_end must write None to branch_step_filter (matching DuelBoardView use_effect)"
-            );
-            assert_eq!(st.user_branch_choice, Some((99002001, total, None)));
-            assert_eq!(st.active_effect_span, passive_seq_group.block_span);
-        }
-
-        // 1b. Step-bearing modal effect (`modal_applies == true`) selecting a 0-step passive branch:
-        //     must write `Some(Vec::new())` to branch_step_filter (matching DuelBoardView use_effect)
-        //     while clearing `active_step_idx` and `active_step_range`.
-        {
-            let step_bearing_modal_group = Rc::new(ModalBranchGroup {
-                mode: ModalBranchMode::ExclusiveChoice,
-                header_label: "Choose 1 Effect",
-                block_span: Some(Span {
-                    start: 10,
-                    end: 120,
-                }),
-                shared_prefix_indices: Vec::new(),
-                leading_outer_indices: Vec::new(),
-                trailing_outer_indices: Vec::new(),
-                branches: vec![
-                    ygo_psct_core::board_aura::ModalBranchOption {
-                        label: "Active Branch".to_string(),
-                        step_indices: vec![0],
-                        bullet_index: Some(0),
-                    },
-                    ygo_psct_core::board_aura::ModalBranchOption {
-                        label: "Passive Branch".to_string(),
-                        step_indices: Vec::new(),
-                        bullet_index: Some(1),
-                    },
-                ],
-            });
-            let modal_step = make_step(
-                StepTiming::Resolution,
-                ActionKind::Move,
-                Some(MoveReason::Draw),
-                vec![DuelZone::Deck],
-                Some(DuelZone::Hand),
-                CountSpec::Exact(1),
-            );
-            let steps_rc: Rc<[VisualStep]> = Rc::from(vec![modal_step]);
-            let snap = Rc::new(RefCell::new(ModalClickSnap::default()));
-            let trigger: Rc<RefCell<Option<TriggerClickFn>>> = Rc::new(RefCell::new(None));
-            let mut vdom = VirtualDom::new_with_props(
-                SeqBulletHarness,
-                SeqBulletHarnessProps {
-                    visual_steps: steps_rc,
-                    group: Rc::clone(&step_bearing_modal_group),
-                    card_id: 99002002,
-                    active_tab_span: step_bearing_modal_group.block_span,
-                    snapshot: Rc::clone(&snap),
-                    trigger: Rc::clone(&trigger),
-                },
-            );
-            let mut dom = TestDom::new();
-            vdom.rebuild(&mut dom);
-
-            vdom.in_scope(dioxus::dioxus_core::ScopeId::ROOT, || {
-                if let Some(cb) = trigger.borrow_mut().as_mut() {
-                    cb(Some(1), 0, 1);
-                }
-            });
-            vdom.render_immediate(&mut dom);
-
-            let st = snap.borrow().clone();
-            assert!(!st.is_playing);
-            assert_eq!(st.active_step_idx, None);
-            assert_eq!(st.active_step_range, (0, 0));
-            assert_eq!(
-                st.branch_step_filter,
-                Some(Vec::new()),
-                "Step-bearing modal effect selecting a 0-step passive branch must write Some([])"
-            );
-            assert_eq!(st.user_branch_choice, Some((99002002, 1, Some(1))));
-        }
-
-        // 2. Non-empty SequentialBullets card (Agave Dragon): clicking "All (In Sequence)" selects its first visible frame.
-        {
-            let desc = "2+ monsters, except Tokens\nIf this card is Link Summoned: You can apply these effects in sequence, depending on the Types of monsters in the GYs (skip over any that do not apply). You can only use this effect of \"Agave Dragon\" once per turn.\n● Inflict 100 damage to your opponent for each Dragon.\n● Gain 200 LP for each Dinosaur.\n● All monsters your opponent currently controls lose 300 ATK for each Sea Serpent.\n● This card gains 400 ATK for each Wyrm.";
-            let doc = ygo_psct_core::compile_card_text(
-                desc,
-                Some(CardType::MONSTER | CardType::LINK | CardType::EFFECT),
+        let render_fixture = |card_id: u32,
+                              name: &str,
+                              card_type: CardType,
+                              desc: &str,
+                              tab_idx: Option<usize>,
+                              passive_bullet_idx: Option<usize>|
+         -> (TestDom, Rc<CachedBoardMeta>) {
+            let (doc, gist, steps_vec) = compile_with_gist(name, desc, card_type);
+            let doc_rc = Rc::new(doc);
+            let gist_rc = Rc::new(gist);
+            let steps_rc: Rc<[VisualStep]> = Rc::from(steps_vec.into_boxed_slice());
+            let cache = std::cell::RefCell::new(None::<BoardMetaCacheEntry>);
+            let meta_rc = resolve_or_compute_board_meta_cached(
+                &cache,
+                Some(&doc_rc),
+                Some(&gist_rc),
+                &steps_rc,
+                Some(card_type),
                 None,
             );
-            let steps: Vec<VisualStep> = doc.all_visual_steps().into_iter().cloned().collect();
-            let group = Rc::new(
-                extract_modal_branch_group(Some(&doc), &steps)
-                    .expect("Agave Dragon must extract a SequentialBullets ModalBranchGroup"),
-            );
-            assert_eq!(group.mode, ModalBranchMode::SequentialBullets);
-            let total = steps.len();
-            let steps_rc: Rc<[VisualStep]> = Rc::from(steps);
-            let snap = Rc::new(RefCell::new(ModalClickSnap::default()));
-            let trigger: Rc<RefCell<Option<TriggerClickFn>>> = Rc::new(RefCell::new(None));
+            let initial_span = tab_idx
+                .and_then(|i| meta_rc.actionable_tabs.get(i))
+                .map(|t| t.block_span);
+            let initial_passive = passive_bullet_idx.and_then(|bi| {
+                let sp = meta_rc
+                    .modal_groups
+                    .iter()
+                    .find(|g| g.block_span == initial_span || initial_span.is_none())
+                    .and_then(|g| g.block_span)?;
+                Some((card_id, sp, bi))
+            });
+            let (initial_step, initial_range) = if initial_passive.is_some() {
+                (None, (0, 0))
+            } else if let Some(tab) = tab_idx.and_then(|i| meta_rc.actionable_tabs.get(i)) {
+                if tab.step_count > 0 {
+                    (Some(tab.step_start), (tab.step_start, 1))
+                } else {
+                    (None, (0, 0))
+                }
+            } else if !steps_rc.is_empty() {
+                (Some(0), (0, 1))
+            } else {
+                (None, (0, 0))
+            };
             let mut vdom = VirtualDom::new_with_props(
-                SeqBulletHarness,
-                SeqBulletHarnessProps {
-                    visual_steps: steps_rc,
-                    group: Rc::clone(&group),
-                    card_id: 11302671,
-                    active_tab_span: group.block_span,
-                    snapshot: Rc::clone(&snap),
-                    trigger: Rc::clone(&trigger),
+                BranchLayoutHarness,
+                BranchLayoutHarnessProps {
+                    card_id,
+                    card_name: name.to_string(),
+                    card_type,
+                    doc: doc_rc,
+                    gist: gist_rc,
+                    steps: steps_rc,
+                    meta: Rc::clone(&meta_rc),
+                    initial_span,
+                    initial_step,
+                    initial_range,
+                    initial_passive,
                 },
             );
             let mut dom = TestDom::new();
             vdom.rebuild(&mut dom);
+            (dom, meta_rc)
+        };
 
-            vdom.in_scope(dioxus::dioxus_core::ScopeId::ROOT, || {
-                if let Some(cb) = trigger.borrow_mut().as_mut() {
-                    cb(None, 0, total);
-                }
-            });
-            vdom.render_immediate(&mut dom);
+        // 1. Triple Tactics Talent: ALL 3 branches (Draw 2, Take Control, Look + Shuffle) laid out
+        //    simultaneously inside #visual-steps-list with 1A/1B/1C/2C badges and enabled Prev/Next.
+        let (ttt_dom, _) = render_fixture(
+            25311006,
+            "Triple Tactics Talent",
+            CardType::SPELL,
+            "If your opponent has activated a monster effect during your Main Phase this turn: Activate 1 of these effects;\n● Draw 2 cards.\n● Take control of 1 monster your opponent controls until the End Phase.\n● Look at your opponent's hand, and choose 1 card from it to shuffle into the Deck.\nYou can only activate 1 \"Triple Tactics Talent\" per turn.",
+            None,
+            None,
+        );
+        assert!(ttt_dom
+            .find_by_attr(0, "id", Some("modal-branch-tabs"))
+            .is_empty());
+        let ttt_list = ttt_dom.find_by_attr(0, "id", Some("visual-steps-list"))[0];
+        assert_eq!(
+            ttt_dom
+                .find_by_class(ttt_list, "modal-branch-section")
+                .len(),
+            3
+        );
+        let ttt_step_seqs: Vec<&str> = ttt_dom
+            .find_by_attr(ttt_list, "data-step-idx", None)
+            .into_iter()
+            .filter_map(|nid| ttt_dom.attr(nid, "data-step-seq"))
+            .collect();
+        assert_eq!(ttt_step_seqs, vec!["1A", "1B", "1C", "2C"]);
+        let ttt_prev = ttt_dom.find_by_attr(0, "id", Some("step-prev-btn"))[0];
+        let ttt_next = ttt_dom.find_by_attr(0, "id", Some("step-next-btn"))[0];
+        assert!(!matches!(
+            ttt_dom.attr(ttt_prev, "disabled"),
+            Some("true" | "")
+        ));
+        assert!(!matches!(
+            ttt_dom.attr(ttt_next, "disabled"),
+            Some("true" | "")
+        ));
 
-            let st = snap.borrow().clone();
-            assert!(st.active_step_idx.is_some());
-            assert!(st.active_step_range.1 >= 1);
-            assert!(st
-                .branch_step_filter
-                .as_ref()
-                .is_some_and(|v| !v.is_empty()));
-        }
+        // 2. Crusadia Testament (mixed 0-step passive bullet 0 + step-bearing Draw bullet 1):
+        //    BOTH branches render simultaneously; selecting passive bullet 0 isolates its aura
+        //    on #duel-board-svg without hiding Branch B's Draw card!
+        let testament_desc = "Activate 1 of these effects.\n● Your opponent cannot activate cards or effects in response to the activation of your \"Crusadia\" monster effects this turn.\n● After damage calculation, if your \"Crusadia\" Link Monster destroys an opponent's monster by battle: Draw cards equal to your monster's Link Rating.\nYou can only activate 1 \"Crusadia Testament\" per turn.";
+        let (ct_dom_active, _) = render_fixture(
+            62957424,
+            "Crusadia Testament",
+            CardType::SPELL | CardType::QUICKPLAY,
+            testament_desc,
+            None,
+            None,
+        );
+        assert!(ct_dom_active
+            .find_by_attr(0, "id", Some("modal-branch-tabs"))
+            .is_empty());
+        let ct_list = ct_dom_active.find_by_attr(0, "id", Some("visual-steps-list"))[0];
+        assert_eq!(
+            ct_dom_active
+                .find_by_class(ct_list, "modal-branch-section")
+                .len(),
+            2
+        );
+        assert_eq!(
+            ct_dom_active
+                .find_by_attr(ct_list, "data-passive-branch-idx", None)
+                .len(),
+            1,
+            "Crusadia Testament must visibly render its 0-step passive branch card alongside its Draw step"
+        );
+        assert_eq!(
+            ct_dom_active
+                .find_by_attr(ct_list, "data-step-idx", None)
+                .len(),
+            1
+        );
+
+        let (ct_dom_passive, _) = render_fixture(
+            62957424,
+            "Crusadia Testament",
+            CardType::SPELL | CardType::QUICKPLAY,
+            testament_desc,
+            None,
+            Some(0),
+        );
+        let ct_list_p = ct_dom_passive.find_by_attr(0, "id", Some("visual-steps-list"))[0];
+        assert_eq!(
+            ct_dom_passive
+                .find_by_attr(ct_list_p, "data-step-idx", None)
+                .len(),
+            1,
+            "Clicking passive Branch 0 must NOT hide Branch 1's Draw step card"
+        );
+        let passive_card =
+            ct_dom_passive.find_by_attr(ct_list_p, "data-passive-branch-idx", None)[0];
+        assert!(
+            ct_dom_passive
+                .attr(passive_card, "class")
+                .is_some_and(|c| c.split_whitespace().any(|t| t == "active")),
+            "Selected passive branch card must carry .active class"
+        );
+        let ct_svg_p = ct_dom_passive.find_by_attr(0, "id", Some("duel-board-svg"))[0];
+        assert!(
+            !ct_dom_passive
+                .find_by_attr(ct_svg_p, "id", Some("board-aura-layer"))
+                .is_empty()
+                || !ct_dom_passive
+                    .find_by_attr(ct_svg_p, "id", Some("board-aura-badge-layer"))
+                    .is_empty(),
+            "Selecting passive Branch 0 must render its isolated board aura on #duel-board-svg"
+        );
+
+        // 3. Dragonroid (Effect 2 = Discard preamble + Active Search bullet + 0-step Passive bullet):
+        let (dr_dom, _) = render_fixture(
+            9069157,
+            "Dragonroid",
+            CardType::MONSTER | CardType::EFFECT,
+            "Once per turn, if this card is in your GY: You can make this card become a Dragon monster while in the GY, until the end of this turn. You can discard this card, then activate 1 of these effects;\n● Add 1 non-WIND \"roid\" monster from your Deck to your hand.\n● This turn, the activation of your cards and effects that include an effect that Fusion Summons a Fusion Monster cannot be negated, also your opponent cannot activate cards or effects when a monster is Fusion Summoned this way.\nYou can only use this effect of \"Dragonroid\" once per turn.",
+            Some(1),
+            None,
+        );
+        let dr_list = dr_dom.find_by_attr(0, "id", Some("visual-steps-list"))[0];
+        assert_eq!(
+            dr_dom.find_by_class(dr_list, "modal-branch-section").len(),
+            2
+        );
+        assert_eq!(
+            dr_dom.find_by_attr(dr_list, "data-passive-branch-idx", None).len(),
+            1,
+            "Dragonroid Effect 2 must visibly render its 0-step passive branch alongside Search and Discard"
+        );
+
+        // 4. Number 86: Heroic Champion - Rhongomyniad (Effect 2 = 3 passive aura bullets + 2 step-bearing bullets):
+        let (rhongo_dom, _) = render_fixture(
+            63504681,
+            "Number 86: Heroic Champion - Rhongomyniad",
+            CardType::MONSTER | CardType::XYZ | CardType::EFFECT,
+            "2 or more (max. 5) Level 4 Warrior monsters\nOnce per turn, during your opponent's End Phase: Detach 1 material from this card. This card gains effects based on the number of materials attached to it.\n● 1+: Cannot be destroyed by battle.\n● 2+: Gains 1500 ATK/DEF.\n● 3+: Unaffected by other cards' effects.\n● 4+: Your opponent cannot Normal or Special Summon monsters.\n● 5+: Once per turn: You can destroy all cards your opponent controls.",
+            Some(1),
+            None,
+        );
+        let rhongo_list = rhongo_dom.find_by_attr(0, "id", Some("visual-steps-list"))[0];
+        let rhongo_sections = rhongo_dom.find_by_class(rhongo_list, "modal-branch-section");
+        let rhongo_passive_cards =
+            rhongo_dom.find_by_attr(rhongo_list, "data-passive-branch-idx", None);
+        let rhongo_step_cards = rhongo_dom.find_by_attr(rhongo_list, "data-step-idx", None);
+        assert_eq!(rhongo_sections.len(), 5);
+        assert_eq!(
+            rhongo_passive_cards.len(),
+            3,
+            "Rhongomyniad Effect 2 must visibly lay out all 3 passive aura thresholds (1+, 3+, 4+)"
+        );
+        assert_eq!(
+            rhongo_step_cards.len(),
+            2,
+            "Rhongomyniad Effect 2 must visibly lay out both step-bearing thresholds (2+ ATK/DEF gain, 5+ Destroy)"
+        );
+
+        // 5. Time Wizard (RngOutcome): Coin Toss preamble (`1`) + Heads (`2A`) + Tails (`2B`, `3B`)
+        //    all laid out simultaneously with lettered outcome badges!
+        let (tw_dom, _) = render_fixture(
+            71625222,
+            "Time Wizard",
+            CardType::MONSTER | CardType::EFFECT,
+            "Once per turn: You can toss a coin and call it. If you call it right, destroy all monsters your opponent controls. If you call it wrong, destroy as many monsters you control as possible, and if you do, take damage equal to half the total ATK those destroyed monsters had while face-up on the field.",
+            None,
+            None,
+        );
+        let tw_list = tw_dom.find_by_attr(0, "id", Some("visual-steps-list"))[0];
+        assert_eq!(
+            tw_dom.find_by_class(tw_list, "modal-branch-section").len(),
+            2
+        );
+        let tw_seqs: Vec<&str> = tw_dom
+            .find_by_attr(tw_list, "data-step-idx", None)
+            .into_iter()
+            .filter_map(|nid| tw_dom.attr(nid, "data-step-seq"))
+            .collect();
+        assert_eq!(tw_seqs.first().copied(), Some("1"));
+        assert!(
+            tw_seqs.contains(&"2A"),
+            "Time Wizard Heads must be designated 2A: {tw_seqs:?}"
+        );
+        assert!(
+            tw_seqs.contains(&"2B"),
+            "Time Wizard Tails must be designated 2B: {tw_seqs:?}"
+        );
+
+        // 6. Agave Dragon (SequentialBullets): all 4 bullets laid out simultaneously, numbered 1..4.
+        let (agave_dom, _) = render_fixture(
+            18319762,
+            "Agave Dragon",
+            CardType::MONSTER | CardType::LINK | CardType::EFFECT,
+            "2+ monsters, except Tokens\nIf this card is Link Summoned: You can apply these effects in sequence, depending on the Types of monsters in the GYs (skip over any that do not apply). You can only use this effect of \"Agave Dragon\" once per turn.\n● Inflict 100 damage to your opponent for each Dragon.\n● Gain 200 LP for each Dinosaur.\n● All monsters your opponent currently controls lose 300 ATK for each Sea Serpent.\n● This card gains 400 ATK for each Wyrm.",
+            None,
+            None,
+        );
+        let agave_list = agave_dom.find_by_attr(0, "id", Some("visual-steps-list"))[0];
+        assert_eq!(
+            agave_dom
+                .find_by_class(agave_list, "modal-branch-section")
+                .len(),
+            4
+        );
+        let agave_seqs: Vec<&str> = agave_dom
+            .find_by_attr(agave_list, "data-step-idx", None)
+            .into_iter()
+            .filter_map(|nid| agave_dom.attr(nid, "data-step-seq"))
+            .collect();
+        assert_eq!(agave_seqs, vec!["1", "2", "3", "4"]);
     }
 
     #[test]
@@ -38539,7 +39070,7 @@ mod tests {
             let mut active_step_idx = use_signal(|| Some(0usize));
             let mut active_step_range = use_signal(|| (0usize, 1usize));
             let mut branch_step_filter = use_signal(|| None::<Rc<[usize]>>);
-            let user_branch_choice = use_signal(|| None::<ModalBranchSelection>);
+            let active_passive_bullet = use_signal(|| None::<PassiveBulletSelection>);
             let active_query = use_signal(|| None::<ActiveRequirementQuery>);
 
             *props.snap.borrow_mut() = SelectionSnap {
@@ -38552,7 +39083,6 @@ mod tests {
 
             let steps_cb = Rc::clone(&props.steps);
             let meta_cb = Rc::clone(&props.meta);
-            let cid = props.card.id;
             *props.trigger.borrow_mut() =
                 Some(Box::new(move |tab_idx: usize, via_recipe: bool| {
                     is_playing.set(true);
@@ -38565,12 +39095,12 @@ mod tests {
                         return;
                     }
                     let tab = &meta_cb.actionable_tabs[tab_idx];
+                    let card_id_cb = props.card.id;
                     if via_recipe {
                         apply_recipe_row_selection(
                             &steps_cb,
-                            meta_cb.modal_group.as_deref(),
-                            meta_cb.actionable_tabs.len() >= 2,
-                            cid,
+                            &meta_cb,
+                            card_id_cb,
                             tab.block_span,
                             tab.step_start,
                             tab.step_count,
@@ -38579,20 +39109,20 @@ mod tests {
                             active_step_idx,
                             active_step_range,
                             Some(branch_step_filter),
-                            Some(user_branch_choice),
+                            Some(active_passive_bullet),
                         );
                     } else {
                         apply_effect_accordion_selection(
                             &steps_cb,
-                            meta_cb.modal_group.as_deref(),
-                            cid,
+                            &meta_cb.modal_groups,
+                            card_id_cb,
                             tab.block_span,
                             tab.step_start,
                             tab.step_count,
                             is_playing,
                             Some(active_effect_span),
                             Some(branch_step_filter),
-                            user_branch_choice,
+                            active_passive_bullet,
                             active_step_idx,
                             active_step_range,
                         );
@@ -38614,7 +39144,7 @@ mod tests {
                     board_meta: Some(props.meta),
                     active_effect_span: Some(active_effect_span),
                     branch_step_filter: Some(branch_step_filter),
-                    modal_branch_choice: Some(user_branch_choice),
+                    active_passive_bullet: Some(active_passive_bullet),
                 }
             }
         }
@@ -38846,7 +39376,7 @@ mod tests {
             is_visible: true,
             active_tab_idx: Some(0),
             effect_span: None,
-            branch_choice: None,
+            passive_bullet: None,
             step_range: (0, 1),
             step_idx: Some(0),
         };
@@ -38877,7 +39407,7 @@ mod tests {
             is_visible: true,
             active_tab_idx: Some(0),
             effect_span: None,
-            branch_choice: None,
+            passive_bullet: None,
             step_range: (0, 1),
             step_idx: Some(0),
         };
@@ -38955,20 +39485,19 @@ mod tests {
             let mut active_step_idx = use_signal(|| Some(0usize));
             let mut active_step_range = use_signal(|| (0usize, 1usize));
             let mut branch_step_filter = use_signal(|| None::<Rc<[usize]>>);
-            let user_branch_choice = use_signal(|| None::<ModalBranchSelection>);
+            let active_passive_bullet = use_signal(|| None::<PassiveBulletSelection>);
             let active_query = use_signal(|| None::<ActiveRequirementQuery>);
 
             let steps_cb = Rc::clone(&props.steps);
             let meta_cb = Rc::clone(&props.meta);
-            let cid = props.card.id;
+            let card_id_cb = props.card.id;
             *props.trigger.borrow_mut() = Some(Box::new(
                 move |span: Option<Span>, step_span: Option<(usize, usize)>| {
                     if let (Some(sp), Some((st, cnt))) = (span, step_span) {
                         apply_recipe_row_selection(
                             &steps_cb,
-                            meta_cb.modal_group.as_deref(),
-                            meta_cb.actionable_tabs.len() >= 2,
-                            cid,
+                            &meta_cb,
+                            card_id_cb,
                             sp,
                             st,
                             cnt,
@@ -38977,7 +39506,7 @@ mod tests {
                             active_step_idx,
                             active_step_range,
                             Some(branch_step_filter),
-                            Some(user_branch_choice),
+                            Some(active_passive_bullet),
                         );
                     } else {
                         is_playing.set(false);
@@ -39004,7 +39533,7 @@ mod tests {
                     board_meta: Some(props.meta),
                     active_effect_span: Some(active_effect_span),
                     branch_step_filter: Some(branch_step_filter),
-                    modal_branch_choice: Some(user_branch_choice),
+                    active_passive_bullet: Some(active_passive_bullet),
                 }
             }
         }
@@ -39169,16 +39698,16 @@ mod tests {
                 release_date: 0,
             };
             let gist = extract_card_gist(&card, &doc, &steps);
-            let modal = extract_modal_branch_group(Some(&doc), &steps);
+            let modals = extract_modal_branch_groups(Some(&doc), &steps);
             let tabs = derive_actionable_effect_tabs_with_auras(
                 Some(&doc),
                 Some(&gist),
                 &steps,
                 Some(ct),
                 None,
-                modal.as_ref(),
+                &modals,
             );
-            (doc, gist, steps, modal, tabs)
+            (doc, gist, steps, modals, tabs)
         };
 
         // 1. Single-step non-branching cards omit redundant board '1' badges.
@@ -39190,24 +39719,22 @@ mod tests {
                 "Destroy all monsters your opponent controls.",
             ),
         ] {
-            let (_doc, _gist, steps, modal, tabs) =
+            let (_doc, _gist, steps, modals, tabs) =
                 compile_fixture(id, name, CardType::SPELL, desc);
             let scope = resolve_playthrough_scope(
                 &steps,
                 &tabs,
-                modal.as_ref(),
+                &modals,
                 tabs.first().map(|t| t.block_span),
                 (0, 0),
                 None,
-                None,
-                id,
             );
-            let desig = resolve_step_designations(&steps, &scope, modal.as_ref());
+            let desig = resolve_step_designations(&steps, &scope, modals.first());
             assert!(
                 !desig.show_board_seq_badges,
                 "{name} is single-step non-branching and must omit redundant board seq badges"
             );
-            assert!(desig.modal_tab_badges.is_empty());
+            assert!(desig.branch_header_badges.is_empty());
             assert_eq!(desig.entries.len(), 1);
             assert_eq!(desig.entries[0].1.badge.label.as_str(), "1");
             assert_eq!(desig.board_badge_for(0), None);
@@ -39215,7 +39742,7 @@ mod tests {
 
         // 2. Red-Eyes Dark Dragoon Effect ④: 4 sequential/simultaneous steps -> 1, 2, 3, 4.
         {
-            let (_doc, _gist, steps, modal, tabs) = compile_fixture(
+            let (_doc, _gist, steps, modals, tabs) = compile_fixture(
                 37818794,
                 "Red-Eyes Dark Dragoon",
                 CardType::MONSTER | CardType::FUSION | CardType::EFFECT,
@@ -39228,14 +39755,12 @@ mod tests {
             let scope = resolve_playthrough_scope(
                 &steps,
                 &tabs,
-                modal.as_ref(),
+                &modals,
                 Some(quick_tab.block_span),
                 (quick_tab.step_start, 1),
                 Some(quick_tab.step_start),
-                None,
-                37818794,
             );
-            let desig = resolve_step_designations(&steps, &scope, modal.as_ref());
+            let desig = resolve_step_designations(&steps, &scope, modals.first());
             assert!(desig.show_board_seq_badges);
             let labels: Vec<&str> = desig
                 .entries
@@ -39251,7 +39776,7 @@ mod tests {
 
         // 3. Number 90: Galaxy-Eyes Photon Lord Effect ③: disjunctive sibling choice -> 1A, 1B.
         {
-            let (_doc, _gist, steps, modal, tabs) = compile_fixture(
+            let (_doc, _gist, steps, modals, tabs) = compile_fixture(
                 8165596,
                 "Number 90: Galaxy-Eyes Photon Lord",
                 CardType::MONSTER | CardType::XYZ | CardType::EFFECT,
@@ -39261,14 +39786,12 @@ mod tests {
             let scope = resolve_playthrough_scope(
                 &steps,
                 &tabs,
-                modal.as_ref(),
+                &modals,
                 Some(search_tab.block_span),
                 (search_tab.step_start, 1),
                 Some(search_tab.step_start),
-                None,
-                8165596,
             );
-            let desig = resolve_step_designations(&steps, &scope, modal.as_ref());
+            let desig = resolve_step_designations(&steps, &scope, modals.first());
             assert!(desig.show_board_seq_badges);
             let labels: Vec<&str> = desig
                 .entries
@@ -39286,119 +39809,79 @@ mod tests {
                 .all(|(_, e)| e.badge.tone == SeqBadgeTone::ExclusiveBranch));
         }
 
-        // 4. Triple Tactics Talent (#25311006): ExclusiveChoice modal tabs 1A/1B/1C + per-branch badges.
+        // 4. Triple Tactics Talent (#25311006): ExclusiveChoice lays out ALL 3 branches simultaneously
+        //    with branch_header_badges ["1A", "1B", "1C"] and step badges ["1A", "1B", "1C", "2C"].
         {
-            let (_doc, _gist, steps, modal, tabs) = compile_fixture(
+            let (_doc, _gist, steps, modals, tabs) = compile_fixture(
                 25311006,
                 "Triple Tactics Talent",
                 CardType::SPELL,
                 "If your opponent has activated a monster effect during your Main Phase this turn: Activate 1 of these effects;\n● Draw 2 cards.\n● Take control of 1 monster your opponent controls until the End Phase.\n● Look at your opponent's hand, and choose 1 card from it to shuffle into the Deck.\nYou can only activate 1 \"Triple Tactics Talent\" per turn.",
             );
-            let group = modal.as_ref().expect("Triple Tactics Talent modal group");
+            let group = modals.first().expect("Triple Tactics Talent modal group");
             assert_eq!(group.mode, ModalBranchMode::ExclusiveChoice);
 
-            for (b_idx, expected_labels) in [
-                (0usize, vec!["1A"]),
-                (1usize, vec!["1B"]),
-                (2usize, vec!["1C", "2C"]),
-            ] {
-                let b_step = group.branches[b_idx].step_indices[0];
-                let scope = resolve_playthrough_scope(
-                    &steps,
-                    &tabs,
-                    Some(group),
-                    None,
-                    (b_step, 1),
-                    Some(b_step),
-                    Some((25311006, steps.len(), Some(b_idx))),
-                    25311006,
-                );
-                let desig = resolve_step_designations(&steps, &scope, Some(group));
-                assert!(
-                    desig.show_board_seq_badges,
-                    "ExclusiveChoice modal branch {b_idx} must show board branch badge even for 1-step branches"
-                );
-                let tab_labels: Vec<&str> = desig
-                    .modal_tab_badges
-                    .iter()
-                    .map(StepSeqLabel::as_str)
-                    .collect();
-                assert_eq!(tab_labels, vec!["1A", "1B", "1C"]);
-                let step_labels: Vec<&str> = desig
-                    .entries
-                    .iter()
-                    .map(|(_, e)| e.badge.label.as_str())
-                    .collect();
-                assert_eq!(step_labels, expected_labels);
-                assert!(desig
-                    .entries
-                    .iter()
-                    .all(|(_, e)| e.badge.tone == SeqBadgeTone::ExclusiveBranch));
-            }
+            let scope = resolve_playthrough_scope(&steps, &tabs, &modals, None, (0, 1), Some(0));
+            let desig = resolve_step_designations(&steps, &scope, Some(group));
+            assert!(desig.show_board_seq_badges);
+            let header_labels: Vec<&str> = desig
+                .branch_header_badges
+                .iter()
+                .map(StepSeqLabel::as_str)
+                .collect();
+            assert_eq!(header_labels, vec!["1A", "1B", "1C"]);
+            let step_labels: Vec<&str> = desig
+                .entries
+                .iter()
+                .map(|(_, e)| e.badge.label.as_str())
+                .collect();
+            assert_eq!(step_labels, vec!["1A", "1B", "1C", "2C"]);
+            assert!(desig
+                .entries
+                .iter()
+                .all(|(_, e)| e.badge.tone == SeqBadgeTone::ExclusiveBranch));
         }
 
-        // 5. A Bao A Qu (#4731783): shared Cost prefix (Step 1) + ExclusiveChoice tabs 2A/2B.
+        // 5. A Bao A Qu (#4731783): shared Cost prefix (Step 1) + ALL ExclusiveChoice branches 2A, 2B, 3B.
         {
-            let (_doc, _gist, steps, modal, tabs) = compile_fixture(
+            let (_doc, _gist, steps, modals, tabs) = compile_fixture(
                 4731783,
                 "A Bao A Qu, the Lightless Shadow",
                 CardType::MONSTER | CardType::LINK | CardType::EFFECT,
                 "2+ monsters, including a Fiend monster\nDuring the Main Phase (Quick Effect): You can discard 1 card, then activate 1 of these effects;\n● Destroy 1 card on the field.\n● Banish this card (until the End Phase), and if you do, Special Summon 1 LIGHT or DARK monster from your GY.\nDuring your Standby Phase: You can draw cards equal to the number of different Monster Types in your GY, then place cards from your hand on the bottom of the Deck in any order equal to the number of cards you drew. You can only use each effect of \"A Bao A Qu, the Lightless Shadow\" once per turn.",
             );
-            let group = modal.as_ref().expect("A Bao A Qu modal group");
+            let group = modals.first().expect("A Bao A Qu modal group");
             assert_eq!(group.mode, ModalBranchMode::ExclusiveChoice);
 
-            let scope_a = resolve_playthrough_scope(
+            let scope = resolve_playthrough_scope(
                 &steps,
                 &tabs,
-                Some(group),
+                &modals,
                 Some(tabs[0].block_span),
                 (tabs[0].step_start, 1),
                 Some(tabs[0].step_start),
-                Some((4731783, steps.len(), Some(0))),
-                4731783,
             );
-            let desig_a = resolve_step_designations(&steps, &scope_a, Some(group));
-            let tab_labels: Vec<&str> = desig_a
-                .modal_tab_badges
+            let desig = resolve_step_designations(&steps, &scope, Some(group));
+            let header_labels: Vec<&str> = desig
+                .branch_header_badges
                 .iter()
                 .map(StepSeqLabel::as_str)
                 .collect();
-            assert_eq!(tab_labels, vec!["2A", "2B"]);
-            let labels_a: Vec<&str> = desig_a
+            assert_eq!(header_labels, vec!["2A", "2B"]);
+            let labels: Vec<&str> = desig
                 .entries
                 .iter()
                 .map(|(_, e)| e.badge.label.as_str())
                 .collect();
-            assert_eq!(labels_a, vec!["1", "2A"]);
-            assert_eq!(desig_a.entries[0].1.badge.tone, SeqBadgeTone::CostOrTarget);
-            assert_eq!(
-                desig_a.entries[1].1.badge.tone,
-                SeqBadgeTone::ExclusiveBranch
-            );
-
-            let b1_step = group.branches[1].step_indices[0];
-            let scope_b = resolve_playthrough_scope(
-                &steps,
-                &tabs,
-                Some(group),
-                Some(tabs[0].block_span),
-                (b1_step, 1),
-                Some(b1_step),
-                Some((4731783, steps.len(), Some(1))),
-                4731783,
-            );
-            let desig_b = resolve_step_designations(&steps, &scope_b, Some(group));
-            let labels_b: Vec<&str> = desig_b
-                .entries
+            assert_eq!(labels, vec!["1", "2A", "2B", "3B"]);
+            assert_eq!(desig.entries[0].1.badge.tone, SeqBadgeTone::CostOrTarget);
+            assert!(desig.entries[1..]
                 .iter()
-                .map(|(_, e)| e.badge.label.as_str())
-                .collect();
-            assert_eq!(labels_b, vec!["1", "2B", "3B"]);
+                .all(|(_, e)| e.badge.tone == SeqBadgeTone::ExclusiveBranch));
         }
 
         // 6. ExclusiveChoice with leading_outer_indices + shared_prefix_indices + multi-branch display_indices:
-        //    modal_tab_badges and per-branch entry starts must stay 1:1 synced in every selection mode.
+        //    branch_header_badges and per-branch entry starts stay 1:1 synced across all branches.
         {
             let synthetic_steps: Vec<VisualStep> = (0..6)
                 .map(|idx| {
@@ -39438,93 +39921,58 @@ mod tests {
             };
 
             let make_synthetic_scope = |eff_start: usize,
-                                        eff_end: usize,
-                                        effective_branch: Option<usize>|
+                                        eff_end: usize|
              -> ResolvedPlaythroughScope {
-                let visible_step_indices = modal_with_leading.scoped_visible_step_indices(
-                    effective_branch,
-                    eff_start,
-                    eff_end,
-                );
+                let visible_step_indices: Vec<usize> = (eff_start..eff_end).collect();
                 let visible_frames: Vec<(usize, usize)> =
                     visible_step_indices.iter().map(|&i| (i, 1)).collect();
+                let visible_stops = build_visible_stops(&visible_frames, Some(&modal_with_leading));
                 ResolvedPlaythroughScope {
                     eff_start,
                     eff_end,
                     active_tab_idx: None,
-                    effective_branch,
-                    show_modal_tabs: true,
+                    active_modal_group_idx: Some(0),
                     visible_step_indices,
                     visible_frames,
+                    visible_stops,
                 }
             };
 
-            // 6a. Branch 0 selected with leading_outer_indices in scope [0..6):
-            //     pre-branch = dedup([0, 1] + [1]) = 2 steps -> tabs 3A/3B; Branch 0 starts at 3A.
-            let scope_b0 = make_synthetic_scope(0, 6, Some(0));
-            let desig_b0 =
-                resolve_step_designations(&synthetic_steps, &scope_b0, Some(&modal_with_leading));
-            let tabs_b0: Vec<&str> = desig_b0
-                .modal_tab_badges
+            // 6a. Full scope [0..6): pre-branch = dedup([0, 1] + [1]) = 2 steps -> headers 3A/3B;
+            //     Branch 0 gets 3A/4A, Branch 1 gets 3B, trailing gets 5.
+            let scope_all = make_synthetic_scope(0, 6);
+            let desig_all =
+                resolve_step_designations(&synthetic_steps, &scope_all, Some(&modal_with_leading));
+            let headers_all: Vec<&str> = desig_all
+                .branch_header_badges
                 .iter()
                 .map(StepSeqLabel::as_str)
                 .collect();
-            let labels_b0: Vec<&str> = desig_b0
-                .entries
-                .iter()
-                .map(|(_, e)| e.badge.label.as_str())
-                .collect();
-            assert_eq!(tabs_b0, vec!["3A", "3B"]);
-            assert_eq!(labels_b0, vec!["1", "2", "3A", "4A", "5"]);
-            assert_eq!(
-                desig_b0.entry_for(2).unwrap().badge.label,
-                desig_b0.modal_tab_badges[0]
-            );
-
-            // 6b. Branch 1 selected with leading_outer_indices in scope [0..6): Branch 1 starts at 3B.
-            let scope_b1 = make_synthetic_scope(0, 6, Some(1));
-            let desig_b1 =
-                resolve_step_designations(&synthetic_steps, &scope_b1, Some(&modal_with_leading));
-            let labels_b1: Vec<&str> = desig_b1
-                .entries
-                .iter()
-                .map(|(_, e)| e.badge.label.as_str())
-                .collect();
-            assert_eq!(labels_b1, vec!["1", "2", "3B", "4"]);
-            assert_eq!(
-                desig_b1.entry_for(4).unwrap().badge.label,
-                desig_b1.modal_tab_badges[1]
-            );
-
-            // 6c. effective_branch == None (multiple exclusive branches in display_indices):
-            //     each branch must start at branch_start_num (3A/4A and 3B), never monotonic 3A/4A/5B.
-            let scope_all = make_synthetic_scope(0, 6, None);
-            let desig_all =
-                resolve_step_designations(&synthetic_steps, &scope_all, Some(&modal_with_leading));
             let labels_all: Vec<&str> = desig_all
                 .entries
                 .iter()
                 .map(|(_, e)| e.badge.label.as_str())
                 .collect();
+            assert_eq!(headers_all, vec!["3A", "3B"]);
             assert_eq!(labels_all, vec!["1", "2", "3A", "4A", "3B", "5"]);
             assert_eq!(
                 desig_all.entry_for(2).unwrap().badge.label,
-                desig_all.modal_tab_badges[0]
+                desig_all.branch_header_badges[0]
             );
             assert_eq!(
                 desig_all.entry_for(4).unwrap().badge.label,
-                desig_all.modal_tab_badges[1]
+                desig_all.branch_header_badges[1]
             );
 
-            // 6d. Scoped to [1..5) (excluding leading outer step 0): pre-branch = [1] -> tabs 2A/2B.
-            let scope_narrow = make_synthetic_scope(1, 5, Some(1));
+            // 6b. Scoped to [1..5) (excluding leading outer step 0): pre-branch = [1] -> headers 2A/2B.
+            let scope_narrow = make_synthetic_scope(1, 5);
             let desig_narrow = resolve_step_designations(
                 &synthetic_steps,
                 &scope_narrow,
                 Some(&modal_with_leading),
             );
-            let tabs_narrow: Vec<&str> = desig_narrow
-                .modal_tab_badges
+            let headers_narrow: Vec<&str> = desig_narrow
+                .branch_header_badges
                 .iter()
                 .map(StepSeqLabel::as_str)
                 .collect();
@@ -39533,38 +39981,38 @@ mod tests {
                 .iter()
                 .map(|(_, e)| e.badge.label.as_str())
                 .collect();
-            assert_eq!(tabs_narrow, vec!["2A", "2B"]);
-            assert_eq!(labels_narrow, vec!["1", "2B"]);
+            assert_eq!(headers_narrow, vec!["2A", "2B"]);
+            assert_eq!(labels_narrow, vec!["1", "2A", "3A", "2B"]);
         }
 
         // 7. ModalBranchMode::SequentialBullets (Agave Dragon #11302671):
-        //    must emit empty modal_tab_badges and pure sequential 1, 2, 3, 4 (zero 1A/1B badges).
+        //    emits pure sequential 1, 2, 3, 4 (zero 1A/1B badges) with matching branch headers.
         {
-            let (_doc, _gist, steps, modal, tabs) = compile_fixture(
+            let (_doc, _gist, steps, modals, tabs) = compile_fixture(
                 11302671,
                 "Agave Dragon",
                 CardType::MONSTER | CardType::LINK | CardType::EFFECT,
                 "2+ monsters, except Tokens\nIf this card is Link Summoned: You can apply these effects in sequence, depending on the Types of monsters in the GYs (skip over any that do not apply). You can only use this effect of \"Agave Dragon\" once per turn.\n● Inflict 100 damage to your opponent for each Dragon.\n● Gain 200 LP for each Dinosaur.\n● All monsters your opponent currently controls lose 300 ATK for each Sea Serpent.\n● This card gains 400 ATK for each Wyrm.",
             );
-            let group = modal
-                .as_ref()
+            let group = modals
+                .first()
                 .expect("Agave Dragon SequentialBullets modal group");
             assert_eq!(group.mode, ModalBranchMode::SequentialBullets);
             let scope = resolve_playthrough_scope(
                 &steps,
                 &tabs,
-                Some(group),
+                &modals,
                 tabs.first().map(|t| t.block_span),
                 (0, 0),
                 None,
-                None,
-                11302671,
             );
             let desig = resolve_step_designations(&steps, &scope, Some(group));
-            assert!(
-                desig.modal_tab_badges.is_empty(),
-                "SequentialBullets must emit zero modal_tab_badges"
-            );
+            let header_labels: Vec<&str> = desig
+                .branch_header_badges
+                .iter()
+                .map(StepSeqLabel::as_str)
+                .collect();
+            assert_eq!(header_labels, vec!["1", "2", "3", "4"]);
             assert!(
                 desig.entries.len() >= 4,
                 "Agave Dragon must have 4 sequential bullet steps"
@@ -39581,6 +40029,35 @@ mod tests {
                 .map(|(_, e)| e.badge.label.as_str())
                 .collect();
             assert_eq!(labels, vec!["1", "2", "3", "4"]);
+        }
+
+        // 7b. ModalBranchMode::RngOutcome (Time Wizard #71625222):
+        //     shared Coin Toss is `1`, Heads is `2A`, Tails is `2B`/`3B` (mutually exclusive outcomes).
+        {
+            let (_doc, _gist, steps, modals, tabs) = compile_fixture(
+                71625222,
+                "Time Wizard",
+                CardType::MONSTER | CardType::EFFECT,
+                "Once per turn: You can toss a coin and call it. If you call it right, destroy all monsters your opponent controls. If you call it wrong, destroy as many monsters you control as possible, and if you do, take damage equal to half the total ATK those destroyed monsters had while face-up on the field.",
+            );
+            let group = modals.first().expect("Time Wizard RngOutcome modal group");
+            assert_eq!(group.mode, ModalBranchMode::RngOutcome);
+            let scope = resolve_playthrough_scope(&steps, &tabs, &modals, None, (0, 1), Some(0));
+            let desig = resolve_step_designations(&steps, &scope, Some(group));
+            let headers: Vec<&str> = desig
+                .branch_header_badges
+                .iter()
+                .map(StepSeqLabel::as_str)
+                .collect();
+            assert_eq!(headers, vec!["2A", "2B"]);
+            let labels: Vec<&str> = desig
+                .entries
+                .iter()
+                .map(|(_, e)| e.badge.label.as_str())
+                .collect();
+            assert_eq!(labels.first().copied(), Some("1"));
+            assert!(labels.contains(&"2A"), "Heads must get 2A: {labels:?}");
+            assert!(labels.contains(&"2B"), "Tails must get 2B: {labels:?}");
         }
 
         // 8. 0-step passive modal branches in ExclusiveChoice (with and without shared prefix).
@@ -39606,7 +40083,7 @@ mod tests {
             let passive_branch_group = ModalBranchGroup {
                 mode: ModalBranchMode::ExclusiveChoice,
                 header_label: "Choose 1",
-                block_span: None,
+                block_span: Some(Span::new(0, 100)),
                 leading_outer_indices: Vec::new(),
                 shared_prefix_indices: vec![0],
                 trailing_outer_indices: Vec::new(),
@@ -39624,56 +40101,35 @@ mod tests {
                 ],
             };
 
-            // Selecting 0-step passive Branch 0 with shared Cost prefix -> tabs 2A/2B, entries [1].
-            let vis0 = passive_branch_group.scoped_visible_step_indices(Some(0), 0, 2);
-            let scope0 = ResolvedPlaythroughScope {
+            let scope = ResolvedPlaythroughScope {
                 eff_start: 0,
                 eff_end: 2,
                 active_tab_idx: None,
-                effective_branch: Some(0),
-                show_modal_tabs: true,
-                visible_frames: vis0.iter().map(|&i| (i, 1)).collect(),
-                visible_step_indices: vis0,
+                active_modal_group_idx: Some(0),
+                visible_frames: vec![(0, 1), (1, 1)],
+                visible_step_indices: vec![0, 1],
+                visible_stops: build_visible_stops(&[(0, 1), (1, 1)], Some(&passive_branch_group)),
             };
-            let desig0 = resolve_step_designations(&steps, &scope0, Some(&passive_branch_group));
-            let tabs0: Vec<&str> = desig0
-                .modal_tab_badges
+            let desig = resolve_step_designations(&steps, &scope, Some(&passive_branch_group));
+            let headers: Vec<&str> = desig
+                .branch_header_badges
                 .iter()
                 .map(StepSeqLabel::as_str)
                 .collect();
-            let labels0: Vec<&str> = desig0
+            let labels: Vec<&str> = desig
                 .entries
                 .iter()
                 .map(|(_, e)| e.badge.label.as_str())
                 .collect();
-            assert_eq!(tabs0, vec!["2A", "2B"]);
-            assert_eq!(labels0, vec!["1"]);
-            assert!(desig0.show_board_seq_badges);
-
-            // Selecting active Branch 1 -> entries [1, 2B] matching modal_tab_badges[1] == 2B.
-            let vis1 = passive_branch_group.scoped_visible_step_indices(Some(1), 0, 2);
-            let scope1 = ResolvedPlaythroughScope {
-                eff_start: 0,
-                eff_end: 2,
-                active_tab_idx: None,
-                effective_branch: Some(1),
-                show_modal_tabs: true,
-                visible_frames: vis1.iter().map(|&i| (i, 1)).collect(),
-                visible_step_indices: vis1,
-            };
-            let desig1 = resolve_step_designations(&steps, &scope1, Some(&passive_branch_group));
-            let labels1: Vec<&str> = desig1
-                .entries
-                .iter()
-                .map(|(_, e)| e.badge.label.as_str())
-                .collect();
-            assert_eq!(labels1, vec!["1", "2B"]);
+            assert_eq!(headers, vec!["2A", "2B"]);
+            assert_eq!(labels, vec!["1", "2B"]);
             assert_eq!(
-                desig1.entry_for(1).unwrap().badge.label,
-                desig1.modal_tab_badges[1]
+                desig.entry_for(1).unwrap().badge.label,
+                desig.branch_header_badges[1]
             );
+            assert!(desig.show_board_seq_badges);
 
-            // 0-step passive branch with NO shared prefix -> tabs 1A/1B, passive branch has 0 entries.
+            // 0-step passive branch with NO shared prefix -> headers 1A/1B, active branch gets 1B.
             let no_prefix_group = ModalBranchGroup {
                 shared_prefix_indices: Vec::new(),
                 branches: vec![
@@ -39690,33 +40146,32 @@ mod tests {
                 ],
                 ..passive_branch_group
             };
-            let vis_empty = no_prefix_group.scoped_visible_step_indices(Some(0), 1, 2);
-            let scope_empty = ResolvedPlaythroughScope {
+            let scope_no_prefix = ResolvedPlaythroughScope {
                 eff_start: 1,
                 eff_end: 2,
                 active_tab_idx: None,
-                effective_branch: Some(0),
-                show_modal_tabs: true,
-                visible_frames: Vec::new(),
-                visible_step_indices: vis_empty,
+                active_modal_group_idx: Some(0),
+                visible_frames: vec![(1, 1)],
+                visible_step_indices: vec![1],
+                visible_stops: build_visible_stops(&[(1, 1)], Some(&no_prefix_group)),
             };
-            let desig_empty =
-                resolve_step_designations(&steps, &scope_empty, Some(&no_prefix_group));
-            assert!(desig_empty.entries.is_empty());
+            let desig_np =
+                resolve_step_designations(&steps, &scope_no_prefix, Some(&no_prefix_group));
             assert_eq!(
-                desig_empty
-                    .modal_tab_badges
+                desig_np
+                    .branch_header_badges
                     .iter()
                     .map(StepSeqLabel::as_str)
                     .collect::<Vec<_>>(),
                 vec!["1A", "1B"]
             );
+            assert_eq!(desig_np.entry_for(1).unwrap().badge.label.as_str(), "1B");
         }
 
         // 9. Hidden paired TemporaryBanishReturn (S:P Little Knight Effect ②):
         //    must be excluded from entries (and from pre-branch modal count) so numbering has no gap.
         {
-            let (_doc, _gist, steps, modal, tabs) = compile_fixture(
+            let (_doc, _gist, steps, modals, tabs) = compile_fixture(
                 29301450,
                 "S:P Little Knight",
                 CardType::MONSTER | CardType::LINK | CardType::EFFECT,
@@ -39729,12 +40184,10 @@ mod tests {
             let scope = resolve_playthrough_scope(
                 &steps,
                 &tabs,
-                modal.as_ref(),
+                &modals,
                 Some(quick_tab.block_span),
                 (quick_tab.step_start, 1),
                 Some(quick_tab.step_start),
-                None,
-                29301450,
             );
             let hidden_return_count = scope
                 .visible_step_indices
@@ -39745,7 +40198,7 @@ mod tests {
                 hidden_return_count, 1,
                 "S:P Little Knight Effect ② raw visible steps must include 1 paired TemporaryBanishReturn"
             );
-            let desig = resolve_step_designations(&steps, &scope, modal.as_ref());
+            let desig = resolve_step_designations(&steps, &scope, modals.first());
             assert_eq!(
                 desig.entries.len(),
                 scope.visible_step_indices.len() - hidden_return_count,
@@ -39765,7 +40218,7 @@ mod tests {
             assert_eq!(labels, vec!["1", "2", "3"]);
 
             // 9b. Hidden paired TemporaryBanishReturn inside an ExclusiveChoice pre-branch prefix
-            //     must also be excluded from `branch_start_num` so modal tabs stay 1:1 synced.
+            //     must also be excluded from `branch_start_num` so branch headers stay 1:1 synced.
             let mut tb_out = make_step(
                 StepTiming::Cost,
                 ActionKind::Move,
@@ -39821,19 +40274,19 @@ mod tests {
                     },
                 ],
             };
+            let tb_frames = vec![(0, 2), (2, 1), (3, 1)];
             let tb_scope = ResolvedPlaythroughScope {
                 eff_start: 0,
                 eff_end: 4,
                 active_tab_idx: None,
-                effective_branch: Some(0),
-                show_modal_tabs: true,
-                visible_step_indices: vec![0, 1, 2],
-                // Frame (0, 2) pairs step 0 (TemporaryBanishUntilEndPhase) + step 1 (TemporaryBanishReturn)
-                visible_frames: vec![(0, 2), (2, 1)],
+                active_modal_group_idx: Some(0),
+                visible_step_indices: vec![0, 1, 2, 3],
+                visible_stops: build_visible_stops(&tb_frames, Some(&tb_modal)),
+                visible_frames: tb_frames,
             };
             let tb_desig = resolve_step_designations(&tb_steps, &tb_scope, Some(&tb_modal));
-            let tb_tabs: Vec<&str> = tb_desig
-                .modal_tab_badges
+            let tb_headers: Vec<&str> = tb_desig
+                .branch_header_badges
                 .iter()
                 .map(StepSeqLabel::as_str)
                 .collect();
@@ -39842,8 +40295,8 @@ mod tests {
                 .iter()
                 .map(|(_, e)| e.badge.label.as_str())
                 .collect();
-            assert_eq!(tb_tabs, vec!["2A", "2B"]);
-            assert_eq!(tb_labels, vec!["1", "2A"]);
+            assert_eq!(tb_headers, vec!["2A", "2B"]);
+            assert_eq!(tb_labels, vec!["1", "2A", "2B"]);
         }
     }
 
@@ -40018,29 +40471,34 @@ mod tests {
                     release_date: 0,
                 };
                 let gist = extract_card_gist(&card, &doc, &steps);
-                let modal = extract_modal_branch_group(Some(&doc), &steps);
+                let modals = extract_modal_branch_groups(Some(&doc), &steps);
                 let tabs = derive_actionable_effect_tabs_with_auras(
                     Some(&doc),
                     Some(&gist),
                     &steps,
                     Some(ct),
                     None,
-                    modal.as_ref(),
+                    &modals,
                 );
                 let span = tabs.get(tab_idx).map(|t| t.block_span);
-                let stored = branch_choice.map(|b| (id, steps.len(), Some(b)));
-                let scope = resolve_playthrough_scope(
-                    &steps,
-                    &tabs,
-                    modal.as_ref(),
-                    span,
-                    (0, 0),
-                    None,
-                    stored,
-                    id,
-                );
-                let desig = resolve_step_designations(&steps, &scope, modal.as_ref());
-                let (range_start, range_count) = scope.visible_frames[frame_idx];
+                let scope = resolve_playthrough_scope(&steps, &tabs, &modals, span, (0, 0), None);
+                let active_modal = scope.active_modal_group_idx.and_then(|i| modals.get(i));
+                let desig = resolve_step_designations(&steps, &scope, active_modal);
+                let (range_start, range_count) = match (branch_choice, active_modal) {
+                    (Some(b_idx), Some(group)) => {
+                        let b_frames: Vec<(usize, usize)> = scope
+                            .visible_frames
+                            .iter()
+                            .copied()
+                            .filter(|&(s, _)| {
+                                group.shared_prefix_indices.contains(&s)
+                                    || group.branch_owning_step(s) == Some(b_idx)
+                            })
+                            .collect();
+                        b_frames[frame_idx]
+                    }
+                    _ => scope.visible_frames[frame_idx],
+                };
                 let starts = collect_effect_step_starts(&doc);
                 let all_flags = resolve_chain_link_step_flags(&[], &steps);
                 let ov = build_board_overlays_with_context_and_flags(
@@ -40215,7 +40673,7 @@ mod tests {
                         },
                     },
                 )],
-                modal_tab_badges: Vec::new(),
+                branch_header_badges: Vec::new(),
                 show_board_seq_badges: false,
             };
             let conj_ov = build_board_overlays_with_context_and_flags(
@@ -40397,7 +40855,7 @@ mod tests {
             let is_playing = use_signal(|| false);
             let active_effect_span = use_signal(|| props.initial_span);
             let branch_step_filter = use_signal(|| None::<Rc<[usize]>>);
-            let modal_branch_choice = use_signal(|| None::<ModalBranchSelection>);
+            let active_passive_bullet = use_signal(|| None::<PassiveBulletSelection>);
             let effect_starts = collect_effect_step_starts(&props.doc);
 
             rsx! {
@@ -40418,7 +40876,7 @@ mod tests {
                     board_meta: Some(Rc::clone(&props.meta)),
                     active_effect_span: Some(active_effect_span),
                     branch_step_filter: Some(branch_step_filter),
-                    modal_branch_choice: Some(modal_branch_choice),
+                    active_passive_bullet: Some(active_passive_bullet),
                 }
             }
         }
@@ -40449,7 +40907,8 @@ mod tests {
                     release_date: 0,
                 };
                 let gist = Rc::new(extract_card_gist(&card, &doc, &steps));
-                let modal = extract_modal_branch_group(Some(&doc), &steps).map(Rc::new);
+                let modals: Rc<[ModalBranchGroup]> =
+                    Rc::from(extract_modal_branch_groups(Some(&doc), &steps));
                 let tabs: Rc<[ActionableEffectTab]> =
                     Rc::from(derive_actionable_effect_tabs_with_auras(
                         Some(&doc),
@@ -40457,23 +40916,15 @@ mod tests {
                         &steps,
                         Some(ct),
                         None,
-                        modal.as_deref(),
+                        &modals,
                     ));
                 let span = tabs.get(tab_idx).map(|t| t.block_span);
-                let scope = resolve_playthrough_scope(
-                    &steps,
-                    &tabs,
-                    modal.as_deref(),
-                    span,
-                    (0, 0),
-                    None,
-                    None,
-                    id,
-                );
+                let scope = resolve_playthrough_scope(&steps, &tabs, &modals, span, (0, 0), None);
                 let initial_range = scope.visible_frames[frame_idx];
                 let meta = Rc::new(CachedBoardMeta {
-                    modal_group: modal,
+                    modal_groups: modals,
                     actionable_tabs: tabs,
+                    passive_branch_auras: Rc::from([]),
                 });
                 let mut vdom = VirtualDom::new_with_props(
                     SeqVdomHarness,
@@ -40525,7 +40976,8 @@ mod tests {
             );
         }
 
-        // 2. Triple Tactics Talent: #modal-branch-tabs 1A/1B/1C + #visual-steps-list 1A + #duel-board-svg 1A
+        // 2. Triple Tactics Talent: NO #modal-branch-tabs; ALL 3 branches laid out visibly in
+        //    #visual-steps-list with 1A/1B/1C headers, 1A/1B/1C/2C step cards, and 1A on #duel-board-svg.
         {
             let dom = render_board(
                 25311006,
@@ -40536,10 +40988,24 @@ mod tests {
                 0,
             );
             let svg_id = dom.find_by_attr(0, "id", Some("duel-board-svg"))[0];
-            let tabs_id = dom.find_by_attr(0, "id", Some("modal-branch-tabs"))[0];
+            assert!(
+                dom.find_by_attr(0, "id", Some("modal-branch-tabs"))
+                    .is_empty(),
+                "Triple Tactics Talent must NEVER render #modal-branch-tabs"
+            );
             let list_id = dom.find_by_attr(0, "id", Some("visual-steps-list"))[0];
-            assert_eq!(collect_badges_under(&dom, tabs_id), vec!["1A", "1B", "1C"]);
-            assert_eq!(collect_badges_under(&dom, list_id), vec!["1A"]);
+            let branch_headers: Vec<&str> = dom
+                .find_by_class(list_id, "modal-branch-section")
+                .into_iter()
+                .filter_map(|nid| dom.attr(nid, "data-branch-badge"))
+                .collect();
+            assert_eq!(branch_headers, vec!["1A", "1B", "1C"]);
+            let step_seqs: Vec<&str> = dom
+                .find_by_attr(list_id, "data-step-idx", None)
+                .into_iter()
+                .filter_map(|nid| dom.attr(nid, "data-step-seq"))
+                .collect();
+            assert_eq!(step_seqs, vec!["1A", "1B", "1C", "2C"]);
             assert_eq!(collect_badges_under(&dom, svg_id), vec!["1A"]);
         }
 
@@ -40940,7 +41406,7 @@ mod tests {
             let is_playing = use_signal(|| false);
             let active_effect_span = use_signal(|| None::<Span>);
             let branch_step_filter = use_signal(|| None::<Rc<[usize]>>);
-            let modal_branch_choice = use_signal(|| None::<ModalBranchSelection>);
+            let active_passive_bullet = use_signal(|| None::<PassiveBulletSelection>);
 
             rsx! {
                 DuelBoardView {
@@ -40957,7 +41423,7 @@ mod tests {
                     board_meta: Some(Rc::clone(&props.meta)),
                     active_effect_span: Some(active_effect_span),
                     branch_step_filter: Some(branch_step_filter),
-                    modal_branch_choice: Some(modal_branch_choice),
+                    active_passive_bullet: Some(active_passive_bullet),
                     div {}
                 }
             }
@@ -40968,12 +41434,15 @@ mod tests {
             let doc_rc = Rc::new(doc);
             let gist_rc = Rc::new(gist);
             let steps_rc: Rc<[VisualStep]> = Rc::from(steps_vec.into_boxed_slice());
+            let modals_rc: Rc<[ModalBranchGroup]> =
+                Rc::from(extract_modal_branch_groups(Some(&doc_rc), &steps_rc));
             let meta_rc = Rc::new(CachedBoardMeta {
-                modal_group: extract_modal_branch_group(Some(&doc_rc), &steps_rc).map(Rc::new),
                 actionable_tabs: Rc::from(
-                    derive_actionable_effect_tabs(Some(&gist_rc), steps_rc.len(), None)
+                    derive_actionable_effect_tabs(Some(&gist_rc), steps_rc.len(), &modals_rc)
                         .into_boxed_slice(),
                 ),
+                modal_groups: modals_rc,
+                passive_branch_auras: Rc::from([]),
             });
             let mut vdom = VirtualDom::new_with_props(
                 TabDomHarness,
@@ -40992,32 +41461,37 @@ mod tests {
             dom
         };
 
-        let modal_tab_branch_indices = |dom: &TestDom| -> Vec<String> {
-            let tabs_root = dom
-                .find_by_attr(0, "id", Some("modal-branch-tabs"))
+        let laid_out_branch_entry_indices = |dom: &TestDom| -> Vec<String> {
+            assert!(
+                dom.find_by_attr(0, "id", Some("modal-branch-tabs"))
+                    .is_empty(),
+                "#modal-branch-tabs must NEVER be rendered"
+            );
+            let list_root = dom
+                .find_by_attr(0, "id", Some("visual-steps-list"))
                 .into_iter()
                 .next()
-                .expect("#modal-branch-tabs must be rendered");
-            dom.find_by_attr(tabs_root, "role", Some("tab"))
+                .expect("#visual-steps-list must be rendered");
+            dom.find_by_attr(list_root, "data-branch-entry", Some("true"))
                 .into_iter()
                 .map(|id| {
                     dom.attr(id, "data-branch-idx")
-                        .expect("modal tab button must expose data-branch-idx")
+                        .expect("laid-out branch entry must expose data-branch-idx")
                         .to_string()
                 })
                 .collect()
         };
 
-        // 1. Triple Tactics Talent (ExclusiveChoice, 3 branches): 3 rendered tabs -> "0", "1", "2"
+        // 1. Triple Tactics Talent (ExclusiveChoice, 3 branches): 3 laid-out branch entries -> "0", "1", "2"
         let ttt_dom = render_board(
             25311006,
             "Triple Tactics Talent",
             CardType::SPELL,
             "If your opponent has activated a monster effect during your Main Phase this turn: Activate 1 of these effects;\n● Draw 2 cards.\n● Take control of 1 monster your opponent controls until the End Phase.\n● Look at your opponent's hand, and choose 1 card from it to shuffle into the Deck.\nYou can only activate 1 \"Triple Tactics Talent\" per turn.",
         );
-        assert_eq!(modal_tab_branch_indices(&ttt_dom), vec!["0", "1", "2"]);
+        assert_eq!(laid_out_branch_entry_indices(&ttt_dom), vec!["0", "1", "2"]);
 
-        // 2. Agave Dragon (SequentialBullets, 4 bullets): 5 rendered tabs -> "all", "0".."3"
+        // 2. Agave Dragon (SequentialBullets, 4 bullets): 4 laid-out branch entries -> "0".."3"
         let agave_dom = render_board(
             18319762,
             "Agave Dragon",
@@ -41025,18 +41499,18 @@ mod tests {
             "2+ monsters, except Tokens\nIf this card is Link Summoned: You can apply these effects in sequence, depending on the Types of monsters in the GYs (skip over any that do not apply). You can only use this effect of \"Agave Dragon\" once per turn.\n● Inflict 100 damage to your opponent for each Dragon.\n● Gain 200 LP for each Dinosaur.\n● All monsters your opponent currently controls lose 300 ATK for each Sea Serpent.\n● This card gains 400 ATK for each Wyrm.",
         );
         assert_eq!(
-            modal_tab_branch_indices(&agave_dom),
-            vec!["all", "0", "1", "2", "3"]
+            laid_out_branch_entry_indices(&agave_dom),
+            vec!["0", "1", "2", "3"]
         );
 
-        // 3. Time Wizard (RngOutcome, 2 outcomes): 2 rendered tabs -> "0", "1"
+        // 3. Time Wizard (RngOutcome, 2 outcomes): 2 laid-out branch entries -> "0", "1"
         let tw_dom = render_board(
             71625222,
             "Time Wizard",
             CardType::MONSTER | CardType::EFFECT,
             "Once per turn: You can toss a coin and call it. If you call it right, destroy all monsters your opponent controls. If you call it wrong, destroy as many monsters you control as possible, and if you do, take damage equal to half the total ATK those destroyed monsters had while face-up on the field.",
         );
-        assert_eq!(modal_tab_branch_indices(&tw_dom), vec!["0", "1"]);
+        assert_eq!(laid_out_branch_entry_indices(&tw_dom), vec!["0", "1"]);
 
         // 4. Red-Eyes Dark Dragoon (multi-effect non-modal): no #modal-branch-tabs,
         //    #effect-accordion renders 4 button.effect-accordion-header tabs for Shift+1..4 fallback.
@@ -41238,6 +41712,8 @@ mod tests {
         use dioxus::dioxus_core::VirtualDom;
         use std::cell::RefCell;
 
+        type CrossEffectCycleStop = (usize, Option<(usize, usize)>, Option<(Span, usize)>);
+
         // Helper that simulates repeated cross-effect stepping on a compiled multi-effect card and
         // verifies ALL effects (including 0-step passives) are visited in order, exact reverse
         // traversal, and agreement with `step_across_effects`.
@@ -41245,56 +41721,40 @@ mod tests {
             name: &str,
             desc: &str,
             card_type: CardType,
-            card_id: u32,
-            forced_branch: Option<Option<usize>>,
-        ) -> Vec<(usize, Option<(usize, usize)>)> {
+        ) -> Vec<CrossEffectCycleStop> {
             let (doc, gist, steps) = compile_with_gist(name, desc, card_type);
-            let modal_group = extract_modal_branch_group(Some(&doc), &steps);
-            let tabs =
-                derive_actionable_effect_tabs(Some(&gist), steps.len(), modal_group.as_ref());
+            let modal_groups = extract_modal_branch_groups(Some(&doc), &steps);
+            let tabs = derive_actionable_effect_tabs(Some(&gist), steps.len(), &modal_groups);
             assert!(
                 tabs.len() >= 2,
                 "{name} must produce >= 2 actionable_tabs, got {}",
                 tabs.len()
             );
 
-            let stored_branch: Option<ModalBranchSelection> =
-                forced_branch.map(|b| (card_id, steps.len(), b));
-
-            // Expected stop count = sum(max(1, frames_in_tab_i)) across ALL tabs.
-            let frame_counts: Vec<usize> = tabs
+            // Expected stop count = sum(max(1, stops_in_tab_i)) across ALL tabs (including all
+            // laid-out modal branches and passive branch stops!).
+            let stop_counts: Vec<usize> = tabs
                 .iter()
                 .map(|tab| {
-                    resolve_tab_navigation_frames(
-                        &steps,
-                        tab,
-                        modal_group.as_ref(),
-                        stored_branch,
-                        card_id,
-                    )
-                    .1
-                    .len()
+                    resolve_tab_navigation_stops(&steps, tab, &modal_groups)
+                        .1
+                        .len()
                 })
                 .collect();
-            let expected_total_stops: usize = frame_counts.iter().map(|&c| c.max(1)).sum();
+            let expected_total_stops: usize = stop_counts.iter().map(|&c| c.max(1)).sum();
 
-            // Start on Effect 0 (whether passive or step-bearing).
+            // Start on Effect 0's first stop (whether passive, passive branch, or step-bearing).
             let mut active_span = Some(tabs[0].block_span);
-            let init_scope = resolve_playthrough_scope(
-                &steps,
-                &tabs,
-                modal_group.as_ref(),
-                active_span,
-                (0, 0),
-                None,
-                stored_branch,
-                card_id,
-            );
-            let mut active_frame: Option<(usize, usize)> =
-                init_scope.visible_frames.first().copied();
+            let init_scope =
+                resolve_playthrough_scope(&steps, &tabs, &modal_groups, active_span, (0, 0), None);
+            let (mut active_frame, mut active_passive) = init_scope
+                .visible_stops
+                .first()
+                .copied()
+                .map_or((None, None), stop_to_selection);
             let mut active_idx: Option<usize> = active_frame.map(|(s, _)| s);
 
-            let start_state = (0usize, active_frame);
+            let start_state = (0usize, active_frame, active_passive);
             let mut visited = vec![start_state];
 
             // Advance forward until we wrap back to Effect 0's start_state.
@@ -41302,12 +41762,10 @@ mod tests {
                 let scope = resolve_playthrough_scope(
                     &steps,
                     &tabs,
-                    modal_group.as_ref(),
+                    &modal_groups,
                     active_span,
                     active_frame.unwrap_or((0, 0)),
                     active_idx,
-                    stored_branch,
-                    card_id,
                 );
                 assert!(
                     has_any_navigable_board_step(&tabs, &scope),
@@ -41316,18 +41774,18 @@ mod tests {
                 let target = resolve_cross_effect_step_target(
                     &steps,
                     &tabs,
-                    modal_group.as_ref(),
+                    &modal_groups,
                     &scope,
-                    stored_branch,
-                    card_id,
-                    active_frame.map_or(0, |(s, _)| s),
+                    active_frame.map(|(s, _)| s),
+                    active_passive,
                     StepNavDirection::Next,
                 )
                 .expect("cross-effect Next must resolve");
                 active_span = target.effect_span;
                 active_frame = target.frame;
+                active_passive = target.passive_bullet;
                 active_idx = active_frame.map(|(s, _)| s);
-                let state = (target.tab_idx.unwrap(), active_frame);
+                let state = (target.tab_idx.unwrap(), active_frame, active_passive);
                 if state == start_state {
                     break;
                 }
@@ -41337,13 +41795,13 @@ mod tests {
             assert_eq!(
                 visited.len(),
                 expected_total_stops,
-                "{name}: forward cycle length must equal sum(max(1, frames_i)), frame_counts={frame_counts:?}, visited={visited:?}"
+                "{name}: forward cycle length must equal sum(max(1, stops_i)), stop_counts={stop_counts:?}, visited={visited:?}"
             );
 
             // Must visit EVERY effect tab 0..tabs.len() in non-decreasing order (including 0-step passives).
             let visited_effect_order: Vec<usize> = {
                 let mut deduped = Vec::new();
-                for &(t, _) in &visited {
+                for &(t, _, _) in &visited {
                     if deduped.last().copied() != Some(t) {
                         deduped.push(t);
                     }
@@ -41362,31 +41820,28 @@ mod tests {
                 let scope = resolve_playthrough_scope(
                     &steps,
                     &tabs,
-                    modal_group.as_ref(),
+                    &modal_groups,
                     active_span,
                     active_frame.unwrap_or((0, 0)),
                     active_idx,
-                    stored_branch,
-                    card_id,
                 );
                 let target = resolve_cross_effect_step_target(
                     &steps,
                     &tabs,
-                    modal_group.as_ref(),
+                    &modal_groups,
                     &scope,
-                    stored_branch,
-                    card_id,
-                    active_frame.map_or(0, |(s, _)| s),
+                    active_frame.map(|(s, _)| s),
+                    active_passive,
                     StepNavDirection::Prev,
                 )
                 .expect("cross-effect Prev must resolve");
                 active_span = target.effect_span;
                 active_frame = target.frame;
+                active_passive = target.passive_bullet;
                 active_idx = active_frame.map(|(s, _)| s);
-                rev_visited.push((target.tab_idx.unwrap(), active_frame));
+                rev_visited.push((target.tab_idx.unwrap(), active_frame, active_passive));
             }
-            let expected_rev: Vec<(usize, Option<(usize, usize)>)> =
-                visited.iter().copied().rev().collect();
+            let expected_rev: Vec<CrossEffectCycleStop> = visited.iter().copied().rev().collect();
             assert_eq!(
                 rev_visited, expected_rev,
                 "{name}: backward cross-effect cycle must be exact reverse of forward cycle"
@@ -41401,17 +41856,15 @@ mod tests {
             "Red-Eyes Dark Dragoon",
             dragoon_desc,
             CardType::MONSTER | CardType::FUSION | CardType::EFFECT,
-            37818794,
-            None,
         );
         assert_eq!(
             dragoon_visited[0],
-            (0, None),
+            (0, None, None),
             "Dragoon must visit passive Effect ①"
         );
         assert_eq!(
             dragoon_visited[1],
-            (1, None),
+            (1, None, None),
             "Dragoon must visit passive Effect ②"
         );
         assert_eq!(dragoon_visited[2].0, 2, "Dragoon must visit Effect ③");
@@ -41423,46 +41876,34 @@ mod tests {
         );
         assert!(dragoon_visited.last().unwrap().1.is_some());
 
-        // B. Dingirsu, the Orcust of the Evening Star (0-step Inherent + modal On Summon + Continuous)
+        // B. Dingirsu, the Orcust of the Evening Star: visits BOTH modal branches (Send AND Attach)
+        //    in one single cross-effect cycle without needing to switch any tab!
         let dingirsu_desc = "2 Level 8 monsters\nYou can only Special Summon \"Dingirsu, the Orcust of the Evening Star(s)\" once per turn. You can also Xyz Summon this card by using an \"Orcust\" Link Monster you control as material. If this card is Special Summoned: You can activate 1 of these effects;\n● Send 1 card your opponent controls to the GY.\n● Attach 1 of your banished Machine monsters to this card as material.\nIf a card(s) you control would be destroyed by battle or card effect, you can detach 1 material from this card instead.";
-        let ding_b0 = assert_card_cross_effect_cycle(
-            "Dingirsu (Branch 0)",
+        let ding_visited = assert_card_cross_effect_cycle(
+            "Dingirsu",
             dingirsu_desc,
             CardType::MONSTER | CardType::XYZ | CardType::EFFECT,
-            93854893,
-            Some(Some(0)),
         );
-        let ding_b1 = assert_card_cross_effect_cycle(
-            "Dingirsu (Branch 1)",
-            dingirsu_desc,
-            CardType::MONSTER | CardType::XYZ | CardType::EFFECT,
-            93854893,
-            Some(Some(1)),
-        );
-        assert_ne!(
-            ding_b0, ding_b1,
-            "Switching Dingirsu's modal branch must visit that branch's step during cross-effect cycling"
+        let ding_modal_stops = ding_visited
+            .iter()
+            .filter(|&&(tab_idx, frame, _)| tab_idx == 1 && frame.is_some())
+            .count();
+        assert!(
+            ding_modal_stops >= 2,
+            "Dingirsu cross-effect cycling must visit BOTH modal branches (Send & Attach), got {ding_visited:?}"
         );
 
-        // C. Dragonroid (Effect ① GY + Effect ② modal Search [2 steps] vs Chain Protection [1 step])
+        // C. Dragonroid (Effect ① GY + Effect ② Discard + Search branch + 0-step Chain Protection passive branch):
+        //    cross-effect cycling visits Discard, Search, AND the passive bullet stop!
         let dragonroid_desc = "Once per turn, if this card is in your GY: You can make this card become a Dragon monster while in the GY, until the end of this turn. You can discard this card, then activate 1 of these effects;\n● Add 1 non-WIND \"roid\" monster from your Deck to your hand.\n● This turn, the activation of your cards and effects that include an effect that Fusion Summons a Fusion Monster cannot be negated, also your opponent cannot activate cards or effects when a monster is Fusion Summoned this way.\nYou can only use this effect of \"Dragonroid\" once per turn.";
-        let drag_b0 = assert_card_cross_effect_cycle(
-            "Dragonroid (Branch 0)",
+        let drag_visited = assert_card_cross_effect_cycle(
+            "Dragonroid",
             dragonroid_desc,
             CardType::MONSTER | CardType::EFFECT,
-            9069157,
-            Some(Some(0)),
-        );
-        let drag_b1 = assert_card_cross_effect_cycle(
-            "Dragonroid (Branch 1)",
-            dragonroid_desc,
-            CardType::MONSTER | CardType::EFFECT,
-            9069157,
-            Some(Some(1)),
         );
         assert!(
-            drag_b0.len() > drag_b1.len(),
-            "Dragonroid Branch 0 (Discard + Search) must have more frames than Branch 1 (Discard only)"
+            drag_visited.iter().any(|&(_, _, passive)| passive.is_some()),
+            "Dragonroid cross-effect cycling must visit its 0-step passive modal branch stop: {drag_visited:?}"
         );
 
         // D. All-passive multi-effect card (0 visual steps, >= 2 passive effects):
@@ -41478,7 +41919,7 @@ mod tests {
             "Field Barrier expected 0 visual steps for all-passive multi-effect test, got {}",
             fb_steps.len()
         );
-        let fb_tabs = derive_actionable_effect_tabs(Some(&fb_gist), fb_steps.len(), None);
+        let fb_tabs = derive_actionable_effect_tabs(Some(&fb_gist), fb_steps.len(), &[]);
         assert!(
             fb_tabs.len() >= 2,
             "Field Barrier must have >= 2 passive effect tabs, got {}",
@@ -41488,33 +41929,22 @@ mod tests {
             "Field Barrier",
             field_barrier_desc,
             CardType::SPELL | CardType::CONTINUOUS,
-            7153114,
-            None,
         );
         assert_eq!(fb_visited.len(), fb_tabs.len());
         assert!(
-            fb_visited.iter().all(|(_, f)| f.is_none()),
+            fb_visited.iter().all(|(_, f, _)| f.is_none()),
             "All-passive multi-effect card must cycle cleanly across every passive tab with frame = None"
         );
 
         // E. Single-effect boundary contracts: 0-step passive & 1-step disable Prev/Next;
-        // multi-step single-effect enables Prev/Next and cycles all frames.
+        // multi-step single-effect (Ash Blossom) & mixed modal (Crusadia Testament) enable Prev/Next.
         let (_bs_doc, bs_gist, bs_steps) = compile_with_gist(
             "Barrier Statue of the Stormwinds",
             "Neither player can Special Summon monsters, except WIND monsters.",
             CardType::MONSTER | CardType::EFFECT,
         );
-        let bs_tabs = derive_actionable_effect_tabs(Some(&bs_gist), bs_steps.len(), None);
-        let bs_scope = resolve_playthrough_scope(
-            &bs_steps,
-            &bs_tabs,
-            None,
-            None,
-            (0, 0),
-            None,
-            None,
-            73356503,
-        );
+        let bs_tabs = derive_actionable_effect_tabs(Some(&bs_gist), bs_steps.len(), &[]);
+        let bs_scope = resolve_playthrough_scope(&bs_steps, &bs_tabs, &[], None, (0, 0), None);
         assert_eq!(bs_tabs.len(), 1);
         assert!(bs_steps.is_empty());
         assert!(
@@ -41525,11 +41955,10 @@ mod tests {
             resolve_cross_effect_step_target(
                 &bs_steps,
                 &bs_tabs,
-                None,
+                &[],
                 &bs_scope,
                 None,
-                73356503,
-                0,
+                None,
                 StepNavDirection::Next
             ),
             None
@@ -41537,17 +41966,8 @@ mod tests {
 
         let (_pg_doc, pg_gist, pg_steps) =
             compile_with_gist("Pot of Greed", "Draw 2 cards.", CardType::SPELL);
-        let pg_tabs = derive_actionable_effect_tabs(Some(&pg_gist), pg_steps.len(), None);
-        let pg_scope = resolve_playthrough_scope(
-            &pg_steps,
-            &pg_tabs,
-            None,
-            None,
-            (0, 1),
-            Some(0),
-            None,
-            55144522,
-        );
+        let pg_tabs = derive_actionable_effect_tabs(Some(&pg_gist), pg_steps.len(), &[]);
+        let pg_scope = resolve_playthrough_scope(&pg_steps, &pg_tabs, &[], None, (0, 1), Some(0));
         assert_eq!(pg_tabs.len(), 1);
         assert_eq!(pg_scope.visible_frames.len(), 1);
         assert!(
@@ -41558,11 +41978,10 @@ mod tests {
             resolve_cross_effect_step_target(
                 &pg_steps,
                 &pg_tabs,
-                None,
+                &[],
                 &pg_scope,
+                Some(0),
                 None,
-                55144522,
-                0,
                 StepNavDirection::Next
             ),
             None
@@ -41573,17 +41992,9 @@ mod tests {
             "When a card or effect is activated that includes any of these effects (Quick Effect): You can discard this card; negate that effect.\n● Add a card from the Deck to the hand.\n● Special Summon from the Deck.\n● Send a card from the Deck to the GY.\nYou can only use this effect of \"Ash Blossom & Joyous Spring\" once per turn.",
             CardType::MONSTER | CardType::TUNER | CardType::EFFECT,
         );
-        let ash_tabs = derive_actionable_effect_tabs(Some(&ash_gist), ash_steps.len(), None);
-        let ash_scope = resolve_playthrough_scope(
-            &ash_steps,
-            &ash_tabs,
-            None,
-            None,
-            (0, 1),
-            Some(0),
-            None,
-            14558127,
-        );
+        let ash_tabs = derive_actionable_effect_tabs(Some(&ash_gist), ash_steps.len(), &[]);
+        let ash_scope =
+            resolve_playthrough_scope(&ash_steps, &ash_tabs, &[], None, (0, 1), Some(0));
         assert!(ash_scope.visible_frames.len() >= 2);
         assert!(
             has_any_navigable_board_step(&ash_tabs, &ash_scope),
@@ -41592,11 +42003,10 @@ mod tests {
         let ash_next = resolve_cross_effect_step_target(
             &ash_steps,
             &ash_tabs,
-            None,
+            &[],
             &ash_scope,
+            Some(ash_scope.visible_frames[0].0),
             None,
-            14558127,
-            ash_scope.visible_frames[0].0,
             StepNavDirection::Next,
         )
         .expect("Ash Blossom Next must advance to frame 1");
@@ -41613,12 +42023,15 @@ mod tests {
         let doc_rc = Rc::new(doc);
         let gist_rc = Rc::new(gist);
         let steps_rc: Rc<[VisualStep]> = Rc::from(steps.into_boxed_slice());
+        let modals_rc: Rc<[ModalBranchGroup]> =
+            Rc::from(extract_modal_branch_groups(Some(&doc_rc), &steps_rc));
         let meta_rc = Rc::new(CachedBoardMeta {
-            modal_group: extract_modal_branch_group(Some(&doc_rc), &steps_rc).map(Rc::new),
             actionable_tabs: Rc::from(
-                derive_actionable_effect_tabs(Some(&gist_rc), steps_rc.len(), None)
+                derive_actionable_effect_tabs(Some(&gist_rc), steps_rc.len(), &modals_rc)
                     .into_boxed_slice(),
             ),
+            modal_groups: modals_rc,
+            passive_branch_auras: Rc::from([]),
         });
         let tab_spans: Vec<Span> = meta_rc
             .actionable_tabs
@@ -41654,7 +42067,7 @@ mod tests {
             let is_playing = use_signal(|| true);
             let active_effect_span = use_signal(|| Some(props.initial_span));
             let branch_step_filter = use_signal(|| None::<Rc<[usize]>>);
-            let modal_branch_choice = use_signal(|| None::<ModalBranchSelection>);
+            let active_passive_bullet = use_signal(|| None::<PassiveBulletSelection>);
 
             *props.out_span.borrow_mut() = active_effect_span();
             *props.out_idx.borrow_mut() = active_step_idx();
@@ -41663,18 +42076,18 @@ mod tests {
 
             let steps_cb = Rc::clone(&props.steps);
             let tabs_cb = Rc::clone(&props.meta.actionable_tabs);
-            let modal_cb = props.meta.modal_group.clone();
+            let modals_cb = Rc::clone(&props.meta.modal_groups);
             *props.trigger.borrow_mut() = Some(Box::new(move |dir| {
                 apply_cross_effect_step_navigation(
                     &steps_cb,
                     &tabs_cb,
-                    modal_cb.as_deref(),
+                    &modals_cb,
                     37818794,
                     dir,
                     is_playing,
                     Some(active_effect_span),
                     Some(branch_step_filter),
-                    modal_branch_choice,
+                    active_passive_bullet,
                     active_step_idx,
                     active_step_range,
                 )
@@ -41695,7 +42108,7 @@ mod tests {
                     board_meta: Some(Rc::clone(&props.meta)),
                     active_effect_span: Some(active_effect_span),
                     branch_step_filter: Some(branch_step_filter),
-                    modal_branch_choice: Some(modal_branch_choice),
+                    active_passive_bullet: Some(active_passive_bullet),
                     div {}
                 }
             }
@@ -41796,7 +42209,8 @@ mod tests {
     }
 
     #[test]
-    fn cross_effect_step_navigation_into_zero_step_modal_branch_matches_accordion_and_use_effect() {
+    fn cross_effect_step_navigation_visits_passive_modal_branch_stops_and_preserves_full_effect_filter(
+    ) {
         use crate::components::card_hover_preview::tests::TestDom;
         use crate::components::duel_board_aura::tests::compile_with_gist;
         use dioxus::dioxus_core::VirtualDom;
@@ -41809,15 +42223,22 @@ mod tests {
         let doc_rc = Rc::new(doc);
         let gist_rc = Rc::new(gist);
         let steps_rc: Rc<[VisualStep]> = Rc::from(steps_vec.into_boxed_slice());
-        let modal_group = extract_modal_branch_group(Some(&doc_rc), &steps_rc)
-            .map(Rc::new)
+        let modals_rc: Rc<[ModalBranchGroup]> =
+            Rc::from(extract_modal_branch_groups(Some(&doc_rc), &steps_rc));
+        let modal_group = modals_rc
+            .first()
             .expect("Modal Passive Test must extract a ModalBranchGroup");
-        let passive_branch_idx = modal_group
+        let passive_bullet_idx = modal_group
             .branches
             .iter()
-            .position(|b| b.step_indices.is_empty())
+            .find_map(|b| {
+                b.step_indices
+                    .is_empty()
+                    .then_some(b.bullet_index)
+                    .flatten()
+            })
             .expect("Must find a 0-step passive modal branch");
-        let tabs = derive_actionable_effect_tabs(Some(&gist_rc), steps_rc.len(), None);
+        let tabs = derive_actionable_effect_tabs(Some(&gist_rc), steps_rc.len(), &modals_rc);
         assert_eq!(tabs.len(), 2, "Expected modal effect + GY draw effect");
         let modal_tab_idx = tabs
             .iter()
@@ -41825,46 +42246,43 @@ mod tests {
             .expect("Must locate modal tab");
         let other_tab_idx = 1 - modal_tab_idx;
 
-        let persisted_passive_branch: Option<ModalBranchSelection> =
-            Some((card_id, steps_rc.len(), Some(passive_branch_idx)));
         let other_scope = resolve_playthrough_scope(
             &steps_rc,
             &tabs,
-            Some(&modal_group),
+            &modals_rc,
             Some(tabs[other_tab_idx].block_span),
             (tabs[other_tab_idx].step_start, 1),
             Some(tabs[other_tab_idx].step_start),
-            persisted_passive_branch,
-            card_id,
         );
 
-        // Pure resolver contract: crossing into a modal tab whose selected branch has 0 visual
-        // steps must still set `needs_playback_filter = true` with empty `visible_indices` so
-        // `branch_step_filter` receives `Some(Rc::from([]))`, matching `apply_effect_accordion_selection`.
-        for dir in [StepNavDirection::Next, StepNavDirection::Prev] {
-            let target = resolve_cross_effect_step_target(
-                &steps_rc,
-                &tabs,
-                Some(&modal_group),
-                &other_scope,
-                persisted_passive_branch,
-                card_id,
-                tabs[other_tab_idx].step_start,
-                dir,
-            )
-            .expect("Crossing into 0-step modal branch must resolve");
-            assert_eq!(target.tab_idx, Some(modal_tab_idx));
-            assert_eq!(target.frame, None);
-            assert!(target.visible_indices.is_empty());
-            assert!(
-                target.needs_playback_filter,
-                "0-step branch inside a ModalBranchGroup must keep needs_playback_filter = true"
-            );
-        }
+        // Prev from Effect 2 lands on Effect 1's LAST stop = the 0-step passive branch stop,
+        // while keeping `visible_indices` set to Effect 1's full step range (so Play Steps still works).
+        let target_prev = resolve_cross_effect_step_target(
+            &steps_rc,
+            &tabs,
+            &modals_rc,
+            &other_scope,
+            Some(tabs[other_tab_idx].step_start),
+            None,
+            StepNavDirection::Prev,
+        )
+        .expect("Prev into mixed modal effect must resolve");
+        assert_eq!(target_prev.tab_idx, Some(modal_tab_idx));
+        assert_eq!(target_prev.frame, None);
+        assert_eq!(
+            target_prev.passive_bullet,
+            Some((tabs[modal_tab_idx].block_span, passive_bullet_idx))
+        );
+        assert_eq!(
+            target_prev.visible_indices,
+            (tabs[modal_tab_idx].step_start
+                ..tabs[modal_tab_idx].step_start + tabs[modal_tab_idx].step_count)
+                .collect::<Vec<_>>()
+        );
+        assert!(target_prev.needs_playback_filter);
 
-        // Mounted DuelBoardView VDOM contract: immediately after `apply_cross_effect_step_navigation`
-        // (before `use_effect` runs) AND after `vdom.render_immediate`, `branch_step_filter` is
-        // `Some([])` — matching `apply_effect_accordion_selection` with zero redundant signal flip.
+        // Mounted DuelBoardView VDOM contract: navigating Prev onto the passive branch sets
+        // active_passive_bullet while keeping branch_step_filter scoped to the full modal effect.
         type TriggerAndPeekFn = Box<dyn Fn(StepNavDirection) -> (bool, Option<Rc<[usize]>>)>;
         #[derive(Clone)]
         struct ZeroStepModalHarnessProps {
@@ -41876,12 +42294,12 @@ mod tests {
             meta: Rc<CachedBoardMeta>,
             initial_span: Span,
             initial_step: usize,
-            initial_branch: Option<ModalBranchSelection>,
             trigger: Rc<RefCell<Option<TriggerAndPeekFn>>>,
             out_filter: Rc<RefCell<Option<Rc<[usize]>>>>,
             out_span: Rc<RefCell<Option<Span>>>,
             out_idx: Rc<RefCell<Option<usize>>>,
             out_range: Rc<RefCell<(usize, usize)>>,
+            out_passive: Rc<RefCell<Option<PassiveBulletSelection>>>,
         }
         impl PartialEq for ZeroStepModalHarnessProps {
             fn eq(&self, other: &Self) -> bool {
@@ -41896,28 +42314,29 @@ mod tests {
             let is_playing = use_signal(|| false);
             let active_effect_span = use_signal(|| Some(props.initial_span));
             let branch_step_filter = use_signal(|| None::<Rc<[usize]>>);
-            let modal_branch_choice = use_signal(|| props.initial_branch);
+            let active_passive_bullet = use_signal(|| None::<PassiveBulletSelection>);
 
             *props.out_filter.borrow_mut() = branch_step_filter();
             *props.out_span.borrow_mut() = active_effect_span();
             *props.out_idx.borrow_mut() = active_step_idx();
             *props.out_range.borrow_mut() = active_step_range();
+            *props.out_passive.borrow_mut() = active_passive_bullet();
 
             let steps_cb = Rc::clone(&props.steps);
             let tabs_cb = Rc::clone(&props.meta.actionable_tabs);
-            let modal_cb = props.meta.modal_group.clone();
+            let modals_cb = Rc::clone(&props.meta.modal_groups);
             let cid = props.card_id;
             *props.trigger.borrow_mut() = Some(Box::new(move |dir| {
                 let ok = apply_cross_effect_step_navigation(
                     &steps_cb,
                     &tabs_cb,
-                    modal_cb.as_deref(),
+                    &modals_cb,
                     cid,
                     dir,
                     is_playing,
                     Some(active_effect_span),
                     Some(branch_step_filter),
-                    modal_branch_choice,
+                    active_passive_bullet,
                     active_step_idx,
                     active_step_range,
                 );
@@ -41939,21 +42358,23 @@ mod tests {
                     board_meta: Some(Rc::clone(&props.meta)),
                     active_effect_span: Some(active_effect_span),
                     branch_step_filter: Some(branch_step_filter),
-                    modal_branch_choice: Some(modal_branch_choice),
+                    active_passive_bullet: Some(active_passive_bullet),
                     div {}
                 }
             }
         }
 
         let meta_rc = Rc::new(CachedBoardMeta {
-            modal_group: Some(modal_group),
+            modal_groups: modals_rc,
             actionable_tabs: Rc::from(tabs.clone().into_boxed_slice()),
+            passive_branch_auras: Rc::from([]),
         });
         let trigger: Rc<RefCell<Option<TriggerAndPeekFn>>> = Rc::new(RefCell::new(None));
         let out_filter = Rc::new(RefCell::new(None));
         let out_span = Rc::new(RefCell::new(None));
         let out_idx = Rc::new(RefCell::new(None));
         let out_range = Rc::new(RefCell::new((0usize, 0usize)));
+        let out_passive = Rc::new(RefCell::new(None));
 
         let mut vdom = VirtualDom::new_with_props(
             ZeroStepModalHarness,
@@ -41966,32 +42387,808 @@ mod tests {
                 meta: meta_rc,
                 initial_span: tabs[other_tab_idx].block_span,
                 initial_step: tabs[other_tab_idx].step_start,
-                initial_branch: persisted_passive_branch,
                 trigger: Rc::clone(&trigger),
                 out_filter: Rc::clone(&out_filter),
                 out_span: Rc::clone(&out_span),
                 out_idx: Rc::clone(&out_idx),
                 out_range: Rc::clone(&out_range),
+                out_passive: Rc::clone(&out_passive),
             },
         );
         let mut dom = TestDom::new();
         vdom.rebuild(&mut dom);
 
-        let (ok, immediate_filter) = (trigger.borrow().as_ref().unwrap())(StepNavDirection::Next);
+        let expected_modal_range: Vec<usize> = (tabs[modal_tab_idx].step_start
+            ..tabs[modal_tab_idx].step_start + tabs[modal_tab_idx].step_count)
+            .collect();
+        let (ok, immediate_filter) = (trigger.borrow().as_ref().unwrap())(StepNavDirection::Prev);
         assert!(ok);
         assert_eq!(
             immediate_filter.as_deref(),
-            Some(&[][..]),
-            "apply_cross_effect_step_navigation must immediately write Some([]) for a 0-step modal branch"
+            Some(expected_modal_range.as_slice()),
+            "Crossing onto a passive modal branch must keep branch_step_filter scoped to the full modal effect"
         );
         vdom.render_immediate(&mut dom);
         assert_eq!(*out_span.borrow(), Some(tabs[modal_tab_idx].block_span));
         assert_eq!(*out_idx.borrow(), None);
         assert_eq!(*out_range.borrow(), (0, 0));
         assert_eq!(
-            out_filter.borrow().as_deref(),
-            Some(&[][..]),
-            "DuelBoardView use_effect must agree with Some([]) after render (no signal mismatch)"
+            *out_passive.borrow(),
+            Some((card_id, tabs[modal_tab_idx].block_span, passive_bullet_idx))
         );
+        assert_eq!(
+            out_filter.borrow().as_deref(),
+            Some(expected_modal_range.as_slice()),
+            "DuelBoardView use_effect must agree with the full effect range after render"
+        );
+    }
+
+    #[test]
+    fn leading_passive_modal_branches_selected_on_card_load_and_effect_entry_across_all_surfaces() {
+        use crate::components::card_dossier::apply_recipe_row_selection;
+        use crate::components::card_hover_preview::tests::TestDom;
+        use crate::components::duel_board_aura::tests::compile_with_gist;
+        use crate::components::psct_inspector::apply_numbered_effect_selection;
+        use dioxus::dioxus_core::VirtualDom;
+        use std::cell::RefCell;
+
+        let compile_meta = |name: &str, card_type: CardType, desc: &str| {
+            let (doc, gist, steps_vec) = compile_with_gist(name, desc, card_type);
+            let doc_rc = Rc::new(doc);
+            let gist_rc = Rc::new(gist);
+            let steps_rc: Rc<[VisualStep]> = Rc::from(steps_vec.into_boxed_slice());
+            let cache = RefCell::new(None::<BoardMetaCacheEntry>);
+            let meta = resolve_or_compute_board_meta_cached(
+                &cache,
+                Some(&doc_rc),
+                Some(&gist_rc),
+                &steps_rc,
+                Some(card_type),
+                None,
+            );
+            // Repeated lookup with identical Rc inputs must hit the cache (pointer-equal, including passive_branch_auras).
+            let meta2 = resolve_or_compute_board_meta_cached(
+                &cache,
+                Some(&doc_rc),
+                Some(&gist_rc),
+                &steps_rc,
+                Some(card_type),
+                None,
+            );
+            assert!(Rc::ptr_eq(&meta, &meta2));
+            (doc_rc, gist_rc, steps_rc, meta)
+        };
+
+        // 1. D - Force (6186304): Effect ② begins with 2 passive branches (Floodgate, Protection) before Gain ATK / Multi-Attack.
+        {
+            let card_id = 6186304u32;
+            let card_type = CardType::SPELL | CardType::CONTINUOUS;
+            let desc = "When this card is activated: You can add 1 \"Destiny HERO - Plasma\" from your Deck or GY to your hand. While you control \"Destiny HERO - Plasma\", apply the following effects.\n● You cannot draw during the Draw Phase.\n● Your opponent cannot target cards you control with card effects.\n● Each \"Destiny HERO - Plasma\" you control gains 100 ATK for each monster in the GYs, cannot be destroyed by your opponent's card effects, also can make a second attack during each Battle Phase.";
+            let (_doc, _gist, steps, meta) = compile_meta("D - Force", card_type, desc);
+            assert!(meta.actionable_tabs.len() >= 2);
+            let eff2_tab = meta
+                .actionable_tabs
+                .iter()
+                .find(|t| {
+                    meta.modal_groups.iter().any(|g| {
+                        g.applies_to_effect(
+                            t.step_start,
+                            t.step_start.saturating_add(t.step_count),
+                            Some(t.block_span),
+                        )
+                    })
+                })
+                .expect("D - Force must have a modal Effect ② tab");
+            let eff2_entry = resolve_effect_entry_selection(
+                &steps,
+                &meta.modal_groups,
+                Some(eff2_tab.block_span),
+                eff2_tab.step_start,
+                eff2_tab.step_count,
+            );
+            assert_eq!(
+                eff2_entry.entry_passive_bullet(),
+                Some((eff2_tab.block_span, 0)),
+                "D - Force Effect ② entry must select leading passive branch 1 (bullet 0), not skip to branch 3/4"
+            );
+            let expected_eff2_indices: Vec<usize> =
+                (eff2_tab.step_start..eff2_tab.step_start + eff2_tab.step_count).collect();
+            assert_eq!(eff2_entry.visible_indices, expected_eff2_indices);
+
+            // Verify accordion, dossier recipe, and PSCT inspector click handlers all produce identical state.
+            type SurfaceSnap = (
+                Option<Span>,
+                Option<usize>,
+                (usize, usize),
+                Option<PassiveBulletSelection>,
+                Option<Vec<usize>>,
+            );
+            #[derive(Props, Clone)]
+            struct SurfaceParityProps {
+                steps: Rc<[VisualStep]>,
+                meta: Rc<CachedBoardMeta>,
+                card_id: u32,
+                tab_span: Span,
+                tab_start: usize,
+                tab_count: usize,
+                out: Rc<RefCell<Vec<SurfaceSnap>>>,
+            }
+            impl PartialEq for SurfaceParityProps {
+                fn eq(&self, other: &Self) -> bool {
+                    self.card_id == other.card_id && self.tab_span == other.tab_span
+                }
+            }
+            #[component]
+            fn SurfaceParityHarness(props: SurfaceParityProps) -> Element {
+                let is_playing = use_signal(|| true);
+                let active_effect_span = use_signal(|| None::<Span>);
+                let branch_step_filter = use_signal(|| None::<Rc<[usize]>>);
+                let active_passive_bullet = use_signal(|| None::<PassiveBulletSelection>);
+                let active_step_idx = use_signal(|| Some(0usize));
+                let active_step_range = use_signal(|| (0usize, 1usize));
+                let active_conjunction =
+                    use_signal(|| None::<ygo_psct_core::types::ConjunctionKind>);
+
+                let mut snaps = Vec::new();
+                apply_effect_accordion_selection(
+                    &props.steps,
+                    &props.meta.modal_groups,
+                    props.card_id,
+                    props.tab_span,
+                    props.tab_start,
+                    props.tab_count,
+                    is_playing,
+                    Some(active_effect_span),
+                    Some(branch_step_filter),
+                    active_passive_bullet,
+                    active_step_idx,
+                    active_step_range,
+                );
+                snaps.push((
+                    *active_effect_span.peek(),
+                    *active_step_idx.peek(),
+                    *active_step_range.peek(),
+                    *active_passive_bullet.peek(),
+                    branch_step_filter.peek().as_ref().map(|r| r.to_vec()),
+                ));
+
+                apply_recipe_row_selection(
+                    &props.steps,
+                    &props.meta,
+                    props.card_id,
+                    props.tab_span,
+                    props.tab_start,
+                    props.tab_count,
+                    is_playing,
+                    active_effect_span,
+                    active_step_idx,
+                    active_step_range,
+                    Some(branch_step_filter),
+                    Some(active_passive_bullet),
+                );
+                snaps.push((
+                    *active_effect_span.peek(),
+                    *active_step_idx.peek(),
+                    *active_step_range.peek(),
+                    *active_passive_bullet.peek(),
+                    branch_step_filter.peek().as_ref().map(|r| r.to_vec()),
+                ));
+
+                assert!(apply_numbered_effect_selection(
+                    &props.steps,
+                    Some(props.meta.as_ref()),
+                    props.card_id,
+                    props.tab_start,
+                    props.tab_count,
+                    is_playing,
+                    active_step_idx,
+                    active_step_range,
+                    Some(active_effect_span),
+                    Some(props.tab_span),
+                    active_conjunction,
+                    Some(branch_step_filter),
+                    Some(active_passive_bullet),
+                ));
+                snaps.push((
+                    *active_effect_span.peek(),
+                    *active_step_idx.peek(),
+                    *active_step_range.peek(),
+                    *active_passive_bullet.peek(),
+                    branch_step_filter.peek().as_ref().map(|r| r.to_vec()),
+                ));
+                *props.out.borrow_mut() = snaps;
+                rsx! { div {} }
+            }
+
+            let out = Rc::new(RefCell::new(Vec::new()));
+            let mut vdom = VirtualDom::new_with_props(
+                SurfaceParityHarness,
+                SurfaceParityProps {
+                    steps: Rc::clone(&steps),
+                    meta: Rc::clone(&meta),
+                    card_id,
+                    tab_span: eff2_tab.block_span,
+                    tab_start: eff2_tab.step_start,
+                    tab_count: eff2_tab.step_count,
+                    out: Rc::clone(&out),
+                },
+            );
+            let mut dom = TestDom::new();
+            vdom.rebuild(&mut dom);
+            let snaps = out.borrow();
+            assert_eq!(snaps.len(), 3);
+            let expected: SurfaceSnap = (
+                Some(eff2_tab.block_span),
+                None,
+                (0, 0),
+                Some((card_id, eff2_tab.block_span, 0)),
+                Some(expected_eff2_indices.clone()),
+            );
+            assert_eq!(snaps[0], expected, "Accordion click on D - Force Effect ②");
+            assert_eq!(
+                snaps[1], expected,
+                "Dossier recipe click on D - Force Effect ②"
+            );
+            assert_eq!(
+                snaps[2], expected,
+                "PSCT Inspector click on D - Force Effect ②"
+            );
+
+            // Stepping Next from Effect ②'s entry must visit bullet 1 (Protection) and then the step frame before exiting Effect ②.
+            let scope = resolve_playthrough_scope(
+                &steps,
+                &meta.actionable_tabs,
+                &meta.modal_groups,
+                Some(eff2_tab.block_span),
+                (0, 0),
+                None,
+            );
+            let next1 = resolve_cross_effect_step_target(
+                &steps,
+                &meta.actionable_tabs,
+                &meta.modal_groups,
+                &scope,
+                None,
+                Some((eff2_tab.block_span, 0)),
+                StepNavDirection::Next,
+            )
+            .expect("Next from D - Force Effect ② branch 1 must resolve");
+            assert_eq!(next1.effect_span, Some(eff2_tab.block_span));
+            assert_eq!(next1.passive_bullet, Some((eff2_tab.block_span, 1)));
+            let next2 = resolve_cross_effect_step_target(
+                &steps,
+                &meta.actionable_tabs,
+                &meta.modal_groups,
+                &scope,
+                None,
+                Some((eff2_tab.block_span, 1)),
+                StepNavDirection::Next,
+            )
+            .expect("Next from D - Force Effect ② branch 2 must resolve");
+            assert_eq!(next2.effect_span, Some(eff2_tab.block_span));
+            assert!(next2.frame.is_some());
+        }
+
+        // 2. Performapal Five-Rainbow Magician (19619755): initial load & P② click land on 1A (passive bullet 0),
+        //    and Next ▶ advances to 1B (ATK double) before leaving P② for ① GY.
+        {
+            let card_type = CardType::MONSTER | CardType::EFFECT | CardType::PENDULUM;
+            let desc = "[ Pendulum Effect ]\nYou cannot Pendulum Summon, except from the Extra Deck. This effect cannot be negated. Each player applies 1 of these effects based on the number of Set cards in their Spell & Trap Zones.\n● 0: All monsters they control cannot attack or activate their effects.\n● 4 or more: The ATK of all monsters they control become double their original ATK.\n----------------------------------------\n[ Monster Effect ]\nIf either player Sets a Spell/Trap on your field while this card is in your GY (except during the Damage Step): You can place this card in your Pendulum Zone.";
+            let (_doc, _gist, steps, meta) =
+                compile_meta("Performapal Five-Rainbow Magician", card_type, desc);
+            let (pin_span, init_entry, needs_filter) =
+                resolve_initial_card_entry_selection(&steps, &meta);
+            let p2_span = pin_span.expect("Five-Rainbow initial load must pin P② span");
+            assert_eq!(
+                init_entry.entry_passive_bullet(),
+                Some((p2_span, 0)),
+                "Five-Rainbow initial load must select P②'s leading passive branch 1A (bullet 0), not skip to 1B"
+            );
+            assert!(needs_filter);
+            assert!(!init_entry.visible_indices.is_empty());
+
+            let p2_scope = resolve_playthrough_scope(
+                &steps,
+                &meta.actionable_tabs,
+                &meta.modal_groups,
+                Some(p2_span),
+                (0, 0),
+                None,
+            );
+            let to_1b = resolve_cross_effect_step_target(
+                &steps,
+                &meta.actionable_tabs,
+                &meta.modal_groups,
+                &p2_scope,
+                None,
+                Some((p2_span, 0)),
+                StepNavDirection::Next,
+            )
+            .expect("Next from Five-Rainbow P② 1A must advance to 1B");
+            assert_eq!(to_1b.effect_span, Some(p2_span));
+            assert!(
+                to_1b.frame.is_some(),
+                "Next from P② 1A must visit 1B before exiting to ① GY"
+            );
+        }
+
+        // 3. Crusadia Testament (87497553): initial load lands on 1A passive (Unrespondable),
+        //    and CachedBoardMeta memoizes non-empty passive_branch_auras for branch 0 and empty for branch 1.
+        {
+            let card_type = CardType::SPELL | CardType::QUICKPLAY;
+            let desc = "Activate 1 of these effects.\n● Your opponent cannot activate cards or effects in response to the activation of your \"Crusadia\" monster effects this turn.\n● After damage calculation, if your \"Crusadia\" Link Monster destroys an opponent's monster by battle: Draw cards equal to your monster's Link Rating.\nYou can only activate 1 \"Crusadia Testament\" per turn.";
+            let (_doc, _gist, steps, meta) = compile_meta("Crusadia Testament", card_type, desc);
+            let (pin_span, init_entry, needs_filter) =
+                resolve_initial_card_entry_selection(&steps, &meta);
+            let span = pin_span.expect("Crusadia Testament initial load must resolve block span");
+            assert_eq!(
+                init_entry.entry_passive_bullet(),
+                Some((span, 0)),
+                "Crusadia Testament initial load must select 1A passive Unrespondable branch"
+            );
+            assert!(!needs_filter);
+            assert!(
+                !meta.passive_branch_auras_for(0, 0).is_empty(),
+                "CachedBoardMeta must memoize passive aura items for Crusadia Testament branch 0"
+            );
+            assert!(
+                meta.passive_branch_auras_for(0, 1).is_empty(),
+                "Step-bearing branch 1 must have empty memoized passive_branch_auras"
+            );
+        }
+
+        // 4. Penalty Game! (967928): all-passive modal card selects 1A on initial load.
+        {
+            let card_type = CardType::TRAP;
+            let desc = "When your opponent has 4 cards in their hand: Activate 1 of these effects.\n● Your opponent cannot draw during their next Draw Phase.\n● Your opponent cannot activate Spell/Trap Cards this turn.";
+            let (_doc, _gist, steps, meta) = compile_meta("Penalty Game!", card_type, desc);
+            assert!(steps.is_empty());
+            let (pin_span, init_entry, needs_filter) =
+                resolve_initial_card_entry_selection(&steps, &meta);
+            let span = pin_span.expect("Penalty Game! initial load must resolve block span");
+            assert_eq!(
+                init_entry.entry_passive_bullet(),
+                Some((span, 0)),
+                "Penalty Game! initial load must select 1A (bullet 0), never leaving all branches unselected"
+            );
+            assert!(!needs_filter);
+            assert!(!meta.passive_branch_auras_for(0, 0).is_empty());
+            assert!(!meta.passive_branch_auras_for(0, 1).is_empty());
+        }
+    }
+
+    #[test]
+    fn unselected_passive_modal_navigation_starts_at_first_or_last_stop_without_skipping() {
+        use crate::components::card_hover_preview::tests::TestDom;
+        use crate::components::duel_board_aura::tests::compile_with_gist;
+        use dioxus::dioxus_core::VirtualDom;
+        use std::cell::RefCell;
+
+        type StepDirFn = Box<dyn Fn(StepNavDirection) -> bool>;
+
+        #[derive(Props, Clone)]
+        struct UnselectedPassiveHarnessProps {
+            card_id: u32,
+            card_name: String,
+            card_type: CardType,
+            doc: Rc<CardDocument>,
+            gist: Rc<CardGist>,
+            steps: Rc<[VisualStep]>,
+            meta: Rc<CachedBoardMeta>,
+            initial_span: Option<Span>,
+            trigger: Rc<RefCell<Option<StepDirFn>>>,
+            out_passive: Rc<RefCell<Option<PassiveBulletSelection>>>,
+        }
+        impl PartialEq for UnselectedPassiveHarnessProps {
+            fn eq(&self, other: &Self) -> bool {
+                self.card_id == other.card_id && self.initial_span == other.initial_span
+            }
+        }
+        #[component]
+        fn UnselectedPassiveHarness(props: UnselectedPassiveHarnessProps) -> Element {
+            let active_step_idx = use_signal(|| None::<usize>);
+            let active_step_range = use_signal(|| (0usize, 0usize));
+            let active_effect_span = use_signal(|| props.initial_span);
+            let branch_step_filter = use_signal(|| None::<Rc<[usize]>>);
+            let active_passive_bullet = use_signal(|| None::<PassiveBulletSelection>);
+            let active_query = use_signal(|| None::<ActiveRequirementQuery>);
+            let is_playing = use_signal(|| false);
+
+            *props.out_passive.borrow_mut() = active_passive_bullet();
+
+            let steps_cb = Rc::clone(&props.steps);
+            let meta_cb = Rc::clone(&props.meta);
+            let card_id = props.card_id;
+            *props.trigger.borrow_mut() = Some(Box::new(move |dir: StepNavDirection| {
+                apply_cross_effect_step_navigation(
+                    &steps_cb,
+                    &meta_cb.actionable_tabs,
+                    &meta_cb.modal_groups,
+                    card_id,
+                    dir,
+                    is_playing,
+                    Some(active_effect_span),
+                    Some(branch_step_filter),
+                    active_passive_bullet,
+                    active_step_idx,
+                    active_step_range,
+                )
+            }));
+
+            rsx! {
+                DuelBoardView {
+                    visual_steps: Rc::clone(&props.steps),
+                    active_step_idx,
+                    active_step_range,
+                    active_query,
+                    is_playing,
+                    card_id: props.card_id,
+                    card_name: props.card_name.clone(),
+                    card_type: Some(props.card_type),
+                    document: Some(Rc::clone(&props.doc)),
+                    gist: Some(Rc::clone(&props.gist)),
+                    board_meta: Some(Rc::clone(&props.meta)),
+                    active_effect_span: Some(active_effect_span),
+                    branch_step_filter: Some(branch_step_filter),
+                    active_passive_bullet: Some(active_passive_bullet),
+                    div {}
+                }
+            }
+        }
+
+        let cases = [
+            (
+                967928u32,
+                "Penalty Game!",
+                CardType::TRAP,
+                "When your opponent has 4 cards in their hand: Activate 1 of these effects.\n● Your opponent cannot draw during their next Draw Phase.\n● Your opponent cannot activate Spell/Trap Cards this turn.",
+            ),
+            (
+                43711255u32,
+                "Prohibition",
+                CardType::SPELL | CardType::CONTINUOUS,
+                "Activate this card by declaring 1 card name. Apply these effects to all cards whose original name is the card name you declared. (This does not apply to card(s) that are already on the field before this effect started applying.)\n● They cannot be placed on the field.\n● They cannot be activated, nor can their effects be activated or applied.\n● They cannot be Summoned or Set.\n● They cannot attack, nor can they change their battle positions.\n● They cannot be used as material for a Special Summon that requires materials.",
+            ),
+        ];
+
+        for (card_id, name, card_type, desc) in cases {
+            let (doc, gist, steps_vec) = compile_with_gist(name, desc, card_type);
+            let doc_rc = Rc::new(doc);
+            let gist_rc = Rc::new(gist);
+            let steps_rc: Rc<[VisualStep]> = Rc::from(steps_vec.into_boxed_slice());
+            let cache = RefCell::new(None::<BoardMetaCacheEntry>);
+            let meta = resolve_or_compute_board_meta_cached(
+                &cache,
+                Some(&doc_rc),
+                Some(&gist_rc),
+                &steps_rc,
+                Some(card_type),
+                None,
+            );
+            let group = &meta.modal_groups[0];
+            let expected_branches = group.branches.len();
+            assert!(
+                expected_branches >= 2,
+                "{name}: expected at least 2 laid-out passive branches"
+            );
+            let first_bullet = group.branches[0]
+                .bullet_index
+                .expect("first passive branch must have bullet_index");
+            let last_bullet = group.branches[expected_branches - 1]
+                .bullet_index
+                .expect("last passive branch must have bullet_index");
+            let modal_span = group.block_span.expect("modal group must carry block_span");
+            let scope = resolve_playthrough_scope(
+                &steps_rc,
+                &meta.actionable_tabs,
+                &meta.modal_groups,
+                Some(modal_span),
+                (0, 0),
+                None,
+            );
+            assert_eq!(scope.visible_stops.len(), expected_branches);
+
+            // Unit check: Next from unselected resolves to stop 0; Prev resolves to last stop.
+            let next_target = resolve_cross_effect_step_target(
+                &steps_rc,
+                &meta.actionable_tabs,
+                &meta.modal_groups,
+                &scope,
+                None,
+                None,
+                StepNavDirection::Next,
+            )
+            .expect("Next from unselected passive modal must resolve");
+            assert_eq!(
+                next_target.passive_bullet,
+                Some((modal_span, first_bullet)),
+                "{name}: Next from unselected passive modal must land on stop 0, never skip to stop 1"
+            );
+            let prev_target = resolve_cross_effect_step_target(
+                &steps_rc,
+                &meta.actionable_tabs,
+                &meta.modal_groups,
+                &scope,
+                None,
+                None,
+                StepNavDirection::Prev,
+            )
+            .expect("Prev from unselected passive modal must resolve");
+            assert_eq!(
+                prev_target.passive_bullet,
+                Some((modal_span, last_bullet)),
+                "{name}: Prev from unselected passive modal must land on last stop"
+            );
+
+            // VDOM check: Next from unselected activates stop 0; Prev from unselected activates last stop.
+            for (dir, expected_branch_idx, expected_bullet) in [
+                (StepNavDirection::Next, 0usize, first_bullet),
+                (StepNavDirection::Prev, expected_branches - 1, last_bullet),
+            ] {
+                let trigger = Rc::new(RefCell::new(None));
+                let out_passive = Rc::new(RefCell::new(None));
+                let mut vdom = VirtualDom::new_with_props(
+                    UnselectedPassiveHarness,
+                    UnselectedPassiveHarnessProps {
+                        card_id,
+                        card_name: name.to_string(),
+                        card_type,
+                        doc: Rc::clone(&doc_rc),
+                        gist: Rc::clone(&gist_rc),
+                        steps: Rc::clone(&steps_rc),
+                        meta: Rc::clone(&meta),
+                        initial_span: Some(modal_span),
+                        trigger: Rc::clone(&trigger),
+                        out_passive: Rc::clone(&out_passive),
+                    },
+                );
+                let mut dom = TestDom::new();
+                vdom.rebuild(&mut dom);
+                assert!((trigger.borrow().as_ref().unwrap())(dir));
+                vdom.render_immediate(&mut dom);
+                assert_eq!(
+                    *out_passive.borrow(),
+                    Some((card_id, modal_span, expected_bullet)),
+                    "{name}: VDOM {dir:?} from unselected passive modal must select bullet {expected_bullet}"
+                );
+                let active_passive_cards: Vec<usize> = dom
+                    .find_by_class(0, "visual-step-passive-branch")
+                    .into_iter()
+                    .filter(|&id| {
+                        dom.attr(id, "class")
+                            .is_some_and(|c| c.split_whitespace().any(|t| t == "active"))
+                    })
+                    .collect();
+                assert_eq!(active_passive_cards.len(), 1);
+                assert_eq!(
+                    dom.attr(active_passive_cards[0], "data-passive-branch-idx"),
+                    Some(expected_branch_idx.to_string().as_str())
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn play_steps_autoplay_visits_all_passive_and_step_stops_and_enables_button_on_passive_modals()
+    {
+        use crate::components::card_hover_preview::tests::TestDom;
+        use crate::components::duel_board_aura::tests::compile_with_gist;
+        use dioxus::dioxus_core::VirtualDom;
+        use std::cell::RefCell;
+
+        #[derive(Props, Clone)]
+        struct PlayBtnHarnessProps {
+            card_id: u32,
+            card_name: String,
+            card_type: CardType,
+            doc: Rc<CardDocument>,
+            gist: Rc<CardGist>,
+            steps: Rc<[VisualStep]>,
+            meta: Rc<CachedBoardMeta>,
+            initial_span: Option<Span>,
+        }
+        impl PartialEq for PlayBtnHarnessProps {
+            fn eq(&self, other: &Self) -> bool {
+                self.card_id == other.card_id && self.initial_span == other.initial_span
+            }
+        }
+        #[component]
+        fn PlayBtnHarness(props: PlayBtnHarnessProps) -> Element {
+            let active_step_idx = use_signal(|| None::<usize>);
+            let active_step_range = use_signal(|| (0usize, 0usize));
+            let active_effect_span = use_signal(|| props.initial_span);
+            let branch_step_filter = use_signal(|| None::<Rc<[usize]>>);
+            let active_passive_bullet = use_signal(|| None::<PassiveBulletSelection>);
+            let active_query = use_signal(|| None::<ActiveRequirementQuery>);
+            let is_playing = use_signal(|| false);
+
+            rsx! {
+                DuelBoardView {
+                    visual_steps: Rc::clone(&props.steps),
+                    active_step_idx,
+                    active_step_range,
+                    active_query,
+                    is_playing,
+                    card_id: props.card_id,
+                    card_name: props.card_name.clone(),
+                    card_type: Some(props.card_type),
+                    document: Some(Rc::clone(&props.doc)),
+                    gist: Some(Rc::clone(&props.gist)),
+                    board_meta: Some(Rc::clone(&props.meta)),
+                    active_effect_span: Some(active_effect_span),
+                    branch_step_filter: Some(branch_step_filter),
+                    active_passive_bullet: Some(active_passive_bullet),
+                    div {}
+                }
+            }
+        }
+
+        let is_disabled = |dom_ref: &TestDom, id: usize| {
+            matches!(dom_ref.attr(id, "disabled"), Some("true" | ""))
+        };
+
+        // 1. Crusadia Testament (87497553): Play Steps visits [PassiveBranch(0), Frame(0, 1)].
+        {
+            let card_type = CardType::SPELL | CardType::QUICKPLAY;
+            let desc = "Activate 1 of these effects.\n● Your opponent cannot activate cards or effects in response to the activation of your \"Crusadia\" monster effects this turn.\n● After damage calculation, if your \"Crusadia\" Link Monster destroys an opponent's monster by battle: Draw cards equal to your monster's Link Rating.\nYou can only activate 1 \"Crusadia Testament\" per turn.";
+            let (doc, gist, steps_vec) = compile_with_gist("Crusadia Testament", desc, card_type);
+            let doc_rc = Rc::new(doc);
+            let gist_rc = Rc::new(gist);
+            let steps_rc: Rc<[VisualStep]> = Rc::from(steps_vec.into_boxed_slice());
+            let cache = RefCell::new(None::<BoardMetaCacheEntry>);
+            let meta = resolve_or_compute_board_meta_cached(
+                &cache,
+                Some(&doc_rc),
+                Some(&gist_rc),
+                &steps_rc,
+                Some(card_type),
+                None,
+            );
+            let span = meta.actionable_tabs[0].block_span;
+            let stops =
+                resolve_autoplay_stops(&steps_rc, Some(&meta), Some(span), (0, 0), None, None);
+            assert_eq!(stops.len(), 2);
+            assert!(matches!(
+                stops[0],
+                PlaythroughStop::PassiveBranch {
+                    branch_idx: 0,
+                    bullet_index: 0,
+                    ..
+                }
+            ));
+            assert!(matches!(stops[1], PlaythroughStop::Frame(0, _)));
+
+            let mut vdom = VirtualDom::new_with_props(
+                PlayBtnHarness,
+                PlayBtnHarnessProps {
+                    card_id: 87497553,
+                    card_name: "Crusadia Testament".to_string(),
+                    card_type,
+                    doc: doc_rc,
+                    gist: gist_rc,
+                    steps: steps_rc,
+                    meta,
+                    initial_span: Some(span),
+                },
+            );
+            let mut dom = TestDom::new();
+            vdom.rebuild(&mut dom);
+            let play_btn = dom.find_by_attr(0, "id", Some("play-all-steps-btn"))[0];
+            assert!(!is_disabled(&dom, play_btn));
+        }
+
+        // 2. Number 86: Heroic Champion - Rhongomyniad (63504681) Effect ②:
+        //    Play Steps visits all 5 laid-out branches in order [Passive(0), Frame, Passive(2), Passive(3), Frame].
+        {
+            let card_type = CardType::MONSTER | CardType::XYZ | CardType::EFFECT;
+            let desc = "2 or more (max. 5) Level 4 Warrior monsters\nOnce per turn, during your opponent's End Phase: Detach 1 material from this card. This card gains effects based on the number of materials attached to it.\n● 1+: Cannot be destroyed by battle.\n● 2+: Gains 1500 ATK/DEF.\n● 3+: Unaffected by other cards' effects.\n● 4+: Your opponent cannot Normal or Special Summon monsters.\n● 5+: Once per turn: You can destroy all cards your opponent controls.";
+            let (doc, gist, steps_vec) =
+                compile_with_gist("Number 86: Heroic Champion - Rhongomyniad", desc, card_type);
+            let doc_rc = Rc::new(doc);
+            let gist_rc = Rc::new(gist);
+            let steps_rc: Rc<[VisualStep]> = Rc::from(steps_vec.into_boxed_slice());
+            let cache = RefCell::new(None::<BoardMetaCacheEntry>);
+            let meta = resolve_or_compute_board_meta_cached(
+                &cache,
+                Some(&doc_rc),
+                Some(&gist_rc),
+                &steps_rc,
+                Some(card_type),
+                None,
+            );
+            let eff2_span = meta.modal_groups[0]
+                .block_span
+                .expect("Rhongomyniad Effect ② modal block_span");
+            let stops =
+                resolve_autoplay_stops(&steps_rc, Some(&meta), Some(eff2_span), (0, 0), None, None);
+            assert_eq!(
+                stops.len(),
+                5,
+                "Rhongomyniad Effect ② auto-play must visit all 5 branches without skipping passive auras: {stops:?}"
+            );
+            assert!(matches!(
+                stops[0],
+                PlaythroughStop::PassiveBranch { branch_idx: 0, .. }
+            ));
+            assert!(matches!(stops[1], PlaythroughStop::Frame(_, _)));
+            assert!(matches!(
+                stops[2],
+                PlaythroughStop::PassiveBranch { branch_idx: 2, .. }
+            ));
+            assert!(matches!(
+                stops[3],
+                PlaythroughStop::PassiveBranch { branch_idx: 3, .. }
+            ));
+            assert!(matches!(stops[4], PlaythroughStop::Frame(_, _)));
+        }
+
+        // 3. Penalty Game! (967928) and Prohibition (43711255) Effect ②:
+        //    #play-all-steps-btn MUST be enabled on all-passive modal effects and auto-play visits every branch.
+        for (card_id, name, card_type, desc) in [
+            (
+                967928u32,
+                "Penalty Game!",
+                CardType::TRAP,
+                "When your opponent has 4 cards in their hand: Activate 1 of these effects.\n● Your opponent cannot draw during their next Draw Phase.\n● Your opponent cannot activate Spell/Trap Cards this turn.",
+            ),
+            (
+                43711255u32,
+                "Prohibition",
+                CardType::SPELL | CardType::CONTINUOUS,
+                "Activate this card by declaring 1 card name. Apply these effects to all cards whose original name is the card name you declared. (This does not apply to card(s) that are already on the field before this effect started applying.)\n● They cannot be placed on the field.\n● They cannot be activated, nor can their effects be activated or applied.\n● They cannot be Summoned or Set.\n● They cannot attack, nor can they change their battle positions.\n● They cannot be used as material for a Special Summon that requires materials.",
+            ),
+        ] {
+            let (doc, gist, steps_vec) = compile_with_gist(name, desc, card_type);
+            let doc_rc = Rc::new(doc);
+            let gist_rc = Rc::new(gist);
+            let steps_rc: Rc<[VisualStep]> = Rc::from(steps_vec.into_boxed_slice());
+            let cache = RefCell::new(None::<BoardMetaCacheEntry>);
+            let meta = resolve_or_compute_board_meta_cached(
+                &cache,
+                Some(&doc_rc),
+                Some(&gist_rc),
+                &steps_rc,
+                Some(card_type),
+                None,
+            );
+            let group = &meta.modal_groups[0];
+            let expected_stops = group.branches.len();
+            assert!(expected_stops >= 2);
+            let modal_span = group.block_span.unwrap();
+            let stops = resolve_autoplay_stops(
+                &steps_rc,
+                Some(&meta),
+                Some(modal_span),
+                (0, 0),
+                None,
+                None,
+            );
+            assert_eq!(stops.len(), expected_stops);
+            assert!(stops
+                .iter()
+                .enumerate()
+                .all(|(i, s)| matches!(s, PlaythroughStop::PassiveBranch { branch_idx, .. } if *branch_idx == i)));
+
+            let mut vdom = VirtualDom::new_with_props(
+                PlayBtnHarness,
+                PlayBtnHarnessProps {
+                    card_id,
+                    card_name: name.to_string(),
+                    card_type,
+                    doc: doc_rc,
+                    gist: gist_rc,
+                    steps: steps_rc,
+                    meta,
+                    initial_span: Some(modal_span),
+                },
+            );
+            let mut dom = TestDom::new();
+            vdom.rebuild(&mut dom);
+            let play_btn = dom.find_by_attr(0, "id", Some("play-all-steps-btn"))[0];
+            assert!(
+                !is_disabled(&dom, play_btn),
+                "{name}: #play-all-steps-btn must be enabled on all-passive modal effects"
+            );
+        }
     }
 }

@@ -2,7 +2,8 @@ use crate::components::card_hover_preview::{
     clear_hover_card_signal, show_hover_card_signal, HoveredCardState,
 };
 use crate::components::duel_board::{
-    resolve_effect_entry_selection, CachedBoardMeta, ModalBranchSelection,
+    apply_effect_entry_stop_to_signals, resolve_effect_entry_selection, CachedBoardMeta,
+    PassiveBulletSelection,
 };
 use crate::components::{resolve_highlighted_step_range, ActiveRequirementQuery};
 use dioxus::prelude::*;
@@ -545,9 +546,9 @@ fn select_clause_step_range_key(
 }
 
 /// Applies box-level click / keyboard selection for `IndexedBlock::NumberedEffect` in
-/// `PsctBlocksView`, resolving the entry frame through `resolve_effect_entry_selection` when
+/// `PsctBlocksView`, resolving the entry stop through `resolve_effect_entry_selection` when
 /// `board_meta` is supplied so clicking an effect box or `①` trigger matches `CardDossierView`
-/// and `DuelBoardView` 1:1 (preserving any active modal branch on 0-step-preamble modal cards).
+/// and `DuelBoardView` 1:1 (always keeping all modal branches laid out visibly).
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn apply_numbered_effect_selection(
     steps: &[VisualStep],
@@ -556,15 +557,20 @@ pub(crate) fn apply_numbered_effect_selection(
     start: usize,
     count: usize,
     mut is_playing: Signal<bool>,
-    mut active_step_idx: Signal<Option<usize>>,
-    mut active_step_range: Signal<(usize, usize)>,
+    active_step_idx: Signal<Option<usize>>,
+    active_step_range: Signal<(usize, usize)>,
     active_effect_span: Option<Signal<Option<Span>>>,
     span_override: Option<Span>,
     mut active_conjunction: Signal<Option<ConjunctionKind>>,
-    mut branch_step_filter: Option<Signal<Option<Rc<[usize]>>>>,
-    modal_branch_choice: Option<Signal<Option<ModalBranchSelection>>>,
+    branch_step_filter: Option<Signal<Option<Rc<[usize]>>>>,
+    mut active_passive_bullet: Option<Signal<Option<PassiveBulletSelection>>>,
 ) -> bool {
     let Some(meta) = board_meta else {
+        if let Some(ref mut psig) = active_passive_bullet {
+            if psig.peek().is_some() {
+                psig.set(None);
+            }
+        }
         return apply_clause_step_selection(
             steps,
             start,
@@ -591,33 +597,18 @@ pub(crate) fn apply_numbered_effect_selection(
     if *is_playing.peek() {
         is_playing.set(false);
     }
-    let modal_group = meta.modal_group.as_deref();
-    let branch_choice = modal_branch_choice.and_then(|s| *s.peek());
-    let (indices, entry_frame) =
-        resolve_effect_entry_selection(steps, modal_group, branch_choice, card_id, start, count);
-    let modal_applies = modal_group.is_some_and(|g| g.intersects_range(start, count));
-    let needs_filter = meta.actionable_tabs.len() >= 2 || modal_applies;
-    if let Some(frame) = entry_frame {
-        if let Some(ref mut fsig) = branch_step_filter {
-            fsig.set(if needs_filter {
-                Some(Rc::from(indices))
-            } else {
-                None
-            });
-        }
-        active_step_idx.set(Some(frame.0));
-        active_step_range.set(frame);
-    } else {
-        if let Some(ref mut fsig) = branch_step_filter {
-            fsig.set(if modal_applies {
-                Some(Rc::from(indices))
-            } else {
-                None
-            });
-        }
-        active_step_idx.set(None);
-        active_step_range.set((0, 0));
-    }
+    let entry =
+        resolve_effect_entry_selection(steps, &meta.modal_groups, span_override, start, count);
+    let needs_filter = meta.actionable_tabs.len() >= 2;
+    apply_effect_entry_stop_to_signals(
+        entry,
+        card_id,
+        needs_filter,
+        branch_step_filter,
+        active_passive_bullet,
+        active_step_idx,
+        active_step_range,
+    );
     true
 }
 
@@ -636,7 +627,7 @@ fn select_numbered_effect_range(
     span_override: Option<Span>,
     active_conjunction: Signal<Option<ConjunctionKind>>,
     branch_step_filter: Option<Signal<Option<Rc<[usize]>>>>,
-    modal_branch_choice: Option<Signal<Option<ModalBranchSelection>>>,
+    active_passive_bullet: Option<Signal<Option<PassiveBulletSelection>>>,
 ) {
     if apply_numbered_effect_selection(
         steps,
@@ -651,7 +642,7 @@ fn select_numbered_effect_range(
         span_override,
         active_conjunction,
         branch_step_filter,
-        modal_branch_choice,
+        active_passive_bullet,
     ) {
         evt.stop_propagation();
     }
@@ -672,7 +663,7 @@ fn select_numbered_effect_range_key(
     span_override: Option<Span>,
     active_conjunction: Signal<Option<ConjunctionKind>>,
     branch_step_filter: Option<Signal<Option<Rc<[usize]>>>>,
-    modal_branch_choice: Option<Signal<Option<ModalBranchSelection>>>,
+    active_passive_bullet: Option<Signal<Option<PassiveBulletSelection>>>,
 ) {
     if !is_activation_key(evt) {
         return;
@@ -690,11 +681,41 @@ fn select_numbered_effect_range_key(
         span_override,
         active_conjunction,
         branch_step_filter,
-        modal_branch_choice,
+        active_passive_bullet,
     ) {
         evt.prevent_default();
         evt.stop_propagation();
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn apply_passive_bullet_selection(
+    card_id: u32,
+    block_span: Span,
+    bullet_idx: usize,
+    mut is_playing: Signal<bool>,
+    mut active_step_idx: Signal<Option<usize>>,
+    mut active_step_range: Signal<(usize, usize)>,
+    active_effect_span: Option<Signal<Option<Span>>>,
+    mut active_conjunction: Signal<Option<ConjunctionKind>>,
+    mut active_passive_bullet: Option<Signal<Option<PassiveBulletSelection>>>,
+) {
+    if *is_playing.peek() {
+        is_playing.set(false);
+    }
+    if active_conjunction.peek().is_some() {
+        active_conjunction.set(None);
+    }
+    if let Some(mut eff_sig) = active_effect_span {
+        if *eff_sig.peek() != Some(block_span) {
+            eff_sig.set(Some(block_span));
+        }
+    }
+    if let Some(ref mut psig) = active_passive_bullet {
+        psig.set(Some((card_id, block_span, bullet_idx)));
+    }
+    active_step_idx.set(None);
+    active_step_range.set((0, 0));
 }
 
 /// Resolves the sole passive/self-lock block span to highlight by default on cards with zero
@@ -749,7 +770,7 @@ pub fn PsctInspectorView(
     #[props(default)] timing_guide_open: Option<Signal<bool>>,
     #[props(default)] board_meta: Option<Rc<CachedBoardMeta>>,
     #[props(default)] branch_step_filter: Option<Signal<Option<Rc<[usize]>>>>,
-    #[props(default)] modal_branch_choice: Option<Signal<Option<ModalBranchSelection>>>,
+    #[props(default)] active_passive_bullet: Option<Signal<Option<PassiveBulletSelection>>>,
 ) -> Element {
     let local_guide_open = use_signal(|| false);
     let guide_open = timing_guide_open.unwrap_or(local_guide_open);
@@ -847,7 +868,7 @@ pub fn PsctInspectorView(
                             default_passive_span,
                             board_meta: board_meta.clone(),
                             branch_step_filter,
-                            modal_branch_choice,
+                            active_passive_bullet,
                             card_id: card.id,
                             card_name: card.name.clone(),
                         }
@@ -887,7 +908,7 @@ pub fn PsctInspectorView(
                         default_passive_span,
                         board_meta: board_meta.clone(),
                         branch_step_filter,
-                        modal_branch_choice,
+                        active_passive_bullet,
                         card_id: card.id,
                         card_name: card.name.clone(),
                     }
@@ -958,7 +979,7 @@ pub fn PsctBlocksView(
     #[props(default)] default_passive_span: Option<Span>,
     #[props(default)] board_meta: Option<Rc<CachedBoardMeta>>,
     #[props(default)] branch_step_filter: Option<Signal<Option<Rc<[usize]>>>>,
-    #[props(default)] modal_branch_choice: Option<Signal<Option<ModalBranchSelection>>>,
+    #[props(default)] active_passive_bullet: Option<Signal<Option<PassiveBulletSelection>>>,
     #[props(default)] card_id: u32,
     #[props(default)] card_name: String,
 ) -> Element {
@@ -968,6 +989,7 @@ pub fn PsctBlocksView(
     let effective_active_span = cur_effect_span.or(default_passive_span);
     let cur_step_idx = active_step_idx();
     let cur_step_range = active_step_range();
+    let cur_passive_bullet = active_passive_bullet.and_then(|s| s());
     let passive_span_selected =
         cur_effect_span.is_some() && cur_step_idx.is_none() && cur_step_range.1 == 0;
 
@@ -1374,7 +1396,7 @@ pub fn PsctBlocksView(
                                     Some(span),
                                     active_conjunction,
                                     branch_step_filter,
-                                    modal_branch_choice,
+                                    active_passive_bullet,
                                 );
                             },
                             span {
@@ -1398,7 +1420,7 @@ pub fn PsctBlocksView(
                                         Some(span),
                                         active_conjunction,
                                         branch_step_filter,
-                                        modal_branch_choice,
+                                        active_passive_bullet,
                                     );
                                 },
                                 onkeydown: move |evt: Event<KeyboardData>| {
@@ -1416,7 +1438,7 @@ pub fn PsctBlocksView(
                                         Some(span),
                                         active_conjunction,
                                         branch_step_filter,
-                                        modal_branch_choice,
+                                        active_passive_bullet,
                                     );
                                 },
                                 "{circled}"
@@ -1453,15 +1475,29 @@ pub fn PsctBlocksView(
                                             {
                                                 let b_start = bullet.step_start;
                                                 let b_count = bullet.step_count;
-                                                let b_selectable = b_count > 0;
-                                                let b_active = !passive_span_selected
-                                                    && is_step_range_active(
-                                                        &visual_steps,
-                                                        cur_step_idx,
-                                                        cur_step_range,
-                                                        b_start,
-                                                        b_count,
-                                                    );
+                                                let is_passive_modal_bullet = b_count == 0
+                                                    && board_meta.as_deref().is_some_and(|meta| {
+                                                        meta.has_passive_modal_bullet(span, b_idx)
+                                                    });
+                                                let b_selectable =
+                                                    b_count > 0 || is_passive_modal_bullet;
+                                                let b_active = if b_count > 0 {
+                                                    !passive_span_selected
+                                                        && is_step_range_active(
+                                                            &visual_steps,
+                                                            cur_step_idx,
+                                                            cur_step_range,
+                                                            b_start,
+                                                            b_count,
+                                                        )
+                                                } else if is_passive_modal_bullet {
+                                                    cur_passive_bullet
+                                                        == Some((card_id, span, b_idx))
+                                                        && cur_step_idx.is_none()
+                                                        && cur_step_range.1 == 0
+                                                } else {
+                                                    false
+                                                };
                                                 let b_cls = match (b_selectable, b_active) {
                                                     (true, true) => {
                                                         "psct-bullet-item psct-bullet-selectable clause-step-active"
@@ -1485,14 +1521,23 @@ pub fn PsctBlocksView(
                                                 let steps_b_click = Rc::clone(&visual_steps);
                                                 let steps_b_marker_click = Rc::clone(&visual_steps);
                                                 let steps_b_marker_key = Rc::clone(&visual_steps);
+                                                let mut passive_b_click = active_passive_bullet;
+                                                let mut passive_b_marker_click =
+                                                    active_passive_bullet;
+                                                let mut passive_b_marker_key =
+                                                    active_passive_bullet;
                                                 rsx! {
                                                     li {
                                                         key: "bullet-{b_idx}",
                                                         class: "{b_cls}",
                                                         "data-step-start": "{b_start}",
                                                         "data-step-count": "{b_count}",
+                                                        "data-bullet-idx": "{b_idx}",
                                                         onclick: move |evt| {
-                                                            if b_selectable {
+                                                            if b_count > 0 {
+                                                                if let Some(ref mut psig) = passive_b_click {
+                                                                    psig.set(None);
+                                                                }
                                                                 select_clause_step_range(
                                                                     &evt,
                                                                     &steps_b_click,
@@ -1505,6 +1550,19 @@ pub fn PsctBlocksView(
                                                                     Some(span),
                                                                     active_conjunction,
                                                                 );
+                                                            } else if is_passive_modal_bullet {
+                                                                apply_passive_bullet_selection(
+                                                                    card_id,
+                                                                    span,
+                                                                    b_idx,
+                                                                    is_playing,
+                                                                    active_step_idx,
+                                                                    active_step_range,
+                                                                    active_effect_span,
+                                                                    active_conjunction,
+                                                                    passive_b_click,
+                                                                );
+                                                                evt.stop_propagation();
                                                             }
                                                         },
                                                         span {
@@ -1514,7 +1572,10 @@ pub fn PsctBlocksView(
                                                             "aria-pressed": b_aria_pressed,
                                                             "aria-label": b_aria_label,
                                                             onclick: move |evt| {
-                                                                if b_selectable {
+                                                                if b_count > 0 {
+                                                                    if let Some(ref mut psig) = passive_b_marker_click {
+                                                                        psig.set(None);
+                                                                    }
                                                                     select_clause_step_range(
                                                                         &evt,
                                                                         &steps_b_marker_click,
@@ -1527,10 +1588,28 @@ pub fn PsctBlocksView(
                                                                         Some(span),
                                                                         active_conjunction,
                                                                     );
+                                                                } else if is_passive_modal_bullet {
+                                                                    apply_passive_bullet_selection(
+                                                                        card_id,
+                                                                        span,
+                                                                        b_idx,
+                                                                        is_playing,
+                                                                        active_step_idx,
+                                                                        active_step_range,
+                                                                        active_effect_span,
+                                                                        active_conjunction,
+                                                                        passive_b_marker_click,
+                                                                    );
+                                                                    evt.stop_propagation();
                                                                 }
                                                             },
                                                             onkeydown: move |evt| {
-                                                                if b_selectable {
+                                                                if b_count > 0 {
+                                                                    if is_activation_key(&evt) {
+                                                                        if let Some(ref mut psig) = passive_b_marker_key {
+                                                                            psig.set(None);
+                                                                        }
+                                                                    }
                                                                     select_clause_step_range_key(
                                                                         &evt,
                                                                         &steps_b_marker_key,
@@ -1543,6 +1622,20 @@ pub fn PsctBlocksView(
                                                                         Some(span),
                                                                         active_conjunction,
                                                                     );
+                                                                } else if is_passive_modal_bullet && is_activation_key(&evt) {
+                                                                    apply_passive_bullet_selection(
+                                                                        card_id,
+                                                                        span,
+                                                                        b_idx,
+                                                                        is_playing,
+                                                                        active_step_idx,
+                                                                        active_step_range,
+                                                                        active_effect_span,
+                                                                        active_conjunction,
+                                                                        passive_b_marker_key,
+                                                                    );
+                                                                    evt.prevent_default();
+                                                                    evt.stop_propagation();
                                                                 }
                                                             },
                                                             "●"
@@ -2305,9 +2398,8 @@ mod tests {
     use crate::components::card_hover_preview::tests::TestDom;
     use crate::components::card_svg::CardSvgView;
     use crate::components::duel_board::{
-        resolve_active_effect_tab_index, resolve_or_compute_board_meta_cached,
-        synced_modal_branch_choice_update, BoardMetaCacheEntry, CachedBoardMeta,
-        ModalBranchSelection,
+        resolve_active_effect_tab_index, resolve_or_compute_board_meta_cached, BoardMetaCacheEntry,
+        CachedBoardMeta,
     };
     use dioxus::dioxus_core::VirtualDom;
     use std::cell::RefCell;
@@ -2358,7 +2450,7 @@ mod tests {
         timing_guide_open: bool,
         is_playing: bool,
         branch_step_filter: Option<Vec<usize>>,
-        modal_branch_choice: Option<ModalBranchSelection>,
+        active_passive_bullet: Option<PassiveBulletSelection>,
     }
 
     enum InspectorAction {
@@ -2373,7 +2465,10 @@ mod tests {
             span_override: Option<Span>,
             with_board_meta: bool,
         },
-        SetModalBranchChoice(Option<ModalBranchSelection>),
+        ClickPassiveBullet {
+            block_span: Span,
+            bullet_idx: usize,
+        },
         ToggleConjunctionChip(ConjunctionKind),
         ToggleConjunctionGuideRow(ConjunctionKind),
         ToggleTimingGuideSummary,
@@ -2426,7 +2521,7 @@ mod tests {
         let active_query = use_signal(|| None::<ActiveRequirementQuery>);
         let is_playing = use_signal(|| true);
         let branch_step_filter = use_signal(|| None::<Rc<[usize]>>);
-        let mut modal_branch_choice = use_signal(|| None::<ModalBranchSelection>);
+        let mut active_passive_bullet = use_signal(|| None::<PassiveBulletSelection>);
 
         *props.snapshot.borrow_mut() = InspectorStateSnapshot {
             active_step_idx: active_step_idx(),
@@ -2436,7 +2531,7 @@ mod tests {
             timing_guide_open: timing_guide_open(),
             is_playing: is_playing(),
             branch_step_filter: branch_step_filter().map(|s| s.to_vec()),
-            modal_branch_choice: modal_branch_choice(),
+            active_passive_bullet: active_passive_bullet(),
         };
 
         let steps_cb = Rc::clone(&props.visual_steps);
@@ -2448,17 +2543,20 @@ mod tests {
                 start,
                 count,
                 span_override,
-            } => apply_clause_step_selection(
-                &steps_cb,
-                start,
-                count,
-                is_playing,
-                active_step_idx,
-                active_step_range,
-                Some(active_effect_span),
-                span_override,
-                active_conjunction,
-            ),
+            } => {
+                active_passive_bullet.set(None);
+                apply_clause_step_selection(
+                    &steps_cb,
+                    start,
+                    count,
+                    is_playing,
+                    active_step_idx,
+                    active_step_range,
+                    Some(active_effect_span),
+                    span_override,
+                    active_conjunction,
+                )
+            }
             InspectorAction::ClickNumberedEffect {
                 start,
                 count,
@@ -2477,10 +2575,23 @@ mod tests {
                 span_override,
                 active_conjunction,
                 Some(branch_step_filter),
-                Some(modal_branch_choice),
+                Some(active_passive_bullet),
             ),
-            InspectorAction::SetModalBranchChoice(choice) => {
-                modal_branch_choice.set(choice);
+            InspectorAction::ClickPassiveBullet {
+                block_span,
+                bullet_idx,
+            } => {
+                apply_passive_bullet_selection(
+                    card_id,
+                    block_span,
+                    bullet_idx,
+                    is_playing,
+                    active_step_idx,
+                    active_step_range,
+                    Some(active_effect_span),
+                    active_conjunction,
+                    Some(active_passive_bullet),
+                );
                 true
             }
             InspectorAction::ToggleConjunctionChip(kind) => {
@@ -2499,8 +2610,7 @@ mod tests {
                 let recipe = &gist_cb.recipes[recipe_idx];
                 apply_recipe_row_selection(
                     &steps_cb,
-                    meta_cb.modal_group.as_deref(),
-                    meta_cb.actionable_tabs.len() >= 2,
+                    &meta_cb,
                     card_id,
                     recipe.block_span,
                     recipe.step_start,
@@ -2510,7 +2620,7 @@ mod tests {
                     active_step_idx,
                     active_step_range,
                     Some(branch_step_filter),
-                    Some(modal_branch_choice),
+                    Some(active_passive_bullet),
                 );
                 true
             }
@@ -2519,6 +2629,7 @@ mod tests {
                 step_range,
                 effect_span,
             } => {
+                active_passive_bullet.set(None);
                 active_effect_span.set(effect_span);
                 active_step_idx.set(step_idx);
                 active_step_range.set(step_range);
@@ -2541,7 +2652,7 @@ mod tests {
                     active_effect_span: Some(active_effect_span),
                     board_meta: Some(Rc::clone(&props.board_meta)),
                     branch_step_filter: Some(branch_step_filter),
-                    modal_branch_choice: Some(modal_branch_choice),
+                    active_passive_bullet: Some(active_passive_bullet),
                 }
                 if props.include_svg {
                     CardSvgView {
@@ -2558,7 +2669,7 @@ mod tests {
                         active_effect_span: Some(active_effect_span),
                         board_meta: Some(Rc::clone(&props.board_meta)),
                         branch_step_filter: Some(branch_step_filter),
-                        modal_branch_choice: Some(modal_branch_choice),
+                        active_passive_bullet: Some(active_passive_bullet),
                         on_toggle_link_marker: move |_| {},
                     }
                 }
@@ -2578,7 +2689,7 @@ mod tests {
                         document: Some(Rc::clone(&props.document)),
                         board_meta: Some(Rc::clone(&props.board_meta)),
                         branch_step_filter: Some(branch_step_filter),
-                        modal_branch_choice: Some(modal_branch_choice),
+                        active_passive_bullet: Some(active_passive_bullet),
                     }
                 }
             }
@@ -3481,8 +3592,8 @@ mod tests {
         } = build_fixture(invasion);
 
         let modal_group = meta
-            .modal_group
-            .as_deref()
+            .modal_groups
+            .first()
             .expect("Cyberdark Invasion must detect a ModalBranchGroup");
         assert!(
             modal_group.branches.len() >= 2,
@@ -3541,16 +3652,9 @@ mod tests {
         let mut dom = TestDom::new();
         vdom.rebuild(&mut dom);
 
-        let option_1b_choice: ModalBranchSelection = (1157683, steps.len(), Some(1));
-        dispatch_action(
-            &mut vdom,
-            &mut dom,
-            &runner,
-            InspectorAction::SetModalBranchChoice(Some(option_1b_choice)),
-        );
-
-        // 1. Capture CardDossierView's reference selection when clicking the Effect ① recipe row
-        //    with Option 1B active.
+        // 1. Clicking the Effect ① recipe row in CardDossierView and clicking Effect ① in
+        //    PsctBlocksView resolve identical non-filtering state (branch_step_filter = None on
+        //    single-effect modal cards so all laid-out branches play in sequence).
         let modal_recipe_idx = gist
             .recipes
             .iter()
@@ -3563,15 +3667,12 @@ mod tests {
             InspectorAction::ExternalDossierRecipe(modal_recipe_idx),
         );
         let dossier_state = snap.borrow().clone();
+        assert_eq!(dossier_state.active_step_idx, Some(b0_start));
         assert_eq!(
-            dossier_state.active_step_idx,
-            Some(b1_start),
-            "CardDossierView must land on Bullet 1B's entry step when Option 1B is active"
+            dossier_state.branch_step_filter, None,
+            "Single-effect modal card must never write a single-branch filter"
         );
 
-        // 2. Click Effect ① box / `①` trigger via PsctBlocksView's apply_numbered_effect_selection:
-        //    must match CardDossierView 1:1, keep Option 1B active (never clobbering back to step 0 / 1A),
-        //    and highlight Bullet 1B in BOTH PsctInspectorView and CardSvgView .ygo-lore-box.
         assert!(dispatch_action(
             &mut vdom,
             &mut dom,
@@ -3600,17 +3701,20 @@ mod tests {
             inspector_state.branch_step_filter, dossier_state.branch_step_filter,
             "clicking modal NumberedEffect must match CardDossierView branch_step_filter 1:1"
         );
-        assert_eq!(
-            synced_modal_branch_choice_update(
-                Some(modal_group),
-                Some(option_1b_choice),
-                1157683,
-                steps.len(),
-                inspector_state.active_step_idx.unwrap(),
-            ),
-            None,
-            "DuelBoardView modal sync must preserve Option 1B rather than clobbering back to Option 1A"
-        );
+
+        // 2. Clicking individual modal Bullet 1B explicitly highlights Bullet 1B in BOTH
+        //    PsctInspectorView and CardSvgView .ygo-lore-box.
+        assert!(dispatch_action(
+            &mut vdom,
+            &mut dom,
+            &runner,
+            InspectorAction::ClickBlock {
+                start: b1_start,
+                count: b1_count,
+                span_override: Some(eff_span),
+            },
+        ));
+        assert_eq!(snap.borrow().active_step_idx, Some(b1_start));
 
         let inspector_id = *dom
             .find_by_attr(0, "id", Some("psct-inspector-center"))
@@ -3628,11 +3732,11 @@ mod tests {
             assert_eq!(bullets.len(), 2, "{label}: expected 2 modal bullets");
             assert!(
                 !has_class(&dom, bullets[0], "clause-step-active"),
-                "{label}: Bullet 1A must remain inactive when Effect ① is clicked under Option 1B"
+                "{label}: Bullet 1A must remain inactive when Bullet 1B is clicked"
             );
             assert!(
                 has_class(&dom, bullets[1], "clause-step-active"),
-                "{label}: Bullet 1B must stay active when Effect ① is clicked under Option 1B"
+                "{label}: Bullet 1B must be active when Bullet 1B is clicked"
             );
             let m0 = dom.find_by_class(bullets[0], "psct-bullet-marker")[0];
             let m1 = dom.find_by_class(bullets[1], "psct-bullet-marker")[0];
@@ -3640,8 +3744,7 @@ mod tests {
             assert_eq!(dom.attr(m1, "aria-pressed"), Some("true"));
         }
 
-        // 3. Clicking individual modal Bullet 1A (`li.psct-bullet-item`) explicitly targets Bullet 1A
-        //    and moves DuelBoardView's synced modal branch choice to Option 1A (branch 0).
+        // 3. Clicking individual modal Bullet 1A explicitly targets Bullet 1A.
         assert!(dispatch_action(
             &mut vdom,
             &mut dom,
@@ -3653,30 +3756,66 @@ mod tests {
             },
         ));
         assert_eq!(snap.borrow().active_step_idx, Some(b0_start));
-        assert_eq!(
-            synced_modal_branch_choice_update(
-                Some(modal_group),
-                Some(option_1b_choice),
-                1157683,
-                steps.len(),
-                b0_start,
-            ),
-            Some(Some((1157683, steps.len(), Some(0)))),
-            "clicking individual Bullet 1A must explicitly switch modal branch to Option 1A"
-        );
 
-        // 4. Clicking individual modal Bullet 1B explicitly targets Bullet 1B again.
+        // 4. Mixed passive+active modal card (Crusadia Testament): 0-step passive bullet 0 must
+        //    be selectable in PsctBlocksView and highlight via active_passive_bullet.
+        let testament = make_modern_card(
+            62957424,
+            "Crusadia Testament",
+            CardType::SPELL | CardType::QUICKPLAY,
+            "Activate 1 of these effects.\n● Your opponent cannot activate cards or effects in response to the activation of your \"Crusadia\" monster effects this turn.\n● After damage calculation, if your \"Crusadia\" Link Monster destroys an opponent's monster by battle: Draw cards equal to your monster's Link Rating.\nYou can only activate 1 \"Crusadia Testament\" per turn.",
+        );
+        let t_fix = build_fixture(testament);
+        let t_span = t_fix
+            .meta
+            .modal_groups
+            .first()
+            .and_then(|g| g.block_span)
+            .expect("Crusadia Testament modal group block_span");
+        let t_snap = Rc::new(RefCell::new(InspectorStateSnapshot::default()));
+        let t_runner: ActionRunner = Rc::new(RefCell::new(None));
+        let mut t_vdom = VirtualDom::new_with_props(
+            InspectorSyncHarness,
+            InspectorSyncHarnessProps {
+                card: t_fix.card,
+                document: Rc::clone(&t_fix.doc),
+                gist: Rc::clone(&t_fix.gist),
+                visual_steps: Rc::clone(&t_fix.steps),
+                board_meta: Rc::clone(&t_fix.meta),
+                card_index: t_fix.index,
+                include_svg: false,
+                include_dossier: false,
+                snapshot: Rc::clone(&t_snap),
+                runner: Rc::clone(&t_runner),
+            },
+        );
+        let mut t_dom = TestDom::new();
+        t_vdom.rebuild(&mut t_dom);
+        let t_bullets = t_dom.find_by_class(0, "psct-bullet-item");
+        assert_eq!(t_bullets.len(), 2);
+        assert!(
+            has_class(&t_dom, t_bullets[0], "psct-bullet-selectable"),
+            "Crusadia Testament 0-step passive bullet 0 must be interactive/selectable in PsctBlocksView"
+        );
         assert!(dispatch_action(
-            &mut vdom,
-            &mut dom,
-            &runner,
-            InspectorAction::ClickBlock {
-                start: b1_start,
-                count: b1_count,
-                span_override: Some(eff_span),
+            &mut t_vdom,
+            &mut t_dom,
+            &t_runner,
+            InspectorAction::ClickPassiveBullet {
+                block_span: t_span,
+                bullet_idx: 0,
             },
         ));
-        assert_eq!(snap.borrow().active_step_idx, Some(b1_start));
+        assert_eq!(
+            t_snap.borrow().active_passive_bullet,
+            Some((62957424, t_span, 0))
+        );
+        assert_eq!(t_snap.borrow().active_step_idx, None);
+        let t_bullets_after = t_dom.find_by_class(0, "psct-bullet-item");
+        assert!(
+            has_class(&t_dom, t_bullets_after[0], "clause-step-active"),
+            "Clicking passive bullet 0 must highlight it as clause-step-active"
+        );
 
         // 5. Fallback when `board_meta` is None resolves cleanly via resolve_highlighted_step_range.
         assert!(dispatch_action(

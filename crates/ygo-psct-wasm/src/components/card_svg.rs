@@ -1,5 +1,5 @@
 use crate::bridge::resolve_cached_artwork_url;
-use crate::components::duel_board::{CachedBoardMeta, ModalBranchSelection};
+use crate::components::duel_board::{CachedBoardMeta, PassiveBulletSelection};
 use crate::components::psct_inspector::{
     compute_default_passive_span, index_blocks_with_offset, PsctBlocksView,
 };
@@ -356,7 +356,7 @@ pub fn CardSvgView(
     #[props(default)] timing_guide_open: Option<Signal<bool>>,
     #[props(default)] board_meta: Option<Rc<CachedBoardMeta>>,
     #[props(default)] branch_step_filter: Option<Signal<Option<Rc<[usize]>>>>,
-    #[props(default)] modal_branch_choice: Option<Signal<Option<ModalBranchSelection>>>,
+    #[props(default)] active_passive_bullet: Option<Signal<Option<PassiveBulletSelection>>>,
     #[props(default = "")] svg_id_prefix: &'static str,
     #[props(default = false)] is_hover_preview: bool,
 ) -> Element {
@@ -846,7 +846,7 @@ pub fn CardSvgView(
                                     default_passive_span,
                                     board_meta: board_meta.clone(),
                                     branch_step_filter,
-                                    modal_branch_choice,
+                                    active_passive_bullet,
                                     card_id: card.id,
                                     card_name: card.name.clone(),
                                 }
@@ -909,7 +909,7 @@ pub fn CardSvgView(
                                 default_passive_span,
                                 board_meta: board_meta.clone(),
                                 branch_step_filter,
-                                modal_branch_choice,
+                                active_passive_bullet,
                                 card_id: card.id,
                                 card_name: card.name.clone(),
                             }

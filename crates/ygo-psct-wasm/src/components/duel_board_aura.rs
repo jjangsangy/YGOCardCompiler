@@ -15,10 +15,10 @@ use ygo_psct_core::visualizer::{
 pub use ygo_psct_core::board_aura::{
     extract_board_aura_state, extract_board_aura_state_for_effect,
     extract_board_aura_state_for_effect_with_bullet, extract_board_aura_state_with_link_markers,
-    extract_modal_branch_group, protection_bit, AuraFloodgateKind, AuraLockSpec,
-    AuraProtectionKind, AuraRedirectDest, AuraRedirectSpec, AuraRuleModifierKind, AuraScope,
-    AuraShieldSpec, AuraShieldTarget, BoardAuraState, BoardSide, ModalBranchGroup, ModalBranchMode,
-    ModalBranchOption, SelfOriginKind,
+    extract_modal_branch_group, extract_modal_branch_groups, protection_bit, AuraFloodgateKind,
+    AuraLockSpec, AuraProtectionKind, AuraRedirectDest, AuraRedirectSpec, AuraRuleModifierKind,
+    AuraScope, AuraShieldSpec, AuraShieldTarget, BoardAuraState, BoardSide, ModalBranchGroup,
+    ModalBranchMode, ModalBranchOption, SelfOriginKind,
 };
 
 /// Visual accent state projected onto a playmat zone box when continuous auras are active.
@@ -6655,7 +6655,7 @@ pub(crate) mod tests {
                 &steps,
                 Some(ct),
                 None,
-                None,
+                &[],
             );
             assert_eq!(
                 tabs.len(),
@@ -6677,7 +6677,7 @@ pub(crate) mod tests {
                 &steps,
                 Some(ct),
                 None,
-                None,
+                &[],
             );
             assert_eq!(
                 tabs.len(),

@@ -1350,7 +1350,7 @@ export function clickBoardScrubberEndpoint(
   doc: Document = document,
 ): boolean {
   const stepCards = doc?.querySelectorAll(
-    "#visual-steps-list .visual-step-card[data-step-idx]",
+    "#visual-steps-list .visual-step-card[data-step-idx], #visual-steps-list .visual-step-card[data-passive-branch-idx]",
   );
   if (!stepCards || stepCards.length === 0) {
     return false;
@@ -1396,9 +1396,11 @@ export function clickModalBranchTab(
   if (index < 0 || !doc) {
     return false;
   }
-  const modalTabs = doc.querySelectorAll('#modal-branch-tabs button[role="tab"]');
-  if (modalTabs && modalTabs.length >= 2) {
-    return clickTabListItem(modalTabs, index);
+  const branchEntries = doc.querySelectorAll(
+    '#visual-steps-list [data-branch-entry="true"]',
+  );
+  if (branchEntries && branchEntries.length >= 2) {
+    return clickTabListItem(branchEntries, index);
   }
   const effectTabs = doc.querySelectorAll(
     "#effect-accordion button.effect-accordion-header",

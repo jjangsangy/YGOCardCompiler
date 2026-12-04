@@ -420,62 +420,6 @@ pub struct ModalBranchGroup {
 }
 
 impl ModalBranchGroup {
-    /// Default selected branch index: `None` means "All (In Sequence)" for `SequentialBullets`,
-    /// `Some(0)` means Option 1 for exclusive modal choices and RNG outcomes.
-    #[inline]
-    pub const fn default_selected(&self) -> Option<usize> {
-        match self.mode {
-            ModalBranchMode::SequentialBullets => None,
-            ModalBranchMode::ExclusiveChoice | ModalBranchMode::RngOutcome => Some(0),
-        }
-    }
-
-    /// Returns the sorted, deduplicated list of `visual_steps` indices visible for `selected`.
-    pub fn visible_step_indices(&self, selected: Option<usize>) -> Vec<usize> {
-        let mut out = Vec::with_capacity(
-            self.leading_outer_indices.len()
-                + self.shared_prefix_indices.len()
-                + self.trailing_outer_indices.len()
-                + 4,
-        );
-        out.extend_from_slice(&self.leading_outer_indices);
-        out.extend_from_slice(&self.shared_prefix_indices);
-        match selected.and_then(|idx| self.branches.get(idx)) {
-            Some(branch) => out.extend_from_slice(&branch.step_indices),
-            None => {
-                for b in &self.branches {
-                    out.extend_from_slice(&b.step_indices);
-                }
-            }
-        }
-        out.extend_from_slice(&self.trailing_outer_indices);
-        out.sort_unstable();
-        out.dedup();
-        out
-    }
-
-    /// Returns the preferred step index to jump to when selecting branch `selected`.
-    pub fn entry_step_for_selection(&self, selected: Option<usize>) -> Option<usize> {
-        match selected.and_then(|idx| self.branches.get(idx)) {
-            Some(branch) => branch
-                .step_indices
-                .first()
-                .copied()
-                .or_else(|| self.shared_prefix_indices.first().copied())
-                .or_else(|| self.leading_outer_indices.first().copied()),
-            None => self
-                .shared_prefix_indices
-                .first()
-                .copied()
-                .or_else(|| {
-                    self.branches
-                        .first()
-                        .and_then(|b| b.step_indices.first().copied())
-                })
-                .or_else(|| self.leading_outer_indices.first().copied()),
-        }
-    }
-
     /// Finds which branch owns `step_idx`, if `step_idx` belongs exclusively to one branch.
     pub fn branch_owning_step(&self, step_idx: usize) -> Option<usize> {
         self.branches
@@ -501,6 +445,25 @@ impl ModalBranchGroup {
                 .any(|b| b.step_indices.iter().any(|&i| i >= start && i < end))
     }
 
+    /// Returns `true` when this modal group owns any step in `[eff_start .. eff_end)` or matches
+    /// `active_tab_span` directly (including 0-step passive modal effects).
+    #[inline]
+    pub fn applies_to_effect(
+        &self,
+        eff_start: usize,
+        eff_end: usize,
+        active_tab_span: Option<Span>,
+    ) -> bool {
+        self.intersects_range(eff_start, eff_end.saturating_sub(eff_start))
+            || (active_tab_span.is_some() && self.block_span == active_tab_span)
+    }
+
+    /// Returns `true` when at least one branch in this group is a 0-step passive/aura bullet.
+    #[inline]
+    pub fn has_passive_branch(&self) -> bool {
+        self.branches.iter().any(|b| b.step_indices.is_empty())
+    }
+
     /// Returns the inclusive-exclusive `(min_start, max_end)` bounds spanned by this modal
     /// group's own steps (`shared_prefix_indices` and all branches), or `None` if empty.
     pub fn own_step_bounds(&self) -> Option<(usize, usize)> {
@@ -524,44 +487,6 @@ impl ModalBranchGroup {
         } else {
             None
         }
-    }
-
-    /// Returns the sorted, deduplicated `visual_steps` indices visible for `selected`
-    /// intersected strictly with the active effect's half-open step range `[eff_start .. eff_end)`.
-    pub fn scoped_visible_step_indices(
-        &self,
-        selected: Option<usize>,
-        eff_start: usize,
-        eff_end: usize,
-    ) -> Vec<usize> {
-        let mut out: Vec<usize> = self
-            .visible_step_indices(selected)
-            .into_iter()
-            .filter(|&i| i >= eff_start && i < eff_end)
-            .collect();
-        let selected_is_passive_branch = selected
-            .and_then(|idx| self.branches.get(idx))
-            .is_some_and(|b| b.step_indices.is_empty());
-        if out.is_empty() && !selected_is_passive_branch && eff_start < eff_end {
-            out.extend(eff_start..eff_end);
-        }
-        out
-    }
-
-    /// Returns the preferred entry step for `selected` constrained to `[eff_start .. eff_end)`.
-    pub fn scoped_entry_step_for_selection(
-        &self,
-        selected: Option<usize>,
-        eff_start: usize,
-        eff_end: usize,
-    ) -> Option<usize> {
-        self.entry_step_for_selection(selected)
-            .filter(|&i| i >= eff_start && i < eff_end)
-            .or_else(|| {
-                self.scoped_visible_step_indices(selected, eff_start, eff_end)
-                    .first()
-                    .copied()
-            })
     }
 }
 
@@ -8108,14 +8033,17 @@ fn classify_passive_bullet_label(bullet: &crate::types::ModalBullet) -> Option<&
     }
 }
 
-/// Extracts interactive modal bullet branches (`●`) or Coin/Die RNG outcome branches strictly
+/// Extracts all interactive modal bullet (`●`) and Coin/Die RNG outcome branch groups strictly
 /// from the structured `CardDocument` AST (`Block::NumberedEffect.bullets` / `RollOrCoin` sentences).
-pub fn extract_modal_branch_group(
+pub fn extract_modal_branch_groups(
     doc: Option<&CardDocument>,
     visual_steps: &[VisualStep],
-) -> Option<ModalBranchGroup> {
-    let doc = doc?;
+) -> Vec<ModalBranchGroup> {
+    let Some(doc) = doc else {
+        return Vec::new();
+    };
 
+    let mut groups: Vec<ModalBranchGroup> = Vec::new();
     let mut step_cursor = 0usize;
     let total = visual_steps.len();
 
@@ -8256,7 +8184,7 @@ pub fn extract_modal_branch_group(
                             (0..block_start.min(total)).collect();
                         let trailing_outer_indices: Vec<usize> =
                             (bullets_end.min(total)..total).collect();
-                        return Some(ModalBranchGroup {
+                        groups.push(ModalBranchGroup {
                             mode: if is_sequential {
                                 ModalBranchMode::SequentialBullets
                             } else {
@@ -8377,7 +8305,10 @@ pub fn extract_modal_branch_group(
                 group_end = e;
             }
         }
-        if outcomes.len() >= 2 {
+        let overlaps_existing = groups
+            .iter()
+            .any(|g| g.intersects_range(rng_start, group_end.saturating_sub(rng_start)));
+        if outcomes.len() >= 2 && !overlaps_existing {
             let is_coin = visual_steps[rng_start..rng_end]
                 .iter()
                 .any(|st| st.sub_detail == SubActionDetail::CoinToss);
@@ -8397,7 +8328,7 @@ pub fn extract_modal_branch_group(
                     bullet_index: None,
                 });
             }
-            return Some(ModalBranchGroup {
+            groups.push(ModalBranchGroup {
                 mode: ModalBranchMode::RngOutcome,
                 header_label: if is_coin { "Coin:" } else { "Dice:" },
                 block_span: None,
@@ -8409,7 +8340,18 @@ pub fn extract_modal_branch_group(
         }
     }
 
-    None
+    groups
+}
+
+/// Extracts the primary interactive modal bullet (`●`) or Coin/Die RNG outcome branch group
+/// strictly from the structured `CardDocument` AST.
+pub fn extract_modal_branch_group(
+    doc: Option<&CardDocument>,
+    visual_steps: &[VisualStep],
+) -> Option<ModalBranchGroup> {
+    extract_modal_branch_groups(doc, visual_steps)
+        .into_iter()
+        .next()
 }
 
 #[cfg(test)]
@@ -8887,18 +8829,18 @@ mod tests {
                 .expect("Triple Tactics Talent must emit ModalBranchGroup");
             assert_eq!(group.mode, ModalBranchMode::ExclusiveChoice);
             assert_eq!(group.branches.len(), 3);
-            assert_eq!(group.default_selected(), Some(0));
 
-            let vis0 = group.visible_step_indices(Some(0));
-            let vis1 = group.visible_step_indices(Some(1));
-            let vis2 = group.visible_step_indices(Some(2));
-            assert!(!vis0.is_empty() && !vis1.is_empty() && !vis2.is_empty());
+            let b0 = &group.branches[0].step_indices;
+            let b1 = &group.branches[1].step_indices;
+            let b2 = &group.branches[2].step_indices;
+            assert!(!b0.is_empty() && !b1.is_empty() && !b2.is_empty());
             assert!(
-                vis0.iter().all(|i| !vis1.contains(i) && !vis2.contains(i)),
-                "Exclusive modal branches must partition step indices cleanly: {vis0:?} / {vis1:?} / {vis2:?}"
+                b0.iter().all(|i| !b1.contains(i) && !b2.contains(i))
+                    && b1.iter().all(|i| !b2.contains(i)),
+                "Exclusive modal branches must partition step indices cleanly: {b0:?} / {b1:?} / {b2:?}"
             );
-            assert_eq!(group.branch_owning_step(vis1[0]), Some(1));
-            assert_eq!(group.entry_step_for_selection(Some(2)), Some(vis2[0]));
+            assert_eq!(group.branch_owning_step(b1[0]), Some(1));
+            assert_eq!(group.branch_owning_step(b2[0]), Some(2));
         }
 
         // 2. Arrive in Light: non-modal Effect 1 preserved alongside 2 exclusive modal bullets
@@ -8917,14 +8859,15 @@ mod tests {
                 !group.leading_outer_indices.is_empty(),
                 "Arrive in Light must keep Effect 1 in leading_outer_indices"
             );
-            let vis0 = group.visible_step_indices(Some(0));
-            let vis1 = group.visible_step_indices(Some(1));
-            assert!(vis0.contains(&group.leading_outer_indices[0]));
-            assert!(vis1.contains(&group.leading_outer_indices[0]));
-            assert_ne!(vis0, vis1);
+            assert!(!group.branches[0].step_indices.is_empty());
+            assert!(!group.branches[1].step_indices.is_empty());
+            assert_ne!(
+                group.branches[0].step_indices,
+                group.branches[1].step_indices
+            );
         }
 
-        // 3. Agave Dragon: Sequential bullets default to All (`None`) + per-bullet isolation
+        // 3. Agave Dragon: Sequential bullets partition all 4 steps in sequence
         {
             let ct = CardType::MONSTER | CardType::LINK | CardType::EFFECT;
             let (doc, _gist, steps) = compile_with_gist(
@@ -8935,12 +8878,11 @@ mod tests {
             let group = extract_modal_branch_group(Some(&doc), &steps)
                 .expect("Agave Dragon must emit SequentialBullets group");
             assert_eq!(group.mode, ModalBranchMode::SequentialBullets);
-            assert_eq!(group.default_selected(), None);
             assert_eq!(group.branches.len(), 4);
-            let all_vis = group.visible_step_indices(None);
-            let only_b2 = group.visible_step_indices(Some(2));
-            assert!(all_vis.len() >= 4);
-            assert!(only_b2.len() < all_vis.len());
+            assert!(
+                group.branches.iter().all(|b| !b.step_indices.is_empty()),
+                "All 4 sequential bullets on Agave Dragon must own step indices"
+            );
         }
 
         // 4. Time Wizard: Coin Toss shared prefix + 2 RNG Outcome branches
@@ -8956,11 +8898,12 @@ mod tests {
             assert_eq!(group.mode, ModalBranchMode::RngOutcome);
             assert_eq!(group.branches.len(), 2);
             assert!(!group.shared_prefix_indices.is_empty());
-            let heads = group.visible_step_indices(Some(0));
-            let tails = group.visible_step_indices(Some(1));
-            assert!(heads.contains(&group.shared_prefix_indices[0]));
-            assert!(tails.contains(&group.shared_prefix_indices[0]));
-            assert_ne!(heads, tails);
+            assert!(!group.branches[0].step_indices.is_empty());
+            assert!(!group.branches[1].step_indices.is_empty());
+            assert_ne!(
+                group.branches[0].step_indices,
+                group.branches[1].step_indices
+            );
         }
     }
 
@@ -9208,8 +9151,6 @@ mod tests {
         assert_eq!(group.branches[0].step_indices, vec![1]);
         assert_eq!(group.branches[1].step_indices, vec![2]);
         assert_eq!(group.trailing_outer_indices, vec![3, 4]);
-        assert_eq!(group.visible_step_indices(Some(0)), vec![0, 1, 3, 4]);
-        assert_eq!(group.visible_step_indices(Some(1)), vec![0, 2, 3, 4]);
     }
 
     #[test]
@@ -12840,7 +12781,7 @@ mod tests {
             assert_eq!(modal.mode, ModalBranchMode::ExclusiveChoice);
             assert_eq!(modal.branches.len(), 2);
             assert!(modal.branches[0].step_indices.is_empty());
-            assert!(modal.scoped_visible_step_indices(Some(0), 0, 1).is_empty());
+            assert!(modal.has_passive_branch());
             let opt1 = extract_board_aura_state_for_effect_with_bullet(
                 Some(&doc),
                 Some(&gist),

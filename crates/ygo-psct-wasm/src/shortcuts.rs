@@ -298,7 +298,7 @@ pub const SHORTCUT_REGISTRY: &[ShortcutSpec] = &[
         context: ShortcutContext::BoardPlaythrough,
         chords: &[&["Shift", "1–9"]],
         chord_joiner: "/",
-        description: "Switch effect or branch tab",
+        description: "Jump to effect or branch option",
     },
     // Custom Card Studio
     ShortcutSpec {

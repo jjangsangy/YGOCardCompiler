@@ -10,13 +10,13 @@
 
 <div align="center">
 
-[![Live Site: ygocardcompiler.site](https://img.shields.io/badge/Live%20Site-ygocardcompiler.site-0ea5e9.svg?style=flat-square&logo=googlechrome&logoColor=white)](https://ygocardcompiler.site)
-[![CI Status](https://img.shields.io/github/actions/workflow/status/jjangsangy/YGOCardCompiler/ci.yml.svg?branch=main&label=CI&style=flat-square&logo=githubactions&logoColor=white)](https://github.com/jjangsangy/YGOCardCompiler/actions/workflows/ci.yml)
-[![Pages Deployment Status](https://img.shields.io/github/actions/workflow/status/jjangsangy/YGOCardCompiler/sync-cards.yml.svg?branch=main&label=Pages%20Deploy&style=flat-square&logo=githubpages&logoColor=white)](https://github.com/jjangsangy/YGOCardCompiler/actions/workflows/sync-cards.yml)
-[![License: AGPL-3.0-only](https://img.shields.io/badge/License-AGPL--3.0--only-2563eb.svg?style=flat-square)](./LICENSE)
-[![Rust 1.100.1](https://img.shields.io/badge/Rust-1.100.1-f74c00.svg?style=flat-square&logo=rust&logoColor=white)](./rust-toolchain.toml)
-[![WebAssembly with Dioxus 0.7](https://img.shields.io/badge/WASM-Dioxus%200.7-654ff0.svg?style=flat-square&logo=webassembly&logoColor=white)](./crates/ygo-psct-wasm)
-[![Card Corpus: 14,139 cards · 730 archetypes](https://img.shields.io/badge/Card%20Corpus-14%2C139%20cards%20%C2%B7%20730%20archetypes-10b981.svg?style=flat-square)](https://ygocardcompiler.site/browse)
+[![Live Site: ygocardcompiler.site](https://badgen.net/static/Live%20Site/ygocardcompiler.site/0ea5e9)](https://ygocardcompiler.site)
+[![CI](https://github.com/jjangsangy/YGOCardCompiler/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/jjangsangy/YGOCardCompiler/actions/workflows/ci.yml)
+[![Sync Cards & Deploy to GitHub Pages](https://github.com/jjangsangy/YGOCardCompiler/actions/workflows/sync-cards.yml/badge.svg?branch=main)](https://github.com/jjangsangy/YGOCardCompiler/actions/workflows/sync-cards.yml)
+[![License: AGPL-3.0-only](https://badgen.net/static/License/AGPL-3.0-only/2563eb)](./LICENSE)
+[![Rust 1.100.1](https://badgen.net/static/Rust/1.100.1/f74c00)](./rust-toolchain.toml)
+[![WASM: Dioxus 0.7](https://badgen.net/static/WASM/Dioxus%200.7/654ff0)](./crates/ygo-psct-wasm)
+[![Cards: 14,139 · 730 archetypes](https://badgen.net/static/Cards/14,139%20%C2%B7%20730%20archetypes/10b981)](https://ygocardcompiler.site/browse)
 
 </div>
 

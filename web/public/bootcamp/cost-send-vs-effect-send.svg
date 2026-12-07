@@ -1,0 +1,54 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 760 254" role="img" aria-labelledby="cses-title cses-desc">
+  <title id="cses-title">Cost Send Before Semicolon vs. Effect Send at Resolution</title>
+  <desc id="cses-desc">Side-by-side comparison showing why sending a card to the Graveyard before a semicolon as an activation cost such as Forbidden Droplet does not trigger sent-by-card-effect abilities, whereas sending a card after a semicolon or with no semicolon such as Tearlaments Scheiren triggers them cleanly.</desc>
+  <defs>
+    <linearGradient id="cses-bg" x1="0" y1="0" x2="760" y2="254" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#0b1120"/>
+      <stop offset="100%" stop-color="#070b14"/>
+    </linearGradient>
+    <pattern id="cses-grid" width="24" height="24" patternUnits="userSpaceOnUse">
+      <path d="M 24 0 L 0 0 0 24" fill="none" stroke="#1e293b" stroke-width="1" stroke-opacity="0.32"/>
+    </pattern>
+  </defs>
+
+  <rect x="1" y="1" width="758" height="252" rx="14" fill="url(#cses-bg)" stroke="#334155" stroke-width="1.5"/>
+  <rect x="2" y="2" width="756" height="250" rx="13" fill="url(#cses-grid)"/>
+
+  <!-- Header -->
+  <text x="20" y="29" fill="#f8fafc" font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="14" font-weight="800" letter-spacing="0.04em">COST SEND vs. EFFECT SEND TO GRAVEYARD</text>
+  <text x="740" y="28" text-anchor="end" fill="#94a3b8" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" font-weight="700">WHY THE SEMICOLON DECIDES TRIGGERS</text>
+
+  <!-- Left Card: Cost Send (Amber) -->
+  <g transform="translate(20, 46)">
+    <rect x="0" y="0" width="350" height="190" rx="11" fill="#0f172a" stroke="#f59e0b" stroke-width="1.4"/>
+    <rect x="14" y="14" width="166" height="22" rx="6" fill="rgba(245, 158, 11, 0.16)" stroke="rgba(245, 158, 11, 0.45)" stroke-width="1"/>
+    <text x="97" y="29" text-anchor="middle" fill="#fde68a" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" font-weight="800">COST SEND · BEFORE ;</text>
+
+    <text x="14" y="56" fill="#f8fafc" font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="12.5" font-weight="800">Forbidden Droplet</text>
+    <rect x="14" y="66" width="322" height="36" rx="6" fill="#0b1120" stroke="#334155" stroke-width="1"/>
+    <text x="24" y="88" fill="#fde68a" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" font-weight="700">"Send any number of other cards... ;"</text>
+
+    <text x="14" y="122" fill="#cbd5e1" font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11.5">• Sent immediately as an activation cost</text>
+    <text x="14" y="140" fill="#cbd5e1" font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11.5">• Does not count as "by a card effect"</text>
+
+    <rect x="14" y="152" width="322" height="26" rx="6" fill="rgba(244, 63, 94, 0.12)" stroke="rgba(244, 63, 94, 0.45)" stroke-width="1"/>
+    <text x="175" y="169" text-anchor="middle" fill="#fda4af" font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11" font-weight="800">✕ Will not trigger "sent to GY by a card effect"</text>
+  </g>
+
+  <!-- Right Card: Effect Send (Emerald) -->
+  <g transform="translate(390, 46)">
+    <rect x="0" y="0" width="350" height="190" rx="11" fill="#0f172a" stroke="#10b981" stroke-width="1.4"/>
+    <rect x="14" y="14" width="212" height="22" rx="6" fill="rgba(16, 185, 129, 0.16)" stroke="rgba(16, 185, 129, 0.45)" stroke-width="1"/>
+    <text x="120" y="29" text-anchor="middle" fill="#6ee7b7" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" font-weight="800">EFFECT SEND · AFTER ; / NO ;</text>
+
+    <text x="14" y="56" fill="#f8fafc" font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="12.5" font-weight="800">Tearlaments Scheiren</text>
+    <rect x="14" y="66" width="322" height="36" rx="6" fill="#0b1120" stroke="#334155" stroke-width="1"/>
+    <text x="20" y="88" fill="#6ee7b7" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" font-weight="700">"...send 1 monster from your hand to the GY..."</text>
+
+    <text x="14" y="122" fill="#cbd5e1" font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11.5">• Sent when the effect resolves</text>
+    <text x="14" y="140" fill="#cbd5e1" font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11.5">• Counts as "sent to GY by a card effect"</text>
+
+    <rect x="14" y="152" width="322" height="26" rx="6" fill="rgba(16, 185, 129, 0.12)" stroke="rgba(16, 185, 129, 0.45)" stroke-width="1"/>
+    <text x="175" y="169" text-anchor="middle" fill="#6ee7b7" font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11" font-weight="800">✓ Triggers "sent to GY by card effect"</text>
+  </g>
+</svg>

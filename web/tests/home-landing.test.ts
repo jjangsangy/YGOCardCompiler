@@ -298,12 +298,16 @@ describe("home-bridge routing helpers", () => {
     assert.equal(isHomePath("/card/37818794"), false);
     assert.equal(isHomePath("/card/37818794/board"), false);
     assert.equal(isHomePath("/studio"), false);
+    assert.equal(isHomePath("/bootcamp"), false);
+    assert.equal(isHomePath("/bootcamp/glossary"), false);
 
     assert.equal(resolveBootMode("/"), "home");
     assert.equal(resolveBootMode("/index.html"), "home");
     assert.equal(resolveBootMode("/card/37818794"), "app");
     assert.equal(resolveBootMode("/browse"), "app");
     assert.equal(resolveBootMode("/studio"), "app");
+    assert.equal(resolveBootMode("/bootcamp"), "app");
+    assert.equal(resolveBootMode("/bootcamp/glossary"), "app");
   });
 
   it("builds clean browse URLs from topbar search queries", () => {
@@ -653,7 +657,21 @@ describe("HTML-first Home page invariants (web/index.html + assets)", () => {
       "#boot-topbar must display the YGO Card Compiler brand title",
     );
     assert.ok(topbar.includes('href="/browse"'));
+    assert.ok(
+      topbar.includes('id="boot-bootcamp-btn"') &&
+        topbar.includes('href="/bootcamp"'),
+      "#boot-topbar must include #boot-bootcamp-btn linking to /bootcamp",
+    );
     assert.ok(topbar.includes('href="/studio"'));
+    assert.ok(
+      topbar.indexOf('id="boot-browse-btn"') <
+        topbar.indexOf('id="boot-bootcamp-btn"') &&
+        topbar.indexOf('id="boot-bootcamp-btn"') <
+          topbar.indexOf('id="boot-studio-btn"') &&
+        topbar.indexOf('id="boot-studio-btn"') <
+          topbar.indexOf('id="boot-shortcuts-btn"'),
+      "#boot-topbar action buttons must match AppShell order: browse -> bootcamp -> studio -> shortcuts",
+    );
     assert.ok(
       topbar.includes('id="boot-shortcuts-btn"'),
       "#boot-topbar must include #boot-shortcuts-btn next to Custom Card for zero layout shift",

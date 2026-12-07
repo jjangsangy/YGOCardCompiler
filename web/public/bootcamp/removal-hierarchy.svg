@@ -1,0 +1,136 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 760 345" role="img" aria-labelledby="removal-hierarchy-title removal-hierarchy-desc">
+  <title id="removal-hierarchy-title">Removal Strength Hierarchy and Protection Bypass Matrix</title>
+  <desc id="removal-hierarchy-desc">Six-rung removal ladder from Destroy up to Tribute Removal aligned with a 4-column protection bypass matrix covering Destruction Immunity, Skipping GY Triggers, Target Immunity, and Unaffected Monsters.</desc>
+  <defs>
+    <linearGradient id="rh-bg" x1="0" y1="0" x2="760" y2="345" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#0b1120"/>
+      <stop offset="100%" stop-color="#070b14"/>
+    </linearGradient>
+    <pattern id="rh-grid" width="24" height="24" patternUnits="userSpaceOnUse">
+      <path d="M 24 0 L 0 0 0 24" fill="none" stroke="#1e293b" stroke-width="1" stroke-opacity="0.32"/>
+    </pattern>
+  </defs>
+
+  <rect x="1" y="1" width="758" height="343" rx="14" fill="url(#rh-bg)" stroke="#334155" stroke-width="1.5"/>
+  <rect x="2" y="2" width="756" height="341" rx="13" fill="url(#rh-grid)"/>
+
+  <!-- Header -->
+  <text x="20" y="29" fill="#f8fafc" font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="14" font-weight="800" letter-spacing="0.04em">REMOVAL LADDER &amp; PROTECTION BYPASS MATRIX</text>
+
+  <!-- Column Headers -->
+  <text x="52" y="54" fill="#94a3b8" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" font-weight="800">REMOVAL RUNG (TOP = STRONGEST)</text>
+  <text x="598" y="38" text-anchor="middle" fill="#6ee7b7" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" font-weight="800">✓ = BYPASSES / BEATS</text>
+  <text x="488" y="54" text-anchor="middle" fill="#cbd5e1" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" font-weight="700">Destr.</text>
+  <text x="564" y="54" text-anchor="middle" fill="#cbd5e1" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" font-weight="700">Skips GY</text>
+  <text x="636" y="54" text-anchor="middle" fill="#cbd5e1" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" font-weight="700">Target*</text>
+  <text x="708" y="54" text-anchor="middle" fill="#cbd5e1" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" font-weight="700">Unaff.</text>
+
+  <!-- Left Power Arrow -->
+  <line x1="30" y1="306" x2="30" y2="70" stroke="#64748b" stroke-width="2.2"/>
+  <polygon points="30,62 24,74 36,74" fill="#94a3b8"/>
+
+  <!-- Rung 6 -->
+  <g transform="translate(46, 64)">
+    <rect x="0" y="0" width="694" height="36" rx="8" fill="#0f172a" stroke="#334155" stroke-width="1.2"/>
+    <rect x="8" y="7" width="22" height="22" rx="5" fill="#1e293b" stroke="#475569" stroke-width="1"/>
+    <text x="19" y="22" text-anchor="middle" fill="#f8fafc" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" font-weight="800">6</text>
+    <text x="38" y="16" fill="#f8fafc" font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="12" font-weight="800">Tribute Removal (Inherent / Kaiju)</text>
+    <text x="38" y="31" fill="#94a3b8" font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11">Bypasses Target, Destroy, and Unaffected immunity</text>
+    <circle cx="442" cy="18" r="9" fill="rgba(16, 185, 129, 0.16)" stroke="#10b981" stroke-width="1.2"/>
+    <text x="442" y="22" text-anchor="middle" fill="#6ee7b7" font-family="ui-monospace, monospace" font-size="11" font-weight="900">✓</text>
+    <circle cx="518" cy="18" r="9" fill="rgba(244, 63, 94, 0.14)" stroke="#f43f5e" stroke-width="1.2"/>
+    <text x="518" y="22" text-anchor="middle" fill="#fda4af" font-family="ui-monospace, monospace" font-size="11" font-weight="900">✕</text>
+    <circle cx="590" cy="18" r="9" fill="rgba(16, 185, 129, 0.16)" stroke="#10b981" stroke-width="1.2"/>
+    <text x="590" y="22" text-anchor="middle" fill="#6ee7b7" font-family="ui-monospace, monospace" font-size="11" font-weight="900">✓</text>
+    <circle cx="662" cy="18" r="9" fill="rgba(16, 185, 129, 0.16)" stroke="#10b981" stroke-width="1.2"/>
+    <text x="662" y="22" text-anchor="middle" fill="#6ee7b7" font-family="ui-monospace, monospace" font-size="11" font-weight="900">✓</text>
+  </g>
+
+  <!-- Rung 5 -->
+  <g transform="translate(46, 106)">
+    <rect x="0" y="0" width="694" height="36" rx="8" fill="#0f172a" stroke="#334155" stroke-width="1.2"/>
+    <rect x="8" y="7" width="22" height="22" rx="5" fill="#1e293b" stroke="#475569" stroke-width="1"/>
+    <text x="19" y="22" text-anchor="middle" fill="#f8fafc" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" font-weight="800">5</text>
+    <text x="38" y="16" fill="#f8fafc" font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="12" font-weight="800">Banish Face-Down</text>
+    <text x="38" y="31" fill="#94a3b8" font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11">Near-permanent; face-down cards lose public properties</text>
+    <circle cx="442" cy="18" r="9" fill="rgba(16, 185, 129, 0.16)" stroke="#10b981" stroke-width="1.2"/>
+    <text x="442" y="22" text-anchor="middle" fill="#6ee7b7" font-family="ui-monospace, monospace" font-size="11" font-weight="900">✓</text>
+    <circle cx="518" cy="18" r="9" fill="rgba(16, 185, 129, 0.16)" stroke="#10b981" stroke-width="1.2"/>
+    <text x="518" y="22" text-anchor="middle" fill="#6ee7b7" font-family="ui-monospace, monospace" font-size="11" font-weight="900">✓</text>
+    <circle cx="590" cy="18" r="9" fill="rgba(245, 158, 11, 0.15)" stroke="#f59e0b" stroke-width="1.2"/>
+    <text x="590" y="22" text-anchor="middle" fill="#fde68a" font-family="ui-monospace, monospace" font-size="11" font-weight="900">*</text>
+    <circle cx="662" cy="18" r="9" fill="rgba(244, 63, 94, 0.14)" stroke="#f43f5e" stroke-width="1.2"/>
+    <text x="662" y="22" text-anchor="middle" fill="#fda4af" font-family="ui-monospace, monospace" font-size="11" font-weight="900">✕</text>
+  </g>
+
+  <!-- Rung 4 -->
+  <g transform="translate(46, 148)">
+    <rect x="0" y="0" width="694" height="36" rx="8" fill="#0f172a" stroke="#334155" stroke-width="1.2"/>
+    <rect x="8" y="7" width="22" height="22" rx="5" fill="#1e293b" stroke="#475569" stroke-width="1"/>
+    <text x="19" y="22" text-anchor="middle" fill="#f8fafc" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" font-weight="800">4</text>
+    <text x="38" y="16" fill="#f8fafc" font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="12" font-weight="800">Banish Face-Up</text>
+    <text x="38" y="31" fill="#94a3b8" font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11">Skips the GY loop; still recoverable by banish engines</text>
+    <circle cx="442" cy="18" r="9" fill="rgba(16, 185, 129, 0.16)" stroke="#10b981" stroke-width="1.2"/>
+    <text x="442" y="22" text-anchor="middle" fill="#6ee7b7" font-family="ui-monospace, monospace" font-size="11" font-weight="900">✓</text>
+    <circle cx="518" cy="18" r="9" fill="rgba(16, 185, 129, 0.16)" stroke="#10b981" stroke-width="1.2"/>
+    <text x="518" y="22" text-anchor="middle" fill="#6ee7b7" font-family="ui-monospace, monospace" font-size="11" font-weight="900">✓</text>
+    <circle cx="590" cy="18" r="9" fill="rgba(245, 158, 11, 0.15)" stroke="#f59e0b" stroke-width="1.2"/>
+    <text x="590" y="22" text-anchor="middle" fill="#fde68a" font-family="ui-monospace, monospace" font-size="11" font-weight="900">*</text>
+    <circle cx="662" cy="18" r="9" fill="rgba(244, 63, 94, 0.14)" stroke="#f43f5e" stroke-width="1.2"/>
+    <text x="662" y="22" text-anchor="middle" fill="#fda4af" font-family="ui-monospace, monospace" font-size="11" font-weight="900">✕</text>
+  </g>
+
+  <!-- Rung 3 -->
+  <g transform="translate(46, 190)">
+    <rect x="0" y="0" width="694" height="36" rx="8" fill="#0f172a" stroke="#334155" stroke-width="1.2"/>
+    <rect x="8" y="7" width="22" height="22" rx="5" fill="#1e293b" stroke="#475569" stroke-width="1"/>
+    <text x="19" y="22" text-anchor="middle" fill="#f8fafc" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" font-weight="800">3</text>
+    <text x="38" y="16" fill="#f8fafc" font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="12" font-weight="800">Bounce (Hand) / Spin (Deck)</text>
+    <text x="38" y="31" fill="#94a3b8" font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11">Bypasses Destruction Immunity &amp; denies GY triggers</text>
+    <circle cx="442" cy="18" r="9" fill="rgba(16, 185, 129, 0.16)" stroke="#10b981" stroke-width="1.2"/>
+    <text x="442" y="22" text-anchor="middle" fill="#6ee7b7" font-family="ui-monospace, monospace" font-size="11" font-weight="900">✓</text>
+    <circle cx="518" cy="18" r="9" fill="rgba(16, 185, 129, 0.16)" stroke="#10b981" stroke-width="1.2"/>
+    <text x="518" y="22" text-anchor="middle" fill="#6ee7b7" font-family="ui-monospace, monospace" font-size="11" font-weight="900">✓</text>
+    <circle cx="590" cy="18" r="9" fill="rgba(245, 158, 11, 0.15)" stroke="#f59e0b" stroke-width="1.2"/>
+    <text x="590" y="22" text-anchor="middle" fill="#fde68a" font-family="ui-monospace, monospace" font-size="11" font-weight="900">*</text>
+    <circle cx="662" cy="18" r="9" fill="rgba(244, 63, 94, 0.14)" stroke="#f43f5e" stroke-width="1.2"/>
+    <text x="662" y="22" text-anchor="middle" fill="#fda4af" font-family="ui-monospace, monospace" font-size="11" font-weight="900">✕</text>
+  </g>
+
+  <!-- Rung 2 -->
+  <g transform="translate(46, 232)">
+    <rect x="0" y="0" width="694" height="36" rx="8" fill="#0f172a" stroke="#334155" stroke-width="1.2"/>
+    <rect x="8" y="7" width="22" height="22" rx="5" fill="#1e293b" stroke="#475569" stroke-width="1"/>
+    <text x="19" y="22" text-anchor="middle" fill="#f8fafc" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" font-weight="800">2</text>
+    <text x="38" y="16" fill="#f8fafc" font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="12" font-weight="800">Send to GY (Non-Destruction)</text>
+    <text x="38" y="31" fill="#94a3b8" font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11">Beats "cannot be destroyed" — still triggers GY effects</text>
+    <circle cx="442" cy="18" r="9" fill="rgba(16, 185, 129, 0.16)" stroke="#10b981" stroke-width="1.2"/>
+    <text x="442" y="22" text-anchor="middle" fill="#6ee7b7" font-family="ui-monospace, monospace" font-size="11" font-weight="900">✓</text>
+    <circle cx="518" cy="18" r="9" fill="rgba(244, 63, 94, 0.14)" stroke="#f43f5e" stroke-width="1.2"/>
+    <text x="518" y="22" text-anchor="middle" fill="#fda4af" font-family="ui-monospace, monospace" font-size="11" font-weight="900">✕</text>
+    <circle cx="590" cy="18" r="9" fill="rgba(245, 158, 11, 0.15)" stroke="#f59e0b" stroke-width="1.2"/>
+    <text x="590" y="22" text-anchor="middle" fill="#fde68a" font-family="ui-monospace, monospace" font-size="11" font-weight="900">*</text>
+    <circle cx="662" cy="18" r="9" fill="rgba(244, 63, 94, 0.14)" stroke="#f43f5e" stroke-width="1.2"/>
+    <text x="662" y="22" text-anchor="middle" fill="#fda4af" font-family="ui-monospace, monospace" font-size="11" font-weight="900">✕</text>
+  </g>
+
+  <!-- Rung 1 -->
+  <g transform="translate(46, 274)">
+    <rect x="0" y="0" width="694" height="36" rx="8" fill="#0f172a" stroke="#334155" stroke-width="1.2"/>
+    <rect x="8" y="7" width="22" height="22" rx="5" fill="#1e293b" stroke="#475569" stroke-width="1"/>
+    <text x="19" y="22" text-anchor="middle" fill="#f8fafc" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" font-weight="800">1</text>
+    <text x="38" y="16" fill="#f8fafc" font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="12" font-weight="800">Destroy ("Pop")</text>
+    <text x="38" y="31" fill="#94a3b8" font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11">Blocked by Destruction Immunity; triggers "if destroyed"</text>
+    <circle cx="442" cy="18" r="9" fill="rgba(244, 63, 94, 0.14)" stroke="#f43f5e" stroke-width="1.2"/>
+    <text x="442" y="22" text-anchor="middle" fill="#fda4af" font-family="ui-monospace, monospace" font-size="11" font-weight="900">✕</text>
+    <circle cx="518" cy="18" r="9" fill="rgba(244, 63, 94, 0.14)" stroke="#f43f5e" stroke-width="1.2"/>
+    <text x="518" y="22" text-anchor="middle" fill="#fda4af" font-family="ui-monospace, monospace" font-size="11" font-weight="900">✕</text>
+    <circle cx="590" cy="18" r="9" fill="rgba(245, 158, 11, 0.15)" stroke="#f59e0b" stroke-width="1.2"/>
+    <text x="590" y="22" text-anchor="middle" fill="#fde68a" font-family="ui-monospace, monospace" font-size="11" font-weight="900">*</text>
+    <circle cx="662" cy="18" r="9" fill="rgba(244, 63, 94, 0.14)" stroke="#f43f5e" stroke-width="1.2"/>
+    <text x="662" y="22" text-anchor="middle" fill="#fda4af" font-family="ui-monospace, monospace" font-size="11" font-weight="900">✕</text>
+  </g>
+
+  <!-- Footnote -->
+  <text x="46" y="331" fill="#94a3b8" font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11" font-weight="600">*Non-Targeting effects (no word "target" before ";") bypass Target Immunity at any rung.</text>
+</svg>

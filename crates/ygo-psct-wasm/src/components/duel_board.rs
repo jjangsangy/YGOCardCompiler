@@ -8634,6 +8634,27 @@ pub(crate) fn resolve_effect_entry_selection(
     step_start: usize,
     step_count: usize,
 ) -> EffectEntrySelection {
+    resolve_effect_entry_selection_at_stop(
+        visual_steps,
+        modal_groups,
+        effect_span,
+        step_start,
+        step_count,
+        0,
+    )
+}
+
+/// Variant of `resolve_effect_entry_selection` that opens on a specific `initial_stop_offset`
+/// within the effect's `build_visible_stops` sequence while preserving the full `visible_indices`
+/// range (`eff_start..eff_end`) so Prev/Next/Play and `branch_step_filter` work seamlessly.
+pub(crate) fn resolve_effect_entry_selection_at_stop(
+    visual_steps: &[VisualStep],
+    modal_groups: &[ModalBranchGroup],
+    effect_span: Option<Span>,
+    step_start: usize,
+    step_count: usize,
+    initial_stop_offset: usize,
+) -> EffectEntrySelection {
     let total_steps = visual_steps.len();
     let (eff_start, eff_end) = if step_count == 0 || total_steps == 0 || step_start >= total_steps {
         (0, 0)
@@ -8653,12 +8674,16 @@ pub(crate) fn resolve_effect_entry_selection(
                 .then(|| &modal_groups[0])
         });
     let stops = build_visible_stops(&visible_frames, owning_group);
-    let entry_stop = stops.first().copied().or_else(|| {
-        visible_indices
-            .first()
-            .copied()
-            .map(|first| PlaythroughStop::Frame(first, 1))
-    });
+    let entry_stop = stops
+        .get(initial_stop_offset)
+        .or_else(|| stops.first())
+        .copied()
+        .or_else(|| {
+            visible_indices
+                .first()
+                .copied()
+                .map(|first| PlaythroughStop::Frame(first, 1))
+        });
     EffectEntrySelection {
         visible_indices,
         entry_stop,
@@ -10526,6 +10551,7 @@ pub fn DuelBoardView(
     #[props(default)] active_effect_span: Option<Signal<Option<Span>>>,
     #[props(default)] branch_step_filter: Option<Signal<Option<Rc<[usize]>>>>,
     #[props(default)] active_passive_bullet: Option<Signal<Option<PassiveBulletSelection>>>,
+    #[props(default = false)] compact_embed: bool,
     children: Element,
 ) -> Element {
     // Always invoke hooks unconditionally before any early return.
@@ -10565,7 +10591,8 @@ pub fn DuelBoardView(
     let mut passive_bullet_for_sync = user_passive_bullet;
     let mut branch_filter_for_sync = branch_step_filter;
     let effect_span_for_sync = active_effect_span;
-    use_effect(move || {
+    use_effect(use_reactive!(|card_id| {
+        let _ = card_id;
         let range = active_step_range();
         let idx = active_step_idx();
         let cur_span = effect_span_for_sync.and_then(|s| s());
@@ -10618,7 +10645,7 @@ pub fn DuelBoardView(
                 fsig.set(next_filter.map(Rc::from));
             }
         }
-    });
+    }));
 
     // Keep `.board-steps-panel-scroll`'s internal scrollTop aligned with the active accordion
     // effect and active step/passive card without ever calling `scroll_into_view()` (preserving
@@ -11236,8 +11263,14 @@ pub fn DuelBoardView(
         }
     });
 
+    let section_cls = if compact_embed {
+        "panel panel-right duel-board-compact-embed"
+    } else {
+        "panel panel-right"
+    };
+
     rsx! {
-        section { class: "panel panel-right",
+        section { class: "{section_cls}",
             div { class: "panel-header board-panel-header",
                 div {
                     h2 { "Step-by-Step Board Playthrough" }
@@ -12773,7 +12806,9 @@ fn render_flying_card_token_svg(arc: &ArcTransition) -> Element {
     if arc.is_board_wipe && arc.wipe_paths.len() > 1 {
         const WIPE_BEGINS: [&str; 5] = ["0s", "0.07s", "0.14s", "0.21s", "0.28s"];
         return rsx! {
-            g { class: "duel-kinetic-layer duel-board-wipe-wave",
+            g {
+                key: "{arc.key}-kinetic-wipe-{arc.d_path}",
+                class: "duel-kinetic-layer duel-board-wipe-wave",
                 for (w_idx , wp) in arc.wipe_paths.iter().enumerate() {
                     {
                         let begin = WIPE_BEGINS[w_idx % WIPE_BEGINS.len()];
@@ -12817,7 +12852,9 @@ fn render_flying_card_token_svg(arc: &ArcTransition) -> Element {
     }
 
     rsx! {
-        g { class: "duel-kinetic-layer",
+        g {
+            key: "{arc.key}-kinetic-{arc.d_path}",
+            class: "duel-kinetic-layer",
             g {
                 g { class: if arc.is_face_down { "duel-anim-flight-flip" } else { "" },
                     rect {
@@ -13073,7 +13110,9 @@ fn render_transition_extras_svg(arc: &ArcTransition) -> Element {
                     "stroke-dasharray": "4 4",
                     "marker-end": "url(#arrow-effect)",
                 }
-                g { class: "duel-kinetic-layer",
+                g {
+                    key: "{arc.key}-boomerang-{b_path}",
+                    class: "duel-kinetic-layer",
                     rect {
                         x: "-5",
                         y: "-7",
@@ -13106,7 +13145,9 @@ fn render_transition_extras_svg(arc: &ArcTransition) -> Element {
                     (arc.dst_y + my) / 2
                 );
                 rsx! {
-                    g { class: "duel-equip-tether-group",
+                    g {
+                        key: "{arc.key}-equip-{tether_d}",
+                        class: "duel-equip-tether-group",
                         path {
                             d: "{tether_d}",
                             fill: "none",
@@ -13147,7 +13188,7 @@ fn render_transition_extras_svg(arc: &ArcTransition) -> Element {
 
         // Converging Extra Deck / Ritual Material Trails feeding into the summon arrival sigil
         for (m_idx , trail) in arc.material_trails.iter().enumerate() {
-            g { key: "{arc.key}-mat-{m_idx}", class: "duel-material-trail",
+            g { key: "{arc.key}-mat-{m_idx}-{trail.d_path}", class: "duel-material-trail",
                 path {
                     d: "{trail.d_path}",
                     fill: "none",
@@ -17343,7 +17384,9 @@ fn render_lp_trajectory_svg(traj: &LpTrajectoryOverlay) -> Element {
 
             // Living Kinetic Projectiles & Impact Shockwaves
             if !traj.d_path.is_empty() {
-                g { class: "duel-kinetic-layer",
+                g {
+                    key: "lp-kinetic-{traj.d_path}",
+                    class: "duel-kinetic-layer",
                     match traj.kind {
                         LpOverlayVisualKind::Burn | LpOverlayVisualKind::Reflect => rsx! {
                             // Fireball / Ricochet Plasma Bolt + Trailing Ember
@@ -23528,6 +23571,19 @@ mod tests {
             }
         }
 
+        // 2b. Wildcard/substring selector guard: NO rule inside `@media (prefers-reduced-motion: reduce)`
+        // may target `duel-anim-` or `duel-or-feeder-path` (including `[class*="duel-anim-"]`).
+        for rule in &rules {
+            if rule.media == reduced_media {
+                for sel in &rule.selectors {
+                    assert!(
+                        !sel.contains("duel-anim-") && !sel.contains("duel-or-feeder-path"),
+                        "prefers-reduced-motion: reduce must not target living Duel Board animations, found selector `{sel}`"
+                    );
+                }
+            }
+        }
+
         // 3. No Duel Board CSS rule (`.duel-*`) anywhere in `web/styles.css` may set `will-change`
         // on resting elements.
         for rule in &rules {
@@ -29369,7 +29425,8 @@ mod tests {
             }
         }
 
-        // Every @container duel-board-stage rule must be gated under @media (min-width: 1121px)
+        // Every non-Bootcamp @container duel-board-stage rule must be gated under @media (min-width: 1121px)
+        // (Bootcamp's `.bootcamp-board-frame` intentionally enables side-by-side at `>= 820px` per Ticket .57 Defect 7c).
         let stage_container_rules: Vec<&NestedCssRule<'_>> = nested_rules
             .iter()
             .filter(|r| {
@@ -29382,13 +29439,19 @@ mod tests {
             "Expected desktop @container duel-board-stage rules in web/styles.css"
         );
         for r in &stage_container_rules {
-            assert_eq!(
-                r.media,
-                Some("(min-width: 1121px)"),
-                "Every @container duel-board-stage rule must be gated under @media (min-width: 1121px) so tablets (<= 1120px) stay 1-column natural flow (found container={:?}, media={:?})",
-                r.container,
-                r.media
-            );
+            let is_bootcamp_scoped = r
+                .selectors
+                .iter()
+                .all(|s| s.starts_with(".bootcamp-board-frame"));
+            if !is_bootcamp_scoped {
+                assert_eq!(
+                    r.media,
+                    Some("(min-width: 1121px)"),
+                    "Every Card Workspace @container duel-board-stage rule must be gated under @media (min-width: 1121px) so tablets (<= 1120px) stay 1-column natural flow (found container={:?}, media={:?})",
+                    r.container,
+                    r.media
+                );
+            }
         }
 
         // 2-column split must use continuous Level 3 range syntax `(width >= 960px)` paired with
@@ -32810,7 +32873,7 @@ mod tests {
             .find_by_class(0, "duel-or-junction-hub")
             .is_empty());
 
-        // 3. CSS reduced-motion invariant for `.duel-or-feeder-path`
+        // 3. CSS living-animation invariant for `.duel-or-feeder-path` (stays live under reduced motion)
         let css_raw = include_str!("../../../../web/styles.css");
         let css_clean = strip_css_comments(css_raw);
         let mut rules: Vec<ParsedCssRule<'_>> = Vec::new();
@@ -32828,8 +32891,8 @@ mod tests {
                 ".duel-or-feeder-path",
                 "animation"
             ),
-            Some("none"),
-            ".duel-or-feeder-path must pause marching-dash animation under prefers-reduced-motion: reduce"
+            None,
+            ".duel-or-feeder-path must stay live under prefers-reduced-motion: reduce"
         );
     }
 
@@ -43189,6 +43252,127 @@ mod tests {
                 !is_disabled(&dom, play_btn),
                 "{name}: #play-all-steps-btn must be enabled on all-passive modal effects"
             );
+        }
+    }
+
+    #[test]
+    fn compact_embed_board_renders_live_smil_animations_immediately() {
+        use crate::components::card_hover_preview::tests::TestDom;
+        use crate::components::duel_board_aura::tests::compile_with_gist;
+
+        #[derive(Props, Clone, PartialEq)]
+        struct CompactBoardHarnessProps {
+            card_id: u32,
+            card_name: String,
+            card_type: CardType,
+            doc: Rc<CardDocument>,
+            gist: Rc<CardGist>,
+            steps: Rc<[VisualStep]>,
+            compact_embed: bool,
+        }
+
+        #[component]
+        fn CompactBoardHarness(props: CompactBoardHarnessProps) -> Element {
+            let active_step_idx = use_signal(|| Some(0usize));
+            let active_step_range = use_signal(|| (0usize, props.steps.len()));
+            let active_query = use_signal(|| None::<ActiveRequirementQuery>);
+            let is_playing = use_signal(|| false);
+            rsx! {
+                DuelBoardView {
+                    visual_steps: Rc::clone(&props.steps),
+                    active_step_idx,
+                    active_step_range,
+                    active_query,
+                    is_playing,
+                    is_visible: true,
+                    card_id: props.card_id,
+                    card_name: props.card_name.clone(),
+                    card_type: Some(props.card_type),
+                    document: Some(Rc::clone(&props.doc)),
+                    gist: Some(Rc::clone(&props.gist)),
+                    compact_embed: props.compact_embed,
+                }
+            }
+        }
+
+        // Knightmare Unicorn: multi-step cost + target + spin transition with flying tokens & CSS anims
+        let card_type = CardType::MONSTER | CardType::LINK | CardType::EFFECT;
+        let desc = "2+ monsters with different names\nIf this card is Link Summoned: You can discard 1 card, then target 1 card on the field; shuffle it into the Deck, then, if this card was co-linked when this effect was activated, you can draw 1 card. You can only use this effect of \"Knightmare Unicorn\" once per turn.";
+        let (doc, gist, steps_vec) = compile_with_gist("Knightmare Unicorn", desc, card_type);
+        let doc = Rc::new(doc);
+        let gist = Rc::new(gist);
+        let steps: Rc<[VisualStep]> = Rc::from(steps_vec);
+        assert!(
+            steps.len() >= 2,
+            "Knightmare Unicorn should compile into multi-step transitions"
+        );
+
+        let mut vdom = VirtualDom::new_with_props(
+            CompactBoardHarness,
+            CompactBoardHarnessProps {
+                card_id: 38342335,
+                card_name: "Knightmare Unicorn".to_string(),
+                card_type,
+                doc: Rc::clone(&doc),
+                gist: Rc::clone(&gist),
+                steps: Rc::clone(&steps),
+                compact_embed: true,
+            },
+        );
+        let mut dom = TestDom::new();
+        vdom.rebuild(&mut dom);
+
+        // 1. Compact embed class is preserved and never carries any paused class.
+        let sections = dom.find_by_tag(0, "section");
+        assert!(!sections.is_empty());
+        let section_cls = dom.attr(sections[0], "class").unwrap_or("");
+        assert!(
+            section_cls.contains("duel-board-compact-embed"),
+            "Compact DuelBoardView must carry .duel-board-compact-embed, got `{section_cls}`"
+        );
+        assert!(
+            !section_cls.contains("duel-board-animations-paused"),
+            "Compact DuelBoardView must never pause animations at rest"
+        );
+
+        // 2. Live kinetic SMIL (<animateMotion> / <animateTransform>) AND CSS `.duel-anim-*`
+        //    classes render immediately with is_playing=false (no Play click required).
+        let smil_motion = dom.find_by_tag(0, "animateMotion").len();
+        let smil_transform = dom.find_by_tag(0, "animateTransform").len();
+        assert!(
+            smil_motion > 0,
+            "Compact DuelBoardView must immediately emit live <animateMotion> flying tokens"
+        );
+        assert!(
+            smil_motion + smil_transform > 0,
+            "Compact DuelBoardView must emit live SMIL animation nodes"
+        );
+
+        let all_g = dom.find_by_tag(0, "g");
+        let has_duel_anim_class = dom.all_element_ids(0).into_iter().any(|id| {
+            dom.attr(id, "class")
+                .is_some_and(|c| c.contains("duel-anim-"))
+        });
+        assert!(
+            has_duel_anim_class,
+            "Compact DuelBoardView must immediately emit live CSS .duel-anim-* classes"
+        );
+
+        // 3. Invariant: CSS `.duel-anim-*` and SMIL `<animateTransform>` are NEVER mixed on the same `<g>`.
+        for g_id in all_g {
+            let has_css_anim = dom
+                .attr(g_id, "class")
+                .is_some_and(|c| c.contains("duel-anim-"));
+            if has_css_anim {
+                let direct_smil_transform = dom
+                    .children(g_id)
+                    .iter()
+                    .any(|&ch| dom.tag(ch) == Some("animateTransform"));
+                assert!(
+                    !direct_smil_transform,
+                    "CSS `.duel-anim-*` and SMIL `<animateTransform>` must never share the same `<g>` element"
+                );
+            }
         }
     }
 }

@@ -1,0 +1,62 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 760 240" role="img" aria-labelledby="cost-vs-effect-title cost-vs-effect-desc">
+  <title id="cost-vs-effect-title">The Semicolon Timeline Divide: Cost at Activation vs. Effect at Resolution</title>
+  <desc id="cost-vs-effect-desc">Two-stage timeline split by a central semicolon checkpoint showing what is paid and targeted upfront at activation versus what resolves later by card effect.</desc>
+  <defs>
+    <linearGradient id="ce-bg" x1="0" y1="0" x2="760" y2="240" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#0b1120"/>
+      <stop offset="100%" stop-color="#070b14"/>
+    </linearGradient>
+    <pattern id="ce-grid" width="24" height="24" patternUnits="userSpaceOnUse">
+      <path d="M 24 0 L 0 0 0 24" fill="none" stroke="#1e293b" stroke-width="1" stroke-opacity="0.32"/>
+    </pattern>
+  </defs>
+
+  <rect x="1" y="1" width="758" height="238" rx="14" fill="url(#ce-bg)" stroke="#334155" stroke-width="1.5"/>
+  <rect x="2" y="2" width="756" height="236" rx="13" fill="url(#ce-grid)"/>
+
+  <!-- Header -->
+  <text x="20" y="30" fill="#f8fafc" font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="14" font-weight="800" letter-spacing="0.04em">THE SEMICOLON (;) TIMELINE DIVIDE</text>
+  <text x="740" y="29" text-anchor="end" fill="#94a3b8" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" font-weight="700">ACTIVATION vs. RESOLUTION</text>
+
+  <!-- Left Box: BEFORE ; -->
+  <g transform="translate(20, 48)">
+    <rect x="0" y="0" width="318" height="172" rx="11" fill="#0f172a" stroke="#334155" stroke-width="1.3"/>
+    <rect x="10" y="1" width="298" height="2.5" rx="1.25" fill="#f59e0b"/>
+    <rect x="14" y="14" width="184" height="22" rx="6" fill="rgba(245, 158, 11, 0.14)" stroke="rgba(245, 158, 11, 0.42)" stroke-width="1"/>
+    <text x="106" y="29" text-anchor="middle" fill="#fde68a" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" font-weight="800">BEFORE ; · AT ACTIVATION</text>
+
+    <text x="14" y="58" fill="#f8fafc" font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="12" font-weight="800">1. Costs paid immediately</text>
+    <text x="14" y="75" fill="#cbd5e1" font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11">Discard, pay Life Points, or banish upfront.</text>
+
+    <text x="14" y="100" fill="#f8fafc" font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="12" font-weight="800">2. Targets locked in now</text>
+    <text x="14" y="117" fill="#cbd5e1" font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11">Opponent sees exact target before chaining.</text>
+
+    <rect x="10" y="130" width="298" height="30" rx="6" fill="#0b1120" stroke="#334155" stroke-width="1"/>
+    <text x="159" y="149" text-anchor="middle" fill="#fde68a" font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11" font-weight="600">Paid upfront — never refunded if negated</text>
+  </g>
+
+  <!-- Center Checkpoint: Semicolon -->
+  <line x1="380" y1="48" x2="380" y2="220" stroke="#334155" stroke-width="1.5" stroke-dasharray="4 4"/>
+  <circle cx="380" cy="112" r="22" fill="#0f172a" stroke="#f59e0b" stroke-width="2"/>
+  <text x="380" y="120" text-anchor="middle" fill="#fde68a" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="24" font-weight="900">;</text>
+  <rect x="344" y="146" width="72" height="44" rx="7" fill="#0f172a" stroke="#475569" stroke-width="1.1"/>
+  <text x="380" y="164" text-anchor="middle" fill="#cbd5e1" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" font-weight="800">CHAIN</text>
+  <text x="380" y="180" text-anchor="middle" fill="#94a3b8" font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11">Window</text>
+
+  <!-- Right Box: AFTER ; -->
+  <g transform="translate(422, 48)">
+    <rect x="0" y="0" width="318" height="172" rx="11" fill="#0f172a" stroke="#334155" stroke-width="1.3"/>
+    <rect x="10" y="1" width="298" height="2.5" rx="1.25" fill="#10b981"/>
+    <rect x="14" y="14" width="184" height="22" rx="6" fill="rgba(16, 185, 129, 0.14)" stroke="rgba(16, 185, 129, 0.42)" stroke-width="1"/>
+    <text x="106" y="29" text-anchor="middle" fill="#6ee7b7" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" font-weight="800">AFTER ; · AT RESOLUTION</text>
+
+    <text x="14" y="58" fill="#f8fafc" font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="12" font-weight="800">1. Runs only if unnegated</text>
+    <text x="14" y="75" fill="#cbd5e1" font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11">If Ash Blossom negates, this side is skipped.</text>
+
+    <text x="14" y="100" fill="#f8fafc" font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="12" font-weight="800">2. Checked when Chain resolves</text>
+    <text x="14" y="117" fill="#cbd5e1" font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11">All choices and actions here wait for resolution.</text>
+
+    <rect x="10" y="130" width="298" height="30" rx="6" fill="#0b1120" stroke="#334155" stroke-width="1"/>
+    <text x="159" y="149" text-anchor="middle" fill="#6ee7b7" font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11" font-weight="600">Runs only if activation &amp; effect are not negated</text>
+  </g>
+</svg>

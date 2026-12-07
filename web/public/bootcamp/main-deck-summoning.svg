@@ -1,0 +1,72 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 760 346" role="img" aria-labelledby="mds-title mds-desc">
+  <title id="mds-title">Main Deck Summoning: 1/Turn Normal &amp; Tribute vs. Unlimited Special Summons &amp; Tokens</title>
+  <desc id="mds-desc">Three-section schematic separating the once-per-turn Normal and Tribute Summon budget (face-up Attack Position or face-down Defense Set only, never face-up Defense) from unlimited Flip Summons and Main Deck Special Summons (choice of face-up Attack or Defense Position) plus a footer bar on field-only Normal Monster Tokens.</desc>
+  <defs>
+    <linearGradient id="mds-bg" x1="0" y1="0" x2="760" y2="346" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#0b1120"/>
+      <stop offset="100%" stop-color="#070b14"/>
+    </linearGradient>
+    <pattern id="mds-grid" width="24" height="24" patternUnits="userSpaceOnUse">
+      <path d="M 24 0 L 0 0 0 24" fill="none" stroke="#1e293b" stroke-width="1" stroke-opacity="0.32"/>
+    </pattern>
+  </defs>
+
+  <rect x="1" y="1" width="758" height="344" rx="14" fill="url(#mds-bg)" stroke="#334155" stroke-width="1.5"/>
+  <rect x="2" y="2" width="756" height="342" rx="13" fill="url(#mds-grid)"/>
+
+  <!-- Header -->
+  <text x="20" y="28" fill="#f8fafc" font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="14" font-weight="800" letter-spacing="0.04em">MAIN DECK SUMMONING · BUDGET &amp; POSITIONS</text>
+  <text x="740" y="27" text-anchor="end" fill="#94a3b8" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" font-weight="700">1 NORMAL/TURN · UNLIMITED SPECIAL</text>
+
+  <!-- Left Track: 1/Turn Normal & Tribute -->
+  <g transform="translate(20, 44)">
+    <rect x="0" y="0" width="248" height="206" rx="10" fill="#0f172a" stroke="#f59e0b" stroke-width="1.4"/>
+    <rect x="12" y="12" width="160" height="22" rx="6" fill="rgba(245, 158, 11, 0.16)" stroke="rgba(245, 158, 11, 0.45)" stroke-width="1"/>
+    <text x="92" y="27" text-anchor="middle" fill="#fde68a" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" font-weight="800">1 / TURN BUDGET</text>
+
+    <text x="14" y="54" fill="#f8fafc" font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="12.5" font-weight="800">Normal &amp; Tribute Summon</text>
+    <text x="14" y="71" fill="#fde68a" font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11" font-weight="700">Summon: Face-Up ATK only</text>
+    <text x="14" y="86" fill="#cbd5e1" font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11">Set: Face-Down DEF only</text>
+    <text x="14" y="100" fill="#94a3b8" font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11">(no Face-Up DEF Normal Summon)</text>
+
+    <rect x="12" y="112" width="224" height="24" rx="5" fill="#1e293b" stroke="#334155" stroke-width="1"/>
+    <text x="22" y="128" fill="#e2e8f0" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" font-weight="700">Lv 1–4 : 0 Tributes (Free)</text>
+
+    <rect x="12" y="142" width="224" height="24" rx="5" fill="#1e293b" stroke="#334155" stroke-width="1"/>
+    <text x="22" y="158" fill="#fde68a" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" font-weight="700">Lv 5–6 : 1 Tribute on Field</text>
+
+    <rect x="12" y="172" width="224" height="24" rx="5" fill="#1e293b" stroke="#334155" stroke-width="1"/>
+    <text x="22" y="188" fill="#fda4af" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" font-weight="700">Lv 7+  : 2 Tributes on Field</text>
+  </g>
+
+  <!-- Right Track: Unlimited Special, Flip & Ritual -->
+  <g transform="translate(282, 44)">
+    <rect x="0" y="0" width="458" height="206" rx="10" fill="#0f172a" stroke="#10b981" stroke-width="1.4"/>
+    <rect x="12" y="12" width="224" height="22" rx="6" fill="rgba(16, 185, 129, 0.16)" stroke="rgba(16, 185, 129, 0.45)" stroke-width="1"/>
+    <text x="124" y="27" text-anchor="middle" fill="#6ee7b7" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" font-weight="800">NO NORMAL SUMMON USED</text>
+
+    <!-- Inherent Special -->
+    <rect x="12" y="46" width="434" height="44" rx="7" fill="#1e293b" stroke="#334155" stroke-width="1"/>
+    <text x="22" y="64" fill="#6ee7b7" font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11.5" font-weight="800">Inherent &amp; Special Summon (Choose Face-Up ATK or DEF)</text>
+    <text x="22" y="80" fill="#cbd5e1" font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11">Unlimited · No ":" or ";" for inherent summons (Cyber Dragon, Fenrir)</text>
+
+    <!-- Flip Summon -->
+    <rect x="12" y="98" width="434" height="44" rx="7" fill="#1e293b" stroke="#334155" stroke-width="1"/>
+    <text x="22" y="116" fill="#7dd3fc" font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11.5" font-weight="800">Flip Summon (Face-Down DEF → Face-Up ATK Only)</text>
+    <text x="22" y="132" fill="#cbd5e1" font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11">Manual flip in your Main Phase; never on the same turn Set</text>
+
+    <!-- Ritual Summon -->
+    <rect x="12" y="150" width="434" height="44" rx="7" fill="rgba(56, 189, 248, 0.10)" stroke="rgba(56, 189, 248, 0.45)" stroke-width="1"/>
+    <text x="22" y="168" fill="#bae6fd" font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11.5" font-weight="800">Ritual Summon (Blue Main Deck Boss · Face-Up ATK or DEF)</text>
+    <text x="22" y="184" fill="#cbd5e1" font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11">Ritual Spell + Tribute Levels (≥ or = per Spell) at resolution</text>
+  </g>
+
+  <!-- Bottom Strip: Tokens -->
+  <g transform="translate(20, 262)">
+    <rect x="0" y="0" width="720" height="68" rx="9" fill="#0f172a" stroke="#6366f1" stroke-width="1.3"/>
+    <rect x="12" y="12" width="152" height="22" rx="5" fill="rgba(99, 102, 241, 0.16)" stroke="#6366f1" stroke-width="1"/>
+    <text x="88" y="27" text-anchor="middle" fill="#e0e7ff" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" font-weight="800">MONSTER TOKENS</text>
+    <text x="176" y="27" fill="#f8fafc" font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="12" font-weight="800">Field-Only Normal Monsters Created by Card Effects</text>
+    <text x="14" y="54" fill="#cbd5e1" font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11">✓ Tribute, Fusion, Synchro &amp; matching Link material  ·  ✕ Vanish off-field; no flip FD, banish FD, or Xyz overlay.</text>
+  </g>
+</svg>

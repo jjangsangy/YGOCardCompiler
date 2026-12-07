@@ -1,0 +1,86 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 760 320" role="img" aria-labelledby="flc-title flc-desc">
+  <title id="flc-title">Continuous Floodgates vs. Post-Resolution Lingering Locks vs. Conditions</title>
+  <desc id="flc-desc">Three-column comparison contrasting Continuous Effects and Floodgates like Skill Drain, Post-Resolution Lingering Effects like Dimension Shifter and Nadir Servant, and Conditions like Pot of Duality, Branded Fusion, and Mirrorjade the Iceblade Dragon.</desc>
+  <defs>
+    <linearGradient id="flc-bg" x1="0" y1="0" x2="760" y2="320" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#0b1120"/>
+      <stop offset="100%" stop-color="#070b14"/>
+    </linearGradient>
+    <pattern id="flc-grid" width="24" height="24" patternUnits="userSpaceOnUse">
+      <path d="M 24 0 L 0 0 0 24" fill="none" stroke="#1e293b" stroke-width="1" stroke-opacity="0.32"/>
+    </pattern>
+  </defs>
+
+  <rect x="1" y="1" width="758" height="318" rx="14" fill="url(#flc-bg)" stroke="#334155" stroke-width="1.5"/>
+  <rect x="2" y="2" width="756" height="316" rx="13" fill="url(#flc-grid)"/>
+
+  <!-- Header -->
+  <text x="20" y="28" fill="#f8fafc" font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="14" font-weight="800" letter-spacing="0.04em">FLOODGATES vs. LINGERING LOCKS vs. CONDITIONS</text>
+  <text x="740" y="27" text-anchor="end" fill="#94a3b8" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" font-weight="700">3 ONGOING RULE TYPES</text>
+
+  <!-- Column 1: Continuous Effects / Floodgates -->
+  <g transform="translate(20, 44)">
+    <rect x="0" y="0" width="232" height="260" rx="10" fill="#0f172a" stroke="#10b981" stroke-width="1.4"/>
+    <rect x="12" y="12" width="208" height="24" rx="6" fill="rgba(16, 185, 129, 0.16)" stroke="rgba(16, 185, 129, 0.45)" stroke-width="1"/>
+    <text x="116" y="28" text-anchor="middle" fill="#6ee7b7" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" font-weight="800">1. CONTINUOUS / FLOODGATE</text>
+
+    <text x="14" y="56" fill="#f8fafc" font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="12" font-weight="800">Skill Drain</text>
+    <text x="14" y="74" fill="#94a3b8" font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11">Applies only while face-up</text>
+    <text x="14" y="88" fill="#94a3b8" font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11">and unnegated on the field.</text>
+
+    <rect x="12" y="102" width="208" height="44" rx="6" fill="#1e293b" stroke="#334155" stroke-width="1"/>
+    <text x="22" y="120" fill="#6ee7b7" font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11" font-weight="800">If Removed / Negated:</text>
+    <text x="22" y="137" fill="#cbd5e1" font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11">Ends immediately!</text>
+
+    <rect x="12" y="154" width="208" height="94" rx="6" fill="rgba(16, 185, 129, 0.08)" stroke="rgba(16, 185, 129, 0.3)" stroke-width="1"/>
+    <text x="22" y="172" fill="#6ee7b7" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" font-weight="800">HOW TO BEAT IT</text>
+    <text x="22" y="191" fill="#e2e8f0" font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11">• Destroy or banish it</text>
+    <text x="22" y="209" fill="#e2e8f0" font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11">• Flip it face-down</text>
+    <text x="22" y="227" fill="#e2e8f0" font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11">• Move monster off field</text>
+    <text x="22" y="241" fill="#94a3b8" font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11">  before effect resolves</text>
+  </g>
+
+  <!-- Column 2: Post-Resolution Lingering Locks -->
+  <g transform="translate(264, 44)">
+    <rect x="0" y="0" width="232" height="260" rx="10" fill="#0f172a" stroke="#f59e0b" stroke-width="1.4"/>
+    <rect x="12" y="12" width="208" height="24" rx="6" fill="rgba(245, 158, 11, 0.16)" stroke="rgba(245, 158, 11, 0.45)" stroke-width="1"/>
+    <text x="116" y="28" text-anchor="middle" fill="#fde68a" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" font-weight="800">2. LINGERING EFFECT</text>
+
+    <text x="14" y="56" fill="#f8fafc" font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="12" font-weight="800">Shifter · Nadir Servant</text>
+    <text x="14" y="74" fill="#94a3b8" font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11">Applied at resolution ("after</text>
+    <text x="14" y="88" fill="#94a3b8" font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11">this card resolves...").</text>
+
+    <rect x="12" y="102" width="208" height="44" rx="6" fill="#1e293b" stroke="#334155" stroke-width="1"/>
+    <text x="22" y="120" fill="#fde68a" font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11" font-weight="800">If Ash Negates Effect:</text>
+    <text x="22" y="137" fill="#6ee7b7" font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11">Lock does not apply</text>
+
+    <rect x="12" y="154" width="208" height="94" rx="6" fill="rgba(245, 158, 11, 0.08)" stroke="rgba(245, 158, 11, 0.3)" stroke-width="1"/>
+    <text x="22" y="172" fill="#fde68a" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" font-weight="800">ONCE IT RESOLVES</text>
+    <text x="22" y="191" fill="#e2e8f0" font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11">• Cannot be removed later</text>
+    <text x="22" y="209" fill="#e2e8f0" font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11">• Persists even if source</text>
+    <text x="22" y="223" fill="#e2e8f0" font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11">  leaves field or is negated</text>
+    <text x="22" y="241" fill="#94a3b8" font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11">• Must negate on the Chain</text>
+  </g>
+
+  <!-- Column 3: Conditions -->
+  <g transform="translate(508, 44)">
+    <rect x="0" y="0" width="232" height="260" rx="10" fill="#0f172a" stroke="#f43f5e" stroke-width="1.4"/>
+    <rect x="12" y="12" width="208" height="24" rx="6" fill="rgba(244, 63, 94, 0.16)" stroke="rgba(244, 63, 94, 0.45)" stroke-width="1"/>
+    <text x="116" y="28" text-anchor="middle" fill="#fda4af" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" font-weight="800">3. CARD CONDITION (RULE)</text>
+
+    <text x="14" y="56" fill="#f8fafc" font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="12" font-weight="800">Duality · Branded Fusion</text>
+    <text x="14" y="74" fill="#94a3b8" font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11">Mirrorjade ("only control 1"),</text>
+    <text x="14" y="88" fill="#94a3b8" font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11">Chaos MAX ("Must be Ritual").</text>
+
+    <rect x="12" y="102" width="208" height="44" rx="6" fill="#1e293b" stroke="#334155" stroke-width="1"/>
+    <text x="22" y="120" fill="#fda4af" font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11" font-weight="800">Ignored by Effect Negation:</text>
+    <text x="22" y="137" fill="#cbd5e1" font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11">Skill Drain / Infinite Impermanence</text>
+
+    <rect x="12" y="154" width="208" height="94" rx="6" fill="rgba(244, 63, 94, 0.08)" stroke="rgba(244, 63, 94, 0.3)" stroke-width="1"/>
+    <text x="22" y="172" fill="#fda4af" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" font-weight="800">"THE TURN YOU ACTIVATE"</text>
+    <text x="22" y="191" fill="#e2e8f0" font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11">• Ash (negate effect):</text>
+    <text x="22" y="205" fill="#fda4af" font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11">  Still locked all turn</text>
+    <text x="22" y="224" fill="#e2e8f0" font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11">• Solemn (negate activation):</text>
+    <text x="22" y="238" fill="#6ee7b7" font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11">  Frees you from the lock</text>
+  </g>
+</svg>

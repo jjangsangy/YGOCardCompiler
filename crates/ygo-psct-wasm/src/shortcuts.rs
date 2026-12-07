@@ -429,7 +429,10 @@ impl ActiveWorkspaceView {
         }
         match route {
             Route::Home { .. } => Self::Home,
-            Route::NotFound { .. } => Self::Other,
+            Route::Bootcamp { .. }
+            | Route::BootcampChapter { .. }
+            | Route::BootcampLesson { .. }
+            | Route::NotFound { .. } => Self::Other,
             Route::Card { .. } | Route::CardMatchesPreset { .. } => Self::CardMatches,
             Route::Studio { .. } | Route::StudioPreset { .. } => Self::CustomStudio,
             Route::CardTab { tab, .. } => Self::from_workspace_tab(*tab),
@@ -1917,5 +1920,105 @@ mod tests {
             resolve_shortcut(&shift2, &board_expanded_open),
             ShortcutCommand::None
         );
+    }
+
+    #[test]
+    fn bootcamp_routes_allow_global_shortcuts_and_suppress_workspace_shortcuts() {
+        use crate::bootcamp_data::BootcampChapterKey;
+
+        let bootcamp_routes = [
+            Route::Bootcamp { q: String::new() },
+            Route::BootcampChapter {
+                chapter: BootcampChapterKey::Glossary,
+                q: String::new(),
+            },
+            Route::BootcampLesson {
+                chapter: BootcampChapterKey::Anatomy,
+                lesson: "reading-a-monster".to_string(),
+                q: String::new(),
+            },
+        ];
+
+        for route in &bootcamp_routes {
+            let view = ActiveWorkspaceView::from_route(route, WorkspaceTab::Board, false);
+            assert_eq!(view, ActiveWorkspaceView::Other);
+            let state = base_state(view);
+
+            // Global shortcuts still dispatch normally
+            assert_eq!(
+                resolve_shortcut(&key("/"), &state),
+                ShortcutCommand::OpenOrFocusCardBrowser { select_all: false }
+            );
+            assert_eq!(
+                resolve_shortcut(
+                    &KeyInput {
+                        key: "k",
+                        code: "KeyK",
+                        ctrl: true,
+                        meta: false,
+                        alt: false,
+                        shift: false,
+                    },
+                    &state,
+                ),
+                ShortcutCommand::OpenOrFocusCardBrowser { select_all: true }
+            );
+            assert_eq!(
+                resolve_shortcut(
+                    &KeyInput {
+                        key: "k",
+                        code: "KeyK",
+                        ctrl: false,
+                        meta: true,
+                        alt: false,
+                        shift: false,
+                    },
+                    &state,
+                ),
+                ShortcutCommand::OpenOrFocusCardBrowser { select_all: true }
+            );
+            assert_eq!(
+                resolve_shortcut(&key("?"), &state),
+                ShortcutCommand::ToggleShortcutsModal
+            );
+
+            // Global shortcuts are suppressed when typing in an editable input (e.g. Glossary search)
+            let mut editable = state;
+            editable.active_element_editable = true;
+            assert_eq!(
+                resolve_shortcut(&key("/"), &editable),
+                ShortcutCommand::None
+            );
+            assert_eq!(
+                resolve_shortcut(&key("?"), &editable),
+                ShortcutCommand::None
+            );
+            assert_eq!(
+                resolve_shortcut(&key("Escape"), &editable),
+                ShortcutCommand::BlurActiveElement
+            );
+
+            // Workspace / Board / Studio shortcuts are completely suppressed on Bootcamp routes
+            for suppressed in [
+                " ",
+                "ArrowLeft",
+                "ArrowRight",
+                "1",
+                "2",
+                "3",
+                "4",
+                "g",
+                "m",
+                "e",
+                "t",
+                "x",
+            ] {
+                assert_eq!(
+                    resolve_shortcut(&key(suppressed), &state),
+                    ShortcutCommand::None,
+                    "key `{suppressed}` must be suppressed on {route:?}"
+                );
+            }
+        }
     }
 }

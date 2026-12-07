@@ -1,0 +1,101 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 760 370" role="img" aria-labelledby="ave-title ave-desc">
+  <title id="ave-title">Negate Activation vs. Negate Effect Comparison Matrix</title>
+  <desc id="ave-desc">Five-row side-by-side matrix comparing Negate Activation such as Solemn Judgment or Baronne de Fleur against Negate Effect such as Ash Blossom across Only activate 1 per turn retry, Only use 1 per turn retry, Damage Step legality, Continuous, Field, or Equip Spell field presence, and Spell Counter placement, plus a footer distinguishing Spell/Trap Card Activation from Spell/Trap Effect Activation.</desc>
+  <defs>
+    <linearGradient id="ave-bg" x1="0" y1="0" x2="760" y2="370" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#0b1120"/>
+      <stop offset="100%" stop-color="#070b14"/>
+    </linearGradient>
+    <pattern id="ave-grid" width="24" height="24" patternUnits="userSpaceOnUse">
+      <path d="M 24 0 L 0 0 0 24" fill="none" stroke="#1e293b" stroke-width="1" stroke-opacity="0.32"/>
+    </pattern>
+  </defs>
+
+  <rect x="1" y="1" width="758" height="368" rx="14" fill="url(#ave-bg)" stroke="#334155" stroke-width="1.5"/>
+  <rect x="2" y="2" width="756" height="366" rx="13" fill="url(#ave-grid)"/>
+
+  <!-- Header -->
+  <text x="20" y="28" fill="#f8fafc" font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="14" font-weight="800" letter-spacing="0.04em">NEGATE ACTIVATION vs. NEGATE EFFECT</text>
+  <text x="740" y="27" text-anchor="end" fill="#94a3b8" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" font-weight="700">5 KEY RULING SPLITS</text>
+
+  <!-- Column Headers -->
+  <g transform="translate(20, 42)">
+    <rect x="0" y="0" width="236" height="32" rx="7" fill="#0f172a" stroke="#334155" stroke-width="1.1"/>
+    <text x="12" y="20" fill="#94a3b8" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" font-weight="800">RULING CHECK</text>
+
+    <rect x="244" y="0" width="234" height="32" rx="7" fill="rgba(99, 102, 241, 0.16)" stroke="#6366f1" stroke-width="1.2"/>
+    <text x="361" y="20" text-anchor="middle" fill="#e0e7ff" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" font-weight="800">NEGATE ACTIVATION (Solemn)</text>
+
+    <rect x="486" y="0" width="234" height="32" rx="7" fill="rgba(245, 158, 11, 0.14)" stroke="#f59e0b" stroke-width="1.2"/>
+    <text x="603" y="20" text-anchor="middle" fill="#fde68a" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" font-weight="800">NEGATE EFFECT (Ash Blossom)</text>
+  </g>
+
+  <!-- Row 1: Only activate 1/turn Retry -->
+  <g transform="translate(20, 82)">
+    <rect x="0" y="0" width="236" height="38" rx="7" fill="#0f172a" stroke="#334155" stroke-width="1.1"/>
+    <text x="12" y="23" fill="#f8fafc" font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11.5" font-weight="800">1. "Only activate 1/turn" Retry</text>
+
+    <rect x="244" y="0" width="234" height="38" rx="7" fill="rgba(16, 185, 129, 0.12)" stroke="rgba(16, 185, 129, 0.45)" stroke-width="1.1"/>
+    <text x="361" y="23" text-anchor="middle" fill="#6ee7b7" font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11.5" font-weight="800">✓ Can play 2nd copy this turn</text>
+
+    <rect x="486" y="0" width="234" height="38" rx="7" fill="rgba(244, 63, 94, 0.11)" stroke="rgba(244, 63, 94, 0.42)" stroke-width="1.1"/>
+    <text x="603" y="23" text-anchor="middle" fill="#fda4af" font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11.5" font-weight="800">✕ Locked out for rest of turn</text>
+  </g>
+
+  <!-- Row 2: Only use 1/turn Retry -->
+  <g transform="translate(20, 126)">
+    <rect x="0" y="0" width="236" height="38" rx="7" fill="#0f172a" stroke="#334155" stroke-width="1.1"/>
+    <text x="12" y="23" fill="#f8fafc" font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11.5" font-weight="800">2. "Only use 1/turn" Retry</text>
+
+    <rect x="244" y="0" width="234" height="38" rx="7" fill="rgba(244, 63, 94, 0.11)" stroke="rgba(244, 63, 94, 0.42)" stroke-width="1.1"/>
+    <text x="361" y="23" text-anchor="middle" fill="#fda4af" font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11.5" font-weight="800">✕ Spent either way</text>
+
+    <rect x="486" y="0" width="234" height="38" rx="7" fill="rgba(244, 63, 94, 0.11)" stroke="rgba(244, 63, 94, 0.42)" stroke-width="1.1"/>
+    <text x="603" y="23" text-anchor="middle" fill="#fda4af" font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11.5" font-weight="800">✕ Spent either way</text>
+  </g>
+
+  <!-- Row 3: Damage Step Legal? -->
+  <g transform="translate(20, 170)">
+    <rect x="0" y="0" width="236" height="38" rx="7" fill="#0f172a" stroke="#334155" stroke-width="1.1"/>
+    <text x="12" y="23" fill="#f8fafc" font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11.5" font-weight="800">3. Damage Step Legal?</text>
+
+    <rect x="244" y="0" width="234" height="38" rx="7" fill="rgba(16, 185, 129, 0.12)" stroke="rgba(16, 185, 129, 0.45)" stroke-width="1.1"/>
+    <text x="361" y="23" text-anchor="middle" fill="#6ee7b7" font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11.5" font-weight="800">✓ Legal in Damage Step</text>
+
+    <rect x="486" y="0" width="234" height="38" rx="7" fill="rgba(244, 63, 94, 0.11)" stroke="rgba(244, 63, 94, 0.42)" stroke-width="1.1"/>
+    <text x="603" y="23" text-anchor="middle" fill="#fda4af" font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11.5" font-weight="800">✕ Not legal (generally)</text>
+  </g>
+
+  <!-- Row 4: Continuous / Field / Equip Presence -->
+  <g transform="translate(20, 214)">
+    <rect x="0" y="0" width="236" height="38" rx="7" fill="#0f172a" stroke="#334155" stroke-width="1.1"/>
+    <text x="12" y="23" fill="#f8fafc" font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11.5" font-weight="800">4. Cont. / Field / Equip Presence</text>
+
+    <rect x="244" y="0" width="234" height="38" rx="7" fill="rgba(244, 63, 94, 0.11)" stroke="rgba(244, 63, 94, 0.42)" stroke-width="1.1"/>
+    <text x="361" y="23" text-anchor="middle" fill="#fda4af" font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11.5" font-weight="800">✕ Never hits field → sent to GY</text>
+
+    <rect x="486" y="0" width="234" height="38" rx="7" fill="rgba(16, 185, 129, 0.12)" stroke="rgba(16, 185, 129, 0.45)" stroke-width="1.1"/>
+    <text x="603" y="23" text-anchor="middle" fill="#6ee7b7" font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11.5" font-weight="800">✓ Stays face-up on field</text>
+  </g>
+
+  <!-- Row 5: Spell Counter Placement -->
+  <g transform="translate(20, 258)">
+    <rect x="0" y="0" width="236" height="38" rx="7" fill="#0f172a" stroke="#334155" stroke-width="1.1"/>
+    <text x="12" y="23" fill="#f8fafc" font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11.5" font-weight="800">5. Spell Counter Placement</text>
+
+    <rect x="244" y="0" width="234" height="38" rx="7" fill="rgba(244, 63, 94, 0.11)" stroke="rgba(244, 63, 94, 0.42)" stroke-width="1.1"/>
+    <text x="361" y="23" text-anchor="middle" fill="#fda4af" font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11.5" font-weight="800">✕ Places 0 Spell Counters</text>
+
+    <rect x="486" y="0" width="234" height="38" rx="7" fill="rgba(16, 185, 129, 0.12)" stroke="rgba(16, 185, 129, 0.45)" stroke-width="1.1"/>
+    <text x="603" y="23" text-anchor="middle" fill="#6ee7b7" font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11.5" font-weight="800">✓ Still places a Spell Counter</text>
+  </g>
+
+  <!-- Footer: Spell/Trap Card vs. Effect Activation -->
+  <g transform="translate(20, 306)">
+    <rect x="0" y="0" width="720" height="48" rx="8" fill="rgba(56, 189, 248, 0.10)" stroke="#38bdf8" stroke-width="1.2"/>
+    <rect x="12" y="13" width="146" height="22" rx="5" fill="rgba(56, 189, 248, 0.18)" stroke="rgba(56, 189, 248, 0.5)" stroke-width="1"/>
+    <text x="85" y="28" text-anchor="middle" fill="#bae6fd" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" font-weight="800">S/T CARD vs. EFFECT</text>
+    <text x="170" y="21" fill="#f8fafc" font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11" font-weight="700">Solemn Judgment ("Spell/Trap Card") stops playing Ravine/Tenki — not face-up or GY effects.</text>
+    <text x="170" y="38" fill="#cbd5e1" font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11">Baronne ("card or effect") stops both · Spell Counters only count Spell Card activations.</text>
+  </g>
+</svg>

@@ -1,0 +1,65 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 760 286" role="img" aria-labelledby="summoning-primer-title summoning-primer-desc">
+  <title id="summoning-primer-title">Module 04 Map: All 5 Extra Deck and Pendulum Summoning Mechanics</title>
+  <desc id="summoning-primer-desc">Five-row roadmap comparing Fusion, Synchro, Xyz, Link, and Pendulum summoning formulas, Chain behavior, and Master Rule 5 destination zones.</desc>
+  <defs>
+    <linearGradient id="sp-bg" x1="0" y1="0" x2="760" y2="286" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#0b1120"/>
+      <stop offset="100%" stop-color="#070b14"/>
+    </linearGradient>
+    <pattern id="sp-grid" width="24" height="24" patternUnits="userSpaceOnUse">
+      <path d="M 24 0 L 0 0 0 24" fill="none" stroke="#1e293b" stroke-width="1" stroke-opacity="0.32"/>
+    </pattern>
+  </defs>
+
+  <rect x="1" y="1" width="758" height="284" rx="14" fill="url(#sp-bg)" stroke="#334155" stroke-width="1.5"/>
+  <rect x="2" y="2" width="756" height="282" rx="13" fill="url(#sp-grid)"/>
+
+  <!-- Header -->
+  <text x="20" y="27" fill="#f8fafc" font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="14" font-weight="800" letter-spacing="0.04em">MODULE 04 MAP — EXTRA DECK &amp; PENDULUM SUMMONS</text>
+  <text x="740" y="26" text-anchor="end" fill="#94a3b8" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" font-weight="700">LESSONS 4.2 – 4.6</text>
+
+  <!-- Row 1: Fusion -->
+  <g transform="translate(20, 42)">
+    <rect x="0" y="0" width="720" height="40" rx="8" fill="#0f172a" stroke="#334155" stroke-width="1.1"/>
+    <rect x="10" y="9" width="4" height="22" rx="2" fill="#9333ea"/>
+    <text x="22" y="24" fill="#f8fafc" font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="12.5" font-weight="800">4.2 Fusion</text>
+    <text x="150" y="24" fill="#cbd5e1" font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11.5">Fusion Spell / effect merges listed materials</text>
+    <text x="706" y="24" text-anchor="end" fill="#6ee7b7" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" font-weight="700">Goes to any open MMZ or EMZ</text>
+  </g>
+
+  <!-- Row 2: Synchro -->
+  <g transform="translate(20, 88)">
+    <rect x="0" y="0" width="720" height="40" rx="8" fill="#0f172a" stroke="#334155" stroke-width="1.1"/>
+    <rect x="10" y="9" width="4" height="22" rx="2" fill="#e2e8f0"/>
+    <text x="22" y="24" fill="#f8fafc" font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="12.5" font-weight="800">4.3 Synchro</text>
+    <text x="150" y="24" fill="#cbd5e1" font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11.5">Face-up Tuner + Non-Tuner Levels = exact Level</text>
+    <text x="706" y="24" text-anchor="end" fill="#6ee7b7" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" font-weight="700">Any open MMZ or EMZ</text>
+  </g>
+
+  <!-- Row 3: Xyz -->
+  <g transform="translate(20, 134)">
+    <rect x="0" y="0" width="720" height="40" rx="8" fill="#0f172a" stroke="#334155" stroke-width="1.1"/>
+    <rect x="10" y="9" width="4" height="22" rx="2" fill="#eab308"/>
+    <text x="22" y="24" fill="#f8fafc" font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="12.5" font-weight="800">4.4 Xyz</text>
+    <text x="150" y="24" fill="#cbd5e1" font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11.5">Overlay 2+ same-Level monsters into a Rank</text>
+    <text x="706" y="24" text-anchor="end" fill="#6ee7b7" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" font-weight="700">Any open MMZ or EMZ</text>
+  </g>
+
+  <!-- Row 4: Link -->
+  <g transform="translate(20, 180)">
+    <rect x="0" y="0" width="720" height="40" rx="8" fill="#0f172a" stroke="#6366f1" stroke-width="1.2"/>
+    <rect x="10" y="9" width="4" height="22" rx="2" fill="#3b82f6"/>
+    <text x="22" y="24" fill="#e0e7ff" font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="12.5" font-weight="800">4.5 Link</text>
+    <text x="150" y="24" fill="#cbd5e1" font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11.5">Match Link Rating &amp; recipe; Arrows unlock zones</text>
+    <text x="706" y="24" text-anchor="end" fill="#fde68a" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" font-weight="700">EMZ or Linked MMZ only</text>
+  </g>
+
+  <!-- Row 5: Pendulum -->
+  <g transform="translate(20, 226)">
+    <rect x="0" y="0" width="720" height="40" rx="8" fill="#0f172a" stroke="#2dd4bf" stroke-width="1.2"/>
+    <rect x="10" y="9" width="4" height="22" rx="2" fill="#14b8a6"/>
+    <text x="22" y="24" fill="#ccfbf1" font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="12.5" font-weight="800">4.6 Pendulum</text>
+    <text x="150" y="24" fill="#cbd5e1" font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11.5">1/turn summon Levels strictly between Scales</text>
+    <text x="706" y="24" text-anchor="end" fill="#fde68a" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" font-weight="700">Hand→MMZ · Face-Up ED→EMZ/Link</text>
+  </g>
+</svg>

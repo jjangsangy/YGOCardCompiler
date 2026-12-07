@@ -1,0 +1,89 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 760 308" role="img" aria-labelledby="targeting-title targeting-desc">
+  <title id="targeting-title">Targeting vs. Non-Targeting: Information Advantage and Protection Bypass</title>
+  <desc id="targeting-desc">Two horizontal Activation to Resolution tracks comparing Targeting before the semicolon, where the opponent sees the chosen card and can dodge or block with Target Immunity, against Non-Targeting after the semicolon, where the choice stays hidden until resolution and bypasses Target Immunity, plus the official Equip Spell Card targeting exception footnote.</desc>
+  <defs>
+    <linearGradient id="tvn-bg" x1="0" y1="0" x2="760" y2="308" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#0b1120"/>
+      <stop offset="100%" stop-color="#070b14"/>
+    </linearGradient>
+    <pattern id="tvn-grid" width="24" height="24" patternUnits="userSpaceOnUse">
+      <path d="M 24 0 L 0 0 0 24" fill="none" stroke="#1e293b" stroke-width="1" stroke-opacity="0.32"/>
+    </pattern>
+  </defs>
+
+  <rect x="1" y="1" width="758" height="306" rx="14" fill="url(#tvn-bg)" stroke="#334155" stroke-width="1.5"/>
+  <rect x="2" y="2" width="756" height="304" rx="13" fill="url(#tvn-grid)"/>
+
+  <!-- Header -->
+  <text x="20" y="28" fill="#f8fafc" font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="14" font-weight="800" letter-spacing="0.04em">TARGETING vs. NON-TARGETING</text>
+  <text x="740" y="27" text-anchor="end" fill="#94a3b8" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" font-weight="700">ACTIVATION → RESOLUTION</text>
+
+  <!-- TOP TRACK: TARGETING -->
+  <g transform="translate(20, 44)">
+    <rect x="0" y="0" width="720" height="100" rx="11" fill="#0f172a" stroke="#334155" stroke-width="1.3"/>
+    <rect x="10" y="1" width="700" height="2.5" rx="1.25" fill="#f59e0b"/>
+    <rect x="14" y="11" width="206" height="22" rx="6" fill="rgba(245, 158, 11, 0.14)" stroke="rgba(245, 158, 11, 0.45)" stroke-width="1"/>
+    <text x="117" y="26" text-anchor="middle" fill="#fde68a" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" font-weight="800">TARGETING · "Target 1... ;"</text>
+    <text x="706" y="25" text-anchor="end" fill="#fbbf24" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" font-weight="700">BLOCKED BY TARGET IMMUNITY</text>
+
+    <!-- Step 1 -->
+    <rect x="14" y="42" width="212" height="46" rx="8" fill="#0b1120" stroke="#f59e0b" stroke-width="1.2"/>
+    <text x="24" y="60" fill="#fde68a" font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11.5" font-weight="800">1. Activation locks pick</text>
+    <text x="24" y="77" fill="#cbd5e1" font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11">Declared upfront before ";"</text>
+
+    <!-- Arrow 1->2 -->
+    <line x1="230" y1="65" x2="250" y2="65" stroke="#f59e0b" stroke-width="1.8"/>
+    <polygon points="254,65 246,60 246,70" fill="#f59e0b"/>
+
+    <!-- Step 2 -->
+    <rect x="256" y="42" width="224" height="46" rx="8" fill="#0b1120" stroke="#475569" stroke-width="1.1"/>
+    <text x="266" y="60" fill="#f8fafc" font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11.5" font-weight="800">2. Opponent sees exact card</text>
+    <text x="266" y="77" fill="#cbd5e1" font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11">Can dodge (flip face-down / leave)</text>
+
+    <!-- Arrow 2->3 -->
+    <line x1="484" y1="65" x2="504" y2="65" stroke="#f43f5e" stroke-width="1.8"/>
+    <polygon points="508,65 500,60 500,70" fill="#f43f5e"/>
+
+    <!-- Step 3 -->
+    <rect x="510" y="42" width="196" height="46" rx="8" fill="rgba(244, 63, 94, 0.1)" stroke="rgba(244, 63, 94, 0.45)" stroke-width="1.1"/>
+    <text x="520" y="60" fill="#fda4af" font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11.5" font-weight="800">3. Strict legality check</text>
+    <text x="520" y="77" fill="#cbd5e1" font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11">Stopped by "Cannot be targeted"</text>
+  </g>
+
+  <!-- BOTTOM TRACK: NON-TARGETING -->
+  <g transform="translate(20, 156)">
+    <rect x="0" y="0" width="720" height="100" rx="11" fill="#0f172a" stroke="#334155" stroke-width="1.3"/>
+    <rect x="10" y="1" width="700" height="2.5" rx="1.25" fill="#10b981"/>
+    <rect x="14" y="11" width="268" height="22" rx="6" fill="rgba(16, 185, 129, 0.14)" stroke="rgba(16, 185, 129, 0.45)" stroke-width="1"/>
+    <text x="148" y="26" text-anchor="middle" fill="#6ee7b7" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" font-weight="800">NON-TARGETING · "choose / all" AFTER ;</text>
+    <text x="706" y="25" text-anchor="end" fill="#6ee7b7" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" font-weight="700">BYPASSES TARGET IMMUNITY</text>
+
+    <!-- Step 1 -->
+    <rect x="14" y="42" width="212" height="46" rx="8" fill="#0b1120" stroke="#475569" stroke-width="1.1"/>
+    <text x="24" y="60" fill="#f8fafc" font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11.5" font-weight="800">1. Choice hidden at activation</text>
+    <text x="24" y="77" fill="#cbd5e1" font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11">No "target" word before ";"</text>
+
+    <!-- Arrow 1->2 -->
+    <line x1="230" y1="65" x2="250" y2="65" stroke="#6366f1" stroke-width="1.8"/>
+    <polygon points="254,65 246,60 246,70" fill="#6366f1"/>
+
+    <!-- Step 2 -->
+    <rect x="256" y="42" width="224" height="46" rx="8" fill="#0b1120" stroke="#6366f1" stroke-width="1.1"/>
+    <text x="266" y="60" fill="#c7d2fe" font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11.5" font-weight="800">2. Opponent responds blind</text>
+    <text x="266" y="77" fill="#cbd5e1" font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11">Must guess which threat to protect</text>
+
+    <!-- Arrow 2->3 -->
+    <line x1="484" y1="65" x2="504" y2="65" stroke="#10b981" stroke-width="1.8"/>
+    <polygon points="508,65 500,60 500,70" fill="#10b981"/>
+
+    <!-- Step 3 -->
+    <rect x="510" y="42" width="196" height="46" rx="8" fill="rgba(16, 185, 129, 0.12)" stroke="rgba(16, 185, 129, 0.5)" stroke-width="1.2"/>
+    <text x="520" y="60" fill="#6ee7b7" font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11.5" font-weight="800">3. Chosen at resolution</text>
+    <text x="520" y="77" fill="#cbd5e1" font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11">Ignores "Cannot be targeted"</text>
+  </g>
+
+  <!-- Official Equip Spell Exception Footnote -->
+  <rect x="20" y="266" width="720" height="28" rx="7" fill="#0f172a" stroke="#334155" stroke-width="1.1"/>
+  <text x="32" y="284" fill="#fde68a" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" font-weight="800">EQUIP EXCEPTION:</text>
+  <text x="154" y="284" fill="#cbd5e1" font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11.5">Equip Spell Cards always target the monster they equip to on activation, even without "target" or ";".</text>
+</svg>

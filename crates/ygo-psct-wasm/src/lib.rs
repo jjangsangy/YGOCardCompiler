@@ -1,4 +1,5 @@
 pub mod app;
+pub mod bootcamp_data;
 pub mod bridge;
 pub mod components;
 pub mod requirements;

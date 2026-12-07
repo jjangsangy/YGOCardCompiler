@@ -1,0 +1,100 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 760 346" role="img" aria-labelledby="rwe-title rwe-desc">
+  <title id="rwe-title">Resolving Without Effect ("Fizzling"): Continuous vs. Normal Spell Chain Visual</title>
+  <desc id="rwe-desc">Side-by-side two-link Chain visual comparing CL2 Mystical Space Typhoon destroying Continuous Spell Fire Formation - Tenki (representing Continuous, Field, Equip, and Pendulum Zone Spell Cards that must stay face-up on the field) so it resolves without effect against CL2 Mystical Space Typhoon destroying Normal Spell Reinforcement of the Army which still searches, followed by the three causes, why resolving without effect is not negation, and the Activation Legality requirement.</desc>
+  <defs>
+    <linearGradient id="rwe-bg" x1="0" y1="0" x2="760" y2="346" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#0b1120"/>
+      <stop offset="100%" stop-color="#070b14"/>
+    </linearGradient>
+    <pattern id="rwe-grid" width="24" height="24" patternUnits="userSpaceOnUse">
+      <path d="M 24 0 L 0 0 0 24" fill="none" stroke="#1e293b" stroke-width="1" stroke-opacity="0.32"/>
+    </pattern>
+  </defs>
+
+  <rect x="1" y="1" width="758" height="344" rx="14" fill="url(#rwe-bg)" stroke="#334155" stroke-width="1.5"/>
+  <rect x="2" y="2" width="756" height="342" rx="13" fill="url(#rwe-grid)"/>
+
+  <!-- Header -->
+  <text x="20" y="26" fill="#f8fafc" font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="14" font-weight="800" letter-spacing="0.04em">RESOLVING WITHOUT EFFECT ("FIZZLING")</text>
+  <text x="740" y="25" text-anchor="end" fill="#94a3b8" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" font-weight="700">WHY TYPHOON STOPS TENKI, NOT ARMY</text>
+
+  <!-- TOP VISUAL: Side-by-side 2-Link Chain Comparison -->
+  <!-- Left Track: Continuous Spell Tenki (Fizzles) -->
+  <g transform="translate(20, 38)">
+    <rect x="0" y="0" width="352" height="118" rx="10" fill="#0f172a" stroke="#334155" stroke-width="1.3"/>
+    <rect x="8" y="1" width="336" height="2.5" rx="1.25" fill="#f43f5e"/>
+    <text x="12" y="20" fill="#fda4af" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" font-weight="800">CONTINUOUS/FIELD/EQUIP/PENDULUM · STAY FACE-UP</text>
+
+    <!-- CL2 Mystical Space Typhoon -->
+    <rect x="12" y="29" width="328" height="24" rx="6" fill="rgba(245, 158, 11, 0.12)" stroke="#f59e0b" stroke-width="1.1"/>
+    <text x="20" y="45" fill="#fde68a" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" font-weight="800">CL2</text>
+    <text x="50" y="45" fill="#f8fafc" font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11.5" font-weight="700">Typhoon resolves 1st → destroys Tenki to GY</text>
+
+    <!-- Down Arrow -->
+    <line x1="176" y1="53" x2="176" y2="63" stroke="#f43f5e" stroke-width="1.8"/>
+    <polygon points="176,66 171,59 181,59" fill="#f43f5e"/>
+
+    <!-- CL1 Tenki -->
+    <rect x="12" y="66" width="328" height="42" rx="6" fill="rgba(244, 63, 94, 0.12)" stroke="#f43f5e" stroke-width="1.2"/>
+    <text x="20" y="83" fill="#fda4af" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" font-weight="800">CL1</text>
+    <text x="50" y="83" fill="#f8fafc" font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11.5" font-weight="800">Fire Formation - Tenki (Continuous Spell)</text>
+    <text x="20" y="100" fill="#fda4af" font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11" font-weight="700">✕ Left field → Resolves Without Effect (no search)</text>
+  </g>
+
+  <!-- Right Track: Normal Spell Reinforcement of the Army (Still Resolves) -->
+  <g transform="translate(388, 38)">
+    <rect x="0" y="0" width="352" height="118" rx="10" fill="#0f172a" stroke="#334155" stroke-width="1.3"/>
+    <rect x="8" y="1" width="336" height="2.5" rx="1.25" fill="#10b981"/>
+    <text x="12" y="20" fill="#6ee7b7" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" font-weight="800">NORMAL SPELL / TRAP · DOES NOT NEED FIELD</text>
+
+    <!-- CL2 Mystical Space Typhoon -->
+    <rect x="12" y="29" width="328" height="24" rx="6" fill="rgba(245, 158, 11, 0.12)" stroke="#f59e0b" stroke-width="1.1"/>
+    <text x="20" y="45" fill="#fde68a" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" font-weight="800">CL2</text>
+    <text x="50" y="45" fill="#f8fafc" font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11.5" font-weight="700">Typhoon resolves 1st → destroys Army to GY</text>
+
+    <!-- Down Arrow -->
+    <line x1="176" y1="53" x2="176" y2="63" stroke="#10b981" stroke-width="1.8"/>
+    <polygon points="176,66 171,59 181,59" fill="#10b981"/>
+
+    <!-- CL1 Reinforcement of the Army -->
+    <rect x="12" y="66" width="328" height="42" rx="6" fill="rgba(16, 185, 129, 0.12)" stroke="#10b981" stroke-width="1.2"/>
+    <text x="20" y="83" fill="#6ee7b7" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" font-weight="800">CL1</text>
+    <text x="50" y="83" fill="#f8fafc" font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11.5" font-weight="800">Reinforcement of the Army (Normal Spell)</text>
+    <text x="20" y="100" fill="#6ee7b7" font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11" font-weight="700">✓ Still resolves cleanly &amp; searches a Warrior</text>
+  </g>
+
+  <!-- MIDDLE STRIP: 3 Causes at a Glance -->
+  <g transform="translate(20, 166)">
+    <rect x="0" y="0" width="232" height="62" rx="8" fill="#0f172a" stroke="#334155" stroke-width="1.1"/>
+    <text x="10" y="19" fill="#fde68a" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" font-weight="800">1. FIELD PRESENCE LOST</text>
+    <text x="10" y="36" fill="#cbd5e1" font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11">Continuous, Field, Equip, or</text>
+    <text x="10" y="51" fill="#cbd5e1" font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11">Pendulum Zone left the field</text>
+
+    <rect x="244" y="0" width="232" height="62" rx="8" fill="#0f172a" stroke="#334155" stroke-width="1.1"/>
+    <text x="254" y="19" fill="#7dd3fc" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" font-weight="800">2. TARGETS GONE / INVALID</text>
+    <text x="254" y="36" fill="#cbd5e1" font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11">Target flipped face-down,</text>
+    <text x="254" y="51" fill="#cbd5e1" font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11">banished, or left its zone</text>
+
+    <rect x="488" y="0" width="232" height="62" rx="8" fill="#0f172a" stroke="#334155" stroke-width="1.1"/>
+    <text x="498" y="19" fill="#c7d2fe" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" font-weight="800">3. REQUIREMENT UNMET</text>
+    <text x="498" y="36" fill="#cbd5e1" font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11">Part A failed or 0 valid</text>
+    <text x="498" y="51" fill="#cbd5e1" font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11">cards remain in the Deck</text>
+  </g>
+
+  <!-- FOCUSED TAKEAWAY BAR -->
+  <g transform="translate(20, 238)">
+    <rect x="0" y="0" width="720" height="38" rx="8" fill="rgba(56, 189, 248, 0.10)" stroke="#38bdf8" stroke-width="1.2"/>
+    <rect x="12" y="8" width="112" height="22" rx="5" fill="rgba(56, 189, 248, 0.18)" stroke="rgba(56, 189, 248, 0.5)" stroke-width="1"/>
+    <text x="68" y="23" text-anchor="middle" fill="#bae6fd" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" font-weight="800">NOT NEGATION</text>
+    <text x="134" y="23" fill="#e2e8f0" font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11" font-weight="700">The card still activated — costs before ";" stay paid, and any once-per-turn limit is spent.</text>
+  </g>
+
+  <!-- ACTIVATION LEGALITY BAR -->
+  <g transform="translate(20, 286)">
+    <rect x="0" y="0" width="720" height="46" rx="8" fill="rgba(245, 158, 11, 0.10)" stroke="#f59e0b" stroke-width="1.2"/>
+    <rect x="12" y="12" width="152" height="22" rx="5" fill="rgba(245, 158, 11, 0.18)" stroke="rgba(245, 158, 11, 0.5)" stroke-width="1"/>
+    <text x="88" y="27" text-anchor="middle" fill="#fde68a" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" font-weight="800">ACTIVATION LEGALITY</text>
+    <text x="176" y="20" fill="#f8fafc" font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11" font-weight="700">Must be legal upfront — no Raigeki on 0 monsters, Army on 0 Warriors, or Desires &lt;12 cards.</text>
+    <text x="176" y="36" fill="#cbd5e1" font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11">Fizzling only occurs when a legal activation loses its field, target, or Deck target mid-Chain.</text>
+  </g>
+</svg>

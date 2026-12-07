@@ -1,0 +1,169 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 760 392" role="img" aria-labelledby="playmat-basics-title playmat-basics-desc">
+  <title id="playmat-basics-title">Full Playmat Map: Core Zones, Cross-Board Columns, and Shared Center Zones</title>
+  <desc id="playmat-basics-desc">Playmat map from your perspective showing a mirrored opponent front and back row across the top, two shared Extra Monster Zones between both halves, a continuous highlighted vertical column spanning both players' Monster and Spell and Trap Zones, Field and Extra Deck on the left, Banished, Graveyard, and Main Deck on the right, and Your Hand along the bottom.</desc>
+  <defs>
+    <linearGradient id="pm-bg" x1="0" y1="0" x2="760" y2="392" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#0b1120"/>
+      <stop offset="100%" stop-color="#070b14"/>
+    </linearGradient>
+    <pattern id="pm-grid" width="24" height="24" patternUnits="userSpaceOnUse">
+      <path d="M 24 0 L 0 0 0 24" fill="none" stroke="#1e293b" stroke-width="1" stroke-opacity="0.32"/>
+    </pattern>
+  </defs>
+
+  <rect x="1" y="1" width="758" height="390" rx="14" fill="url(#pm-bg)" stroke="#334155" stroke-width="1.5"/>
+  <rect x="2" y="2" width="756" height="388" rx="13" fill="url(#pm-grid)"/>
+
+  <!-- Header -->
+  <text x="20" y="27" fill="#f8fafc" font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="14" font-weight="800" letter-spacing="0.04em">THE PLAYMAT — CORE ZONES &amp; VERTICAL COLUMNS</text>
+  <text x="740" y="26" text-anchor="end" fill="#94a3b8" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" font-weight="700">BOTH SIDES · COLUMN ALIGNMENT</text>
+
+  <!-- Continuous Cross-Board Vertical Column Highlight (Slot 3 across both players) -->
+  <rect x="339" y="42" width="102" height="286" rx="10" fill="rgba(99, 102, 241, 0.1)" stroke="#6366f1" stroke-width="1.3" stroke-dasharray="4 3"/>
+
+  <!-- Opponent Mirrored Side Label (Left) -->
+  <g transform="translate(20, 48)">
+    <rect x="0" y="0" width="114" height="84" rx="9" fill="#0b1120" stroke="#334155" stroke-width="1.1" stroke-dasharray="4 3"/>
+    <text x="57" y="28" text-anchor="middle" fill="#94a3b8" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" font-weight="800">OPPONENT</text>
+    <text x="57" y="47" text-anchor="middle" fill="#94a3b8" font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11">Mirrored rows</text>
+    <text x="57" y="64" text-anchor="middle" fill="#94a3b8" font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11">face your board</text>
+  </g>
+
+  <!-- Opponent Mirrored Side Info (Right) -->
+  <g transform="translate(646, 48)">
+    <rect x="0" y="0" width="94" height="84" rx="9" fill="#0b1120" stroke="#334155" stroke-width="1.1" stroke-dasharray="4 3"/>
+    <text x="47" y="28" text-anchor="middle" fill="#94a3b8" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" font-weight="800">INFO RULES</text>
+    <text x="47" y="47" text-anchor="middle" fill="#94a3b8" font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11">Face-up: Public</text>
+    <text x="47" y="64" text-anchor="middle" fill="#94a3b8" font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11">Set: Private</text>
+  </g>
+
+  <!-- Opponent Back Row: 5 Opponent Spell & Trap Zones (width 90, gap 9, x=147..633) -->
+  <g transform="translate(147, 48)">
+    <rect x="0" y="0" width="90" height="38" rx="7" fill="#0b1120" stroke="#334155" stroke-width="1"/>
+    <text x="45" y="17" text-anchor="middle" fill="#94a3b8" font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11" font-weight="700">SPELL/TRAP</text>
+    <text x="45" y="31" text-anchor="middle" fill="#94a3b8" font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11">Zone 5</text>
+
+    <rect x="99" y="0" width="90" height="38" rx="7" fill="#0b1120" stroke="#334155" stroke-width="1"/>
+    <text x="144" y="17" text-anchor="middle" fill="#94a3b8" font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11" font-weight="700">SPELL/TRAP</text>
+    <text x="144" y="31" text-anchor="middle" fill="#94a3b8" font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11">Zone 4</text>
+
+    <rect x="198" y="0" width="90" height="38" rx="7" fill="#0f172a" stroke="#6366f1" stroke-width="1.3"/>
+    <text x="243" y="17" text-anchor="middle" fill="#c7d2fe" font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11" font-weight="800">SPELL/TRAP</text>
+    <text x="243" y="31" text-anchor="middle" fill="#c7d2fe" font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11">Zone 3</text>
+
+    <rect x="297" y="0" width="90" height="38" rx="7" fill="#0b1120" stroke="#334155" stroke-width="1"/>
+    <text x="342" y="17" text-anchor="middle" fill="#94a3b8" font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11" font-weight="700">SPELL/TRAP</text>
+    <text x="342" y="31" text-anchor="middle" fill="#94a3b8" font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11">Zone 2</text>
+
+    <rect x="396" y="0" width="90" height="38" rx="7" fill="#0b1120" stroke="#334155" stroke-width="1"/>
+    <text x="441" y="17" text-anchor="middle" fill="#94a3b8" font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11" font-weight="700">SPELL/TRAP</text>
+    <text x="441" y="31" text-anchor="middle" fill="#94a3b8" font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11">Zone 1</text>
+  </g>
+
+  <!-- Opponent Front Row: 5 Opponent Main Monster Zones -->
+  <g transform="translate(147, 94)">
+    <rect x="0" y="0" width="90" height="38" rx="7" fill="#0b1120" stroke="#334155" stroke-width="1"/>
+    <text x="45" y="23" text-anchor="middle" fill="#94a3b8" font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11" font-weight="700">MONSTER 5</text>
+
+    <rect x="99" y="0" width="90" height="38" rx="7" fill="#0b1120" stroke="#334155" stroke-width="1"/>
+    <text x="144" y="23" text-anchor="middle" fill="#94a3b8" font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11" font-weight="700">MONSTER 4</text>
+
+    <rect x="198" y="0" width="90" height="38" rx="7" fill="#0f172a" stroke="#6366f1" stroke-width="1.3"/>
+    <text x="243" y="23" text-anchor="middle" fill="#c7d2fe" font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11" font-weight="800">MONSTER 3</text>
+
+    <rect x="297" y="0" width="90" height="38" rx="7" fill="#0b1120" stroke="#334155" stroke-width="1"/>
+    <text x="342" y="23" text-anchor="middle" fill="#94a3b8" font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11" font-weight="700">MONSTER 2</text>
+
+    <rect x="396" y="0" width="90" height="38" rx="7" fill="#0b1120" stroke="#334155" stroke-width="1"/>
+    <text x="441" y="23" text-anchor="middle" fill="#94a3b8" font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11" font-weight="700">MONSTER 1</text>
+  </g>
+
+  <!-- Midline Divider + Shared Extra Monster Zone Placeholders + Column Pill -->
+  <line x1="20" y1="157" x2="234" y2="157" stroke="#334155" stroke-width="1" stroke-dasharray="4 4"/>
+  <line x1="546" y1="157" x2="740" y2="157" stroke="#334155" stroke-width="1" stroke-dasharray="4 4"/>
+
+  <rect x="240" y="142" width="102" height="30" rx="6" fill="#0b1120" stroke="#475569" stroke-width="1.1" stroke-dasharray="4 3"/>
+  <text x="291" y="161" text-anchor="middle" fill="#cbd5e1" font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11" font-weight="700">EXTRA ZONE L</text>
+
+  <rect x="350" y="145" width="80" height="24" rx="6" fill="#1e1b4b" stroke="#6366f1" stroke-width="1.2"/>
+  <text x="390" y="161" text-anchor="middle" fill="#e0e7ff" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" font-weight="800">COLUMN</text>
+
+  <rect x="438" y="142" width="102" height="30" rx="6" fill="#0b1120" stroke="#475569" stroke-width="1.1" stroke-dasharray="4 3"/>
+  <text x="489" y="161" text-anchor="middle" fill="#cbd5e1" font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11" font-weight="700">EXTRA ZONE R</text>
+
+  <!-- Left Side: Player Field & Extra Deck -->
+  <g transform="translate(20, 182)">
+    <rect x="0" y="0" width="114" height="64" rx="9" fill="#0f172a" stroke="#334155" stroke-width="1.3"/>
+    <text x="57" y="28" text-anchor="middle" fill="#f8fafc" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12" font-weight="800">FIELD</text>
+    <text x="57" y="45" text-anchor="middle" fill="#94a3b8" font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11">Field Spells</text>
+
+    <rect x="0" y="76" width="114" height="64" rx="9" fill="#0f172a" stroke="#334155" stroke-width="1.3"/>
+    <text x="57" y="104" text-anchor="middle" fill="#f8fafc" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12" font-weight="800">EXTRA DECK</text>
+    <text x="57" y="121" text-anchor="middle" fill="#94a3b8" font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11">0–15 Bosses</text>
+  </g>
+
+  <!-- Player Front Row: 5 Main Monster Zones -->
+  <g transform="translate(147, 182)">
+    <rect x="0" y="0" width="90" height="64" rx="8" fill="#0f172a" stroke="#334155" stroke-width="1.2"/>
+    <text x="45" y="29" text-anchor="middle" fill="#f8fafc" font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11" font-weight="800">MONSTER 1</text>
+    <text x="45" y="46" text-anchor="middle" fill="#94a3b8" font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11">Zone 1</text>
+
+    <rect x="99" y="0" width="90" height="64" rx="8" fill="#0f172a" stroke="#334155" stroke-width="1.2"/>
+    <text x="144" y="29" text-anchor="middle" fill="#f8fafc" font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11" font-weight="800">MONSTER 2</text>
+    <text x="144" y="46" text-anchor="middle" fill="#94a3b8" font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11">Zone 2</text>
+
+    <rect x="198" y="0" width="90" height="64" rx="8" fill="#0f172a" stroke="#6366f1" stroke-width="1.5"/>
+    <text x="243" y="29" text-anchor="middle" fill="#eef2ff" font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11" font-weight="800">MONSTER 3</text>
+    <text x="243" y="46" text-anchor="middle" fill="#c7d2fe" font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11">Front Row</text>
+
+    <rect x="297" y="0" width="90" height="64" rx="8" fill="#0f172a" stroke="#334155" stroke-width="1.2"/>
+    <text x="342" y="29" text-anchor="middle" fill="#f8fafc" font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11" font-weight="800">MONSTER 4</text>
+    <text x="342" y="46" text-anchor="middle" fill="#94a3b8" font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11">Zone 4</text>
+
+    <rect x="396" y="0" width="90" height="64" rx="8" fill="#0f172a" stroke="#334155" stroke-width="1.2"/>
+    <text x="441" y="29" text-anchor="middle" fill="#f8fafc" font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11" font-weight="800">MONSTER 5</text>
+    <text x="441" y="46" text-anchor="middle" fill="#94a3b8" font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11">Zone 5</text>
+  </g>
+
+  <!-- Player Back Row: 5 Spell & Trap Zones -->
+  <g transform="translate(147, 258)">
+    <rect x="0" y="0" width="90" height="64" rx="8" fill="#0f172a" stroke="#334155" stroke-width="1.2"/>
+    <text x="45" y="29" text-anchor="middle" fill="#f8fafc" font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11" font-weight="800">SPELL/TRAP</text>
+    <text x="45" y="46" text-anchor="middle" fill="#94a3b8" font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11">Zone 1</text>
+
+    <rect x="99" y="0" width="90" height="64" rx="8" fill="#0f172a" stroke="#334155" stroke-width="1.2"/>
+    <text x="144" y="29" text-anchor="middle" fill="#f8fafc" font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11" font-weight="800">SPELL/TRAP</text>
+    <text x="144" y="46" text-anchor="middle" fill="#94a3b8" font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11">Zone 2</text>
+
+    <rect x="198" y="0" width="90" height="64" rx="8" fill="#0f172a" stroke="#6366f1" stroke-width="1.5"/>
+    <text x="243" y="29" text-anchor="middle" fill="#eef2ff" font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11" font-weight="800">SPELL/TRAP</text>
+    <text x="243" y="46" text-anchor="middle" fill="#c7d2fe" font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11">Back Row</text>
+
+    <rect x="297" y="0" width="90" height="64" rx="8" fill="#0f172a" stroke="#334155" stroke-width="1.2"/>
+    <text x="342" y="29" text-anchor="middle" fill="#f8fafc" font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11" font-weight="800">SPELL/TRAP</text>
+    <text x="342" y="46" text-anchor="middle" fill="#94a3b8" font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11">Zone 4</text>
+
+    <rect x="396" y="0" width="90" height="64" rx="8" fill="#0f172a" stroke="#334155" stroke-width="1.2"/>
+    <text x="441" y="29" text-anchor="middle" fill="#f8fafc" font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11" font-weight="800">SPELL/TRAP</text>
+    <text x="441" y="46" text-anchor="middle" fill="#94a3b8" font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11">Zone 5</text>
+  </g>
+
+  <!-- Right Side: Player Resource Zones (Banishment, Graveyard, Main Deck) -->
+  <g transform="translate(646, 178)">
+    <rect x="0" y="0" width="94" height="40" rx="8" fill="#0f172a" stroke="#475569" stroke-width="1.2" stroke-dasharray="4 3"/>
+    <text x="47" y="18" text-anchor="middle" fill="#e2e8f0" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" font-weight="800">BANISHED</text>
+    <text x="47" y="33" text-anchor="middle" fill="#94a3b8" font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11">Banishment</text>
+
+    <rect x="0" y="51" width="94" height="42" rx="8" fill="#0f172a" stroke="#334155" stroke-width="1.3"/>
+    <text x="47" y="69" text-anchor="middle" fill="#f8fafc" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12" font-weight="800">GY</text>
+    <text x="47" y="85" text-anchor="middle" fill="#94a3b8" font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11">Graveyard</text>
+
+    <rect x="0" y="104" width="94" height="42" rx="8" fill="#0f172a" stroke="#334155" stroke-width="1.3"/>
+    <text x="47" y="122" text-anchor="middle" fill="#f8fafc" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" font-weight="800">MAIN DECK</text>
+    <text x="47" y="138" text-anchor="middle" fill="#94a3b8" font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11">40–60 Cards</text>
+  </g>
+
+  <!-- Bottom Bar: YOUR HAND -->
+  <rect x="20" y="338" width="720" height="38" rx="10" fill="#0f172a" stroke="#334155" stroke-width="1.3"/>
+  <text x="380" y="361" text-anchor="middle" fill="#f8fafc" font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="13" font-weight="800">YOUR HAND — Private Cards Ready to Summon, Activate, or Set</text>
+</svg>

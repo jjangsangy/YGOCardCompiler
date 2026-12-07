@@ -23,6 +23,17 @@ bd close <id>         # Complete work
 bd dolt push          # Push beads data to remote
 ```
 
+### Mandatory Beads Ticket Authoring Rule (`--body-file` Only)
+
+- **FORBIDDEN — Inline Terminal Ticket Descriptions (`-d` / `--description`)**: Never write or update Beads ticket descriptions inline in shell commands (e.g., `bd create ... -d '...'` or `bd update ... -d '...'`). Inline shell strings cause quoting/escaping corruption, truncate or mangle code snippets and Markdown, and produce shallow, low-detail tickets.
+- **REQUIRED — Write Markdown to a Gitignored Directory + Pass `--body-file`**: Always author the full, comprehensive ticket specification as a Markdown file inside a gitignored directory (such as `target/beads-tickets/<slug>.md`) using `write_file`, and then pass that file to `bd` via `--body-file`:
+  ```bash
+  bd create "Ticket Title" -t feature -p 1 --body-file target/beads-tickets/ticket-1.md
+  bd update <id> --body-file target/beads-tickets/ticket-1.md
+  ```
+- Similarly, when attaching separate design specs, write them to `target/beads-tickets/` and pass `--design-file`.
+- When reading large tickets, avoid letting `bd show` truncate output in stdout; export to a Markdown file in `target/beads-tickets/` (`bd show <id> --no-color > target/beads-tickets/<id>.md`) and read the entire file paged via `read_file`.
+
 ## Non-Interactive Shell Commands
 
 **ALWAYS use non-interactive flags** with file operations to avoid hanging on confirmation prompts.

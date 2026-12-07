@@ -62,6 +62,12 @@ extern "C" {
     #[wasm_bindgen(js_namespace = ["window", "__YGO_STORAGE__"], js_name = loadBrowseSessionState, catch)]
     fn load_browse_session_state_js(expected_q: &str) -> Result<JsValue, JsValue>;
 
+    #[wasm_bindgen(js_namespace = ["window", "__YGO_STORAGE__"], js_name = saveBootcampProgress, catch)]
+    fn save_bootcamp_progress_js(raw: &str) -> Result<(), JsValue>;
+
+    #[wasm_bindgen(js_namespace = ["window", "__YGO_STORAGE__"], js_name = loadBootcampProgress, catch)]
+    fn load_bootcamp_progress_js() -> Result<JsValue, JsValue>;
+
     #[wasm_bindgen(js_namespace = ["window", "__YGO_STORAGE__"], js_name = focusExplorerSearchInput, catch)]
     fn focus_explorer_search_input_js() -> Result<(), JsValue>;
 
@@ -222,6 +228,25 @@ pub fn load_browse_session_state(expected_q: &str) -> Option<(usize, usize, usiz
 
 #[cfg(not(target_arch = "wasm32"))]
 pub fn load_browse_session_state(_expected_q: &str) -> Option<(usize, usize, usize)> {
+    None
+}
+
+#[cfg(target_arch = "wasm32")]
+pub fn save_bootcamp_progress(raw: &str) {
+    let _ = save_bootcamp_progress_js(raw);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub fn save_bootcamp_progress(_raw: &str) {}
+
+#[cfg(target_arch = "wasm32")]
+pub fn load_bootcamp_progress() -> Option<String> {
+    let val = load_bootcamp_progress_js().ok()?;
+    val.as_string()
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub fn load_bootcamp_progress() -> Option<String> {
     None
 }
 

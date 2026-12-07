@@ -1,0 +1,92 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 760 205" role="img" aria-labelledby="turn-phases-title turn-phases-desc">
+  <title id="turn-phases-title">The 6 Yu-Gi-Oh! Turn Phases</title>
+  <desc id="turn-phases-desc">Horizontal timeline of the six turn phases from Draw Phase through Standby, Main Phase 1, Battle Phase with nested Damage Step, Main Phase 2, and End Phase, including the Turn 1 skip arc.</desc>
+  <defs>
+    <linearGradient id="tp-bg" x1="0" y1="0" x2="760" y2="205" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#0b1120"/>
+      <stop offset="100%" stop-color="#070b14"/>
+    </linearGradient>
+    <pattern id="tp-grid" width="24" height="24" patternUnits="userSpaceOnUse">
+      <path d="M 24 0 L 0 0 0 24" fill="none" stroke="#1e293b" stroke-width="1" stroke-opacity="0.32"/>
+    </pattern>
+  </defs>
+
+  <rect x="1" y="1" width="758" height="203" rx="14" fill="url(#tp-bg)" stroke="#334155" stroke-width="1.5"/>
+  <rect x="2" y="2" width="756" height="201" rx="13" fill="url(#tp-grid)"/>
+
+  <!-- Header -->
+  <text x="20" y="29" fill="#f8fafc" font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="14" font-weight="800" letter-spacing="0.04em">THE 6 TURN PHASES IN ORDER</text>
+
+  <!-- Turn 1 Bypass Arc -->
+  <path d="M 300 94 C 300 48, 692 48, 692 90" fill="none" stroke="#f59e0b" stroke-width="2.2" stroke-dasharray="6 4"/>
+  <polygon points="692,95 686,85 698,85" fill="#f59e0b"/>
+  <rect x="336" y="42" width="320" height="24" rx="12" fill="#0f172a" stroke="#f59e0b" stroke-width="1.2"/>
+  <text x="496" y="58" text-anchor="middle" fill="#fde68a" font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11" font-weight="700">Turn 1 (Going 1st): No Battle Phase → skip to EP</text>
+
+  <!-- Phase Connectors -->
+  <g fill="none" stroke-linecap="round">
+    <line x1="112" y1="138" x2="124" y2="138" stroke="#64748b" stroke-width="2.2"/>
+    <polygon points="129,138 122,133 122,143" fill="#94a3b8"/>
+
+    <line x1="220" y1="138" x2="232" y2="138" stroke="#64748b" stroke-width="2.2"/>
+    <polygon points="237,138 230,133 230,143" fill="#94a3b8"/>
+
+    <line x1="354" y1="138" x2="366" y2="138" stroke="#64748b" stroke-width="2.2"/>
+    <polygon points="371,138 364,133 364,143" fill="#94a3b8"/>
+
+    <line x1="510" y1="138" x2="522" y2="138" stroke="#64748b" stroke-width="2.2"/>
+    <polygon points="527,138 520,133 520,143" fill="#94a3b8"/>
+
+    <line x1="630" y1="138" x2="642" y2="138" stroke="#64748b" stroke-width="2.2"/>
+    <polygon points="647,138 640,133 640,143" fill="#94a3b8"/>
+  </g>
+
+  <!-- DP -->
+  <g transform="translate(20, 96)">
+    <rect x="0" y="0" width="92" height="86" rx="10" fill="#0f172a" stroke="#334155" stroke-width="1.3"/>
+    <text x="46" y="30" text-anchor="middle" fill="#f8fafc" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="15" font-weight="900">DP</text>
+    <text x="46" y="51" text-anchor="middle" fill="#cbd5e1" font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11" font-weight="700">Draw</text>
+    <text x="46" y="70" text-anchor="middle" fill="#94a3b8" font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11">No Turn 1 Draw</text>
+  </g>
+
+  <!-- SP -->
+  <g transform="translate(128, 96)">
+    <rect x="0" y="0" width="92" height="86" rx="10" fill="#0f172a" stroke="#334155" stroke-width="1.3"/>
+    <text x="46" y="30" text-anchor="middle" fill="#f8fafc" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="15" font-weight="900">SP</text>
+    <text x="46" y="51" text-anchor="middle" fill="#cbd5e1" font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11" font-weight="700">Standby</text>
+    <text x="46" y="70" text-anchor="middle" fill="#94a3b8" font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11">Maintenance</text>
+  </g>
+
+  <!-- MP1 -->
+  <g transform="translate(236, 96)">
+    <rect x="0" y="0" width="118" height="86" rx="10" fill="#0f172a" stroke="#334155" stroke-width="1.3"/>
+    <text x="59" y="30" text-anchor="middle" fill="#f8fafc" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="15" font-weight="900">MP1</text>
+    <text x="59" y="51" text-anchor="middle" fill="#cbd5e1" font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11" font-weight="700">Main Phase 1</text>
+    <text x="59" y="70" text-anchor="middle" fill="#94a3b8" font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11">Summon &amp; Setup</text>
+  </g>
+
+  <!-- BP + DS -->
+  <g transform="translate(370, 96)">
+    <rect x="0" y="0" width="140" height="86" rx="10" fill="#0f172a" stroke="#334155" stroke-width="1.3"/>
+    <text x="70" y="28" text-anchor="middle" fill="#f8fafc" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="15" font-weight="900">BP</text>
+    <text x="70" y="45" text-anchor="middle" fill="#cbd5e1" font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11" font-weight="700">Battle Phase</text>
+    <rect x="10" y="54" width="120" height="22" rx="6" fill="rgba(244, 63, 94, 0.16)" stroke="rgba(244, 63, 94, 0.55)" stroke-width="1.1"/>
+    <text x="70" y="69" text-anchor="middle" fill="#fda4af" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" font-weight="800">DS · Damage Step</text>
+  </g>
+
+  <!-- MP2 -->
+  <g transform="translate(526, 96)">
+    <rect x="0" y="0" width="104" height="86" rx="10" fill="#0f172a" stroke="#334155" stroke-width="1.3"/>
+    <text x="52" y="30" text-anchor="middle" fill="#f8fafc" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="15" font-weight="900">MP2</text>
+    <text x="52" y="51" text-anchor="middle" fill="#cbd5e1" font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11" font-weight="700">Main Phase 2</text>
+    <text x="52" y="70" text-anchor="middle" fill="#94a3b8" font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11">Post-Battle</text>
+  </g>
+
+  <!-- EP -->
+  <g transform="translate(646, 96)">
+    <rect x="0" y="0" width="94" height="86" rx="10" fill="#0f172a" stroke="#334155" stroke-width="1.3"/>
+    <text x="47" y="30" text-anchor="middle" fill="#f8fafc" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="15" font-weight="900">EP</text>
+    <text x="47" y="51" text-anchor="middle" fill="#cbd5e1" font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11" font-weight="700">End Phase</text>
+    <text x="47" y="70" text-anchor="middle" fill="#94a3b8" font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11">EOT &amp; Cleanup</text>
+  </g>
+</svg>

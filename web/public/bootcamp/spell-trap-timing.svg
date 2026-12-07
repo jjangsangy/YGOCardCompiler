@@ -1,0 +1,82 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 760 270" role="img" aria-labelledby="spell-trap-timing-title spell-trap-timing-desc">
+  <title id="spell-trap-timing-title">Spell vs. Trap Turn Timing</title>
+  <desc id="spell-trap-timing-desc">Three-row swimlane diagram comparing when Normal Spells, Trap Cards, and Quick-Play Spells can be activated across Your Turn and Opponent's Turn.</desc>
+  <defs>
+    <linearGradient id="st-bg" x1="0" y1="0" x2="760" y2="270" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#0b1120"/>
+      <stop offset="100%" stop-color="#070b14"/>
+    </linearGradient>
+    <pattern id="st-grid" width="24" height="24" patternUnits="userSpaceOnUse">
+      <path d="M 24 0 L 0 0 0 24" fill="none" stroke="#1e293b" stroke-width="1" stroke-opacity="0.32"/>
+    </pattern>
+  </defs>
+
+  <rect x="1" y="1" width="758" height="268" rx="14" fill="url(#st-bg)" stroke="#334155" stroke-width="1.5"/>
+  <rect x="2" y="2" width="756" height="266" rx="13" fill="url(#st-grid)"/>
+
+  <!-- Header -->
+  <text x="20" y="30" fill="#f8fafc" font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="14" font-weight="800" letter-spacing="0.04em">WHEN CAN YOU PLAY SPELLS &amp; TRAPS?</text>
+  <text x="740" y="29" text-anchor="end" fill="#94a3b8" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" font-weight="700">TURN TIMING GUIDE</text>
+
+  <!-- Column Headers -->
+  <rect x="196" y="42" width="264" height="28" rx="7" fill="#0f172a" stroke="#334155" stroke-width="1.2"/>
+  <text x="328" y="60" text-anchor="middle" fill="#e2e8f0" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" font-weight="800">YOUR TURN</text>
+
+  <rect x="472" y="42" width="268" height="28" rx="7" fill="#0f172a" stroke="#334155" stroke-width="1.2"/>
+  <text x="606" y="60" text-anchor="middle" fill="#e2e8f0" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" font-weight="800">OPPONENT'S TURN</text>
+
+  <!-- Row 1: Normal Spell -->
+  <g transform="translate(20, 80)">
+    <rect x="0" y="0" width="166" height="52" rx="9" fill="#0f172a" stroke="#334155" stroke-width="1.2"/>
+    <rect x="10" y="12" width="4" height="28" rx="2" fill="#10b981"/>
+    <text x="22" y="24" fill="#f8fafc" font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="13" font-weight="800">Normal Spell</text>
+    <text x="22" y="41" fill="#94a3b8" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11">Slow (Main Phase)</text>
+
+    <rect x="176" y="0" width="264" height="52" rx="9" fill="#0f172a" stroke="#334155" stroke-width="1.2"/>
+    <rect x="184" y="1" width="248" height="2.5" rx="1.25" fill="#10b981"/>
+    <text x="190" y="23" fill="#6ee7b7" font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="12" font-weight="800">✓ Activate from Hand</text>
+    <text x="190" y="40" fill="#cbd5e1" font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11">Play directly during your Main Phase</text>
+
+    <rect x="452" y="0" width="268" height="52" rx="9" fill="#0f172a" stroke="#334155" stroke-width="1.2" stroke-dasharray="4 3"/>
+    <text x="466" y="23" fill="#94a3b8" font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="12" font-weight="700">✕ Cannot Activate</text>
+    <text x="466" y="40" fill="#94a3b8" font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11">Too slow to interrupt on their turn</text>
+  </g>
+
+  <!-- Row 2: Trap Card -->
+  <g transform="translate(20, 142)">
+    <rect x="0" y="0" width="166" height="52" rx="9" fill="#0f172a" stroke="#334155" stroke-width="1.2"/>
+    <rect x="10" y="12" width="4" height="28" rx="2" fill="#ec4899"/>
+    <text x="22" y="24" fill="#f8fafc" font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="13" font-weight="800">Trap Card</text>
+    <text x="22" y="41" fill="#94a3b8" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11">Fast (Reactive)</text>
+
+    <rect x="176" y="0" width="264" height="52" rx="9" fill="#0f172a" stroke="#334155" stroke-width="1.2"/>
+    <rect x="184" y="1" width="248" height="2.5" rx="1.25" fill="#f59e0b"/>
+    <text x="190" y="23" fill="#fde68a" font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="12" font-weight="800">Set Face-Down (Wait 1 Turn)</text>
+    <text x="190" y="40" fill="#cbd5e1" font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11">Cannot flip the same turn it is Set</text>
+
+    <!-- Connector Arrow -->
+    <line x1="440" y1="26" x2="450" y2="26" stroke="#6366f1" stroke-width="2.2"/>
+    <polygon points="454,26 447,21 447,31" fill="#6366f1"/>
+
+    <rect x="452" y="0" width="268" height="52" rx="9" fill="#0f172a" stroke="#334155" stroke-width="1.2"/>
+    <rect x="460" y="1" width="252" height="2.5" rx="1.25" fill="#10b981"/>
+    <text x="466" y="23" fill="#6ee7b7" font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="12" font-weight="800">✓ Flip Face-Up to Interrupt</text>
+    <text x="466" y="40" fill="#cbd5e1" font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11">Chain during any phase once Set</text>
+  </g>
+
+  <!-- Row 3: Quick-Play Spell -->
+  <g transform="translate(20, 204)">
+    <rect x="0" y="0" width="166" height="52" rx="9" fill="#0f172a" stroke="#6366f1" stroke-width="1.3"/>
+    <rect x="10" y="12" width="4" height="28" rx="2" fill="#6366f1"/>
+    <text x="22" y="24" fill="#eef2ff" font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="13" font-weight="800">Quick-Play ⚡</text>
+    <text x="22" y="41" fill="#c7d2fe" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11">Fast (Chainable)</text>
+
+    <rect x="176" y="0" width="264" height="52" rx="9" fill="#0f172a" stroke="#6366f1" stroke-width="1.2"/>
+    <text x="190" y="23" fill="#c7d2fe" font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="12" font-weight="800">✓ Play from Hand (Any Phase)</text>
+    <text x="190" y="40" fill="#fde68a" font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11">If Set: locked until next turn (like Traps)</text>
+
+    <rect x="452" y="0" width="268" height="52" rx="9" fill="#0f172a" stroke="#6366f1" stroke-width="1.2"/>
+    <text x="466" y="23" fill="#c7d2fe" font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="12" font-weight="800">✓ Flip If Set on a Prior Turn</text>
+    <text x="466" y="40" fill="#cbd5e1" font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11">Cannot activate the same turn you Set it</text>
+  </g>
+</svg>

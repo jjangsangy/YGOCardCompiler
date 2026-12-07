@@ -1,0 +1,100 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 760 342" role="img" aria-labelledby="htc-title htc-desc">
+  <title id="htc-title">Hand Trap Purpose, Main vs. Side Deck Roles, Choke Points and Counterplay</title>
+  <desc id="htc-desc">Diagram mapping a Turn 1 combo timeline from Opening Play or Bait through the True Choke Point to the Final Board (Endboard), contrasting consistent 1-for-1 Main Deck staples against meta-dependent Turn-Stoppers, Board Wipes, and Graveyard Snipers, plus the three core counterplay answers: Called by the Grave, Crossout Designator or Triple Tactics Talent, and Chain Blocking.</desc>
+  <defs>
+    <linearGradient id="htc-bg" x1="0" y1="0" x2="760" y2="342" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#0b1120"/>
+      <stop offset="100%" stop-color="#070b14"/>
+    </linearGradient>
+    <pattern id="htc-grid" width="24" height="24" patternUnits="userSpaceOnUse">
+      <path d="M 24 0 L 0 0 0 24" fill="none" stroke="#1e293b" stroke-width="1" stroke-opacity="0.32"/>
+    </pattern>
+  </defs>
+
+  <rect x="1" y="1" width="758" height="340" rx="14" fill="url(#htc-bg)" stroke="#334155" stroke-width="1.5"/>
+  <rect x="2" y="2" width="756" height="338" rx="13" fill="url(#htc-grid)"/>
+
+  <!-- Header -->
+  <text x="20" y="28" fill="#f8fafc" font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="14" font-weight="800" letter-spacing="0.04em">HAND TRAP CHOKE POINTS &amp; COUNTERPLAY</text>
+  <text x="740" y="27" text-anchor="end" fill="#94a3b8" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" font-weight="700">DISRUPT TURN 1 · STAPLES vs. META</text>
+
+  <!-- TOP ROW: Turn 1 Combo Timeline -->
+  <g transform="translate(20, 42)">
+    <!-- Stage 1: Opening Play / Bait -->
+    <rect x="0" y="0" width="206" height="64" rx="9" fill="#0f172a" stroke="#475569" stroke-width="1.3"/>
+    <text x="12" y="20" fill="#94a3b8" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" font-weight="800">1. OPENING PLAY / BAIT</text>
+    <text x="12" y="38" fill="#e2e8f0" font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11">Early search or follow-up summon</text>
+    <text x="12" y="55" fill="#94a3b8" font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11">Hold negates if replaceable</text>
+
+    <line x1="208" y1="32" x2="224" y2="32" stroke="#f59e0b" stroke-width="2.2"/>
+    <polygon points="230,32 221,27 221,37" fill="#f59e0b"/>
+
+    <!-- Stage 2: Choke Point (Highlighted) -->
+    <rect x="232" y="0" width="256" height="64" rx="9" fill="rgba(245, 158, 11, 0.14)" stroke="#f59e0b" stroke-width="1.6"/>
+    <text x="242" y="20" fill="#fde68a" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" font-weight="800">2. TRUE CHOKE POINT</text>
+    <text x="242" y="38" fill="#f8fafc" font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11" font-weight="600">Key Deck fusion, Deck summon, or GY play</text>
+    <text x="242" y="55" fill="#fde68a" font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11">Highest-value interruption window</text>
+
+    <line x1="490" y1="32" x2="506" y2="32" stroke="#f43f5e" stroke-width="2.2"/>
+    <polygon points="512,32 503,27 503,37" fill="#f43f5e"/>
+
+    <!-- Stage 3: Final Board (Endboard) -->
+    <rect x="514" y="0" width="206" height="64" rx="9" fill="rgba(244, 63, 94, 0.10)" stroke="rgba(244, 63, 94, 0.5)" stroke-width="1.3"/>
+    <text x="526" y="20" fill="#fda4af" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" font-weight="800">3. FINAL BOARD (ENDBOARD)</text>
+    <text x="526" y="38" fill="#e2e8f0" font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11">5+ summons &amp; boss negates</text>
+    <text x="526" y="55" fill="#cbd5e1" font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11">Nibiru punishes before negate</text>
+  </g>
+
+  <!-- MIDDLE ROW: 4 Hand Trap Roles Mapped to Windows -->
+  <g transform="translate(20, 120)">
+    <!-- Role 1 -->
+    <rect x="0" y="0" width="180" height="106" rx="9" fill="#0f172a" stroke="#6366f1" stroke-width="1.3"/>
+    <text x="10" y="20" fill="#c7d2fe" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" font-weight="800">1. 1-FOR-1 STAPLES</text>
+    <text x="10" y="39" fill="#f8fafc" font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11" font-weight="700">Ash · Veiler · Impermanence</text>
+    <text x="10" y="57" fill="#cbd5e1" font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11">Main Deck staples every</text>
+    <text x="10" y="72" fill="#cbd5e1" font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11">format; hold for Stage 2</text>
+    <text x="10" y="87" fill="#cbd5e1" font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11">key search or boss effect</text>
+
+    <!-- Role 2 -->
+    <rect x="190" y="0" width="159" height="106" rx="9" fill="#0f172a" stroke="#f59e0b" stroke-width="1.3"/>
+    <text x="200" y="20" fill="#fde68a" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" font-weight="800">2. TURN-STOPPERS</text>
+    <text x="200" y="39" fill="#f8fafc" font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11" font-weight="700">Shifter · Droll &amp; Lock</text>
+    <text x="200" y="57" fill="#cbd5e1" font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11">Format / meta call;</text>
+    <text x="200" y="72" fill="#cbd5e1" font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11">fire early to shut down</text>
+    <text x="200" y="87" fill="#cbd5e1" font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11">GY or search loops</text>
+
+    <!-- Role 3 -->
+    <rect x="359" y="0" width="159" height="106" rx="9" fill="#0f172a" stroke="#f43f5e" stroke-width="1.3"/>
+    <text x="369" y="20" fill="#fda4af" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" font-weight="800">3. WIPES &amp; POPS</text>
+    <text x="369" y="39" fill="#f8fafc" font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11" font-weight="700">Nibiru · Ghost Ogre</text>
+    <text x="369" y="57" fill="#cbd5e1" font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11">Nibiru sweeps Stage 3</text>
+    <text x="369" y="72" fill="#cbd5e1" font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11">after 5+ summons; Ogre</text>
+    <text x="369" y="87" fill="#cbd5e1" font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11">pops face-up field cards</text>
+
+    <!-- Role 4 -->
+    <rect x="528" y="0" width="192" height="106" rx="9" fill="#0f172a" stroke="#38bdf8" stroke-width="1.3"/>
+    <text x="538" y="20" fill="#7dd3fc" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" font-weight="800">4. GY SNIPERS</text>
+    <text x="538" y="39" fill="#f8fafc" font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11" font-weight="700">D.D. Crow · Bystial Magnamhut</text>
+    <text x="538" y="57" fill="#cbd5e1" font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11">Chain to a GY revival or</text>
+    <text x="538" y="72" fill="#cbd5e1" font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11">fusion target so CL1</text>
+    <text x="538" y="87" fill="#cbd5e1" font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11">resolves without effect</text>
+  </g>
+
+  <!-- BOTTOM ROW: 3 Counterplay Answers -->
+  <g transform="translate(20, 240)">
+    <rect x="0" y="0" width="720" height="86" rx="10" fill="#0f172a" stroke="#10b981" stroke-width="1.3"/>
+    <text x="14" y="21" fill="#6ee7b7" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" font-weight="800">3 CORE COUNTERPLAY ANSWERS (PROTECTING YOUR COMBO)</text>
+
+    <rect x="14" y="30" width="224" height="44" rx="7" fill="rgba(16, 185, 129, 0.10)" stroke="rgba(16, 185, 129, 0.4)" stroke-width="1"/>
+    <text x="24" y="48" fill="#6ee7b7" font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11.5" font-weight="800">1. Called by the Grave</text>
+    <text x="24" y="64" fill="#cbd5e1" font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11">Banishes &amp; negates monster in GY</text>
+
+    <rect x="248" y="30" width="224" height="44" rx="7" fill="rgba(56, 189, 248, 0.10)" stroke="rgba(56, 189, 248, 0.4)" stroke-width="1"/>
+    <text x="258" y="48" fill="#7dd3fc" font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11.5" font-weight="800">2. Crossout / Tactics Talent</text>
+    <text x="258" y="64" fill="#cbd5e1" font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11">Mirror-negate or punish in Main Phase</text>
+
+    <rect x="482" y="30" width="224" height="44" rx="7" fill="rgba(99, 102, 241, 0.12)" stroke="rgba(99, 102, 241, 0.45)" stroke-width="1"/>
+    <text x="492" y="48" fill="#c7d2fe" font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11.5" font-weight="800">3. Chain Blocking</text>
+    <text x="492" y="64" fill="#cbd5e1" font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11">Shield CL1 search with a CL2 trigger</text>
+  </g>
+</svg>

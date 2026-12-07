@@ -1,0 +1,61 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 760 326" role="img" aria-labelledby="mtt-title mtt-desc">
+  <title id="mtt-title">Missing the Timing: Sequential Conjunctions and Chain Link 2 Summons</title>
+  <desc id="mtt-desc">Two-track timeline diagram explaining Missing the Timing: Track 1 compares simultaneous conjunctions where Action A and B happen at the same timestamp against sequential then conjunctions like Soul Taker where gaining LP happens after destroying Dupe Frog so optional When triggers miss; Track 2 compares a Chain Link 1 Call of the Haunted summoning Elemental HERO Stratos that triggers against a Chain Link 2 Call of the Haunted where Chain Link 1 resolves afterward so optional When misses; bottom strip highlights that If triggers and mandatory When triggers never miss timing.</desc>
+  <defs>
+    <linearGradient id="mtt-bg" x1="0" y1="0" x2="760" y2="326" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#0b1120"/>
+      <stop offset="100%" stop-color="#070b14"/>
+    </linearGradient>
+    <pattern id="mtt-grid" width="24" height="24" patternUnits="userSpaceOnUse">
+      <path d="M 24 0 L 0 0 0 24" fill="none" stroke="#1e293b" stroke-width="1" stroke-opacity="0.32"/>
+    </pattern>
+  </defs>
+
+  <rect x="1" y="1" width="758" height="324" rx="14" fill="url(#mtt-bg)" stroke="#334155" stroke-width="1.5"/>
+  <rect x="2" y="2" width="756" height="322" rx="13" fill="url(#mtt-grid)"/>
+
+  <!-- Header -->
+  <text x="20" y="27" fill="#f8fafc" font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="14" font-weight="800" letter-spacing="0.04em">MISSING THE TIMING — THE "LAST EVENT" TIMELINE</text>
+  <text x="740" y="26" text-anchor="end" fill="#fde68a" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" font-weight="800">OPTIONAL "WHEN ... : YOU CAN"</text>
+
+  <!-- TRACK 1: CONJUNCTION TIMESTAMPS (Simultaneous vs Sequential "then") -->
+  <g transform="translate(20, 40)">
+    <rect x="0" y="0" width="720" height="110" rx="10" fill="#0f172a" stroke="#334155" stroke-width="1.3"/>
+    <text x="14" y="20" fill="#c7d2fe" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" font-weight="800">1. CONJUNCTION TIMESTAMPS · SIMULTANEOUS vs. SEQUENTIAL ("then")</text>
+
+    <!-- Left: Simultaneous (Safe) -->
+    <rect x="14" y="30" width="336" height="68" rx="8" fill="rgba(16, 185, 129, 0.1)" stroke="rgba(16, 185, 129, 0.45)" stroke-width="1.2"/>
+    <text x="24" y="48" fill="#6ee7b7" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" font-weight="800">T=1: [A + B TOGETHER] · "and if you do" / "also"</text>
+    <text x="24" y="66" fill="#e2e8f0" font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11.5">Both A and B finish at the exact same instant.</text>
+    <text x="24" y="85" fill="#6ee7b7" font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11.5" font-weight="700">✓ Optional "When" sees A as last event → Triggers</text>
+
+    <!-- Right: Sequential (Misses) -->
+    <rect x="366" y="30" width="340" height="68" rx="8" fill="rgba(244, 63, 94, 0.1)" stroke="rgba(244, 63, 94, 0.45)" stroke-width="1.2"/>
+    <text x="376" y="48" fill="#fda4af" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" font-weight="800">T=1: [Destroy] → "then" → T=2: [+1000 LP]</text>
+    <text x="376" y="66" fill="#e2e8f0" font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11.5">Soul Taker destroys Dupe Frog, then opponent gains LP.</text>
+    <text x="376" y="85" fill="#fda4af" font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11.5" font-weight="700">✕ Last event = +1000 LP (not GY) → Misses Timing</text>
+  </g>
+
+  <!-- TRACK 2: CHAIN TIMING (CL1 vs CL2 Call of the Haunted -> Elemental HERO Stratos) -->
+  <g transform="translate(20, 160)">
+    <rect x="0" y="0" width="720" height="110" rx="10" fill="#0f172a" stroke="#334155" stroke-width="1.3"/>
+    <text x="14" y="20" fill="#7dd3fc" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" font-weight="800">2. CHAIN RESOLUTION · CL1 SUMMON vs. CL2 SUMMON (ELEMENTAL HERO STRATOS)</text>
+
+    <!-- Left: CL1 Safe -->
+    <rect x="14" y="30" width="336" height="68" rx="8" fill="rgba(16, 185, 129, 0.1)" stroke="rgba(16, 185, 129, 0.45)" stroke-width="1.2"/>
+    <text x="24" y="48" fill="#6ee7b7" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" font-weight="800">CL1: Call of the Haunted → Chain Ends</text>
+    <text x="24" y="66" fill="#e2e8f0" font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11.5">Nothing resolves after Stratos hits the board.</text>
+    <text x="24" y="85" fill="#6ee7b7" font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11.5" font-weight="700">✓ Last event = Summon → Stratos Search Triggers</text>
+
+    <!-- Right: CL2 Misses -->
+    <rect x="366" y="30" width="340" height="68" rx="8" fill="rgba(244, 63, 94, 0.1)" stroke="rgba(244, 63, 94, 0.45)" stroke-width="1.2"/>
+    <text x="376" y="48" fill="#fda4af" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" font-weight="800">CL2: Call of the Haunted → CL1 Resolves Last</text>
+    <text x="376" y="66" fill="#e2e8f0" font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11.5">Stratos summons at CL2, then CL1 resolves afterward.</text>
+    <text x="376" y="85" fill="#fda4af" font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11.5" font-weight="700">✕ Last event = CL1 (not Summon) → Search Misses</text>
+  </g>
+
+  <!-- Bottom Safe-Rule Footer -->
+  <rect x="20" y="280" width="720" height="32" rx="8" fill="rgba(99, 102, 241, 0.14)" stroke="#6366f1" stroke-width="1.2"/>
+  <text x="32" y="300" fill="#e0e7ff" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" font-weight="800">IMMUNE TO MISSING TIMING:</text>
+  <text x="218" y="300" fill="#e2e8f0" font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11.5" font-weight="700">"If ... : You can" triggers and mandatory "When" triggers never miss timing.</text>
+</svg>

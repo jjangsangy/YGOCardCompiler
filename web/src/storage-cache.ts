@@ -153,7 +153,7 @@ let hoverControllerInstalled = false;
 let scrollPreservationInstalled = false;
 
 export const HOVER_TARGET_SELECTOR =
-  ".mdm-card-tile[data-card-id], .psct-inspector-center .psct-entity-card[data-card-id], .visual-steps-list .psct-entity-card[data-card-id], #svg-card-container .psct-entity-card[data-card-id]";
+  ".mdm-card-tile[data-card-id], .psct-inspector-center .psct-entity-card[data-card-id], .visual-steps-list .psct-entity-card[data-card-id], #svg-card-container .psct-entity-card[data-card-id], .bootcamp-term-card-link[data-card-id], .bootcamp-inline-card-mention[data-card-id], .bootcamp-chain-art-link[data-card-id]";
 
 let lastPointerType = "mouse";
 let lastHoverTargetEl: Element | null = null;
@@ -683,6 +683,7 @@ export function registerGridResizeCallback(
 }
 
 const BROWSE_SESSION_STORAGE_KEY = "ygo_explorer_browse_state_v1";
+const BOOTCAMP_PROGRESS_STORAGE_KEY = "ygo_bootcamp_progress_v1";
 let explorerFocusRafId: number | null = null;
 
 function cancelPendingExplorerFocus(): void {
@@ -1506,6 +1507,27 @@ export function loadBrowseSessionState(expectedQ: string): Uint32Array | null {
       Math.max(1, parsed.perPage | 0),
       Math.max(0, parsed.anchorIdx | 0),
     );
+  } catch {
+    return null;
+  }
+}
+
+export function saveBootcampProgress(raw: string): void {
+  try {
+    if (typeof localStorage !== "undefined") {
+      localStorage.setItem(BOOTCAMP_PROGRESS_STORAGE_KEY, raw);
+    }
+  } catch {
+    // Ignore storage quota / privacy mode errors
+  }
+}
+
+export function loadBootcampProgress(): string | null {
+  try {
+    if (typeof localStorage === "undefined") {
+      return null;
+    }
+    return localStorage.getItem(BOOTCAMP_PROGRESS_STORAGE_KEY);
   } catch {
     return null;
   }
@@ -3737,6 +3759,8 @@ declare global {
       isCoarseTouchEnvironment: typeof isCoarseTouchEnvironment;
       saveBrowseSessionState: typeof saveBrowseSessionState;
       loadBrowseSessionState: typeof loadBrowseSessionState;
+      saveBootcampProgress: typeof saveBootcampProgress;
+      loadBootcampProgress: typeof loadBootcampProgress;
       focusExplorerSearchInput: typeof focusExplorerSearchInput;
       focusExplorerSearchInputWithSelect: typeof focusExplorerSearchInputWithSelect;
       blurExplorerSearchInput: typeof blurExplorerSearchInput;
@@ -3796,6 +3820,8 @@ export function registerYgoStorageBridge(): void {
     isCoarseTouchEnvironment,
     saveBrowseSessionState,
     loadBrowseSessionState,
+    saveBootcampProgress,
+    loadBootcampProgress,
     focusExplorerSearchInput,
     focusExplorerSearchInputWithSelect,
     blurExplorerSearchInput,

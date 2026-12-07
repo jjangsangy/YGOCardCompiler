@@ -1,0 +1,82 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 760 398" role="img" aria-labelledby="tllf-title tllf-desc">
+  <title id="tllf-title">Leaves the Field, Trigger Location, Card-State Reset and Owner Rules</title>
+  <desc id="tllf-desc">Four-section ruling diagram explaining the Leaves the Field rule for face-down Extra Deck or Deck returns, the Trigger Location rule when a card leaves the GY before a new Chain builds, Card-State Resets for Counters and Equip Cards, and Owner versus Controller destination rules when cards leave the field.</desc>
+  <defs>
+    <linearGradient id="tllf-bg" x1="0" y1="0" x2="760" y2="398" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#0b1120"/>
+      <stop offset="100%" stop-color="#070b14"/>
+    </linearGradient>
+    <pattern id="tllf-grid" width="24" height="24" patternUnits="userSpaceOnUse">
+      <path d="M 24 0 L 0 0 0 24" fill="none" stroke="#1e293b" stroke-width="1" stroke-opacity="0.32"/>
+    </pattern>
+  </defs>
+
+  <rect x="1" y="1" width="758" height="396" rx="14" fill="url(#tllf-bg)" stroke="#334155" stroke-width="1.5"/>
+  <rect x="2" y="2" width="756" height="394" rx="13" fill="url(#tllf-grid)"/>
+
+  <!-- Header -->
+  <text x="20" y="25" fill="#f8fafc" font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="14" font-weight="800" letter-spacing="0.04em">LEAVES THE FIELD, TRIGGER LOCATION &amp; STATE RESETS</text>
+  <text x="740" y="24" text-anchor="end" fill="#94a3b8" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" font-weight="700">TRIGGER &amp; RESET RULES</text>
+
+  <!-- Section 1: Leaves the Field (Mirrorjade) -->
+  <g transform="translate(20, 37)">
+    <rect x="0" y="0" width="720" height="88" rx="10" fill="#0f172a" stroke="#38bdf8" stroke-width="1.3"/>
+    <text x="14" y="20" fill="#7dd3fc" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" font-weight="800">1. "LEAVES THE FIELD" DESTINATION CHECK (e.g., Mirrorjade the Iceblade Dragon)</text>
+
+    <rect x="14" y="29" width="336" height="49" rx="7" fill="rgba(16, 185, 129, 0.12)" stroke="rgba(16, 185, 129, 0.45)" stroke-width="1"/>
+    <text x="26" y="48" fill="#6ee7b7" font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11.5" font-weight="800">✓ STILL TRIGGERS</text>
+    <text x="26" y="66" fill="#e2e8f0" font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11">GY · Face-Up Banished · Main Deck bounced to Hand</text>
+
+    <rect x="366" y="29" width="340" height="49" rx="7" fill="rgba(244, 63, 94, 0.12)" stroke="rgba(244, 63, 94, 0.45)" stroke-width="1"/>
+    <text x="378" y="48" fill="#fda4af" font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11.5" font-weight="800">✕ DOES NOT TRIGGER (HIDDEN / FACE-DOWN)</text>
+    <text x="378" y="66" fill="#e2e8f0" font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11">FD to Extra/Main Deck (Unicorn / Compulsory) · Banish FD</text>
+  </g>
+
+  <!-- Section 2: Trigger Location Rule -->
+  <g transform="translate(20, 135)">
+    <rect x="0" y="0" width="720" height="86" rx="10" fill="#0f172a" stroke="#f59e0b" stroke-width="1.3"/>
+    <text x="14" y="20" fill="#fde68a" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" font-weight="800">2. TRIGGER LOCATION RULE · MUST STAY IN TRIGGER ZONE UNTIL NEW CHAIN BUILDS</text>
+
+    <rect x="14" y="29" width="210" height="47" rx="7" fill="#1e293b" stroke="#334155" stroke-width="1"/>
+    <text x="24" y="48" fill="#f8fafc" font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11.5" font-weight="800">CL1 Cost: Monster hits GY</text>
+    <text x="24" y="65" fill="#94a3b8" font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11">Sent to GY as activation cost</text>
+
+    <line x1="226" y1="52" x2="244" y2="52" stroke="#f59e0b" stroke-width="2"/>
+    <polygon points="250,52 242,47 242,57" fill="#f59e0b"/>
+
+    <rect x="252" y="29" width="234" height="47" rx="7" fill="rgba(245, 158, 11, 0.14)" stroke="#f59e0b" stroke-width="1.1"/>
+    <text x="262" y="48" fill="#fde68a" font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11.5" font-weight="800">CL2: D.D. Crow / Bystial</text>
+    <text x="262" y="65" fill="#e2e8f0" font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11">Targets &amp; banishes it from GY</text>
+
+    <line x1="488" y1="52" x2="506" y2="52" stroke="#f43f5e" stroke-width="2"/>
+    <polygon points="512,52 504,47 504,57" fill="#f43f5e"/>
+
+    <rect x="514" y="29" width="192" height="47" rx="7" fill="rgba(244, 63, 94, 0.14)" stroke="rgba(244, 63, 94, 0.45)" stroke-width="1.1"/>
+    <text x="524" y="48" fill="#fda4af" font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11.5" font-weight="800">✕ Cannot Activate</text>
+    <text x="524" y="65" fill="#cbd5e1" font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11">No longer in GY for new Chain</text>
+  </g>
+
+  <!-- Section 3: Card-State Resets (Counters & Equip Cards) -->
+  <g transform="translate(20, 231)">
+    <rect x="0" y="0" width="352" height="86" rx="10" fill="#0f172a" stroke="#6366f1" stroke-width="1.2"/>
+    <text x="14" y="21" fill="#c7d2fe" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" font-weight="800">3A. COUNTERS (e.g., Endymion)</text>
+    <text x="14" y="42" fill="#e2e8f0" font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11.5">All Counters vanish immediately if the card:</text>
+    <text x="14" y="59" fill="#cbd5e1" font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11">• Leaves the field or flips face-down (Book of Moon)</text>
+    <text x="14" y="75" fill="#94a3b8" font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11">• Loses its Counter-holding effect while negated</text>
+
+    <rect x="368" y="0" width="352" height="86" rx="10" fill="#0f172a" stroke="#ec4899" stroke-width="1.2"/>
+    <text x="382" y="21" fill="#f9a8d4" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" font-weight="800">3B. EQUIP CARDS (S/T ZONE)</text>
+    <text x="382" y="42" fill="#e2e8f0" font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11.5">If the equipped monster leaves or flips face-down:</text>
+    <text x="382" y="59" fill="#cbd5e1" font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11">• Equip Card is destroyed by game mechanic</text>
+    <text x="382" y="75" fill="#94a3b8" font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11">• Starts no Chain; not destroyed "by a card effect"</text>
+  </g>
+
+  <!-- Section 4: Owner vs. Controller Footer Strip -->
+  <g transform="translate(20, 327)">
+    <rect x="0" y="0" width="720" height="54" rx="9" fill="rgba(16, 185, 129, 0.10)" stroke="#10b981" stroke-width="1.2"/>
+    <rect x="12" y="16" width="186" height="22" rx="5" fill="rgba(16, 185, 129, 0.18)" stroke="rgba(16, 185, 129, 0.5)" stroke-width="1"/>
+    <text x="105" y="31" text-anchor="middle" fill="#6ee7b7" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" font-weight="800">4. OWNER vs. CONTROLLER</text>
+    <text x="210" y="23" fill="#f8fafc" font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11" font-weight="700">Leaving cards always return to their Owner's GY, Hand, Deck, Extra Deck, or Banishment.</text>
+    <text x="210" y="40" fill="#cbd5e1" font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11">GY &amp; leaves-the-field triggers activate for the Owner (e.g., bounced Kaiju or stolen monster).</text>
+  </g>
+</svg>

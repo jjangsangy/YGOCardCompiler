@@ -1,0 +1,74 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 760 260" role="img" aria-labelledby="opt-taxonomy-title opt-taxonomy-desc">
+  <title id="opt-taxonomy-title">Once-Per-Turn (OPT) Scope Reference Table</title>
+  <desc id="opt-taxonomy-desc">Six-row reference table comparing Soft OPT, Hard OPT Use, Hard OPT Activate, Once per Chain, Once While Face-Up, and Once per Duel effect frequency scopes.</desc>
+  <defs>
+    <linearGradient id="ot-bg" x1="0" y1="0" x2="760" y2="260" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#0b1120"/>
+      <stop offset="100%" stop-color="#070b14"/>
+    </linearGradient>
+    <pattern id="ot-grid" width="24" height="24" patternUnits="userSpaceOnUse">
+      <path d="M 24 0 L 0 0 0 24" fill="none" stroke="#1e293b" stroke-width="1" stroke-opacity="0.32"/>
+    </pattern>
+  </defs>
+
+  <rect x="1" y="1" width="758" height="258" rx="14" fill="url(#ot-bg)" stroke="#334155" stroke-width="1.5"/>
+  <rect x="2" y="2" width="756" height="256" rx="13" fill="url(#ot-grid)"/>
+
+  <!-- Header -->
+  <text x="20" y="30" fill="#f8fafc" font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="14" font-weight="800" letter-spacing="0.04em">ONCE-PER-TURN (OPT) SCOPE REFERENCE</text>
+  <text x="740" y="29" text-anchor="end" fill="#94a3b8" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" font-weight="700">6 FREQUENCY LIMITS</text>
+
+  <!-- Row 1: Soft OPT -->
+  <g transform="translate(20, 44)">
+    <rect x="0" y="0" width="720" height="30" rx="7" fill="#0f172a" stroke="#334155" stroke-width="1.1"/>
+    <rect x="5" y="4" width="124" height="22" rx="5" fill="#1e293b" stroke="#475569" stroke-width="1"/>
+    <text x="67" y="19" text-anchor="middle" fill="#e2e8f0" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" font-weight="800">Soft OPT</text>
+    <text x="140" y="19" fill="#f8fafc" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11">"Once per turn:"</text>
+    <text x="356" y="19" fill="#cbd5e1" font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11">Per copy on field · Resets if flipped face-down or re-summoned</text>
+  </g>
+
+  <!-- Row 2: Hard OPT (Use) -->
+  <g transform="translate(20, 79)">
+    <rect x="0" y="0" width="720" height="30" rx="7" fill="#0f172a" stroke="#334155" stroke-width="1.1"/>
+    <rect x="5" y="4" width="124" height="22" rx="5" fill="#1e293b" stroke="#475569" stroke-width="1"/>
+    <text x="67" y="19" text-anchor="middle" fill="#e2e8f0" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" font-weight="800">Hard OPT (Use)</text>
+    <text x="140" y="19" fill="#f8fafc" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11">"only use ... 1/turn"</text>
+    <text x="356" y="19" fill="#cbd5e1" font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11">All copies · Locked even if activation is negated</text>
+  </g>
+
+  <!-- Row 3: Hard OPT (Activate) — Brand Indigo Accent -->
+  <g transform="translate(20, 114)">
+    <rect x="0" y="0" width="720" height="30" rx="7" fill="rgba(99, 102, 241, 0.1)" stroke="#6366f1" stroke-width="1.3"/>
+    <rect x="5" y="4" width="124" height="22" rx="5" fill="rgba(99, 102, 241, 0.24)" stroke="rgba(129, 140, 248, 0.48)" stroke-width="1"/>
+    <text x="67" y="19" text-anchor="middle" fill="#e0e7ff" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" font-weight="800">Hard OPT (Act.)</text>
+    <text x="140" y="19" fill="#eef2ff" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11">"only activate 1/turn"</text>
+    <text x="356" y="19" fill="#e2e8f0" font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11" font-weight="700">All copies · Can retry if activation is negated</text>
+  </g>
+
+  <!-- Row 4: Once per Chain -->
+  <g transform="translate(20, 149)">
+    <rect x="0" y="0" width="720" height="30" rx="7" fill="#0f172a" stroke="#334155" stroke-width="1.1"/>
+    <rect x="5" y="4" width="124" height="22" rx="5" fill="#1e293b" stroke="#475569" stroke-width="1"/>
+    <text x="67" y="19" text-anchor="middle" fill="#e2e8f0" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" font-weight="800">Once / Chain</text>
+    <text x="140" y="19" fill="#f8fafc" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11">"Once per Chain"</text>
+    <text x="356" y="19" fill="#cbd5e1" font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11">Max 1 in same Chain · Reusable in the next Chain</text>
+  </g>
+
+  <!-- Row 5: Once Face-Up -->
+  <g transform="translate(20, 184)">
+    <rect x="0" y="0" width="720" height="30" rx="7" fill="#0f172a" stroke="#334155" stroke-width="1.1"/>
+    <rect x="5" y="4" width="124" height="22" rx="5" fill="#1e293b" stroke="#475569" stroke-width="1"/>
+    <text x="67" y="19" text-anchor="middle" fill="#e2e8f0" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" font-weight="800">Once Face-Up</text>
+    <text x="140" y="19" fill="#f8fafc" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11">"Once while face-up"</text>
+    <text x="356" y="19" fill="#cbd5e1" font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11">Once per stay · Resets if flipped face-down or re-summoned</text>
+  </g>
+
+  <!-- Row 6: Once per Duel -->
+  <g transform="translate(20, 219)">
+    <rect x="0" y="0" width="720" height="30" rx="7" fill="#0f172a" stroke="#334155" stroke-width="1.1"/>
+    <rect x="5" y="4" width="124" height="22" rx="5" fill="#1e293b" stroke="#475569" stroke-width="1"/>
+    <text x="67" y="19" text-anchor="middle" fill="#e2e8f0" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" font-weight="800">Once / Duel</text>
+    <text x="140" y="19" fill="#f8fafc" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11">"Once per Duel"</text>
+    <text x="356" y="19" fill="#cbd5e1" font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11">Strict 1× total across the entire Duel (resets next game)</text>
+  </g>
+</svg>

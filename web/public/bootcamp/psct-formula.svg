@@ -1,0 +1,78 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 760 238" role="img" aria-labelledby="effect-formula-title effect-formula-desc">
+  <title id="effect-formula-title">The 3-Part Card Effect Formula</title>
+  <desc id="effect-formula-desc">Three-stage card punctuation pipeline showing Condition before the colon, Cost and Target before the semicolon, and Effect at resolution illustrated with exact Effect Veiler text.</desc>
+  <defs>
+    <linearGradient id="pf-bg" x1="0" y1="0" x2="760" y2="238" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#0b1120"/>
+      <stop offset="100%" stop-color="#070b14"/>
+    </linearGradient>
+    <pattern id="pf-grid" width="24" height="24" patternUnits="userSpaceOnUse">
+      <path d="M 24 0 L 0 0 0 24" fill="none" stroke="#1e293b" stroke-width="1" stroke-opacity="0.32"/>
+    </pattern>
+  </defs>
+
+  <rect x="1" y="1" width="758" height="236" rx="14" fill="url(#pf-bg)" stroke="#334155" stroke-width="1.5"/>
+  <rect x="2" y="2" width="756" height="234" rx="13" fill="url(#pf-grid)"/>
+
+  <!-- Header -->
+  <text x="20" y="30" fill="#f8fafc" font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="14" font-weight="800" letter-spacing="0.04em">THE 3-PART CARD EFFECT FORMULA</text>
+  <text x="740" y="29" text-anchor="end" fill="#94a3b8" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" font-weight="700">EXAMPLE: EFFECT VEILER</text>
+
+  <!-- Connector Lines -->
+  <line x1="230" y1="134" x2="274" y2="134" stroke="#070b14" stroke-width="6"/>
+  <line x1="230" y1="134" x2="274" y2="134" stroke="#64748b" stroke-width="2.2"/>
+  <line x1="486" y1="134" x2="530" y2="134" stroke="#070b14" stroke-width="6"/>
+  <line x1="486" y1="134" x2="530" y2="134" stroke="#64748b" stroke-width="2.2"/>
+
+  <!-- Stage 1: Condition -->
+  <g transform="translate(20, 48)">
+    <rect x="0" y="0" width="212" height="172" rx="11" fill="#0f172a" stroke="#334155" stroke-width="1.3"/>
+    <rect x="10" y="1" width="192" height="2.5" rx="1.25" fill="#38bdf8"/>
+    <rect x="12" y="14" width="112" height="22" rx="6" fill="rgba(56, 189, 248, 0.14)" stroke="rgba(56, 189, 248, 0.4)" stroke-width="1"/>
+    <text x="68" y="29" text-anchor="middle" fill="#7dd3fc" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" font-weight="800">1. CONDITION</text>
+    <text x="12" y="54" fill="#f8fafc" font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="12" font-weight="700">When you can activate</text>
+    <text x="12" y="71" fill="#cbd5e1" font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11">Check left of ":" first</text>
+    <rect x="12" y="84" width="188" height="74" rx="7" fill="#0b1120" stroke="#334155" stroke-width="1"/>
+    <text x="18" y="102" fill="#7dd3fc" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11">"During your</text>
+    <text x="18" y="118" fill="#7dd3fc" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11">opponent's Main Phase</text>
+    <text x="18" y="134" fill="#7dd3fc" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11">(Quick Effect):"</text>
+  </g>
+
+  <!-- Colon Badge -->
+  <circle cx="252" cy="134" r="17" fill="#0f172a" stroke="#38bdf8" stroke-width="1.8"/>
+  <text x="252" y="141" text-anchor="middle" fill="#7dd3fc" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="22" font-weight="900">:</text>
+
+  <!-- Stage 2: Cost & Target -->
+  <g transform="translate(274, 48)">
+    <rect x="0" y="0" width="212" height="172" rx="11" fill="#0f172a" stroke="#334155" stroke-width="1.3"/>
+    <rect x="10" y="1" width="192" height="2.5" rx="1.25" fill="#f59e0b"/>
+    <rect x="12" y="14" width="134" height="22" rx="6" fill="rgba(245, 158, 11, 0.14)" stroke="rgba(245, 158, 11, 0.4)" stroke-width="1"/>
+    <text x="79" y="29" text-anchor="middle" fill="#fde68a" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" font-weight="800">2. COST &amp; TARGET</text>
+    <text x="12" y="54" fill="#f8fafc" font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="12" font-weight="700">Paid upfront on activation</text>
+    <text x="12" y="71" fill="#fde68a" font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11" font-weight="700">Never refunded if negated</text>
+    <rect x="12" y="84" width="188" height="74" rx="7" fill="#0b1120" stroke="#334155" stroke-width="1"/>
+    <text x="18" y="101" fill="#fde68a" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11">"...send this card</text>
+    <text x="18" y="116" fill="#fde68a" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11">from your hand to the</text>
+    <text x="18" y="131" fill="#fde68a" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11">GY, then target 1</text>
+    <text x="18" y="146" fill="#fde68a" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11">Effect Monster...;"</text>
+  </g>
+
+  <!-- Semicolon Badge -->
+  <circle cx="508" cy="134" r="17" fill="#0f172a" stroke="#f59e0b" stroke-width="1.8"/>
+  <text x="508" y="140" text-anchor="middle" fill="#fde68a" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="22" font-weight="900">;</text>
+
+  <!-- Stage 3: Effect -->
+  <g transform="translate(528, 48)">
+    <rect x="0" y="0" width="212" height="172" rx="11" fill="#0f172a" stroke="#334155" stroke-width="1.3"/>
+    <rect x="10" y="1" width="192" height="2.5" rx="1.25" fill="#10b981"/>
+    <rect x="12" y="14" width="144" height="22" rx="6" fill="rgba(16, 185, 129, 0.14)" stroke="rgba(16, 185, 129, 0.4)" stroke-width="1"/>
+    <text x="84" y="29" text-anchor="middle" fill="#6ee7b7" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" font-weight="800">3. EFFECT (RESOLVE)</text>
+    <text x="12" y="54" fill="#f8fafc" font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="12" font-weight="700">Happens at resolution</text>
+    <text x="12" y="71" fill="#cbd5e1" font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11">Only if not negated</text>
+    <rect x="12" y="84" width="188" height="74" rx="7" fill="#0b1120" stroke="#334155" stroke-width="1"/>
+    <text x="18" y="101" fill="#6ee7b7" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11">"negate the effects</text>
+    <text x="18" y="116" fill="#6ee7b7" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11">of that face-up</text>
+    <text x="18" y="131" fill="#6ee7b7" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11">monster..., until the</text>
+    <text x="18" y="146" fill="#6ee7b7" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11">end of this turn."</text>
+  </g>
+</svg>

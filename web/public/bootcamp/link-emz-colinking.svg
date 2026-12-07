@@ -1,0 +1,112 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 760 285" role="img" aria-labelledby="lec-title lec-desc">
+  <title id="lec-title">Link Summoning, Extra Monster Zones, Co-Linking &amp; Link Climbing</title>
+  <desc id="lec-desc">Two-panel diagram: left panel shows a Link Monster in the left Extra Monster Zone projecting red directional arrows down into Main Monster Zones 1 through 3 with a second Link Monster in Zone 2 pointing up to form a Co-Link while Zones 4 and 5 remain unlinked; right panel explains how Link Climbing works where a Link-2 plus Link-2 equals a Link-4 while still meeting the printed material recipe.</desc>
+  <defs>
+    <linearGradient id="lec-bg" x1="0" y1="0" x2="760" y2="285" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#0b1120"/>
+      <stop offset="100%" stop-color="#070b14"/>
+    </linearGradient>
+    <pattern id="lec-grid" width="24" height="24" patternUnits="userSpaceOnUse">
+      <path d="M 24 0 L 0 0 0 24" fill="none" stroke="#1e293b" stroke-width="1" stroke-opacity="0.32"/>
+    </pattern>
+  </defs>
+
+  <rect x="1" y="1" width="758" height="283" rx="14" fill="url(#lec-bg)" stroke="#334155" stroke-width="1.5"/>
+  <rect x="2" y="2" width="756" height="281" rx="13" fill="url(#lec-grid)"/>
+
+  <!-- Header -->
+  <text x="20" y="27" fill="#f8fafc" font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="13.5" font-weight="800" letter-spacing="0.03em">LINK ARROWS, EXTRA MONSTER ZONES &amp; LINK CLIMBING</text>
+  <text x="740" y="26" text-anchor="end" fill="#94a3b8" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" font-weight="700">NO LEVEL · NO DEF</text>
+
+  <!-- LEFT PANEL: Extra Monster Zones, 5 Monster Zones & Co-Linking (x=20..480) -->
+  <g transform="translate(20, 40)">
+    <rect x="0" y="0" width="460" height="232" rx="11" fill="#0f172a" stroke="#334155" stroke-width="1.3"/>
+    <rect x="12" y="12" width="4" height="16" rx="2" fill="#38bdf8"/>
+    <text x="24" y="25" fill="#f8fafc" font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="12.5" font-weight="800">Extra Monster Zone &amp; Co-Linked Arrows</text>
+
+    <!-- Shared Left Extra Zone (over Zone 2) -->
+    <rect x="74" y="40" width="144" height="48" rx="8" fill="rgba(56, 189, 248, 0.14)" stroke="#38bdf8" stroke-width="1.5"/>
+    <text x="146" y="59" text-anchor="middle" fill="#f0f9ff" font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11" font-weight="800">LEFT EXTRA ZONE</text>
+    <text x="146" y="76" text-anchor="middle" fill="#bae6fd" font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11">Link-3 · Points ↙  ↓  ↘</text>
+
+    <!-- Shared Right Extra Zone (Opponent's, dashed) -->
+    <rect x="270" y="40" width="144" height="48" rx="8" fill="#0b1120" stroke="#475569" stroke-width="1.2" stroke-dasharray="5 3"/>
+    <text x="342" y="59" text-anchor="middle" fill="#cbd5e1" font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11" font-weight="800">RIGHT EXTRA ZONE</text>
+    <text x="342" y="76" text-anchor="middle" fill="#94a3b8" font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11">Opponent's Extra Zone</text>
+
+    <!-- Crisp Red Directional Link Arrows (#ef4444) -->
+    <!-- ↙ to Zone 1 -->
+    <line x1="74" y1="62" x2="36" y2="126" stroke="#ef4444" stroke-width="2.6"/>
+    <polygon points="31,133 32,123 40,129" fill="#ef4444"/>
+
+    <!-- CO-LINKED badge positioned cleanly to the left of vertical Zone 2 arrows, >= 8px clear of diagonal arrow -->
+    <rect x="61" y="108" width="74" height="22" rx="6" fill="#171426" stroke="#ef4444" stroke-width="1.2"/>
+    <text x="98" y="123" text-anchor="middle" fill="#fecaca" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" font-weight="800">CO-LINK ↔</text>
+
+    <!-- ↓ to Zone 2 & ↑ back from Zone 2 (Co-Link!) -->
+    <line x1="142" y1="88" x2="142" y2="127" stroke="#ef4444" stroke-width="2.6"/>
+    <polygon points="142,133 137,123 147,123" fill="#ef4444"/>
+    <line x1="154" y1="133" x2="154" y2="94" stroke="#ef4444" stroke-width="2.6"/>
+    <polygon points="154,88 149,98 159,98" fill="#ef4444"/>
+
+    <!-- ↘ to Zone 3 -->
+    <line x1="218" y1="80" x2="254" y2="126" stroke="#ef4444" stroke-width="2.6"/>
+    <polygon points="260,133 249,129 257,122" fill="#ef4444"/>
+
+    <!-- 5 Player Main Monster Zones (width 80 each, gap 8: 14, 102, 190, 278, 366) -->
+    <!-- Zone 1: Linked -->
+    <rect x="14" y="135" width="80" height="54" rx="8" fill="rgba(99, 102, 241, 0.16)" stroke="#6366f1" stroke-width="1.4"/>
+    <text x="54" y="157" text-anchor="middle" fill="#eef2ff" font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11" font-weight="800">ZONE 1</text>
+    <text x="54" y="175" text-anchor="middle" fill="#c7d2fe" font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11" font-weight="700">LINKED ✓</text>
+
+    <!-- Zone 2: Co-Linked Link Monster -->
+    <rect x="102" y="135" width="80" height="54" rx="8" fill="rgba(99, 102, 241, 0.24)" stroke="#818cf8" stroke-width="1.6"/>
+    <text x="142" y="157" text-anchor="middle" fill="#ffffff" font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11" font-weight="800">ZONE 2 ↑</text>
+    <text x="142" y="175" text-anchor="middle" fill="#fecaca" font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11" font-weight="700">CO-LINK</text>
+
+    <!-- Zone 3: Linked -->
+    <rect x="190" y="135" width="80" height="54" rx="8" fill="rgba(99, 102, 241, 0.16)" stroke="#6366f1" stroke-width="1.4"/>
+    <text x="230" y="157" text-anchor="middle" fill="#eef2ff" font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11" font-weight="800">ZONE 3</text>
+    <text x="230" y="175" text-anchor="middle" fill="#c7d2fe" font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11" font-weight="700">LINKED ✓</text>
+
+    <!-- Zone 4: Dimmed -->
+    <rect x="278" y="135" width="80" height="54" rx="8" fill="#0b1120" stroke="#334155" stroke-width="1.1"/>
+    <text x="318" y="152" text-anchor="middle" fill="#94a3b8" font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11" font-weight="700">ZONE 4</text>
+    <text x="318" y="167" text-anchor="middle" fill="#94a3b8" font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11">Unlinked</text>
+    <text x="318" y="181" text-anchor="middle" fill="#94a3b8" font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11">(Non-Link)</text>
+
+    <!-- Zone 5: Dimmed -->
+    <rect x="366" y="135" width="80" height="54" rx="8" fill="#0b1120" stroke="#334155" stroke-width="1.1"/>
+    <text x="406" y="152" text-anchor="middle" fill="#94a3b8" font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11" font-weight="700">ZONE 5</text>
+    <text x="406" y="167" text-anchor="middle" fill="#94a3b8" font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11">Unlinked</text>
+    <text x="406" y="181" text-anchor="middle" fill="#94a3b8" font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11">(Non-Link)</text>
+
+    <!-- Caption (2 lines so it stays cleanly inside 460px panel at 11px) -->
+    <text x="14" y="207" fill="#cbd5e1" font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11">Extra Deck Links need an Extra Monster Zone or Linked Zone.</text>
+    <text x="14" y="222" fill="#94a3b8" font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11">Graveyard-revived Links can enter any Monster Zone.</text>
+  </g>
+
+  <!-- RIGHT PANEL: How Link Climbing Works (x=496..740) -->
+  <g transform="translate(496, 40)">
+    <rect x="0" y="0" width="244" height="232" rx="11" fill="#0f172a" stroke="#334155" stroke-width="1.3"/>
+    <rect x="12" y="12" width="4" height="16" rx="2" fill="#818cf8"/>
+    <text x="24" y="25" fill="#f8fafc" font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="12.5" font-weight="800">How Link Climbing Works</text>
+
+    <!-- Rule 1 -->
+    <rect x="12" y="40" width="220" height="40" rx="7" fill="#0b1120" stroke="#334155" stroke-width="1.1"/>
+    <text x="22" y="57" fill="#cbd5e1" font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11" font-weight="700">Any Monster = 1 Material</text>
+    <text x="22" y="72" fill="#94a3b8" font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11">Link Monster = 1 or Link Rating</text>
+
+    <!-- Formula highlight -->
+    <rect x="12" y="90" width="220" height="58" rx="8" fill="rgba(99, 102, 241, 0.16)" stroke="#6366f1" stroke-width="1.3"/>
+    <text x="122" y="110" text-anchor="middle" fill="#a5b4fc" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" font-weight="800">CLIMBING EXAMPLE</text>
+    <text x="122" y="129" text-anchor="middle" fill="#ffffff" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12" font-weight="800">LINK-2 + LINK-2 = LINK-4</text>
+    <text x="122" y="143" text-anchor="middle" fill="#cbd5e1" font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11">Only 2 monsters needed</text>
+
+    <!-- Recipe Rule box -->
+    <rect x="12" y="158" width="220" height="62" rx="8" fill="rgba(245, 158, 11, 0.1)" stroke="rgba(245, 158, 11, 0.45)" stroke-width="1.2"/>
+    <text x="22" y="176" fill="#fde68a" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" font-weight="800">RECIPE RULE</text>
+    <text x="22" y="193" fill="#e2e8f0" font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11">Must still match the printed</text>
+    <text x="22" y="209" fill="#e2e8f0" font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11">recipe (e.g., "2+ Effect Monsters").</text>
+  </g>
+</svg>

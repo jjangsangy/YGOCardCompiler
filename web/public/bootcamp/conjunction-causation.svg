@@ -1,0 +1,64 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 760 278" role="img" aria-labelledby="cc-title cc-desc">
+  <title id="cc-title">Conjunction Causation: If Action A Fails, Does Action B Still Happen?</title>
+  <desc id="cc-desc">Three-branch flowchart starting from Action A Failing at Resolution and splitting into Dependent connectors (and if you do, then) where Action B does not happen, Independent connectors (also, also after that) where Action B still happens, and All-or-Nothing (and) where both halves must be possible.</desc>
+  <defs>
+    <linearGradient id="cc-bg" x1="0" y1="0" x2="760" y2="278" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#0b1120"/>
+      <stop offset="100%" stop-color="#070b14"/>
+    </linearGradient>
+    <pattern id="cc-grid" width="24" height="24" patternUnits="userSpaceOnUse">
+      <path d="M 24 0 L 0 0 0 24" fill="none" stroke="#1e293b" stroke-width="1" stroke-opacity="0.32"/>
+    </pattern>
+  </defs>
+
+  <rect x="1" y="1" width="758" height="276" rx="14" fill="url(#cc-bg)" stroke="#334155" stroke-width="1.5"/>
+  <rect x="2" y="2" width="756" height="274" rx="13" fill="url(#cc-grid)"/>
+
+  <!-- Header -->
+  <text x="20" y="27" fill="#f8fafc" font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="14" font-weight="800" letter-spacing="0.04em">CAUSATION CHECK: IF ACTION A FAILS, DOES ACTION B HAPPEN?</text>
+
+  <!-- Left Trigger Node -->
+  <rect x="20" y="96" width="160" height="106" rx="11" fill="#0f172a" stroke="#6366f1" stroke-width="1.5"/>
+  <rect x="30" y="108" width="140" height="22" rx="6" fill="rgba(99, 102, 241, 0.2)" stroke="#818cf8" stroke-width="1"/>
+  <text x="100" y="123" text-anchor="middle" fill="#e0e7ff" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" font-weight="800">AT RESOLUTION</text>
+  <text x="100" y="149" text-anchor="middle" fill="#f8fafc" font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="13" font-weight="800">Action A Fails</text>
+  <text x="100" y="169" text-anchor="middle" fill="#94a3b8" font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11">Check the connector</text>
+  <text x="100" y="185" text-anchor="middle" fill="#94a3b8" font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11">between A and B</text>
+
+  <!-- Branching Connector Spine -->
+  <path d="M 180 149 L 208 149 L 208 75 L 228 75" fill="none" stroke="#f59e0b" stroke-width="2.2"/>
+  <polygon points="232,75 224,70 224,80" fill="#f59e0b"/>
+
+  <line x1="180" y1="149" x2="228" y2="149" stroke="#10b981" stroke-width="2.2"/>
+  <polygon points="232,149 224,144 224,154" fill="#10b981"/>
+
+  <path d="M 180 149 L 208 149 L 208 223 L 228 223" fill="none" stroke="#818cf8" stroke-width="2.2"/>
+  <polygon points="232,223 224,218 224,228" fill="#818cf8"/>
+
+  <!-- Path 1: Dependent (A -> B) -->
+  <g transform="translate(234, 44)">
+    <rect x="0" y="0" width="506" height="62" rx="10" fill="#0f172a" stroke="#f59e0b" stroke-width="1.3"/>
+    <rect x="12" y="10" width="196" height="22" rx="5" fill="rgba(245, 158, 11, 0.16)" stroke="#f59e0b" stroke-width="1"/>
+    <text x="110" y="25" text-anchor="middle" fill="#fde68a" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" font-weight="800">"and if you do" / "then"</text>
+    <text x="218" y="25" fill="#fda4af" font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="12" font-weight="800">✕ Action B does not happen (A required)</text>
+    <text x="12" y="49" fill="#cbd5e1" font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11.5">Example: Baronne de Fleur — if activation is not negated, card is not destroyed.</text>
+  </g>
+
+  <!-- Path 2: Independent (A || B) -->
+  <g transform="translate(234, 118)">
+    <rect x="0" y="0" width="506" height="62" rx="10" fill="#0f172a" stroke="#10b981" stroke-width="1.3"/>
+    <rect x="12" y="10" width="196" height="22" rx="5" fill="rgba(16, 185, 129, 0.16)" stroke="#10b981" stroke-width="1"/>
+    <text x="110" y="25" text-anchor="middle" fill="#6ee7b7" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" font-weight="800">"also" / "also, after that"</text>
+    <text x="218" y="25" fill="#6ee7b7" font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="12" font-weight="800">✓ Action B still happens (Independent)</text>
+    <text x="12" y="49" fill="#cbd5e1" font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11.5">Example: Forbidden Droplet — even on a 0-ATK monster, effects are still negated.</text>
+  </g>
+
+  <!-- Path 3: All-or-Nothing (A + B) -->
+  <g transform="translate(234, 192)">
+    <rect x="0" y="0" width="506" height="62" rx="10" fill="#0f172a" stroke="#818cf8" stroke-width="1.3"/>
+    <rect x="12" y="10" width="196" height="22" rx="5" fill="rgba(99, 102, 241, 0.2)" stroke="#818cf8" stroke-width="1"/>
+    <text x="110" y="25" text-anchor="middle" fill="#e0e7ff" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" font-weight="800">Plain "and" (Both)</text>
+    <text x="218" y="25" fill="#c7d2fe" font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="12" font-weight="800">✕ Neither happens unless both are possible</text>
+    <text x="12" y="49" fill="#cbd5e1" font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11.5">Example: If either half of an "A and B" effect is impossible at resolution, both parts fail.</text>
+  </g>
+</svg>

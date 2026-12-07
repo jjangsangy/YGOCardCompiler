@@ -1,0 +1,71 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 760 250" role="img" aria-labelledby="xyz-overlay-title xyz-overlay-desc">
+  <title id="xyz-overlay-title">Xyz Monster Stack and Attached Overlay Material Rules</title>
+  <desc id="xyz-overlay-desc">Diagram of an Xyz Monster with a Rank instead of a Level stacked over two attached Overlay Materials that are not considered on the field, alongside three outcome chips when a material is detached.</desc>
+  <defs>
+    <linearGradient id="xyz-bg" x1="0" y1="0" x2="760" y2="250" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#0b1120"/>
+      <stop offset="100%" stop-color="#070b14"/>
+    </linearGradient>
+    <pattern id="xyz-grid" width="24" height="24" patternUnits="userSpaceOnUse">
+      <path d="M 24 0 L 0 0 0 24" fill="none" stroke="#1e293b" stroke-width="1" stroke-opacity="0.32"/>
+    </pattern>
+  </defs>
+
+  <rect x="1" y="1" width="758" height="248" rx="14" fill="url(#xyz-bg)" stroke="#334155" stroke-width="1.5"/>
+  <rect x="2" y="2" width="756" height="246" rx="13" fill="url(#xyz-grid)"/>
+
+  <!-- Header -->
+  <text x="20" y="28" fill="#f8fafc" font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="14" font-weight="800" letter-spacing="0.04em">XYZ STACK &amp; OVERLAY MATERIAL RULES</text>
+  <text x="740" y="27" text-anchor="end" fill="#facc15" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" font-weight="800">RANK ≠ LEVEL</text>
+
+  <!-- LEFT PANEL: STACKED XYZ SCHEMATIC -->
+  <g transform="translate(20, 44)">
+    <rect x="0" y="0" width="336" height="188" rx="11" fill="#0f172a" stroke="#334155" stroke-width="1.3"/>
+
+    <!-- Attached Material #2 (bottom) -->
+    <rect x="28" y="118" width="206" height="48" rx="8" fill="#1e293b" stroke="#f59e0b" stroke-width="1.2" stroke-dasharray="4 3"/>
+    <text x="42" y="154" fill="#fde68a" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" font-weight="700">OVERLAY MATERIAL #2</text>
+
+    <!-- Attached Material #1 (middle) -->
+    <rect x="22" y="88" width="206" height="48" rx="8" fill="#1e293b" stroke="#f59e0b" stroke-width="1.3"/>
+    <text x="36" y="124" fill="#fde68a" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" font-weight="700">OVERLAY MATERIAL #1</text>
+
+    <!-- Top Xyz Monster Card -->
+    <rect x="16" y="18" width="206" height="84" rx="9" fill="#020617" stroke="#facc15" stroke-width="1.8"/>
+    <rect x="26" y="28" width="76" height="20" rx="5" fill="rgba(250, 204, 21, 0.16)" stroke="#facc15" stroke-width="1"/>
+    <text x="64" y="42" text-anchor="middle" fill="#fef08a" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" font-weight="800">★ RANK 8</text>
+    <text x="110" y="42" fill="#94a3b8" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" font-weight="700">NO LEVEL</text>
+    <text x="26" y="66" fill="#f8fafc" font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="12.5" font-weight="800">Xyz Monster (On Field)</text>
+    <text x="26" y="85" fill="#cbd5e1" font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11">Immune to Level effects</text>
+
+    <!-- Amber Callout Badge on Right of Stack -->
+    <rect x="234" y="96" width="90" height="66" rx="8" fill="rgba(245, 158, 11, 0.14)" stroke="#f59e0b" stroke-width="1.3"/>
+    <text x="279" y="116" text-anchor="middle" fill="#fde68a" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" font-weight="800">NOT ON</text>
+    <text x="279" y="132" text-anchor="middle" fill="#fde68a" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" font-weight="800">THE FIELD</text>
+    <text x="279" y="150" text-anchor="middle" fill="#cbd5e1" font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11">Under stack</text>
+  </g>
+
+  <!-- RIGHT PANEL: 3 DETACH OUTCOME CHIPS -->
+  <g transform="translate(372, 44)">
+    <rect x="0" y="0" width="368" height="188" rx="11" fill="#0f172a" stroke="#334155" stroke-width="1.3"/>
+    <text x="16" y="24" fill="#c7d2fe" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" font-weight="800">WHEN AN XYZ MATERIAL IS DETACHED TO GY:</text>
+
+    <!-- Chip 1: leaves the field -->
+    <rect x="16" y="36" width="336" height="42" rx="8" fill="rgba(244, 63, 94, 0.1)" stroke="rgba(244, 63, 94, 0.45)" stroke-width="1.2"/>
+    <text x="28" y="54" fill="#f8fafc" font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11.5" font-weight="800">"If this card leaves the field"</text>
+    <text x="340" y="54" text-anchor="end" fill="#fda4af" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" font-weight="800">✕ NO TRIGGER</text>
+    <text x="28" y="70" fill="#cbd5e1" font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11">Attached materials are not considered on the field</text>
+
+    <!-- Chip 2: sent from field to GY -->
+    <rect x="16" y="86" width="336" height="42" rx="8" fill="rgba(244, 63, 94, 0.1)" stroke="rgba(244, 63, 94, 0.45)" stroke-width="1.2"/>
+    <text x="28" y="104" fill="#f8fafc" font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11.5" font-weight="800">"Sent from the field to the GY"</text>
+    <text x="340" y="104" text-anchor="end" fill="#fda4af" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" font-weight="800">✕ NO TRIGGER</text>
+    <text x="28" y="120" fill="#cbd5e1" font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11">Materials detach from underneath the Xyz, not the field</text>
+
+    <!-- Chip 3: plain sent to GY -->
+    <rect x="16" y="136" width="336" height="40" rx="8" fill="rgba(16, 185, 129, 0.12)" stroke="rgba(16, 185, 129, 0.5)" stroke-width="1.2"/>
+    <text x="28" y="154" fill="#f8fafc" font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11.5" font-weight="800">Plain "If this card is sent to the GY"</text>
+    <text x="340" y="154" text-anchor="end" fill="#6ee7b7" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" font-weight="800">✓ TRIGGERS!</text>
+    <text x="28" y="169" fill="#cbd5e1" font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11">Check if detached as Cost (;) vs. Effect (resolution)</text>
+  </g>
+</svg>

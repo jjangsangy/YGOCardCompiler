@@ -1,0 +1,98 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 760 368" role="img" aria-labelledby="bcr-title bcr-desc">
+  <title id="bcr-title">Battle Phase Sub-Steps, Combat Math and Battle Replay</title>
+  <desc id="bcr-desc">Visual reference for Yu-Gi-Oh! Battle Phase showing the 4 Battle Phase sub-steps (Start Step, Battle Step, Damage Step, End Step), ATK versus ATK and ATK versus DEF combat math including equal ATK, 0 versus 0, recoil damage, and piercing, plus Battle Replay rules.</desc>
+  <defs>
+    <linearGradient id="bcr-bg" x1="0" y1="0" x2="760" y2="368" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#0b1120"/>
+      <stop offset="100%" stop-color="#070b14"/>
+    </linearGradient>
+    <pattern id="bcr-grid" width="24" height="24" patternUnits="userSpaceOnUse">
+      <path d="M 24 0 L 0 0 0 24" fill="none" stroke="#1e293b" stroke-width="1" stroke-opacity="0.32"/>
+    </pattern>
+  </defs>
+
+  <rect x="1" y="1" width="758" height="366" rx="14" fill="url(#bcr-bg)" stroke="#334155" stroke-width="1.5"/>
+  <rect x="2" y="2" width="756" height="364" rx="13" fill="url(#bcr-grid)"/>
+
+  <!-- Header -->
+  <text x="20" y="28" fill="#f8fafc" font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="14" font-weight="800" letter-spacing="0.04em">BATTLE PHASE: SUB-STEPS, COMBAT MATH &amp; REPLAY</text>
+  <text x="740" y="27" text-anchor="end" fill="#94a3b8" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" font-weight="700">4 SUB-STEPS · COMBAT OUTCOMES</text>
+
+  <!-- Top Strip: 4 Battle Phase Sub-Steps -->
+  <g transform="translate(20, 42)">
+    <rect x="0" y="0" width="160" height="58" rx="8" fill="#0f172a" stroke="#334155" stroke-width="1.2"/>
+    <text x="12" y="20" fill="#7dd3fc" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" font-weight="800">1. START STEP</text>
+    <text x="12" y="37" fill="#cbd5e1" font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11">Enter BP; Fast Effects</text>
+    <text x="12" y="51" fill="#94a3b8" font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11">before first attack</text>
+
+    <line x1="162" y1="29" x2="178" y2="29" stroke="#64748b" stroke-width="2"/>
+    <polygon points="184,29 176,24 176,34" fill="#64748b"/>
+
+    <rect x="186" y="0" width="164" height="58" rx="8" fill="#0f172a" stroke="#f59e0b" stroke-width="1.3"/>
+    <text x="198" y="20" fill="#fde68a" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" font-weight="800">2. BATTLE STEP</text>
+    <text x="198" y="37" fill="#e2e8f0" font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11">Declare attack target;</text>
+    <text x="198" y="51" fill="#fde68a" font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11">Battle Replay can occur</text>
+
+    <line x1="352" y1="29" x2="368" y2="29" stroke="#f43f5e" stroke-width="2"/>
+    <polygon points="374,29 366,24 366,34" fill="#f43f5e"/>
+
+    <rect x="376" y="0" width="176" height="58" rx="8" fill="#0f172a" stroke="#f43f5e" stroke-width="1.3"/>
+    <text x="388" y="20" fill="#fda4af" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" font-weight="800">3. DAMAGE STEP</text>
+    <text x="388" y="37" fill="#e2e8f0" font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11">FD flips; Damage Calc.</text>
+    <text x="388" y="51" fill="#cbd5e1" font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11">FLIP: After Damage Calc.</text>
+
+    <line x1="554" y1="29" x2="570" y2="29" stroke="#64748b" stroke-width="2"/>
+    <polygon points="576,29 568,24 568,34" fill="#64748b"/>
+
+    <rect x="578" y="0" width="142" height="58" rx="8" fill="#0f172a" stroke="#6366f1" stroke-width="1.2"/>
+    <text x="590" y="20" fill="#c7d2fe" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" font-weight="800">4. END STEP</text>
+    <text x="590" y="37" fill="#cbd5e1" font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11">Leave BP (Evenly</text>
+    <text x="590" y="51" fill="#94a3b8" font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11">Matched window)</text>
+  </g>
+
+  <!-- Middle Row: Combat Math (ATK vs ATK & ATK vs DEF) -->
+  <g transform="translate(20, 114)">
+    <!-- ATK vs ATK -->
+    <rect x="0" y="0" width="352" height="142" rx="9" fill="#0f172a" stroke="#10b981" stroke-width="1.3"/>
+    <text x="14" y="22" fill="#6ee7b7" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" font-weight="800">ATK vs. ATK (BOTH VERTICAL)</text>
+
+    <text x="14" y="45" fill="#f8fafc" font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11.5" font-weight="700">• Higher ATK wins:</text>
+    <text x="136" y="45" fill="#cbd5e1" font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11.5">destroys lower; deals difference</text>
+
+    <text x="14" y="69" fill="#fde68a" font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11.5" font-weight="700">• Equal ATK (≥ 1):</text>
+    <text x="136" y="69" fill="#cbd5e1" font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11.5">both destroyed; 0 battle damage</text>
+
+    <text x="14" y="93" fill="#7dd3fc" font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11.5" font-weight="700">• 0 ATK vs. 0 ATK:</text>
+    <text x="136" y="93" fill="#cbd5e1" font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11.5">neither monster is destroyed</text>
+
+    <rect x="12" y="108" width="328" height="24" rx="5" fill="rgba(16, 185, 129, 0.12)" stroke="rgba(16, 185, 129, 0.4)" stroke-width="1"/>
+    <text x="22" y="124" fill="#6ee7b7" font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11" font-weight="700">Direct Attack (0 opp. monsters): full ATK to LP</text>
+
+    <!-- ATK vs DEF -->
+    <rect x="368" y="0" width="352" height="142" rx="9" fill="#0f172a" stroke="#38bdf8" stroke-width="1.3"/>
+    <text x="382" y="22" fill="#7dd3fc" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" font-weight="800">ATK vs. DEF (DEFENDER HORIZONTAL)</text>
+
+    <text x="382" y="45" fill="#f8fafc" font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11.5" font-weight="700">• ATK &gt; DEF:</text>
+    <text x="466" y="45" fill="#cbd5e1" font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11.5">defender destroyed; 0 damage*</text>
+
+    <text x="382" y="69" fill="#fda4af" font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11.5" font-weight="700">• ATK &lt; DEF:</text>
+    <text x="466" y="69" fill="#cbd5e1" font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11.5">attacker takes (DEF − ATK) recoil</text>
+
+    <text x="382" y="93" fill="#94a3b8" font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11.5" font-weight="700">• ATK = DEF:</text>
+    <text x="466" y="93" fill="#cbd5e1" font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11.5">neither destroyed; 0 damage</text>
+
+    <rect x="380" y="108" width="328" height="24" rx="5" fill="rgba(56, 189, 248, 0.12)" stroke="rgba(56, 189, 248, 0.4)" stroke-width="1"/>
+    <text x="390" y="124" fill="#7dd3fc" font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11" font-weight="700">*Piercing (Chaos MAX): inflicts ATK − DEF (×2!)</text>
+  </g>
+
+  <!-- Bottom Row: Battle Replay -->
+  <g transform="translate(20, 270)">
+    <rect x="0" y="0" width="720" height="82" rx="9" fill="#0f172a" stroke="#f59e0b" stroke-width="1.3"/>
+    <rect x="14" y="12" width="144" height="22" rx="5" fill="rgba(245, 158, 11, 0.15)" stroke="rgba(245, 158, 11, 0.45)" stroke-width="1"/>
+    <text x="86" y="27" text-anchor="middle" fill="#fde68a" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" font-weight="800">BATTLE REPLAY</text>
+    <text x="170" y="27" fill="#f8fafc" font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="12" font-weight="800">Opponent's Available Attack Targets Change During Battle Step</text>
+
+    <text x="14" y="53" fill="#cbd5e1" font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11">• If available attack targets change in Battle Step (entering, leaving, replaced, or target lock shifts): re-pick or stop.</text>
+    <text x="14" y="71" fill="#94a3b8" font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11">• Stopping still spends that monster's attack for the turn. Changes in the Damage Step never cause a Replay.</text>
+  </g>
+</svg>

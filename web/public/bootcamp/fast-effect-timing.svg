@@ -1,0 +1,97 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 760 342" role="img" aria-labelledby="fet-title fet-desc">
+  <title id="fet-title">Turn Player Priority and Fast Effect Timing Loop</title>
+  <desc id="fet-desc">Branched flowchart of Yu-Gi-Oh! Fast Effect Timing: from Open Game State where the Turn Player acts first, Non-Chain actions (Normal/Inherent Summons, Sets, position changes) route into Box 2 Closed Response checking Trigger Effects, Turn Player Fast Effects, and Opponent Fast Effects, whereas Chain-starting Spell Speed 1 activations bypass Box 2 directly to Box 3 where the Opponent gets first fast-effect response priority; bottom strip explains passing priority to exit a phase.</desc>
+  <defs>
+    <linearGradient id="fet-bg" x1="0" y1="0" x2="760" y2="342" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#0b1120"/>
+      <stop offset="100%" stop-color="#070b14"/>
+    </linearGradient>
+    <pattern id="fet-grid" width="24" height="24" patternUnits="userSpaceOnUse">
+      <path d="M 24 0 L 0 0 0 24" fill="none" stroke="#1e293b" stroke-width="1" stroke-opacity="0.32"/>
+    </pattern>
+  </defs>
+
+  <rect x="1" y="1" width="758" height="340" rx="14" fill="url(#fet-bg)" stroke="#334155" stroke-width="1.5"/>
+  <rect x="2" y="2" width="756" height="338" rx="13" fill="url(#fet-grid)"/>
+
+  <!-- Header -->
+  <text x="20" y="24" fill="#f8fafc" font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="14" font-weight="800" letter-spacing="0.04em">TURN PLAYER PRIORITY &amp; FAST EFFECT TIMING</text>
+  <text x="740" y="23" text-anchor="end" fill="#94a3b8" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" font-weight="700">OPEN vs. CLOSED GAME STATE</text>
+
+  <!-- TOP BYPASS RAIL: Chain-Starting SS1 Activations bypass Box 2 directly to Box 3 -->
+  <path d="M 140 66 L 140 46 L 254 46" fill="none" stroke="#818cf8" stroke-width="2.2"/>
+  <rect x="256" y="35" width="242" height="22" rx="6" fill="#0f172a" stroke="#6366f1" stroke-width="1.2"/>
+  <text x="377" y="50" text-anchor="middle" fill="#c7d2fe" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" font-weight="800">SS1 ACTIVATION → BYPASSES BOX 2</text>
+  <path d="M 498 46 L 630 46 L 630 60" fill="none" stroke="#818cf8" stroke-width="2.2"/>
+  <polygon points="630,66 624,57 636,57" fill="#818cf8"/>
+
+  <!-- Step 1: Open Game State (Left) -->
+  <g transform="translate(20, 66)">
+    <rect x="0" y="0" width="214" height="174" rx="10" fill="#0f172a" stroke="#10b981" stroke-width="1.4"/>
+    <rect x="12" y="10" width="146" height="22" rx="5" fill="rgba(16, 185, 129, 0.16)" stroke="rgba(16, 185, 129, 0.45)" stroke-width="1"/>
+    <text x="85" y="25" text-anchor="middle" fill="#6ee7b7" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" font-weight="800">1. OPEN GAME STATE</text>
+
+    <text x="12" y="51" fill="#f8fafc" font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="12" font-weight="800">Turn Player Acts First</text>
+    <text x="12" y="72" fill="#fde68a" font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11">• Non-Chain (Summon/Set) → 2</text>
+    <text x="12" y="92" fill="#c7d2fe" font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11">• SS1 Activation (Spell/Ign.) ↗ 3</text>
+    <text x="12" y="112" fill="#7dd3fc" font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11">• Or declare End of Phase ↓</text>
+
+    <rect x="12" y="140" width="190" height="22" rx="5" fill="rgba(244, 63, 94, 0.12)" stroke="rgba(244, 63, 94, 0.4)" stroke-width="1"/>
+    <text x="107" y="155" text-anchor="middle" fill="#fda4af" font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11" font-weight="700">Opponent cannot act first!</text>
+  </g>
+
+  <!-- Arrow 1 -> 2 (Non-Chain Action Branch) -->
+  <line x1="234" y1="152" x2="256" y2="152" stroke="#f59e0b" stroke-width="2.2"/>
+  <polygon points="262,152 253,146 253,158" fill="#f59e0b"/>
+
+  <!-- Step 2: Non-Chain Action / Response Window (Middle) -->
+  <g transform="translate(264, 66)">
+    <rect x="0" y="0" width="226" height="174" rx="10" fill="#0f172a" stroke="#f59e0b" stroke-width="1.4"/>
+    <rect x="12" y="10" width="166" height="22" rx="5" fill="rgba(245, 158, 11, 0.16)" stroke="rgba(245, 158, 11, 0.45)" stroke-width="1"/>
+    <text x="95" y="25" text-anchor="middle" fill="#fde68a" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" font-weight="800">2. CLOSED RESPONSE</text>
+
+    <text x="14" y="50" fill="#f8fafc" font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="12" font-weight="800">After Non-Chain Action</text>
+    <text x="14" y="66" fill="#94a3b8" font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11">(Draw, Summon, Set, Attack)</text>
+
+    <rect x="12" y="78" width="202" height="24" rx="5" fill="#1e293b" stroke="#334155" stroke-width="1"/>
+    <text x="22" y="94" fill="#6ee7b7" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" font-weight="800">A. Check Trigger Effects</text>
+
+    <rect x="12" y="108" width="202" height="24" rx="5" fill="#1e293b" stroke="#334155" stroke-width="1"/>
+    <text x="22" y="124" fill="#7dd3fc" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" font-weight="800">B. Turn Player Fast (SS2+)</text>
+
+    <rect x="12" y="138" width="202" height="24" rx="5" fill="#1e293b" stroke="#334155" stroke-width="1"/>
+    <text x="22" y="154" fill="#c7d2fe" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" font-weight="800">C. Opponent Fast (SS2+)</text>
+  </g>
+
+  <!-- Arrow 2 -> 3 -->
+  <line x1="490" y1="152" x2="514" y2="152" stroke="#6366f1" stroke-width="2.2"/>
+  <polygon points="520,152 511,146 511,158" fill="#6366f1"/>
+
+  <!-- Step 3: Chain Response or Both Pass (Right) -->
+  <g transform="translate(522, 66)">
+    <rect x="0" y="0" width="218" height="174" rx="10" fill="#0f172a" stroke="#6366f1" stroke-width="1.4"/>
+    <rect x="12" y="10" width="152" height="22" rx="5" fill="rgba(99, 102, 241, 0.16)" stroke="#6366f1" stroke-width="1"/>
+    <text x="88" y="25" text-anchor="middle" fill="#e0e7ff" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" font-weight="800">3. RESOLVE OR PASS</text>
+
+    <rect x="12" y="38" width="194" height="75" rx="7" fill="rgba(99, 102, 241, 0.10)" stroke="rgba(99, 102, 241, 0.4)" stroke-width="1"/>
+    <text x="21" y="55" fill="#c7d2fe" font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11.5" font-weight="800">If Anyone Activates:</text>
+    <text x="21" y="71" fill="#fde68a" font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11" font-weight="700">Other player gets 1st response</text>
+    <text x="21" y="87" fill="#cbd5e1" font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11">Build &amp; resolve Chain →</text>
+    <text x="21" y="103" fill="#94a3b8" font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11">then re-check Step 2</text>
+
+    <rect x="12" y="120" width="194" height="44" rx="7" fill="rgba(16, 185, 129, 0.10)" stroke="rgba(16, 185, 129, 0.4)" stroke-width="1"/>
+    <text x="21" y="138" fill="#6ee7b7" font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11.5" font-weight="800">If Both Players Pass:</text>
+    <text x="21" y="154" fill="#cbd5e1" font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11">Return to Open Game State</text>
+  </g>
+
+  <!-- Bottom Box: Passing Priority to Leave a Phase -->
+  <g transform="translate(20, 250)">
+    <rect x="0" y="0" width="720" height="80" rx="10" fill="#0f172a" stroke="#38bdf8" stroke-width="1.3"/>
+    <rect x="14" y="11" width="212" height="22" rx="5" fill="rgba(56, 189, 248, 0.14)" stroke="rgba(56, 189, 248, 0.45)" stroke-width="1"/>
+    <text x="120" y="26" text-anchor="middle" fill="#7dd3fc" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" font-weight="800">PHASE-EXIT PRIORITY RULE</text>
+    <text x="238" y="26" fill="#f8fafc" font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="12" font-weight="800">Declaring "End of Main Phase" Passes Priority to Opponent</text>
+
+    <text x="14" y="51" fill="#cbd5e1" font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11">• Both pass to exit Main Phase 1 (to Battle/End Phase): window for Nibiru, Book of Moon, or Infinite Impermanence.</text>
+    <text x="14" y="69" fill="#fde68a" font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11">• If the opponent fires a Fast Effect at End of Main Phase, you still stay in Main Phase 1 after it resolves.</text>
+  </g>
+</svg>

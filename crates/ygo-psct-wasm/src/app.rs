@@ -1,3 +1,4 @@
+use crate::bootcamp_data::BootcampChapterKey;
 use crate::bridge::{
     await_popularity_fetch, blur_active_element, blur_explorer_search_input,
     click_active_expand_section_btn, click_board_scrubber_endpoint, click_element_by_id,
@@ -11,6 +12,7 @@ use crate::bridge::{
     save_browse_session_state, schedule_idle_callback, sleep_ms, start_local_popularity_fetch,
     sync_home_landing_visibility,
 };
+use crate::components::bootcamp::{BootcampOverviewView, BootcampView};
 use crate::components::card_dossier::CardDossierView;
 use crate::components::card_hover_preview::{
     clear_hover_card_signal, show_hover_card_signal, CardHoverPreviewView, HoveredCardState,
@@ -300,6 +302,21 @@ pub enum Route {
             preset: SandboxPresetKey,
             q: String,
         },
+        #[route("/bootcamp?:q")]
+        Bootcamp {
+            q: String,
+        },
+        #[route("/bootcamp/:chapter?:q")]
+        BootcampChapter {
+            chapter: BootcampChapterKey,
+            q: String,
+        },
+        #[route("/bootcamp/:chapter/:lesson?:q")]
+        BootcampLesson {
+            chapter: BootcampChapterKey,
+            lesson: String,
+            q: String,
+        },
         #[route("/:..segments")]
         NotFound {
             segments: Vec<String>,
@@ -315,9 +332,19 @@ impl Route {
             | Route::CardMatchesPreset { q, .. }
             | Route::CardTab { q, .. }
             | Route::Studio { q }
-            | Route::StudioPreset { q, .. } => q,
+            | Route::StudioPreset { q, .. }
+            | Route::Bootcamp { q }
+            | Route::BootcampChapter { q, .. }
+            | Route::BootcampLesson { q, .. } => q,
             Route::NotFound { .. } => "",
         }
+    }
+
+    pub fn is_bootcamp(&self) -> bool {
+        matches!(
+            self,
+            Route::Bootcamp { .. } | Route::BootcampChapter { .. } | Route::BootcampLesson { .. }
+        )
     }
 
     pub fn is_browse_open(&self) -> bool {
@@ -336,7 +363,10 @@ impl Route {
             Route::Card { card_id, .. }
             | Route::CardMatchesPreset { card_id, .. }
             | Route::CardTab { card_id, .. } => Some(*card_id),
-            Route::Home { .. } => None,
+            Route::Home { .. }
+            | Route::Bootcamp { .. }
+            | Route::BootcampChapter { .. }
+            | Route::BootcampLesson { .. } => None,
             Route::Browse { .. } | Route::Studio { .. } | Route::NotFound { .. } => fallback_id,
             Route::StudioPreset { .. } => Some(99999999),
         }
@@ -347,6 +377,9 @@ impl Route {
             Route::Home { .. }
             | Route::Card { .. }
             | Route::CardMatchesPreset { .. }
+            | Route::Bootcamp { .. }
+            | Route::BootcampChapter { .. }
+            | Route::BootcampLesson { .. }
             | Route::NotFound { .. } => WorkspaceTab::Matches,
             Route::Browse { .. } => fallback_corpus_tab,
             Route::CardTab { tab, .. } => *tab,
@@ -733,7 +766,17 @@ pub fn AppShell() -> Element {
     let initial_overlay_open = current_route.is_browse_open();
     let mut browse_overlay_open_sig = use_signal(|| initial_overlay_open);
     let initial_requested_page = current_route.browse_page();
-    let initial_q = current_route.search_query().to_string();
+    let initial_q = if matches!(
+        current_route,
+        Route::BootcampChapter {
+            chapter: BootcampChapterKey::Glossary,
+            ..
+        }
+    ) {
+        String::new()
+    } else {
+        current_route.search_query().to_string()
+    };
     let mut explorer_search_debounce = use_signal(|| {
         SearchDebounceState::new(initial_overlay_open, &initial_q, initial_requested_page)
     });
@@ -1152,7 +1195,17 @@ pub fn AppShell() -> Element {
     });
 
     let idx_rc = (ctx.card_index)();
-    let route_q = current_route.search_query();
+    let route_q = if matches!(
+        current_route,
+        Route::BootcampChapter {
+            chapter: BootcampChapterKey::Glossary,
+            ..
+        }
+    ) {
+        ""
+    } else {
+        current_route.search_query()
+    };
     let overlay_is_open = current_route.is_browse_open();
     let requested_page = current_route.browse_page();
     if explorer_search_debounce
@@ -1181,6 +1234,7 @@ pub fn AppShell() -> Element {
         ExplorerFocusAction::None => {}
     }
     let is_home_route = matches!(current_route, Route::Home { .. });
+    let is_bootcamp_route = current_route.is_bootcamp();
     if *browse_overlay_open_sig.peek() != overlay_is_open {
         browse_overlay_open_sig.set(overlay_is_open);
     }
@@ -1579,6 +1633,13 @@ pub fn AppShell() -> Element {
                         class: if overlay_is_open { "tab-btn browse-overlay-btn active" } else { "tab-btn browse-overlay-btn" },
                         id: "open-browser-btn",
                         "⊞ Browse Cards"
+                    }
+                    Link {
+                        to: Route::Bootcamp { q: q.clone() },
+                        id: "open-bootcamp-btn",
+                        class: if is_bootcamp_route { "tab-btn bootcamp-nav-btn active" } else { "tab-btn bootcamp-nav-btn" },
+                        "aria-current": is_bootcamp_route.then_some("page"),
+                        "Bootcamp"
                     }
                     Link {
                         to: toggle_studio_route,
@@ -2291,8 +2352,8 @@ pub fn AppShell() -> Element {
                 }
             }
 
-            if matches!(current_route, Route::NotFound { .. }) {
-                // Rendered by `Outlet::<Route>` (`NotFound`)
+            if matches!(current_route, Route::NotFound { .. }) || is_bootcamp_route {
+                // Rendered by `Outlet::<Route>` (`NotFound` / `Bootcamp` / `BootcampChapter` / `BootcampLesson`)
             } else if is_home_route {
                 // Single-source-of-truth `#home-landing` renders beneath `.topbar` via `sync_home_landing_visibility(true)`.
             } else if let CardRouteResolution::NotFound(missing_card_id) = card_route_resolution {
@@ -2362,7 +2423,11 @@ pub fn AppShell() -> Element {
                                 Some(*preset),
                                 None,
                             ),
-                            Route::Home { .. } | Route::NotFound { .. } => unreachable!(),
+                            Route::Home { .. }
+                            | Route::Bootcamp { .. }
+                            | Route::BootcampChapter { .. }
+                            | Route::BootcampLesson { .. }
+                            | Route::NotFound { .. } => unreachable!(),
                         };
                     rsx! {
                         WorkspaceRouteContent {
@@ -2436,6 +2501,36 @@ fn Studio(q: String) -> Element {
 fn StudioPreset(preset: SandboxPresetKey, q: String) -> Element {
     let _ = (preset, q);
     rsx! {}
+}
+
+#[component]
+fn Bootcamp(q: String) -> Element {
+    let _ = q;
+    rsx! {
+        BootcampOverviewView {}
+    }
+}
+
+#[component]
+fn BootcampChapter(chapter: BootcampChapterKey, q: String) -> Element {
+    rsx! {
+        BootcampView {
+            chapter,
+            lesson_slug: None,
+            initial_query: q,
+        }
+    }
+}
+
+#[component]
+fn BootcampLesson(chapter: BootcampChapterKey, lesson: String, q: String) -> Element {
+    rsx! {
+        BootcampView {
+            chapter,
+            lesson_slug: Some(lesson),
+            initial_query: q,
+        }
+    }
 }
 
 #[component]
@@ -3419,6 +3514,9 @@ pub(crate) fn resolve_card_route_state(route: &Route, index: &CardIndex) -> Card
         | Route::Browse { .. }
         | Route::Studio { .. }
         | Route::StudioPreset { .. }
+        | Route::Bootcamp { .. }
+        | Route::BootcampChapter { .. }
+        | Route::BootcampLesson { .. }
         | Route::NotFound { .. } => CardRouteResolution::NotACardRoute,
     }
 }
@@ -3492,6 +3590,9 @@ pub(crate) fn resolve_corpus_fallback_for_route(
         Route::Browse { .. }
         | Route::Studio { .. }
         | Route::StudioPreset { .. }
+        | Route::Bootcamp { .. }
+        | Route::BootcampChapter { .. }
+        | Route::BootcampLesson { .. }
         | Route::NotFound { .. } => (prev_card_id, prev_tab),
     }
 }
@@ -4082,6 +4183,65 @@ mod tests {
                 },
                 "/studio/conjunctions?q=timing",
             ),
+            (Route::Bootcamp { q: String::new() }, "/bootcamp?q="),
+            (
+                Route::BootcampChapter {
+                    chapter: BootcampChapterKey::Anatomy,
+                    q: String::new(),
+                },
+                "/bootcamp/anatomy?q=",
+            ),
+            (
+                Route::BootcampChapter {
+                    chapter: BootcampChapterKey::Chains,
+                    q: String::new(),
+                },
+                "/bootcamp/chains?q=",
+            ),
+            (
+                Route::BootcampChapter {
+                    chapter: BootcampChapterKey::Board,
+                    q: String::new(),
+                },
+                "/bootcamp/board?q=",
+            ),
+            (
+                Route::BootcampChapter {
+                    chapter: BootcampChapterKey::Summoning,
+                    q: String::new(),
+                },
+                "/bootcamp/summoning?q=",
+            ),
+            (
+                Route::BootcampChapter {
+                    chapter: BootcampChapterKey::Rulings,
+                    q: String::new(),
+                },
+                "/bootcamp/rulings?q=",
+            ),
+            (
+                Route::BootcampChapter {
+                    chapter: BootcampChapterKey::Glossary,
+                    q: "ash".to_string(),
+                },
+                "/bootcamp/glossary?q=ash",
+            ),
+            (
+                Route::BootcampLesson {
+                    chapter: BootcampChapterKey::Anatomy,
+                    lesson: "reading-a-monster".to_string(),
+                    q: String::new(),
+                },
+                "/bootcamp/anatomy/reading-a-monster?q=",
+            ),
+            (
+                Route::BootcampLesson {
+                    chapter: BootcampChapterKey::Chains,
+                    lesson: "chains-lifo".to_string(),
+                    q: "ash".to_string(),
+                },
+                "/bootcamp/chains/chains-lifo?q=ash",
+            ),
         ];
 
         for (route, expected_url) in cases {
@@ -4186,6 +4346,49 @@ mod tests {
             Route::StudioPreset {
                 preset: SandboxPresetKey::Pendulum,
                 q: String::new(),
+            }
+        );
+        assert_eq!(
+            Route::from_str("/bootcamp").unwrap(),
+            Route::Bootcamp { q: String::new() }
+        );
+        for chapter in BootcampChapterKey::ALL {
+            let url = format!("/bootcamp/{}", chapter.slug());
+            assert_eq!(
+                Route::from_str(&url).unwrap(),
+                Route::BootcampChapter {
+                    chapter,
+                    q: String::new(),
+                }
+            );
+        }
+        assert_eq!(
+            Route::from_str("/bootcamp/glossary?q=ash").unwrap(),
+            Route::BootcampChapter {
+                chapter: BootcampChapterKey::Glossary,
+                q: "ash".to_string(),
+            }
+        );
+        assert_eq!(
+            Route::from_str("/bootcamp/anatomy/reading-a-monster").unwrap(),
+            Route::BootcampLesson {
+                chapter: BootcampChapterKey::Anatomy,
+                lesson: "reading-a-monster".to_string(),
+                q: String::new(),
+            }
+        );
+        assert_eq!(
+            Route::from_str("/bootcamp/chains/chains-lifo?q=ash").unwrap(),
+            Route::BootcampLesson {
+                chapter: BootcampChapterKey::Chains,
+                lesson: "chains-lifo".to_string(),
+                q: "ash".to_string(),
+            }
+        );
+        assert_eq!(
+            Route::from_str("/bootcamp/nonexistent").unwrap(),
+            Route::NotFound {
+                segments: vec!["bootcamp".to_string(), "nonexistent".to_string()],
             }
         );
         assert_eq!(

@@ -1,0 +1,89 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 760 295" role="img" aria-labelledby="chain-blocking-title chain-blocking-desc">
+  <title id="chain-blocking-title">Chain Blocking and SEGOC 4-Tier Ordering</title>
+  <desc id="chain-blocking-desc">Two-panel diagram showing a Chain stack where CL2 Swordsoul Strategist Longyuan (1200 Damage) shields CL1 Swordsoul Grandmaster - Chixiao from Ash Blossom while Effect Veiler bypasses to target Chixiao on field, paired with the 4-tier Simultaneous Effects Go On Chain (SEGOC) priority strip.</desc>
+  <defs>
+    <linearGradient id="cb-bg" x1="0" y1="0" x2="760" y2="295" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#0b1120"/>
+      <stop offset="100%" stop-color="#070b14"/>
+    </linearGradient>
+    <pattern id="cb-grid" width="24" height="24" patternUnits="userSpaceOnUse">
+      <path d="M 24 0 L 0 0 0 24" fill="none" stroke="#1e293b" stroke-width="1" stroke-opacity="0.32"/>
+    </pattern>
+  </defs>
+
+  <rect x="1" y="1" width="758" height="293" rx="14" fill="url(#cb-bg)" stroke="#334155" stroke-width="1.5"/>
+  <rect x="2" y="2" width="756" height="291" rx="13" fill="url(#cb-grid)"/>
+
+  <!-- Header -->
+  <text x="20" y="28" fill="#f8fafc" font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="14" font-weight="800" letter-spacing="0.04em">CHAIN BLOCKING &amp; SEGOC ORDERING</text>
+  <text x="740" y="27" text-anchor="end" fill="#94a3b8" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" font-weight="700">SIMULTANEOUS EFFECTS GO ON CHAIN</text>
+
+  <!-- LEFT PANEL: Chain Stack -->
+  <g transform="translate(20, 44)">
+    <rect x="0" y="0" width="468" height="234" rx="11" fill="#0f172a" stroke="#334155" stroke-width="1.3"/>
+    <text x="14" y="22" fill="#c7d2fe" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" font-weight="800">CHAIN STACK · HOW CL2 SHIELDS CL1</text>
+
+    <!-- CL3 Opponent response notes -->
+    <!-- Blocked Rose Box: Ash Blossom -->
+    <rect x="14" y="34" width="204" height="58" rx="8" fill="rgba(244, 63, 94, 0.1)" stroke="#f43f5e" stroke-width="1.3"/>
+    <text x="24" y="52" fill="#fda4af" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" font-weight="800">✕ BLOCKED · ASH BLOSSOM</text>
+    <text x="24" y="68" fill="#cbd5e1" font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11">"When... is activated" only</text>
+    <text x="24" y="83" fill="#cbd5e1" font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11">sees CL2 — cannot reach CL1</text>
+
+    <!-- Bypass Amber Box: Effect Veiler / Infinite Impermanence -->
+    <rect x="226" y="34" width="228" height="58" rx="8" fill="rgba(245, 158, 11, 0.1)" stroke="#f59e0b" stroke-width="1.3"/>
+    <text x="236" y="51" fill="#fde68a" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" font-weight="800">✓ BYPASSES · FIELD TARGETS</text>
+    <text x="236" y="67" fill="#cbd5e1" font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11">Effect Veiler / Infinite Impermanence</text>
+    <text x="236" y="83" fill="#cbd5e1" font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11">target Chixiao on field as CL3</text>
+
+    <!-- Arrows down from CL3 boxes -->
+    <!-- Rose blocked arrow stops at CL2 -->
+    <line x1="116" y1="92" x2="116" y2="112" stroke="#f43f5e" stroke-width="2" stroke-dasharray="3 3"/>
+    <text x="116" y="109" text-anchor="middle" fill="#f43f5e" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12" font-weight="900">✕</text>
+
+    <!-- Amber bypass arrow routes around right edge straight to CL1 -->
+    <path d="M 412 92 L 412 192 L 380 192" fill="none" stroke="#f59e0b" stroke-width="2"/>
+    <polygon points="374,192 383,187 383,197" fill="#f59e0b"/>
+    <text x="424" y="146" fill="#fde68a" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" font-weight="800">CL3</text>
+
+    <!-- CL2 Shield Trigger (Indigo) -->
+    <rect x="14" y="114" width="358" height="46" rx="8" fill="rgba(99, 102, 241, 0.16)" stroke="#6366f1" stroke-width="1.6"/>
+    <rect x="24" y="125" width="42" height="22" rx="5" fill="#4f46e5"/>
+    <text x="45" y="140" text-anchor="middle" fill="#ffffff" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" font-weight="800">CL2</text>
+    <text x="76" y="133" fill="#eef2ff" font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="12" font-weight="800">Longyuan (1200 Damage) — Shield</text>
+    <text x="76" y="150" fill="#c7d2fe" font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11">Ash Blossom cannot legally chain to 1200 damage</text>
+
+    <!-- CL1 Protected Search (Emerald) -->
+    <rect x="14" y="172" width="358" height="48" rx="8" fill="rgba(16, 185, 129, 0.12)" stroke="#10b981" stroke-width="1.6"/>
+    <rect x="24" y="184" width="42" height="22" rx="5" fill="#047857"/>
+    <text x="45" y="199" text-anchor="middle" fill="#ffffff" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" font-weight="800">CL1</text>
+    <text x="76" y="192" fill="#ecfdf5" font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="12" font-weight="800">Chixiao — Key Search (Protected)</text>
+    <text x="76" y="209" fill="#6ee7b7" font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11">Safe from Ash / Baronne; still targetable on field</text>
+  </g>
+
+  <!-- RIGHT PANEL: SEGOC 4-Tier Ordering Strip -->
+  <g transform="translate(502, 44)">
+    <rect x="0" y="0" width="238" height="234" rx="11" fill="#0f172a" stroke="#334155" stroke-width="1.3"/>
+    <text x="14" y="22" fill="#7dd3fc" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" font-weight="800">SEGOC 4-TIER ORDER</text>
+
+    <!-- Tier 1 -->
+    <rect x="14" y="34" width="210" height="40" rx="7" fill="#0b1120" stroke="#38bdf8" stroke-width="1.1"/>
+    <text x="24" y="51" fill="#7dd3fc" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" font-weight="800">1. TURN PLAYER MANDATORY</text>
+    <text x="24" y="66" fill="#cbd5e1" font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11">Must go on Chain first</text>
+
+    <!-- Tier 2 -->
+    <rect x="14" y="82" width="210" height="40" rx="7" fill="#0b1120" stroke="#475569" stroke-width="1.1"/>
+    <text x="24" y="99" fill="#e2e8f0" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" font-weight="800">2. OPPONENT MANDATORY</text>
+    <text x="24" y="114" fill="#94a3b8" font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11">Next mandatory triggers</text>
+
+    <!-- Tier 3 -->
+    <rect x="14" y="130" width="210" height="42" rx="7" fill="rgba(99, 102, 241, 0.16)" stroke="#6366f1" stroke-width="1.4"/>
+    <text x="24" y="147" fill="#c7d2fe" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" font-weight="800">3. TURN PLAYER OPTIONAL</text>
+    <text x="24" y="163" fill="#e0e7ff" font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11">Your choice: order CL1 &amp; CL2</text>
+
+    <!-- Tier 4 -->
+    <rect x="14" y="180" width="210" height="40" rx="7" fill="#0b1120" stroke="#475569" stroke-width="1.1"/>
+    <text x="24" y="197" fill="#e2e8f0" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" font-weight="800">4. OPPONENT OPTIONAL</text>
+    <text x="24" y="212" fill="#94a3b8" font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11">Then Fast Effects (SS2+)</text>
+  </g>
+</svg>

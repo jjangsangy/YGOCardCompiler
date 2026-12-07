@@ -1,0 +1,78 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 760 256" role="img" aria-labelledby="sm-title sm-desc">
+  <title id="sm-title">Synchro Summon Level Math and Material Legality</title>
+  <desc id="sm-desc">Two-section schematic showing the exact Synchro Level addition equation of one face-up Tuner plus one or more face-up Non-Tuners equaling the Synchro Monster's Level as an inherent summon to any open Main Monster Zone or Extra Monster Zone, paired with allowed versus disallowed material types.</desc>
+  <defs>
+    <linearGradient id="sm-bg" x1="0" y1="0" x2="760" y2="256" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#0b1120"/>
+      <stop offset="100%" stop-color="#070b14"/>
+    </linearGradient>
+    <pattern id="sm-grid" width="24" height="24" patternUnits="userSpaceOnUse">
+      <path d="M 24 0 L 0 0 0 24" fill="none" stroke="#1e293b" stroke-width="1" stroke-opacity="0.32"/>
+    </pattern>
+  </defs>
+
+  <rect x="1" y="1" width="758" height="254" rx="14" fill="url(#sm-bg)" stroke="#334155" stroke-width="1.5"/>
+  <rect x="2" y="2" width="756" height="252" rx="13" fill="url(#sm-grid)"/>
+
+  <!-- Header -->
+  <text x="20" y="28" fill="#f8fafc" font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="14" font-weight="800" letter-spacing="0.04em">SYNCHRO SUMMONING — EXACT LEVEL ADDITION</text>
+  <text x="740" y="27" text-anchor="end" fill="#e2e8f0" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" font-weight="800">WHITE FRAME · NO CHAIN</text>
+
+  <!-- TOP EQUATION PIPELINE -->
+  <!-- Tuner -->
+  <g transform="translate(20, 46)">
+    <rect x="0" y="0" width="184" height="84" rx="10" fill="#0f172a" stroke="#38bdf8" stroke-width="1.4"/>
+    <rect x="12" y="12" width="84" height="20" rx="5" fill="rgba(56, 189, 248, 0.16)" stroke="#38bdf8" stroke-width="1"/>
+    <text x="54" y="26" text-anchor="middle" fill="#7dd3fc" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" font-weight="800">1 TUNER</text>
+    <text x="172" y="26" text-anchor="end" fill="#fde68a" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" font-weight="800">★ 4</text>
+    <text x="12" y="52" fill="#f8fafc" font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="12" font-weight="800">Swordsoul Token</text>
+    <text x="12" y="70" fill="#94a3b8" font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11">Face-up (Tokens allowed)</text>
+  </g>
+
+  <!-- Plus Badge -->
+  <circle cx="222" cy="88" r="13" fill="#0f172a" stroke="#475569" stroke-width="1.4"/>
+  <text x="222" y="94" text-anchor="middle" fill="#f8fafc" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="18" font-weight="900">+</text>
+
+  <!-- Non-Tuner -->
+  <g transform="translate(240, 46)">
+    <rect x="0" y="0" width="192" height="84" rx="10" fill="#0f172a" stroke="#6366f1" stroke-width="1.4"/>
+    <rect x="12" y="12" width="106" height="20" rx="5" fill="rgba(99, 102, 241, 0.2)" stroke="#818cf8" stroke-width="1"/>
+    <text x="65" y="26" text-anchor="middle" fill="#e0e7ff" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" font-weight="800">1+ NON-TUNER</text>
+    <text x="180" y="26" text-anchor="end" fill="#fde68a" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" font-weight="800">★ 4</text>
+    <text x="12" y="52" fill="#f8fafc" font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="12" font-weight="800">Swordsoul of Mo Ye</text>
+    <text x="12" y="70" fill="#94a3b8" font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11">Face-up → Sent to GY</text>
+  </g>
+
+  <!-- Equals Badge -->
+  <circle cx="450" cy="88" r="13" fill="#0f172a" stroke="#e2e8f0" stroke-width="1.4"/>
+  <text x="450" y="94" text-anchor="middle" fill="#f8fafc" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="18" font-weight="900">=</text>
+
+  <!-- Synchro Result -->
+  <g transform="translate(468, 46)">
+    <rect x="0" y="0" width="272" height="84" rx="10" fill="#0f172a" stroke="#e2e8f0" stroke-width="1.6"/>
+    <rect x="12" y="12" width="110" height="20" rx="5" fill="rgba(226, 232, 240, 0.16)" stroke="#e2e8f0" stroke-width="1"/>
+    <text x="67" y="26" text-anchor="middle" fill="#f8fafc" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" font-weight="800">EXACT SUM</text>
+    <text x="258" y="26" text-anchor="end" fill="#fef08a" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" font-weight="800">★ 8</text>
+    <text x="12" y="52" fill="#f8fafc" font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11.5" font-weight="800">Swordsoul Grandmaster - Chixiao</text>
+    <text x="12" y="70" fill="#6ee7b7" font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11" font-weight="700">Enters any open MMZ or EMZ</text>
+  </g>
+
+  <!-- BOTTOM 2-COLUMN LEGALITY STRIP -->
+  <!-- Allowed -->
+  <g transform="translate(20, 144)">
+    <rect x="0" y="0" width="352" height="94" rx="10" fill="rgba(16, 185, 129, 0.1)" stroke="rgba(16, 185, 129, 0.45)" stroke-width="1.2"/>
+    <text x="14" y="22" fill="#6ee7b7" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" font-weight="800">✓ LEGAL SYNCHRO MATERIALS</text>
+    <text x="14" y="44" fill="#e2e8f0" font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11.5">• Face-up Main &amp; Extra Deck monsters with Levels</text>
+    <text x="14" y="63" fill="#e2e8f0" font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11.5">• Face-up Monster Tokens (e.g., Swordsoul Token)</text>
+    <text x="14" y="82" fill="#e2e8f0" font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11.5">• Exact sum only (4 + 4 = 8; cannot exceed Level)</text>
+  </g>
+
+  <!-- Not Allowed -->
+  <g transform="translate(388, 144)">
+    <rect x="0" y="0" width="352" height="94" rx="10" fill="rgba(244, 63, 94, 0.1)" stroke="rgba(244, 63, 94, 0.45)" stroke-width="1.2"/>
+    <text x="14" y="22" fill="#fda4af" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" font-weight="800">✕ ILLEGAL SYNCHRO MATERIALS</text>
+    <text x="14" y="44" fill="#e2e8f0" font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11.5">• Face-down monsters (Levels are hidden)</text>
+    <text x="14" y="63" fill="#e2e8f0" font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11.5">• Xyz Monsters (Ranks are not Levels)</text>
+    <text x="14" y="82" fill="#e2e8f0" font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11.5">• Link Monsters (Link Ratings are not Levels)</text>
+  </g>
+</svg>

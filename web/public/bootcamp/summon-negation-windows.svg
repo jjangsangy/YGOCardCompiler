@@ -1,0 +1,82 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 760 356" role="img" aria-labelledby="snw-title snw-desc">
+  <title id="snw-title">Summon Negation Windows: Inherent/Procedure vs. Activated Effect Summons</title>
+  <desc id="snw-desc">Two-track timeline contrasting summons outside a resolving Chain where the Summon Negation Window is open for Solemn Judgment (any summon) or Solemn Strike (Special Summons only) against summons inside a resolving Chain like Monster Reborn, Polymerization, Branded Fusion, or Tearlaments Scheiren where Solemn Warning stops all, Solemn Judgment stops Spell/Trap Cards, and Solemn Strike stops monster effects on the Chain, plus the Quick Synchro and Link CL1 versus CL2 rule.</desc>
+  <defs>
+    <linearGradient id="snw-bg" x1="0" y1="0" x2="760" y2="356" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#0b1120"/>
+      <stop offset="100%" stop-color="#070b14"/>
+    </linearGradient>
+    <pattern id="snw-grid" width="24" height="24" patternUnits="userSpaceOnUse">
+      <path d="M 24 0 L 0 0 0 24" fill="none" stroke="#1e293b" stroke-width="1" stroke-opacity="0.32"/>
+    </pattern>
+  </defs>
+
+  <rect x="1" y="1" width="758" height="354" rx="14" fill="url(#snw-bg)" stroke="#334155" stroke-width="1.5"/>
+  <rect x="2" y="2" width="756" height="352" rx="13" fill="url(#snw-grid)"/>
+
+  <!-- Header -->
+  <text x="20" y="28" fill="#f8fafc" font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="14" font-weight="800" letter-spacing="0.04em">SUMMON NEGATION WINDOWS: OUTSIDE vs. INSIDE A CHAIN</text>
+  <text x="740" y="27" text-anchor="end" fill="#94a3b8" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" font-weight="700">SOLEMN TIMING RULE</text>
+
+  <!-- Track 1: Outside a Resolving Chain (WINDOW OPEN) -->
+  <g transform="translate(20, 44)">
+    <rect x="0" y="0" width="720" height="106" rx="10" fill="#0f172a" stroke="#10b981" stroke-width="1.4"/>
+    <rect x="12" y="10" width="262" height="22" rx="5" fill="rgba(16, 185, 129, 0.16)" stroke="rgba(16, 185, 129, 0.45)" stroke-width="1"/>
+    <text x="143" y="25" text-anchor="middle" fill="#6ee7b7" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" font-weight="800">TRACK 1 · OUTSIDE A CHAIN (OPEN)</text>
+    <text x="286" y="25" fill="#94a3b8" font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11">Normal, Tribute, Flip, Synchro, Xyz, Link, Pendulum, Inherent</text>
+
+    <rect x="12" y="42" width="188" height="52" rx="7" fill="#1e293b" stroke="#334155" stroke-width="1"/>
+    <text x="22" y="61" fill="#f8fafc" font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11.5" font-weight="800">1. Attempt Summon</text>
+    <text x="22" y="79" fill="#94a3b8" font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11">Send materials / declare</text>
+
+    <line x1="202" y1="68" x2="220" y2="68" stroke="#10b981" stroke-width="2"/>
+    <polygon points="226,68 218,63 218,73" fill="#10b981"/>
+
+    <rect x="228" y="42" width="240" height="52" rx="7" fill="rgba(16, 185, 129, 0.14)" stroke="#10b981" stroke-width="1.3"/>
+    <text x="240" y="61" fill="#6ee7b7" font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11.5" font-weight="800">✓ Summon Negation Window</text>
+    <text x="240" y="79" fill="#e2e8f0" font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11">Judgment (any) / Strike (Special only)</text>
+
+    <line x1="470" y1="68" x2="488" y2="68" stroke="#10b981" stroke-width="2"/>
+    <polygon points="494,68 486,63 486,73" fill="#10b981"/>
+
+    <rect x="496" y="42" width="212" height="52" rx="7" fill="#1e293b" stroke="#334155" stroke-width="1"/>
+    <text x="506" y="61" fill="#fde68a" font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11.5" font-weight="800">If Negated:</text>
+    <text x="506" y="79" fill="#cbd5e1" font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11">Not on field / not properly summoned</text>
+  </g>
+
+  <!-- Track 2: Inside a Resolving Chain (NO WINDOW) -->
+  <g transform="translate(20, 162)">
+    <rect x="0" y="0" width="720" height="118" rx="10" fill="#0f172a" stroke="#f43f5e" stroke-width="1.4"/>
+    <rect x="12" y="10" width="286" height="22" rx="5" fill="rgba(244, 63, 94, 0.16)" stroke="rgba(244, 63, 94, 0.45)" stroke-width="1"/>
+    <text x="155" y="25" text-anchor="middle" fill="#fda4af" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" font-weight="800">TRACK 2 · INSIDE A CHAIN (CLOSED)</text>
+    <text x="310" y="25" fill="#94a3b8" font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11">Monster Reborn, Polymerization, Branded Fusion, Scheiren</text>
+
+    <rect x="12" y="42" width="250" height="64" rx="7" fill="rgba(245, 158, 11, 0.12)" stroke="#f59e0b" stroke-width="1.2"/>
+    <text x="22" y="60" fill="#fde68a" font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11.5" font-weight="800">1. Negate on the Chain Here</text>
+    <text x="22" y="77" fill="#e2e8f0" font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11">Warning stops all · Judgment (S/T)</text>
+    <text x="22" y="94" fill="#cbd5e1" font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11">Strike (monster) · Ash (Deck effects)</text>
+
+    <line x1="264" y1="74" x2="280" y2="74" stroke="#f43f5e" stroke-width="2"/>
+    <polygon points="286,74 278,69 278,79" fill="#f43f5e"/>
+
+    <rect x="288" y="42" width="212" height="64" rx="7" fill="rgba(244, 63, 94, 0.12)" stroke="rgba(244, 63, 94, 0.45)" stroke-width="1.2" stroke-dasharray="4 3"/>
+    <text x="298" y="65" fill="#fda4af" font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11.5" font-weight="800">✕ Summons Mid-Resolution</text>
+    <text x="298" y="84" fill="#cbd5e1" font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11">No activations mid-Chain!</text>
+
+    <line x1="502" y1="74" x2="518" y2="74" stroke="#64748b" stroke-width="2"/>
+    <polygon points="524,74 516,69 516,79" fill="#64748b"/>
+
+    <rect x="526" y="42" width="182" height="64" rx="7" fill="#1e293b" stroke="#334155" stroke-width="1"/>
+    <text x="538" y="65" fill="#f8fafc" font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11.5" font-weight="800">Already On Field</text>
+    <text x="538" y="84" fill="#94a3b8" font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11">Too late for Solemn Strike</text>
+  </g>
+
+  <!-- Bottom Strip: Quick Synchro / Link CL1 vs CL2+ Nuance -->
+  <g transform="translate(20, 292)">
+    <rect x="0" y="0" width="720" height="50" rx="8" fill="#0f172a" stroke="#6366f1" stroke-width="1.2"/>
+    <rect x="12" y="13" width="202" height="24" rx="5" fill="rgba(99, 102, 241, 0.16)" stroke="#6366f1" stroke-width="1"/>
+    <text x="113" y="29" text-anchor="middle" fill="#e0e7ff" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" font-weight="800">I:P MASQUERENA / FORMULA</text>
+    <text x="226" y="23" fill="#6ee7b7" font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11.5" font-weight="700">At CL1: Summons right after Chain ends → summon-negatable</text>
+    <text x="226" y="40" fill="#fda4af" font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11.5" font-weight="700">At CL2+: CL1 is still waiting on Chain → not summon-negatable</text>
+  </g>
+</svg>

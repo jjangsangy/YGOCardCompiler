@@ -3,6 +3,11 @@
   "private": true,
   "version": "0.1.0",
   "license": "AGPL-3.0-only",
+  "homepage": "https://ygocardcompiler.site",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/jjangsangy/YGOCardCompiler.git"
+  },
   "description": "YGOCardCompiler — Rust/WASM PSCT Syntax Highlighter, NER Disambiguator, Ruling Query Engine & 2D Duel Mechanic Visualizer",
   "type": "module",
   "scripts": {

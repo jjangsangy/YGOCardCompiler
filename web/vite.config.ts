@@ -413,6 +413,11 @@ function inlineCriticalHomeCssPlugin(): Plugin {
       for (const assetKey of inlinedAssetKeys) {
         delete bundle[assetKey];
       }
+      this.emitFile({
+        type: "asset",
+        fileName: "404.html",
+        source: html,
+      });
     },
   };
 }

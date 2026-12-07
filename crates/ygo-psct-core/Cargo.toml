@@ -3,6 +3,8 @@ name = "ygo-psct-core"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
+homepage.workspace = true
 description = "Pure-Rust Yu-Gi-Oh! PSCT compiler, NER disambiguator, requirement query engine, mechanic visualizer, and SVG card renderer"
 
 [lib]

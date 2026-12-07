@@ -1,0 +1,146 @@
+name: CI
+
+"on":
+  push:
+    branches:
+      - main
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+jobs:
+  lint:
+    name: Format, Clippy & Biome
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain, clippy, rustfmt & wasm32 target
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+          targets: wasm32-unknown-unknown
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Setup Biome
+        uses: biomejs/setup-biome@v2
+        with:
+          version: "2.5.15"
+
+      - name: Check Rust formatting
+        run: cargo fmt --all -- --check
+
+      - name: Run Clippy on workspace (all targets)
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Run Clippy on wasm32-unknown-unknown target
+        run: cargo clippy -p ygo-psct-wasm --target wasm32-unknown-unknown -- -D warnings
+
+      - name: Run Biome linter
+        run: biome lint --error-on-warnings .
+
+  build-and-test:
+    name: Sync Assets, WASM Build & Test Suite
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain & wasm32 target
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@v2
+
+      - name: Resolve wasm-bindgen version from Cargo.lock
+        id: versions
+        run: |
+          WASM_BINDGEN_VERSION=$(awk '/^name = "wasm-bindgen"$/{getline; gsub(/"/, "", $3); print $3; exit}' Cargo.lock)
+          if [ -z "$WASM_BINDGEN_VERSION" ]; then
+            echo "Failed to determine wasm-bindgen version from Cargo.lock" >&2
+            exit 1
+          fi
+          echo "wasm_bindgen=${WASM_BINDGEN_VERSION}" >> "$GITHUB_OUTPUT"
+
+      - name: Install cargo-nextest & wasm-bindgen-cli
+        uses: taiki-e/install-action@v2
+        with:
+          tool: nextest,wasm-bindgen-cli@${{ steps.versions.outputs.wasm_bindgen }}
+
+      - name: Install latest binaryen (wasm-opt)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release download --repo WebAssembly/binaryen --pattern 'binaryen-*-x86_64-linux.tar.gz' -D /tmp
+          tar -xzf /tmp/binaryen-*-x86_64-linux.tar.gz -C /tmp
+          sudo install -m 0755 /tmp/binaryen-*/bin/wasm-opt /usr/local/bin/wasm-opt
+          wasm-opt --version
+
+      - name: Fetch latest ProjectIgnis BabelCDB & EDOPro strings.conf (Distribution + DeltaBagooska)
+        run: |
+          mkdir -p data
+          curl -fsSL https://raw.githubusercontent.com/ProjectIgnis/BabelCDB/master/cards.cdb -o data/cards.cdb
+          curl -fsSL https://raw.githubusercontent.com/ProjectIgnis/Distribution/master/config/strings.conf -o data/strings.conf
+          curl -fsSL https://raw.githubusercontent.com/ProjectIgnis/DeltaBagooska/master/strings.conf -o data/strings-delta.conf
+
+      - name: Run sync-assets CLI & Automated Parser Gate
+        run: >
+          cargo run --release --bin sync-assets --
+          --cdb data/cards.cdb
+          --strings-conf data/strings.conf
+          --strings-delta data/strings-delta.conf
+          --output-dir web/public/data
+
+      - name: Install web dependencies
+        working-directory: web
+        run: bun install --frozen-lockfile
+
+      - name: Build optimized WASM module (wasm-release + wasm-opt)
+        working-directory: web
+        run: bun run build:wasm
+
+      - name: Generate WASM third-party licenses & build Vite frontend
+        working-directory: web
+        run: |
+          bun run licenses:wasm
+          bun run build
+
+      - name: Verify GitHub Pages deployment artifacts
+        run: |
+          test -s web/dist/index.html
+          test -s web/dist/404.html
+          cmp -s web/dist/index.html web/dist/404.html
+          grep -qx "ygocardcompiler.site" web/dist/CNAME
+          test -s web/dist/robots.txt
+          test -s web/dist/sitemap.xml
+          test -s web/dist/data/cards-index.bin
+          test -s web/dist/data/popularity.bin
+
+      - name: Run frontend test suite
+        run: bun test web/tests/
+
+      - name: Run Rust workspace test suite
+        run: >
+          cargo nextest run --workspace
+          --status-level fail --final-status-level fail
+          -E 'not test(tier1_cdb_engine_oracle_and_psct_cohort_invariants)'
+
+      - name: Check CDB oracle watermarks against live BabelCDB (advisory)
+        continue-on-error: true
+        run: >
+          cargo nextest run -p oracle-report
+          --status-level fail --final-status-level fail
+          -E 'binary(oracle_corpus) & test(tier1_cdb_engine_oracle_and_psct_cohort_invariants)'

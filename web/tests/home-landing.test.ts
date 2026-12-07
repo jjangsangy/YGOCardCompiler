@@ -2277,6 +2277,72 @@ describe("HTML-first Home page invariants (web/index.html + assets)", () => {
       /User-agent:\s*\*/i.test(robotsTxt) && /Allow:\s*\//i.test(robotsTxt),
       "web/public/robots.txt must declare User-agent: * and Allow: /",
     );
+    assert.ok(
+      /Sitemap:\s*https:\/\/ygocardcompiler\.site\/sitemap\.xml/i.test(
+        robotsTxt,
+      ),
+      "web/public/robots.txt must declare the ygocardcompiler.site sitemap URL",
+    );
+  });
+
+  it("ships GitHub Pages custom-domain config (CNAME, sitemap, canonical/OG URLs, and 404.html SPA fallback)", () => {
+    const cnamePath = path.join(WEB_DIR, "public/CNAME");
+    assert.ok(fs.existsSync(cnamePath), "web/public/CNAME must exist");
+    assert.equal(
+      fs.readFileSync(cnamePath, "utf8").trim(),
+      "ygocardcompiler.site",
+      "web/public/CNAME must pin ygocardcompiler.site",
+    );
+
+    const sitemapPath = path.join(WEB_DIR, "public/sitemap.xml");
+    assert.ok(
+      fs.existsSync(sitemapPath),
+      "web/public/sitemap.xml must exist",
+    );
+    const sitemapXml = fs.readFileSync(sitemapPath, "utf8");
+    for (const loc of [
+      "https://ygocardcompiler.site/",
+      "https://ygocardcompiler.site/browse",
+      "https://ygocardcompiler.site/bootcamp",
+      "https://ygocardcompiler.site/studio",
+    ]) {
+      assert.ok(
+        sitemapXml.includes(`<loc>${loc}</loc>`),
+        `sitemap.xml must include ${loc}`,
+      );
+    }
+
+    assert.ok(
+      html.includes('<link rel="canonical" href="https://ygocardcompiler.site/" />'),
+      "web/index.html must declare canonical URL for https://ygocardcompiler.site/",
+    );
+    assert.ok(
+      html.includes('property="og:url" content="https://ygocardcompiler.site/"') &&
+        html.includes(
+          "https://ygocardcompiler.site/images/home/effect-breakdown.webp",
+        ),
+      "web/index.html must declare OpenGraph URL and preview image on ygocardcompiler.site",
+    );
+
+    const distIndexPath = path.join(DIST_DIR, "index.html");
+    const dist404Path = path.join(DIST_DIR, "404.html");
+    const distCnamePath = path.join(DIST_DIR, "CNAME");
+    if (fs.existsSync(distIndexPath)) {
+      assert.ok(
+        fs.existsSync(dist404Path),
+        "web/dist/404.html must be emitted alongside web/dist/index.html for GitHub Pages SPA routing",
+      );
+      assert.equal(
+        fs.readFileSync(dist404Path, "utf8"),
+        fs.readFileSync(distIndexPath, "utf8"),
+        "web/dist/404.html must match built web/dist/index.html byte-for-byte",
+      );
+      assert.equal(
+        fs.readFileSync(distCnamePath, "utf8").trim(),
+        "ygocardcompiler.site",
+        "web/dist/CNAME must contain ygocardcompiler.site",
+      );
+    }
   });
 
   it("enforces thin SRP entrypoint and strict DRY + SRP boundaries (including Native CSS Nesting) with zero duplicated tokens, keyframes, loader/home selectors, or (media, selector, property) declarations between bundled web/home.css and web/styles.css", () => {

@@ -1,6 +1,9 @@
-name: Weekly Card & Art Ingestion Pipeline
+name: Sync Cards & Deploy to GitHub Pages
 
 "on":
+  push:
+    branches:
+      - main
   schedule:
     - cron: "0 6 * * 1" # Every Monday at 06:00 UTC
   workflow_dispatch:
@@ -10,8 +13,13 @@ permissions:
   pages: write
   id-token: write
 
+concurrency:
+  group: pages
+  cancel-in-progress: false
+
 jobs:
-  sync-and-deploy:
+  build:
+    name: Build Card Data, WASM & Static Site
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
@@ -22,45 +30,101 @@ jobs:
         with:
           targets: wasm32-unknown-unknown
 
-      - name: Fetch latest ProjectIgnis BabelCDB & EDOPro strings.conf (Distribution + DeltaBagooska)
-        run: |
-          mkdir -p data
-          curl -fsSL https://raw.githubusercontent.com/ProjectIgnis/BabelCDB/master/cards.cdb -o data/cards.cdb || true
-          curl -fsSL https://raw.githubusercontent.com/ProjectIgnis/Distribution/master/config/strings.conf -o data/strings.conf || true
-          curl -fsSL https://raw.githubusercontent.com/ProjectIgnis/DeltaBagooska/master/strings.conf -o data/strings-delta.conf || true
-
-      - name: Run sync-assets CLI & Automated Parser Gate
-        run: |
-          if [ -f data/strings.conf ]; then
-            cargo run --release --bin sync-assets -- --output-dir web/public/data --strings-conf data/strings.conf
-          else
-            cargo run --release --bin sync-assets -- --output-dir web/public/data
-          fi
-
-      - name: Run Ruling & Oracle Test Gate
-        run: cargo test --workspace
-
-      - name: Build Rust WASM Module (ygo-psct-wasm)
-        run: |
-          cargo install wasm-bindgen-cli --version 0.2.129 --bin wasm-bindgen --locked
-          cargo build -p ygo-psct-wasm --target wasm32-unknown-unknown --release
-          wasm-bindgen --target web --out-dir web/src/pkg target/wasm32-unknown-unknown/release/ygo_psct_wasm.wasm
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
 
       - name: Setup Bun
         uses: oven-sh/setup-bun@v2
 
-      - name: Build TypeScript + Vite Frontend with Bun
+      - name: Resolve wasm-bindgen version from Cargo.lock
+        id: versions
+        run: |
+          WASM_BINDGEN_VERSION=$(awk '/^name = "wasm-bindgen"$/{getline; gsub(/"/, "", $3); print $3; exit}' Cargo.lock)
+          if [ -z "$WASM_BINDGEN_VERSION" ]; then
+            echo "Failed to determine wasm-bindgen version from Cargo.lock" >&2
+            exit 1
+          fi
+          echo "wasm_bindgen=${WASM_BINDGEN_VERSION}" >> "$GITHUB_OUTPUT"
+
+      - name: Install cargo-nextest & wasm-bindgen-cli
+        uses: taiki-e/install-action@v2
+        with:
+          tool: nextest,wasm-bindgen-cli@${{ steps.versions.outputs.wasm_bindgen }}
+
+      - name: Install latest binaryen (wasm-opt)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release download --repo WebAssembly/binaryen --pattern 'binaryen-*-x86_64-linux.tar.gz' -D /tmp
+          tar -xzf /tmp/binaryen-*-x86_64-linux.tar.gz -C /tmp
+          sudo install -m 0755 /tmp/binaryen-*/bin/wasm-opt /usr/local/bin/wasm-opt
+          wasm-opt --version
+
+      - name: Fetch latest ProjectIgnis BabelCDB & EDOPro strings.conf (Distribution + DeltaBagooska)
+        run: |
+          mkdir -p data
+          curl -fsSL https://raw.githubusercontent.com/ProjectIgnis/BabelCDB/master/cards.cdb -o data/cards.cdb
+          curl -fsSL https://raw.githubusercontent.com/ProjectIgnis/Distribution/master/config/strings.conf -o data/strings.conf
+          curl -fsSL https://raw.githubusercontent.com/ProjectIgnis/DeltaBagooska/master/strings.conf -o data/strings-delta.conf
+
+      - name: Run sync-assets CLI & Automated Parser Gate
+        run: >
+          cargo run --release --bin sync-assets --
+          --cdb data/cards.cdb
+          --strings-conf data/strings.conf
+          --strings-delta data/strings-delta.conf
+          --output-dir web/public/data
+
+      - name: Install web dependencies
+        working-directory: web
+        run: bun install --frozen-lockfile
+
+      - name: Build optimized WASM module (wasm-release + wasm-opt)
+        working-directory: web
+        run: bun run build:wasm
+
+      - name: Generate WASM third-party licenses & build Vite frontend
         working-directory: web
         run: |
-          bun install --frozen-lockfile
           bun run licenses:wasm
           bun run build
+
+      - name: Verify GitHub Pages deployment artifacts
+        run: |
+          test -s web/dist/index.html
+          test -s web/dist/404.html
+          cmp -s web/dist/index.html web/dist/404.html
+          grep -qx "ygocardcompiler.site" web/dist/CNAME
+          test -s web/dist/robots.txt
+          test -s web/dist/sitemap.xml
+          test -s web/dist/data/cards-index.bin
+          test -s web/dist/data/popularity.bin
+
+      - name: Run frontend test gate
+        run: bun test web/tests/
+
+      - name: Run Rust test gate
+        run: >
+          cargo nextest run --workspace
+          --status-level fail --final-status-level fail
+          -E 'not test(tier1_cdb_engine_oracle_and_psct_cohort_invariants)'
+
+      - name: Setup GitHub Pages
+        uses: actions/configure-pages@v5
 
       - name: Upload GitHub Pages artifact
         uses: actions/upload-pages-artifact@v3
         with:
           path: web/dist
 
+  deploy:
+    name: Deploy to ygocardcompiler.site
+    needs: build
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
       - name: Deploy to GitHub Pages
         id: deployment
         uses: actions/deploy-pages@v4

@@ -1579,6 +1579,23 @@ pub fn compute_synthetic_popularity_ranks_with_flags(
     entries
 }
 
+/// Ensures the 24h-cached YGOPRODeck `misc=yes` payload (`data/ygo-misc-cache.json`) is populated
+/// when `allow_network` is true so both `sync_psct_cohorts` and `sync_popularity_sidecar_with_corpus`
+/// can read it on fresh checkouts/CI runners.
+pub fn ensure_ygo_misc_cache(ygo_misc_cache_path: &Path, allow_network: bool) {
+    if allow_network && !is_cache_file_fresh(ygo_misc_cache_path, MDM_CACHE_TTL_SECS) {
+        let url = "https://db.ygoprodeck.com/api/v7/cardinfo.php?misc=yes";
+        if let Some(bytes) = fetch_url_bytes(url) {
+            if serde_json::from_slice::<YgoMiscResponse>(&bytes).is_ok() {
+                if let Some(parent) = ygo_misc_cache_path.parent() {
+                    let _ = fs::create_dir_all(parent);
+                }
+                let _ = fs::write(ygo_misc_cache_path, &bytes);
+            }
+        }
+    }
+}
+
 /// Enriches `cards` with fallback release dates from `data/ygo-misc-cache.json` (`misc_info[0].tcg_date` / `ocg_date`)
 /// and deterministically classifies and persists `PsctCohort` onto every `CardData`.
 pub fn sync_psct_cohorts(
@@ -1982,17 +1999,7 @@ pub fn sync_popularity_sidecar_with_corpus(
         read_ym_cache_file(ym_cache_path)?
     };
 
-    if allow_network && !is_cache_file_fresh(ygo_misc_cache_path, MDM_CACHE_TTL_SECS) {
-        let url = "https://db.ygoprodeck.com/api/v7/cardinfo.php?misc=yes";
-        if let Some(bytes) = fetch_url_bytes(url) {
-            if serde_json::from_slice::<YgoMiscResponse>(&bytes).is_ok() {
-                if let Some(parent) = ygo_misc_cache_path.parent() {
-                    let _ = fs::create_dir_all(parent);
-                }
-                let _ = fs::write(ygo_misc_cache_path, &bytes);
-            }
-        }
-    }
+    ensure_ygo_misc_cache(ygo_misc_cache_path, allow_network);
 
     let mdm_entries = if mdm_cache_path.exists() {
         let raw = fs::read(mdm_cache_path)?;

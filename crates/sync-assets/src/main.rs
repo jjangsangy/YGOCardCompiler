@@ -4,10 +4,10 @@ mod pack;
 pub use crate::cdb::{load_cards_from_cdb, load_cdb_aliases};
 pub use crate::pack::{
     compute_card_content_hash, compute_synthetic_popularity_ranks,
-    compute_synthetic_popularity_ranks_with_flags, diff_and_migrate_cards, fetch_url_bytes,
-    is_valid_webp_container, pack_missing_artworks, parse_and_merge_mdm_meta_pages,
-    parse_and_merge_ym_pop_json, parse_mdm_meta_cache_json, parse_mdm_pop_ranks_json,
-    parse_ym_pop_cache_json, read_pack_slice, sync_popularity_sidecar,
+    compute_synthetic_popularity_ranks_with_flags, diff_and_migrate_cards, ensure_ygo_misc_cache,
+    fetch_url_bytes, is_valid_webp_container, pack_missing_artworks,
+    parse_and_merge_mdm_meta_pages, parse_and_merge_ym_pop_json, parse_mdm_meta_cache_json,
+    parse_mdm_pop_ranks_json, parse_ym_pop_cache_json, read_pack_slice, sync_popularity_sidecar,
     sync_popularity_sidecar_with_corpus, sync_psct_cohorts, sync_release_dates, verify_range_slice,
     AssetManifest, CachedMdmMetaEntry, CachedYmPopEntry, SyncDiffReport, YgoBanlistInfo,
     YgoCardMiscRow, YgoImageEntry, YgoMiscEntry, YgoMiscResponse, YgoPriceEntry,
@@ -182,11 +182,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         Path::new("data/mdm-release-cache.json"),
         allow_network,
     );
-    sync_psct_cohorts(
-        &mut cards,
-        &mut manifest,
-        Path::new("data/ygo-misc-cache.json"),
-    );
+    let ygo_misc_cache_path = Path::new("data/ygo-misc-cache.json");
+    ensure_ygo_misc_cache(ygo_misc_cache_path, allow_network);
+    sync_psct_cohorts(&mut cards, &mut manifest, ygo_misc_cache_path);
     let pop_ranked_count = sync_popularity_sidecar_with_corpus(
         &cards,
         &cdb_aliases,
@@ -194,7 +192,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         Path::new("data/mdm-pop-cache.json"),
         Path::new("data/mdm-meta-cache.json"),
         Path::new("data/ym-pop-cache.json"),
-        Path::new("data/ygo-misc-cache.json"),
+        ygo_misc_cache_path,
         allow_network,
     )
     .unwrap_or(0);

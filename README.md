@@ -8,29 +8,17 @@
   Interactive Yu-Gi-Oh! card effect analyzer, ruling query engine, 2D duel mechanic visualizer, archetype explorer, and Duelist Bootcamp built in Rust &amp; WebAssembly.
 </p>
 
-<p align="center">
-  <a href="https://ygocardcompiler.site">
-    <img src="https://img.shields.io/badge/Live%20Site-ygocardcompiler.site-0ea5e9?style=flat-square&logo=googlechrome&logoColor=white" alt="Live Site: ygocardcompiler.site" />
-  </a>
-  <a href="https://github.com/jjangsangy/YGOCardCompiler/actions/workflows/ci.yml">
-    <img src="https://img.shields.io/github/actions/workflow/status/jjangsangy/YGOCardCompiler/ci.yml?branch=main&label=CI&style=flat-square&logo=githubactions&logoColor=white" alt="CI Status" />
-  </a>
-  <a href="https://github.com/jjangsangy/YGOCardCompiler/actions/workflows/sync-cards.yml">
-    <img src="https://img.shields.io/github/actions/workflow/status/jjangsangy/YGOCardCompiler/sync-cards.yml?branch=main&label=Pages%20Deploy&style=flat-square&logo=githubpages&logoColor=white" alt="Pages Deployment Status" />
-  </a>
-  <a href="./LICENSE">
-    <img src="https://img.shields.io/badge/License-AGPL--3.0--only-2563eb?style=flat-square" alt="License: AGPL-3.0-only" />
-  </a>
-  <a href="./rust-toolchain.toml">
-    <img src="https://img.shields.io/badge/Rust-1.100.1-f74c00?style=flat-square&logo=rust&logoColor=white" alt="Rust 1.100.1" />
-  </a>
-  <a href="./crates/ygo-psct-wasm">
-    <img src="https://img.shields.io/badge/WASM-Dioxus%200.7-654ff0?style=flat-square&logo=webassembly&logoColor=white" alt="WebAssembly with Dioxus 0.7" />
-  </a>
-  <a href="https://ygocardcompiler.site/browse">
-    <img src="https://img.shields.io/badge/Card%20Corpus-14%2C139%20cards%20%C2%B7%20730%20archetypes-10b981?style=flat-square" alt="Card Corpus: 14,139 cards and 730 archetypes" />
-  </a>
-</p>
+<div align="center">
+
+[![Live Site: ygocardcompiler.site](https://img.shields.io/badge/Live%20Site-ygocardcompiler.site-0ea5e9.svg?style=flat-square&logo=googlechrome&logoColor=white)](https://ygocardcompiler.site)
+[![CI Status](https://img.shields.io/github/actions/workflow/status/jjangsangy/YGOCardCompiler/ci.yml.svg?branch=main&label=CI&style=flat-square&logo=githubactions&logoColor=white)](https://github.com/jjangsangy/YGOCardCompiler/actions/workflows/ci.yml)
+[![Pages Deployment Status](https://img.shields.io/github/actions/workflow/status/jjangsangy/YGOCardCompiler/sync-cards.yml.svg?branch=main&label=Pages%20Deploy&style=flat-square&logo=githubpages&logoColor=white)](https://github.com/jjangsangy/YGOCardCompiler/actions/workflows/sync-cards.yml)
+[![License: AGPL-3.0-only](https://img.shields.io/badge/License-AGPL--3.0--only-2563eb.svg?style=flat-square)](./LICENSE)
+[![Rust 1.100.1](https://img.shields.io/badge/Rust-1.100.1-f74c00.svg?style=flat-square&logo=rust&logoColor=white)](./rust-toolchain.toml)
+[![WebAssembly with Dioxus 0.7](https://img.shields.io/badge/WASM-Dioxus%200.7-654ff0.svg?style=flat-square&logo=webassembly&logoColor=white)](./crates/ygo-psct-wasm)
+[![Card Corpus: 14,139 cards · 730 archetypes](https://img.shields.io/badge/Card%20Corpus-14%2C139%20cards%20%C2%B7%20730%20archetypes-10b981.svg?style=flat-square)](https://ygocardcompiler.site/browse)
+
+</div>
 
 <p align="center">
   <a href="https://ygocardcompiler.site">

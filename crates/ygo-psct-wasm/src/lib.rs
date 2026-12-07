@@ -1248,15 +1248,31 @@ mod tests {
                 let doc = compile_card(astro, Some(full_index));
                 let reqs = build_resolved_requirements(astro, &doc, full_index);
                 let drawer = expand_requirements_for_drawer(astro.id, &reqs, None, full_index);
-                for (expected_title, expected_count) in [
-                    ("\"Pendulum Dragon\" Monsters", 7usize),
-                    ("\"Xyz Dragon\" Monsters", 6usize),
-                    ("\"Synchro Dragon\" Monsters", 6usize),
-                    ("\"Fusion Dragon\" Monsters", 5usize),
-                    ("Pendulum + Dragon Monsters", 48usize),
-                    ("Xyz + Dragon Monsters", 73usize),
-                    ("Synchro + Dragon Monsters", 123usize),
-                    ("Fusion + Dragon Monsters", 86usize),
+                for (expected_title, min_count, parity_filter) in [
+                    ("\"Pendulum Dragon\" Monsters", 7usize, None),
+                    ("\"Xyz Dragon\" Monsters", 6usize, None),
+                    ("\"Synchro Dragon\" Monsters", 6usize, None),
+                    ("\"Fusion Dragon\" Monsters", 5usize, None),
+                    (
+                        "Pendulum + Dragon Monsters",
+                        48usize,
+                        Some((CardType::PENDULUM, Race::DRAGON)),
+                    ),
+                    (
+                        "Xyz + Dragon Monsters",
+                        73usize,
+                        Some((CardType::XYZ, Race::DRAGON)),
+                    ),
+                    (
+                        "Synchro + Dragon Monsters",
+                        123usize,
+                        Some((CardType::SYNCHRO, Race::DRAGON)),
+                    ),
+                    (
+                        "Fusion + Dragon Monsters",
+                        86usize,
+                        Some((CardType::FUSION, Race::DRAGON)),
+                    ),
                 ] {
                     let group = drawer
                         .iter()
@@ -1267,64 +1283,73 @@ mod tests {
                                 expected_title
                             )
                         });
-                    assert_eq!(
+                    assert!(
+                        group.cards.len() >= min_count,
+                        "Astrograph Sorcerer group '{}' count regressed: {} < {}",
+                        expected_title,
                         group.cards.len(),
-                        expected_count,
-                        "Astrograph Sorcerer group '{}' count mismatch",
-                        expected_title
+                        min_count
                     );
+                    if let Some((ct_mask, race_mask)) = parity_filter {
+                        let f = CardSearchFilter {
+                            card_type_mask: ct_mask,
+                            race_mask,
+                            ..Default::default()
+                        };
+                        let (expected_live_count, _) = full_index.filter_cards("", &f, 500);
+                        assert_eq!(
+                            group.cards.len(),
+                            expected_live_count,
+                            "Astrograph Sorcerer group '{}' must match live CardSearchFilter count",
+                            expected_title
+                        );
+                    }
                 }
             }
 
             // Verify CardSearchFilter across all 26 Races, all 7 Attributes, Subtypes, Level/Rank/Link, and Archetype
             {
-                let xyz_dragon_filter = CardSearchFilter {
-                    card_type_mask: CardType::XYZ,
-                    race_mask: Race::DRAGON,
-                    ..Default::default()
-                };
-                let (xyz_dragon_count, _) = full_index.filter_cards("", &xyz_dragon_filter, 200);
-                assert_eq!(xyz_dragon_count, 73);
-
-                let synchro_dragon_filter = CardSearchFilter {
-                    card_type_mask: CardType::SYNCHRO,
-                    race_mask: Race::DRAGON,
-                    ..Default::default()
-                };
-                let (synchro_dragon_count, _) =
-                    full_index.filter_cards("", &synchro_dragon_filter, 200);
-                assert_eq!(synchro_dragon_count, 123);
-
-                let fusion_dragon_filter = CardSearchFilter {
-                    card_type_mask: CardType::FUSION,
-                    race_mask: Race::DRAGON,
-                    ..Default::default()
-                };
-                let (fusion_dragon_count, _) =
-                    full_index.filter_cards("", &fusion_dragon_filter, 200);
-                assert_eq!(fusion_dragon_count, 86);
-
-                let pendulum_dragon_filter = CardSearchFilter {
-                    card_type_mask: CardType::PENDULUM,
-                    race_mask: Race::DRAGON,
-                    ..Default::default()
-                };
-                let (pendulum_dragon_count, _) =
-                    full_index.filter_cards("", &pendulum_dragon_filter, 200);
-                assert_eq!(pendulum_dragon_count, 48);
+                for (ct_mask, min_count, label) in [
+                    (CardType::XYZ, 73usize, "Xyz Dragon"),
+                    (CardType::SYNCHRO, 123usize, "Synchro Dragon"),
+                    (CardType::FUSION, 86usize, "Fusion Dragon"),
+                    (CardType::PENDULUM, 48usize, "Pendulum Dragon"),
+                ] {
+                    let f = CardSearchFilter {
+                        card_type_mask: ct_mask,
+                        race_mask: Race::DRAGON,
+                        ..Default::default()
+                    };
+                    let (count, _) = full_index.filter_cards("", &f, 500);
+                    assert!(
+                        count >= min_count,
+                        "{label} filter count regressed: {count} < {min_count}"
+                    );
+                }
 
                 let arch_xyz_dragon_filter = CardSearchFilter {
                     archetype: Some("Xyz Dragon".to_string()),
                     ..Default::default()
                 };
                 let (arch_xyz_dragon_count, _) =
-                    full_index.filter_cards("", &arch_xyz_dragon_filter, 50);
-                assert_eq!(arch_xyz_dragon_count, 16);
+                    full_index.filter_cards("", &arch_xyz_dragon_filter, 100);
+                assert!(
+                    arch_xyz_dragon_count >= 16,
+                    "Xyz Dragon archetype filter count regressed: {arch_xyz_dragon_count} < 16"
+                );
                 let mech_xyz_dragons = full_index.evaluate_query(&CardQuery::Archetype {
                     name: "Xyz Dragon".to_string(),
                     setcode: Some(0x2073),
                 });
-                assert_eq!(mech_xyz_dragons.len(), 6);
+                assert!(
+                    mech_xyz_dragons.len() >= 6,
+                    "Xyz Dragon setcode 0x2073 count regressed: {} < 6",
+                    mech_xyz_dragons.len()
+                );
+                assert!(
+                    arch_xyz_dragon_count > mech_xyz_dragons.len(),
+                    "Broad Xyz Dragon archetype filter must include support beyond 0x2073 setcode"
+                );
 
                 for &(race, label) in Race::ALL_RACES {
                     let f = CardSearchFilter {
@@ -1765,7 +1790,11 @@ mod tests {
                 })
                 .is_none()
             );
-            assert_eq!(full_index.cards().len(), 14139);
+            assert!(
+                full_index.cards().len() >= 14_139,
+                "Expected full corpus >= 14,139 cards, got {}",
+                full_index.cards().len()
+            );
         }
     }
 

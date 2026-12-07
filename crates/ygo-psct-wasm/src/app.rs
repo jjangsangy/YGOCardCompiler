@@ -262,68 +262,75 @@ impl FromStr for RequirementPresetKey {
     }
 }
 
-/// Typed application routes powered by Dioxus Router (`#[derive(Routable)]`).
-// Dioxus 0.7's `Routable` derive expansion triggers `unreachable_code` on Rust 1.100+.
+// Dioxus 0.7's `Routable` derive expands into sibling `impl` blocks outside the enum item,
+// which trigger `unreachable_code` on Rust 1.100+; keep the allow scoped strictly to this submodule.
 #[allow(unreachable_code)]
-#[derive(Routable, Clone, PartialEq, Eq, Debug)]
-#[rustfmt::skip]
-pub enum Route {
-    #[layout(AppShell)]
-        #[route("/?:q")]
-        Home {
-            q: String,
-        },
-        #[route("/browse?:q&:page")]
-        Browse {
-            q: String,
-            page: usize,
-        },
-        #[route("/card/:card_id?:q")]
-        Card {
-            card_id: u32,
-            q: String,
-        },
-        #[route("/card/:card_id/matches/:preset?:q")]
-        CardMatchesPreset {
-            card_id: u32,
-            preset: RequirementPresetKey,
-            q: String,
-        },
-        #[route("/card/:card_id/:tab?:q")]
-        CardTab {
-            card_id: u32,
-            tab: WorkspaceTab,
-            q: String,
-        },
-        #[route("/studio?:q")]
-        Studio {
-            q: String,
-        },
-        #[route("/studio/:preset?:q")]
-        StudioPreset {
-            preset: SandboxPresetKey,
-            q: String,
-        },
-        #[route("/bootcamp?:q")]
-        Bootcamp {
-            q: String,
-        },
-        #[route("/bootcamp/:chapter?:q")]
-        BootcampChapter {
-            chapter: BootcampChapterKey,
-            q: String,
-        },
-        #[route("/bootcamp/:chapter/:lesson?:q")]
-        BootcampLesson {
-            chapter: BootcampChapterKey,
-            lesson: String,
-            q: String,
-        },
-        #[route("/:..segments")]
-        NotFound {
-            segments: Vec<String>,
-        },
+mod route_def {
+    use super::*;
+
+    /// Typed application routes powered by Dioxus Router (`#[derive(Routable)]`).
+    #[derive(Routable, Clone, PartialEq, Eq, Debug)]
+    #[rustfmt::skip]
+    pub enum Route {
+        #[layout(AppShell)]
+            #[route("/?:q")]
+            Home {
+                q: String,
+            },
+            #[route("/browse?:q&:page")]
+            Browse {
+                q: String,
+                page: usize,
+            },
+            #[route("/card/:card_id?:q")]
+            Card {
+                card_id: u32,
+                q: String,
+            },
+            #[route("/card/:card_id/matches/:preset?:q")]
+            CardMatchesPreset {
+                card_id: u32,
+                preset: RequirementPresetKey,
+                q: String,
+            },
+            #[route("/card/:card_id/:tab?:q")]
+            CardTab {
+                card_id: u32,
+                tab: WorkspaceTab,
+                q: String,
+            },
+            #[route("/studio?:q")]
+            Studio {
+                q: String,
+            },
+            #[route("/studio/:preset?:q")]
+            StudioPreset {
+                preset: SandboxPresetKey,
+                q: String,
+            },
+            #[route("/bootcamp?:q")]
+            Bootcamp {
+                q: String,
+            },
+            #[route("/bootcamp/:chapter?:q")]
+            BootcampChapter {
+                chapter: BootcampChapterKey,
+                q: String,
+            },
+            #[route("/bootcamp/:chapter/:lesson?:q")]
+            BootcampLesson {
+                chapter: BootcampChapterKey,
+                lesson: String,
+                q: String,
+            },
+            #[route("/:..segments")]
+            NotFound {
+                segments: Vec<String>,
+            },
+    }
 }
+
+pub use route_def::Route;
 
 impl Route {
     pub fn search_query(&self) -> &str {

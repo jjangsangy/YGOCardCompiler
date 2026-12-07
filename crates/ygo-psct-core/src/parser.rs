@@ -6298,7 +6298,7 @@ fn enrich_resolution_semantics(
                 || sub_chunk
                     .subject
                     .head_span
-                    .is_some_and(&np_starts_with_singular_one)
+                    .is_some_and(np_starts_with_singular_one)
                 || sub_chunk
                     .predicates
                     .iter()
@@ -6552,7 +6552,7 @@ fn enrich_resolution_semantics(
                             &["this", "face-up", "card", "is", "unaffected"],
                             &["this", "link", "summoned", "card", "is", "unaffected"],
                         ])
-                        || sub_chunk.subject.head_span.is_some_and(&np_is_this_card)
+                        || sub_chunk.subject.head_span.is_some_and(np_is_this_card)
                         || sub_chunk
                             .predicates
                             .iter()

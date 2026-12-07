@@ -4,6 +4,30 @@ import path from "node:path";
 import { describe, it } from "node:test";
 import { fileURLToPath } from "node:url";
 import {
+  ANIMATED_SCREENSHOT_BUDGETS,
+  applyScrollAndSelection,
+  buildAnimatedAvifArgs,
+  buildAnimatedWebpArgs,
+  buildFrameTimestamps,
+  buildSvgNormalizeSmilExpression,
+  buildSvgScrubExpression,
+  buildTargetUrl,
+  DEFAULT_BASE_URL,
+  DEFAULT_SESSION_NAME,
+  formatSummaryTable,
+  getCaptureDprForShot,
+  getExpectedAnimatedFrameDurations,
+  getExpectedOutputFiles,
+  getVariantsForShot,
+  HOME_SCREENSHOT_MANIFEST,
+  parseCliArgs,
+  parseImageDimensionsFromFfprobe,
+  REQUIRED_BINARIES,
+  SCREENSHOT_BUDGETS,
+  selectShots,
+  WIDE_HIDPI_STEMS,
+} from "../scripts/generate-home-screenshots.ts";
+import {
   buildBrowseSearchUrl,
   extractInternalSpaHref,
   fallbackPictureAvifToWebp,
@@ -38,12 +62,12 @@ const EXPECTED_SCREENSHOT_STEMS = [
   "archetype-explorer",
   "card-browser",
   "custom-studio",
+  "duelist-bootcamp",
+  "duelist-bootcamp-lesson",
 ] as const;
 
-const WIDE_HIDPI_SCREENSHOT_STEMS = new Set<string>([
-  "effect-breakdown",
-  "card-browser",
-]);
+const WIDE_HIDPI_SCREENSHOT_STEMS = new Set<string>(["effect-breakdown"]);
+const ANIMATED_SCREENSHOT_STEMS = new Set<string>(["board-playthrough"]);
 
 const MAX_AVIF_BYTES = 135 * 1024;
 const MAX_WEBP_BYTES = 180 * 1024;
@@ -51,6 +75,15 @@ const MAX_3200W_AVIF_BYTES = 290 * 1024;
 const MAX_3200W_WEBP_BYTES = 460 * 1024;
 const MAX_800W_AVIF_BYTES = 50 * 1024;
 const MAX_800W_WEBP_BYTES = 75 * 1024;
+const MAX_ANIMATED_800W_AVIF_BYTES = 110 * 1024;
+const MAX_ANIMATED_800W_WEBP_BYTES = 130 * 1024;
+const MAX_ANIMATED_1600W_AVIF_BYTES = 220 * 1024;
+const MAX_ANIMATED_1600W_WEBP_BYTES = 280 * 1024;
+const EXPECTED_ANIMATED_FRAME_COUNT = 69;
+const EXPECTED_ANIMATED_AVIF_TIMESCALE = 60;
+const EXPECTED_ANIMATED_WEBP_FRAME_DURATION_MS = 17;
+const MIN_ANIMATED_FRAME_DURATION_MS = 16;
+const MAX_ANIMATED_FRAME_DURATION_MS = 17;
 
 const SERIES10_FONT_FAMILIES = [
   "MatrixRegularSmallCaps",
@@ -153,11 +186,17 @@ interface DecodedImageHeader {
   format: string;
   width: number;
   height: number;
+  isAnimated: boolean;
+  frameCount: number;
+  loopCount?: number;
+  timescale?: number;
+  sampleDeltas?: number[];
+  frameDurationsMs: number[];
 }
 
 /**
  * Parses a WebP container (`RIFF` + `WEBP` + `VP8 ` / `VP8L` / `VP8X`)
- * directly from raw bytes and extracts exact pixel dimensions.
+ * directly from raw bytes and extracts exact pixel dimensions and animation metadata.
  */
 function parseWebpHeaderAndDimensions(buf: Buffer): DecodedImageHeader {
   assert.ok(buf.byteLength >= 30, `WebP buffer too small: ${buf.byteLength}`);
@@ -184,7 +223,14 @@ function parseWebpHeaderAndDimensions(buf: Buffer): DecodedImageHeader {
     assert.equal(buf[25], 0x2a, "VP8 sync byte 2 mismatch");
     const width = buf.readUInt16LE(26) & 0x3fff;
     const height = buf.readUInt16LE(28) & 0x3fff;
-    return { format: "VP8 ", width, height };
+    return {
+      format: "VP8 ",
+      width,
+      height,
+      isAnimated: false,
+      frameCount: 1,
+      frameDurationsMs: [],
+    };
   }
 
   if (chunkFourCc === "VP8L") {
@@ -193,14 +239,60 @@ function parseWebpHeaderAndDimensions(buf: Buffer): DecodedImageHeader {
     const bits = buf.readUInt32LE(21);
     const width = (bits & 0x3fff) + 1;
     const height = ((bits >>> 14) & 0x3fff) + 1;
-    return { format: "VP8L", width, height };
+    return {
+      format: "VP8L",
+      width,
+      height,
+      isAnimated: false,
+      frameCount: 1,
+      frameDurationsMs: [],
+    };
   }
 
   if (chunkFourCc === "VP8X") {
-    // Extended VP8X header: 24-bit LE canvas width-1 at bytes 24..27, height-1 at 27..30.
+    // Extended VP8X header: flags at byte 20 (bit 0x02 = Animation),
+    // 24-bit LE canvas width-1 at bytes 24..27, height-1 at 27..30.
+    const vp8xFlags = buf[20];
+    const hasAnimationBit = (vp8xFlags & 0x02) !== 0;
     const width = (buf[24] | (buf[25] << 8) | (buf[26] << 16)) + 1;
     const height = (buf[27] | (buf[28] << 8) | (buf[29] << 16)) + 1;
-    return { format: "VP8X", width, height };
+
+    let loopCount: number | undefined;
+    const anmfDurationsMs: number[] = [];
+    let offset = 12;
+    while (offset + 8 <= buf.byteLength) {
+      const id = buf.subarray(offset, offset + 4).toString("ascii");
+      const size = buf.readUInt32LE(offset + 4);
+      const payloadStart = offset + 8;
+      assert.ok(
+        payloadStart + size <= buf.byteLength,
+        `Truncated WebP chunk "${id}" at offset ${offset}`,
+      );
+      if (id === "ANIM") {
+        assert.ok(size >= 6, `WebP ANIM chunk too small: ${size}`);
+        loopCount = buf.readUInt16LE(payloadStart + 4);
+      } else if (id === "ANMF") {
+        assert.ok(size >= 16, `WebP ANMF chunk too small: ${size}`);
+        // ANMF payload bytes 12..14 store 24-bit LE frame duration in ms
+        const durationMs =
+          buf[payloadStart + 12] |
+          (buf[payloadStart + 13] << 8) |
+          (buf[payloadStart + 14] << 16);
+        anmfDurationsMs.push(durationMs);
+      }
+      offset = payloadStart + size + (size % 2);
+    }
+
+    const isAnimated = hasAnimationBit && anmfDurationsMs.length >= 2;
+    return {
+      format: "VP8X",
+      width,
+      height,
+      isAnimated,
+      frameCount: isAnimated ? anmfDurationsMs.length : 1,
+      loopCount,
+      frameDurationsMs: isAnimated ? anmfDurationsMs : [],
+    };
   }
 
   assert.fail(`Unsupported or invalid WebP chunk FourCC: "${chunkFourCc}"`);
@@ -284,7 +376,109 @@ function parseAvifHeaderAndDimensions(buf: Buffer): DecodedImageHeader {
   // `ispe` FullBox: 4 bytes version/flags, 4 bytes BE width, 4 bytes BE height.
   const width = buf.readUInt32BE(ispe.dataStart + 4);
   const height = buf.readUInt32BE(ispe.dataStart + 8);
-  return { format: `ftyp:${majorBrand}`, width, height };
+
+  const hasAvisBrand =
+    majorBrand === "avis" || compatibleBrands.includes("avis");
+  let frameCount = 1;
+  let loopCount: number | undefined;
+  let avifTimescale: number | undefined;
+  let avifSampleDeltas: number[] = [];
+  let frameDurationsMs: number[] = [];
+  const moov = topBoxes.find((b) => b.type === "moov");
+  if (moov) {
+    const moovChildren = readIsoBoxes(buf, moov.dataStart, moov.end);
+    for (const trak of moovChildren.filter((b) => b.type === "trak")) {
+      const trakChildren = readIsoBoxes(buf, trak.dataStart, trak.end);
+      const edts = trakChildren.find((b) => b.type === "edts");
+      if (edts) {
+        const edtsChildren = readIsoBoxes(buf, edts.dataStart, edts.end);
+        const elst = edtsChildren.find((b) => b.type === "elst");
+        if (elst && elst.end - elst.dataStart >= 4) {
+          const flags = buf.readUInt32BE(elst.dataStart) & 0x00ff_ffff;
+          // MIAF / AVIF image sequences set elst flags bit 0 (0x01) for infinite repetition
+          if ((flags & 0x01) === 1) {
+            loopCount = 0;
+          }
+        }
+      }
+      const mdia = trakChildren.find((b) => b.type === "mdia");
+      if (!mdia) continue;
+      const mdiaChildren = readIsoBoxes(buf, mdia.dataStart, mdia.end);
+      let timescale = 0;
+      const mdhd = mdiaChildren.find((b) => b.type === "mdhd");
+      if (mdhd && mdhd.end - mdhd.dataStart >= 4) {
+        const version = buf[mdhd.dataStart];
+        if (version === 0) {
+          assert.ok(
+            mdhd.end - mdhd.dataStart >= 20,
+            "AVIF mdhd v0 box must be at least 20 bytes",
+          );
+          timescale = buf.readUInt32BE(mdhd.dataStart + 12);
+        } else if (version === 1) {
+          assert.ok(
+            mdhd.end - mdhd.dataStart >= 32,
+            "AVIF mdhd v1 box must be at least 32 bytes",
+          );
+          timescale = buf.readUInt32BE(mdhd.dataStart + 20);
+        }
+      }
+
+      const minf = mdiaChildren.find((b) => b.type === "minf");
+      if (!minf) continue;
+      const minfChildren = readIsoBoxes(buf, minf.dataStart, minf.end);
+      const stbl = minfChildren.find((b) => b.type === "stbl");
+      if (!stbl) continue;
+      const stblChildren = readIsoBoxes(buf, stbl.dataStart, stbl.end);
+
+      const trackDurationsMs: number[] = [];
+      const trackSampleDeltas: number[] = [];
+      const stts = stblChildren.find((b) => b.type === "stts");
+      if (stts && timescale > 0 && stts.end - stts.dataStart >= 8) {
+        // `stts` FullBox: 4 bytes version/flags, 4 bytes entry_count,
+        // then entry_count * (4 bytes sample_count + 4 bytes sample_delta)
+        const entryCount = buf.readUInt32BE(stts.dataStart + 4);
+        assert.ok(
+          stts.dataStart + 8 + entryCount * 8 <= stts.end,
+          `AVIF stts box truncated for ${entryCount} entries`,
+        );
+        for (let i = 0; i < entryCount; i++) {
+          const entryOffset = stts.dataStart + 8 + i * 8;
+          const runCount = buf.readUInt32BE(entryOffset);
+          const sampleDelta = buf.readUInt32BE(entryOffset + 4);
+          const durationMs = Math.round((sampleDelta * 1000) / timescale);
+          for (let j = 0; j < runCount; j++) {
+            trackSampleDeltas.push(sampleDelta);
+            trackDurationsMs.push(durationMs);
+          }
+        }
+      }
+
+      const stsz = stblChildren.find((b) => b.type === "stsz");
+      if (stsz && stsz.end - stsz.dataStart >= 12) {
+        // `stsz` FullBox: 4 bytes version/flags, 4 bytes sample_size, 4 bytes BE sample_count
+        const sampleCount = buf.readUInt32BE(stsz.dataStart + 8);
+        if (sampleCount > frameCount) {
+          frameCount = sampleCount;
+          avifTimescale = timescale;
+          avifSampleDeltas = trackSampleDeltas;
+          frameDurationsMs = trackDurationsMs;
+        }
+      }
+    }
+  }
+
+  const isAnimated = hasAvisBrand && frameCount >= 2;
+  return {
+    format: `ftyp:${majorBrand}`,
+    width,
+    height,
+    isAnimated,
+    frameCount: isAnimated ? frameCount : 1,
+    loopCount,
+    timescale: isAnimated ? avifTimescale : undefined,
+    sampleDeltas: isAnimated ? avifSampleDeltas : undefined,
+    frameDurationsMs: isAnimated ? frameDurationsMs : [],
+  };
 }
 
 describe("home-bridge routing helpers", () => {
@@ -559,14 +753,14 @@ describe("home-bridge routing helpers", () => {
     // 7. Multi-candidate responsive 800w/1600w/3200w srcset fallback preserves WebP srcset
     const responsive = createMockPicture({
       currentSrc:
-        "http://127.0.0.1:18766/images/home/card-browser-3200w.avif",
-      imgSrc: "/images/home/card-browser.webp",
+        "http://127.0.0.1:18766/images/home/effect-breakdown-3200w.avif",
+      imgSrc: "/images/home/effect-breakdown.webp",
       imgSrcset:
-        "/images/home/card-browser-800w.webp 800w, /images/home/card-browser.webp 1600w, /images/home/card-browser-3200w.webp 3200w",
+        "/images/home/effect-breakdown-800w.webp 800w, /images/home/effect-breakdown.webp 1600w, /images/home/effect-breakdown-3200w.webp 3200w",
       sources: [
         {
           srcset:
-            "/images/home/card-browser-800w.avif 800w, /images/home/card-browser.avif 1600w, /images/home/card-browser-3200w.avif 3200w",
+            "/images/home/effect-breakdown-800w.avif 800w, /images/home/effect-breakdown.avif 1600w, /images/home/effect-breakdown-3200w.avif 3200w",
         },
       ],
     });
@@ -575,9 +769,9 @@ describe("home-bridge routing helpers", () => {
     assert.deepEqual(responsive.setAttrCalls, [
       [
         "srcset",
-        "/images/home/card-browser-800w.webp 800w, /images/home/card-browser.webp 1600w, /images/home/card-browser-3200w.webp 3200w",
+        "/images/home/effect-breakdown-800w.webp 800w, /images/home/effect-breakdown.webp 1600w, /images/home/effect-breakdown-3200w.webp 3200w",
       ],
-      ["src", "/images/home/card-browser.webp"],
+      ["src", "/images/home/effect-breakdown.webp"],
     ]);
   });
 });
@@ -829,8 +1023,8 @@ describe("HTML-first Home page invariants (web/index.html + assets)", () => {
       .split(/\s+/)
       .filter(Boolean).length;
     assert.ok(
-      featureMarketingWordCount <= 235,
-      `Expected concise hero + feature copy (<= 235 words), got ${featureMarketingWordCount} words`,
+      featureMarketingWordCount <= 260,
+      `Expected concise hero + feature copy (<= 260 words), got ${featureMarketingWordCount} words`,
     );
 
     const totalHomeWordCount = stripHtmlTags(homeWithoutHiddenMarquee)
@@ -1143,7 +1337,303 @@ describe("HTML-first Home page invariants (web/index.html + assets)", () => {
     );
   });
 
-  it("ships all 6 crisp responsive 800x450 + 1600x900 (+ 3200x1800 HiDPI for wide spotlight stages) AVIF + WebP <picture> screenshots under compact file-size budgets with strict fallback contracts and runtime recovery", () => {
+  it("uses strict alternating side-by-side split-rail rows across all 7 feature chapters (including Card Browser & Duelist Bootcamp) with zero spotlight classes, accurate alt texts, left-aligned chapter CTA, mobile full-width CTA, /bootcamp SPA CTA, and hero marquee entry", () => {
+    const ch05Idx = html.indexOf('id="home-ch-05"');
+    const ch06Idx = html.indexOf('id="home-ch-06"');
+    const ch06LessonIdx = html.indexOf('id="home-ch-06-lesson"');
+    const honestyIdx = html.indexOf('id="home-how-it-works"');
+    assert.ok(
+      ch05Idx !== -1 &&
+        ch06Idx > ch05Idx &&
+        ch06LessonIdx > ch06Idx &&
+        honestyIdx > ch06LessonIdx,
+      "#home-ch-06 (Bootcamp Overview) and #home-ch-06-lesson (Interactive Lessons) must sit on two separate chapters strictly after #home-ch-05 and strictly before #home-how-it-works",
+    );
+
+    // Cramped 2-column gallery & centered spotlight markup/CSS must be completely removed
+    for (const forbidden of [
+      "home-bootcamp-gallery",
+      "home-bootcamp-figure",
+      "home-bootcamp-caption",
+      "home-chapter-spotlight",
+      "home-chapter-spotlight-rail",
+      "home-chapter-copy-center",
+      "home-chapter-stage-wide",
+    ]) {
+      assert.equal(
+        html.includes(forbidden) || homeCssFile.includes(forbidden),
+        false,
+        `Obsolete selector "${forbidden}" must not exist in web/index.html or web/styles/landing.css`,
+      );
+    }
+
+    // Enforce strict alternating split-rail parity and .home-chapter-alt banding across all 7 feature rows
+    const expectedFeatureRows = [
+      { id: "home-ch-01", stem: "card-matches", flipped: false },
+      { id: "home-ch-02", stem: "board-playthrough", flipped: true },
+      { id: "home-ch-03", stem: "archetype-explorer", flipped: false },
+      { id: "home-ch-04", stem: "card-browser", flipped: true },
+      { id: "home-ch-05", stem: "custom-studio", flipped: false },
+      { id: "home-ch-06", stem: "duelist-bootcamp", flipped: true },
+      { id: "home-ch-06-lesson", stem: "duelist-bootcamp-lesson", flipped: false },
+    ] as const;
+
+    let prevSectionPos = -1;
+    for (const row of expectedFeatureRows) {
+      const sectionRe = new RegExp(
+        `<section\\b[^>]*aria-labelledby="${row.id}"[^>]*>[\\s\\S]*?<\\/section>`,
+        "i",
+      );
+      const match = html.match(sectionRe);
+      assert.ok(match, `expected <section aria-labelledby="${row.id}">`);
+      const sectionPos = match.index ?? -1;
+      assert.ok(
+        sectionPos > prevSectionPos,
+        `feature chapter ${row.id} must appear strictly in order`,
+      );
+      prevSectionPos = sectionPos;
+
+      const secHtml = match[0];
+      const openSectionTag = secHtml.match(/^<section\b[^>]*>/i)?.[0] ?? "";
+      const secClasses = new Set(
+        (parseHtmlAttributes(openSectionTag).get("class") ?? "")
+          .split(/\s+/)
+          .filter(Boolean),
+      );
+      assert.equal(
+        secClasses.has("home-chapter"),
+        true,
+        `${row.id} must have .home-chapter`,
+      );
+      assert.equal(
+        secClasses.has("home-chapter-alt"),
+        row.flipped,
+        `${row.id} .home-chapter-alt banding must strictly alternate (expected ${row.flipped})`,
+      );
+
+      const railOpenTag =
+        secHtml.match(/<div\b[^>]*class="[^"]*home-chapter-rail[^"]*"[^>]*>/i)?.[0] ??
+        "";
+      assert.ok(railOpenTag, `${row.id} must use .home-chapter-rail`);
+      const railClasses = new Set(
+        (parseHtmlAttributes(railOpenTag).get("class") ?? "")
+          .split(/\s+/)
+          .filter(Boolean),
+      );
+      assert.equal(
+        railClasses.has("home-chapter-rail-flip"),
+        row.flipped,
+        `${row.id} .home-chapter-rail-flip must strictly alternate (expected ${row.flipped})`,
+      );
+
+      const copyTag =
+        secHtml.match(/<div\b[^>]*class="[^"]*home-chapter-copy[^"]*"[^>]*>/i)?.[0] ??
+        "";
+      assert.ok(copyTag, `${row.id} must have .home-chapter-copy`);
+      assert.equal(
+        parseHtmlAttributes(copyTag).get("data-reveal"),
+        row.flipped ? "right" : "left",
+        `${row.id} copy data-reveal must match side-by-side rail direction`,
+      );
+      assert.ok(
+        secHtml.includes('<div class="home-parallax-layer" data-parallax="copy">'),
+        `${row.id} copy children must be wrapped in .home-parallax-layer[data-parallax="copy"]`,
+      );
+
+      const stageTag =
+        secHtml.match(/<div\b[^>]*class="[^"]*home-chapter-stage[^"]*"[^>]*>/i)?.[0] ??
+        "";
+      assert.ok(stageTag, `${row.id} must have .home-chapter-stage`);
+      assert.equal(
+        parseHtmlAttributes(stageTag).get("data-reveal"),
+        row.flipped ? "left" : "right",
+        `${row.id} stage data-reveal must match side-by-side rail direction`,
+      );
+
+      const rowImgs = Array.from(secHtml.matchAll(/<img\b[^>]*>/gi)).map((m) =>
+        parseHtmlAttributes(m[0]),
+      );
+      assert.equal(
+        rowImgs.length,
+        1,
+        `${row.id} must render exactly 1 full-scale screenshot`,
+      );
+      assert.equal(
+        rowImgs[0].get("src"),
+        `/images/home/${row.stem}.webp`,
+        `${row.id} must render ${row.stem}.webp`,
+      );
+      assert.equal(
+        rowImgs[0].get("sizes"),
+        "(max-width: 720px) calc(100vw - 32px), (max-width: 1120px) 92vw, 70vw",
+        `${row.id} must use the split-rail responsive sizes contract`,
+      );
+      assert.equal(
+        secHtml.includes("3200w"),
+        false,
+        `${row.id} split-rail chapter must not reference unused 3200w srcset candidates`,
+      );
+    }
+
+    const ch06Match = html.match(
+      /<section\b[^>]*aria-labelledby="home-ch-06"[^>]*>[\s\S]*?<\/section>/i,
+    );
+    assert.ok(
+      ch06Match,
+      'expected <section aria-labelledby="home-ch-06"> for Duelist Bootcamp overview',
+    );
+    const ch06Html = ch06Match[0];
+    assert.ok(
+      ch06Html.includes("06 · Duelist Bootcamp") &&
+        ch06Html.includes("/images/home/duelist-bootcamp.avif") &&
+        ch06Html.includes("/images/home/duelist-bootcamp.webp") &&
+        !ch06Html.includes("duelist-bootcamp-lesson"),
+      "Chapter 06 row 1 must render the split-rail stage exclusively for duelist-bootcamp",
+    );
+
+    const ch06LessonMatch = html.match(
+      /<section\b[^>]*aria-labelledby="home-ch-06-lesson"[^>]*>[\s\S]*?<\/section>/i,
+    );
+    assert.ok(
+      ch06LessonMatch,
+      'expected <section aria-labelledby="home-ch-06-lesson"> for Duelist Bootcamp interactive lessons row',
+    );
+    const ch06LessonHtml = ch06LessonMatch[0];
+    assert.ok(
+      ch06LessonHtml.includes("/images/home/duelist-bootcamp-lesson.avif") &&
+        ch06LessonHtml.includes("/images/home/duelist-bootcamp-lesson.webp") &&
+        !ch06LessonHtml.includes('"/images/home/duelist-bootcamp.webp"'),
+      "Chapter 06 row 2 must render a dedicated split-rail stage exclusively for duelist-bootcamp-lesson",
+    );
+
+    const ch06Text = stripHtmlTags(ch06Html);
+    assert.match(
+      ch06Text,
+      /one-stop shop/i,
+      `Chapter 06 copy must communicate that Duelist Bootcamp is a one-stop shop to learn anything about Yu-Gi-Oh!: "${ch06Text}"`,
+    );
+    assert.match(
+      ch06Text,
+      /learn anything about Yu-Gi-Oh!/i,
+      `Chapter 06 copy must state visitors can learn anything about Yu-Gi-Oh!: "${ch06Text}"`,
+    );
+    assert.match(
+      ch06Text,
+      /search for any term or concept/i,
+      `Chapter 06 copy must tell visitors they can search for any term or concept to learn more: "${ch06Text}"`,
+    );
+    assert.ok(
+      /6 modules/i.test(ch06Text) &&
+        /37 visual lessons/i.test(ch06Text) &&
+        /140 glossary terms/i.test(ch06Text),
+      `Chapter 06 copy must preserve curriculum scope (6 modules, 37 visual lessons, 140 glossary terms): "${ch06Text}"`,
+    );
+
+    const overviewImg = parseHtmlAttributes(
+      ch06Html.match(/<img\b[^>]*>/i)?.[0] ?? "",
+    );
+    const overviewAlt = overviewImg.get("alt") ?? "";
+    assert.ok(
+      /overview|home/i.test(overviewAlt) &&
+        /search/i.test(overviewAlt) &&
+        /curriculum modules/i.test(overviewAlt) &&
+        !/all 6 curriculum modules/i.test(overviewAlt),
+      `Chapter 06 overview screenshot alt must accurately describe visible content without claiming all 6 modules are fully shown: "${overviewAlt}"`,
+    );
+
+    const lessonImg = parseHtmlAttributes(
+      ch06LessonHtml.match(/<img\b[^>]*>/i)?.[0] ?? "",
+    );
+    const lessonAlt = lessonImg.get("alt") ?? "";
+    assert.ok(
+      /tutorial|lesson/i.test(lessonAlt) && /chain/i.test(lessonAlt),
+      `Chapter 06 tutorial screenshot alt must describe the interactive Chains tutorial lesson: "${lessonAlt}"`,
+    );
+
+    // Accurate alt texts for Ch. 02 (Dragoon Effect #4) and Ch. 04 (Card Browser with Filters + Red-Eyes Slash Dragon)
+    const allHomeImgs = Array.from(html.matchAll(/<img\b[^>]*>/gi)).map((m) =>
+      parseHtmlAttributes(m[0]),
+    );
+    const boardImg = allHomeImgs.find(
+      (attrs) => attrs.get("src") === "/images/home/board-playthrough.webp",
+    );
+    assert.ok(boardImg, "expected board-playthrough.webp <img>");
+    const boardAlt = boardImg.get("alt") ?? "";
+    assert.ok(
+      /negate activation/i.test(boardAlt) &&
+        /1000 atk/i.test(boardAlt) &&
+        !/destroy-and-burn/i.test(boardAlt) &&
+        !/discard/i.test(boardAlt),
+      `board-playthrough.webp alt must describe Dragoon Effect #4 resolution step (negate activation, destroy, gain 1000 ATK) without claiming it plays the discard cost: "${boardAlt}"`,
+    );
+
+    const browserImg = allHomeImgs.find(
+      (attrs) => attrs.get("src") === "/images/home/card-browser.webp",
+    );
+    assert.ok(browserImg, "expected card-browser.webp <img>");
+    const browserAlt = browserImg.get("alt") ?? "";
+    assert.ok(
+      /filters/i.test(browserAlt) && /Red-Eyes Slash Dragon/i.test(browserAlt),
+      `card-browser.webp alt must describe open filters and Red-Eyes Slash Dragon hover summary: "${browserAlt}"`,
+    );
+
+    // Left-aligned chapter CTA inside .home-chapter-copy + mobile (<= 680px) full-width CTA actions rule
+    assert.match(
+      homeCssFile,
+      /\.home-chapter-copy\s+\.home-chapter-actions\s*\{\s*justify-content:\s*flex-start;\s*\}/,
+      ".home-chapter-copy .home-chapter-actions must left-align CTA buttons with split-rail copy",
+    );
+    const mobile680Blocks = Array.from(
+      homeCssFile.matchAll(/@media\s*\(max-width:\s*680px\)\s*\{[\s\S]*?\n\}/g),
+    ).map((m) => m[0]);
+    assert.ok(
+      mobile680Blocks.length > 0,
+      "expected @media (max-width: 680px) block",
+    );
+    assert.ok(
+      mobile680Blocks.some((block) =>
+        /:is\([^)]*\.home-hero-actions[^)]*\.home-chapter-actions[^)]*\.home-closing-actions[^)]*\)\s*\{\s*width:\s*100%;\s*\}/.test(
+          block,
+        ),
+      ),
+      "@media (max-width: 680px) must set width: 100% on .home-chapter-actions alongside .home-hero-actions and .home-closing-actions",
+    );
+
+    const ctaMatch = ch06Html.match(
+      /<a\b[^>]*id="home-bootcamp-cta"[^>]*>[\s\S]*?<\/a>/i,
+    );
+    assert.ok(ctaMatch, "expected #home-bootcamp-cta link inside Chapter 06");
+    const ctaAttrs = parseHtmlAttributes(ctaMatch[0]);
+    assert.equal(
+      extractInternalSpaHref({
+        target: ctaAttrs.get("target"),
+        getAttribute: (name: string) => ctaAttrs.get(name) ?? null,
+        hasAttribute: (name: string) => ctaAttrs.has(name),
+      }),
+      "/bootcamp",
+      "Chapter 06 CTA must route cleanly via SPA to /bootcamp",
+    );
+
+    // Both visible and aria-hidden hero marquee groups must list Duelist Bootcamp
+    const marqueeGroups = Array.from(
+      html.matchAll(
+        /<div\s+class="home-marquee-group"[^>]*>[\s\S]*?<\/div>/gi,
+      ),
+    ).map((m) => m[0]);
+    assert.equal(
+      marqueeGroups.length,
+      2,
+      "expected 2 .home-marquee-group blocks in hero marquee",
+    );
+    for (const [idx, group] of marqueeGroups.entries()) {
+      assert.ok(
+        group.includes("Duelist Bootcamp"),
+        `hero .home-marquee-group #${idx + 1} must include Duelist Bootcamp`,
+      );
+    }
+  });
+
+  it("ships all 8 crisp responsive 800x450 + 1600x900 (+ 3200x1800 HiDPI for wide spotlight stages) AVIF + WebP <picture> screenshots under compact file-size budgets with strict fallback contracts and runtime recovery", () => {
     const homeMatch = html.match(
       /<main\s+id="home-landing"[\s\S]*?<\/main>/i,
     );
@@ -1316,12 +1806,13 @@ describe("HTML-first Home page invariants (web/index.html + assets)", () => {
     assert.deepEqual(
       Array.from(seenStems).sort(),
       [...EXPECTED_SCREENSHOT_STEMS].sort(),
-      "Home <picture> stems must match all 6 expected screenshots 1-to-1",
+      `Home <picture> stems must match all ${EXPECTED_SCREENSHOT_STEMS.length} expected screenshots 1-to-1`,
     );
 
     // 2. Verify binary containers + decoded 16:9 dimensions for 800w, 1600w, and 3200w (wide HiDPI)
     const hasDistImages = fs.existsSync(DIST_HOME_IMAGES_DIR);
     for (const stem of EXPECTED_SCREENSHOT_STEMS) {
+      const isAnimatedStem = ANIMATED_SCREENSHOT_STEMS.has(stem);
       const variants: Array<{
         suffix: string;
         width: number;
@@ -1333,15 +1824,23 @@ describe("HTML-first Home page invariants (web/index.html + assets)", () => {
           suffix: "",
           width: EXPECTED_WIDTH,
           height: EXPECTED_HEIGHT,
-          maxAvif: MAX_AVIF_BYTES,
-          maxWebp: MAX_WEBP_BYTES,
+          maxAvif: isAnimatedStem
+            ? MAX_ANIMATED_1600W_AVIF_BYTES
+            : MAX_AVIF_BYTES,
+          maxWebp: isAnimatedStem
+            ? MAX_ANIMATED_1600W_WEBP_BYTES
+            : MAX_WEBP_BYTES,
         },
         {
           suffix: "-800w",
           width: EXPECTED_MOBILE_WIDTH,
           height: EXPECTED_MOBILE_HEIGHT,
-          maxAvif: MAX_800W_AVIF_BYTES,
-          maxWebp: MAX_800W_WEBP_BYTES,
+          maxAvif: isAnimatedStem
+            ? MAX_ANIMATED_800W_AVIF_BYTES
+            : MAX_800W_AVIF_BYTES,
+          maxWebp: isAnimatedStem
+            ? MAX_ANIMATED_800W_WEBP_BYTES
+            : MAX_800W_WEBP_BYTES,
         },
       ];
       if (WIDE_HIDPI_SCREENSHOT_STEMS.has(stem)) {
@@ -1407,6 +1906,124 @@ describe("HTML-first Home page invariants (web/index.html + assets)", () => {
           webpBuf.byteLength <= variant.maxWebp,
           `${webpFile} exceeds compact WebP budget (${webpBuf.byteLength} > ${variant.maxWebp} bytes)`,
         );
+
+        if (isAnimatedStem) {
+          const manifestSpec = HOME_SCREENSHOT_MANIFEST.find(
+            (s) => s.stem === stem,
+          );
+          assert.ok(
+            manifestSpec?.animation,
+            `animated stem "${stem}" must declare animation config in manifest`,
+          );
+          assert.equal(
+            manifestSpec.animation.stops.length,
+            1,
+            `animated stem "${stem}" must loop a single seamless stop without multi-stop scene cuts`,
+          );
+          const expectedWebpDurations = getExpectedAnimatedFrameDurations(
+            manifestSpec.animation,
+          );
+
+          assert.equal(
+            avifMeta.format,
+            "ftyp:avis",
+            `${avifFile} must be an animated AVIF sequence (ftyp:avis), got ${avifMeta.format}`,
+          );
+          assert.equal(
+            avifMeta.isAnimated,
+            true,
+            `${avifFile} must declare an animated AVIF track with ${EXPECTED_ANIMATED_FRAME_COUNT} frames`,
+          );
+          assert.equal(
+            avifMeta.frameCount,
+            EXPECTED_ANIMATED_FRAME_COUNT,
+            `${avifFile} must contain exactly ${EXPECTED_ANIMATED_FRAME_COUNT} 60fps animation frames over the 1.15s loop, got ${avifMeta.frameCount}`,
+          );
+          assert.equal(
+            avifMeta.frameCount,
+            expectedWebpDurations.length,
+            `${avifFile} encoded frame count (${avifMeta.frameCount}) must match manifest frame count (${expectedWebpDurations.length})`,
+          );
+          assert.equal(
+            avifMeta.timescale,
+            EXPECTED_ANIMATED_AVIF_TIMESCALE,
+            `${avifFile} mdhd timescale must be ${EXPECTED_ANIMATED_AVIF_TIMESCALE} for exact 60fps playback, got ${avifMeta.timescale}`,
+          );
+          assert.equal(
+            avifMeta.sampleDeltas?.length,
+            avifMeta.frameCount,
+            `${avifFile} stts sample delta count must equal frameCount`,
+          );
+          for (const [idx, delta] of (avifMeta.sampleDeltas ?? []).entries()) {
+            assert.equal(
+              delta,
+              manifestSpec.animation.avifDurationTicks,
+              `${avifFile} frame ${idx} stts sample_delta must be ${manifestSpec.animation.avifDurationTicks} (no freeze/hold frames), got ${delta}`,
+            );
+          }
+          assert.equal(
+            avifMeta.loopCount,
+            0,
+            `${avifFile} must repeat infinitely (elst infinite loop flag)`,
+          );
+
+          assert.equal(
+            webpMeta.format,
+            "VP8X",
+            `${webpFile} must be an animated VP8X WebP fallback, got ${webpMeta.format}`,
+          );
+          assert.equal(
+            webpMeta.isAnimated,
+            true,
+            `${webpFile} must set VP8X animation flag and contain multiple ANMF frames`,
+          );
+          assert.equal(
+            webpMeta.frameCount,
+            avifMeta.frameCount,
+            `${webpFile} frame count (${webpMeta.frameCount}) must match animated ${avifFile} (${avifMeta.frameCount})`,
+          );
+          assert.equal(
+            webpMeta.loopCount,
+            0,
+            `${webpFile} ANIM chunk must specify infinite looping (loopCount === 0), got ${webpMeta.loopCount}`,
+          );
+
+          assert.equal(
+            avifMeta.frameDurationsMs.length,
+            avifMeta.frameCount,
+            `${avifFile} stts sample duration count must equal frameCount`,
+          );
+          assert.deepEqual(
+            webpMeta.frameDurationsMs,
+            expectedWebpDurations,
+            `${webpFile} encoded per-frame durations must be uniform ${EXPECTED_ANIMATED_WEBP_FRAME_DURATION_MS}ms with zero freeze frames`,
+          );
+          for (const [idx, dur] of avifMeta.frameDurationsMs.entries()) {
+            assert.ok(
+              dur >= MIN_ANIMATED_FRAME_DURATION_MS &&
+                dur <= MAX_ANIMATED_FRAME_DURATION_MS,
+              `${avifFile} frame ${idx} duration (${dur}ms) must stay in [${MIN_ANIMATED_FRAME_DURATION_MS}, ${MAX_ANIMATED_FRAME_DURATION_MS}]ms (60fps, zero freeze frames)`,
+            );
+          }
+          for (const [idx, dur] of webpMeta.frameDurationsMs.entries()) {
+            assert.equal(
+              dur,
+              EXPECTED_ANIMATED_WEBP_FRAME_DURATION_MS,
+              `${webpFile} frame ${idx} duration (${dur}ms) must be uniform ${EXPECTED_ANIMATED_WEBP_FRAME_DURATION_MS}ms (no vblank drop or freeze frames)`,
+            );
+          }
+        } else {
+          assert.equal(
+            avifMeta.isAnimated,
+            false,
+            `static screenshot ${avifFile} must not be animated`,
+          );
+          assert.equal(
+            webpMeta.isAnimated,
+            false,
+            `static screenshot ${webpFile} must not be animated`,
+          );
+        }
 
         if (hasDistImages) {
           const distAvifPath = path.join(DIST_HOME_IMAGES_DIR, avifFile);
@@ -2058,7 +2675,7 @@ describe("HTML-first Home page invariants (web/index.html + assets)", () => {
     );
   });
 
-  it("resolves .home-chapter-stage.home-chapter-stage-wide width to min(94vw, 1600px) without being overridden by .home-chapter-stage { width: 100% }", () => {
+  it("resolves .home-hero-stage width to min(94vw, 1600px) and split-rail .home-chapter-stage width to 100%", () => {
     const clean = homeCssFile.replace(/\/\*[\s\S]*?\*\//g, "");
 
     const splitCommaTopLevel = (input: string): string[] => {
@@ -2184,24 +2801,674 @@ describe("HTML-first Home page invariants (web/index.html + assets)", () => {
     };
 
     assert.equal(
-      resolveProp(["home-chapter-stage", "home-chapter-stage-wide"], "width"),
-      "min(94vw, 1600px)",
-      ".home-chapter-stage.home-chapter-stage-wide must resolve width to min(94vw, 1600px) (never overridden to 100% by .home-chapter-stage)",
-    );
-    assert.equal(
-      resolveProp(["home-chapter-stage", "home-chapter-stage-wide"], "max-width"),
-      "100%",
-      ".home-chapter-stage.home-chapter-stage-wide must clamp max-width to 100%",
-    );
-    assert.equal(
       resolveProp(["home-chapter-stage"], "width"),
       "100%",
-      "standard split-column .home-chapter-stage must continue resolving width to 100%",
+      "standard split-column .home-chapter-stage must resolve width to 100%",
     );
     assert.equal(
       resolveProp(["home-hero-stage"], "width"),
       "min(94vw, 1600px)",
       ".home-hero-stage must resolve width to min(94vw, 1600px)",
     );
+    assert.equal(
+      resolveProp(["home-hero-stage"], "max-width"),
+      "100%",
+      ".home-hero-stage must clamp max-width to 100%",
+    );
+  });
+});
+
+describe("reproducible homepage screenshot script invariants (web/scripts/generate-home-screenshots.ts)", () => {
+  const scriptPath = path.join(
+    WEB_DIR,
+    "scripts",
+    "generate-home-screenshots.ts",
+  );
+  const scriptSource = fs.readFileSync(scriptPath, "utf8");
+  const packageJson = JSON.parse(
+    fs.readFileSync(path.join(WEB_DIR, "package.json"), "utf8"),
+  ) as { scripts?: Record<string, string> };
+
+  it("wires bun run screenshots:home in web/package.json and stays strictly client-only (never starts any server)", () => {
+    assert.equal(
+      packageJson.scripts?.["screenshots:home"],
+      "bun scripts/generate-home-screenshots.ts",
+      'web/package.json must register "screenshots:home"',
+    );
+    assert.equal(
+      DEFAULT_BASE_URL,
+      "http://localhost:8080",
+      "default screenshot base URL must target http://localhost:8080",
+    );
+    for (const forbidden of [
+      /\bBun\.serve\b/,
+      /\bcreateServer\b/,
+      /\bvite\b\s+preview/,
+      /\bhttp\.server\b/,
+    ]) {
+      assert.equal(
+        forbidden.test(scriptSource),
+        false,
+        `screenshot script must never start or spawn a server (matched ${forbidden})`,
+      );
+    }
+    for (const bin of [
+      "agent-browser",
+      "ffmpeg",
+      "ffprobe",
+      "avifenc",
+      "cwebp",
+      "img2webp",
+    ]) {
+      assert.ok(
+        (REQUIRED_BINARIES as readonly string[]).includes(bin),
+        `REQUIRED_BINARIES must preflight-check "${bin}"`,
+      );
+    }
+  });
+
+  it("keeps screenshot manifest stems, wide HiDPI stems, and byte budgets in exact 1-to-1 sync with homepage tests", () => {
+    assert.deepEqual(
+      HOME_SCREENSHOT_MANIFEST.map((s) => s.stem),
+      [...EXPECTED_SCREENSHOT_STEMS],
+      "HOME_SCREENSHOT_MANIFEST stems must match EXPECTED_SCREENSHOT_STEMS 1-to-1",
+    );
+    assert.deepEqual(
+      [...WIDE_HIDPI_STEMS].sort(),
+      [...WIDE_HIDPI_SCREENSHOT_STEMS].sort(),
+      "WIDE_HIDPI_STEMS must match WIDE_HIDPI_SCREENSHOT_STEMS 1-to-1",
+    );
+
+    assert.equal(SCREENSHOT_BUDGETS["800w"].width, EXPECTED_MOBILE_WIDTH);
+    assert.equal(SCREENSHOT_BUDGETS["800w"].height, EXPECTED_MOBILE_HEIGHT);
+    assert.equal(SCREENSHOT_BUDGETS["800w"].maxAvifBytes, MAX_800W_AVIF_BYTES);
+    assert.equal(SCREENSHOT_BUDGETS["800w"].maxWebpBytes, MAX_800W_WEBP_BYTES);
+
+    assert.equal(SCREENSHOT_BUDGETS["1600w"].width, EXPECTED_WIDTH);
+    assert.equal(SCREENSHOT_BUDGETS["1600w"].height, EXPECTED_HEIGHT);
+    assert.equal(SCREENSHOT_BUDGETS["1600w"].maxAvifBytes, MAX_AVIF_BYTES);
+    assert.equal(SCREENSHOT_BUDGETS["1600w"].maxWebpBytes, MAX_WEBP_BYTES);
+
+    assert.equal(SCREENSHOT_BUDGETS["3200w"].width, EXPECTED_HIDPI_WIDTH);
+    assert.equal(SCREENSHOT_BUDGETS["3200w"].height, EXPECTED_HIDPI_HEIGHT);
+    assert.equal(
+      SCREENSHOT_BUDGETS["3200w"].maxAvifBytes,
+      MAX_3200W_AVIF_BYTES,
+    );
+    assert.equal(
+      SCREENSHOT_BUDGETS["3200w"].maxWebpBytes,
+      MAX_3200W_WEBP_BYTES,
+    );
+
+    assert.equal(ANIMATED_SCREENSHOT_BUDGETS["800w"].width, EXPECTED_MOBILE_WIDTH);
+    assert.equal(
+      ANIMATED_SCREENSHOT_BUDGETS["800w"].height,
+      EXPECTED_MOBILE_HEIGHT,
+    );
+    assert.equal(
+      ANIMATED_SCREENSHOT_BUDGETS["800w"].maxAvifBytes,
+      MAX_ANIMATED_800W_AVIF_BYTES,
+    );
+    assert.equal(
+      ANIMATED_SCREENSHOT_BUDGETS["800w"].maxWebpBytes,
+      MAX_ANIMATED_800W_WEBP_BYTES,
+    );
+    assert.equal(ANIMATED_SCREENSHOT_BUDGETS["1600w"].width, EXPECTED_WIDTH);
+    assert.equal(ANIMATED_SCREENSHOT_BUDGETS["1600w"].height, EXPECTED_HEIGHT);
+    assert.equal(
+      ANIMATED_SCREENSHOT_BUDGETS["1600w"].maxAvifBytes,
+      MAX_ANIMATED_1600W_AVIF_BYTES,
+    );
+    assert.equal(
+      ANIMATED_SCREENSHOT_BUDGETS["1600w"].maxWebpBytes,
+      MAX_ANIMATED_1600W_WEBP_BYTES,
+    );
+
+    const boardSpec = HOME_SCREENSHOT_MANIFEST.find(
+      (s) => s.stem === "board-playthrough",
+    );
+    assert.ok(boardSpec, "manifest must include board-playthrough");
+    assert.equal(
+      boardSpec.selectRecipeIndex,
+      3,
+      "board-playthrough must select Dragoon Effect #4 (index 3)",
+    );
+    assert.equal(boardSpec.scrollToSelector, ".workspace-seg-bar");
+    assert.equal(boardSpec.scrollOffsetPx, -16);
+    assert.equal(boardSpec.hideTopbar, true);
+    assert.equal(
+      getCaptureDprForShot(boardSpec),
+      1,
+      "non-wideHiDpi animated shots must capture directly at 1600x900 @ DPR 1",
+    );
+    const heroSpec = HOME_SCREENSHOT_MANIFEST.find(
+      (s) => s.stem === "effect-breakdown",
+    );
+    assert.ok(heroSpec);
+    assert.equal(
+      getCaptureDprForShot(heroSpec),
+      2,
+      "static/wideHiDpi shots must retain 2x Retina capture DPR",
+    );
+    assert.deepEqual(
+      getVariantsForShot(boardSpec),
+      [
+        ANIMATED_SCREENSHOT_BUDGETS["800w"],
+        ANIMATED_SCREENSHOT_BUDGETS["1600w"],
+      ],
+      "animated shots must use dedicated ANIMATED_SCREENSHOT_BUDGETS",
+    );
+    assert.ok(
+      boardSpec.animation && boardSpec.animation.stops.length === 1,
+      "board-playthrough must configure a single seamless stop (Stop 1 Negate/Pop/Gain ATK only, no Discard Stop 0)",
+    );
+    assert.equal(
+      boardSpec.animation.avifTimescale,
+      EXPECTED_ANIMATED_AVIF_TIMESCALE,
+      "board-playthrough AVIF timescale must be 60 for exact 60fps playback",
+    );
+    assert.equal(
+      boardSpec.animation.avifDurationTicks,
+      1,
+      "board-playthrough AVIF frame duration must be 1 tick at timescale 60",
+    );
+    assert.ok(
+      /60fps/i.test(boardSpec.description) &&
+        /negate activation/i.test(boardSpec.description) &&
+        /1000 atk/i.test(boardSpec.description) &&
+        !/discard/i.test(boardSpec.description) &&
+        !/stop 0/i.test(boardSpec.description),
+      `board-playthrough manifest description must describe 60fps Stop 1 Negate/Pop/Gain ATK without Stop 0 Discard: "${boardSpec.description}"`,
+    );
+
+    const onlyStop = boardSpec.animation.stops[0];
+    assert.equal(onlyStop.clickSelector, ".visual-step-card");
+    assert.equal(onlyStop.clickIndex, 1);
+    assert.equal(onlyStop.svgSelector, ".duel-board-stage svg");
+    assert.equal(onlyStop.loopDurationSec, 1.15);
+    assert.equal(onlyStop.fps, 60);
+    assert.equal(
+      onlyStop.frameDurationMs,
+      EXPECTED_ANIMATED_WEBP_FRAME_DURATION_MS,
+      "board-playthrough WebP frame duration must be uniform 17ms",
+    );
+    assert.equal(
+      "endHoldMs" in onlyStop,
+      false,
+      "board-playthrough must not configure endHoldMs freeze frames",
+    );
+    assert.equal(
+      onlyStop.timestampsSec.length,
+      EXPECTED_ANIMATED_FRAME_COUNT,
+      `board-playthrough must capture exactly ${EXPECTED_ANIMATED_FRAME_COUNT} frames over 1.15s @ 60fps`,
+    );
+    assert.equal(
+      onlyStop.timestampsSec[0],
+      0,
+      "board-playthrough should start scrubbing at t=0s",
+    );
+    assert.ok(
+      onlyStop.timestampsSec[onlyStop.timestampsSec.length - 1] <
+        onlyStop.loopDurationSec,
+      "board-playthrough final frame must end cleanly one frame before loop wrap at 1.15s",
+    );
+    for (let i = 1; i < onlyStop.timestampsSec.length; i++) {
+      assert.ok(
+        onlyStop.timestampsSec[i] > onlyStop.timestampsSec[i - 1],
+        "board-playthrough timestamps must be strictly increasing",
+      );
+    }
+
+    const boardExpectedDurations = getExpectedAnimatedFrameDurations(
+      boardSpec.animation,
+    );
+    assert.equal(
+      boardExpectedDurations.length,
+      EXPECTED_ANIMATED_FRAME_COUNT,
+      `board-playthrough manifest must produce ${EXPECTED_ANIMATED_FRAME_COUNT} frame durations`,
+    );
+    assert.ok(
+      boardExpectedDurations.every(
+        (d) => d === EXPECTED_ANIMATED_WEBP_FRAME_DURATION_MS,
+      ),
+      "board-playthrough frame durations must all be uniform 17ms",
+    );
+
+    // Helper invariants: buildFrameTimestamps, buildSvgNormalizeSmilExpression, & buildSvgScrubExpression (SMIL + proportional Web Animations)
+    const sampleTs = buildFrameTimestamps(1.15, 60);
+    assert.equal(sampleTs.length, 69);
+    assert.equal(sampleTs[0], 0);
+    assert.equal(sampleTs[68], Number(((68 / 69) * 1.15).toFixed(6)));
+    assert.ok(sampleTs[sampleTs.length - 1] < 1.15);
+
+    const mockSmilAttrs = [
+      { dur: "1.15s" },
+      { dur: "1.35s" },
+      { dur: null as string | null },
+    ];
+    const mockSmilNodes = mockSmilAttrs.map((entry) => ({
+      getAttribute(name: string) {
+        return name === "dur" ? entry.dur : null;
+      },
+      setAttribute(name: string, val: string) {
+        if (name === "dur") entry.dur = val;
+      },
+    }));
+    const normExpr = buildSvgNormalizeSmilExpression(
+      ".duel-board-stage svg",
+      1.15,
+    );
+    const normResult = new Function("document", `return ${normExpr}`)({
+      querySelector(sel: string) {
+        return sel === ".duel-board-stage svg"
+          ? {
+              querySelectorAll(q: string) {
+                assert.ok(
+                  q.includes("animate") &&
+                    q.includes("animateTransform") &&
+                    q.includes("animateMotion"),
+                );
+                return mockSmilNodes;
+              },
+            }
+          : null;
+      },
+    });
+    assert.equal(normResult, true);
+    assert.equal(mockSmilAttrs[0].dur, "1.15s");
+    assert.equal(
+      mockSmilAttrs[1].dur,
+      "1.15s",
+      "buildSvgNormalizeSmilExpression must normalize non-1.15s SMIL dur (e.g. 1.35s stroke-opacity) to 1.15s",
+    );
+    assert.equal(mockSmilAttrs[2].dur, null);
+
+    const scrubExpr = buildSvgScrubExpression(
+      ".duel-board-stage svg",
+      0.575,
+      0.5,
+    );
+    const shatterNode = { id: "shatter-burst" };
+    const spinNode = { id: "tuner-spin" };
+    const surgeNode = { id: "surge-pop" };
+    const outsideNode = { id: "unrelated-dom" };
+    let smilPaused = false;
+    let smilTimeSec = -1;
+    const makeAnim = (target: object, duration: number, initialTime = 0) => ({
+      effect: {
+        target,
+        getTiming() {
+          return { duration };
+        },
+      },
+      paused: false,
+      currentTime: initialTime,
+      pause() {
+        this.paused = true;
+      },
+    });
+    const shatterAnim = makeAnim(shatterNode, 1050);
+    const spinAnim = makeAnim(spinNode, 3200);
+    const surgeAnim = makeAnim(surgeNode, 1100);
+    const outsideAnim = makeAnim(outsideNode, 2000, 99);
+    const mockSvg = {
+      pauseAnimations() {
+        smilPaused = true;
+      },
+      setCurrentTime(t: number) {
+        smilTimeSec = t;
+      },
+      contains(node: unknown) {
+        return (
+          node === shatterNode ||
+          node === spinNode ||
+          node === surgeNode ||
+          node === mockSvg
+        );
+      },
+    };
+    const mockDocument = {
+      querySelector(sel: string) {
+        return sel === ".duel-board-stage svg" ? mockSvg : null;
+      },
+      getAnimations() {
+        return [shatterAnim, spinAnim, surgeAnim, outsideAnim];
+      },
+    };
+    const scrubResult = new Function("document", `return ${scrubExpr}`)(
+      mockDocument,
+    );
+    assert.equal(scrubResult, true);
+    assert.equal(smilPaused, true, "scrub must pause SVG SMIL animations");
+    assert.equal(smilTimeSec, 0.575, "scrub must set SVG SMIL currentTime");
+    for (const [label, anim, expectedMs] of [
+      ["duel-shatter-burst", shatterAnim, 525],
+      ["duel-tuner-spin", spinAnim, 1600],
+      ["duel-surge-pop", surgeAnim, 550],
+    ] as const) {
+      assert.equal(
+        anim.paused,
+        true,
+        `scrub must pause ${label} CSS Web Animation inside SVG`,
+      );
+      assert.equal(
+        anim.currentTime,
+        expectedMs,
+        `scrub must scale ${label} currentTime proportionally to its own duration (frac * dur = ${expectedMs}ms)`,
+      );
+    }
+    assert.equal(
+      outsideAnim.paused,
+      false,
+      "scrub must not pause Web Animations outside the target SVG",
+    );
+    assert.equal(outsideAnim.currentTime, 99);
+    assert.throws(
+      () => buildSvgScrubExpression(".duel-board-stage svg", 0, -0.1),
+      /progressFraction/,
+    );
+    assert.throws(
+      () => buildSvgScrubExpression(".duel-board-stage svg", 0, 1.1),
+      /progressFraction/,
+    );
+
+    // Animated encoder CLI builders must emit exact 60fps AVIF (--timescale 60 --duration 1) & uniform 17ms WebP (-d 17)
+    const sampleFrames = [
+      { pngPath: "/tmp/f0.png", durationMs: 17 },
+      { pngPath: "/tmp/f1.png", durationMs: 17 },
+    ];
+    const avifArgs = buildAnimatedAvifArgs(sampleFrames, "/tmp/out.avif", 72, {
+      timescale: 60,
+      durationTicks: 1,
+    });
+    const tsIdx = avifArgs.indexOf("--timescale");
+    const durIdx = avifArgs.indexOf("--duration");
+    assert.ok(
+      tsIdx !== -1 &&
+        avifArgs[tsIdx + 1] === "60" &&
+        durIdx !== -1 &&
+        avifArgs[durIdx + 1] === "1" &&
+        avifArgs.includes("--repetition-count") &&
+        avifArgs.includes("infinite") &&
+        avifArgs.includes("/tmp/f0.png") &&
+        avifArgs.includes("/tmp/f1.png") &&
+        avifArgs.at(-2) === "-o" &&
+        avifArgs.at(-1) === "/tmp/out.avif",
+      `animated avifenc args must configure --timescale 60 --duration 1, infinite repetition, frame paths, and -o output: ${avifArgs.join(" ")}`,
+    );
+    const webpArgs = buildAnimatedWebpArgs(sampleFrames, "/tmp/out.webp", 84);
+    assert.ok(
+      webpArgs.includes("-loop") &&
+        webpArgs.includes("0") &&
+        webpArgs.includes("-min_size") &&
+        webpArgs.includes("-lossy") &&
+        webpArgs.filter((a) => a === "-d").length === sampleFrames.length &&
+        webpArgs.includes("17") &&
+        webpArgs.at(-2) === "-o" &&
+        webpArgs.at(-1) === "/tmp/out.webp",
+      `animated img2webp args must configure -loop 0, -min_size, -lossy, uniform -d 17 per frame, and -o output: ${webpArgs.join(" ")}`,
+    );
+
+    const browserSpec = HOME_SCREENSHOT_MANIFEST.find(
+      (s) => s.stem === "card-browser",
+    );
+    assert.ok(browserSpec, "manifest must include card-browser");
+    assert.equal(
+      browserSpec.hideTopbar,
+      true,
+      "card-browser must hide .topbar to avoid ghosted blurred silhouettes",
+    );
+    assert.equal(
+      browserSpec.wideHiDpi,
+      false,
+      "split-rail card-browser must not generate unused 3200w HiDPI variants",
+    );
+    assert.equal(browserSpec.dispatchResize, true);
+    assert.equal(browserSpec.clickSelector, ".mdm-filter-toggle-btn");
+    assert.equal(browserSpec.hoverCardId, "21140872");
+    assert.ok(
+      (browserSpec.extraCss ?? "").includes("var(--bg-dark)") &&
+        (browserSpec.extraCss ?? "").includes(".overlay-close-btn"),
+      "card-browser must inject full-bleed dark capture CSS removing modal backdrop blur, box border, and Close button",
+    );
+
+    const studioSpec = HOME_SCREENSHOT_MANIFEST.find(
+      (s) => s.stem === "custom-studio",
+    );
+    assert.ok(studioSpec, "manifest must include custom-studio");
+    assert.ok(
+      studioSpec.scrollY !== undefined &&
+        studioSpec.scrollY >= 140 &&
+        studioSpec.scrollY <= 168,
+      `custom-studio scrollY must stay unclamped within [140, 168] so .psct-legend and .studio-footer-actions fit cleanly, got ${studioSpec.scrollY}`,
+    );
+
+    const bootcampOverviewSpec = HOME_SCREENSHOT_MANIFEST.find(
+      (s) => s.stem === "duelist-bootcamp",
+    );
+    assert.ok(
+      bootcampOverviewSpec,
+      "manifest must include duelist-bootcamp (overview hub)",
+    );
+    assert.equal(
+      bootcampOverviewSpec.route,
+      "/bootcamp",
+      "duelist-bootcamp screenshot must capture the /bootcamp overview hub",
+    );
+    assert.equal(bootcampOverviewSpec.readySelector, ".bootcamp-overview-card");
+    assert.equal(bootcampOverviewSpec.scrollY, 0);
+    assert.equal(bootcampOverviewSpec.clearStorage, true);
+    assert.equal(bootcampOverviewSpec.hideTopbar, true);
+    assert.equal(
+      bootcampOverviewSpec.wideHiDpi,
+      false,
+      "split-rail duelist-bootcamp must not generate unused 3200w HiDPI variants",
+    );
+
+    const bootcampLessonSpec = HOME_SCREENSHOT_MANIFEST.find(
+      (s) => s.stem === "duelist-bootcamp-lesson",
+    );
+    assert.ok(
+      bootcampLessonSpec,
+      "manifest must include duelist-bootcamp-lesson (tutorial lesson)",
+    );
+    assert.match(
+      bootcampLessonSpec.route,
+      /^\/bootcamp\/[^/]+\/[^/]+$/,
+      "duelist-bootcamp-lesson screenshot must target a specific tutorial lesson route (/bootcamp/<module>/<lesson>)",
+    );
+    assert.equal(bootcampLessonSpec.route, "/bootcamp/chains/chains-lifo");
+    assert.equal(bootcampLessonSpec.readySelector, ".bootcamp-scrubber-btn");
+    assert.equal(bootcampLessonSpec.clickSelector, ".bootcamp-scrubber-btn");
+    assert.equal(bootcampLessonSpec.clickIndex, 3);
+    assert.equal(bootcampLessonSpec.scrollToSelector, ".bootcamp-lesson");
+    assert.ok(
+      (bootcampLessonSpec.extraCss ?? "").includes(".bootcamp-rail") &&
+        (bootcampLessonSpec.extraCss ?? "").includes("sticky"),
+      "duelist-bootcamp-lesson must keep .bootcamp-rail sticky so Module 01 is never clipped off the top",
+    );
+    assert.equal(bootcampLessonSpec.clearStorage, true);
+    assert.equal(bootcampLessonSpec.hideTopbar, true);
+    assert.equal(bootcampLessonSpec.wideHiDpi, false);
+
+    // 8 stems * (800w + 1600w) * 2 formats + 1 hero wide stem * 3200w * 2 formats = 34 files
+    const expectedFiles = getExpectedOutputFiles();
+    assert.equal(expectedFiles.length, 34);
+    assert.ok(expectedFiles.includes("effect-breakdown-3200w.avif"));
+    assert.ok(expectedFiles.includes("effect-breakdown-3200w.webp"));
+    assert.equal(expectedFiles.includes("card-browser-3200w.avif"), false);
+    assert.equal(expectedFiles.includes("card-browser-3200w.webp"), false);
+    assert.equal(expectedFiles.includes("duelist-bootcamp-3200w.avif"), false);
+    assert.equal(expectedFiles.includes("duelist-bootcamp-3200w.webp"), false);
+    assert.ok(expectedFiles.includes("duelist-bootcamp.avif"));
+    assert.ok(expectedFiles.includes("duelist-bootcamp.webp"));
+    assert.ok(expectedFiles.includes("duelist-bootcamp-800w.avif"));
+    assert.ok(expectedFiles.includes("duelist-bootcamp-800w.webp"));
+    assert.ok(expectedFiles.includes("duelist-bootcamp-lesson.avif"));
+    assert.ok(expectedFiles.includes("duelist-bootcamp-lesson.webp"));
+    assert.ok(expectedFiles.includes("duelist-bootcamp-lesson-800w.avif"));
+    assert.ok(expectedFiles.includes("duelist-bootcamp-lesson-800w.webp"));
+
+    // Unused 3200w files for split-rail stems must not linger in public/images/home
+    for (const stale of [
+      "card-browser-3200w.avif",
+      "card-browser-3200w.webp",
+      "duelist-bootcamp-3200w.avif",
+      "duelist-bootcamp-3200w.webp",
+    ]) {
+      assert.equal(
+        fs.existsSync(path.join(HOME_IMAGES_DIR, stale)),
+        false,
+        `unused split-rail asset ${stale} must be deleted from public/images/home`,
+      );
+    }
+
+    // Script resilience invariants: async recipe-to-step settle, throw on missing scrollToSelector, and aligned summary table
+    assert.match(
+      scriptSource,
+      /export async function applyScrollAndSelection\b/,
+      "applyScrollAndSelection must be async to await Dioxus re-render between selectRecipeIndex and clickSelector",
+    );
+    assert.match(
+      scriptSource,
+      /if\s*\(\s*scrolledY\s*<\s*0\s*\)\s*\{\s*throw new Error\(/,
+      "applyScrollAndSelection must throw when scrollToSelector does not match any element",
+    );
+    const table = formatSummaryTable([
+      {
+        stem: "board-playthrough",
+        variant: "1600w",
+        dimensions: "1600x900",
+        avifBytes: 75_000,
+        avifBudget: 135 * 1024,
+        avifQ: 72,
+        webpBytes: 98_000,
+        webpBudget: 180 * 1024,
+        webpQ: 86,
+      },
+      {
+        stem: "duelist-bootcamp-lesson",
+        variant: "1600w",
+        dimensions: "1600x900",
+        avifBytes: 111_000,
+        avifBudget: 135 * 1024,
+        avifQ: 72,
+        webpBytes: 146_000,
+        webpBudget: 180 * 1024,
+        webpQ: 86,
+      },
+    ]);
+    const tableLines = table.split("\n");
+    assert.equal(tableLines.length, 4);
+    const pipeIdx0 = tableLines[0].indexOf("|");
+    const plusIdx1 = tableLines[1].indexOf("+");
+    const pipeIdx2 = tableLines[2].indexOf("|");
+    const pipeIdx3 = tableLines[3].indexOf("|");
+    assert.ok(
+      pipeIdx0 >= 23 &&
+        plusIdx1 === pipeIdx0 &&
+        pipeIdx2 === pipeIdx0 &&
+        pipeIdx3 === pipeIdx0,
+      `formatSummaryTable must align all column separators dynamically for long stems:\n${table}`,
+    );
+  });
+
+  it("parses CLI flags, env defaults, stem filters, URLs, and ffprobe dimensions cleanly", () => {
+    const defaults = parseCliArgs([], {});
+    assert.equal(defaults.baseUrl, "http://localhost:8080");
+    assert.equal(defaults.only, null);
+    assert.equal(defaults.session, DEFAULT_SESSION_NAME);
+    assert.equal(defaults.help, false);
+
+    const fromEnv = parseCliArgs([], { BASE_URL: "http://127.0.0.1:8080/" });
+    assert.equal(fromEnv.baseUrl, "http://127.0.0.1:8080");
+
+    const explicit = parseCliArgs(
+      [
+        "--base-url",
+        "http://localhost:8080/",
+        "--only=card-browser,duelist-bootcamp",
+        "--out-dir",
+        "/tmp/ygo-shots",
+        "--session",
+        "custom-sess",
+      ],
+      { BASE_URL: "http://ignored.example" },
+    );
+    assert.equal(explicit.baseUrl, "http://localhost:8080");
+    assert.deepEqual(explicit.only, ["card-browser", "duelist-bootcamp"]);
+    assert.equal(explicit.outDir, path.resolve("/tmp/ygo-shots"));
+    assert.equal(explicit.session, "custom-sess");
+
+    assert.equal(parseCliArgs(["--help"], {}).help, true);
+    assert.throws(() => parseCliArgs(["--unknown"], {}), /Unknown CLI argument/);
+    assert.throws(
+      () => parseCliArgs(["--base-url", "ftp://localhost:8080"], {}),
+      /http:\/\/ or https:\/\//,
+    );
+    assert.throws(() => parseCliArgs(["--only"], {}), /Missing value/);
+
+    const filtered = selectShots(["duelist-bootcamp", "card-browser", "duelist-bootcamp"]);
+    assert.deepEqual(
+      filtered.map((s) => s.stem),
+      ["duelist-bootcamp", "card-browser"],
+    );
+    assert.throws(() => selectShots(["nonexistent-shot"]), /Unknown screenshot stem/);
+
+    assert.equal(
+      buildTargetUrl("http://localhost:8080/", "/bootcamp"),
+      "http://localhost:8080/bootcamp",
+    );
+    assert.deepEqual(parseImageDimensionsFromFfprobe("3200x1800\n"), {
+      width: 3200,
+      height: 1800,
+    });
+    assert.throws(() => parseImageDimensionsFromFfprobe("invalid"), /Could not parse/);
+  });
+
+  it("fails fast in applyScrollAndSelection when recipe activation times out instead of capturing the wrong effect", async () => {
+    const boardSpec = HOME_SCREENSHOT_MANIFEST.find(
+      (s) => s.stem === "board-playthrough",
+    );
+    assert.ok(boardSpec, "manifest must include board-playthrough");
+
+    let evalCount = 0;
+    await assert.rejects(
+      () =>
+        applyScrollAndSelection("unit-timeout-session", boardSpec, {
+          evalFn: <T>(_session: string, _expr: string): T => {
+            evalCount++;
+            // Call 1: prevStepSignature, Call 2: click recipe row => true, Call 3+: poll settled => false
+            if (evalCount === 1) return "step-old" as T;
+            if (evalCount === 2) return true as T;
+            return false as T;
+          },
+          waitFramesAndSettle: async () => {},
+          sleepFn: async () => {
+            await new Promise((r) => setTimeout(r, 5));
+          },
+          recipeTimeoutMs: 25,
+        }),
+      /Timed out waiting for recipe index 3 to activate and re-render step cards for screenshot "board-playthrough"/,
+      "applyScrollAndSelection must throw a descriptive error when recipe selection times out",
+    );
+
+    // Positive control: succeeds cleanly once the recipe row settles and scroll target resolves
+    let okCount = 0;
+    await applyScrollAndSelection("unit-settle-session", boardSpec, {
+      evalFn: <T>(_session: string, _expr: string): T => {
+        okCount++;
+        if (okCount === 1) return "step-old" as T;
+        if (okCount === 2) return true as T;
+        if (okCount === 3) return false as T; // not settled on first poll
+        if (okCount === 4) return true as T; // settled on second poll
+        if (okCount === 5) return 420 as T; // scrollToSelector returns scrollY >= 0
+        return true as T; // blur activeElement
+      },
+      waitFramesAndSettle: async () => {},
+      sleepFn: async () => {},
+      recipeTimeoutMs: 1_000,
+    });
+    assert.equal(okCount, 6);
   });
 });

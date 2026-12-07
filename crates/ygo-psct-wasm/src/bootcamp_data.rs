@@ -1564,28 +1564,20 @@ pub const MODULE2_LESSONS: [BootcampLessonMeta; 7] = [
                 t(")."),
             ]),
             WalkthroughBlock::Paragraph(&[
-                strong("Cards Stay on the Field Until Chain End: "),
-                t("Activated Normal/Quick-Play Spells (like "),
+                strong("Activated Spells & Traps Don't Leave Immediately: "),
+                t("Normal/Quick-Play Spells (like "),
                 card("Raigeki", 12580477),
                 t(" or "),
                 card("Reinforcement of the Army", 32807846),
-                t(") and Normal/Counter Traps stay on the field until the "),
-                strong("entire Chain finishes resolving"),
-                t("—staying in their Spell & Trap Zone mid-Chain and letting you chain "),
-                card("Forbidden Droplet", 24299458),
-                t(" as "),
-                tag("Chain Link 2"),
-                t(" to send your own "),
-                tag("Chain Link 1"),
-                t(" Spell from field to GY as cost while "),
-                tag("Chain Link 1"),
-                t(" still resolves (see "),
+                t(") and Normal/Counter Traps aren't sent to the GY upon activation—unless another card removes them first, they stay in their Spell & Trap Zone until the "),
+                strong("entire Chain finishes"),
+                t(" (see "),
                 lesson_link(
                     "Resolving Without Effect (2.5)",
                     BootcampChapterKey::Chains,
                     "fizzling-resolving-without-effect",
                 ),
-                t(" for why Continuous/Field/Equip cards differ)."),
+                t(" for Continuous/Field/Equip cards)."),
             ]),
         ],
         common_mistake: &[
@@ -12877,5 +12869,78 @@ mod tests {
         assert!(diag_src.contains("APPLIED AT RESOLUTION"));
         assert!(diag_src.contains("OPPONENT SEES: ???"));
         assert!(!diag_src.contains("① ② ③"));
+    }
+
+    #[test]
+    fn lesson_2_1_spell_trap_chain_stay_paragraph_invariants() {
+        let l21 = lesson_meta_by_slug(BootcampChapterKey::Chains, "chains-lifo")
+            .expect("Lesson 2.1 must exist");
+        let spans = match l21.walkthrough.get(2) {
+            Some(WalkthroughBlock::Paragraph(spans)) => *spans,
+            other => panic!("Lesson 2.1 walkthrough[2] must be Paragraph, got {other:?}"),
+        };
+
+        // Lead strong span frames the rule as not leaving immediately upon activation.
+        assert_eq!(
+            spans.first(),
+            Some(&RichSpan::Strong(
+                "Activated Spells & Traps Don't Leave Immediately: "
+            ))
+        );
+
+        // Structured rich spans preserve Raigeki & ROTA examples, exclude Forbidden Droplet,
+        // avoid extra Chain Link rule tags, and keep the Lesson 2.5 cross-link.
+        let card_ids: Vec<u32> = spans
+            .iter()
+            .filter_map(|sp| match sp {
+                RichSpan::Card { card_id, .. } => Some(*card_id),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(card_ids, vec![12580477, 32807846]);
+        assert!(!card_ids.contains(&24299458));
+
+        let rule_tags: Vec<&str> = spans
+            .iter()
+            .filter_map(|sp| match sp {
+                RichSpan::RuleTag(label) => Some(*label),
+                _ => None,
+            })
+            .collect();
+        assert!(
+            rule_tags.is_empty(),
+            "Lesson 2.1 walkthrough[2] should not include RuleTag spans, got {rule_tags:?}"
+        );
+
+        assert!(spans.iter().any(|sp| matches!(
+            sp,
+            RichSpan::LessonLink {
+                label: "Resolving Without Effect (2.5)",
+                chapter: BootcampChapterKey::Chains,
+                lesson: "fizzling-resolving-without-effect",
+            }
+        )));
+
+        // Rendered character length stays <= 400 chars so it stays well above the fold
+        // with zero bottom-edge clipping in the 1600x900 duelist-bootcamp-lesson screenshot.
+        let mut plain = String::new();
+        visit_rich_spans_text(spans, &mut |s| plain.push_str(s));
+        let char_count = plain.chars().count();
+        assert!(
+            char_count <= 400,
+            "Lesson 2.1 walkthrough[2] must stay <= 400 chars to stay well above the fold, got {char_count}: {plain}"
+        );
+        assert!(
+            !plain.contains("Forbidden Droplet"),
+            "Lesson 2.1 walkthrough[2] must not mention Forbidden Droplet: {plain}"
+        );
+        assert!(
+            plain.contains("unless another card removes them"),
+            "Lesson 2.1 walkthrough[2] must state the default exception: {plain}"
+        );
+        assert!(
+            plain.contains("Spell & Trap Zone"),
+            "Lesson 2.1 walkthrough[2] must specify the Spell & Trap Zone: {plain}"
+        );
     }
 }

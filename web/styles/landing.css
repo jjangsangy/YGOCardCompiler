@@ -61,7 +61,6 @@ html[data-app-mounted="true"][data-route="home"] {
 :where(
     .home-hero-inner,
     .home-chapter-rail,
-    .home-chapter-spotlight-rail,
     .home-honesty-rail,
     .home-about-rail
   ) {
@@ -76,7 +75,6 @@ html[data-app-mounted="true"][data-route="home"] {
     .home-hero-inner,
     .home-hero-header,
     .home-hero-stage,
-    .home-chapter-spotlight-rail,
     .home-chapter-copy,
     .home-chapter-copy .home-parallax-layer,
     .home-honesty-copy .home-parallax-layer,
@@ -94,7 +92,6 @@ html[data-app-mounted="true"][data-route="home"] {
     .home-hero-inner,
     .home-hero-header,
     .home-hero-stage,
-    .home-chapter-spotlight-rail,
     .home-closing-inner
   ) {
   align-items: center;
@@ -583,13 +580,17 @@ html[data-home-reveal="ready"] {
   max-width: 56ch;
 }
 
-:is(.home-hero-actions, .home-closing-actions) {
+:is(.home-hero-actions, .home-chapter-actions, .home-closing-actions) {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
   justify-content: center;
   gap: 0.9rem;
   margin-top: 0.45rem;
+}
+
+.home-chapter-copy .home-chapter-actions {
+  justify-content: flex-start;
 }
 
 :is(.home-cta-primary, .home-cta-secondary) {
@@ -755,12 +756,9 @@ html[data-home-reveal="ready"] {
 }
 
 /* Levitating Seamless Eased Edge-Fade Screenshot Stage (100% Bright Center, Silky Feather into var(--bg-dark), ZERO Hover Effect) */
-:is(.home-hero-stage, .home-chapter-stage.home-chapter-stage-wide) {
+.home-hero-stage {
   width: min(94vw, 1600px);
   max-width: 100%;
-}
-
-.home-hero-stage {
   margin: clamp(0.45rem, 1.2vh, 1rem) 0 0;
 }
 
@@ -891,15 +889,6 @@ html[data-home-reveal="ready"] {
   );
 }
 
-.home-chapter-spotlight {
-  background: radial-gradient(
-    ellipse 80% 62% at 50% 42%,
-    rgba(79, 70, 229, 0.12) 0%,
-    rgba(15, 23, 42, 0.36) 46%,
-    var(--bg-dark) 100%
-  );
-}
-
 .home-chapter-rail {
   display: grid;
   grid-template-columns: minmax(280px, 25%) minmax(0, 75%);
@@ -915,10 +904,6 @@ html[data-home-reveal="ready"] {
   }
 }
 
-.home-chapter-spotlight-rail {
-  gap: clamp(2.25rem, 4.5vh, 3.5rem);
-}
-
 .home-kicker,
 .home-chapter-index {
   display: inline-block;
@@ -931,17 +916,6 @@ html[data-home-reveal="ready"] {
 
 .home-chapter-copy .home-parallax-layer {
   gap: 0.9rem;
-}
-
-.home-chapter-copy-center {
-  align-items: center;
-  text-align: center;
-  gap: 0.9rem;
-  max-width: 780px;
-
-  & .home-chapter-desc {
-    max-width: 58ch;
-  }
 }
 
 .home-chapter-title {
@@ -1317,7 +1291,7 @@ html[data-home-reveal="ready"] {
     font-size: 0.95rem;
   }
 
-  :is(.home-hero-actions, .home-closing-actions) {
+  :is(.home-hero-actions, .home-chapter-actions, .home-closing-actions) {
     width: 100%;
   }
 
